@@ -51,6 +51,8 @@ fn main() -> Result<(), vaeljs_builtins::uuid::UuidError> {
 }
 ```
 
+**Share the private REPL realm helper (`repl` feature; no public `vael:repl` module).** `repl = ["fmt", "ansi"]` exports only the `repl::INSTALLER_SOURCE` factory metadata used privately by both engine adapters. The helper captures intrinsics before user code, holds the null-prototype cell table and automatic `_`/`_error` slots, validates/commits turn accessors, renders values with `colors:false`/`getters:false` using the allowlisted zero-cyan palette, and implements proxy-safe, getter-free completion. It adds no `vael:*` registry entry, no I/O, and no engine dependency.
+
 **Inspect canonical module descriptors and ECMAScript factory sources (`ansi`, `path`, etc.).** Look up any compiled-in `vael:` module by exact specifier and feed its shared factory/ESM source into an engine runtime.
 
 ```rust

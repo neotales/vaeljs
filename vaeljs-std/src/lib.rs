@@ -104,6 +104,9 @@ pub mod linux;
 #[cfg(feature = "os")]
 pub mod os;
 
+#[cfg(feature = "repl")]
+pub mod repl;
+
 #[cfg(feature = "platform-facades")]
 #[forbid(unsafe_code)]
 pub mod os_facades;

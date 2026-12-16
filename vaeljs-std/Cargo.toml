@@ -81,6 +81,8 @@ win32-pe = []
 win32 = ["win32-pe", "dep:thiserror", "dep:windows-sys", "dep:zeroize"]
 # OS release metadata, user/group identity, XDG Base Directory, and .NET SpecialFolder core.
 os = ["dep:libc", "dep:thiserror", "dep:windows-sys", "win32-pe", "darwin-plist"]
+# Native interactive REPL shell (editor, history, commands, terminal).
+repl = ["os", "dep:serde_json", "dep:unicode-width", "dep:unicode-segmentation", "dep:vaeljs-module-policy", "vaeljs-module-policy/repl"]
 # Synchronous S3 core for `vael:s3` (SigV4 over ureq, SSRF-guarded via fetch).
 s3 = [
     "fetch",
@@ -120,6 +122,9 @@ test-support = []
 
 [dependencies]
 vaeljs-builtins = { workspace = true, optional = true }
+vaeljs-module-policy = { workspace = true, optional = true }
+unicode-width = { workspace = true, optional = true }
+unicode-segmentation = { workspace = true, optional = true }
 aes = { workspace = true, optional = true }
 aes-gcm = { workspace = true, optional = true }
 bcrypt = { workspace = true, optional = true }
@@ -195,6 +200,7 @@ windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -262,6 +268,14 @@ required-features = ["http"]
 [[test]]
 name = "fuzz_http_router_cookies"
 required-features = ["http"]
+
+[[test]]
+name = "repl_editor"
+required-features = ["repl"]
+
+[[test]]
+name = "repl_history"
+required-features = ["repl"]
 
 [[test]]
 name = "os_dirs"

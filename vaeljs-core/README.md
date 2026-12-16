@@ -70,6 +70,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+**Consume a runtime into an interactive REPL session (`repl` feature).** `vaeljs-core`'s opt-in `repl` feature (no implicit `node-compat`, `remote`, `npm`, or `vael-db`) re-exports `ReplSession` and adds `Runtime::into_repl(self) -> Result<ReplSession, Error>`. It consumes a fresh, non-exited runtime on the isolate owner thread; ordinary JavaScript failures become turn dispositions, while `Err` is infrastructure failure. The session keeps the private realm helper and lexical cells in one V8 isolate, auto-awaits genuine promises, caps each turn at 256 KiB/4096 lines, each generation at 4,096 modules/16 MiB generated JS/8,192 names, and discards the generation on a hard interrupt (only an `InterruptHandle` clone crosses threads). It is not a sandbox, debugger, type checker, or persistent daemon; see `vaeljs_std::repl` for the terminal/editor/history controller.
+
 **Embed host plugins (`HostModule`), multi-turn sessions, and stream/heap controls.** Register synchronous or async Rust ops without importing `deno_core` or `v8`, keep the isolate alive across `load_file` / `load_source` / `call_function` / `call_export` / `release_function`, capture stdout/stderr, and bound V8's heap. See [`../EMBEDDING.md`](../EMBEDDING.md) and [`examples/embed-v8/`](../examples/embed-v8/README.md).
 
 ```rust,no_run

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added the first-party interactive REPL shell to both `vjs` and `vjs-lite` (`repl` subcommand, plus bare no-argument entry on a TTY with the legacy non-TTY error preserved). Shared native terminal controller, raw/cooked/batch modes, escape decoder and grapheme-aware line editor, bracketed paste, Tab completion, reverse history search, bounded XDG history (`0600`, lock/merge/atomic replace, `--no-history` / `--history-file` / `VAEL_REPL_HISTORY`), `.help`/`.exit`/`.clear`/`.break`/`.editor`/`.load`/`.save`/`.modules`, source transcript, and Ctrl+C interrupt with realm reset; V8 and Lite consume `Runtime::into_repl()` through the shared `vaeljs-std/repl` controller. Added piped and real Unix `openpty`/Windows ConPTY integration corpora for both binaries plus `repl`-only CI feature and engine-isolation checks.
+
 ## [0.0.0-alpha.20] - 2026-12-16
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.20` supersedes [`0.0.0-alpha.19`](#000-alpha19---2026-12-15) (which published all 18 crates to crates.io without GitHub Release binaries after release smoke tests caught a missing UID/GID passwd entry in the Alpine 3.21 musl smoke image and an off-heap `Uint8Array` GC churn flake in `node_top1000_compat.test.js`), delivering the full `v0.0.0-alpha.19` feature set and breaking changes (`vael:s3`, `vael:config`, `vael:config/keepass`, `vael:log`, `vael:trace`, `vael:metrics`, dynamic musl `linux-{amd64,arm64}-musl` targets, XDG installers, `ureq 3.6.0`, pinned `rusty_v8 v158.1.0`) together with both smoke fixes. `latest.txt` remains at `v0.0.0-alpha.18` until the `v0.0.0-alpha.20` GitHub Release assets are live.

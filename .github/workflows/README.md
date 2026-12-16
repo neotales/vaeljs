@@ -53,9 +53,10 @@ Jobs:
   `python3 eng/build-npm-types.py --self-test`,
   runs `clippy -D warnings` across the default workspace, standalone `vaeljs-core`,
   `vaeljs --no-default-features`, `vaeljs-builtins --all-features`,
-  `vaeljs-module-policy --all-features`, `vaeljs-std --all-features`,
-  `vaeljs-remote --no-default-features`, `vaeljs-npm --all-features`, `vaeljs-lsp`,
-  and `vaeljs-lite-core`/`vaeljs-lite` feature combinations; checks
+  `vaeljs-module-policy --all-features`, `vaeljs-std --all-features` (plus
+  `--no-default-features --features repl`), `vaeljs-remote --no-default-features`,
+  `vaeljs-npm --all-features`, `vaeljs-lsp`, and `vaeljs-lite-core`/`vaeljs-lite`
+  feature combinations including solo `repl`; checks
   `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` across the documented
   engine-neutral/Lite crates; and runs `shellcheck` on `eng/size/*.sh`,
   `eng/publish-crates.sh`, and `eng/prune-stale-v8-cache.sh`.
@@ -63,13 +64,14 @@ Jobs:
   plus doctests, `--no-default-features`, `vael-db-all` (`db`, `db_query_builder`,
   `db_migrate` + `vaeljs` CLI check), `vael-messaging` (`messaging`,
   `core_suite -E 'test(/^(dts_drift|feature_flags)::/)'` + `vaeljs` CLI check),
-  solo-feature `clippy` across 17 `vaeljs-core` features, single-build `./target/debug/vjs`
+  solo-feature `clippy` across 17 `vaeljs-core` features, `vaeljs-core --features repl --lib`
+  plus no-default `repl` check, single-build `./target/debug/vjs`
   execution of `tests/js/shared/*.test.{js,ts}`, `VJS_BIN=./target/debug/vjs ./target/debug/vjs tests/node_compat/run.mjs`
   (which includes `wpt_url.test.js` and `policy_divergences.test.js`), and
   `examples/webapp/app.test.ts`, plus standalone `examples/embed-v8` `clippy` and `test`.
 - **test-shared-crates (`ubuntu-24.04`)**: Tests and doctests all shared/engine-neutral
   crates in parallel with Lite and V8: `vaeljs-builtins` (all + no-default),
-  `vaeljs-std` (all + no-default + solo-feature `clippy`), `vaeljs-remote` (no-default),
+  `vaeljs-std` (all + no-default + `repl` + solo-feature `clippy` including `repl`), `vaeljs-builtins` (`repl`), `vaeljs-module-policy` (`repl`), `vaeljs-remote` (no-default),
   `vaeljs-npm` (all), `vaeljs-module-policy` (no-default + all), `vaeljs-dts`,
   `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-lsp`, `vaeljs-sqlite`, `vaeljs-dbapi` (all + no-default +
   solo-feature `check` + `clippy`), and `vaeljs-messaging-core` (all + no-default +
@@ -78,10 +80,11 @@ Jobs:
   `fuzz_sql_rewriter`, `fuzz_archives`, `fuzz_http_router_cookies`, `fuzz_templates`,
   `fuzz_crypto_envelopes`), replacing the former standalone `fuzz-smoke` job.
 - **test-lite (`ubuntu-24.04`)**: Runs `cargo nextest run` + doctests for
-  `vaeljs-lite-core` + `vaeljs-lite`, `vaeljs-lite --no-default-features`,
+  `vaeljs-lite-core` + `vaeljs-lite` (including the shared REPL pipe/Unix PTY corpus),
+  explicit `vaeljs-lite-core --features repl` tests/check, `vaeljs-lite --no-default-features`,
   `vaeljs-lite-core --no-default-features`, `vaeljs-lite-core --no-default-features --features node-compat`,
   `vaeljs-lite-core --features manifest` (`manifest`, `embedder_host`, `remote_npm`),
-  solo-feature `clippy` across 22 `vaeljs-lite-core` features, without-`vael-archive`
+  solo-feature `clippy` across 22 `vaeljs-lite-core` features (including `repl`), without-`vael-archive`
   (`feature_flags` + `runtime`), `virtual-fs` (`virtual_fs`), and single-build
   `./target/debug/vjs-lite` execution of `tests/js/shared/*.test.{js,ts}` and
   `VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs`.
@@ -111,6 +114,10 @@ Jobs:
   6. `vaeljs-remote --no-default-features` and `vaeljs-npm` normal graphs exclude `ureq` and JS engines.
   7. `vaeljs-lite-core --no-default-features` normal graph excludes `deno_ast`, `deno_core`, `deno_v8`, `v8`, `vaeljs-builtins`, `vaeljs-dts`, `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-sqlite`, `vaeljs-std`, `vaeljs-ffi`, `libloading`, `libffi`, `rusqlite`, and `libsqlite3-sys`.
   8. Every `Cargo.lock` pins exactly one `rusqlite` and one `libsqlite3-sys`, and no stock QuickJS package or `0.15.1` residue remains.
+  9. REPL-only graphs (`vaeljs-lite --no-default-features`, `vaeljs-lite-core --features repl`
+     and `--no-default-features --features repl`, `vaeljs-std --no-default-features --features repl`)
+     exclude `tokio`/`hyper`/V8/`deno_core` and other engine crates; `vaeljs-lite-core --no-default-features`
+     still excludes `vaeljs-std`/`deno_ast`/`vaeljs-builtins`, and `vaeljs` never links QuickJS.
 - **size-gate (`ubuntu-24.04`)**: Caches `~/.cargo/registry/cache` and `~/.cargo/git/db`
   (without `Swatinem/rust-cache` or `RUSTFLAGS`), populates metadata via
   `cargo fetch --locked`, and runs `bash eng/size/check.sh`.

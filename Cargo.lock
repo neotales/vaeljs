@@ -5174,6 +5174,7 @@ version = "0.0.0-alpha.20"
 dependencies = [
  "base64 0.23.1",
  "flate2",
+ "libc",
  "neotales-args",
  "neotales-exec",
  "neotales-exec-script",
@@ -5193,6 +5194,7 @@ dependencies = [
  "vaeljs-npm",
  "vaeljs-remote",
  "vaeljs-std",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -5298,6 +5300,7 @@ version = "0.0.0-alpha.20"
 dependencies = [
  "base64 0.23.1",
  "flate2",
+ "libc",
  "neotales-args",
  "neotales-exec",
  "neotales-exec-script",
@@ -5311,6 +5314,7 @@ dependencies = [
  "vaeljs-npm",
  "vaeljs-remote",
  "vaeljs-std",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5569,9 +5573,12 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "unicode-segmentation",
+ "unicode-width",
  "ureq",
  "url",
  "vaeljs-builtins",
+ "vaeljs-module-policy",
  "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",

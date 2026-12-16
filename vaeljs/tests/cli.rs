@@ -25,6 +25,27 @@ mod task_args {
     include!("../../tests/cli/task_args.rs");
 }
 
+mod repl {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs");
+    const PROG: &str = "vjs";
+    const HAS_NATIVE_ADDONS: bool = cfg!(feature = "native-addons");
+    include!("../../tests/cli/repl.rs");
+}
+
+#[cfg(unix)]
+mod repl_pty_unix {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs");
+    const PROG: &str = "vjs";
+    include!("../../tests/cli/repl_pty_unix.rs");
+}
+
+#[cfg(windows)]
+mod repl_pty_windows {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs");
+    const PROG: &str = "vjs";
+    include!("../../tests/cli/repl_pty_windows.rs");
+}
+
 use std::fs;
 use std::io::Read;
 #[cfg(unix)]
@@ -1875,7 +1896,6 @@ fn expected_help() -> String {
         "\
 vaeljs {version}
 Run an ECMAScript module, erasable TypeScript, or inline code.
-
 Usage:
   vjs [KEY=VALUE...] [options] <file|url> [args...]
   vjs [KEY=VALUE...] [options] -e <code> [-- args...]
@@ -1885,6 +1905,7 @@ Subcommands:
 {add_install_lines}  test <file-or-glob>... — run test files
   types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
   tasks [name] [args...] — list or run project tasks
+  repl [options] — interactive shell (also with no arguments on a terminal)
   lsp [--stdio] — start the Language Server Protocol server
 {db_line}
 Options:
@@ -1898,7 +1919,6 @@ Options:
   -h, --help           show this help
   -V, --version        show the version
   --                   end option parsing
-
 Examples:
   vjs ./app.vts
   vjs MY_VAR=test ./script.vjs

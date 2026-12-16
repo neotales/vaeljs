@@ -26,6 +26,27 @@ mod task_args {
     include!("../../tests/cli/task_args.rs");
 }
 
+mod repl {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+    const PROG: &str = "vjs-lite";
+    const HAS_NATIVE_ADDONS: bool = false;
+    include!("../../tests/cli/repl.rs");
+}
+
+#[cfg(unix)]
+mod repl_pty_unix {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+    const PROG: &str = "vjs-lite";
+    include!("../../tests/cli/repl_pty_unix.rs");
+}
+
+#[cfg(windows)]
+mod repl_pty_windows {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+    const PROG: &str = "vjs-lite";
+    include!("../../tests/cli/repl_pty_windows.rs");
+}
+
 use std::fs;
 use std::process::Command;
 

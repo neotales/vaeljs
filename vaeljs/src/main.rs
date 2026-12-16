@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::{OsStr, OsString};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -23,6 +24,7 @@ use vaeljs_manifest::{
 mod add_install_cli;
 #[cfg(feature = "vael-db")]
 mod db_cli;
+mod repl_cli;
 mod tasks_cli;
 
 /// Default program name shown when `argv[0]` is missing or unusable.
@@ -64,11 +66,20 @@ fn program_name_from_arg0(arg0: Option<&OsStr>, default: &str) -> String {
     }
 }
 
+fn initial_dispatch_args(raw_args: &[OsString], stdin_is_terminal: bool) -> Vec<OsString> {
+    if raw_args.is_empty() && stdin_is_terminal {
+        vec![OsString::from("repl")]
+    } else {
+        raw_args.to_vec()
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let prog_name = program_name_from_arg0(args.next().as_deref(), DEFAULT_PROG_NAME);
     let raw_args: Vec<OsString> = args.collect();
-    let command = match parse_args(raw_args.clone()) {
+    let dispatch_args = initial_dispatch_args(&raw_args, std::io::stdin().is_terminal());
+    let command = match parse_args(dispatch_args) {
         Ok(command) => command,
         Err(message) => return startup_parse_failure(&prog_name, &raw_args, &message),
     };
@@ -138,6 +149,41 @@ fn main() -> ExitCode {
         Command::TypesHelp => {
             print!("{}", types_help(&prog_name));
             ExitCode::SUCCESS
+        }
+        Command::ReplHelp => {
+            print!(
+                "{}",
+                repl_cli::help(
+                    &prog_name,
+                    vaeljs_std::repl::HelpCapabilities {
+                        remote: true,
+                        npm: cfg!(feature = "npm"),
+                        native_addons: cfg!(feature = "native-addons"),
+                    }
+                )
+            );
+            ExitCode::SUCCESS
+        }
+        Command::Repl {
+            allow_remote,
+            config,
+            npm,
+            node_compat,
+            node_globals,
+            env,
+            shell,
+        } => {
+            if let Err(message) = apply_inline_env(&env) {
+                return startup_failure(&prog_name, &message);
+            }
+            let allow_remote = match resolve_allow_remote(allow_remote) {
+                Ok(allow_remote) => allow_remote,
+                Err(message) => return startup_failure(&prog_name, &message),
+            };
+            match CompatInputs::snapshot(node_globals, node_compat, npm) {
+                Ok(compat) => repl_cli::run(&prog_name, allow_remote, &config, npm, compat, shell),
+                Err(message) => startup_failure(&prog_name, &message),
+            }
         }
         Command::Lsp {
             profile,
@@ -408,6 +454,16 @@ enum Command {
     /// Cache declared dependencies into `vael.lock`.
     #[cfg(feature = "npm")]
     Install(add_install_cli::InstallArgs),
+    Repl {
+        allow_remote: AllowRemote,
+        config: ConfigChoice,
+        npm: NpmFlags,
+        node_compat: bool,
+        node_globals: NodeGlobals,
+        env: Vec<(String, String)>,
+        shell: vaeljs_std::repl::ShellFlags,
+    },
+    ReplHelp,
     Help,
     Version,
 }
@@ -722,6 +778,134 @@ fn set_eval(slot: &mut Option<String>, code: String) -> Result<(), String> {
     Ok(())
 }
 
+fn is_runtime_option_flag(text: &str) -> bool {
+    matches!(
+        text,
+        "--allow-native"
+            | "--allow-remote"
+            | "--no-allow-remote"
+            | "--node-globals"
+            | "--no-node-globals"
+            | "--no-npm"
+            | "--no-npm-cjs"
+            | "--frozen-lockfile"
+            | "--offline"
+            | "--no-node-compat"
+            | "--no-config"
+            | "--config"
+    ) || text.starts_with("--config=")
+        || text.starts_with("--allow-native=")
+}
+
+fn consume_runtime_option(
+    args: &[OsString],
+    index: usize,
+    allow_remote: &mut AllowRemote,
+    node_globals: &mut NodeGlobals,
+    config: &mut ConfigChoice,
+    npm: &mut NpmFlags,
+    node_compat: &mut bool,
+) -> Result<Option<usize>, String> {
+    #[cfg(not(feature = "npm"))]
+    let _ = &npm;
+    let Some(argument) = args.get(index) else {
+        return Ok(None);
+    };
+    let Some(text) = argument.to_str() else {
+        return Ok(None);
+    };
+    match text {
+        "--allow-native" => {
+            allow_native_flag(npm)?;
+            Ok(Some(1))
+        }
+        _ if text.starts_with("--allow-native=") => Err(native_selector_error()),
+        "--allow-remote" => {
+            allow_remote.choose(AllowRemote::Enabled)?;
+            Ok(Some(1))
+        }
+        "--no-allow-remote" => {
+            allow_remote.choose(AllowRemote::Disabled)?;
+            Ok(Some(1))
+        }
+        "--node-globals" => {
+            node_globals.choose(NodeGlobals::Enabled)?;
+            Ok(Some(1))
+        }
+        "--no-node-globals" => {
+            node_globals.choose(NodeGlobals::Disabled)?;
+            Ok(Some(1))
+        }
+        "--no-npm" => {
+            #[cfg(not(feature = "npm"))]
+            return Err("`--no-npm` requires `vaeljs` built with the `npm` feature".to_string());
+            #[cfg(feature = "npm")]
+            {
+                npm.enabled = false;
+                Ok(Some(1))
+            }
+        }
+        "--frozen-lockfile" => {
+            #[cfg(not(feature = "npm"))]
+            return Err(
+                "`--frozen-lockfile` requires `vaeljs` built with the `npm` feature".to_string(),
+            );
+            #[cfg(feature = "npm")]
+            {
+                npm.frozen_lockfile = true;
+                Ok(Some(1))
+            }
+        }
+        "--no-npm-cjs" => {
+            #[cfg(not(feature = "npm"))]
+            return Err(
+                "`--no-npm-cjs` requires `vaeljs` built with the `npm` feature".to_string(),
+            );
+            #[cfg(feature = "npm")]
+            {
+                npm.npm_cjs = false;
+                Ok(Some(1))
+            }
+        }
+        "--offline" => {
+            #[cfg(not(feature = "npm"))]
+            return Err("`--offline` requires `vaeljs` built with the `npm` feature".to_string());
+            #[cfg(feature = "npm")]
+            {
+                npm.offline = true;
+                Ok(Some(1))
+            }
+        }
+        "--no-node-compat" => {
+            *node_compat = false;
+            Ok(Some(1))
+        }
+        "--no-config" => {
+            config.set_disabled()?;
+            Ok(Some(1))
+        }
+        "--config" => {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "`--config` requires a path".to_string())?;
+            if value.is_empty() {
+                return Err("`--config` requires a non-empty path".to_string());
+            }
+            config.set_explicit(PathBuf::from(value))?;
+            Ok(Some(2))
+        }
+        _ if text.starts_with("--config=") => {
+            let path = &text["--config=".len()..];
+            if path.is_empty() {
+                return Err("`--config` requires a non-empty path".to_string());
+            }
+            config.set_explicit(PathBuf::from(path))?;
+            Ok(Some(1))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     let mut root = None;
     let mut command = parse_args_with_local_root(args, &mut root)?;
@@ -776,13 +960,6 @@ fn parse_args_with_local_root(
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
         }
         match argument.to_str() {
-            Some("--allow-native") => {
-                allow_native_flag(&mut npm)?;
-                index += 1;
-            }
-            Some(flag) if flag.starts_with("--allow-native=") => {
-                return Err(native_selector_error());
-            }
             Some("run")
                 if !explicit_run
                     && eval.is_none()
@@ -793,6 +970,20 @@ fn parse_args_with_local_root(
                 // Use the alias only if the positional file/task lookup has no match.
                 explicit_run = true;
                 index += 1;
+            }
+            Some(text) if is_runtime_option_flag(text) => {
+                if let Some(consumed) = consume_runtime_option(
+                    &args,
+                    index,
+                    &mut allow_remote,
+                    &mut node_globals,
+                    &mut config,
+                    &mut npm,
+                    &mut node_compat,
+                )? {
+                    index += consumed;
+                    continue;
+                }
             }
             Some("--local-cjs-root") => {
                 if root.is_some() {
@@ -806,73 +997,6 @@ fn parse_args_with_local_root(
                     })?;
                 *root = Some(PathBuf::from(dir));
                 index += 2;
-            }
-            Some("--allow-remote") => {
-                allow_remote.choose(AllowRemote::Enabled)?;
-                index += 1;
-            }
-            Some("--no-allow-remote") => {
-                allow_remote.choose(AllowRemote::Disabled)?;
-                index += 1;
-            }
-            Some("--node-globals") => {
-                node_globals.choose(NodeGlobals::Enabled)?;
-                index += 1;
-            }
-            Some("--no-node-globals") => {
-                node_globals.choose(NodeGlobals::Disabled)?;
-                index += 1;
-            }
-            Some("--no-npm") => {
-                #[cfg(not(feature = "npm"))]
-                return Err("`--no-npm` requires `vaeljs` built with the `npm` feature".to_string());
-                #[cfg(feature = "npm")]
-                {
-                    npm.enabled = false;
-                    index += 1;
-                }
-            }
-            Some("--frozen-lockfile") => {
-                #[cfg(not(feature = "npm"))]
-                return Err(
-                    "`--frozen-lockfile` requires `vaeljs` built with the `npm` feature"
-                        .to_string(),
-                );
-                #[cfg(feature = "npm")]
-                {
-                    npm.frozen_lockfile = true;
-                    index += 1;
-                }
-            }
-            Some("--no-npm-cjs") => {
-                #[cfg(not(feature = "npm"))]
-                return Err(
-                    "`--no-npm-cjs` requires `vaeljs` built with the `npm` feature".to_string(),
-                );
-                #[cfg(feature = "npm")]
-                {
-                    npm.npm_cjs = false;
-                    index += 1;
-                }
-            }
-            Some("--offline") => {
-                #[cfg(not(feature = "npm"))]
-                return Err(
-                    "`--offline` requires `vaeljs` built with the `npm` feature".to_string()
-                );
-                #[cfg(feature = "npm")]
-                {
-                    npm.offline = true;
-                    index += 1;
-                }
-            }
-            Some("--no-node-compat") => {
-                node_compat = false;
-                index += 1;
-            }
-            Some("--no-config") => {
-                config.set_disabled()?;
-                index += 1;
             }
             Some("--dev" | "-D") => {
                 add_prefix.dev = true;
@@ -912,24 +1036,6 @@ fn parse_args_with_local_root(
                     return Err("`--package-name` cannot be specified more than once".to_string());
                 }
                 add_prefix.package_name = Some(value["--package-name=".len()..].to_string());
-                index += 1;
-            }
-            Some("--config") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "`--config` requires a path".to_string())?;
-                if value.is_empty() {
-                    return Err("`--config` requires a non-empty path".to_string());
-                }
-                config.set_explicit(PathBuf::from(value))?;
-                index += 2;
-            }
-            Some(value) if value.starts_with("--config=") => {
-                let path = &value["--config=".len()..];
-                if path.is_empty() {
-                    return Err("`--config` requires a non-empty path".to_string());
-                }
-                config.set_explicit(PathBuf::from(path))?;
                 index += 1;
             }
             Some("-e" | "--eval") => {
@@ -1087,6 +1193,18 @@ fn parse_args_with_local_root(
                     node_globals,
                 )
                 .map(tasks_command);
+            }
+            "repl" => {
+                return repl_cli::parse_repl_args(
+                    &rest[1..],
+                    root.is_some(),
+                    allow_remote,
+                    node_globals,
+                    config,
+                    npm,
+                    node_compat,
+                    env,
+                );
             }
             "add" => {
                 if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
@@ -2370,7 +2488,6 @@ fn help(prog_name: &str) -> String {
         "\
 vaeljs {version}
 Run an ECMAScript module, erasable TypeScript, or inline code.
-
 Usage:
   {prog_name} [KEY=VALUE...] [options] <file|url> [args...]
   {prog_name} [KEY=VALUE...] [options] -e <code> [-- args...]
@@ -2380,6 +2497,7 @@ Subcommands:
 {add_install_lines}  test <file-or-glob>... — run test files
   types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
   tasks [name] [args...] — list or run project tasks
+  repl [options] — interactive shell (also with no arguments on a terminal)
   lsp [--stdio] — start the Language Server Protocol server
 {db_line}
 Options:
@@ -2393,7 +2511,6 @@ Options:
   -h, --help           show this help
   -V, --version        show the version
   --                   end option parsing
-
 Examples:
   {prog_name} ./app.vts
   {prog_name} MY_VAR=test ./script.vjs
