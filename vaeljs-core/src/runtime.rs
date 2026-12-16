@@ -81,6 +81,11 @@ use vaeljs_remote::display_url;
 use vaeljs_remote::github_url;
 use vaeljs_remote::validate_url;
 
+#[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+mod repl;
+#[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+pub use repl::ReplSession;
+
 /// Builds the shim script that installs the five formatted console methods
 /// from `vaeljs_builtins::console` onto V8's `globalThis.console`.
 ///

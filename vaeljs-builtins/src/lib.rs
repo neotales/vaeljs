@@ -94,6 +94,8 @@ pub mod fs;
 pub mod os;
 #[cfg(feature = "path")]
 pub mod path;
+#[cfg(feature = "repl")]
+pub mod repl;
 #[cfg(feature = "resilience")]
 pub mod resilience;
 #[cfg(feature = "results")]

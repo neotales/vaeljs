@@ -15,6 +15,21 @@ use deno_error::JsErrorBox;
 use vaeljs_remote::Redactions;
 use vaeljs_remote::diagnostic_url;
 
+/// Redacts known remote module URLs from caught diagnostic text.
+///
+/// Used by the REPL private exception path, which catches guest values outside
+/// the ordinary V8 error pipeline but must keep the same remote redactions.
+pub(crate) fn redact_known_text(text: &str, redactions: &Redactions) -> String {
+    let urls = redactions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if urls.is_empty() {
+        return text.to_string();
+    }
+    redact_known_urls(text, &urls)
+}
+
 /// Redacts known remote module URLs from a V8 diagnostic without touching the
 /// script's exception value.
 pub(crate) fn redact_core_error(error: CoreError, redactions: &Redactions) -> CoreError {

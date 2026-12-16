@@ -233,6 +233,9 @@ cjs-exports = ["vaeljs-module-policy/cjs-exports"]
 # Bounded in-memory virtual filesystem for module loading and (when configured
 # on `RuntimeOptions`) a safe synchronous `vael:fs` virtual surface. Off by default.
 virtual-fs = ["vaeljs-builtins/fs", "dep:getrandom"]
+# Interactive REPL session adapter (private realm helper + AST turn planner).
+# Nondefault; does not select tokio-reactor, remote, npm, or node-compat.
+repl = ["vaeljs-module-policy/repl", "vaeljs-builtins/repl", "typescript", "timers"]
 # Test-only streaming-read counters and remote transport hooks. Never enabled by
 # a normal build.
 test-support = ["vaeljs-remote?/test-support"]

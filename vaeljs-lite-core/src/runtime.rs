@@ -40,6 +40,11 @@ use crate::remote_loader::{
 /// `run_file`. The budget covers the entry's top-level `await` and the drain
 /// after the entry settles. It is deliberately generous for normal module
 /// startup and still fails closed on a nonconverging loop.
+#[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+mod repl;
+#[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+pub use repl::ReplSession;
+
 const JOB_BUDGET: usize = 100_000;
 
 /// Minimal fallback `console` shim used only when `vael-console` is disabled.
@@ -1482,6 +1487,8 @@ pub struct Runtime {
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     worker_termination:
         Rc<std::cell::RefCell<Option<Arc<crate::worker_threads::WorkerWakeSignal>>>>,
+    #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+    repl_interrupt: Arc<AtomicBool>,
     lifecycle: LifecycleState,
 }
 
@@ -2169,6 +2176,10 @@ impl Runtime {
         let interrupt_armed_cb = Rc::clone(&interrupt_armed);
         let interrupted = Rc::new(Cell::new(false));
         let interrupted_cb = Rc::clone(&interrupted);
+        #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+        let repl_interrupt = Arc::new(AtomicBool::new(false));
+        #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+        let repl_interrupt_cb = Arc::clone(&repl_interrupt);
         let mut interrupt_ticks = 0u64;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let vm_deadlines = Rc::new(RefCell::new(vaeljs_node_core::vm::Deadlines::default()));
@@ -2184,6 +2195,10 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|signal| signal.is_terminated())
             {
+                return true;
+            }
+            #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+            if repl_interrupt_cb.load(Ordering::Acquire) {
                 return true;
             }
             if interrupt_armed_cb.get()
@@ -2525,6 +2540,8 @@ impl Runtime {
             worker_termination,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_host,
+            #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+            repl_interrupt,
             lifecycle: LifecycleState::Fresh,
         };
         built.install_vael_host_modules(&host_table)?;
@@ -3981,6 +3998,9 @@ impl Runtime {
                 &self.rejections,
                 #[cfg(feature = "remote")]
                 redactions,
+                None,
+                false,
+                None,
             )? {
                 DriveStep::Ready(val) => Ok(val),
                 DriveStep::Wait => {
@@ -4034,6 +4054,9 @@ impl Runtime {
                     &self.rejections,
                     #[cfg(feature = "remote")]
                     redactions,
+                    None,
+                    false,
+                    None,
                 )
             })?;
             match step {
@@ -4784,9 +4807,16 @@ fn step_drive_promise<'js>(
     interrupted: &Cell<bool>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<RejectionState>>,
     #[cfg(feature = "remote")] redactions: Option<&Redactions>,
+    repl_cancel: Option<&AtomicBool>,
+    repl_interactive_idle: bool,
+    repl_trailing_budget: Option<std::time::Duration>,
 ) -> Result<DriveStep, Error> {
     #[cfg(target_arch = "wasm32")]
     let _ = (reactor, wait_in_place);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (repl_cancel, repl_interactive_idle, repl_trailing_budget);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut repl_trailing_deadline: Option<std::time::Instant> = None;
     let promise = promise_root.clone().restore(ctx).map_err(|error| {
         map_module_error(
             ctx,
@@ -4804,7 +4834,7 @@ fn step_drive_promise<'js>(
             clear_pending_exception(ctx);
             return Err(Error::MemoryLimitExceeded);
         }
-        if interrupted.get() {
+        if interrupted.get() || repl_cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             clear_pending_exception(ctx);
             return Err(Error::Module {
                 module: module.to_owned(),
@@ -4864,6 +4894,12 @@ fn step_drive_promise<'js>(
                             )
                         })?;
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if repl_trailing_deadline.is_none()
+                && let Some(budget) = repl_trailing_budget
+            {
+                repl_trailing_deadline = Some(std::time::Instant::now() + budget);
             }
             *settled_output = Some(saved);
         }
@@ -4926,7 +4962,16 @@ fn step_drive_promise<'js>(
             let events = reactor.borrow().pop_all_completions();
             if !events.is_empty() {
                 for event in events {
-                    if exit_state.borrow().exited {
+                    if exit_state.borrow().exited
+                        || repl_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                    {
+                        if repl_cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                            clear_pending_exception(ctx);
+                            return Err(Error::Module {
+                                module: module.to_owned(),
+                                message: "InternalError: interrupted".to_owned(),
+                            });
+                        }
                         break;
                     }
                     match event.kind {
@@ -5180,10 +5225,14 @@ fn step_drive_promise<'js>(
 
         if let Some(output) = settled_output.take() {
             #[cfg(not(target_arch = "wasm32"))]
-            if reactor.borrow().has_active_refed_work() {
-                *settled_output = Some(output);
-            } else {
-                return Ok(DriveStep::Ready(output));
+            {
+                let trailing_expired = repl_trailing_deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline);
+                if reactor.borrow().has_active_refed_work() && !trailing_expired {
+                    *settled_output = Some(output);
+                } else {
+                    return Ok(DriveStep::Ready(output));
+                }
             }
             #[cfg(target_arch = "wasm32")]
             return Ok(DriveStep::Ready(output));
@@ -5192,9 +5241,30 @@ fn step_drive_promise<'js>(
         #[cfg(not(target_arch = "wasm32"))]
         if reactor.borrow().has_active_work() {
             if wait_in_place {
-                reactor
-                    .borrow_mut()
-                    .park_until_next_event(std::time::Duration::from_millis(50));
+                let mut slice = std::time::Duration::from_millis(50);
+                if let Some(deadline) = repl_trailing_deadline {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining < slice {
+                        slice = remaining;
+                    }
+                }
+                reactor.borrow_mut().park_until_next_event(slice);
+                continue;
+            }
+            return Ok(DriveStep::Wait);
+        }
+
+        if repl_interactive_idle {
+            #[cfg(not(target_arch = "wasm32"))]
+            if wait_in_place {
+                let mut slice = std::time::Duration::from_millis(50);
+                if let Some(deadline) = repl_trailing_deadline {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining < slice {
+                        slice = remaining;
+                    }
+                }
+                reactor.borrow_mut().park_until_next_event(slice);
                 continue;
             }
             return Ok(DriveStep::Wait);

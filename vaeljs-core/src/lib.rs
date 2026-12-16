@@ -513,6 +513,8 @@ pub mod host {
 #[cfg(feature = "npm")]
 pub use npm_loader::NpmOptions;
 pub use runtime::LoadedModule;
+#[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+pub use runtime::ReplSession;
 pub use runtime::Runtime;
 pub use runtime::RuntimeOptions;
 pub use runtime::TestReport;

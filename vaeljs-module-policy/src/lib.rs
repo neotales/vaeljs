@@ -27,6 +27,8 @@ pub mod cjs_exports;
 pub mod esm_static;
 pub mod host;
 pub mod import_attr;
+#[cfg(feature = "repl")]
+pub mod repl;
 #[cfg(feature = "test-glob")]
 pub mod test_glob;
 #[cfg(feature = "typescript")]

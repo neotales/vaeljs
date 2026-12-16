@@ -5398,6 +5398,7 @@ version = "0.0.0-alpha.20"
 dependencies = [
  "deno_ast",
  "glob",
+ "swc_ecma_transforms_base",
  "swc_ecma_visit",
  "url",
 ]
