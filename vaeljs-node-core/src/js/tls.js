@@ -3,6 +3,25 @@
     // -------------------------------------------------------------------------
     let tlsMod = null;
     const tlsHttp1Only = Symbol();
+    // Private brand for genuine TLSSocket instances. Public mutable flags like
+    // `socket.encrypted` can be forged, so protocol checks use this WeakSet
+    // with captured intrinsic methods, so mutating `WeakSet.prototype.has` or
+    // `.add` cannot forge TLS socket identity.
+    const tlsSocketInstances = new WeakSet();
+    const tlsBootProtos = typeof bootProtos === "object" && bootProtos !== null ? bootProtos : null;
+    const tlsWeakSetAdd = fnCallBind(
+        tlsBootProtos && typeof tlsBootProtos.weakSetAdd === "function"
+            ? tlsBootProtos.weakSetAdd
+            : WeakSet.prototype.add,
+    );
+    const tlsWeakSetHas = fnCallBind(
+        tlsBootProtos && typeof tlsBootProtos.weakSetHas === "function"
+            ? tlsBootProtos.weakSetHas
+            : WeakSet.prototype.has,
+    );
+    function isGenuineTlsSocket(socket) {
+        return socket !== null && typeof socket === "object" && tlsWeakSetHas(tlsSocketInstances, socket);
+    }
 
     if (typeof host.netTcpConnect === "function" && netMod !== null) {
         // Preserve view boundaries. The Lite host rejects shared and detached
@@ -23,6 +42,22 @@
         const DEFAULT_ECDH_CURVE = "auto";
         const DEFAULT_MIN_VERSION = "TLSv1.2";
         const DEFAULT_MAX_VERSION = "TLSv1.3";
+
+        function readTlsAuthorization(tlsId) {
+            if (tlsId === null || typeof host.tlsGetAuthorized !== "function") {
+                return { authorized: false, authorizationError: null };
+            }
+            const info = host.tlsGetAuthorized(tlsId);
+            if (info && typeof info === "object") {
+                return {
+                    authorized: info.authorized === true,
+                    authorizationError: typeof info.authorizationError === "string"
+                        ? info.authorizationError
+                        : null,
+                };
+            }
+            return { authorized: info === true, authorizationError: null };
+        }
 
         const TLS_CIPHERS_LIST = Object.freeze([
             "tls_aes_256_gcm_sha384",
@@ -155,17 +190,21 @@
                     throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "socket must be a net.Socket");
                 }
                 super(opts);
+                tlsWeakSetAdd(tlsSocketInstances, this);
                 this._baseSocket = baseSocket;
                 this._tlsId = ownOpt(opts, "_tlsId") ?? null;
                 this._options = opts;
                 this.encrypted = true;
-                this.authorized = this._tlsId !== null && host.tlsGetAuthorized(this._tlsId) === true;
-                this.authorizationError = null;
+                const initialAuth = readTlsAuthorization(this._tlsId);
+                this.authorized = initialAuth.authorized;
+                this.authorizationError = initialAuth.authorizationError;
                 this.alpnProtocol = false;
                 this.servername = ownOpt(opts, "servername") ?? undefined;
                 this.connecting = false;
                 this.bytesRead = 0;
                 this.bytesWritten = 0;
+                this.timeout = 0;
+                this._timeoutTimer = null;
                 this._readingLoopActive = false;
                 this._readingPaused = false;
                 this._connectWaiters = [];
@@ -271,18 +310,34 @@
                             }
                             this._tlsId = tlsId;
                             this._applyRef();
-                            this.authorized = true;
+                            const auth = readTlsAuthorization(tlsId);
+                            this.authorized = auth.authorized;
+                            this.authorizationError = auth.authorizationError;
                             this._refreshMetadata();
                             try {
                                 if (options[tlsHttp1Only] && this.alpnProtocol && this.alpnProtocol !== "http/1.1") {
                                     throw makeNodeError(makeError, "ERR_TLS_ALPN_PROTOCOL", "HTTPS requires HTTP/1.1");
                                 }
                                 if (typeof checkFn === "function") {
-                                    const err = checkFn(identity ?? this.remoteAddress, this.getPeerCertificate(true));
-                                    if (err) {
+                                    let checkFailure = null;
+                                    try {
+                                        const result = checkFn(identity ?? this.remoteAddress, this.getPeerCertificate(true));
+                                        if (result) {
+                                            checkFailure = typeof result === "object"
+                                                ? result
+                                                : makeNodeError(makeError, "ERR_TLS_CERT_ALTNAME_INVALID", String(result));
+                                        }
+                                    } catch (err) {
+                                        checkFailure = err && typeof err === "object"
+                                            ? err
+                                            : makeNodeError(makeError, "ERR_TLS_CERT_ALTNAME_INVALID", String(err));
+                                    }
+                                    if (checkFailure !== null) {
                                         this.authorized = false;
-                                        this.authorizationError = err.code || err.message;
-                                        if (tlsOpts.rejectUnauthorized) throw err;
+                                        this.authorizationError = checkFailure.code
+                                            || checkFailure.message
+                                            || "ERR_TLS_CERT_ALTNAME_INVALID";
+                                        if (tlsOpts.rejectUnauthorized) throw checkFailure;
                                     }
                                 }
                             } catch (err) {
@@ -350,6 +405,7 @@
                     }
                     host.tlsRead(this._tlsId).then(
                         (chunk) => {
+                            this._resetSocketTimeout();
                             if (this.destroyed) {
                                 this._readingLoopActive = false;
                                 return;
@@ -398,6 +454,7 @@
                     host.tlsWrite(this._tlsId, bytes).then(
                         () => {
                             this.bytesWritten += bytes.length;
+                            this._resetSocketTimeout();
                             callback();
                         },
                         (err) => callback(err),
@@ -430,6 +487,7 @@
 
             _destroy(err, callback) {
                 this._cancelBaseWait?.();
+                this._clearSocketTimeout();
                 const id = this._tlsId;
                 this._tlsId = null;
                 this.connecting = false;
@@ -447,9 +505,30 @@
                 callback(err);
             }
 
+            _clearSocketTimeout() {
+                if (this._timeoutTimer !== null && timersMod !== null) {
+                    timersMod.clearTimeout(this._timeoutTimer);
+                    this._timeoutTimer = null;
+                }
+            }
+
+            _resetSocketTimeout() {
+                this._clearSocketTimeout();
+                if (this.timeout > 0 && !this.destroyed && timersMod !== null) {
+                    this._timeoutTimer = timersMod.setTimeout(() => {
+                        this._timeoutTimer = null;
+                        this.emit("timeout");
+                    }, this.timeout);
+                    if (typeof this._timeoutTimer.unref === "function") {
+                        this._timeoutTimer.unref();
+                    }
+                }
+            }
+
             setTimeout(timeout, callback) {
                 if (typeof callback === "function") this.once("timeout", callback);
-                this.timeout = timeout || 0;
+                this.timeout = typeof timeout === "number" && timeout > 0 ? timeout : 0;
+                this._resetSocketTimeout();
                 return this;
             }
 
@@ -494,6 +573,11 @@
                 this._closing = false;
                 this._listenToken = {};
                 this._connections = new Set();
+                const maxConnections = ownOpt(opts, "maxConnections");
+                this.maxConnections = maxConnections === undefined || maxConnections === null
+                    ? 512
+                    : Number(maxConnections);
+                this.timeout = 0;
             }
 
             get listening() {
@@ -575,18 +659,32 @@
                             this._maybeEmitClose(listenToken);
                             return;
                         }
+                        if (this.maxConnections !== undefined && this.maxConnections !== null
+                            && this._connections.size >= this.maxConnections) {
+                            host.tlsClose(tlsId);
+                            this._acceptLoop(listenToken);
+                            return;
+                        }
                         const sock = new TLSSocket({ _tlsId: tlsId });
+                        if (this.timeout > 0) sock.setTimeout(this.timeout);
                         this._connections.add(sock);
                         sock.once("close", () => {
                             this._connections.delete(sock);
                             this._maybeEmitClose();
                         });
-                        this.emit("secureConnection", sock);
-                        sock._startReadLoop();
-                        this._acceptLoop(listenToken);
+                        try {
+                            this.emit("secureConnection", sock);
+                        } finally {
+                            sock._startReadLoop();
+                            this._acceptLoop(listenToken);
+                        }
                     },
                     (err) => {
                         if (!this._closing && this._listenToken === listenToken) {
+                            if (err && (err.code === "EMFILE" || err.code === "ENFILE" || err.code === "ERR_NET_CAPACITY")) {
+                                this._acceptLoop(listenToken);
+                                return;
+                            }
                             this.emit("tlsClientError", err, null);
                             this._acceptLoop(listenToken);
                             return;

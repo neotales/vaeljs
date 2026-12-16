@@ -1043,6 +1043,9 @@
             }
 
             _onStopped(code) {
+                // The native engine stops Quinn's receive half and retires the
+                // stream slot when STOP_SENDING arrives, including when no read
+                // is pending. This wrapper only drops the JS object.
                 this.#ended = true;
                 this.#readEnded = true;
                 this.#closed = true;

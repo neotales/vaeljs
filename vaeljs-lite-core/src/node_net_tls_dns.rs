@@ -61,6 +61,19 @@ const BUDGET: NetError = NetError("ENOBUFS", "Network byte budget exhausted");
 
 impl NetError {
     fn io(error: io::Error) -> Self {
+        // Descriptor exhaustion must stay distinguishable from generic EIO so
+        // accept loops rearm instead of exiting permanently.
+        match error.raw_os_error() {
+            #[cfg(unix)]
+            Some(24) => return Self("EMFILE", "Too many open files"),
+            #[cfg(unix)]
+            Some(23) => return Self("ENFILE", "File table overflow"),
+            #[cfg(windows)]
+            Some(10024) => return Self("EMFILE", "Too many open files"),
+            #[cfg(windows)]
+            Some(10023) => return Self("ENFILE", "File table overflow"),
+            _ => {}
+        }
         use io::ErrorKind as K;
         match error.kind() {
             K::ConnectionRefused => Self("ECONNREFUSED", "Connection refused"),
@@ -136,6 +149,7 @@ struct Snapshot {
     protocol: Option<&'static str>,
     peer: Option<Json>,
     authorized: bool,
+    authorization_error: Option<String>,
 }
 
 struct Meta {
@@ -582,6 +596,7 @@ enum Write {
 struct Socket {
     tcp: TcpStream,
     tls: Option<rustls::Connection>,
+    auth_outcome: Option<Arc<Mutex<tls::VerifyOutcome>>>,
     _tls_bytes: Option<ByteReservation>,
     _tls_config_bytes: Option<Arc<Vec<ByteReservation>>>,
     read: Option<OpId>,
@@ -597,6 +612,7 @@ impl Socket {
         Ok(Self {
             tcp,
             tls: None,
+            auth_outcome: None,
             _tls_bytes: None,
             _tls_config_bytes: None,
             read: None,
@@ -613,10 +629,12 @@ impl Socket {
         target: HandshakeTarget,
         side: tls::Side<'_>,
     ) -> NetResult<()> {
+        let auth_outcome = side.auth_outcome();
         let permit = control.reserve(tls::CONNECTION_BYTES)?;
         let (mut conn, config_permit) = side.connection(&self.tcp)?;
         conn.set_buffer_limit(Some(QUANTUM));
         self.tls = Some(conn);
+        self.auth_outcome = auth_outcome;
         self._tls_bytes = Some(permit);
         self._tls_config_bytes = Some(config_permit);
         self.handshake = Some(Handshake {
@@ -660,10 +678,23 @@ impl Socket {
                 .peer_certificates()
                 .and_then(|list| list.first())
                 .map(|cert| vaeljs_node_core::net::extract_peer_cert_metadata(cert.as_ref()));
-            // A server-side peer certificate is only present after rustls
-            // accepted it through the configured client verifier.
-            snapshot.authorized =
-                matches!(conn, rustls::Connection::Server(_)) && snapshot.peer.is_some();
+            match conn {
+                rustls::Connection::Server(_) => {
+                    // A server peer certificate only reaches us when the client
+                    // verifier accepted it.
+                    snapshot.authorized = !conn.is_handshaking() && snapshot.peer.is_some();
+                }
+                rustls::Connection::Client(_) => {
+                    if let Some(outcome) = self
+                        .auth_outcome
+                        .as_ref()
+                        .and_then(|outcome| outcome.lock().ok().map(|state| state.clone()))
+                    {
+                        snapshot.authorized = outcome.authorized;
+                        snapshot.authorization_error = outcome.authorization_error;
+                    }
+                }
+            }
         }
         snapshot
     }
@@ -1159,7 +1190,16 @@ impl Tables {
             }
         };
         if !reserved {
-            return Ok(None);
+            // At capacity, accept and drop one excess peer and report the
+            // distinct capacity error so JS keeps the accept loop armed.
+            return match ready(|| listener.tcp.accept()) {
+                Ok(Some((stream, _))) => {
+                    drop(stream);
+                    Err(FULL)
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
         }
         let accepted = ready(|| listener.tcp.accept());
         let admitted = {
@@ -1760,7 +1800,10 @@ pub(super) fn install<'js>(
                     Metric::Alpn => json!(snapshot.alpn),
                     Metric::Protocol => json!(snapshot.protocol),
                     Metric::Peer => snapshot.peer.clone().unwrap_or(Json::Null),
-                    Metric::Authorized => json!(snapshot.authorized),
+                    Metric::Authorized => json!({
+                        "authorized": snapshot.authorized,
+                        "authorizationError": snapshot.authorization_error.clone(),
+                    }),
                 };
                 ctx.json_parse(value.to_string())
             })?,
@@ -1811,7 +1854,10 @@ pub(super) fn install<'js>(
     }
     host.set(
         "tlsRootCertificates",
-        Function::new(ctx.clone(), Vec::<String>::new)?,
+        Function::new(
+            ctx.clone(),
+            vaeljs_node_core::net::tls_root_certificates_pem,
+        )?,
     )?;
     let gate = reactor.clone();
     host.set(
@@ -1952,6 +1998,72 @@ mod tests {
             assert_eq!(ctx.globals().get::<_, String>("code").unwrap(), "EACCES");
             assert!(reactor.borrow().net.is_none());
         });
+    }
+
+    #[test]
+    fn descriptor_exhaustion_maps_to_emfile_and_enfile() {
+        #[cfg(unix)]
+        {
+            assert_eq!(NetError::io(io::Error::from_raw_os_error(24)).0, "EMFILE");
+            assert_eq!(NetError::io(io::Error::from_raw_os_error(23)).0, "ENFILE");
+        }
+        assert_eq!(NetError::io(io::Error::from_raw_os_error(0)).0, "EIO");
+    }
+
+    #[test]
+    fn accept_reports_capacity_and_recovers_after_slot_release() {
+        let tcp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let control = Control {
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            workers: Condvar::new(),
+            ids: Arc::new(AtomicU32::new(1)),
+            queue: Arc::new(CompletionQueue::new()),
+            cap: QUANTUM,
+        };
+        let listener_id = control.id().unwrap();
+        let mut listener = Listener {
+            tcp,
+            config: None,
+            accept: Some(1),
+            handshakes: Vec::new(),
+            ready: VecDeque::new(),
+        };
+        {
+            let mut state = control.lock();
+            for _ in 0..MAX_OPEN_SOCKETS {
+                let id = control.id().unwrap();
+                state.sockets.insert(
+                    id,
+                    Meta {
+                        kind: Kind::Tcp,
+                        slot: Slot::default(),
+                    },
+                );
+            }
+        }
+        let mut tables = Tables {
+            sockets: HashMap::new(),
+            listeners: HashMap::new(),
+            dns: HashMap::new(),
+            jobs: HashMap::new(),
+        };
+        let excess = TcpStream::connect(addr).unwrap();
+        let err = tables
+            .accept_tcp(&control, listener_id, &mut listener)
+            .expect_err("accept must report capacity");
+        assert_eq!(err.0, "EMFILE");
+        drop(excess);
+        control.lock().sockets.clear();
+        let peer = TcpStream::connect(addr).unwrap();
+        let sid = tables
+            .accept_tcp(&control, listener_id, &mut listener)
+            .expect("accept recovers")
+            .expect("accepted socket id");
+        assert!(control.lock().sockets.contains_key(&sid));
+        drop(peer);
     }
 
     // Internal lifecycle invariant: external loopback tests can see that a
@@ -2112,6 +2224,7 @@ pub(crate) mod http2_bridge {
         let socket = Socket {
             tcp,
             tls: Some(conn),
+            auth_outcome: None,
             _tls_bytes: Some(tls_bytes),
             _tls_config_bytes: Some(config_bytes),
             read: None,

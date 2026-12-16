@@ -32,6 +32,7 @@ brotli.workspace = true
 zstd = { workspace = true }
 crc32fast.workspace = true
 flate2.workspace = true
+webpki-root-certs.workspace = true
 vaeljs-builtins = { workspace = true, features = ["web-intrinsics", "web-url"] }
 vaeljs-std = { workspace = true, features = ["crypto", "fs", "os"] }
 thiserror.workspace = true
@@ -54,6 +55,10 @@ sha2 = { workspace = true, features = ["oid"] }
 signature = "=3.0.0"
 aes = { version = "=0.9.4", features = ["zeroize"] }
 subtle = "=2.6.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# getrandom 0.4 requires the JS Web Crypto backend on wasm32-unknown-unknown.
+getrandom = { workspace = true, features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 socket2 = { version = "0.6.7", features = ["all"] }

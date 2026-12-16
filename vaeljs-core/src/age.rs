@@ -401,6 +401,19 @@ fn parse_recipient(text: &str) -> Result<AgeRecipient, AgeError> {
     if !is_supported_kind(recipient.kind()) {
         return Err(AgeError::new(AgeErrorCode::Unsupported));
     }
+    if recipient.kind() == "mlkem768x25519" {
+        let bytes = recipient
+            .hybrid_public_key_bytes()
+            .map_err(|_| AgeError::new(AgeErrorCode::Recipient))?;
+        if bytes.len() != 1216 {
+            return Err(AgeError::new(AgeErrorCode::Recipient));
+        }
+        let mut share = [0u8; 32];
+        share.copy_from_slice(&bytes[1184..1216]);
+        if is_low_order_x25519_share(&share) {
+            return Err(AgeError::new(AgeErrorCode::Recipient));
+        }
+    }
     Ok(recipient)
 }
 
@@ -1556,6 +1569,25 @@ mod tests {
         assert_eq!(
             map_encrypt_error(AgeCrateError::Crypto("ChaCha20-Poly1305 encryption")).code(),
             AgeErrorCode::Internal
+        );
+    }
+
+    #[test]
+    fn low_order_hybrid_recipient_is_rejected() {
+        let hybrid = AgeKey::generate_hybrid().unwrap();
+        let recipient = AgeRecipient::from_public_key(&hybrid.public_key).unwrap();
+        let mut bytes = recipient.hybrid_public_key_bytes().unwrap();
+        assert_eq!(bytes.len(), 1216);
+        bytes[1184..1216].fill(0);
+        let crafted = AgeRecipient::from_hybrid_public_key_bytes(&bytes)
+            .unwrap()
+            .to_public_key()
+            .unwrap();
+        assert_eq!(
+            encrypt(&crafted, b"x".to_vec(), default_limits())
+                .unwrap_err()
+                .code(),
+            AgeErrorCode::Recipient
         );
     }
 

@@ -197,8 +197,10 @@ vael-win32 = ["vael-win32-pe", "dep:vaeljs-std", "vaeljs-std/win32", "dep:zeroiz
 # `node:timers/promises`, async `node:zlib`, async `node:crypto`,
 # `node:child_process.execFile`, `node:readline`, `node:readline/promises`, and
 # `node:async_hooks`, and native TCP, TLS, DNS, HTTP and HTTPS.
+# `node:net`/`node:http`(S) deadlines require the timer reactor, so the
+# feature always pulls it in rather than exposing silently inert timeouts.
 # Enables `vaeljs-node-core` (`--no-default-features` keeps it out).
-node-compat = ["dep:vaeljs-node-core", "dep:rustls", "dep:webpki-roots", "dep:serde_json", "dep:vaeljs-std", "vaeljs-std/crypto", "dep:zeroize"]
+node-compat = ["timers", "dep:vaeljs-node-core", "dep:rustls", "dep:webpki-roots", "dep:serde_json", "dep:vaeljs-std", "vaeljs-std/crypto", "dep:zeroize"]
 # Transport-only Phase 1 `node:quic` on the shared sans-I/O engine, driven by
 # `HostReactor` + non-blocking `std::net::UdpSocket` with zero Tokio. Native
 # default; `wasm32` and `--no-default-features` omit `quinn-proto`.
@@ -366,6 +368,10 @@ required-features = ["node-compat"]
 
 [[test]]
 name = "node_lite_net"
+required-features = ["node-compat", "timers"]
+
+[[test]]
+name = "node_net_tls_dns"
 required-features = ["node-compat", "timers"]
 
 [[test]]

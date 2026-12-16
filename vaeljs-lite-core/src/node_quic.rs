@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use rquickjs::{Ctx, Function, Object, Promise, Result, String as JsString, TypedArray};
 use vaeljs_node_core::quic::{
-    Engine, Options, QuicError, ReadResult, client_config as quic_client_config,
-    server_config as quic_server_config,
+    Engine, EngineEvent, MAX_DATAGRAM_RECEIVE_BUFFER, Options, QuicError, ReadResult,
+    client_config as quic_client_config, server_config as quic_server_config,
 };
 
 use crate::native::{make_coded_error, new_null_proto_object, with_uint8_array_bytes_non_shared};
@@ -300,11 +300,17 @@ enum ReadOutcome {
     Error(QuicError),
 }
 
+struct PendingEvent {
+    json: String,
+    datagram: Option<(u32, usize)>,
+}
+
 struct Driver {
     control: Arc<Control>,
     engine: Engine,
     endpoints: HashMap<u32, EndpointHandle>,
-    pending_events: HashMap<u32, VecDeque<String>>,
+    pending_events: HashMap<u32, VecDeque<PendingEvent>>,
+    pending_datagram_bytes: HashMap<(u32, u32), usize>,
     event_waiters: HashMap<u32, VecDeque<OpId>>,
     read_waiters: HashMap<(u32, u64), VecDeque<(OpId, usize)>>,
 }
@@ -316,6 +322,7 @@ impl Driver {
             engine: Engine::new(),
             endpoints: HashMap::new(),
             pending_events: HashMap::new(),
+            pending_datagram_bytes: HashMap::new(),
             event_waiters: HashMap::new(),
             read_waiters: HashMap::new(),
         };
@@ -507,7 +514,9 @@ impl Driver {
                 code,
                 reason,
             } => {
-                match self.engine.close_session(session, code, &reason, now) {
+                let result = self.engine.close_session(session, code, &reason, now);
+                self.release_session_datagrams(session);
+                match result {
                     Ok(()) => finish_json(&queue, op, "null".to_owned()),
                     Err(error) => finish_quic_error(&queue, op, error),
                 }
@@ -516,6 +525,7 @@ impl Driver {
             Cmd::SessionDestroy { session } => {
                 let endpoint = self.engine.endpoint_for_session(session);
                 self.engine.destroy_session(session);
+                self.release_session_datagrams(session);
                 self.fail_session_waiters(session);
                 if let Some(endpoint) = endpoint {
                     self.control.notify();
@@ -524,6 +534,7 @@ impl Driver {
                         format!(
                             "{{\"type\":\"close\",\"endpoint\":{endpoint},\"session\":{session},\"code\":\"ERR_QUIC_LOCAL_CLOSE\",\"message\":\"session destroyed\",\"errorCode\":0,\"remote\":false}}"
                         ),
+                        None,
                     );
                 }
             }
@@ -756,12 +767,20 @@ impl Driver {
             }
             if self.read_waiters.get(&key).is_none_or(VecDeque::is_empty) {
                 self.read_waiters.remove(&key);
+                self.engine.clear_pending_read(key.0, key.1);
             }
         }
     }
 
     fn pump_endpoint(&mut self, endpoint: u32) {
         let now = Instant::now();
+        self.engine.clear_session_datagram_holds(endpoint);
+        for ((queued_endpoint, session), bytes) in &self.pending_datagram_bytes {
+            if *queued_endpoint == endpoint && *bytes > 0 {
+                self.engine
+                    .set_session_datagram_hold(endpoint, *session, *bytes);
+            }
+        }
         let datagrams: Vec<(Vec<u8>, SocketAddr)> = {
             let mut state = self.control.lock();
             state
@@ -789,7 +808,29 @@ impl Driver {
         self.dispatch_events(endpoint);
     }
 
+    fn apply_closed_sessions(&mut self, endpoint: u32) -> Vec<u32> {
+        let closed = self.engine.drain_closed_sessions(endpoint);
+        for session in &closed {
+            self.engine.set_session_datagram_hold(endpoint, *session, 0);
+            self.release_session_datagrams(*session);
+        }
+        closed
+    }
+
+    fn sync_pending_read(&mut self, session: u32, stream: u64) {
+        let waiting = self
+            .read_waiters
+            .get(&(session, stream))
+            .is_some_and(|waiters| !waiters.is_empty());
+        if waiting {
+            self.engine.note_pending_read(session, stream);
+        } else {
+            self.engine.clear_pending_read(session, stream);
+        }
+    }
+
     fn dispatch_events(&mut self, endpoint: u32) {
+        self.apply_closed_sessions(endpoint);
         loop {
             let queue_full = self
                 .pending_events
@@ -807,7 +848,6 @@ impl Driver {
             let Some(event) = self.engine.take_event(endpoint) else {
                 break;
             };
-            let json = event.to_json();
             let (session, stream) = event_target(&event);
             // Only receive-side progress may be consumed by a parked read.
             // `Finished` and `Stopped` always reach JS so `finish`/`error`
@@ -825,10 +865,12 @@ impl Driver {
                     match self.read_once(session, stream, max) {
                         ReadOutcome::Data(result) => {
                             finish_json(self.queue(), op, result);
+                            self.sync_pending_read(session, stream);
                             continue;
                         }
                         ReadOutcome::Error(error) => {
                             finish_quic_error(self.queue(), op, error);
+                            self.sync_pending_read(session, stream);
                             continue;
                         }
                         ReadOutcome::Blocked => {
@@ -838,25 +880,112 @@ impl Driver {
                                 .push_front((op, max));
                         }
                     }
+                    self.sync_pending_read(session, stream);
                 }
             }
-            self.deliver_or_store(endpoint, json);
+            self.store_event(endpoint, event);
         }
     }
 
-    fn deliver_or_store(&mut self, endpoint: u32, json: String) {
+    /// Buffers one engine event into the adapter queue, applying the shared
+    /// datagram cap and purging adapter datagrams on peer close.
+    #[cfg(test)]
+    fn buffer_stored_event(&mut self, endpoint: u32) -> bool {
+        self.apply_closed_sessions(endpoint);
+        let Some(event) = self.engine.take_event(endpoint) else {
+            return false;
+        };
+        self.store_event(endpoint, event);
+        true
+    }
+
+    fn store_event(&mut self, endpoint: u32, event: EngineEvent) {
+        if let EngineEvent::ConnectionLost { session, .. } = &event {
+            self.release_session_datagrams(*session);
+        }
+        let datagram = match &event {
+            EngineEvent::Datagram { session, data, .. } => Some((*session, data.len())),
+            _ => None,
+        };
+        let json = event.to_json();
+        self.deliver_or_store(endpoint, json, datagram);
+    }
+
+    #[cfg(test)]
+    fn combined_datagram_bytes(&self, endpoint: u32, session: u32) -> usize {
+        self.pending_datagram_bytes
+            .get(&(endpoint, session))
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(self.engine.session_queued_datagram_bytes(endpoint, session))
+    }
+
+    fn deliver_or_store(&mut self, endpoint: u32, json: String, datagram: Option<(u32, usize)>) {
         if let Some(waiters) = self.event_waiters.get_mut(&endpoint)
             && let Some(op) = waiters.pop_front()
         {
             finish_json(self.queue(), op, json);
             return;
         }
-        let queue = self.pending_events.entry(endpoint).or_default();
-        // `dispatch_events` stops before this cap, so this branch should be
-        // unreachable; never silently drop if it is.
-        if queue.len() < MAX_PENDING_EVENTS {
-            queue.push_back(json);
+        if self
+            .pending_events
+            .get(&endpoint)
+            .is_some_and(|queue| queue.len() >= MAX_PENDING_EVENTS)
+        {
+            // `dispatch_events` stops before this cap; never silently overwrite.
+            return;
         }
+        if let Some((session, len)) = datagram {
+            let adapter_used = self
+                .pending_datagram_bytes
+                .get(&(endpoint, session))
+                .copied()
+                .unwrap_or(0);
+            let engine_used = self.engine.session_queued_datagram_bytes(endpoint, session);
+            if adapter_used.saturating_add(engine_used).saturating_add(len)
+                > MAX_DATAGRAM_RECEIVE_BUFFER
+            {
+                // Drop an undelivered unreliable datagram. `take_event` already
+                // released the engine charge; do not queue a second copy.
+                return;
+            }
+            self.pending_datagram_bytes
+                .insert((endpoint, session), adapter_used.saturating_add(len));
+        }
+        let queue = self.pending_events.entry(endpoint).or_default();
+        queue.push_back(PendingEvent { json, datagram });
+    }
+
+    fn pop_pending_event(&mut self, endpoint: u32) -> Option<PendingEvent> {
+        self.apply_closed_sessions(endpoint);
+        let event = self
+            .pending_events
+            .get_mut(&endpoint)
+            .and_then(VecDeque::pop_front)?;
+        if let Some((session, len)) = event.datagram {
+            let key = (endpoint, session);
+            let remove = if let Some(total) = self.pending_datagram_bytes.get_mut(&key) {
+                *total = total.saturating_sub(len);
+                *total == 0
+            } else {
+                false
+            };
+            if remove {
+                self.pending_datagram_bytes.remove(&key);
+            }
+        }
+        Some(event)
+    }
+
+    fn release_session_datagrams(&mut self, session: u32) {
+        for queue in self.pending_events.values_mut() {
+            queue.retain(|event| {
+                !matches!(event.datagram, Some((queued_session, _)) if queued_session == session)
+            });
+        }
+        self.pending_events.retain(|_, queue| !queue.is_empty());
+        self.pending_datagram_bytes
+            .retain(|(_, queued_session), _| *queued_session != session);
     }
 
     fn park_event(&mut self, op: OpId, endpoint: u32) {
@@ -865,17 +994,8 @@ impl Driver {
             return;
         }
         self.pump_endpoint(endpoint);
-        if let Some(queue) = self.pending_events.get_mut(&endpoint)
-            && let Some(json) = queue.pop_front()
-        {
-            finish_json(self.queue(), op, json);
-            return;
-        }
-        if let Some(queue) = self.pending_events.get_mut(&endpoint)
-            && !queue.is_empty()
-        {
-            let json = queue.pop_front().unwrap_or_default();
-            finish_json(self.queue(), op, json);
+        if let Some(event) = self.pop_pending_event(endpoint) {
+            finish_json(self.queue(), op, event.json);
             return;
         }
         self.event_waiters
@@ -888,11 +1008,13 @@ impl Driver {
         match self.read_once(session, stream, max) {
             ReadOutcome::Data(json) => finish_json(self.queue(), op, json),
             ReadOutcome::Error(error) => finish_quic_error(self.queue(), op, error),
-            ReadOutcome::Blocked => self
-                .read_waiters
-                .entry((session, stream))
-                .or_default()
-                .push_back((op, max)),
+            ReadOutcome::Blocked => {
+                self.read_waiters
+                    .entry((session, stream))
+                    .or_default()
+                    .push_back((op, max));
+                self.engine.note_pending_read(session, stream);
+            }
         }
     }
 
@@ -930,6 +1052,7 @@ impl Driver {
                         "QUIC session is closed".to_owned(),
                     );
                 }
+                self.engine.abandon_pending_read(key.0, key.1);
             }
         }
     }
@@ -941,10 +1064,16 @@ impl Driver {
             }
         }
         self.pending_events.remove(&endpoint);
+        self.pending_datagram_bytes
+            .retain(|(queued_endpoint, _), _| *queued_endpoint != endpoint);
     }
 
     fn shutdown(&mut self) {
         self.endpoints.clear();
+        self.pending_events.clear();
+        self.pending_datagram_bytes.clear();
+        self.event_waiters.clear();
+        self.read_waiters.clear();
     }
 }
 
@@ -1460,4 +1589,445 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
         let _ = r.set_op_unref(op_id as OpId, !refed);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaeljs_node_core::buffer::{Encoding, encode};
+    use vaeljs_node_core::quic::{
+        DEFAULT_HANDSHAKE_TIMEOUT, Engine, EngineEvent, Options,
+        client_config as quic_client_config, server_config as quic_server_config,
+    };
+
+    fn driver() -> (Driver, u32) {
+        let control = Arc::new(Control {
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            queue: Arc::new(CompletionQueue::new()),
+        });
+        let mut driver = Driver {
+            control,
+            engine: Engine::new(),
+            endpoints: HashMap::new(),
+            pending_events: HashMap::new(),
+            pending_datagram_bytes: HashMap::new(),
+            event_waiters: HashMap::new(),
+            read_waiters: HashMap::new(),
+        };
+        let endpoint = driver.engine.add_endpoint(None).expect("endpoint");
+        (driver, endpoint)
+    }
+
+    fn live_session(engine: &mut Engine, endpoint: u32) -> u32 {
+        let options = Options::parse(r#"{"rejectUnauthorized":false,"servername":"localhost"}"#)
+            .expect("options");
+        let (client, servername) = quic_client_config(&options).expect("client");
+        engine
+            .connect(
+                endpoint,
+                "127.0.0.1:9".parse().expect("address"),
+                client,
+                &servername,
+                Instant::now(),
+            )
+            .expect("live session")
+    }
+
+    fn fill_exact_datagram_cap(engine: &mut Engine, endpoint: u32, session: u32) {
+        let payload = vec![0x5au8; 1024];
+        for index in 0..64 {
+            assert!(
+                engine.testing_enqueue_datagram(endpoint, session, payload.clone()),
+                "datagram {index} must be accepted"
+            );
+        }
+        assert_eq!(
+            engine.session_queued_datagram_bytes(endpoint, session),
+            MAX_DATAGRAM_RECEIVE_BUFFER
+        );
+        assert!(
+            !engine.testing_enqueue_datagram(endpoint, session, payload),
+            "65th 1024B datagram must be dropped at the 64 KiB boundary"
+        );
+    }
+
+    fn pad_fifo(driver: &mut Driver, endpoint: u32) {
+        let queue = driver.pending_events.entry(endpoint).or_default();
+        while queue.len() < MAX_PENDING_EVENTS {
+            queue.push_back(PendingEvent {
+                json: "{\"type\":\"pad\"}".to_owned(),
+                datagram: None,
+            });
+        }
+        assert_eq!(queue.len(), MAX_PENDING_EVENTS);
+    }
+
+    #[test]
+    fn datagram_boundary_dequeue_and_full_fifo_close_purge() {
+        let (mut driver, endpoint) = driver();
+        let session = live_session(&mut driver.engine, endpoint);
+        fill_exact_datagram_cap(&mut driver.engine, endpoint, session);
+
+        let dequeued = driver.engine.take_event(endpoint).expect("queued datagram");
+        assert!(matches!(dequeued, EngineEvent::Datagram { data, .. } if data.len() == 1024));
+        assert_eq!(
+            driver
+                .engine
+                .session_queued_datagram_bytes(endpoint, session),
+            MAX_DATAGRAM_RECEIVE_BUFFER - 1024
+        );
+        assert!(
+            driver
+                .engine
+                .testing_enqueue_datagram(endpoint, session, vec![0x5a; 1024]),
+            "dequeue must free room for another 1024B datagram"
+        );
+        assert_eq!(
+            driver
+                .engine
+                .session_queued_datagram_bytes(endpoint, session),
+            MAX_DATAGRAM_RECEIVE_BUFFER
+        );
+
+        let mut moved = 0;
+        while driver.buffer_stored_event(endpoint) {
+            moved += 1;
+        }
+        assert_eq!(moved, 64);
+        assert_eq!(
+            driver
+                .pending_datagram_bytes
+                .get(&(endpoint, session))
+                .copied(),
+            Some(MAX_DATAGRAM_RECEIVE_BUFFER)
+        );
+        driver
+            .engine
+            .set_session_datagram_hold(endpoint, session, MAX_DATAGRAM_RECEIVE_BUFFER);
+        assert!(
+            !driver
+                .engine
+                .testing_enqueue_datagram(endpoint, session, vec![0x5a; 1024]),
+            "adapter hold must keep the combined cap closed"
+        );
+        let popped = driver
+            .pop_pending_event(endpoint)
+            .expect("adapter datagram");
+        assert_eq!(popped.datagram, Some((session, 1024)));
+        driver.engine.set_session_datagram_hold(
+            endpoint,
+            session,
+            driver
+                .pending_datagram_bytes
+                .get(&(endpoint, session))
+                .copied()
+                .unwrap_or(0),
+        );
+        assert!(
+            driver
+                .engine
+                .testing_enqueue_datagram(endpoint, session, vec![0x11; 1024]),
+            "adapter dequeue must accept the next 1024B datagram"
+        );
+
+        driver.pending_events.clear();
+        driver.pending_datagram_bytes.clear();
+        driver.engine.clear_session_datagram_holds(endpoint);
+        while driver.engine.take_event(endpoint).is_some() {}
+        assert!(
+            driver
+                .engine
+                .testing_enqueue_datagram(endpoint, session, vec![0xab; 1024])
+        );
+        assert!(driver.buffer_stored_event(endpoint));
+        pad_fifo(&mut driver, endpoint);
+        assert!(
+            driver
+                .engine
+                .testing_push_connection_lost(endpoint, session)
+        );
+        driver.dispatch_events(endpoint);
+        assert_eq!(driver.combined_datagram_bytes(endpoint, session), 0);
+        assert!(
+            driver
+                .pending_events
+                .get(&endpoint)
+                .is_none_or(|queue| { queue.iter().all(|event| event.datagram.is_none()) }),
+            "transfer must not leave a datagram from the closed session"
+        );
+        while let Some(event) = driver.pop_pending_event(endpoint) {
+            assert!(
+                event.datagram.is_none(),
+                "pop must not deliver a stale datagram"
+            );
+        }
+        assert_eq!(driver.combined_datagram_bytes(endpoint, session), 0);
+
+        let session = live_session(&mut driver.engine, endpoint);
+        assert!(
+            driver
+                .engine
+                .testing_enqueue_datagram(endpoint, session, vec![0xcd; 1024])
+        );
+        assert!(driver.buffer_stored_event(endpoint));
+        pad_fifo(&mut driver, endpoint);
+        assert!(
+            driver
+                .engine
+                .testing_push_connection_lost(endpoint, session)
+        );
+        let first = driver.pop_pending_event(endpoint).expect("pad remains");
+        assert!(
+            first.datagram.is_none(),
+            "a full FIFO must not deliver a datagram ahead of peer close"
+        );
+        assert_eq!(driver.combined_datagram_bytes(endpoint, session), 0);
+
+        let session = live_session(&mut driver.engine, endpoint);
+        assert!(
+            driver
+                .engine
+                .testing_enqueue_datagram(endpoint, session, vec![0xef; 1024])
+        );
+        assert!(driver.buffer_stored_event(endpoint));
+        driver
+            .engine
+            .close_session(session, 1, "local", Instant::now())
+            .expect("close_session on a live session");
+        let _ = driver.pop_pending_event(endpoint);
+        assert_eq!(driver.combined_datagram_bytes(endpoint, session), 0);
+        assert!(
+            !driver
+                .pending_datagram_bytes
+                .contains_key(&(endpoint, session))
+        );
+    }
+
+    struct LinkedPair {
+        driver: Driver,
+        peer: Engine,
+        endpoint: u32,
+        peer_ep: u32,
+        session: u32,
+        peer_session: u32,
+        now: Instant,
+    }
+
+    fn fixture_b64(name: &str) -> String {
+        let bytes = match name {
+            "cert" => include_bytes!("../../tests/js/shared/fixtures/quic/server.pem").as_slice(),
+            "key" => include_bytes!("../../tests/js/shared/fixtures/quic/server.key").as_slice(),
+            "ca" => include_bytes!("../../tests/js/shared/fixtures/quic/ca.pem").as_slice(),
+            _ => unreachable!(),
+        };
+        encode(bytes, Encoding::Base64)
+    }
+
+    fn linked_pair() -> LinkedPair {
+        let (mut driver, endpoint) = driver();
+        let server = quic_server_config(
+            &Options::parse(&format!(
+                r#"{{"alpn":"vael-quic-test","certs":["{}"],"keys":["{}"]}}"#,
+                fixture_b64("cert"),
+                fixture_b64("key")
+            ))
+            .expect("server options"),
+        )
+        .expect("server config");
+        let mut peer = Engine::new();
+        let peer_ep = peer.add_endpoint(Some(server)).expect("server endpoint");
+        let (client, servername) = quic_client_config(
+            &Options::parse(&format!(
+                r#"{{"alpn":"vael-quic-test","ca":["{}"],"servername":"localhost","rejectUnauthorized":true}}"#,
+                fixture_b64("ca")
+            ))
+            .expect("client options"),
+        )
+        .expect("client config");
+        let now = Instant::now();
+        let session = driver
+            .engine
+            .connect(
+                endpoint,
+                "127.0.0.1:4433".parse().expect("server addr"),
+                client,
+                &servername,
+                now,
+            )
+            .expect("connect");
+        driver
+            .engine
+            .arm_handshake_timeout(session, DEFAULT_HANDSHAKE_TIMEOUT, now);
+        LinkedPair {
+            driver,
+            peer,
+            endpoint,
+            peer_ep,
+            session,
+            peer_session: 0,
+            now,
+        }
+    }
+
+    fn exchange_pair(pair: &mut LinkedPair) {
+        let client_out = pair
+            .driver
+            .engine
+            .poll(pair.endpoint, pair.now)
+            .expect("client poll");
+        pair.driver
+            .engine
+            .note_transmits(pair.endpoint, &client_out);
+        for transmit in client_out {
+            let replies = pair
+                .peer
+                .handle_datagram(
+                    pair.peer_ep,
+                    transmit.data,
+                    "127.0.0.1:50000".parse().expect("client addr"),
+                    pair.now,
+                )
+                .expect("server receive");
+            for reply in replies {
+                pair.driver
+                    .engine
+                    .handle_datagram(
+                        pair.endpoint,
+                        reply.data,
+                        "127.0.0.1:4433".parse().expect("server addr"),
+                        pair.now,
+                    )
+                    .expect("client receive reply");
+            }
+        }
+        let server_out = pair.peer.poll(pair.peer_ep, pair.now).expect("server poll");
+        pair.peer.note_transmits(pair.peer_ep, &server_out);
+        for transmit in server_out {
+            let replies = pair
+                .driver
+                .engine
+                .handle_datagram(
+                    pair.endpoint,
+                    transmit.data,
+                    "127.0.0.1:4433".parse().expect("server addr"),
+                    pair.now,
+                )
+                .expect("client receive");
+            for reply in replies {
+                pair.peer
+                    .handle_datagram(
+                        pair.peer_ep,
+                        reply.data,
+                        "127.0.0.1:50000".parse().expect("client addr"),
+                        pair.now,
+                    )
+                    .expect("server receive reply");
+            }
+        }
+    }
+
+    #[test]
+    fn peer_close_purges_when_both_fifos_are_full() {
+        let mut pair = linked_pair();
+        let started = pair.now;
+        let mut client_up = false;
+        let mut server_up = false;
+        while pair.now.duration_since(started) < Duration::from_secs(5) {
+            exchange_pair(&mut pair);
+            pair.now += Duration::from_millis(1);
+            while let Some(event) = pair.driver.engine.take_event(pair.endpoint) {
+                if matches!(event, EngineEvent::Connected { .. }) {
+                    client_up = true;
+                }
+            }
+            while let Some(event) = pair.peer.take_event(pair.peer_ep) {
+                if let EngineEvent::IncomingSession { session, .. } = &event {
+                    pair.peer_session = *session;
+                    pair.peer
+                        .arm_handshake_timeout(*session, DEFAULT_HANDSHAKE_TIMEOUT, pair.now);
+                }
+                if matches!(event, EngineEvent::Connected { .. }) {
+                    server_up = true;
+                }
+            }
+            if client_up && server_up && pair.peer_session != 0 {
+                break;
+            }
+        }
+        assert!(client_up && server_up, "handshake did not complete");
+        let endpoint = pair.endpoint;
+        let session = pair.session;
+        while pair.driver.engine.take_event(endpoint).is_some() {}
+        assert!(
+            pair.driver
+                .engine
+                .testing_enqueue_datagram(endpoint, session, vec![0xab; 32])
+        );
+        assert!(pair.driver.buffer_stored_event(endpoint));
+        pad_fifo(&mut pair.driver, endpoint);
+        assert_eq!(
+            pair.driver
+                .pending_events
+                .get(&endpoint)
+                .map(VecDeque::len)
+                .unwrap_or(0),
+            MAX_PENDING_EVENTS
+        );
+        assert_eq!(
+            pair.driver
+                .engine
+                .testing_fill_event_queue(endpoint, vaeljs_node_core::quic::MAX_PENDING_EVENTS),
+            vaeljs_node_core::quic::MAX_PENDING_EVENTS
+        );
+        assert!(
+            pair.driver
+                .engine
+                .testing_enqueue_datagram(endpoint, session, vec![0xcd; 8])
+        );
+        assert_eq!(
+            pair.driver.engine.testing_pending_event_count(endpoint),
+            vaeljs_node_core::quic::MAX_PENDING_EVENTS + 1
+        );
+        assert_eq!(pair.driver.combined_datagram_bytes(endpoint, session), 40);
+
+        pair.peer
+            .close_session(pair.peer_session, 9, "peer", pair.now)
+            .expect("peer close_session");
+        let started = pair.now;
+        loop {
+            exchange_pair(&mut pair);
+            pair.now += Duration::from_millis(1);
+            if pair
+                .driver
+                .engine
+                .session_queued_datagram_bytes(endpoint, session)
+                == 0
+            {
+                break;
+            }
+            assert!(
+                pair.now.duration_since(started) < Duration::from_secs(2),
+                "real peer close was not applied while both FIFOs were full"
+            );
+        }
+        assert_eq!(
+            pair.driver.engine.testing_pending_event_count(endpoint),
+            vaeljs_node_core::quic::MAX_PENDING_EVENTS,
+            "engine FIFO must stay full so ConnectionLost cannot be queued"
+        );
+        let closed = pair.driver.apply_closed_sessions(endpoint);
+        assert!(
+            closed.contains(&session),
+            "drain_closed_sessions must report {session} while both FIFOs are full, got {closed:?}"
+        );
+        assert_eq!(pair.driver.combined_datagram_bytes(endpoint, session), 0);
+        while let Some(event) = pair.driver.pop_pending_event(endpoint) {
+            assert!(
+                event.datagram.is_none(),
+                "a full adapter FIFO must not deliver a stale datagram"
+            );
+        }
+        assert_eq!(pair.driver.combined_datagram_bytes(endpoint, session), 0);
+    }
 }

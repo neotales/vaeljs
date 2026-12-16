@@ -6,6 +6,15 @@
     if (typeof host.netTcpConnect === "function") {
         let defaultAutoSelectFamily = true;
         let defaultAutoSelectFamilyAttemptTimeout = 250;
+        // Socket IDs stay below 0x80000000; pending-dial cancel tokens use the
+        // disjoint high-bit namespace so the two can never collide.
+        const CONNECT_TOKEN_MIN = 0x80000000;
+        const CONNECT_TOKEN_MAX = 0xffffffff;
+        let nextConnectToken = CONNECT_TOKEN_MIN;
+        // Native TCP/TLS/HTTP(S) servers cap concurrent connections by default.
+        // Configure per server with `createServer({ maxConnections })` or
+        // `listen({ maxConnections })`.
+        const DEFAULT_MAX_SERVER_CONNECTIONS = 512;
 
         function isIPFn(input) {
             if (typeof input !== "string") return 0;
@@ -264,6 +273,7 @@
                 this._readingLoopActive = false;
                 this._readingPaused = false;
                 this._connectWaiters = [];
+                this._connectToken = null;
                 this._noDelay = ownOpt(opts, "noDelay");
                 this._keepAlive = Boolean(ownOpt(opts, "keepAlive"));
                 this._keepAliveInitialDelay = Number(ownOpt(opts, "keepAliveInitialDelay") || 0);
@@ -315,8 +325,15 @@
                 if (cb) this.once("connect", bindAsyncContinuation(cb));
                 this.connecting = true;
                 this.pending = false;
+                const token = nextConnectToken;
+                nextConnectToken = token >= CONNECT_TOKEN_MAX ? CONNECT_TOKEN_MIN : token + 1;
+                if (token < CONNECT_TOKEN_MIN) {
+                    throw makeNodeError(makeError, "ERR_INVALID_STATE", "Invalid pending connect token");
+                }
+                this._connectToken = token;
 
                 const onConnected = (socketId) => {
+                    this._connectToken = null;
                     if (this.destroyed) {
                         host.netSocketDestroy(socketId);
                         return;
@@ -341,7 +358,9 @@
                 };
 
                 const onFailed = (err) => {
+                    this._connectToken = null;
                     this.connecting = false;
+                    if (this.destroyed) return;
                     const waiters = this._connectWaiters.splice(0);
                     for (let i = 0; i < waiters.length; i++) {
                         waiters[i](err);
@@ -354,6 +373,7 @@
                 } else {
                     const port = Number(options.port);
                     if (!numberIsInteger(port) || port < 1 || port > 65535) {
+                        this._connectToken = null;
                         throw makeNodeError(makeRangeError, "ERR_SOCKET_BAD_PORT", "Port should be > 0 and < 65536");
                     }
                     const hostName = options.host !== undefined ? String(options.host) : "localhost";
@@ -364,6 +384,7 @@
                         autoSelectFamily: options.autoSelectFamily ?? defaultAutoSelectFamily,
                         autoSelectFamilyAttemptTimeout:
                             options.autoSelectFamilyAttemptTimeout ?? defaultAutoSelectFamilyAttemptTimeout,
+                        cancelToken: token,
                     };
                     host.netTcpConnect(hostName, port, connectOpts).then(bindAsyncContinuation(onConnected), bindAsyncContinuation(onFailed));
                 }
@@ -473,7 +494,16 @@
             _destroy(err, callback) {
                 this._clearSocketTimeout();
                 const id = this._socketId;
+                const token = this._connectToken;
                 this._socketId = null;
+                this._connectToken = null;
+                if (this.connecting && token !== null) {
+                    try {
+                        host.netSocketDestroy(token);
+                    } catch {
+                        // Ignore cancellation errors on destroy.
+                    }
+                }
                 this.connecting = false;
                 if (id !== null) {
                     try {
@@ -481,6 +511,11 @@
                     } catch {
                         // Ignore cleanup errors on destroy.
                     }
+                }
+                const waiters = this._connectWaiters.splice(0);
+                const destroyErr = err ?? makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Socket was destroyed");
+                for (let i = 0; i < waiters.length; i++) {
+                    waiters[i](destroyErr);
                 }
                 callback(err);
             }
@@ -617,7 +652,10 @@
                 this._closing = false;
                 this._listenToken = {};
                 this._connections = new Set();
-                this.maxConnections = undefined;
+                const maxConnections = ownOpt(opts, "maxConnections");
+                this.maxConnections = maxConnections === undefined || maxConnections === null
+                    ? DEFAULT_MAX_SERVER_CONNECTIONS
+                    : Number(maxConnections);
             }
 
             get listening() {
@@ -625,6 +663,12 @@
             }
 
             listen(portOrOpts, hostOrCb, backlogOrCb, maybeCb) {
+                if (portOrOpts && typeof portOrOpts === "object") {
+                    const maxConnections = ownOpt(portOrOpts, "maxConnections");
+                    if (maxConnections !== undefined && maxConnections !== null) {
+                        this.maxConnections = Number(maxConnections);
+                    }
+                }
                 const parsed = normalizeServerListenArgs(portOrOpts, hostOrCb, backlogOrCb, maybeCb);
                 if (parsed.cb) this.once("listening", parsed.cb);
                 this._closing = false;
@@ -671,7 +715,8 @@
                             this._maybeEmitClose(listenToken);
                             return;
                         }
-                        if (this.maxConnections !== undefined && this._connections.size >= this.maxConnections) {
+                        if (this.maxConnections !== undefined && this.maxConnections !== null
+                            && this._connections.size >= this.maxConnections) {
                             host.netSocketDestroy(socketId);
                             this._acceptLoop(listenToken);
                             return;
@@ -704,6 +749,10 @@
                     }),
                     bindAsyncContinuation((err) => {
                         if (!this._closing && this._listenToken === listenToken) {
+                            if (err && (err.code === "EMFILE" || err.code === "ENFILE" || err.code === "ERR_NET_CAPACITY")) {
+                                this._acceptLoop(listenToken);
+                                return;
+                            }
                             this.emit("error", err);
                         }
                         this._maybeEmitClose(listenToken);

@@ -66,7 +66,15 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
   The engine adapters pass bytes rather than engine-specific key handles. Both
   runtimes dispatch asynchronous generation and asymmetric operations through
   bounded worker queues.
-* **`net`**: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and bounded RFC 1035 DNS wire-format query/response codecs.
+* **`net`**: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and bounded RFC 1035 DNS wire-format query/response codecs. Native TCP, TLS, HTTP, and HTTPS servers default to **512 concurrent connections** per server, configurable with `maxConnections` in `createServer`/`listen` options. Connections beyond the cap are accepted then immediately closed while the accept loop stays armed; descriptor exhaustion (`EMFILE`/`ENFILE`) is reported without permanently stopping the listener.
+
+  ```js
+  import http from "node:http";
+
+  const server = http.createServer({ maxConnections: 1024 }, (req, res) => {
+    res.end("ok");
+  });
+  ```
 * **`os` / `path` / `process` / `tty` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matches_glob`, `to_namespaced_path`), `exec_path`, env snapshot, `getBuiltinModule`, stdio, monotonic clock, `isatty`, hardened `file:` URL and IDNA handling (while `node:url`'s `URL` and `URLSearchParams` re-export the shared native Web platform constructors from `vaeljs-builtins`), and gzip/deflate/unzip/Brotli plus incremental streams and `crc32`.
 * **`worker_threads`**: Engine-neutral structured-clone wire codec IR (`WorkerValue` / `WorkerGraph`), bounded message queues, worker entry policy, and tree-wide `WorkerBudget` / `MAX_WORKER_DEPTH` slot guards.
 * **`NODE_COMPAT_FACTORY_SOURCE`**: Shared strict-ESM module factory embedded by both runtimes with zero `globalThis` leakage. Streaming `spawn` stdio, `process.env` snapshot forwarding, `process.getBuiltinModule`, `constants`, `v8`, and shared `worker_threads` live in this factory; the host adapters live in `vaeljs-core` and `vaeljs-lite-core`.
@@ -102,7 +110,18 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
 * `node:vm` supports main-realm `Script`, `runInThisContext` and `compileFunction` on both native engines. QuickJS also supports separate realms on the same heap; V8 rejects cross-realm operations with `ERR_NOT_IMPLEMENTED` rather than entering a context that lacks the embedder slots required by `deno_core`. See [VM capabilities and limits](../docs/node-vm.md).
 * `node:test` emits TAP when run as a script, or reports roots through `vael:test` under the CLI `test` subcommand. Suites register children synchronously, `.only` selects among siblings in the current batch, and concurrency applies to sibling subtests. Lite needs its `timers` feature for deadlines. Reporter transforms consume supplied test events; the runner does not collect coverage.
 * `node:sea` is prefix-only (`require("sea")`/`import "sea"` never resolves to it). Normal processes report `isSea() === false`; embedders inject a bounded read-only bundle with `RuntimeOptions::with_sea_assets` (`SeaAssets` caps keys at 512 bytes, assets at 1024, 128 MiB per asset, and 256 MiB total). Every read returns a fresh `ArrayBuffer`/`Blob` copy. `node:sea` is the only `node:*` module intended for `wasm32`.
-* `node:quic` (opt-in `node-quic` feature, native only) is a transport-only Phase 1 surface built on the shared sans-I/O `quinn-proto` engine in `src/quic.rs`: RFC 9000/9001/9221 bidi/uni streams, datagrams, ALPN, PEM `certs`/`keys`/`ca`, fail-closed verification, `reno`/`cubic`/`bbr`, bounded endpoints (16), sessions (64 per endpoint), streams (256 per session), and 16 MiB stream/datagram buffers. The engine contains zero Tokio, zero `quinn-udp`, and zero V8/QuickJS dependencies; engines supply UDP I/O and timers. It is absent on `wasm32`.
+* `node:quic` (opt-in `node-quic` feature, native only) is a transport-only Phase 1 surface built on the shared sans-I/O `quinn-proto` engine in `src/quic.rs`: RFC 9000/9001/9221 bidi/uni streams, datagrams, ALPN, PEM `certs`/`keys`/`ca`, fail-closed verification, `reno`/`cubic`/`bbr`, bounded endpoints (16), sessions (32 per endpoint), up to 256 tracked streams per session with 8 remote bidi + 8 remote uni + 8 local bidi concurrent receive-capable streams per session, and a 16 MiB application write backlog per stream plus a 16 MiB datagram send buffer. Each endpoint enforces a **64 MiB aggregate receive budget** over configured transport flow-control receive windows, per-session datagram receive buffers, and queued datagram events: 432 KiB connection flow-control window + 64 KiB per-session datagram receive buffer (also capping per-session queued datagram events) + 24 × 54 KiB per-stream receive windows per session across up to 32 sessions, plus 8 MiB queued datagram events in the event queue (excluding third-party allocator overhead and Quinn internal chunk metadata). The engine contains zero Tokio, zero `quinn-udp`, and zero V8/QuickJS dependencies; engines supply UDP I/O and timers. It is absent on `wasm32`.
+
+  ```rust,ignore
+  // Requires the `node-quic` crate feature.
+  use vaeljs_node_core::quic::{Engine, MAX_ENDPOINT_RECEIVE_BUFFER};
+
+  let mut engine = Engine::new();
+  let endpoint = engine.add_endpoint(None).expect("endpoint slot");
+  assert!(
+      engine.endpoint_receive_budget_used(endpoint) <= MAX_ENDPOINT_RECEIVE_BUFFER
+  );
+  ```
 * `node:ffi` is prefix-only and native-only (`vjs` and `vjs-lite`; excluded on `wasm32` and without the `node-ffi` Cargo feature). The JS facade lives here; the unsafe `libloading`/`libffi` backend lives in `vaeljs-ffi`. Open libraries, callbacks, and byte transfers are bounded; `0n` pointers fail with `ERR_FFI_INVALID_POINTER`; sandbox/policy denial is `ERR_ACCESS_DENIED`; and `getCurrentEventLoop()` throws `ERR_NOT_IMPLEMENTED` because VaelJS has no libuv loop.
 * `node:repl` is native-only and excluded on `wasm32` with `node:vm`. It shares the pure-JavaScript REPL implementation across V8 and QuickJS, using `vm.compileFunction` context extensions on V8 and a native `node:vm` realm on QuickJS for `useGlobal: false`.
 * `node:sqlite` is available on native V8 and QuickJS through the standalone `node-sqlite` default feature (zero Tokio/hyper, excluded on `wasm32`). Connections are limited to 32 per isolate and 256 live statements per connection; `iterate()` materializes at most 100,000 rows and the result also has a byte budget. Extension loading, ATTACH, and unsafe PRAGMAs are denied even when a user `setAuthorizer` callback returns `SQLITE_OK`. Scalar functions, aggregates, `serialize`/`deserialize`, `backup`, and `stat`/`resetStats` are implemented; SQLite session APIs throw `ERR_NOT_IMPLEMENTED` because the session extension is not compiled.

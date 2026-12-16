@@ -57,11 +57,14 @@ contains `"node:quic"` and never the bare `"quic"`.
 | Bound | Value |
 | --- | --- |
 | Endpoints per runtime | 16 |
-| Sessions per endpoint | 64 |
+| Sessions per endpoint | 32 |
 | Tracked streams per session | 256 |
+| Concurrent receive-capable streams per session | 8 remote bidi + 8 remote uni + 8 local bidi |
 | Pending events per endpoint | 1024 |
+| Aggregate receive budget per endpoint | 64 MiB (432 KiB connection flow-control window + 64 KiB per-session datagram receive buffer + 24 × 54 KiB per-stream receive windows per session, plus 8 MiB queued datagram events; excludes third-party allocator overhead and Quinn internal chunk metadata) |
 | Stream send backlog | 16 MiB |
-| Datagram send/receive buffers | 16 MiB |
+| Datagram send buffer | 16 MiB |
+| Datagram receive buffer | 64 KiB per session (transport receive buffer and queued datagram events) |
 | Handshake timeout | 10 s (configurable up to 300 s) |
 | Idle timeout | 30 s (configurable up to 24 h) |
 
