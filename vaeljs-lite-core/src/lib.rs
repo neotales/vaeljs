@@ -194,6 +194,19 @@ mod platform_os;
 mod promise;
 #[cfg(feature = "remote")]
 mod remote_loader;
+
+/// On `wasm32` the native `vael:s3` module is compiled out, which would
+/// leave the `vael-s3` feature's `vaeljs-std`/`serde_json` dependencies
+/// unused. This anchor keeps those dependencies referenced on wasm.
+#[cfg(all(feature = "vael-s3", target_arch = "wasm32"))]
+#[allow(dead_code)]
+fn vael_s3_wasm_dependency_anchor() {
+    use vaeljs_std as _;
+    let _ = serde_json::json!(null);
+}
+
+#[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
+mod s3;
 #[cfg(feature = "vael-ssh")]
 mod ssh;
 #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]

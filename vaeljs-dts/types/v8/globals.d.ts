@@ -256,6 +256,8 @@ interface VaelBuiltInModuleMap {
   "vael:resilience/http": typeof import("vael:resilience/http");
   /** Built-in `vael:results` module object. @since 0.0.0-alpha.5 */
   "vael:results": typeof import("vael:results");
+  /** Built-in `vael:s3` module object. @since 0.0.0-alpha.19 */
+  "vael:s3": typeof import("vael:s3");
   /** Built-in `vael:slices` module object. @since 0.0.0-alpha.0 */
   "vael:slices": typeof import("vael:slices");
   /** Built-in `vael:ssh` module object. @since 0.0.0-alpha.0 */

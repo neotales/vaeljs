@@ -236,6 +236,10 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::archive::SPECIFIER {
         return Some(crate::archive::SPECIFIER);
     }
+    #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
+    if name == crate::s3::SPECIFIER {
+        return Some(crate::s3::SPECIFIER);
+    }
     #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
     if name == crate::keepass::SPECIFIER {
         return Some(crate::keepass::SPECIFIER);
@@ -1256,6 +1260,7 @@ impl Resolver for FileResolver {
                     | "os/signals"
                     | "os/sysinfo"
                     | "os/user"
+                    | "s3"
                     | "ssh"
                     | "unix/rlimit"
                     | "unix/signals"
@@ -2377,6 +2382,7 @@ impl Loader for FileLoader {
                     | "os/signals"
                     | "os/sysinfo"
                     | "os/user"
+                    | "s3"
                     | "ssh"
                     | "unix/rlimit"
                     | "unix/signals"
@@ -2398,6 +2404,10 @@ impl Loader for FileLoader {
         #[cfg(feature = "vael-archive")]
         if name == crate::archive::SPECIFIER {
             return Module::declare_def::<crate::archive::ArchiveModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
+        if name == crate::s3::SPECIFIER {
+            return Module::declare_def::<crate::s3::S3Module, _>(ctx.clone(), name);
         }
         #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
         if name == crate::keepass::SPECIFIER {

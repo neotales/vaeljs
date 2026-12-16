@@ -28,7 +28,7 @@
 mod client;
 mod decode;
 mod error;
-mod security;
+pub(crate) mod security;
 mod stream;
 mod types;
 

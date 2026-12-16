@@ -81,6 +81,21 @@ win32-pe = []
 win32 = ["win32-pe", "dep:thiserror", "dep:windows-sys", "dep:zeroize"]
 # OS release metadata, user/group identity, XDG Base Directory, and .NET SpecialFolder core.
 os = ["dep:libc", "dep:thiserror", "dep:windows-sys", "win32-pe", "darwin-plist"]
+# Synchronous S3 core for `vael:s3` (SigV4 over ureq, SSRF-guarded via fetch).
+s3 = [
+    "fetch",
+    "dep:base64",
+    "dep:crc32fast",
+    "dep:hmac",
+    "dep:md-5",
+    "dep:quick-xml",
+    "dep:rustls",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:ureq",
+    "dep:zeroize",
+]
 # Synchronous SSH command execution and SFTP core for `vael:ssh`.
 ssh = ["dep:neotales-ssh", "dep:thiserror", "dep:zeroize"]
 # Synchronous KeePass KDBX document core for `vael:keepass`.
@@ -101,6 +116,10 @@ blake3 = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
 cbc = { workspace = true, optional = true }
 dom_query = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
+md-5 = { workspace = true, optional = true }
+crc32fast = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
@@ -251,6 +270,10 @@ required-features = ["os"]
 [[test]]
 name = "keepass"
 required-features = ["keepass"]
+
+[[test]]
+name = "s3"
+required-features = ["s3"]
 
 [[test]]
 name = "ssh"

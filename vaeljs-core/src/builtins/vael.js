@@ -3402,6 +3402,7 @@
         // __VAEL_RESILIENCE_REGISTRY_ENTRIES__
         // __VAEL_RESULTS_REGISTRY_ENTRY__
         // __VAEL_SLICES_REGISTRY_ENTRY__
+        // __VAEL_S3_REGISTRY_ENTRY__
         ["vael:ssh", ssh],
         ["vael:stdio", stdio],
         // __VAEL_NATIVE_STRINGS_ENTRY__

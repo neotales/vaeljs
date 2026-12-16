@@ -437,6 +437,8 @@ mod http;
 mod import_with;
 #[cfg(feature = "vael-keepass")]
 mod keepass;
+#[cfg(feature = "vael-s3")]
+mod s3;
 // The transport-backed loader for the private JSR resolver. `Runtime::new` does
 // not install it, so a public `jsr:` import requires the remote-loading opt-in.
 // The engine-neutral JSR core, remote transport, cache, and GitHub parser live

@@ -19,7 +19,7 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "remote", "npm"]
+default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-s3", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "remote", "npm"]
 # Enables pure-Rust `Intl.Segmenter` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 intl-segmenter = ["vaeljs-lite-core/intl-segmenter"]
 # Enables `vael:ansi` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
@@ -38,6 +38,8 @@ vael-env = ["vaeljs-lite-core/vael-env"]
 vael-exec = ["vaeljs-lite-core/vael-exec"]
 # Enables `vael:fetch` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-fetch = ["vaeljs-lite-core/vael-fetch"]
+# Enables `vael:s3` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-s3 = ["vaeljs-lite-core/vael-s3"]
 # Enables `vael:fmt` and its 5 subpaths in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-fmt = ["vaeljs-lite-core/vael-fmt"]
 # Enables both `vael:freebsd/*` modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.

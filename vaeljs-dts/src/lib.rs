@@ -216,6 +216,7 @@ const VAEL_ENV_DTS: &str = include_str!("../types/vael/env.d.ts");
 const VAEL_ERROR_DTS: &str = include_str!("../types/vael/error.d.ts");
 const VAEL_EXEC_DTS: &str = include_str!("../types/vael/exec.d.ts");
 const VAEL_FETCH_DTS: &str = include_str!("../types/vael/fetch.d.ts");
+const VAEL_S3_DTS: &str = include_str!("../types/vael/s3.d.ts");
 const VAEL_FMT_DTS: &str = include_str!("../types/vael/fmt.d.ts");
 const VAEL_FMT_BYTES_DTS: &str = include_str!("../types/vael/fmt/bytes.d.ts");
 const VAEL_FMT_DURATION_DTS: &str = include_str!("../types/vael/fmt/duration.d.ts");
@@ -601,6 +602,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/slices.d.ts",
         specifier: Some("vael:slices"),
         content: VAEL_SLICES_DTS,
+    },
+    DtsFile {
+        path: "vael/s3.d.ts",
+        specifier: Some("vael:s3"),
+        content: VAEL_S3_DTS,
     },
     DtsFile {
         path: "vael/ssh.d.ts",
@@ -1204,6 +1210,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/slices.d.ts",
         specifier: Some("vael:slices"),
         content: VAEL_SLICES_DTS,
+    },
+    DtsFile {
+        path: "vael/s3.d.ts",
+        specifier: Some("vael:s3"),
+        content: VAEL_S3_DTS,
     },
     DtsFile {
         path: "vael/ssh.d.ts",
@@ -1919,6 +1930,22 @@ const FETCH_EXPORTS: ModuleExports = ModuleExports {
         "fetchSync",
         "download",
         "downloadSync",
+    ],
+    has_default: false,
+};
+
+const S3_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:s3",
+    exports: &[
+        "DEFAULT_MAX_KEYS",
+        "DEFAULT_MAX_READ_BYTES",
+        "DEFAULT_MULTIPART_THRESHOLD_BYTES",
+        "DEFAULT_PART_SIZE_BYTES",
+        "MAX_PART_COUNT",
+        "S3Client",
+        "S3Error",
+        "S3File",
+        "S3MultipartWriter",
     ],
     has_default: false,
 };
@@ -4230,6 +4257,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     RESILIENCE_HTTP_EXPORTS,
     RESULTS_EXPORTS,
     SLICES_EXPORTS,
+    S3_EXPORTS,
     SSH_EXPORTS,
     STDIO_EXPORTS,
     STRINGS_EXPORTS,
@@ -4351,6 +4379,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     RESILIENCE_HTTP_EXPORTS,
     RESULTS_EXPORTS,
     SLICES_EXPORTS,
+    S3_EXPORTS,
     SSH_EXPORTS,
     STDIO_EXPORTS,
     STRINGS_EXPORTS,

@@ -238,6 +238,9 @@ const FETCH_REGISTRY_TOKEN: &str = "// __VAEL_FETCH_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-fetch")]
 const FETCH_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/fetch.js"), "\n)");
 
+/// The marker replaced with the `s3` registry entry.
+const S3_REGISTRY_TOKEN: &str = "// __VAEL_S3_REGISTRY_ENTRY__";
+
 /// The marker replaced with the `html` registry entry.
 const HTML_REGISTRY_TOKEN: &str = "// __VAEL_HTML_REGISTRY_ENTRY__";
 
@@ -475,6 +478,11 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         "fetch" => Some(cached_lazy_vael!(format!(
             "return makeBag({{ __proto__: null, \"vael:fetch\": (\n{FETCH_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, makeUint8Array, taByteLength: typedArrayByteLength, uint8Set: typedArraySet, typedArrayIndexOf, typedArrayToStringTag, uint8Slice, stringToLowerCase }})) }});"
         ))),
+        #[cfg(feature = "vael-s3")]
+        "s3" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:s3\": (\n{}\n)(makeBag({{ __proto__: null, callSync: ops.op_vael_s3_call, callAsync: ops.op_vael_s3_call_async, cancelOp: ops.op_vael_s3_cancel, streamOpen: ops.op_vael_s3_stream_open, streamRead: ops.op_vael_s3_stream_read, streamClose: ops.op_vael_s3_stream_close, envGet: ops.op_vael_s3_env_get, isProxy: ops.op_vael_s3_is_proxy }})) }});",
+            vaeljs_std::s3::JS_FACADE
+        ))),
         #[cfg(feature = "vael-html")]
         "html" => Some(cached_lazy_vael!(format!(
             "return makeBag({{ __proto__: null, \"vael:html\": (\n{HTML_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
@@ -601,6 +609,9 @@ fn build_lazy_factories_init() -> String {
     }
     if cfg!(feature = "vael-fetch") {
         out.push_str("        registerLazy(\"fetch\", [\"vael:fetch\"]);\n");
+    }
+    if cfg!(feature = "vael-s3") {
+        out.push_str("        registerLazy(\"s3\", [\"vael:s3\"]);\n");
     }
     if cfg!(feature = "vael-html") {
         out.push_str("        registerLazy(\"html\", [\"vael:html\"]);\n");
@@ -771,6 +782,11 @@ fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
         } else {
             ""
         })),
+        S3_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-s3") {
+            "[\"vael:s3\", null],"
+        } else {
+            ""
+        })),
         HTML_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-html") {
             "[\"vael:html\", null],"
         } else {
@@ -922,6 +938,7 @@ fn build_vael_shim() -> String {
     debug_assert!(!shim.contains(DB_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(EXEC_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(FETCH_REGISTRY_TOKEN));
+    assert!(!shim.contains(S3_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(HTTP_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(TEMPLATE_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(REDIS_REGISTRY_TOKEN));
@@ -1176,6 +1193,14 @@ pub(crate) const FETCH_SPECIFIER: &str = vaeljs_std::fetch::MODULE_SPECIFIER;
 /// The ECMAScript module source served for [`FETCH_SPECIFIER`].
 #[cfg(feature = "vael-fetch")]
 const FETCH_MODULE: &str = include_str!("builtins/fetch.esm.js");
+
+/// The canonical module specifier for the `s3` built-in.
+#[cfg(feature = "vael-s3")]
+pub(crate) const S3_SPECIFIER: &str = vaeljs_std::s3::MODULE_SPECIFIER;
+
+/// The ECMAScript module source served for [`S3_SPECIFIER`].
+#[cfg(feature = "vael-s3")]
+const S3_MODULE: &str = include_str!("builtins/s3.esm.js");
 
 /// The canonical module specifier for the `html` built-in.
 ///
@@ -1634,6 +1659,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("exec", EXEC_SPECIFIER),
     #[cfg(feature = "vael-fetch")]
     ("fetch", FETCH_SPECIFIER),
+    #[cfg(feature = "vael-s3")]
+    ("s3", S3_SPECIFIER),
     #[cfg(feature = "vael-fmt")]
     ("fmt", FMT_SPECIFIER),
     #[cfg(feature = "vael-fmt")]
@@ -1799,6 +1826,8 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         EXEC_SPECIFIER => Some(EXEC_MODULE),
         #[cfg(feature = "vael-fetch")]
         FETCH_SPECIFIER => Some(FETCH_MODULE),
+        #[cfg(feature = "vael-s3")]
+        S3_SPECIFIER => Some(S3_MODULE),
         #[cfg(feature = "vael-fmt")]
         FMT_SPECIFIER => Some(FMT_MODULE),
         #[cfg(feature = "vael-fmt")]
@@ -1935,7 +1964,8 @@ mod tests {
         FREEBSD_REGISTRY_TOKEN, HTML_REGISTRY_TOKEN, LAZY_FACTORIES_TOKEN, LINUX_REGISTRY_TOKEN,
         NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN, OS_FACADES_KEYRING_REGISTRY_TOKEN,
         OS_FACADES_SERVICE_REGISTRY_TOKEN, RESILIENCE_REGISTRY_TOKEN, RESULTS_REGISTRY_TOKEN,
-        SLICES_REGISTRY_TOKEN, TEMPLATE_REGISTRY_TOKEN, UNIX_REGISTRY_TOKEN, WIN32_REGISTRY_TOKEN,
+        S3_REGISTRY_TOKEN, SLICES_REGISTRY_TOKEN, TEMPLATE_REGISTRY_TOKEN, UNIX_REGISTRY_TOKEN,
+        WIN32_REGISTRY_TOKEN,
     };
     use deno_core::url::Url;
 
@@ -2024,6 +2054,7 @@ mod tests {
         assert!(!shim.contains(DOTENV_REGISTRY_TOKEN));
         assert!(!shim.contains(EXEC_REGISTRY_TOKEN));
         assert!(!shim.contains(FETCH_REGISTRY_TOKEN));
+        assert!(!shim.contains(S3_REGISTRY_TOKEN));
         assert!(!shim.contains(HTML_REGISTRY_TOKEN));
         assert!(!shim.contains(TEMPLATE_REGISTRY_TOKEN));
         assert!(!shim.contains(UNIX_REGISTRY_TOKEN));

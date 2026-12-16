@@ -100,7 +100,7 @@ impl FetchCancelToken {
         &self.inner.cancelled
     }
 
-    fn attach_stream(&self, stream: &TcpStream) -> Result<(), FetchError> {
+    pub(crate) fn attach_stream(&self, stream: &TcpStream) -> Result<(), FetchError> {
         let mut guard = self.inner.stream.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_cancelled() {
             return Err(FetchError::Cancelled);
@@ -112,7 +112,7 @@ impl FetchCancelToken {
         Ok(())
     }
 
-    fn clear_stream(&self) {
+    pub(crate) fn clear_stream(&self) {
         let _ = self
             .inner
             .stream

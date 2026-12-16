@@ -24,6 +24,7 @@
 //! * `linux` -> [`linux`] (`vael:linux/libsecret`, `vael:linux/keyring`, `vael:linux/systemd`, `vael:linux/mounts`)
 //! * `os` -> [`os`] (`vael:os`, `vael:os/dirs`)
 //! * `platform-facades` -> [`os_facades`] (`vael:os/service`, `vael:os/keyring`)
+//! * `s3` -> [`s3`] (`vael:s3`)
 //! * `ssh` -> [`ssh`] (`vael:ssh`)
 //! * `template` -> [`template`] (`vael:template`)
 //! * `unix` -> [`unix`] (`vael:unix/user`, `vael:unix/signals`, `vael:unix/rlimit`)
@@ -103,6 +104,10 @@ pub mod os;
 #[cfg(feature = "platform-facades")]
 #[forbid(unsafe_code)]
 pub mod os_facades;
+
+#[cfg(feature = "s3")]
+#[forbid(unsafe_code)]
+pub mod s3;
 
 #[cfg(feature = "ssh")]
 #[forbid(unsafe_code)]
