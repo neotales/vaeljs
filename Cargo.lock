@@ -5543,6 +5543,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "hmac",
+ "httpdate",
  "indexmap",
  "libc",
  "md-5",

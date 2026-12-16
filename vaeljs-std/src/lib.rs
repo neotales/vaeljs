@@ -26,6 +26,7 @@
 //! * `platform-facades` -> [`os_facades`] (`vael:os/service`, `vael:os/keyring`)
 //! * `s3` -> [`s3`] (`vael:s3`)
 //! * `ssh` -> [`ssh`] (`vael:ssh`)
+//! * `otel` -> [`otel`] (`vael:otel`, native-only)
 //! * `template` -> [`template`] (`vael:template`)
 //! * `unix` -> [`unix`] (`vael:unix/user`, `vael:unix/signals`, `vael:unix/rlimit`)
 //! * `win32-pe` -> [`win32::pe`] (`vael:win32/pe`)
@@ -67,13 +68,13 @@ pub mod env;
 #[cfg(feature = "exec")]
 pub mod exec;
 
-#[cfg(all(feature = "fetch", unix))]
+#[cfg(all(feature = "fetch", unix, not(target_arch = "wasm32")))]
 mod fetch_socket_unix;
 
-#[cfg(all(feature = "fetch", windows))]
+#[cfg(all(feature = "fetch", windows, not(target_arch = "wasm32")))]
 mod fetch_socket_windows;
 
-#[cfg(feature = "fetch")]
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 #[forbid(unsafe_code)]
 pub mod fetch;
 
@@ -108,7 +109,11 @@ pub mod os;
 #[forbid(unsafe_code)]
 pub mod os_facades;
 
-#[cfg(feature = "s3")]
+#[cfg(all(feature = "otel", not(target_arch = "wasm32")))]
+#[forbid(unsafe_code)]
+pub mod otel;
+
+#[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
 #[forbid(unsafe_code)]
 pub mod s3;
 

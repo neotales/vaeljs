@@ -7,7 +7,7 @@
 //! checked before every attempt and between retry backoffs (the `ureq`
 //! transport itself is bounded by the per-request timeout).
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::fetch::FetchCancelToken;
 use crate::fetch::security::SsrfGuardResolver;
+use crate::fetch::ureq_transport::CancellableSocketConnector;
 use crate::s3::config::{
     AddressingStyle, ChecksumAlgorithm, ChecksumPolicy, DEFAULT_MAX_KEYS, MAX_PART_COUNT,
     MAX_PART_SIZE_BYTES, ResolvedEndpoint, S3Config, address, is_path_style, validate_bucket,
@@ -382,199 +383,6 @@ impl std::fmt::Debug for S3Client {
     }
 }
 
-/// Socket transport whose reads/writes abort immediately when the
-/// paired [`FetchCancelToken`] is cancelled: the token holds a cloned
-/// `TcpStream` handle (attached at connect, the same pattern as
-/// `fetch`'s cancellable stream) so `cancel()` shuts the socket down
-/// from any thread without waiting on a reader mutex.
-#[derive(Debug)]
-struct CancellableSocketTransport {
-    stream: std::sync::Arc<std::net::TcpStream>,
-    buffers: ureq::unversioned::transport::LazyBuffers,
-    cancel: FetchCancelToken,
-    timeout_read: Option<Duration>,
-    timeout_write: Option<Duration>,
-}
-
-impl Drop for CancellableSocketTransport {
-    fn drop(&mut self) {
-        self.cancel.clear_stream();
-    }
-}
-
-fn cancelled_io_error() -> ureq::Error {
-    ureq::Error::Io(io::Error::new(
-        io::ErrorKind::ConnectionAborted,
-        "s3 operation cancelled",
-    ))
-}
-
-impl ureq::unversioned::transport::Transport for CancellableSocketTransport {
-    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
-        &mut self.buffers
-    }
-
-    fn transmit_output(
-        &mut self,
-        amount: usize,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<(), ureq::Error> {
-        if self.cancel.is_cancelled() {
-            return Err(cancelled_io_error());
-        }
-        use ureq::unversioned::transport::Buffers as _;
-        let limit = timeout.for_write().not_zero().map(|d| *d);
-        if limit != self.timeout_write {
-            self.stream.set_write_timeout(limit)?;
-            self.timeout_write = limit;
-        }
-        let output: Vec<u8> = self.buffers.output()[..amount].to_vec();
-        let mut stream_ref: &std::net::TcpStream = &self.stream;
-        match stream_ref.write_all(&output) {
-            Ok(()) => Ok(()),
-            Err(_) if self.cancel.is_cancelled() => Err(cancelled_io_error()),
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                Err(ureq::Error::Timeout(timeout.reason))
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn await_input(
-        &mut self,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<bool, ureq::Error> {
-        if self.cancel.is_cancelled() {
-            return Err(cancelled_io_error());
-        }
-        use ureq::unversioned::transport::Buffers as _;
-        let limit = timeout.for_read().not_zero().map(|d| *d);
-        if limit != self.timeout_read {
-            self.stream.set_read_timeout(limit)?;
-            self.timeout_read = limit;
-        }
-        let amount = {
-            let input = self.buffers.input_append_buf();
-            let mut stream_ref: &std::net::TcpStream = &self.stream;
-            loop {
-                match stream_ref.read(input) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) if self.cancel.is_cancelled() => return Err(cancelled_io_error()),
-                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                        return Err(ureq::Error::Timeout(timeout.reason));
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        };
-        if self.cancel.is_cancelled() {
-            return Err(cancelled_io_error());
-        }
-        self.buffers.input_appended(amount);
-        Ok(amount > 0)
-    }
-
-    fn is_open(&mut self) -> bool {
-        if self.cancel.is_cancelled() {
-            return false;
-        }
-        // Probe like ureq's TcpTransport: non-blocking peek, then restore.
-        let was_nonblocking = self.stream.set_nonblocking(true).is_err();
-        if was_nonblocking {
-            return false;
-        }
-        let mut buf = [0u8; 1];
-        let mut stream_ref: &std::net::TcpStream = &self.stream;
-        let open =
-            matches!(stream_ref.read(&mut buf), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
-        let _ = self.stream.set_nonblocking(false);
-        open
-    }
-
-    fn is_tls(&self) -> bool {
-        false
-    }
-}
-
-/// Connector producing [`CancellableSocketTransport`]s. The socket is
-/// attached to the paired cancel token at connect time and registered
-/// as a ureq shutdown handle, so cancellation (or `Agent::shutdown`)
-/// wakes blocked reads immediately.
-#[derive(Debug)]
-struct CancellableSocketConnector {
-    cancel: FetchCancelToken,
-}
-
-impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
-    for CancellableSocketConnector
-{
-    type Out = ureq::unversioned::transport::Either<In, CancellableSocketTransport>;
-
-    fn connect(
-        &self,
-        details: &ureq::unversioned::transport::ConnectionDetails,
-        chained: Option<In>,
-    ) -> Result<Option<Self::Out>, ureq::Error> {
-        use ureq::unversioned::transport::Either;
-        if let Some(transport) = chained {
-            return Ok(Some(Either::A(transport)));
-        }
-        if self.cancel.is_cancelled() {
-            return Err(cancelled_io_error());
-        }
-        let per_addr_timeout = details.timeout.not_zero().map(|d| *d);
-        let mut last_err: Option<ureq::Error> = None;
-        let mut connected: Option<std::net::TcpStream> = None;
-        for addr in details.addrs.iter() {
-            if self.cancel.is_cancelled() {
-                return Err(cancelled_io_error());
-            }
-            let attempt = match per_addr_timeout {
-                Some(when) => std::net::TcpStream::connect_timeout(addr, when),
-                None => std::net::TcpStream::connect(addr),
-            };
-            match attempt {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    break;
-                }
-                Err(e) => last_err = Some(e.into()),
-            }
-        }
-        let stream = connected.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                ureq::Error::Io(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    "no resolved addresses",
-                ))
-            })
-        })?;
-        if details.config.no_delay() {
-            let _ = stream.set_nodelay(true);
-        }
-        // Attach a clone to the cancel token: `cancel()` then shuts the
-        // live socket down even mid-read on another thread.
-        self.cancel
-            .attach_stream(&stream)
-            .map_err(|_| cancelled_io_error())?;
-        let shared = std::sync::Arc::new(stream);
-        (details.register_shutdown)(std::sync::Arc::downgrade(&shared)
-            as std::sync::Weak<dyn ureq::unversioned::transport::ShutdownHandle>)?;
-        let transport = CancellableSocketTransport {
-            stream: shared,
-            buffers: ureq::unversioned::transport::LazyBuffers::new(
-                details.config.input_buffer_size(),
-                details.config.output_buffer_size(),
-            ),
-            cancel: self.cancel.clone(),
-            timeout_read: None,
-            timeout_write: None,
-        };
-        Ok(Some(Either::B(transport)))
-    }
-}
-
 impl S3Client {
     /// Validates `config` and resolves the endpoint.
     ///
@@ -671,7 +479,7 @@ impl S3Client {
         use ureq::unversioned::transport::Connector as _;
         let token = cancel.cloned().unwrap_or_default();
         let connector = ()
-            .chain(CancellableSocketConnector { cancel: token })
+            .chain(CancellableSocketConnector::s3(token))
             .chain(ureq::unversioned::transport::RustlsConnector::default());
         ureq::Agent::with_parts(
             config,

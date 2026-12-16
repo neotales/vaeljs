@@ -1457,31 +1457,53 @@ fn connect_transport(
     }
 }
 
-fn connect_addrs(
+pub(crate) fn connect_addrs(
     addrs: &[SocketAddr],
     deadline: Instant,
     cancel: &FetchCancelToken,
     redacted_url: &str,
 ) -> Result<TcpStream, FetchError> {
+    connect_addrs_with_deadline_hook(addrs, deadline, cancel, redacted_url, None)
+}
+
+/// Shared bounded connect used by fetch and the OTLP `ureq` connector. The
+/// optional hook runs at every existing cancellation checkpoint and may only
+/// shorten the effective deadline; `None` preserves ordinary fetch behavior.
+pub(crate) fn connect_addrs_with_deadline_hook(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    cancel: &FetchCancelToken,
+    redacted_url: &str,
+    deadline_hook: Option<&dyn Fn() -> Instant>,
+) -> Result<TcpStream, FetchError> {
+    let effective = |base: Instant| deadline_hook.map_or(base, |hook| base.min(hook()));
     let mut last_err: Option<io::Error> = None;
     for &addr in addrs {
         if cancel.is_cancelled() {
             return Err(FetchError::Cancelled);
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= effective(deadline) {
             return Err(FetchError::Timeout {
                 url: redacted_url.to_owned(),
             });
         }
         #[cfg(unix)]
-        let attempt =
-            crate::fetch_socket_unix::connect_nonblocking_unix(addr, deadline, cancel.flag());
+        let attempt = crate::fetch_socket_unix::connect_nonblocking_unix(
+            addr,
+            deadline,
+            cancel.flag(),
+            deadline_hook,
+        );
         #[cfg(windows)]
-        let attempt =
-            crate::fetch_socket_windows::connect_nonblocking_windows(addr, deadline, cancel.flag());
+        let attempt = crate::fetch_socket_windows::connect_nonblocking_windows(
+            addr,
+            deadline,
+            cancel.flag(),
+            deadline_hook,
+        );
         #[cfg(not(any(unix, windows)))]
         let attempt = {
-            let rem = deadline.saturating_duration_since(Instant::now());
+            let rem = effective(deadline).saturating_duration_since(Instant::now());
             TcpStream::connect_timeout(&addr, rem)
         };
         match attempt {
@@ -1490,7 +1512,7 @@ fn connect_addrs(
                 if cancel.is_cancelled() {
                     return Err(FetchError::Cancelled);
                 }
-                if err.kind() == io::ErrorKind::TimedOut || Instant::now() >= deadline {
+                if err.kind() == io::ErrorKind::TimedOut || Instant::now() >= effective(deadline) {
                     return Err(FetchError::Timeout {
                         url: redacted_url.to_owned(),
                     });

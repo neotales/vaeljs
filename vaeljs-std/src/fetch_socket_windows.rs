@@ -59,14 +59,16 @@ pub(crate) fn connect_nonblocking_windows(
     addr: SocketAddr,
     deadline: Instant,
     cancel: &AtomicBool,
+    deadline_hook: Option<&dyn Fn() -> Instant>,
 ) -> io::Result<TcpStream> {
+    let effective = |base: Instant| deadline_hook.map_or(base, |hook| base.min(hook()));
     if cancel.load(Ordering::Acquire) {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "fetch cancelled",
         ));
     }
-    if Instant::now() >= deadline {
+    if Instant::now() >= effective(deadline) {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "TCP connect timed out",
@@ -146,7 +148,8 @@ pub(crate) fn connect_nonblocking_windows(
                     "fetch cancelled",
                 ));
             }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let effective_deadline = effective(deadline);
+            let Some(remaining) = effective_deadline.checked_duration_since(Instant::now()) else {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "TCP connect timed out",
