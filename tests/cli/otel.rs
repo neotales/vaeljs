@@ -97,7 +97,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<CapturedRequest> {
     if reader.read_line(&mut line).ok()? == 0 {
         return None;
     }
-    let mut parts = line.trim_end().split_whitespace();
+    let mut parts = line.split_whitespace();
     let method = parts.next()?.to_owned();
     let path = parts.next()?.to_owned();
     let mut headers = BTreeMap::new();
@@ -459,7 +459,7 @@ fn verify_json_request(request: &CapturedRequest, body: &[u8]) {
                 .expect("child span");
             assert_eq!(child_span["parentSpanId"], root_span["spanId"]);
             assert_eq!(root_span["traceId"], child_span["traceId"]);
-            assert_eq!(root_span["attributes"].as_array().unwrap().iter().count() > 0, true);
+            assert!(root_span["attributes"].as_array().unwrap().iter().count() > 0);
             assert!(
                 root_span["events"]
                     .as_array()
@@ -586,10 +586,11 @@ fn collect_proto_strings(bytes: &[u8], depth: usize, out: &mut Vec<String>) {
     };
     for (_, value) in fields {
         if let ProtoField::Bytes(bytes) = value {
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                if !text.is_empty() && text.chars().all(|c| !c.is_control() || c == '\t' || c == '\n') {
-                    out.push(text.to_owned());
-                }
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && !text.is_empty()
+                && text.chars().all(|c| !c.is_control() || c == '\t' || c == '\n')
+            {
+                out.push(text.to_owned());
             }
             collect_proto_strings(&bytes, depth + 1, out);
         }
