@@ -16,39 +16,44 @@
  *
  * @example
  * ```ts
- * import { S3Client } from "vael:s3";
+ * import { S3Client, S3Error } from "vael:s3";
  *
- * const client = new S3Client({
- *   bucket: "my-bucket",
- *   region: "us-east-1",
- *   accessKeyId: "AKIAEXAMPLE",
- *   secretAccessKey: "secret",
- * });
+ * // Credentials, region, and endpoint come from the configured
+ * // environment store; call-site overrides win over stored values.
+ * const client = S3Client.fromEnv({ bucket: "my-bucket" });
  *
- * await client.write("hello.txt", "hello from VaelJS");
- * const text = await client.file("hello.txt").text();
- * const url = client.presign("hello.txt", { expiresIn: 3600 });
+ * try {
+ *   await client.write("hello.txt", "hello from VaelJS");
+ *   const text = await client.file("hello.txt").text();
+ *   const url = client.presign("hello.txt", { expiresIn: 3600 });
  *
- * // Cancellation: pass an AbortSignal; in-flight reads/writes abort
- * // with VAEL_S3_ABORTED.
- * const controller = new AbortController();
- * const pending = client.bytes("hello.txt", { signal: controller.signal });
- * controller.abort();
- * await pending.catch(() => undefined);
+ *   // Streaming reads are incremental and not bounded by maxReadBytes;
+ *   // the reader is always released/cancelled in `finally`.
+ *   const reader = client.file("hello.txt").stream().getReader();
+ *   try {
+ *     for (;;) {
+ *       const { done } = await reader.read();
+ *       if (done) break;
+ *     }
+ *   } finally {
+ *     await reader.cancel();
+ *     reader.releaseLock();
+ *   }
  *
- * // Streaming reads are incremental and not bounded by maxReadBytes;
- * // cancelling the reader drops the native stream immediately.
- * const reader = client.file("hello.txt").stream().getReader();
- * for (;;) {
- *   const { done, value } = await reader.read();
- *   if (done) break;
+ *   // Multipart writer: parts flush as they fill; on any failure before
+ *   // end() succeeds the upload is aborted server-side (best-effort).
+ *   // Disposing an unfinished writer likewise aborts it.
+ *   await using writer = client.file("big.bin").writer({ partSize: 1024 });
+ *   await writer.write(new Uint8Array([104, 105]));
+ *   await writer.end();
+ * } catch (err) {
+ *   if (err instanceof S3Error && err.code === "VAEL_S3_NOT_FOUND") {
+ *     // Handle the missing object explicitly.
+ *   }
+ *   throw err;
+ * } finally {
+ *   client.close();
  * }
- *
- * // Multipart writer: parts flush as they fill; on any failure before
- * // end() succeeds the upload is aborted server-side (best-effort).
- * await using writer = client.file("big.bin").writer({ partSize: 1024 });
- * await writer.write(new Uint8Array([104, 105]));
- * await writer.end();
  * ```
  *
  * @since 0.0.0-alpha.19
@@ -607,11 +612,13 @@ declare module "vael:s3" {
       dest: string | { readonly bucket?: string; readonly key: string },
       options?: S3CopyOptions,
     ): S3CopyResult;
+    /**
+     * Pure local SigV4 presigned URL (zero network I/O). Synchronous.
      * @example
      * ```ts
      * const url = client.presign("hello.txt", { expiresIn: 3600 });
      * ```
-    /** Pure local SigV4 presigned URL (zero network I/O). Synchronous. */
+     */
     presign(options?: S3PresignOptions): string;
   }
 
@@ -628,17 +635,21 @@ declare module "vael:s3" {
      * ```
      */
     constructor(options: S3ClientOptions);
+    /**
+     * Build from `S3_*` / `AWS_*` environment variables plus overrides.
      * @example
      * ```ts
      * const client = S3Client.fromEnv({ bucket: "my-bucket" });
      * ```
-    /** Build from `S3_*` / `AWS_*` environment variables plus overrides. */
+     */
     static fromEnv(overrides?: Partial<S3ClientOptions>): S3Client;
+    /**
+     * Build from a `vael:config`-style snapshot under `prefix`.
      * @example
      * ```ts
      * const client = S3Client.fromConfig(snapshot, "s3.");
      * ```
-    /** Build from a `vael:config`-style snapshot under `prefix`. */
+     */
     static fromConfig(config: S3ConfigSnapshotLike, prefix?: string): S3Client;
     /**
      * @example
@@ -838,11 +849,13 @@ declare module "vael:s3" {
     listAll(
       options?: S3ListOptions & { readonly maxObjects?: number },
     ): AsyncIterable<S3ObjectSummary>;
+    /**
+     * Pure local SigV4 presigned URL (zero network I/O). Synchronous.
      * @example
      * ```ts
      * const url = client.presign("hello.txt", { expiresIn: 3600 });
      * ```
-    /** Pure local SigV4 presigned URL (zero network I/O). Synchronous. */
+     */
     presign(key: string, options?: S3PresignOptions): string;
     /**
      * @example

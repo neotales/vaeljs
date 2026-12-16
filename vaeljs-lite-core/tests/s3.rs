@@ -352,4 +352,98 @@ explicit.close();
 "#
         ));
     }
+
+    #[test]
+    fn from_env_populated_worker_store() {
+        let endpoint = start_mock();
+        run_js(&format!(
+            r#"
+import {{ S3Client }} from "vael:s3";
+const c = new S3Client({{
+    bucket: "testbucket", endpoint: {endpoint:?}, region: "us-east-1",
+    accessKeyId: "AKIDEXAMPLE", secretAccessKey: "test-secret",
+    allowInsecureHttp: true, allowPrivateIps: true,
+}});
+c.writeSync("populated.txt", "from-populated-store");
+c.close();
+"#
+        ));
+        // Populated configured store (the worker snapshot of the
+        // process environment at spawn): S3_* aliases win over the
+        // conflicting AWS_* host values present in the same snapshot.
+        for (key, value) in [
+            ("S3_ACCESS_KEY_ID", "AKIDEXAMPLE"),
+            ("S3_SECRET_ACCESS_KEY", "test-secret"),
+            ("S3_REGION", "us-east-1"),
+            ("S3_ENDPOINT", endpoint.as_str()),
+            ("S3_BUCKET", "testbucket"),
+            ("AWS_ACCESS_KEY_ID", "HOSTKEYMUSTNOTWIN"),
+            ("AWS_SECRET_ACCESS_KEY", "host-secret-must-not-win"),
+            ("AWS_ENDPOINT_URL_S3", "http://127.0.0.1:9"),
+        ] {
+            unsafe { std::env::set_var(key, value) } // SAFETY: test-local vars, restored below
+        }
+        let result = std::panic::catch_unwind(|| {
+            let mut runtime = vaeljs_lite_core::Runtime::with_options(
+                vaeljs_lite_core::RuntimeOptions::new().with_worker_host(true),
+            )
+            .expect("worker-host runtime");
+            runtime
+                .run_source(
+                    "s3-worker-test.js",
+                    &format!(
+                r#"
+import {{ Worker }} from "node:worker_threads";
+const w = new Worker(
+    `
+    import * as wt from "node:worker_threads";
+    import {{ S3Client }} from "vael:s3";
+    const {{ parentPort }} = wt;
+    try {{
+        const fromEnv = S3Client.fromEnv({{ allowInsecureHttp: true, allowPrivateIps: true }});
+        const text = fromEnv.textSync("populated.txt");
+        const overridden = S3Client.fromEnv({{
+            bucket: "testbucket", endpoint: {endpoint:?},
+            allowInsecureHttp: true, allowPrivateIps: true,
+        }});
+        const text2 = overridden.textSync("populated.txt");
+        parentPort.postMessage({{ ok: true, text, text2 }});
+    }} catch (e) {{
+        parentPort.postMessage({{ ok: false, code: e.code || null, message: String(e && e.message || e) }});
+    }}
+    parentPort.close();
+    `,
+    {{ eval: true }},
+);
+const exited = new Promise((resolve) => w.once("exit", resolve));
+const report = await new Promise((resolve, reject) => {{
+    w.once("message", resolve);
+    w.once("error", reject);
+}});
+await exited;
+if (!report || report.ok !== true) throw new Error("worker fromEnv failed: " + JSON.stringify(report));
+if (report.text !== "from-populated-store" || report.text2 !== "from-populated-store") {{
+    throw new Error("populated store mismatch: " + JSON.stringify(report));
+}}
+"#
+                    ),
+                )
+                .expect("worker populated-store module");
+        });
+        for key in [
+            "S3_ACCESS_KEY_ID",
+            "S3_SECRET_ACCESS_KEY",
+            "S3_REGION",
+            "S3_ENDPOINT",
+            "S3_BUCKET",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ENDPOINT_URL_S3",
+        ] {
+            unsafe { std::env::remove_var(key) }
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }

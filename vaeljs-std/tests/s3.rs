@@ -787,6 +787,7 @@ fn versioned_stat_get_delete_and_preconditions() {
             &StatOptions {
                 version_id: Some("v-123".to_owned()),
                 request_payer: true,
+                ..StatOptions::default()
             },
             None,
         )

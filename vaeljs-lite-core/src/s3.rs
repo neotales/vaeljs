@@ -41,7 +41,14 @@ pub(super) const EXPORTS: &[&str] = &[
 ];
 
 type CancelRegistry = Arc<Mutex<HashMap<String, FetchCancelToken>>>;
-type StreamRegistry = Arc<Mutex<HashMap<u64, Arc<S3GetStream>>>>;
+pub(super) struct StreamEntry {
+    pub(super) stream: Arc<S3GetStream>,
+    pub(super) cancel_id: Option<String>,
+}
+type StreamRegistry = Arc<Mutex<HashMap<u64, StreamEntry>>>;
+
+/// Maximum simultaneously registered cancel tokens / live streams.
+const MAX_ACTIVE_HANDLES: usize = 128;
 
 fn fresh_cancels() -> CancelRegistry {
     Arc::new(Mutex::new(HashMap::new()))
@@ -159,18 +166,38 @@ fn next_handle_of<'js>(ctx: &Ctx<'js>) -> Arc<AtomicU64> {
 fn take_cancel_token(
     args: &mut serde_json::Value,
     cancels: &CancelRegistry,
-) -> Option<(String, FetchCancelToken)> {
-    let id = args
+) -> std::result::Result<Option<(String, FetchCancelToken)>, S3Error> {
+    let Some(id) = args
         .as_object_mut()
-        .and_then(|obj| obj.remove("__cancelId"))?
-        .as_str()?
-        .to_owned();
+        .and_then(|obj| obj.remove("__cancelId"))
+        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+    else {
+        return Ok(None);
+    };
     let mut guard = cancels.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() > 128 {
-        guard.clear();
+    if !guard.contains_key(&id) && guard.len() >= MAX_ACTIVE_HANDLES {
+        return Err(S3Error::new(
+            S3ErrorCode::Limit,
+            "too many active s3 cancellation registrations",
+        ));
     }
     let token = guard.entry(id.clone()).or_default().clone();
-    Some((id, token))
+    Ok(Some((id, token)))
+}
+
+/// Removes a stream entry, drops its paired cancel registration and
+/// closes the stream (non-blocking). Runs on every terminal path.
+fn remove_stream(streams: &StreamRegistry, cancels: &CancelRegistry, handle: u64) {
+    let entry = streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
+    if let Some(entry) = entry {
+        if let Some(id) = &entry.cancel_id {
+            drop_cancel_token(cancels, id);
+        }
+        entry.stream.close();
+    }
 }
 
 fn drop_cancel_token(cancels: &CancelRegistry, id: &str) {
@@ -197,7 +224,7 @@ fn run_dispatch_with_cancels(
     let outcome = (|| -> std::result::Result<serde_json::Value, S3Error> {
         let config = parse_json(config_json, "s3 client config")?;
         let mut args = parse_json(args_json, "s3 operation arguments")?;
-        let taken = take_cancel_token(&mut args, cancels);
+        let taken = take_cancel_token(&mut args, cancels)?;
         let (cancel_id, token) = match taken {
             Some((id, token)) => (Some(id), Some(token)),
             None => (None, None),
@@ -305,12 +332,12 @@ fn host_cancel_op<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
     let id = read_strict_string(&ctx, &args.0[0], "cancel id must be a string")?;
     let cancels = cancels_of(&ctx);
     let mut guard = cancels.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() > 128 {
-        guard.clear();
-    }
     // Create-and-cancel: an abort racing ahead of the host call is
     // honoured when the token is picked up by id in take_cancel_token.
-    guard.entry(id).or_default().cancel();
+    // At quota, drop the pre-registration instead of evicting others.
+    if guard.contains_key(&id) || guard.len() < MAX_ACTIVE_HANDLES {
+        guard.entry(id).or_default().cancel();
+    }
     Ok(Value::new_undefined(ctx))
 }
 
@@ -332,7 +359,13 @@ fn host_stream_open<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
             let run = (|| -> std::result::Result<serde_json::Value, S3Error> {
                 let config_v = parse_json(&config, "s3 client config")?;
                 let mut args_v = parse_json(&call_args, "s3 operation arguments")?;
-                let taken = take_cancel_token(&mut args_v, &cancels);
+                if streams.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_ACTIVE_HANDLES {
+                    return Err(S3Error::new(
+                        S3ErrorCode::Limit,
+                        "too many active s3 streams",
+                    ));
+                }
+                let taken = take_cancel_token(&mut args_v, &cancels)?;
                 let (cancel_id, token) = match taken {
                     Some((id, token)) => (Some(id), token),
                     None => (None, FetchCancelToken::new()),
@@ -343,15 +376,16 @@ fn host_stream_open<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
                         let etag = stream.etag.clone();
                         let content_type = stream.content_type.clone();
                         let version_id = stream.version_id.clone();
-                        streams
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(handle, Arc::new(stream));
-                        if let Some(id) = cancel_id {
-                            // Keep the registration: the stream holds the same
-                            // token, so hostCancelOp(id) still reaches it.
-                            let _ = id;
-                        }
+                        streams.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            handle,
+                            StreamEntry {
+                                stream: Arc::new(stream),
+                                // Paired registration: kept while the
+                                // stream lives, removed on every
+                                // terminal path by remove_stream.
+                                cancel_id,
+                            },
+                        );
                         Ok(serde_json::json!({
                             "ok": true,
                             "value": {
@@ -392,11 +426,12 @@ fn host_stream_read<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
         .ok_or_else(|| Exception::throw_type(&ctx, "stream handle must be a number"))?;
     let max_bytes = args.0[1].as_number().map_or(262144, |n| n as usize);
     let streams = streams_of(&ctx);
+    let cancels = cancels_of(&ctx);
     let stream = streams
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&handle)
-        .cloned();
+        .map(|entry| Arc::clone(&entry.stream));
     let Some(stream) = stream else {
         let text = serde_json::json!({
             "ok": false,
@@ -410,18 +445,25 @@ fn host_stream_read<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
             .call::<_, Value<'js>>((JsString::from_str(ctx.clone(), &text)?.into_value(),))?;
         return Ok(promise.into_value());
     };
+    let work_streams = Arc::clone(&streams);
     reactor_text_promise(
         &ctx,
         Box::new(move || match stream.read_chunk(max_bytes.max(1)) {
             Ok(bytes) => {
                 let done = bytes.is_empty();
+                if done {
+                    remove_stream(&work_streams, &cancels, handle);
+                }
                 serde_json::json!({
                     "ok": true,
                     "value": { "done": done, "dataBase64": base64_encode(&bytes) },
                 })
                 .to_string()
             }
-            Err(err) => bail_outcome(&err),
+            Err(err) => {
+                remove_stream(&work_streams, &cancels, handle);
+                bail_outcome(&err)
+            }
         }),
     )
 }
@@ -439,13 +481,10 @@ fn host_stream_close<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
         .map(|n| n as u64)
         .ok_or_else(|| Exception::throw_type(&ctx, "stream handle must be a number"))?;
     let streams = streams_of(&ctx);
-    let stream = streams
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&handle);
-    if let Some(stream) = stream {
-        stream.close();
-    }
+    let cancels = cancels_of(&ctx);
+    // Non-blocking: cancelling the paired token wakes any blocked read
+    // on its worker; never wait on the reader mutex here.
+    remove_stream(&streams, &cancels, handle);
     Ok(Value::new_undefined(ctx))
 }
 

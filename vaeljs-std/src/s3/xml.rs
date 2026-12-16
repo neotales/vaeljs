@@ -36,10 +36,12 @@ impl XmlNode {
         self.children.iter().find(|c| c.name == name)
     }
 
-    /// Trimmed text of the first direct child with `name`.
+    /// Exact text (untrimmed) of the first direct child with `name`.
+    /// Identifier text is preserved verbatim; numeric/boolean callers
+    /// trim at their own parse site.
     #[must_use]
     pub fn child_text(&self, name: &str) -> Option<String> {
-        self.child(name).map(|c| c.text.trim().to_owned())
+        self.child(name).map(|c| c.text.clone())
     }
 
     /// All direct children with `name`.
@@ -85,6 +87,9 @@ pub fn parse_bounded(bytes: &[u8]) -> Result<XmlNode, S3Error> {
         }
         match event {
             Event::Start(e) => {
+                if stack.is_empty() && root.is_some() {
+                    return Err(malformed("XML response contains multiple root elements"));
+                }
                 if stack.len() >= MAX_XML_DEPTH {
                     return Err(S3Error::new(
                         S3ErrorCode::Limit,
@@ -108,6 +113,24 @@ pub fn parse_bounded(bytes: &[u8]) -> Result<XmlNode, S3Error> {
                 });
             }
             Event::Empty(e) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(S3Error::new(
+                        S3ErrorCode::Limit,
+                        "XML response exceeds depth limit",
+                    ));
+                }
+                if stack
+                    .last()
+                    .is_some_and(|p| p.children.len() >= MAX_XML_CHILDREN)
+                {
+                    return Err(S3Error::new(
+                        S3ErrorCode::Limit,
+                        "XML response exceeds child limit",
+                    ));
+                }
+                if stack.is_empty() && root.is_some() {
+                    return Err(malformed("XML response contains multiple root elements"));
+                }
                 let name = e.name().as_ref().to_owned();
                 let node = XmlNode {
                     name,
@@ -116,21 +139,29 @@ pub fn parse_bounded(bytes: &[u8]) -> Result<XmlNode, S3Error> {
                 };
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(node);
-                } else if root.is_none() {
+                } else {
                     root = Some(node);
                 }
             }
             Event::Text(e) => {
+                let text = quick_xml::escape::unescape(&e)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| (*e).to_owned());
                 if let Some(top) = stack.last_mut() {
-                    let text = quick_xml::escape::unescape(&e)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| (*e).to_owned());
                     top.text.push_str(&text);
+                } else if !text.trim().is_empty() {
+                    return Err(malformed(
+                        "XML response has content outside the root element",
+                    ));
                 }
             }
             Event::CData(e) => {
                 if let Some(top) = stack.last_mut() {
                     top.text.push_str(&e);
+                } else if !e.trim().is_empty() {
+                    return Err(malformed(
+                        "XML response has content outside the root element",
+                    ));
                 }
             }
             Event::End(_) => {
@@ -139,8 +170,10 @@ pub fn parse_bounded(bytes: &[u8]) -> Result<XmlNode, S3Error> {
                 };
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(node);
-                } else {
+                } else if root.is_none() {
                     root = Some(node);
+                } else {
+                    return Err(malformed("XML response contains multiple root elements"));
                 }
             }
             Event::DocType(_) => {
@@ -162,6 +195,10 @@ pub fn parse_bounded(bytes: &[u8]) -> Result<XmlNode, S3Error> {
                 };
                 if let Some(top) = stack.last_mut() {
                     top.text.push_str(resolved);
+                } else if !resolved.trim().is_empty() {
+                    return Err(malformed(
+                        "XML response has content outside the root element",
+                    ));
                 }
             }
             Event::Eof => break,
@@ -208,6 +245,21 @@ mod tests {
             parse_bounded(&big).unwrap_err().code,
             S3ErrorCode::Limit
         ));
+    }
+
+    #[test]
+    fn rejects_multiple_roots_and_outside_text() {
+        assert!(parse_bounded(b"<a/><b/>").is_err());
+        assert!(parse_bounded(b"<a></a><b></b>").is_err());
+        assert!(parse_bounded(b"junk<a/>").is_err());
+        assert!(parse_bounded(b"<a/>junk").is_err());
+        assert!(parse_bounded(b"  <a/>  ").is_ok());
+    }
+
+    #[test]
+    fn preserves_exact_text() {
+        let doc = parse_bounded(b"<r><Key> spaced key </Key></r>").unwrap();
+        assert_eq!(doc.child_text("Key").unwrap(), " spaced key ");
     }
 
     #[test]

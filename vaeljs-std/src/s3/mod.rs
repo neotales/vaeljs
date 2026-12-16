@@ -13,9 +13,9 @@ pub mod xml;
 
 pub use client::{
     ChecksumValue, CopyOptions, CopyResult, DeleteErrorEntry, DeleteManyResult, DeleteObjectEntry,
-    DeletedEntry, GetBytesResult, GetOptions, ListResult, ObjectStat, ObjectSummary,
-    PresignOptions, PutOptions, PutResult, S3Client, S3GetStream, S3Writer, StatOptions,
-    WrittenPart, client_from_json, dispatch_s3_json, dispatch_s3_json_with_cancel,
+    DeletedEntry, GetBytesResult, GetOptions, ListResult, MAX_STREAM_READ_BYTES, ObjectStat,
+    ObjectSummary, PresignOptions, PutOptions, PutResult, S3Client, S3GetStream, S3Writer,
+    StatOptions, WrittenPart, client_from_json, dispatch_s3_json, dispatch_s3_json_with_cancel,
     open_stream_from_json, parse_xml_timestamp_ms,
 };
 pub use config::{

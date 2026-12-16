@@ -226,12 +226,21 @@ pub fn parse_http_date(value: &str) -> Option<i64> {
         }
     };
     let year: i64 = fields[base + 2].parse().ok()?;
+    if !(1970..=2100).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
     let mut time = fields[base + 3].split(':');
     let hour: i64 = time.next()?.parse().ok()?;
     let minute: i64 = time.next()?.parse().ok()?;
     let second: i64 = time.next().unwrap_or("0").parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
     let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+    days.checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)
 }
 
 /// Derives the SigV4 signing key (wrapped so intermediates zeroize).
@@ -379,6 +388,19 @@ mod tests {
             let (y, m, d) = civil_from_days(days);
             assert_eq!(days_from_civil(y, m, d), days);
         }
+    }
+
+    #[test]
+    fn http_date_overflow_rejected() {
+        assert_eq!(
+            parse_http_date("Thu, 29 Feb 99999999999999999 12:34:56 GMT"),
+            None
+        );
+        assert_eq!(parse_http_date("Thu, 99 Feb 2024 99:99:99 GMT"), None);
+        assert_eq!(
+            parse_http_date("Thu, 29 Feb 2024 12:34:56 GMT"),
+            Some(1_709_210_096)
+        );
     }
 
     #[test]

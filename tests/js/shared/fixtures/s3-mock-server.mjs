@@ -15,6 +15,7 @@ const control = {
     embeddedErrorComplete: false,
     embeddedErrorCopy: false,
     drip: false,
+    delayCreateMs: 0,
 };
 let counter = 0;
 const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -44,6 +45,7 @@ const server = createServer(async (req, res) => {
         control.embeddedErrorComplete = false;
         control.embeddedErrorCopy = false;
         control.drip = false;
+        control.delayCreateMs = 0;
         res.writeHead(200, { "content-type": "application/json" });
         return res.end("{}");
     }
@@ -86,6 +88,7 @@ const server = createServer(async (req, res) => {
         return send(200, "", { etag: `"put"` });
     }
     if (req.method === "POST" && q.has("uploads")) {
+        if (control.delayCreateMs > 0) await new Promise((r) => setTimeout(r, control.delayCreateMs));
         counter += 1;
         const id = `upload-${counter}`;
         uploads.set(id, new Map());
@@ -124,6 +127,10 @@ const server = createServer(async (req, res) => {
     if (req.method === "HEAD") {
         const hit = objects.get(full);
         if (!hit) return send(404, "");
+        const ifMatch = req.headers["if-match"];
+        if (ifMatch && ifMatch !== `"etag"`) return send(412, xml(`<Error><Code>PreconditionFailed</Code><Message>precondition</Message></Error>`), { "content-type": "application/xml" });
+        const ifNone = req.headers["if-none-match"];
+        if (ifNone && ifNone.trim() === "*") return send(412, xml(`<Error><Code>PreconditionFailed</Code><Message>precondition</Message></Error>`), { "content-type": "application/xml" });
         return send(200, "", {
             "content-length": String(hit.length),
             etag: `"etag"`,

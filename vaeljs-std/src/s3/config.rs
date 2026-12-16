@@ -220,11 +220,37 @@ impl Default for S3Config {
     }
 }
 
+/// Renders an endpoint for `Debug` output with any embedded userinfo,
+/// query, and fragment removed, so credentials can never be printed
+/// even before validation rejects them.
+fn endpoint_for_debug(endpoint: &Option<String>) -> Option<String> {
+    endpoint.as_ref().map(|raw| {
+        let mut text = raw.clone();
+        if let Some(scheme_end) = text.find("://") {
+            let rest = &text[scheme_end + 3..];
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            if let Some(at) = authority.rfind('@') {
+                let redacted = format!(
+                    "{}[REDACTED]@{}",
+                    &text[..scheme_end + 3],
+                    &authority[at + 1..]
+                );
+                text = format!("{redacted}{}", &rest[authority_end..]);
+            }
+        }
+        if let Some(cut) = text.find(['?', '#']) {
+            text.truncate(cut);
+        }
+        text
+    })
+}
+
 impl fmt::Debug for S3Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("S3Config")
             .field("bucket", &self.bucket)
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &endpoint_for_debug(&self.endpoint))
             .field("region", &self.region)
             .field(
                 "access_key_id",
@@ -254,6 +280,29 @@ pub struct ResolvedEndpoint {
     pub url: Url,
     /// Resolved region used for SigV4 credential scope.
     pub region: String,
+}
+
+/// Validates a region strictly as an ASCII signing/host label: `1..=64`
+/// characters of lowercase ASCII alphanumerics and hyphens, with no
+/// leading or trailing hyphen. The region is interpolated into the
+/// synthesized AWS endpoint host and the SigV4 credential scope, so
+/// anything else (dots, slashes, uppercase, controls) could redirect
+/// signed requests to an attacker-chosen authority. The provider
+/// spelling `"auto"` passes.
+pub fn validate_region(region: &str) -> Result<(), S3Error> {
+    let valid = !region.is_empty()
+        && region.len() <= 64
+        && !region.starts_with('-')
+        && !region.ends_with('-')
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid {
+        return Err(S3Error::invalid_option(
+            "region must be 1-64 lowercase ASCII alphanumeric or hyphen characters, without leading or trailing hyphen",
+        ));
+    }
+    Ok(())
 }
 
 /// Validates a bucket name strictly.
@@ -426,6 +475,9 @@ impl S3Config {
         if let Some(bucket) = &self.bucket {
             validate_bucket(bucket)?;
         }
+        if let Some(region) = &self.region {
+            validate_region(region)?;
+        }
         if self.timeout.is_zero() || self.timeout > Duration::from_secs(600) {
             return Err(invalid("timeout must be > 0 and <= 600 seconds"));
         }
@@ -493,6 +545,10 @@ impl S3Config {
             .clone()
             .or_else(|| infer_region(&url))
             .unwrap_or_else(|| "us-east-1".to_owned());
+        // A region inferred from a crafted endpoint host is held to the
+        // same label rules as an explicit one before it is signed with.
+        validate_region(&region)
+            .map_err(|_| invalid("region inferred from endpoint is not a valid signing label"))?;
         Ok(ResolvedEndpoint { url, region })
     }
 }
@@ -705,6 +761,59 @@ mod tests {
         assert!(validate_bucket_virtual_hosted("my.bucket").is_err());
         assert!(validate_bucket_virtual_hosted("MyBucket").is_err());
         assert!(validate_bucket_virtual_hosted("plain-bucket").is_ok());
+    }
+
+    #[test]
+    fn region_validation() {
+        for good in ["us-east-1", "auto", "eu-central-1", "a", "x1"] {
+            assert!(validate_region(good).is_ok(), "region {good:?} must pass");
+        }
+        for bad in [
+            "",
+            "-lead",
+            "trail-",
+            "UPPER",
+            "has.dot",
+            "has/slash",
+            "has space",
+            "a\rb",
+            "under_score",
+        ] {
+            assert!(
+                validate_region(bad).is_err(),
+                "region {bad:?} must be rejected"
+            );
+        }
+        assert!(validate_region(&"x".repeat(65)).is_err());
+        // Config validation applies it before any endpoint synthesis.
+        let cfg = S3Config {
+            region: Some("bad.region".to_owned()),
+            access_key_id: Some(Zeroizing::new("AK".to_owned())),
+            secret_access_key: Some(Zeroizing::new("SK".to_owned())),
+            ..S3Config::default()
+        };
+        assert_eq!(cfg.validate().unwrap_err().code, S3ErrorCode::InvalidOption);
+    }
+
+    #[test]
+    fn endpoint_debug_never_prints_userinfo() {
+        let cfg = S3Config {
+            endpoint: Some("https://user:p4ssw0rd@example.com:9000/base?x=1#frag".to_owned()),
+            ..S3Config::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(
+            !rendered.contains("p4ssw0rd"),
+            "debug leaked password: {rendered}"
+        );
+        assert!(
+            !rendered.contains("user"),
+            "debug leaked username: {rendered}"
+        );
+        assert!(
+            rendered.contains("[REDACTED]@example.com"),
+            "debug endpoint shape: {rendered}"
+        );
     }
 
     #[test]

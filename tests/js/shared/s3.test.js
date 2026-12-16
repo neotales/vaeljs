@@ -502,3 +502,188 @@ test("vael:s3 refreshing credential providers (sync, async, caching, Promise-in-
         mock.close();
     }
 });
+
+test("vael:s3 requester-pays on list/deleteMany/multipart, oversized range, empty-slice preconditions", async () => {
+    const mock = await startMockS3();
+    try {
+        const { endpoint } = mock;
+        const client = makeClient(endpoint);
+        const payerClient = new S3Client({
+            bucket: "testbucket", endpoint, region: "us-east-1",
+            accessKeyId: "AKIDEXAMPLE", secretAccessKey: "test-secret",
+            allowInsecureHttp: true, allowPrivateIps: true, requestPayer: "requester",
+        });
+        client.writeSync("payer.bin", new Uint8Array(300).fill(3));
+        await resetMock(endpoint);
+
+        // Client-default payer reaches list.
+        payerClient.listSync({ prefix: "payer" });
+        let caps = await capturesOf(endpoint);
+        const listCap = caps.find((c) => c.method === "GET" && c.url.includes("list-type=2"));
+        assert.strictEquals(listCap.headers["x-amz-request-payer"], "requester");
+
+        // Per-call payer reaches batched deleteMany.
+        await resetMock(endpoint);
+        client.deleteManySync(["payer.bin"], { requestPayer: "requester" });
+        caps = await capturesOf(endpoint);
+        const delBatch = caps.find((c) => c.method === "POST" && c.body.includes("<Delete>"));
+        assert.ok(delBatch, "batched delete captured");
+        assert.strictEquals(delBatch.headers["x-amz-request-payer"], "requester");
+
+        // Payer reaches every multipart operation incl. abort cleanup.
+        await resetMock(endpoint);
+        const w = client.file("payer-multi.bin").writer({ partSize: 1024, requestPayer: "requester" });
+        await w.write(new Uint8Array(1500).fill(9));
+        await w.end();
+        caps = await capturesOf(endpoint);
+        for (const [label, cap] of [
+            ["create", caps.find((c) => c.method === "POST" && c.url.includes("uploads="))],
+            ["part", caps.find((c) => c.method === "PUT" && c.url.includes("partNumber="))],
+            ["complete", caps.find((c) => c.method === "POST" && c.url.includes("uploadId="))],
+        ]) {
+            assert.ok(cap, `${label} captured`);
+            assert.strictEquals(cap.headers["x-amz-request-payer"], "requester", `${label} payer`);
+        }
+        const w2 = client.file("payer-abort.bin").writer({ partSize: 1024, requestPayer: "requester" });
+        await w2.write(new Uint8Array(1500).fill(1));
+        await resetMock(endpoint);
+        await w2.abort();
+        caps = await capturesOf(endpoint);
+        const abortCap = caps.find((c) => c.method === "DELETE" && c.url.includes("uploadId="));
+        assert.ok(abortCap, "abort captured");
+        assert.strictEquals(abortCap.headers["x-amz-request-payer"], "requester");
+
+        // Oversized explicit range fails with VAEL_S3_LIMIT, cap untouched.
+        let rangeErr;
+        try { client.file("payer-multi.bin").slice(0, 100).bytesSync({ maxBytes: 10 }); }
+        catch (e) { rangeErr = e; }
+        assert.strictEquals(rangeErr?.code, "VAEL_S3_LIMIT");
+
+        // Empty slices still validate signal/preconditions.
+        client.writeSync("empty.bin", "0123456789");
+        const controller = new AbortController();
+        controller.abort();
+        let abortErr;
+        try { client.file("empty.bin").slice(5, 5).bytesSync({ signal: controller.signal }); }
+        catch (e) { abortErr = e; }
+        assert.strictEquals(abortErr?.code, "VAEL_S3_ABORTED");
+        let preErr;
+        try { client.file("empty.bin").slice(5, 5).bytesSync({ ifMatch: '"bogus"' }); }
+        catch (e) { preErr = e; }
+        assert.strictEquals(preErr?.code, "VAEL_S3_PRECONDITION");
+        assert.strictEquals(client.file("empty.bin").slice(5, 5).bytesSync({ ifMatch: '"etag"' }).length, 0);
+        payerClient.close();
+        client.close();
+    } finally {
+        mock.close();
+    }
+});
+
+test("vael:s3 credential rotation replaces the whole set atomically", async () => {
+    const mock = await startMockS3();
+    try {
+        const { endpoint } = mock;
+        let step = 0;
+        const client = new S3Client({
+            bucket: "testbucket", endpoint, region: "us-east-1",
+            accessKeyId: "BASEKEY", secretAccessKey: "base-secret", sessionToken: "base-token",
+            allowInsecureHttp: true, allowPrivateIps: true,
+            credentials: () => {
+                step += 1;
+                if (step === 1) {
+                    return { accessKeyId: "AKIDEXAMPLE", secretAccessKey: "test-secret", sessionToken: "temp-token" };
+                }
+                // Long-lived keys without a session token: the old
+                // (base/temp) token must NOT be retained.
+                return { accessKeyId: "AKIDEXAMPLE", secretAccessKey: "test-secret" };
+            },
+        });
+        client.writeSync("rot.bin", "rotated");
+        assert.strictEquals(client.textSync("rot.bin"), "rotated");
+        await resetMock(endpoint);
+        assert.strictEquals(client.textSync("rot.bin"), "rotated");
+        const caps = await capturesOf(endpoint);
+        const getCap = caps.find((c) => c.method === "GET");
+        assert.ok(getCap, "second GET captured");
+        assert.strictEquals(getCap.headers["x-amz-security-token"], undefined);
+        client.close();
+    } finally {
+        mock.close();
+    }
+});
+
+test("vael:s3 writer abort racing initiation and incremental stream write", async () => {
+    const mock = await startMockS3();
+    try {
+        const { endpoint } = mock;
+        const client = makeClient(endpoint);
+
+        // Abort while CreateMultipartUpload is in flight: the late
+        // upload id is aborted, no part is uploaded afterwards.
+        await resetMock(endpoint);
+        await mockControl(endpoint, "/__control__", { delayCreateMs: 400 });
+        const w = client.file("race.bin").writer({ partSize: 1024 });
+        const pendingWrite = w.write(new Uint8Array(1500).fill(4));
+        // Let initiation actually get in flight (mock delays it 400ms),
+        // then abort mid-initiation.
+        await new Promise((r) => setTimeout(r, 80));
+        const aborted = w.abort();
+        let writeErr;
+        try { await pendingWrite; } catch (e) { writeErr = e; }
+        await aborted;
+        assert.ok(writeErr instanceof S3Error, "raced write rejects");
+        let caps = await capturesOf(endpoint);
+        assert.ok(
+            !caps.some((c) => c.method === "PUT" && c.url.includes("partNumber=")),
+            "no part uploaded after abort: " + JSON.stringify(caps.map((c) => c.method + " " + c.url)),
+        );
+        assert.ok(
+            caps.some((c) => c.method === "DELETE" && c.url.includes("uploadId=")),
+            "late initiation aborted server-side",
+        );
+        assert.ok(!client.existsSync("race.bin"));
+        await mockControl(endpoint, "/__control__", { delayCreateMs: 0 });
+
+        // ReadableStream uploads pipe incrementally through the writer.
+        let pulls = 0;
+        const src = new ReadableStream({
+            pull(controller) {
+                pulls += 1;
+                if (pulls === 1) controller.enqueue(new Uint8Array(700).fill(1));
+                else if (pulls === 2) controller.enqueue(new Uint8Array(700).fill(2));
+                else controller.close();
+            },
+        });
+        await client.write("streamed.bin", src, { partSize: 1024 });
+        const streamed = client.bytesSync("streamed.bin");
+        assert.strictEquals(streamed.length, 1400);
+        assert.strictEquals(streamed[0], 1);
+        assert.strictEquals(streamed[1399], 2);
+
+        // When the upload fails mid-stream, the source reader is
+        // cancelled/released in `finally` (observed via source cancel).
+        await mockControl(endpoint, "/__control__", { failPartNumber: 1 });
+        let cancelSeen = false;
+        let emitted = 0;
+        const bad = new ReadableStream({
+            pull(controller) {
+                emitted += 1;
+                if (emitted === 1) controller.enqueue(new Uint8Array(1500).fill(5));
+                // Later pulls never enqueue: the write fails on part 1
+                // before another read is issued.
+            },
+            cancel() { cancelSeen = true; },
+        });
+        let streamErr;
+        try { await client.write("badstream.bin", bad, { partSize: 1024 }); }
+        catch (e) { streamErr = e; }
+        assert.ok(streamErr instanceof S3Error, "upload error surfaces: " + streamErr);
+        assert.ok(cancelSeen, "source reader cancelled/released on failure");
+        assert.ok(!client.existsSync("badstream.bin"));
+        await mockControl(endpoint, "/__control__", { failPartNumber: null });
+
+        client.close();
+    } finally {
+        mock.close();
+    }
+});

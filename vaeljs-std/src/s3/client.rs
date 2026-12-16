@@ -7,7 +7,7 @@
 //! checked before every attempt and between retry backoffs (the `ureq`
 //! transport itself is bounded by the per-request timeout).
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,11 +22,11 @@ use crate::fetch::FetchCancelToken;
 use crate::fetch::security::SsrfGuardResolver;
 use crate::s3::config::{
     AddressingStyle, ChecksumAlgorithm, ChecksumPolicy, DEFAULT_MAX_KEYS, MAX_PART_COUNT,
-    ResolvedEndpoint, S3Config, address, is_path_style, validate_bucket,
+    MAX_PART_SIZE_BYTES, ResolvedEndpoint, S3Config, address, is_path_style, validate_bucket,
     validate_bucket_virtual_hosted, validate_header_name, validate_header_value, validate_key,
     validate_part_size, validate_version_id,
 };
-use crate::s3::error::{S3Error, S3ErrorCode, S3Result};
+use crate::s3::error::{S3Error, S3ErrorCode, S3Result, scrub_diagnostic};
 use crate::s3::sign::{
     DateTimeParts, base64_decode, base64_encode, canonical_query, format_amz_date,
     format_date_stamp, md5_base64, parse_http_date, parts_from_timestamp, sha256_hex, signing_key,
@@ -70,6 +70,14 @@ pub struct PutOptions {
 pub struct StatOptions {
     /// `versionId` query parameter.
     pub version_id: Option<String>,
+    /// `If-Match` precondition header.
+    pub if_match: Option<String>,
+    /// `If-None-Match` precondition header.
+    pub if_none_match: Option<String>,
+    /// `If-Modified-Since` precondition header (HTTP-date string).
+    pub if_modified_since: Option<String>,
+    /// `If-Unmodified-Since` precondition header (HTTP-date string).
+    pub if_unmodified_since: Option<String>,
     /// Requester-pays marker.
     pub request_payer: bool,
 }
@@ -374,6 +382,199 @@ impl std::fmt::Debug for S3Client {
     }
 }
 
+/// Socket transport whose reads/writes abort immediately when the
+/// paired [`FetchCancelToken`] is cancelled: the token holds a cloned
+/// `TcpStream` handle (attached at connect, the same pattern as
+/// `fetch`'s cancellable stream) so `cancel()` shuts the socket down
+/// from any thread without waiting on a reader mutex.
+#[derive(Debug)]
+struct CancellableSocketTransport {
+    stream: std::sync::Arc<std::net::TcpStream>,
+    buffers: ureq::unversioned::transport::LazyBuffers,
+    cancel: FetchCancelToken,
+    timeout_read: Option<Duration>,
+    timeout_write: Option<Duration>,
+}
+
+impl Drop for CancellableSocketTransport {
+    fn drop(&mut self) {
+        self.cancel.clear_stream();
+    }
+}
+
+fn cancelled_io_error() -> ureq::Error {
+    ureq::Error::Io(io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "s3 operation cancelled",
+    ))
+}
+
+impl ureq::unversioned::transport::Transport for CancellableSocketTransport {
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<(), ureq::Error> {
+        if self.cancel.is_cancelled() {
+            return Err(cancelled_io_error());
+        }
+        use ureq::unversioned::transport::Buffers as _;
+        let limit = timeout.for_write().not_zero().map(|d| *d);
+        if limit != self.timeout_write {
+            self.stream.set_write_timeout(limit)?;
+            self.timeout_write = limit;
+        }
+        let output: Vec<u8> = self.buffers.output()[..amount].to_vec();
+        let mut stream_ref: &std::net::TcpStream = &self.stream;
+        match stream_ref.write_all(&output) {
+            Ok(()) => Ok(()),
+            Err(_) if self.cancel.is_cancelled() => Err(cancelled_io_error()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                Err(ureq::Error::Timeout(timeout.reason))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<bool, ureq::Error> {
+        if self.cancel.is_cancelled() {
+            return Err(cancelled_io_error());
+        }
+        use ureq::unversioned::transport::Buffers as _;
+        let limit = timeout.for_read().not_zero().map(|d| *d);
+        if limit != self.timeout_read {
+            self.stream.set_read_timeout(limit)?;
+            self.timeout_read = limit;
+        }
+        let amount = {
+            let input = self.buffers.input_append_buf();
+            let mut stream_ref: &std::net::TcpStream = &self.stream;
+            loop {
+                match stream_ref.read(input) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) if self.cancel.is_cancelled() => return Err(cancelled_io_error()),
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                        return Err(ureq::Error::Timeout(timeout.reason));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        if self.cancel.is_cancelled() {
+            return Err(cancelled_io_error());
+        }
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        // Probe like ureq's TcpTransport: non-blocking peek, then restore.
+        let was_nonblocking = self.stream.set_nonblocking(true).is_err();
+        if was_nonblocking {
+            return false;
+        }
+        let mut buf = [0u8; 1];
+        let mut stream_ref: &std::net::TcpStream = &self.stream;
+        let open =
+            matches!(stream_ref.read(&mut buf), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+        let _ = self.stream.set_nonblocking(false);
+        open
+    }
+
+    fn is_tls(&self) -> bool {
+        false
+    }
+}
+
+/// Connector producing [`CancellableSocketTransport`]s. The socket is
+/// attached to the paired cancel token at connect time and registered
+/// as a ureq shutdown handle, so cancellation (or `Agent::shutdown`)
+/// wakes blocked reads immediately.
+#[derive(Debug)]
+struct CancellableSocketConnector {
+    cancel: FetchCancelToken,
+}
+
+impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
+    for CancellableSocketConnector
+{
+    type Out = ureq::unversioned::transport::Either<In, CancellableSocketTransport>;
+
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        use ureq::unversioned::transport::Either;
+        if let Some(transport) = chained {
+            return Ok(Some(Either::A(transport)));
+        }
+        if self.cancel.is_cancelled() {
+            return Err(cancelled_io_error());
+        }
+        let per_addr_timeout = details.timeout.not_zero().map(|d| *d);
+        let mut last_err: Option<ureq::Error> = None;
+        let mut connected: Option<std::net::TcpStream> = None;
+        for addr in details.addrs.iter() {
+            if self.cancel.is_cancelled() {
+                return Err(cancelled_io_error());
+            }
+            let attempt = match per_addr_timeout {
+                Some(when) => std::net::TcpStream::connect_timeout(addr, when),
+                None => std::net::TcpStream::connect(addr),
+            };
+            match attempt {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Err(e) => last_err = Some(e.into()),
+            }
+        }
+        let stream = connected.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "no resolved addresses",
+                ))
+            })
+        })?;
+        if details.config.no_delay() {
+            let _ = stream.set_nodelay(true);
+        }
+        // Attach a clone to the cancel token: `cancel()` then shuts the
+        // live socket down even mid-read on another thread.
+        self.cancel
+            .attach_stream(&stream)
+            .map_err(|_| cancelled_io_error())?;
+        let shared = std::sync::Arc::new(stream);
+        (details.register_shutdown)(std::sync::Arc::downgrade(&shared)
+            as std::sync::Weak<dyn ureq::unversioned::transport::ShutdownHandle>)?;
+        let transport = CancellableSocketTransport {
+            stream: shared,
+            buffers: ureq::unversioned::transport::LazyBuffers::new(
+                details.config.input_buffer_size(),
+                details.config.output_buffer_size(),
+            ),
+            cancel: self.cancel.clone(),
+            timeout_read: None,
+            timeout_write: None,
+        };
+        Ok(Some(Either::B(transport)))
+    }
+}
+
 impl S3Client {
     /// Validates `config` and resolves the endpoint.
     ///
@@ -395,6 +596,20 @@ impl S3Client {
     #[must_use]
     pub fn region(&self) -> &str {
         &self.endpoint.region
+    }
+
+    fn diagnostic_secrets(&self) -> Vec<&str> {
+        let mut secrets = Vec::new();
+        if let Some(v) = &self.config.access_key_id {
+            secrets.push(v.as_str());
+        }
+        if let Some(v) = &self.config.secret_access_key {
+            secrets.push(v.as_str());
+        }
+        if let Some(v) = &self.config.session_token {
+            secrets.push(v.as_str());
+        }
+        secrets
     }
 
     /// Returns the effective endpoint URL string (no credentials, no query).
@@ -429,7 +644,7 @@ impl S3Client {
         address(&self.endpoint, &self.config, bucket, key)
     }
 
-    fn build_agent(&self, deadline: Instant) -> ureq::Agent {
+    fn build_agent(&self, deadline: Instant, cancel: Option<&FetchCancelToken>) -> ureq::Agent {
         #[allow(deprecated)]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let tls_config = ureq::tls::TlsConfig::builder()
@@ -438,7 +653,7 @@ impl S3Client {
             .root_certs(ureq::tls::RootCerts::WebPki)
             .build();
         let config = ureq::config::Config::builder()
-            .https_only(false)
+            .https_only(!self.config.allow_insecure_http)
             .max_redirects(0)
             .http_status_as_error(false)
             // Explicit: never pick up ambient HTTP(S)_PROXY.
@@ -453,9 +668,14 @@ impl S3Client {
             .accept_encoding("")
             .user_agent("")
             .build();
+        use ureq::unversioned::transport::Connector as _;
+        let token = cancel.cloned().unwrap_or_default();
+        let connector = ()
+            .chain(CancellableSocketConnector { cancel: token })
+            .chain(ureq::unversioned::transport::RustlsConnector::default());
         ureq::Agent::with_parts(
             config,
-            ureq::unversioned::transport::DefaultConnector::default(),
+            connector,
             SsrfGuardResolver::new(self.config.allow_private_ips, deadline),
         )
     }
@@ -530,7 +750,7 @@ impl S3Client {
         read_limit: usize,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<RawResponse> {
-        let open = self.execute_open(method, target, query, extra_headers, body)?;
+        let open = self.execute_open(method, target, query, extra_headers, body, cancel)?;
         let status = open.status;
         let headers = open.headers;
         let body_out = if method == "HEAD" || status == 204 {
@@ -559,6 +779,7 @@ impl S3Client {
         query: &[(String, String)],
         extra_headers: &[(String, String)],
         body: Option<&[u8]>,
+        cancel: Option<&FetchCancelToken>,
     ) -> S3Result<OpenResponse> {
         for (name, value) in extra_headers {
             validate_header_name(name)?;
@@ -569,7 +790,8 @@ impl S3Client {
             validate_header_value(value)?;
         }
         let deadline = Instant::now() + self.config.timeout;
-        let agent = self.build_agent(deadline);
+        check_cancelled(cancel)?;
+        let agent = self.build_agent(deadline, cancel);
         let body_bytes: &[u8] = body.unwrap_or(&[]);
         let has_checksum_header = extra_headers
             .iter()
@@ -796,13 +1018,18 @@ impl S3Client {
                     | "ServiceUnavailable"
             )
             || status == 503;
+        let secrets = self.diagnostic_secrets();
         S3Error {
             code,
-            message: Box::from(default_message),
+            message: Box::from(scrub_diagnostic(&default_message, &secrets)),
             status: Some(status),
-            s3_code: s3_code.map(Box::from),
-            request_id: request_id.or(xml_request_id).map(Box::from),
-            host_id: host_id.or(xml_host_id).map(Box::from),
+            s3_code: s3_code.map(|v| Box::from(scrub_diagnostic(&v, &secrets))),
+            request_id: request_id
+                .or(xml_request_id)
+                .map(|v| Box::from(scrub_diagnostic(&v, &secrets))),
+            host_id: host_id
+                .or(xml_host_id)
+                .map(|v| Box::from(scrub_diagnostic(&v, &secrets))),
             bucket: Some(Box::from(bucket)),
             key: key.map(Box::from),
             retryable,
@@ -842,10 +1069,18 @@ impl S3Client {
         if let Some(v) = &opts.if_none_match {
             push("if-none-match", v)?;
         }
-        for (name, value) in &opts.metadata {
-            validate_header_name(&format!("x-amz-meta-{name}"))?;
-            validate_header_value(value)?;
-            headers.push((format!("x-amz-meta-{name}"), value.clone()));
+        {
+            let mut seen: Vec<String> = Vec::new();
+            for (name, value) in &opts.metadata {
+                validate_header_name(&format!("x-amz-meta-{name}"))?;
+                validate_header_value(value)?;
+                let normalized = format!("x-amz-meta-{name}").to_ascii_lowercase();
+                if seen.contains(&normalized) {
+                    return Err(invalid("duplicate metadata header name"));
+                }
+                seen.push(normalized);
+                headers.push((format!("x-amz-meta-{name}"), value.clone()));
+            }
         }
         headers.extend(Self::payer_header(
             opts.request_payer,
@@ -904,7 +1139,18 @@ impl S3Client {
         if let Some(v) = &opts.version_id {
             query.push(("versionId".to_owned(), v.clone()));
         }
-        let headers = Self::payer_header(opts.request_payer, self.config.request_payer);
+        let mut headers = Self::payer_header(opts.request_payer, self.config.request_payer);
+        for (name, value) in [
+            ("if-match", &opts.if_match),
+            ("if-none-match", &opts.if_none_match),
+            ("if-modified-since", &opts.if_modified_since),
+            ("if-unmodified-since", &opts.if_unmodified_since),
+        ] {
+            if let Some(v) = value {
+                validate_header_value(v)?;
+                headers.push((name.to_owned(), v.clone()));
+            }
+        }
         let resp = self.execute(
             "HEAD",
             &target,
@@ -924,7 +1170,7 @@ impl S3Client {
         let last_modified_ms = resp
             .header("last-modified")
             .and_then(parse_http_date)
-            .map(|s| s * 1000)
+            .and_then(|s| s.checked_mul(1000))
             .unwrap_or(0);
         let mut checksums: Vec<(String, String)> = Vec::new();
         for (algo, header) in [
@@ -1026,19 +1272,31 @@ impl S3Client {
         }
         let target = self.target(&bucket, Some(key));
         let mut headers: Vec<(String, String)> = Vec::new();
-        let mut limit = limit_override.unwrap_or(self.config.max_read_bytes);
+        // The caller's cap is a ceiling: a ranged read never raises it.
+        // An oversized explicit range fails fast with VAEL_S3_LIMIT
+        // instead of silently widening the memory bound.
+        let limit = limit_override
+            .unwrap_or(self.config.max_read_bytes)
+            .min(512 * 1024 * 1024);
+        if limit == 0 {
+            return Err(S3Error::new(
+                S3ErrorCode::Limit,
+                "maxBytes/maxReadBytes must be at least 1 byte",
+            ));
+        }
         if let Some((start, end)) = range {
             let value = match end {
                 Some(end) => {
                     if end < start {
                         return Err(invalid("range end must be >= range start"));
                     }
-                    limit = limit.max(
-                        (end - start + 1)
-                            .min(512 * 1024 * 1024u64)
-                            .try_into()
-                            .unwrap_or(usize::MAX),
-                    );
+                    let range_len = end - start + 1;
+                    if range_len > limit as u64 {
+                        return Err(S3Error::new(
+                            S3ErrorCode::Limit,
+                            "range length exceeds the configured maxBytes/maxReadBytes limit",
+                        ));
+                    }
                     format!("bytes={start}-{end}")
                 }
                 None => format!("bytes={start}-"),
@@ -1090,7 +1348,7 @@ impl S3Client {
         let last_modified_ms = resp
             .header("last-modified")
             .and_then(parse_http_date)
-            .map(|s| s * 1000);
+            .and_then(|s| s.checked_mul(1000));
         let version_id = resp.header("x-amz-version-id").map(ToOwned::to_owned);
         Ok(GetBytesResult {
             bytes: resp.body,
@@ -1163,7 +1421,7 @@ impl S3Client {
             query.push(("versionId".to_owned(), v.clone()));
         }
         check_cancelled(Some(&cancel))?;
-        let open = self.execute_open("GET", &target, &query, &headers, None)?;
+        let open = self.execute_open("GET", &target, &query, &headers, None, Some(&cancel))?;
         if !(200..=299).contains(&open.status) {
             let mut raw = RawResponse {
                 status: open.status,
@@ -1239,7 +1497,11 @@ impl S3Client {
         opts: &PutOptions,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<PutResult> {
-        let target = self.target(bucket, Some(key));
+        // Centralized bucket/key policy on EVERY path, including the
+        // Rust writer's single-PUT finish which bypasses `put_bytes`.
+        let bucket = self.bucket_or(Some(bucket))?;
+        validate_key(key)?;
+        let target = self.target(&bucket, Some(key));
         let mut headers = self.put_headers(opts, data.len())?;
         let mut checksum_sent: Option<ChecksumValue> = None;
         if let Some(algo) = self.effective_checksum(opts) {
@@ -1257,14 +1519,14 @@ impl S3Client {
             &headers,
             Some(data.to_vec()),
             crate::s3::xml::MAX_XML_BYTES,
-            bucket,
+            &bucket,
             Some(key),
             cancel,
             false,
         )?;
         Ok(PutResult {
             key: key.to_owned(),
-            bucket: bucket.to_owned(),
+            bucket: bucket.clone(),
             etag: resp.header("etag").unwrap_or_default().to_owned(),
             size: data.len() as u64,
             version_id: resp.header("x-amz-version-id").map(ToOwned::to_owned),
@@ -1336,6 +1598,12 @@ impl S3Client {
         )?;
         let doc =
             parse_bounded(&resp.body).map_err(|e| e.with_context(Some(&bucket), Some(key)))?;
+        if let Some(err) =
+            embedded_error(&doc, resp.status, &bucket, key, &self.diagnostic_secrets())
+        {
+            return Err(err);
+        }
+        expect_root(&doc, "InitiateMultipartUploadResult", &bucket, Some(key))?;
         doc.child_text("UploadId")
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
@@ -1363,6 +1631,38 @@ impl S3Client {
         checksum: Option<ChecksumAlgorithm>,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<String> {
+        self.upload_part_payer(
+            bucket,
+            key,
+            upload_id,
+            part_number,
+            data,
+            checksum,
+            false,
+            cancel,
+        )
+    }
+
+    /// `UploadPart` with an explicit requester-pays marker.
+    ///
+    /// # Errors
+    ///
+    /// `VAEL_S3_LIMIT` when `part_number` exceeds `10000` or the payload
+    /// exceeds the maximum part size; `VAEL_S3_INVALID_OPTION` for a
+    /// zero part number or empty upload id. Bounds are enforced before
+    /// any allocation or send.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_part_payer(
+        &self,
+        bucket: Option<&str>,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        data: &[u8],
+        checksum: Option<ChecksumAlgorithm>,
+        request_payer: bool,
+        cancel: Option<&FetchCancelToken>,
+    ) -> S3Result<String> {
         let bucket = self.bucket_or(bucket)?;
         validate_key(key)?;
         if upload_id.is_empty() {
@@ -1371,8 +1671,21 @@ impl S3Client {
         if part_number == 0 {
             return Err(invalid("part_number must be >= 1"));
         }
+        if part_number as usize > MAX_PART_COUNT {
+            return Err(S3Error::new(
+                S3ErrorCode::Limit,
+                format!("part_number exceeds maximum {MAX_PART_COUNT}"),
+            ));
+        }
+        if data.len() > MAX_PART_SIZE_BYTES {
+            return Err(S3Error::new(
+                S3ErrorCode::Limit,
+                format!("part payload exceeds maximum part size {MAX_PART_SIZE_BYTES} bytes"),
+            ));
+        }
         let target = self.target(&bucket, Some(key));
         let mut headers: Vec<(String, String)> = Vec::new();
+        headers.extend(Self::payer_header(request_payer, self.config.request_payer));
         if let Some(algo) = checksum.or_else(|| {
             if self.config.checksum_policy == ChecksumPolicy::Always {
                 self.config.checksum_algorithm
@@ -1513,9 +1826,12 @@ impl S3Client {
             });
         }
         let doc = parse_bounded(&resp.body)?;
-        if let Some(err) = embedded_error(&doc, resp.status, &bucket, key) {
+        if let Some(err) =
+            embedded_error(&doc, resp.status, &bucket, key, &self.diagnostic_secrets())
+        {
             return Err(err);
         }
+        expect_root(&doc, "CompleteMultipartUploadResult", &bucket, Some(key))?;
         let etag = doc
             .child_text("ETag")
             .filter(|v| !v.is_empty())
@@ -1558,14 +1874,34 @@ impl S3Client {
         upload_id: &str,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<()> {
+        self.abort_multipart_payer(bucket, key, upload_id, false, cancel)
+    }
+
+    /// `AbortMultipartUpload` with an explicit requester-pays marker.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport/HTTP errors.
+    pub fn abort_multipart_payer(
+        &self,
+        bucket: Option<&str>,
+        key: &str,
+        upload_id: &str,
+        request_payer: bool,
+        cancel: Option<&FetchCancelToken>,
+    ) -> S3Result<()> {
         let bucket = self.bucket_or(bucket)?;
         validate_key(key)?;
+        if upload_id.is_empty() {
+            return Err(invalid("upload_id must not be empty"));
+        }
         let target = self.target(&bucket, Some(key));
+        let headers = Self::payer_header(request_payer, self.config.request_payer);
         let _ = self.execute(
             "DELETE",
             &target,
             &[("uploadId".to_owned(), upload_id.to_owned())],
-            &[],
+            &headers,
             None,
             crate::s3::xml::MAX_XML_BYTES,
             &bucket,
@@ -1574,6 +1910,27 @@ impl S3Client {
             true,
         )?;
         Ok(())
+    }
+
+    /// Best-effort abort cleanup under a short independent deadline
+    /// (10s, no retries), ignoring the caller's cancellation token and
+    /// normal request timeout/retry policy.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport/HTTP errors from the cleanup attempt.
+    pub fn abort_multipart_cleanup(
+        &self,
+        bucket: Option<&str>,
+        key: &str,
+        upload_id: &str,
+        request_payer: bool,
+    ) -> S3Result<()> {
+        let mut config = self.config.clone();
+        config.timeout = Duration::from_secs(10);
+        config.retry = 0;
+        let client = S3Client::new(config)?;
+        client.abort_multipart_payer(bucket, key, upload_id, request_payer, None)
     }
 
     /// `DeleteObject`.
@@ -1676,6 +2033,25 @@ impl S3Client {
         sequential_fallback: bool,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<DeleteManyResult> {
+        self.delete_many_entries_payer(bucket, entries, quiet, sequential_fallback, false, cancel)
+    }
+
+    /// [`Self::delete_many_entries`] with an explicit requester-pays marker.
+    ///
+    /// # Errors
+    ///
+    /// Fails up-front for an empty entry list or more than `1000`
+    /// entries in batched mode; per-key service errors are in-band.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delete_many_entries_payer(
+        &self,
+        bucket: Option<&str>,
+        entries: &[DeleteObjectEntry],
+        quiet: bool,
+        sequential_fallback: bool,
+        request_payer: bool,
+        cancel: Option<&FetchCancelToken>,
+    ) -> S3Result<DeleteManyResult> {
         let bucket = self.bucket_or(bucket)?;
         if entries.is_empty() {
             return Err(invalid("keys must not be empty for delete_many"));
@@ -1693,7 +2069,7 @@ impl S3Client {
                     Some(&bucket),
                     &entry.key,
                     entry.version_id.as_deref(),
-                    false,
+                    request_payer,
                     cancel,
                 ) {
                     Ok(()) => out.deleted.push(DeletedEntry {
@@ -1734,7 +2110,7 @@ impl S3Client {
             ("content-type".to_owned(), "application/xml".to_owned()),
             ("content-md5".to_owned(), md5_base64(&body_bytes)),
         ];
-        headers.extend(Self::payer_header(false, self.config.request_payer));
+        headers.extend(Self::payer_header(request_payer, self.config.request_payer));
         let resp = self.execute(
             "POST",
             &target,
@@ -1748,19 +2124,24 @@ impl S3Client {
             false,
         )?;
         if resp.body.is_empty() {
-            return Ok(DeleteManyResult {
-                deleted: entries
-                    .iter()
-                    .map(|e| DeletedEntry {
-                        key: e.key.clone(),
-                        version_id: e.version_id.clone(),
-                        delete_marker: None,
-                    })
-                    .collect(),
-                errors: Vec::new(),
-            });
+            return Err(S3Error::new(
+                S3ErrorCode::MalformedResponse,
+                "DeleteObjects returned an empty body without a <DeleteResult>",
+            )
+            .with_context(Some(&bucket), None));
         }
         let doc = parse_bounded(&resp.body).map_err(|e| e.with_context(Some(&bucket), None))?;
+        if let Some(err) = embedded_error(
+            &doc,
+            resp.status,
+            &bucket,
+            entries.first().map(|e| e.key.as_str()).unwrap_or(""),
+            &self.diagnostic_secrets(),
+        ) {
+            return Err(err);
+        }
+        expect_root(&doc, "DeleteResult", &bucket, None)?;
+        let secrets = self.diagnostic_secrets();
         let mut out = DeleteManyResult::default();
         for deleted in doc.children_named("Deleted") {
             out.deleted.push(DeletedEntry {
@@ -1768,24 +2149,15 @@ impl S3Client {
                 version_id: deleted.child_text("VersionId"),
                 delete_marker: deleted
                     .child_text("DeleteMarker")
-                    .map(|v| v.eq_ignore_ascii_case("true")),
+                    .map(|v| v.trim().eq_ignore_ascii_case("true")),
             });
         }
         for err in doc.children_named("Error") {
             out.errors.push(DeleteErrorEntry {
                 key: err.child_text("Key").unwrap_or_default(),
-                code: err.child_text("Code").unwrap_or_default(),
-                message: err.child_text("Message").unwrap_or_default(),
+                code: scrub_diagnostic(&err.child_text("Code").unwrap_or_default(), &secrets),
+                message: scrub_diagnostic(&err.child_text("Message").unwrap_or_default(), &secrets),
             });
-        }
-        if out.deleted.is_empty() && out.errors.is_empty() && !quiet {
-            for entry in entries {
-                out.deleted.push(DeletedEntry {
-                    key: entry.key.clone(),
-                    version_id: entry.version_id.clone(),
-                    delete_marker: None,
-                });
-            }
         }
         Ok(out)
     }
@@ -1805,6 +2177,37 @@ impl S3Client {
         continuation_token: Option<&str>,
         max_keys: Option<u32>,
         fetch_owner: bool,
+        cancel: Option<&FetchCancelToken>,
+    ) -> S3Result<ListResult> {
+        self.list_payer(
+            bucket,
+            prefix,
+            delimiter,
+            start_after,
+            continuation_token,
+            max_keys,
+            fetch_owner,
+            false,
+            cancel,
+        )
+    }
+
+    /// `ListObjectsV2` one page with an explicit requester-pays marker.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport/HTTP errors and malformed XML.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_payer(
+        &self,
+        bucket: Option<&str>,
+        prefix: Option<&str>,
+        delimiter: Option<&str>,
+        start_after: Option<&str>,
+        continuation_token: Option<&str>,
+        max_keys: Option<u32>,
+        fetch_owner: bool,
+        request_payer: bool,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<ListResult> {
         let bucket = self.bucket_or(bucket)?;
@@ -1827,11 +2230,12 @@ impl S3Client {
             query.push(("fetch-owner".to_owned(), "true".to_owned()));
         }
         let target = self.target(&bucket, None);
+        let headers = Self::payer_header(request_payer, self.config.request_payer);
         let resp = self.execute(
             "GET",
             &target,
             &query,
-            &[],
+            &headers,
             None,
             crate::s3::xml::MAX_XML_BYTES,
             &bucket,
@@ -1840,6 +2244,7 @@ impl S3Client {
             true,
         )?;
         let doc = parse_bounded(&resp.body).map_err(|e| e.with_context(Some(&bucket), None))?;
+        expect_root(&doc, "ListBucketResult", &bucket, None)?;
         let mut contents: Vec<ObjectSummary> = Vec::new();
         for item in doc.children_named("Contents") {
             let owner = item.child("Owner");
@@ -1847,7 +2252,7 @@ impl S3Client {
                 key: item.child_text("Key").unwrap_or_default(),
                 size: item
                     .child_text("Size")
-                    .and_then(|v| v.parse().ok())
+                    .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(0),
                 etag: item.child_text("ETag").unwrap_or_default(),
                 last_modified_ms: item
@@ -1869,15 +2274,15 @@ impl S3Client {
             delimiter: doc.child_text("Delimiter"),
             max_keys: doc
                 .child_text("MaxKeys")
-                .and_then(|v| v.parse().ok())
+                .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(max_keys),
             key_count: doc
                 .child_text("KeyCount")
-                .and_then(|v| v.parse().ok())
+                .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(contents.len() as u32),
             is_truncated: doc
                 .child_text("IsTruncated")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
             next_continuation_token: doc.child_text("NextContinuationToken"),
             contents,
             common_prefixes,
@@ -1972,9 +2377,16 @@ impl S3Client {
         }
         let doc = parse_bounded(&resp.body)
             .map_err(|e| e.with_context(Some(&dest_bucket), Some(dest_key)))?;
-        if let Some(err) = embedded_error(&doc, resp.status, &dest_bucket, dest_key) {
+        if let Some(err) = embedded_error(
+            &doc,
+            resp.status,
+            &dest_bucket,
+            dest_key,
+            &self.diagnostic_secrets(),
+        ) {
             return Err(err);
         }
+        expect_root(&doc, "CopyObjectResult", &dest_bucket, Some(dest_key))?;
         let etag = doc
             .child_text("ETag")
             .filter(|v| !v.is_empty())
@@ -2044,6 +2456,41 @@ impl S3Client {
         };
         if !(1..=604_800).contains(&expires) {
             return Err(invalid("expiresIn must be between 1 and 604800 seconds"));
+        }
+        if let Some(v) = &opts.content_type {
+            validate_header_value(v)?;
+        }
+        if let Some(v) = &opts.acl {
+            validate_header_value(v)?;
+        }
+        for v in [
+            &opts.response_content_disposition,
+            &opts.response_content_type,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_header_value(v)?;
+        }
+        if let Some(v) = &opts.version_id {
+            validate_version_id(v)?;
+        }
+        {
+            let mut seen_query: Vec<String> = Vec::new();
+            for (name, value) in &opts.query {
+                validate_header_name(name)?;
+                validate_header_value(value)?;
+                let lowered = name.to_ascii_lowercase();
+                if lowered.starts_with("x-amz-") {
+                    return Err(invalid(
+                        "presign query must not contain reserved X-Amz-* parameters",
+                    ));
+                }
+                if seen_query.contains(&lowered) {
+                    return Err(invalid("presign query contains a duplicate parameter name"));
+                }
+                seen_query.push(lowered);
+            }
         }
         let parts = now_parts();
         let date_stamp = format_date_stamp(&parts);
@@ -2131,6 +2578,9 @@ pub struct GetBytesResult {
     pub version_id: Option<String>,
 }
 
+/// Maximum bytes allocated by one native [`S3GetStream::read_chunk`].
+pub const MAX_STREAM_READ_BYTES: usize = 4 * 1024 * 1024;
+
 /// A live S3 object download: one bounded socket read per
 /// [`Self::read_chunk`], closable immediately on cancel.
 pub struct S3GetStream {
@@ -2153,6 +2603,8 @@ impl S3GetStream {
     /// was cancelled, `VAEL_S3_NETWORK` on transport failure, and
     /// `VAEL_S3_CLOSED` after [`Self::close`]. An empty vec means EOF.
     pub fn read_chunk(&self, max_bytes: usize) -> S3Result<Vec<u8>> {
+        // Cap the native allocation regardless of the requested size.
+        let max_bytes = max_bytes.clamp(1, MAX_STREAM_READ_BYTES);
         check_cancelled(Some(&self.cancel))?;
         let mut guard = self
             .reader
@@ -2161,7 +2613,7 @@ impl S3GetStream {
         let Some(reader) = guard.as_mut() else {
             return Err(S3Error::new(S3ErrorCode::Closed, "stream is closed"));
         };
-        let mut buf = vec![0u8; max_bytes.max(1)];
+        let mut buf = vec![0u8; max_bytes];
         let n = loop {
             match reader.read(&mut buf) {
                 Ok(n) => break n,
@@ -2188,12 +2640,21 @@ impl S3GetStream {
         Ok(buf)
     }
 
-    /// Cancels and immediately drops the native reader/socket. Idempotent.
+    /// Cancels the paired token (shutting the socket down so any
+    /// blocked read wakes at once) and drops the native reader.
+    /// Non-blocking: never waits on the read mutex — if a read is in
+    /// flight the reader is dropped when that read unwinds. Idempotent.
     pub fn close(&self) {
         self.cancel.cancel();
-        if let Ok(mut guard) = self.reader.lock() {
+        if let Ok(mut guard) = self.reader.try_lock() {
             *guard = None;
         }
+    }
+
+    /// Triggers the paired cancellation token without touching the
+    /// reader lock (host `stream_close` path).
+    pub fn cancel(&self) {
+        self.cancel.cancel();
     }
 
     /// Whether this stream was cancelled via its token or [`Self::close`].
@@ -2269,7 +2730,8 @@ impl S3Writer {
     ) -> S3Result<()> {
         let client = self.client()?;
         if self.upload_id.is_none() {
-            validate_bucket(&self.bucket)?;
+            let client_check = self.client()?;
+            let _ = client_check.bucket_or(Some(&self.bucket))?;
             validate_key(&self.key)?;
             let upload_id =
                 client.create_multipart(Some(&self.bucket), &self.key, &self.opts, cancel)?;
@@ -2287,13 +2749,14 @@ impl S3Writer {
             .config
             .checksum_algorithm
             .filter(|_| self.client.config.checksum_policy == ChecksumPolicy::Always);
-        let etag = client.upload_part(
+        let etag = client.upload_part_payer(
             Some(&self.bucket),
             &self.key,
             self.upload_id.as_deref().expect("upload id"),
             part_number,
             &data,
             checksum,
+            self.opts.request_payer,
             cancel,
         )?;
         self.parts.push(WrittenPart { part_number, etag });
@@ -2406,7 +2869,12 @@ impl S3Writer {
         let _ = cancel; // cleanup must run even when the caller aborted
         if let Some(upload_id) = self.upload_id.clone() {
             let client = self.client()?;
-            client.abort_multipart(Some(&self.bucket), &self.key, &upload_id, None)?;
+            client.abort_multipart_cleanup(
+                Some(&self.bucket),
+                &self.key,
+                &upload_id,
+                self.opts.request_payer,
+            )?;
         }
         Ok(())
     }
@@ -2459,7 +2927,7 @@ pub fn parse_xml_timestamp_ms(value: &str) -> Option<i64> {
     let text = value.trim();
     // 2024-01-02T15:04:05.000Z / +00:00 suffixes share the first 19 chars.
     if text.len() < 19 {
-        return parse_http_date(text).map(|s| s * 1000);
+        return parse_http_date(text).and_then(|s| s.checked_mul(1000));
     }
     let date = text.get(..10)?;
     let time = text.get(11..19)?;
@@ -2471,8 +2939,40 @@ pub fn parse_xml_timestamp_ms(value: &str) -> Option<i64> {
     let hour: i64 = tparts.next()?.parse().ok()?;
     let minute: i64 = tparts.next()?.parse().ok()?;
     let second: i64 = tparts.next()?.parse().ok()?;
+    if !(1970..=2100).contains(&year)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
     let days = crate::s3::sign::days_from_civil(year, month, day);
-    Some((days * 86_400 + hour * 3600 + minute * 60 + second) * 1000)
+    days.checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?
+        .checked_mul(1000)
+}
+
+/// Requires the expected success root element for an operation.
+fn expect_root(
+    doc: &crate::s3::xml::XmlNode,
+    expected: &str,
+    bucket: &str,
+    key: Option<&str>,
+) -> S3Result<()> {
+    if doc.name == expected {
+        return Ok(());
+    }
+    Err(S3Error::new(
+        S3ErrorCode::MalformedResponse,
+        format!(
+            "response root <{}> does not match expected <{expected}>",
+            doc.name
+        ),
+    )
+    .with_context(Some(bucket), key))
 }
 
 /// Detects an S3 embedded error on an HTTP 200 response. The error
@@ -2484,6 +2984,7 @@ fn embedded_error(
     status: u16,
     bucket: &str,
     key: &str,
+    secrets: &[&str],
 ) -> Option<S3Error> {
     let err_node = if doc.name == "Error" {
         doc
@@ -2502,11 +3003,11 @@ fn embedded_error(
         .or_else(|| doc.child_text("HostId"));
     Some(S3Error {
         code: S3ErrorCode::Service,
-        message: Box::from(message),
+        message: Box::from(scrub_diagnostic(&message, secrets)),
         status: Some(status),
-        s3_code: Some(Box::from(code)),
-        request_id: request_id.map(Box::from),
-        host_id: host_id.map(Box::from),
+        s3_code: Some(Box::from(scrub_diagnostic(&code, secrets))),
+        request_id: request_id.map(|v| Box::from(scrub_diagnostic(&v, secrets))),
+        host_id: host_id.map(|v| Box::from(scrub_diagnostic(&v, secrets))),
         bucket: Some(Box::from(bucket)),
         key: Some(Box::from(key)),
         retryable: false,
@@ -2536,6 +3037,12 @@ fn read_bounded_cancellable(
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
+                if cancel.is_some_and(FetchCancelToken::is_cancelled) {
+                    return Err(S3Error::new(
+                        S3ErrorCode::Aborted,
+                        "operation cancelled via AbortSignal",
+                    ));
+                }
                 return Err(S3Error::new(
                     S3ErrorCode::Network,
                     "failed while reading response body",
@@ -2820,6 +3327,10 @@ fn dispatch_inner(
             let key = key_arg.ok_or_else(|| invalid("key is required"))?;
             let stat_opts = StatOptions {
                 version_id: get_str(args, "versionId").map(ToOwned::to_owned),
+                if_match: get_str(args, "ifMatch").map(ToOwned::to_owned),
+                if_none_match: get_str(args, "ifNoneMatch").map(ToOwned::to_owned),
+                if_modified_since: get_str(args, "ifModifiedSince").map(ToOwned::to_owned),
+                if_unmodified_since: get_str(args, "ifUnmodifiedSince").map(ToOwned::to_owned),
                 request_payer: get_str(args, "requestPayer") == Some("requester"),
             };
             let stat = client.stat_opts(bucket_ref, &key, &stat_opts, cancel)?;
@@ -2839,6 +3350,10 @@ fn dispatch_inner(
             let key = key_arg.ok_or_else(|| invalid("key is required"))?;
             let stat_opts = StatOptions {
                 version_id: get_str(args, "versionId").map(ToOwned::to_owned),
+                if_match: get_str(args, "ifMatch").map(ToOwned::to_owned),
+                if_none_match: get_str(args, "ifNoneMatch").map(ToOwned::to_owned),
+                if_modified_since: get_str(args, "ifModifiedSince").map(ToOwned::to_owned),
+                if_unmodified_since: get_str(args, "ifUnmodifiedSince").map(ToOwned::to_owned),
                 request_payer: get_str(args, "requestPayer") == Some("requester"),
             };
             Ok(json!(
@@ -2917,11 +3432,12 @@ fn dispatch_inner(
                         .collect()
                 })
                 .unwrap_or_default();
-            let result = client.delete_many_entries(
+            let result = client.delete_many_entries_payer(
                 bucket_ref,
                 &entries,
                 get_bool(args, "quiet", false),
                 get_bool(args, "sequentialFallback", false),
+                get_str(args, "requestPayer") == Some("requester"),
                 cancel,
             )?;
             Ok(json!({
@@ -2935,7 +3451,7 @@ fn dispatch_inner(
             }))
         }
         "list" => {
-            let result = client.list(
+            let result = client.list_payer(
                 bucket_ref,
                 get_str(args, "prefix"),
                 get_str(args, "delimiter"),
@@ -2943,6 +3459,7 @@ fn dispatch_inner(
                 get_str(args, "continuationToken"),
                 get_u64(args, "maxKeys").and_then(|v| u32::try_from(v).ok()),
                 get_bool(args, "fetchOwner", false),
+                get_str(args, "requestPayer") == Some("requester"),
                 cancel,
             )?;
             Ok(json!({
@@ -3041,13 +3558,14 @@ fn dispatch_inner(
                 .and_then(base64_decode)
                 .ok_or_else(|| invalid("dataBase64 is required"))?;
             let checksum = get_str(args, "checksumAlgorithm").and_then(ChecksumAlgorithm::parse);
-            let etag = client.upload_part(
+            let etag = client.upload_part_payer(
                 bucket_ref,
                 &key,
                 &upload_id,
                 part_number,
                 &data,
                 checksum,
+                get_str(args, "requestPayer") == Some("requester"),
                 cancel,
             )?;
             Ok(json!({"etag": etag}))
@@ -3093,7 +3611,18 @@ fn dispatch_inner(
             let upload_id = get_str(args, "uploadId")
                 .ok_or_else(|| invalid("uploadId is required"))?
                 .to_owned();
-            client.abort_multipart(bucket_ref, &key, &upload_id, cancel)?;
+            if get_bool(args, "cleanup", false) {
+                let payer = get_str(args, "requestPayer") == Some("requester");
+                client.abort_multipart_cleanup(bucket_ref, &key, &upload_id, payer)?;
+            } else {
+                client.abort_multipart_payer(
+                    bucket_ref,
+                    &key,
+                    &upload_id,
+                    get_str(args, "requestPayer") == Some("requester"),
+                    cancel,
+                )?;
+            }
             Ok(json!(null))
         }
         _ => Err(invalid(format!("unknown s3 operation: {op}"))),
@@ -3138,13 +3667,101 @@ mod tests {
             ..S3Config::default()
         };
         let client = S3Client::new(cfg).unwrap();
-        let agent = client.build_agent(Instant::now() + Duration::from_secs(5));
+        let agent = client.build_agent(Instant::now() + Duration::from_secs(5), None);
         let config = agent.config();
         assert_eq!(config.timeouts().connect, Some(Duration::from_millis(1234)));
         assert_eq!(
             config.max_response_header_size(),
             crate::fetch::MAX_RESPONSE_HEADER_BYTES
         );
+        assert!(
+            config.https_only(),
+            "https_only must be set without allow_insecure_http"
+        );
+    }
+
+    #[test]
+    fn diagnostic_scrubbing_bounds_and_redacts() {
+        let err = S3Error::new(
+            S3ErrorCode::Service,
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKID/20240101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeefcafe token TOPSECRETSECRET",
+        )
+        .scrub_secrets(&["TOPSECRETSECRET"]);
+        let rendered = format!("{err:?} {err}");
+        assert!(
+            !rendered.contains("deadbeefcafe"),
+            "signature leaked: {rendered}"
+        );
+        assert!(
+            !rendered.contains("TOPSECRETSECRET"),
+            "secret leaked: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Credential=AKID"),
+            "credential leaked: {rendered}"
+        );
+        let long = S3Error::new(S3ErrorCode::Service, "x".repeat(10_000));
+        assert!(long.message.len() <= crate::s3::error::MAX_DIAGNOSTIC_LEN);
+    }
+
+    #[test]
+    fn presign_rejects_reserved_and_duplicate_query() {
+        let cfg = S3Config {
+            access_key_id: Some(Zeroizing::new("AK".to_owned())),
+            secret_access_key: Some(Zeroizing::new("SK".to_owned())),
+            ..S3Config::default()
+        };
+        let client = S3Client::new(cfg).unwrap();
+        let reserved = PresignOptions {
+            query: vec![("X-Amz-Signature".to_owned(), "x".to_owned())],
+            ..PresignOptions::default()
+        };
+        assert_eq!(
+            client.presign(None, "k", &reserved).unwrap_err().code,
+            S3ErrorCode::InvalidOption
+        );
+        let dup = PresignOptions {
+            query: vec![
+                ("Response-Content-Type".to_owned(), "a".to_owned()),
+                ("response-content-type".to_owned(), "b".to_owned()),
+            ],
+            ..PresignOptions::default()
+        };
+        assert_eq!(
+            client.presign(None, "k", &dup).unwrap_err().code,
+            S3ErrorCode::InvalidOption
+        );
+        let bad_version = PresignOptions {
+            version_id: Some("a\r\nb".to_owned()),
+            ..PresignOptions::default()
+        };
+        assert_eq!(
+            client.presign(None, "k", &bad_version).unwrap_err().code,
+            S3ErrorCode::InvalidOption
+        );
+    }
+
+    #[test]
+    fn upload_part_and_range_bounds_fail_before_send() {
+        let cfg = S3Config {
+            bucket: Some("bkt".to_owned()),
+            endpoint: Some("http://127.0.0.1:9".to_owned()),
+            allow_insecure_http: true,
+            allow_private_ips: true,
+            access_key_id: Some(Zeroizing::new("AK".to_owned())),
+            secret_access_key: Some(Zeroizing::new("SK".to_owned())),
+            max_read_bytes: 16,
+            ..S3Config::default()
+        };
+        let client = S3Client::new(cfg).unwrap();
+        let err = client
+            .upload_part(None, "k", "upload", 10_001, b"x", None, None)
+            .unwrap_err();
+        assert_eq!(err.code, S3ErrorCode::Limit);
+        let err = client
+            .get_bytes(None, "k", Some((0, Some(100))), Some(10), None)
+            .unwrap_err();
+        assert_eq!(err.code, S3ErrorCode::Limit);
     }
 
     #[test]
@@ -3153,7 +3770,7 @@ mod tests {
             b"<Error><Code>SlowDown</Code><Message>slow</Message><RequestId>R1</RequestId></Error>",
         )
         .unwrap();
-        let err = embedded_error(&root, 200, "bkt", "k").unwrap();
+        let err = embedded_error(&root, 200, "bkt", "k", &[]).unwrap();
         assert_eq!(err.code, S3ErrorCode::Service);
         assert_eq!(err.s3_code.as_deref(), Some("SlowDown"));
         assert_eq!(err.request_id.as_deref(), Some("R1"));
@@ -3161,10 +3778,10 @@ mod tests {
             b"<CopyObjectResult><Error><Code>X</Code><Message>m</Message></Error></CopyObjectResult>",
         )
         .unwrap();
-        assert!(embedded_error(&child, 200, "bkt", "k").is_some());
+        assert!(embedded_error(&child, 200, "bkt", "k", &[]).is_some());
         let ok =
             crate::s3::xml::parse_bounded(b"<CopyObjectResult><ETag>e</ETag></CopyObjectResult>")
                 .unwrap();
-        assert!(embedded_error(&ok, 200, "bkt", "k").is_none());
+        assert!(embedded_error(&ok, 200, "bkt", "k", &[]).is_none());
     }
 }

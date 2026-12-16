@@ -114,6 +114,17 @@ function createVaelS3(host) {
         return out;
     }
 
+    // Reads an OWN data property only (never inherited, never via an
+    // accessor). Returns undefined when the key is not an own property.
+    function ownValue(obj, key, label) {
+        if (!hasOwn(obj, key)) return undefined;
+        const desc = getOpts(obj, key);
+        if (!desc || !("value" in desc)) {
+            throw new makeTypeError(label + "." + key + " must be a data property, not an accessor");
+        }
+        return desc.value;
+    }
+
     function checkKeys(opts, allowed, label) {
         const keys = objectKeys(opts);
         for (let i = 0; i < keys.length; i++) {
@@ -334,6 +345,13 @@ function createVaelS3(host) {
         if (!creds) return base;
         const out = objectCreate(null);
         for (const k of objectKeys(base)) out[k] = base[k];
+        // Replace ALL credential fields atomically as one set: clear any
+        // base (e.g. environment) values first, then apply the provider
+        // set. An omitted sessionToken clears the old token instead of
+        // mixing a stale temporary token with refreshed long-lived keys.
+        delete out.accessKeyId;
+        delete out.secretAccessKey;
+        delete out.sessionToken;
         if (creds.accessKeyId !== undefined) out.accessKeyId = creds.accessKeyId;
         if (creds.secretAccessKey !== undefined) out.secretAccessKey = creds.secretAccessKey;
         if (creds.sessionToken !== undefined) out.sessionToken = creds.sessionToken;
@@ -720,7 +738,9 @@ function createVaelS3(host) {
             defineOwn(this, "bucket", config.bucket, true, false);
             // endpoint/region/addressingStyle are informational defaults;
             // Rust resolves the effective values.
-            defineOwn(this, "endpoint", config.endpoint !== undefined ? config.endpoint : "https://s3.amazonaws.com", true, false);
+            // Raw endpoints are not enumerable: an endpoint string can
+            // embed userinfo and must not surface in JSON/spread output.
+            defineOwn(this, "endpoint", config.endpoint !== undefined ? config.endpoint : "https://s3.amazonaws.com", false, false);
             defineOwn(this, "region", config.region !== undefined ? config.region : "us-east-1", true, false);
             defineOwn(this, "addressingStyle", config.addressingStyle !== undefined ? config.addressingStyle : "auto", true, false);
         }
@@ -885,9 +905,12 @@ function createVaelS3(host) {
         const normalized = [];
         for (const item of keys) {
             if (typeof item === "string") normalized.push(item);
-            else if (isPlainObject(item) && typeof item.key === "string") {
-                const o = objectCreate(null); o.key = item.key;
-                if (item.versionId !== undefined) o.versionId = checkVersionId(item.versionId, "deleteMany versionId");
+            else if (isPlainObject(item)) {
+                const itemKey = ownValue(item, "key", "deleteMany entry");
+                if (typeof itemKey !== "string") throw new makeTypeError("deleteMany keys must be strings or {key, versionId} objects");
+                const o = objectCreate(null); o.key = itemKey;
+                const itemVersion = ownValue(item, "versionId", "deleteMany entry");
+                if (itemVersion !== undefined) o.versionId = checkVersionId(itemVersion, "deleteMany versionId");
                 normalized.push(freeze(o));
             } else throw new makeTypeError("deleteMany keys must be strings or {key, versionId} objects");
         }
@@ -914,8 +937,13 @@ function createVaelS3(host) {
         const parseSide = (side, label) => {
             if (typeof side === "string") return { key: side };
             if (!isPlainObject(side)) throw new makeTypeError(label + " must be a string key or {bucket, key} object");
-            if (typeof side.key !== "string") throw new makeTypeError(label + ".key must be a string");
-            return side;
+            const sideKey = ownValue(side, "key", label);
+            if (typeof sideKey !== "string") throw new makeTypeError(label + ".key must be a string");
+            return {
+                key: sideKey,
+                bucket: ownValue(side, "bucket", label),
+                versionId: ownValue(side, "versionId", label),
+            };
         };
         const src = parseSide(source, "copyObject source");
         const dst = parseSide(dest, "copyObject dest");
@@ -1089,14 +1117,61 @@ function createVaelS3(host) {
             const opts = normalizeCallOptions(options, CALL_KEYS, "exists options");
             return callSync(fileRec(this).rec, "exists", this.#callArgs(opts)) === true;
         }
+        #emptyArgs(opts) {
+            // Validate read options/signal/preconditions BEFORE any
+            // empty-range shortcut is taken.
+            const args = this.#readArgs(opts);
+            const hasPre = args.ifMatch !== undefined || args.ifNoneMatch !== undefined ||
+                args.ifModifiedSince !== undefined || args.ifUnmodifiedSince !== undefined;
+            return { args, hasPre };
+        }
+        #validateEmptySync(opts) {
+            const { args, hasPre } = this.#emptyArgs(opts);
+            if (hasPre) {
+                // Enforce preconditions against HEAD; a failing
+                // precondition throws instead of returning empty data.
+                const statArgs = objectCreate(null);
+                statArgs.bucket = args.bucket;
+                statArgs.key = args.key;
+                if (args.ifMatch !== undefined) statArgs.ifMatch = args.ifMatch;
+                if (args.ifNoneMatch !== undefined) statArgs.ifNoneMatch = args.ifNoneMatch;
+                if (args.ifModifiedSince !== undefined) statArgs.ifModifiedSince = args.ifModifiedSince;
+                if (args.ifUnmodifiedSince !== undefined) statArgs.ifUnmodifiedSince = args.ifUnmodifiedSince;
+                if (args.versionId !== undefined) statArgs.versionId = args.versionId;
+                if (args.requestPayer !== undefined) statArgs.requestPayer = args.requestPayer;
+                attachSignal(statArgs, opts);
+                callSync(fileRec(this).rec, "stat", statArgs);
+            }
+            return undefined;
+        }
+        #validateEmptyAsync(opts) {
+            const { args, hasPre } = this.#emptyArgs(opts);
+            if (!hasPre) return makePromise.resolve();
+            const statArgs = objectCreate(null);
+            statArgs.bucket = args.bucket;
+            statArgs.key = args.key;
+            if (args.ifMatch !== undefined) statArgs.ifMatch = args.ifMatch;
+            if (args.ifNoneMatch !== undefined) statArgs.ifNoneMatch = args.ifNoneMatch;
+            if (args.ifModifiedSince !== undefined) statArgs.ifModifiedSince = args.ifModifiedSince;
+            if (args.ifUnmodifiedSince !== undefined) statArgs.ifUnmodifiedSince = args.ifUnmodifiedSince;
+            if (args.versionId !== undefined) statArgs.versionId = args.versionId;
+            if (args.requestPayer !== undefined) statArgs.requestPayer = args.requestPayer;
+            attachSignal(statArgs, opts);
+            return makePromise.resolve(callAsync(fileRec(this).rec, "stat", statArgs)).then(() => undefined);
+        }
         bytes(options) {
             const opts = normalizeCallOptions(options, READ_KEYS, "read options");
-            if (this.#isEmptyRange()) return makePromise.resolve(new uint8(0));
+            if (this.#isEmptyRange()) {
+                return this.#validateEmptyAsync(opts).then(() => new uint8(0));
+            }
             return makePromise.resolve(callAsync(fileRec(this).rec, "getBytes", this.#readArgs(opts))).then((v) => base64ToBytes(v.dataBase64));
         }
         bytesSync(options) {
             const opts = normalizeCallOptions(options, READ_KEYS, "read options");
-            if (this.#isEmptyRange()) return new uint8(0);
+            if (this.#isEmptyRange()) {
+                this.#validateEmptySync(opts);
+                return new uint8(0);
+            }
             return base64ToBytes(callSync(fileRec(this).rec, "getBytes", this.#readArgs(opts)).dataBase64);
         }
         text(options) {
@@ -1127,8 +1202,22 @@ function createVaelS3(host) {
             const opts = normalizeCallOptions(options, READ_KEYS, "stream options");
             if (!readableStreamCtor) throw new S3Error("VAEL_S3_INVALID_OPTION", "ReadableStream is not available in this runtime");
             if (this.#isEmptyRange()) {
+                // Validate options/signal/preconditions first; with
+                // preconditions, HEAD-check before closing as empty.
+                this.#emptyArgs(opts);
+                const selfFile = this;
+                let emptyChecked = false;
                 return new readableStreamCtor({
-                    pull(controller) { controller.close(); },
+                    pull(controller) {
+                        if (!emptyChecked) {
+                            emptyChecked = true;
+                            return selfFile.#validateEmptyAsync(opts).then(() => {
+                                controller.close();
+                            }, (err) => { controller.error(err); });
+                        }
+                        controller.close();
+                        return undefined;
+                    },
                     cancel() {},
                 });
             }
@@ -1139,6 +1228,13 @@ function createVaelS3(host) {
             let opened = false;
             let finished = false;
             let cancelRequested = false;
+            // Generate the open's cancel token id up front so an abort
+            // during a pending stream_open cancels the native open too.
+            let openCancelId = null;
+            if (signal !== undefined && signal !== null) {
+                cancelCounter += 1;
+                openCancelId = "vael-s3-" + cancelCounter;
+            }
             const closeHandle = () => {
                 if (handleId !== null && hostStreamClose) {
                     const h = handleId;
@@ -1148,6 +1244,9 @@ function createVaelS3(host) {
             };
             const onAbort = () => {
                 cancelRequested = true;
+                if (openCancelId !== null && hostCancelOp) {
+                    try { hostCancelOp(openCancelId); } catch (e) { /* token registry may be gone */ }
+                }
                 closeHandle();
             };
             if (signal && typeof signal.addEventListener === "function") {
@@ -1163,18 +1262,20 @@ function createVaelS3(host) {
                 // host for a native reader handle. The object body is
                 // never buffered whole and is not under maxReadBytes.
                 return resolveCredsAsync(clientRec).then((config) => {
-                    const hostArgs = argsForHost(args, undefined);
-                    if (signal !== undefined && signal !== null) {
-                        cancelCounter += 1;
-                        hostArgs.__cancelId = "vael-s3-" + cancelCounter;
-                    }
+                    const hostArgs = argsForHost(args, openCancelId !== null ? openCancelId : undefined);
                     return makePromise.resolve(hostStreamOpen(jsonStringify(config), jsonStringify(hostArgs)))
                         .then((text) => unwrap(text));
                 });
             };
             return new readableStreamCtor({
                 pull(controller) {
-                    if (cancelRequested || finished) { controller.close(); return undefined; }
+                    if (finished) { controller.close(); return undefined; }
+                    if (cancelRequested) {
+                        finished = true;
+                        detach();
+                        controller.error(new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal"));
+                        return undefined;
+                    }
                     const step = () => {
                         if (cancelRequested) {
                             finished = true;
@@ -1252,7 +1353,41 @@ function createVaelS3(host) {
                 args.dataBase64 = bytesToBase64(bytes);
                 return callAsync(rec.rec, "putBytes", args).then((v) => writeResultFromValue(v, rec.key, bucket));
             };
-            if (isStreamLike(data) || (data && typeof data === "object" && typeof data.arrayBuffer === "function")) {
+            if (isStreamLike(data)) {
+                // Pipe chunks incrementally into the multipart writer
+                // with bounded backpressure: each writer.write() is
+                // awaited (flushing full parts) before reading more, so
+                // the whole stream is never collected into memory.
+                const writer = this.writer(opts);
+                const reader = data.getReader();
+                const signal = opts.signal;
+                let failed = false;
+                const run = (async () => {
+                    for (;;) {
+                        if (signal && signal.aborted === true) {
+                            throw new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal");
+                        }
+                        const step = await reader.read();
+                        if (step.done) break;
+                        await writer.write(toBytes(step.value, "stream chunk"));
+                    }
+                    return writer.end();
+                })();
+                return run.catch(async (err) => {
+                    failed = true;
+                    try { await writer.abort(); } catch (e) { /* abort is best-effort */ }
+                    throw err;
+                }).then((v) => v, (err) => { throw err; }).finally(() => {
+                    if (failed) {
+                        try {
+                            const c = reader.cancel();
+                            if (c && typeof c.catch === "function") c.catch(() => undefined);
+                        } catch (e) { /* already gone */ }
+                    }
+                    try { reader.releaseLock(); } catch (e) { /* already gone */ }
+                });
+            }
+            if (data && typeof data === "object" && typeof data.arrayBuffer === "function") {
                 return dataToBytes(data, "write data").then(build);
             }
             return build(toBytes(data, "write data"));
@@ -1292,15 +1427,23 @@ function createVaelS3(host) {
             let destBucket;
             let destKey;
             if (typeof dest === "string") destKey = dest;
-            else if (isPlainObject(dest) && typeof dest.key === "string") {
-                destKey = dest.key;
-                destBucket = dest.bucket;
+            else if (isPlainObject(dest)) {
+                const dk = ownValue(dest, "key", "copyTo dest");
+                if (typeof dk !== "string") throw new makeTypeError("copyTo dest must be a string key or {bucket, key} object");
+                destKey = dk;
+                destBucket = ownValue(dest, "bucket", "copyTo dest");
             } else throw new makeTypeError("copyTo dest must be a string key or {bucket, key} object");
-            const opts = normalizeCallOptions(options, CALL_KEYS.concat(["metadataDirective", "metadata", "type", "storageClass", "acl"]), "copyTo options");
+            const opts = normalizeCallOptions(options, CALL_KEYS.concat(["sourceVersionId", "sourceIfMatch", "metadataDirective", "metadata", "type", "storageClass", "acl"]), "copyTo options");
             checkSignal(opts, "options");
             const args = objectCreate(null);
             args.sourceBucket = bucketOf(rec.rec, rec.bucket !== undefined ? { bucket: rec.bucket } : undefined);
             args.sourceKey = rec.key;
+            const copySrcVersion = opts.sourceVersionId !== undefined ? opts.sourceVersionId : opts.versionId;
+            if (copySrcVersion !== undefined) args.sourceVersionId = checkVersionId(copySrcVersion, "options.sourceVersionId");
+            if (opts.sourceIfMatch !== undefined) { checkNoControl(opts.sourceIfMatch, "options.sourceIfMatch"); args.sourceIfMatch = opts.sourceIfMatch; }
+            const copyRp = optString(opts, "requestPayer", "options");
+            if (copyRp !== undefined) { if (copyRp !== "requester") throw new makeRangeError("requestPayer must be \"requester\""); args.requestPayer = copyRp; }
+            attachSignal(args, opts);
             args.bucket = destBucket !== undefined ? destBucket : args.sourceBucket;
             args.destKey = destKey;
             if (opts.metadataDirective !== undefined) args.metadataDirective = optString(opts, "metadataDirective", "options");
@@ -1335,13 +1478,15 @@ function createVaelS3(host) {
             const acl = optString(opts, "acl", "options"); if (acl !== undefined) { checkNoControl(acl, "options.acl"); args.acl = acl; }
             const rct = optString(opts, "responseContentType", "options"); if (rct !== undefined) args.responseContentType = rct;
             const rcd = optString(opts, "responseContentDisposition", "options"); if (rcd !== undefined) args.responseContentDisposition = rcd;
-            const vid = optString(opts, "versionId", "options"); if (vid !== undefined) args.versionId = vid;
+            const vid = checkVersionId(optString(opts, "versionId", "options"), "options.versionId"); if (vid !== undefined) args.versionId = vid;
             if (opts.query !== undefined) {
                 if (!isPlainObject(opts.query)) throw new makeTypeError("presign query must be a plain object");
                 const q = objectCreate(null);
                 for (const k of objectKeys(opts.query)) {
-                    if (typeof opts.query[k] !== "string") throw new makeTypeError("presign query values must be strings");
-                    q[k] = opts.query[k];
+                    const v = ownValue(opts.query, k, "presign query");
+                    if (typeof v !== "string") throw new makeTypeError("presign query values must be strings");
+                    checkNoControl(v, "presign query value");
+                    q[k] = v;
                 }
                 args.query = q;
             }
@@ -1368,8 +1513,27 @@ function createVaelS3(host) {
             aborted: false,
             abortOnDispose: opts.abortOnDispose !== false,
             queue: makePromise.resolve(),
+            initPromise: null,
+            signal: opts.signal,
+            onAbort: null,
         });
+        // An idle writer still reacts to its AbortSignal: abort (and
+        // server-side cleanup) without waiting for the next write.
+        if (opts.signal && typeof opts.signal.addEventListener === "function") {
+            const recRef = weakMapGet(WRITERS, writer);
+            recRef.onAbort = () => {
+                writerAbortInternal(recRef).then(() => undefined, () => undefined);
+            };
+            try { opts.signal.addEventListener("abort", recRef.onAbort, { once: true }); } catch (e) { recRef.onAbort = null; }
+        }
         return writer;
+    }
+
+    function writerDetachSignal(rec) {
+        if (rec.onAbort && rec.signal && typeof rec.signal.removeEventListener === "function") {
+            try { rec.signal.removeEventListener("abort", rec.onAbort); } catch (e) { /* ignore */ }
+        }
+        rec.onAbort = null;
     }
 
     function writerRec(self) {
@@ -1391,14 +1555,30 @@ function createVaelS3(host) {
         const writeArgs = buildWriteArgs(rec.opts);
         for (const k of objectKeys(writeArgs)) args[k] = writeArgs[k];
         attachSignal(args, rec.opts);
+        if (rec.aborted) {
+            throw new S3Error("VAEL_S3_CLOSED", "S3MultipartWriter is closed");
+        }
         if (rec.uploadId === undefined) {
             const created = sync ? callSync(rec.rec, "createMultipart", args) : null;
             if (sync) {
                 rec.uploadId = created.uploadId;
                 return writerUploadPart(rec, sync);
             }
-            return callAsync(rec.rec, "createMultipart", args).then((v) => {
-                rec.uploadId = v.uploadId;
+            if (rec.initPromise === null) {
+                rec.initPromise = callAsync(rec.rec, "createMultipart", args).then((v) => {
+                    rec.uploadId = v.uploadId;
+                    return v.uploadId;
+                });
+            }
+            const initPromise = rec.initPromise;
+            return initPromise.then(() => {
+                // Abort/dispose may have run while initiation was in
+                // flight: never upload a part for an aborted writer.
+                // writerAbortInternal (queued behind this task) issues
+                // the AbortMultipartUpload for the late upload id.
+                if (rec.aborted) {
+                    throw new S3Error("VAEL_S3_CLOSED", "S3MultipartWriter is closed");
+                }
                 return writerUploadPart(rec, false);
             });
         }
@@ -1420,6 +1600,7 @@ function createVaelS3(host) {
         args.partNumber = rec.parts.length + 1;
         args.dataBase64 = bytesToBase64(bytes);
         if (rec.opts.checksumAlgorithm !== undefined) args.checksumAlgorithm = rec.opts.checksumAlgorithm;
+        if (rec.opts.requestPayer !== undefined) args.requestPayer = rec.opts.requestPayer;
         attachSignal(args, rec.opts);
         const done = (v) => { rec.parts.push(freeze({ partNumber: args.partNumber, etag: v.etag })); };
         if (sync) { done(callSync(rec.rec, "uploadPart", args)); return undefined; }
@@ -1434,7 +1615,7 @@ function createVaelS3(host) {
         const partSize = writerPartSize(rec);
         if (sync) {
             while (rec.bufferedBytes >= partSize || (force && rec.bufferedBytes > 0)) {
-                if (rec.bufferedBytes > partSize && !force) {
+                if (rec.bufferedBytes > partSize) {
                     // split oversized buffer into one part and keep the rest
                     let remaining = partSize;
                     let taken = 0;
@@ -1465,8 +1646,11 @@ function createVaelS3(host) {
             return undefined;
         }
         const step = () => {
+            if (rec.aborted) {
+                throw new S3Error("VAEL_S3_CLOSED", "S3MultipartWriter is closed");
+            }
             if ((rec.bufferedBytes >= partSize || (force && rec.bufferedBytes > 0)) && rec.bufferedBytes > 0) {
-                if (rec.bufferedBytes > partSize && !force) {
+                if (rec.bufferedBytes > partSize) {
                     let remaining = partSize;
                     let taken = 0;
                     const head = [];
@@ -1558,6 +1742,7 @@ function createVaelS3(host) {
                     args.dataBase64 = bytesToBase64(bytes);
                     return callAsync(rec.rec, "putBytes", args).then((v) => {
                         rec.ended = true;
+                        writerDetachSignal(rec);
                         return writeResultFromValue(v, rec.key, rec.bucket);
                     });
                 }
@@ -1578,6 +1763,7 @@ function createVaelS3(host) {
                         // Only now (completion succeeded) is the writer ended;
                         // until here it remains abortable so failures clean up.
                         rec.ended = true;
+                        writerDetachSignal(rec);
                         return writeResultFromValue(v, rec.key, rec.bucket);
                     });
                 });
@@ -1599,14 +1785,34 @@ function createVaelS3(host) {
     freeze(S3MultipartWriter);
 
     function writerAbortInternal(rec) {
-        if (rec.aborted || rec.ended) return makePromise.resolve();
+        if (rec.ended) return makePromise.resolve();
+        const wasAborted = rec.aborted;
         rec.aborted = true;
-        if (rec.uploadId === undefined) return makePromise.resolve();
-        const args = objectCreate(null);
-        args.bucket = rec.bucket;
-        args.key = rec.key;
-        args.uploadId = rec.uploadId;
-        return callAsync(rec.rec, "abortMultipart", args).then(() => undefined);
+        writerDetachSignal(rec);
+        const cleanup = () => {
+            // If initiation is still in flight, wait for it, then abort
+            // the late upload id under its own short cleanup deadline.
+            const afterInit = rec.initPromise !== null
+                ? rec.initPromise.then(() => undefined, () => undefined)
+                : makePromise.resolve();
+            return afterInit.then(() => {
+                if (rec.uploadId === undefined) return undefined;
+                const args = objectCreate(null);
+                args.bucket = rec.bucket;
+                args.key = rec.key;
+                args.uploadId = rec.uploadId;
+                args.cleanup = true;
+                if (rec.opts.requestPayer !== undefined) args.requestPayer = rec.opts.requestPayer;
+                return callAsync(rec.rec, "abortMultipart", args).then(() => undefined);
+            });
+        };
+        if (wasAborted) {
+            // A cleanup task is already queued behind pending work.
+            return makePromise.resolve();
+        }
+        // Serialize against queued writes/initiation: this runs after
+        // any in-flight task settles, so no upload can be orphaned.
+        return writerEnqueue(rec, cleanup);
     }
 
     const namespace = objectCreate(null);

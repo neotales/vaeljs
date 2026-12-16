@@ -34,7 +34,14 @@ use vaeljs_std::s3::{
 };
 
 type CancelRegistry = Arc<Mutex<HashMap<String, FetchCancelToken>>>;
-type StreamRegistry = Arc<Mutex<HashMap<u64, Arc<S3GetStream>>>>;
+struct StreamEntry {
+    stream: Arc<S3GetStream>,
+    cancel_id: Option<String>,
+}
+type StreamRegistry = Arc<Mutex<HashMap<u64, StreamEntry>>>;
+
+/// Maximum simultaneously registered cancel tokens / live streams.
+const MAX_ACTIVE_HANDLES: usize = 128;
 
 struct S3State {
     driver: Option<tokio::runtime::Handle>,
@@ -79,18 +86,38 @@ fn error_outcome(err: &S3Error) -> String {
 fn take_cancel_token(
     args: &mut JsonValue,
     cancels: &CancelRegistry,
-) -> Option<(String, FetchCancelToken)> {
-    let id = args
+) -> Result<Option<(String, FetchCancelToken)>, S3Error> {
+    let Some(id) = args
         .as_object_mut()
-        .and_then(|obj| obj.remove("__cancelId"))?
-        .as_str()?
-        .to_owned();
+        .and_then(|obj| obj.remove("__cancelId"))
+        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+    else {
+        return Ok(None);
+    };
     let mut guard = cancels.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() > 128 {
-        guard.clear();
+    if !guard.contains_key(&id) && guard.len() >= MAX_ACTIVE_HANDLES {
+        return Err(S3Error::new(
+            S3ErrorCode::Limit,
+            "too many active s3 cancellation registrations",
+        ));
     }
     let token = guard.entry(id.clone()).or_default().clone();
-    Some((id, token))
+    Ok(Some((id, token)))
+}
+
+/// Removes a stream entry, cancels its paired token registration and
+/// closes the stream (non-blocking). Runs on every terminal path.
+fn remove_stream(streams: &StreamRegistry, cancels: &CancelRegistry, handle: u64) {
+    let entry = streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
+    if let Some(entry) = entry {
+        if let Some(id) = &entry.cancel_id {
+            drop_cancel_token(cancels, id);
+        }
+        entry.stream.close();
+    }
 }
 
 fn drop_cancel_token(cancels: &CancelRegistry, id: &str) {
@@ -114,7 +141,10 @@ fn run_dispatch_with_cancel(
         Ok(v) => v,
         Err(err) => return error_outcome(&err),
     };
-    let taken = take_cancel_token(&mut args, cancels);
+    let taken = match take_cancel_token(&mut args, cancels) {
+        Ok(taken) => taken,
+        Err(err) => return error_outcome(&err),
+    };
     let (cancel_id, owned_token) = match taken {
         Some((id, token)) => (Some(id), Some(token)),
         None => (None, None),
@@ -234,8 +264,11 @@ fn op_vael_s3_cancel(state: Rc<RefCell<OpState>>, #[string] id: String) {
     if let Some(cancels) = cancels {
         let mut guard = cancels.lock().unwrap_or_else(|e| e.into_inner());
         // Create-and-cancel so an abort racing ahead of the host call is
-        // still honoured when the token is later picked up by id.
-        guard.entry(id).or_default().cancel();
+        // still honoured when the token is later picked up by id. At
+        // quota, drop the pre-registration instead of evicting others.
+        if guard.contains_key(&id) || guard.len() < MAX_ACTIVE_HANDLES {
+            guard.entry(id).or_default().cancel();
+        }
     }
 }
 
@@ -265,7 +298,16 @@ async fn op_vael_s3_stream_open(
             parse_json_arg(&config_json, "s3 client config").map_err(|e| error_outcome(&e))?;
         let mut args =
             parse_json_arg(&args_json, "s3 operation arguments").map_err(|e| error_outcome(&e))?;
-        let taken = take_cancel_token(&mut args, &cancels);
+        if streams.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_ACTIVE_HANDLES {
+            return Err(error_outcome(&S3Error::new(
+                S3ErrorCode::Limit,
+                "too many active s3 streams",
+            )));
+        }
+        let taken = match take_cancel_token(&mut args, &cancels) {
+            Ok(taken) => taken,
+            Err(err) => return Err(error_outcome(&err)),
+        };
         let (cancel_id, token) = match taken {
             Some((id, token)) => (Some(id), token),
             None => (None, FetchCancelToken::new()),
@@ -277,10 +319,13 @@ async fn op_vael_s3_stream_open(
                 let etag = stream.etag.clone();
                 let content_type = stream.content_type.clone();
                 let version_id = stream.version_id.clone();
-                streams
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(handle, Arc::new(stream));
+                streams.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    handle,
+                    StreamEntry {
+                        stream: Arc::new(stream),
+                        cancel_id: cancel_id.clone(),
+                    },
+                );
                 Ok(serde_json::json!({
                     "ok": true,
                     "value": {
@@ -323,6 +368,16 @@ async fn op_vael_s3_stream_read(
     #[smi] handle: u32,
     #[smi] max_bytes: u32,
 ) -> S3OutcomeText {
+    let (cancels, streams_reg) = {
+        let borrowed = state.borrow();
+        match borrowed.try_borrow::<S3State>() {
+            Some(s) => (Arc::clone(&s.cancels), Arc::clone(&s.streams)),
+            None => (
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+        }
+    };
     let stream = {
         let borrowed = state.borrow();
         borrowed.try_borrow::<S3State>().and_then(|s| {
@@ -330,7 +385,7 @@ async fn op_vael_s3_stream_read(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&(u64::from(handle)))
-                .cloned()
+                .map(|entry| Arc::clone(&entry.stream))
         })
     };
     let Some(stream) = stream else {
@@ -344,10 +399,16 @@ async fn op_vael_s3_stream_read(
             .to_string(),
         );
     };
+    let handle_u64 = u64::from(handle);
+    let work_streams = Arc::clone(&streams_reg);
+    let work_cancels = Arc::clone(&cancels);
     let Some(join) = spawn_blocking_text(&state, move || {
         match stream.read_chunk(max_bytes.max(1) as usize) {
             Ok(bytes) => {
                 let done = bytes.is_empty();
+                if done {
+                    remove_stream(&work_streams, &work_cancels, handle_u64);
+                }
                 Ok(serde_json::json!({
                     "ok": true,
                     "value": {
@@ -357,7 +418,10 @@ async fn op_vael_s3_stream_read(
                 })
                 .to_string())
             }
-            Err(err) => Err(error_outcome(&err)),
+            Err(err) => {
+                remove_stream(&work_streams, &work_cancels, handle_u64);
+                Err(error_outcome(&err))
+            }
         }
     }) else {
         return no_runtime_outcome();
@@ -379,17 +443,16 @@ async fn op_vael_s3_stream_read(
 
 #[op2(fast)]
 fn op_vael_s3_stream_close(state: Rc<RefCell<OpState>>, #[smi] handle: u32) {
-    let stream = {
+    // Non-blocking: cancelling the paired token wakes any blocked read
+    // on its worker; we never wait on the reader mutex here.
+    let pair = {
         let borrowed = state.borrow();
-        borrowed.try_borrow::<S3State>().and_then(|s| {
-            s.streams
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(u64::from(handle)))
-        })
+        borrowed
+            .try_borrow::<S3State>()
+            .map(|s| (Arc::clone(&s.cancels), Arc::clone(&s.streams)))
     };
-    if let Some(stream) = stream {
-        stream.close();
+    if let Some((cancels, streams)) = pair {
+        remove_stream(&streams, &cancels, u64::from(handle));
     }
 }
 

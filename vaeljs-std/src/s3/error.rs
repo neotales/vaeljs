@@ -130,6 +130,89 @@ pub struct S3Error {
     pub retry_after_ms: Option<u64>,
 }
 
+/// Maximum length of any diagnostic string carried on an [`S3Error`].
+pub const MAX_DIAGNOSTIC_LEN: usize = 256;
+
+/// Scrubs signing material and bounds a diagnostic string.
+///
+/// Replaces every occurrence of `secrets` (when non-empty) and any
+/// `Authorization`, `X-Amz-Signature`, `X-Amz-Security-Token`,
+/// `Credential=`, or `Signature=` value (case-insensitive) with
+/// `[REDACTED]`, then truncates to [`MAX_DIAGNOSTIC_LEN`] bytes on a
+/// char boundary. Provider-reflected fields must pass through here
+/// before they reach `Debug`/`Display` output or JS errors.
+#[must_use]
+pub fn scrub_diagnostic(input: &str, secrets: &[&str]) -> String {
+    let mut text = input.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            text = text.replace(secret, "[REDACTED]");
+        }
+    }
+    const MARKERS: &[&str] = &[
+        "authorization",
+        "x-amz-signature",
+        "x-amz-security-token",
+        "credential=",
+        "signature=",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    // Rebuild from the (secret-scrubbed) text; offsets come from `lower`
+    // which has identical byte length for ASCII-lowered content here
+    // because we only search ASCII markers.
+    while i < lower.len() {
+        let mut hit: Option<usize> = None;
+        for marker in MARKERS {
+            if lower[i..].starts_with(marker) {
+                // `authorization` must be followed by ':' or '=' or space
+                // to avoid scrubbing the bare English word in prose.
+                if *marker == "authorization" {
+                    let after = lower[i + marker.len()..].chars().next();
+                    if !matches!(after, Some(':') | Some('=') | Some(' ') | Some('\t')) {
+                        continue;
+                    }
+                }
+                hit = Some(marker.len());
+                break;
+            }
+        }
+        let Some(marker_len) = hit else {
+            i += text[i..].chars().next().map_or(1, |c| c.len_utf8());
+            continue;
+        };
+        out.push_str(&text[cursor..i]);
+        out.push_str("[REDACTED]");
+        // Skip the marker, an optional ':'/'=' separator and value.
+        let mut j = i + marker_len;
+        while j < bytes.len() && (bytes[j] == b':' || bytes[j] == b'=' || bytes[j] == b' ') {
+            j += 1;
+        }
+        while j < bytes.len()
+            && !matches!(
+                bytes[j],
+                b' ' | b'\t' | b',' | b'"' | b'\'' | b'&' | b'<' | b'>' | b'\r' | b'\n'
+            )
+        {
+            j += 1;
+        }
+        i = j;
+        cursor = j;
+    }
+    out.push_str(&text[cursor..]);
+    if out.len() > MAX_DIAGNOSTIC_LEN {
+        let mut end = MAX_DIAGNOSTIC_LEN;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
 impl S3Error {
     /// Creates an error with no HTTP/S3 context.
     #[must_use]
@@ -143,7 +226,7 @@ impl S3Error {
         );
         Self {
             code,
-            message: Box::from(message.into()),
+            message: Box::from(scrub_diagnostic(&message.into(), &[])),
             status: None,
             s3_code: None,
             request_id: None,
@@ -159,6 +242,25 @@ impl S3Error {
     #[must_use]
     pub fn invalid_option(message: impl Into<String>) -> Self {
         Self::new(S3ErrorCode::InvalidOption, message)
+    }
+
+    /// Scrubs active credential material from every diagnostic field
+    /// (message, S3 code, request/host ids) and re-bounds their length.
+    /// Call sites that handled a provider response pass the client's
+    /// access key, secret, and session token here.
+    #[must_use]
+    pub fn scrub_secrets(mut self, secrets: &[&str]) -> Self {
+        self.message = Box::from(scrub_diagnostic(&self.message, secrets));
+        if let Some(code) = &self.s3_code {
+            self.s3_code = Some(Box::from(scrub_diagnostic(code, secrets)));
+        }
+        if let Some(id) = &self.request_id {
+            self.request_id = Some(Box::from(scrub_diagnostic(id, secrets)));
+        }
+        if let Some(id) = &self.host_id {
+            self.host_id = Some(Box::from(scrub_diagnostic(id, secrets)));
+        }
+        self
     }
 
     /// Attaches bucket/key context (both are caller-supplied, non-secret).

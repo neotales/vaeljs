@@ -85,11 +85,8 @@ pub(super) struct VaelState {
     >,
     /// Live `vael:s3` download stream handles by id.
     #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
-    pub(super) s3_streams: std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<u64, std::sync::Arc<vaeljs_std::s3::S3GetStream>>,
-        >,
-    >,
+    pub(super) s3_streams:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, super::s3::StreamEntry>>>,
     /// Next `vael:s3` stream handle id.
     #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
     pub(super) s3_next_handle: std::sync::Arc<std::sync::atomic::AtomicU64>,
