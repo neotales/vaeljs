@@ -50,7 +50,7 @@ version = "0.0.0-alpha.20"
 publish = true
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/neotales/vaeljs"
+repository = "https://github.com/vaelworks/vaeljs"
 homepage = "https://vaeljs.com"
 # Verified with rustc 1.100.0. The `neotales-age` dependency requires 1.100.
 # Dependencies can raise this floor; lower it only after a successful build

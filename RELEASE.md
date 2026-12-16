@@ -4,7 +4,7 @@ This repository releases prebuilt multi-target CLI archives (via
 [`.github/workflows/release.yml`](.github/workflows/release.yml)) and 18 workspace
 crates to crates.io (via [`.github/workflows/publish-crates.yml`](.github/workflows/publish-crates.yml)
 and [`eng/publish-crates.sh`](eng/publish-crates.sh)). The
-`@neotales/types-vaeljs` TypeScript declaration package is staged locally with
+`@vaeljs/types` TypeScript declaration package is staged locally with
 [`eng/build-npm-types.py`](eng/build-npm-types.py); its automated npm deployment
 is paused while npm setup is finalised.
 
@@ -156,7 +156,7 @@ tagged checkout:
 Once all 18 crates exist on crates.io, configure Trusted Publishing for **every
 one of the 18 crates** under *Settings -> Trusted Publishing -> GitHub*:
 
-- **Repository owner:** `neotales`
+- **Repository owner:** `vaelworks`
 - **Repository name:** `vaeljs`
 - **Workflow filename:** `publish-crates.yml`
 - **Environment:** *(leave empty)*
@@ -175,15 +175,15 @@ After verifying Trusted Publishing across all 18 crates:
 
 ---
 
-## 4a. `@neotales/types-vaeljs` Bootstrap & npm Trusted Publisher Setup
+## 4a. `@vaeljs/types` Bootstrap & npm Trusted Publisher Setup
 
 **Status: temporarily paused** — the tag-driven npm types publish workflow has
 been temporarily removed until npm setup is sorted out, so `v*` tags do not
-auto-deploy `@neotales/types-vaeljs`. `eng/build-npm-types.py` and
+auto-deploy `@vaeljs/types`. `eng/build-npm-types.py` and
 `eng/npm-types/README.md` remain, and `--self-test` still runs in CI. Restore the
 workflow (and re-enable it in GitHub Actions) when ready.
 
-npmjs.com requires `@neotales/types-vaeljs` to exist before Trusted Publishing
+npmjs.com requires `@vaeljs/types` to exist before Trusted Publishing
 (OIDC) can be configured on the package. Perform the initial bootstrap once from
 a clean, tagged checkout, then configure OIDC:
 
@@ -198,12 +198,12 @@ a clean, tagged checkout, then configure OIDC:
    ```
    *(Authenticate the one-time bootstrap CLI session interactively via `npm login`;
    never commit npm tokens or write them into workflows.)*
-2. On npmjs.com, open `@neotales/types-vaeljs` -> *Settings* -> *Trusted Publisher* -> *GitHub Actions* and configure:
-   - **Organization / Owner:** `neotales`
+2. On npmjs.com, open `@vaeljs/types` -> *Settings* -> *Trusted Publisher* -> *GitHub Actions* and configure:
+   - **Organization / Owner:** `vaelworks`
    - **Repository:** `vaeljs`
    - **Workflow filename:** the restored npm types publish workflow
    - **Environment name:** `production`
-3. Require Trusted Publishing / 2FA on `@neotales/types-vaeljs` and revoke any
+3. Require Trusted Publishing / 2FA on `@vaeljs/types` and revoke any
    temporary granular access token used for bootstrap. Subsequent `v*` tags
    publish automatically via OIDC with zero `NPM_TOKEN` once the npm types
    publish workflow is restored.
@@ -330,7 +330,7 @@ rather than listed or appearing to pass. 32-bit users must build from source.
   bootstrap, `eng/publish-crates.sh` automatically skips the 10-minute
   brand-new crate cooldown on subsequent tag-driven releases.
 
-Automated `@neotales/types-vaeljs` npm deployment is paused (its workflow has been
+Automated `@vaeljs/types` npm deployment is paused (its workflow has been
 temporarily removed), so `v*` tags do not publish npm types until it is restored.
 
 Triggering `publish-crates.yml` via `workflow_dispatch` runs only the read-only
@@ -343,7 +343,7 @@ Triggering `publish-crates.yml` via `workflow_dispatch` runs only the read-only
 `install.sh` and `install.ps1` do not call the GitHub Releases API. When no
 version is passed, they read a one-line tag from:
 
-1. `https://raw.githubusercontent.com/neotales/vaeljs/dev/latest.txt`
+1. `https://raw.githubusercontent.com/vaelworks/vaeljs/dev/latest.txt`
 2. `https://vaeljs.com/latest.txt` if that fetch fails
 
 Installers honour the shared XDG user bin location (no per-app `~/.vael/bin`):
@@ -437,9 +437,9 @@ until both pointers move.
 | Tag / version mismatch | `version` job fails with `tag 'v...' != expected 'v...'` | Delete/retag `vX.Y.Z` on the commit whose `Cargo.toml` version is `X.Y.Z` |
 | HTTP 429 / new-crate cooldown | `new-crate cooldown; sleeping <N>s until <UTC>` or `rate limited; sleeping <N>s until <UTC> before retry` (`>=60s` existing, `>=610s` brand-new bare 429) | Wait for automatic retry/cooldown; if `--max-attempts` exhausts or batch stopped via `--max-crates`, re-run workflow or `./eng/publish-crates.sh --from <crate> --new-crate-burst 0` |
 | Sibling index lag | `unpublished workspace sibling(s) pending crates.io index` | `publish-crates.sh` sleeps `20s` and retries; re-run if `--max-attempts` exhausts |
-| OIDC auth failure | `crates-io-auth-action` or `cargo publish` returns 401/403 | Verify Trusted Publisher (`neotales/vaeljs`, `publish-crates.yml`, empty environment) on the failing crate |
+| OIDC auth failure | `crates-io-auth-action` or `cargo publish` returns 401/403 | Verify Trusted Publisher (`vaelworks/vaeljs`, `publish-crates.yml`, empty environment) on the failing crate |
 | Non-retryable `cargo publish` failure | Compile error, tarball verification error, or external dep error | Aborts immediately with exit `1`; fix the crate on `dev` and cut a new patch release |
-| npm OIDC / Trusted Publisher failure (once re-enabled) | `npm publish --provenance` fails with 401/403/404 | Verify package bootstrap and Trusted Publisher (`neotales/vaeljs`, the npm types publish workflow, `environment: production`) on npmjs.com |
+| npm OIDC / Trusted Publisher failure (once re-enabled) | `npm publish --provenance` fails with 401/403/404 | Verify package bootstrap and Trusted Publisher (`vaelworks/vaeljs`, the npm types publish workflow, `environment: production`) on npmjs.com |
 | npm tarball content drift | `eng/build-npm-types.py check-registry` exits `1` with SHA-256 diff | Never republish over an existing version; cut a new patch or prerelease tag |
 | `latest.txt` ahead of assets | `install.sh` / `install.ps1` resolve a tag whose `SHA256SUMS.txt` or archive 404s and exit non-zero before extract | Point both `latest.txt` files back at the last tag whose assets are downloadable, or wait until `release.yml` finishes and then move the pointers |
 | `latest.txt` left behind | One-liner installs the previous tag | After assets are live, write the new tag to `latest.txt` and `vaeljs-site/public/latest.txt` |

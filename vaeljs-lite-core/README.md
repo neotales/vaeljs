@@ -4,7 +4,7 @@ Small embeddable QuickJS runtime for VaelJS Lite, sharing module policy with `va
 
 By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
 
-[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/vaelworks/vaeljs)
 
 <!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
 
@@ -22,7 +22,7 @@ cargo add vaeljs-lite-core --no-default-features
 
 ## What you can do 🔧
 
-**Embed and run a module file synchronously.** `Runtime::new` constructs a local-only QuickJS-NG runtime with zero `tokio`, zero `hyper`, and zero V8/`deno_core`. Lite uses the published `vaeljs-rquickjs-core 0.0.0-alpha.0` and `vaeljs-quickjs-sys 0.0.0-alpha.0` crates from the [VaelJS QuickJS fork](https://github.com/neotales/vaeljs-quickjs), which fixes top-level await module settlement and rejection order, and RegExp `/v` parsing. See `examples/embed.rs` (`cargo run -p vaeljs-lite-core --example embed -- examples/hello.js`).
+**Embed and run a module file synchronously.** `Runtime::new` constructs a local-only QuickJS-NG runtime with zero `tokio`, zero `hyper`, and zero V8/`deno_core`. Lite uses the published `vaeljs-rquickjs-core 0.0.0-alpha.0` and `vaeljs-quickjs-sys 0.0.0-alpha.0` crates from the [VaelJS QuickJS fork](https://github.com/vaelworks/vaeljs-quickjs), which fixes top-level await module settlement and rejection order, and RegExp `/v` parsing. See `examples/embed.rs` (`cargo run -p vaeljs-lite-core --example embed -- examples/hello.js`).
 
 ```rust,no_run
 use vaeljs_lite_core::Runtime;
@@ -187,7 +187,7 @@ fn run_with_manifest() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Scope
 
-`vaeljs-lite-core` is the primary VaelJS Lite embedding interface ([`vaeljs-lite`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lite/README.md) is a secondary CLI wrapper around it).
+`vaeljs-lite-core` is the primary VaelJS Lite embedding interface ([`vaeljs-lite`](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs-lite/README.md) is a secondary CLI wrapper around it).
 
 * **Engine & build isolation:** Built on `vaeljs-rquickjs-core` / QuickJS-NG with **zero `tokio`, `hyper`, or V8 by default**. On non-`wasm32` targets, the zero-Tokio `HostReactor` (`std::sync::{Mutex, Condvar}` + bounded `WorkerPool` + `TimerQueue`) drives async host ops, timers, and subsystem actors without pulling Tokio. `vaeljs-lite-core` is excluded from the workspace's default V8 members so `cargo build` at the workspace root never compiles QuickJS.
 * **Shared module policy & Host Plugin API:** Shares `vaeljs-module-policy` (including `HostModule`, `HostValue`, `HostError`, `HostMarshalLimits`, `JsFunctionHandle`) with `vaeljs-core` for `.js`/`.mjs`/`.vjs`/`.ts`/`.mts`/`.vts`/extensionless resolution, erasable TypeScript stripping (`deno_ast`, line/column preserving), and custom ESM host plugins.

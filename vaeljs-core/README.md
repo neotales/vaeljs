@@ -4,7 +4,7 @@ Embeddable ECMAScript module runtime built on Deno's V8 bindings, with erasable 
 
 By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
 
-[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/vaelworks/vaeljs)
 
 <!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
 
@@ -146,7 +146,7 @@ fn main() -> Result<(), vaeljs_core::Error> {
 
 ## Scope
 
-`vaeljs-core` is the embeddable V8 runtime backing [`vaeljs`](https://github.com/neotales/vaeljs/blob/dev/vaeljs/README.md) (`vjs`).
+`vaeljs-core` is the embeddable V8 runtime backing [`vaeljs`](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs/README.md) (`vjs`).
 
 * **V8 + Tokio + Hyper:** Uses `deno_core` (`0.414.0`), owns a multi-thread Tokio driver (for V8 GC tasks, `vael:cron`, `vael:http`, `vael:db`, async `vael:crypto`, async `vael:archive`, async `vael:ssh`, and messaging pools) plus a current-thread Tokio runtime for isolate execution. `Runtime` is single-threaded per isolate and supports either single-shot (`run_file` / `run_url` / `run_source` / `run_tests`) or multi-turn session (`load_file` / `load_source` / `call_function` / `call_export` / `release_function`) execution.
 * **Shared Embedder Host Plugin API:** Shares `HostModule`, `HostValue`, `HostError`, `HostMarshalLimits`, and `JsFunctionHandle` (from [`vaeljs-module-policy`](../vaeljs-module-policy/README.md)) identically with [`vaeljs-lite-core`](../vaeljs-lite-core/README.md). Supports `with_stdout`, `with_stderr`, `with_force_tty`, and non-aborting `with_memory_limit` (`8 MiB` floor, +4 MiB emergency unwind grace returning `Error::MemoryLimitExceeded`). See [`../EMBEDDING.md`](../EMBEDDING.md).

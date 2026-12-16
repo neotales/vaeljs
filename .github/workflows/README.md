@@ -306,7 +306,7 @@ Jobs:
   `vaeljs-playground-wasm/Cargo.toml` drifted. Fix with
   `python3 eng/version-consistency.py --set X.Y.Z` before tagging.
 - **crates.io OIDC authentication failure**: Any crate lacks a matching Trusted
-  Publisher (`owner: neotales`, `repository: vaeljs`, `workflow: publish-crates.yml`,
+  Publisher (`owner: vaelworks`, `repository: vaeljs`, `workflow: publish-crates.yml`,
   empty environment), or has not yet been manually published for its initial
   release. See [RELEASE.md](../../RELEASE.md).
 - **HTTP 429 rate limit or index lag**: `eng/publish-crates.sh` automatically
@@ -319,7 +319,7 @@ Jobs:
 
 ## npm types deployment (paused)
 
-Automated npm deployment of `@neotales/types-vaeljs` is **paused** while npm
+Automated npm deployment of `@vaeljs/types` is **paused** while npm
 setup is finalised, so the previous tag-driven OIDC workflow has been temporarily
 removed from this directory. The local staging tool remains at
 [`eng/build-npm-types.py`](../../eng/build-npm-types.py) (see
@@ -327,7 +327,7 @@ removed from this directory. The local staging tool remains at
 still runs on every push/PR in `ci.yml` (`fmt-and-lint`).
 
 When npm publishing is re-enabled, restore the tag-driven OIDC workflow and the
-`@neotales/types-vaeljs` Trusted Publisher on npmjs.com (`owner: neotales`,
+`@vaeljs/types` Trusted Publisher on npmjs.com (`owner: vaelworks`,
 `repository: vaeljs`, `environment: production`); see [RELEASE.md](../../RELEASE.md).
 
 ## `security.yml`
@@ -466,7 +466,7 @@ and `gh workflow run` examples.
   workspace feature unification pulling `deno_error/tokio` or V8/DB crates; also
   exposes `--self-test`, run on every CI push/PR in `engine-isolation` and `fmt-and-lint`.
 - **`eng/build-npm-types.py`**: Python 3 stdlib CLI (`dist-tag`, `stage`,
-  `check-registry`, `--self-test`) that generates `@neotales/types-vaeljs` from
+  `check-registry`, `--self-test`) that generates `@vaeljs/types` from
   `vaeljs-dts`, filters `vael-only.d.ts` entry points without `node:*`, validates
   all `exports` / `typesVersions` / `/// <reference>` targets and file
   allowlists, and performs SHA-256 registry idempotency verification. Also

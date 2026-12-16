@@ -11,7 +11,7 @@ comes from this repository's own MIT-licensed `vaeljs-core`.
 ## rquickjs 0.15.0 (VaelJS fork 0.0.0-alpha.0)
 
 Source: [`rquickjs` at `65683b3`](https://github.com/DelSkayn/rquickjs/tree/65683b3eb73a1818287357ddf2c3fddd23d281d4),
-forked in [neotales/vaeljs-quickjs](https://github.com/neotales/vaeljs-quickjs)
+forked in [vaelworks/vaeljs-quickjs](https://github.com/vaelworks/vaeljs-quickjs)
 and published as `vaeljs-rquickjs-core` 0.0.0-alpha.0 and `vaeljs-quickjs-sys` 0.0.0-alpha.0.
 
 Copyright (c) 2020 Mees Delzenne

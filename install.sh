@@ -22,9 +22,9 @@ set -f
 export LC_ALL=C
 umask 022
 
-RELEASE_BASE="https://github.com/neotales/vaeljs/releases/download"
+RELEASE_BASE="https://github.com/vaelworks/vaeljs/releases/download"
 LATEST_URLS=(
-  "https://raw.githubusercontent.com/neotales/vaeljs/dev/latest.txt"
+  "https://raw.githubusercontent.com/vaelworks/vaeljs/dev/latest.txt"
   "https://vaeljs.com/latest.txt"
 )
 MAX_TAG_LEN=80

@@ -4,7 +4,7 @@ Engine-neutral Language Server Protocol (LSP) server for VaelJS JavaScript and T
 
 By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
 
-[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/vaelworks/vaeljs)
 
 <!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
 
@@ -54,7 +54,7 @@ assert!(index.vael_specifiers().any(|spec| spec == "vael:ssh"));
 
 ## Scope
 
-`vaeljs-lsp` provides the synchronous language server backing `vjs lsp` in [`vaeljs`](https://github.com/neotales/vaeljs/blob/dev/vaeljs/README.md). It is `#![forbid(unsafe_code)]`, engine-neutral, and has zero V8, QuickJS, or `tokio` dependencies:
+`vaeljs-lsp` provides the synchronous language server backing `vjs lsp` in [`vaeljs`](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs/README.md). It is `#![forbid(unsafe_code)]`, engine-neutral, and has zero V8, QuickJS, or `tokio` dependencies:
 
 * **`transport`:** Bounded JSON-RPC 2.0 `Content-Length` framing (`MAX_MESSAGE_BYTES` = 16 MiB, `MAX_HEADER_LINES` = 64).
 * **`dts_index`:** Embedded `.d.ts` symbol/doc index built from `vaeljs-dts` (`Profile::V8` or `Profile::Lite`).

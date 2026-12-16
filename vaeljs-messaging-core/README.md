@@ -4,7 +4,7 @@ Engine-neutral pure-Rust async messaging core (Redis RESP2/RESP3, NATS + JetStre
 
 By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
 
-[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/vaelworks/vaeljs)
 
 <!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
 
@@ -107,7 +107,7 @@ async fn run_amqp() -> Result<(), vaeljs_messaging_core::MessagingError> {
 
 ## Scope
 
-`vaeljs-messaging-core` provides pure-Rust async protocol clients (`#![forbid(unsafe_code)]`) shared by the `vael:redis`, `vael:nats`, and `vael:amqp` V8 bindings in [`vaeljs-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/README.md). It has no JavaScript engine dependency.
+`vaeljs-messaging-core` provides pure-Rust async protocol clients (`#![forbid(unsafe_code)]`) shared by the `vael:redis`, `vael:nats`, and `vael:amqp` V8 bindings in [`vaeljs-core`](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs-core/README.md). It has no JavaScript engine dependency.
 
 All three protocol modules share:
 

@@ -45,9 +45,9 @@ if ($hasNativeCommandPreference) {
   $PSNativeCommandUseErrorActionPreference = $true
 }
 
-$ReleaseBase = 'https://github.com/neotales/vaeljs/releases/download'
+$ReleaseBase = 'https://github.com/vaelworks/vaeljs/releases/download'
 $LatestUrls = @(
-  'https://raw.githubusercontent.com/neotales/vaeljs/dev/latest.txt',
+  'https://raw.githubusercontent.com/vaelworks/vaeljs/dev/latest.txt',
   'https://vaeljs.com/latest.txt'
 )
 $MaxTagLen = 80

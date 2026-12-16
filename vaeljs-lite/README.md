@@ -4,7 +4,7 @@ Command-line ECMAScript and erasable TypeScript runtime for VaelJS Lite, built o
 
 By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
 
-[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/vaelworks/vaeljs)
 
 <!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
 
@@ -14,7 +14,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 cargo install vaeljs-lite --locked
 ```
 
-Prebuilt release archives (`vjs-lite`) for eight ABI-qualified targets (Linux glibc/musl, macOS, and Windows × `amd64`, `arm64`; see [`RELEASE.md`](../RELEASE.md) §5) with `SHA256SUMS.txt` and bundled `types/` are published on [GitHub Releases](https://github.com/neotales/vaeljs/releases). On stock Alpine the dynamic musl archive needs `apk add --no-cache libgcc` before it can start.
+Prebuilt release archives (`vjs-lite`) for eight ABI-qualified targets (Linux glibc/musl, macOS, and Windows × `amd64`, `arm64`; see [`RELEASE.md`](../RELEASE.md) §5) with `SHA256SUMS.txt` and bundled `types/` are published on [GitHub Releases](https://github.com/vaelworks/vaeljs/releases). On stock Alpine the dynamic musl archive needs `apk add --no-cache libgcc` before it can start.
 
 Because `vaeljs-lite` is excluded from the workspace's default V8 members, build or run it from source explicitly with `-p vaeljs-lite`:
 
@@ -198,6 +198,6 @@ cargo doc -p vaeljs-lite --no-deps
 ```
 
 ## Licence 📜
-MIT. See [LICENSE.md](LICENSE.md) and [`vaeljs-lite-core` third-party notices](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lite-core/THIRD_PARTY_NOTICES.md).
+MIT. See [LICENSE.md](LICENSE.md) and [`vaeljs-lite-core` third-party notices](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs-lite-core/THIRD_PARTY_NOTICES.md).
 
 `vael:fs` provides async-first I/O and `*Sync` counterparts, including `rm`/`rmSync`, `readdir`/`readdirSync`, `FsFile`, `walk`, `expandGlob`, `writeFileAtomic`/`writeFileAtomicSync`, and the `isNotFoundError`, `isAlreadyExistsError`, and `isPermissionDeniedError` predicates. The wasm32 virtual filesystem exposes the same API, with unsupported native capabilities reported as errors.

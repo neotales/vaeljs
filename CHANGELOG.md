@@ -641,25 +641,25 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.20...dev
-[0.0.0-alpha.20]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.19...v0.0.0-alpha.20
-[0.0.0-alpha.19]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.18...v0.0.0-alpha.19
-[0.0.0-alpha.18]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.17...v0.0.0-alpha.18
-[0.0.0-alpha.17]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.16...v0.0.0-alpha.17
-[0.0.0-alpha.16]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.15...v0.0.0-alpha.16
-[0.0.0-alpha.15]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.14...v0.0.0-alpha.15
-[0.0.0-alpha.14]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.13...v0.0.0-alpha.14
-[0.0.0-alpha.13]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.12...v0.0.0-alpha.13
-[0.0.0-alpha.12]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.11...v0.0.0-alpha.12
-[0.0.0-alpha.11]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.10...v0.0.0-alpha.11
-[0.0.0-alpha.10]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.9...v0.0.0-alpha.10
-[0.0.0-alpha.9]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.8...v0.0.0-alpha.9
-[0.0.0-alpha.8]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.7...v0.0.0-alpha.8
-[0.0.0-alpha.7]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.6...v0.0.0-alpha.7
-[0.0.0-alpha.6]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.5...v0.0.0-alpha.6
-[0.0.0-alpha.5]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.4...v0.0.0-alpha.5
-[0.0.0-alpha.4]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.3...v0.0.0-alpha.4
-[0.0.0-alpha.3]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.2...v0.0.0-alpha.3
-[0.0.0-alpha.2]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.1...v0.0.0-alpha.2
-[0.0.0-alpha.1]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.0...v0.0.0-alpha.1
-[0.0.0-alpha.0]: https://github.com/neotales/vaeljs/releases/tag/v0.0.0-alpha.0
+[Unreleased]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.20...dev
+[0.0.0-alpha.20]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.19...v0.0.0-alpha.20
+[0.0.0-alpha.19]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.18...v0.0.0-alpha.19
+[0.0.0-alpha.18]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.17...v0.0.0-alpha.18
+[0.0.0-alpha.17]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.16...v0.0.0-alpha.17
+[0.0.0-alpha.16]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.15...v0.0.0-alpha.16
+[0.0.0-alpha.15]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.14...v0.0.0-alpha.15
+[0.0.0-alpha.14]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.13...v0.0.0-alpha.14
+[0.0.0-alpha.13]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.12...v0.0.0-alpha.13
+[0.0.0-alpha.12]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.11...v0.0.0-alpha.12
+[0.0.0-alpha.11]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.10...v0.0.0-alpha.11
+[0.0.0-alpha.10]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.9...v0.0.0-alpha.10
+[0.0.0-alpha.9]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.8...v0.0.0-alpha.9
+[0.0.0-alpha.8]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.7...v0.0.0-alpha.8
+[0.0.0-alpha.7]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.6...v0.0.0-alpha.7
+[0.0.0-alpha.6]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.5...v0.0.0-alpha.6
+[0.0.0-alpha.5]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.4...v0.0.0-alpha.5
+[0.0.0-alpha.4]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.3...v0.0.0-alpha.4
+[0.0.0-alpha.3]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.2...v0.0.0-alpha.3
+[0.0.0-alpha.2]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.1...v0.0.0-alpha.2
+[0.0.0-alpha.1]: https://github.com/vaelworks/vaeljs/compare/v0.0.0-alpha.0...v0.0.0-alpha.1
+[0.0.0-alpha.0]: https://github.com/vaelworks/vaeljs/releases/tag/v0.0.0-alpha.0

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage, verify, and check npm registry state for @neotales/types-vaeljs."""
+"""Stage, verify, and check npm registry state for @vaeljs/types."""
 
 from __future__ import annotations
 
@@ -24,9 +24,9 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-PACKAGE_NAME = "@neotales/types-vaeljs"
+PACKAGE_NAME = "@vaeljs/types"
 DEFAULT_REGISTRY = "https://registry.npmjs.org"
-USER_AGENT = "vaeljs-npm-types-packager/1.0 (+https://github.com/neotales/vaeljs)"
+USER_AGENT = "vaeljs-npm-types-packager/1.0 (+https://github.com/vaelworks/vaeljs)"
 HTTP_TIMEOUT_SECONDS = 30
 HTTP_MAX_ATTEMPTS = 3
 MAX_METADATA_BYTES = 16 * 1024 * 1024
@@ -476,7 +476,7 @@ def build_package_json(
     v8_subpaths: list[str],
     lite_subpaths: list[str],
 ) -> dict[str, Any]:
-    """Build deterministic ESM package.json metadata for @neotales/types-vaeljs."""
+    """Build deterministic ESM package.json metadata for @vaeljs/types."""
     dist_tag(version)
 
     raw_exports: dict[str, Any] = {
@@ -536,10 +536,10 @@ def build_package_json(
         "homepage": "https://vaeljs.com",
         "repository": {
             "type": "git",
-            "url": "git+https://github.com/neotales/vaeljs.git",
+            "url": "git+https://github.com/vaelworks/vaeljs.git",
         },
         "bugs": {
-            "url": "https://github.com/neotales/vaeljs/issues",
+            "url": "https://github.com/vaelworks/vaeljs/issues",
         },
         "keywords": [
             "vaeljs",
@@ -795,7 +795,7 @@ def stage(
     *,
     clean: bool = False,
 ) -> dict[str, int]:
-    """Stage @neotales/types-vaeljs into out_dir and verify all invariants."""
+    """Stage @vaeljs/types into out_dir and verify all invariants."""
     resolved_version = read_workspace_version(root) if version is None else version
     dist_tag(resolved_version)
 
@@ -1343,7 +1343,7 @@ def run_self_test(root: pathlib.Path) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Stage, verify, and check npm registry state for @neotales/types-vaeljs."
+        description="Stage, verify, and check npm registry state for @vaeljs/types."
     )
     parser.add_argument(
         "--self-test",
@@ -1355,7 +1355,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tag = sub.add_parser("dist-tag", help="Print the npm dist-tag for a SemVer version")
     p_tag.add_argument("version", help="SemVer version string")
 
-    p_stage = sub.add_parser("stage", help="Stage @neotales/types-vaeljs into an output directory")
+    p_stage = sub.add_parser("stage", help="Stage @vaeljs/types into an output directory")
     p_stage.add_argument("out_dir", type=pathlib.Path, help="Output directory")
     p_stage.add_argument("--version", default=None, help="Override workspace package version")
     p_stage.add_argument(

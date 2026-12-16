@@ -8,7 +8,7 @@ Command-line ECMAScript and erasable TypeScript runtime built on `vaeljs-core`.
 
 By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
 
-[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/vaelworks/vaeljs)
 
 <!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
 
@@ -18,7 +18,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 cargo install vaeljs --locked
 ```
 
-Prebuilt release archives (`vjs`) for eight ABI-qualified targets (Linux glibc/musl, macOS, and Windows × `amd64`, `arm64`; see [`RELEASE.md`](../RELEASE.md) §5) with `SHA256SUMS.txt` and bundled `types/` are published on [GitHub Releases](https://github.com/neotales/vaeljs/releases). On stock Alpine the dynamic musl archive needs `apk add --no-cache libgcc libstdc++` before it can start.
+Prebuilt release archives (`vjs`) for eight ABI-qualified targets (Linux glibc/musl, macOS, and Windows × `amd64`, `arm64`; see [`RELEASE.md`](../RELEASE.md) §5) with `SHA256SUMS.txt` and bundled `types/` are published on [GitHub Releases](https://github.com/vaelworks/vaeljs/releases). On stock Alpine the dynamic musl archive needs `apk add --no-cache libgcc libstdc++` before it can start.
 
 Enable opt-in SQL drivers (`vael-db-postgres`, `vael-db-mysql`, `vael-db-mariadb`, `vael-db-mssql`, `vael-db-all`) or messaging clients (`vael-redis`, `vael-nats`, `vael-amqp`, `vael-messaging`) when installing from source:
 
@@ -130,7 +130,7 @@ console.log(res.status, res.json());
 
 ## Scope
 
-`vaeljs` (`vjs`) is the V8-backed command-line runtime wrapping [`vaeljs-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/README.md), [`vaeljs-dbapi`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dbapi/README.md) (`vjs db migrate`), [`vaeljs-lsp`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lsp/README.md) (`vjs lsp`), and [`vaeljs-dts`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dts/README.md) (`vjs types`).
+`vaeljs` (`vjs`) is the V8-backed command-line runtime wrapping [`vaeljs-core`](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs-core/README.md), [`vaeljs-dbapi`](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs-dbapi/README.md) (`vjs db migrate`), [`vaeljs-lsp`](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs-lsp/README.md) (`vjs lsp`), and [`vaeljs-dts`](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs-dts/README.md) (`vjs types`).
 
 * **Built-in modules:** 129 default modules (`75 vael:*` specifiers including subpaths + `54 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) and 1 opt-in native OTLP module (`vael:otel`) for 133 declared (`79 vael:*` + `54 node:*`). Declarations include all opt-in modules; runtime inclusion requires the matching Cargo feature. Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
 * **Manifest & workspaces:** Discovers `vael.jsonc` upward for `imports`, `workspaces`, and `db` migration config (`--config <path>` or `--no-config` to override).
@@ -194,4 +194,4 @@ cargo doc -p vaeljs --no-deps
 ```
 
 ## Licence 📜
-MIT. See [LICENSE.md](LICENSE.md) and [`vaeljs-core` third-party notices](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/THIRD_PARTY_NOTICES.md).
+MIT. See [LICENSE.md](LICENSE.md) and [`vaeljs-core` third-party notices](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs-core/THIRD_PARTY_NOTICES.md).

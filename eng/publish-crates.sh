@@ -94,7 +94,7 @@ poll_sparse_index() {
   elapsed=0
   while [ "${elapsed}" -lt "${max_wait}" ]; do
     if curl -fsSL --connect-timeout 10 --max-time 15 \
-      -A 'neotales-release (https://github.com/neotales/vaeljs)' \
+      -A 'neotales-release (https://github.com/vaelworks/vaeljs)' \
       "${url}" 2>/dev/null | grep -Fq "\"vers\":\"${target_version}\""; then
       printf '  sparse index ready: %s %s (%ss)\n' "${crate_name}" "${target_version}" "${elapsed}"
       return 0
@@ -117,7 +117,7 @@ poll_sparse_index() {
   done
 
   if curl -fsSL --connect-timeout 10 --max-time 15 \
-    -A 'neotales-release (https://github.com/neotales/vaeljs)' \
+    -A 'neotales-release (https://github.com/vaelworks/vaeljs)' \
     "${url}" 2>/dev/null | grep -Fq "\"vers\":\"${target_version}\""; then
     printf '  sparse index ready: %s %s (%ss)\n' "${crate_name}" "${target_version}" "${elapsed}"
     return 0
@@ -262,7 +262,7 @@ for package in "${packages[@]}"; do
   crate_http_code="000"
   crate_http_code=$(curl -sS -o "${api_resp_file}" -w '%{http_code}' \
     --connect-timeout 15 --max-time 30 \
-    -A 'neotales-release (https://github.com/neotales/vaeljs)' \
+    -A 'neotales-release (https://github.com/vaelworks/vaeljs)' \
     "https://crates.io/api/v1/crates/${package}" 2>/dev/null) || crate_http_code="000"
 
   is_new_crate=0

@@ -307,7 +307,7 @@ if "--spider" in sys.argv:
                 out += "  %s: %s\r\n" % (header or "Location", loc)
             out += "\r\n"
             sys.stderr.write(out)
-    base = "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11"
+    base = "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11"
     # NB: check redir-https before redir-http ("redir-https" contains it).
     if "redir-mixedcase" in url:
         # Header names are case-insensitive: LOCATION:/LoCaTiOn: must be
@@ -318,7 +318,7 @@ if "--spider" in sys.argv:
     elif "redir-http" in url:
         emit(302, "http://insecure.example/payload")
     elif "redir-abs-path" in url:
-        emit(302, "/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small")
+        emit(302, "/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11/payload-small")
     elif "redir-bare-rel" in url:
         emit(302, "payload-small")
     else:
@@ -436,16 +436,16 @@ run_wget_case() {
   fi
 }
 
-if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small" 1024 ok wget1; then
+if ! run_wget_case "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11/payload-small" 1024 ok wget1; then
   fail "wget1 indented small harness failed"
 fi
-if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small" 1024 ok wget2; then
+if ! run_wget_case "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11/payload-small" 1024 ok wget2; then
   fail "wget2 small harness failed"
 fi
-if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-exact" 1024 ok wget1; then
+if ! run_wget_case "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11/payload-exact" 1024 ok wget1; then
   fail "wget exact harness failed"
 fi
-if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-huge" 1024 reject wget1; then
+if ! run_wget_case "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11/payload-huge" 1024 reject wget1; then
   fail "wget huge harness failed"
 fi
 
@@ -495,19 +495,19 @@ run_wget_redirect_case() {
 # redirects succeed (bounded hops); the HTTP downgrade is rejected before
 # any body fetch in both flavours.
 for wget_flavor in wget1 wget2; do
-  if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-http" reject "${wget_flavor}"; then
+  if ! run_wget_redirect_case "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11/redir-http" reject "${wget_flavor}"; then
     fail "wget ${wget_flavor} redir-http harness failed"
   fi
-  if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-https" ok "${wget_flavor}"; then
+  if ! run_wget_redirect_case "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11/redir-https" ok "${wget_flavor}"; then
     fail "wget ${wget_flavor} redir-https harness failed"
   fi
-  if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-abs-path" ok "${wget_flavor}"; then
+  if ! run_wget_redirect_case "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11/redir-abs-path" ok "${wget_flavor}"; then
     fail "wget ${wget_flavor} redir-abs-path harness failed"
   fi
-  if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-bare-rel" ok "${wget_flavor}"; then
+  if ! run_wget_redirect_case "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11/redir-bare-rel" ok "${wget_flavor}"; then
     fail "wget ${wget_flavor} redir-bare-rel harness failed"
   fi
-  if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-mixedcase" ok "${wget_flavor}"; then
+  if ! run_wget_redirect_case "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.11/redir-mixedcase" ok "${wget_flavor}"; then
     fail "wget ${wget_flavor} redir-mixedcase (LOCATION:) harness failed"
   fi
 done
@@ -550,7 +550,7 @@ if [[ "${VAEL_WGET_REAL_SMOKE:-}" == "1" ]] && command -v wget >/dev/null 2>&1; 
   else
     fail "real wget smoke download of latest.txt failed"
   fi
-  if wget_manual_download "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.18/SHA256SUMS.txt" "${TMP}/wget-real-sums.txt" 1048576 30 && [[ -s "${TMP}/wget-real-sums.txt" ]]; then
+  if wget_manual_download "https://github.com/vaelworks/vaeljs/releases/download/v0.0.0-alpha.18/SHA256SUMS.txt" "${TMP}/wget-real-sums.txt" 1048576 30 && [[ -s "${TMP}/wget-real-sums.txt" ]]; then
     ok "real wget followed https 302 to release asset via manual loop"
   else
     fail "real wget smoke 302 download failed"
@@ -1089,13 +1089,13 @@ try {
 }
 
 # Redirect resolution: https only, relative references against the origin.
-$redirBase = [Uri]'https://github.com/neotales/vaeljs/releases/download/v1/file.tar.gz'
+$redirBase = [Uri]'https://github.com/vaelworks/vaeljs/releases/download/v1/file.tar.gz'
 Assert-True ((Resolve-HttpsRedirect -Current $redirBase -Location 'https://objects.example.com/file.tar.gz').AbsoluteUri -eq 'https://objects.example.com/file.tar.gz') "install.ps1 redirect accepts absolute https"
 $redirThrew = $false
 try { Resolve-HttpsRedirect -Current $redirBase -Location 'http://insecure.example/file.tar.gz' | Out-Null } catch { $redirThrew = $true }
 Assert-True $redirThrew "install.ps1 redirect rejects https->http downgrade"
 Assert-True ((Resolve-HttpsRedirect -Current $redirBase -Location '/other/file.tar.gz').AbsoluteUri -eq 'https://github.com/other/file.tar.gz') "install.ps1 redirect resolves absolute-path relative reference"
-Assert-True ((Resolve-HttpsRedirect -Current $redirBase -Location 'other.tar.gz').AbsoluteUri -eq 'https://github.com/neotales/vaeljs/releases/download/v1/other.tar.gz') "install.ps1 redirect resolves relative reference"
+Assert-True ((Resolve-HttpsRedirect -Current $redirBase -Location 'other.tar.gz').AbsoluteUri -eq 'https://github.com/vaelworks/vaeljs/releases/download/v1/other.tar.gz') "install.ps1 redirect resolves relative reference"
 
 # Unix PATH hint quoting: single-quote data, shell-active chars stay inert.
 $evilPath = '/tmp/$(touch /tmp/pwned)/o''clock/bin'
