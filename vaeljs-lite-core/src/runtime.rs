@@ -1915,6 +1915,29 @@ impl Runtime {
         let in_virtual_fs = false;
         validate_host_modules(&host_modules, crate::vael::active_specifiers(in_virtual_fs))?;
         let host_table = crate::loader::HostModuleTable::from_modules(&host_modules);
+        #[cfg(all(
+            feature = "vael-otel",
+            feature = "node-compat",
+            not(target_arch = "wasm32")
+        ))]
+        let blocked_builtins = {
+            let mut blocked = blocked_builtins;
+            let is_dep = |name: &str| {
+                matches!(
+                    name,
+                    "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                )
+            };
+            let blocked_dep = blocked.iter().any(|name| is_dep(name))
+                || host_table
+                    .overridden_builtins()
+                    .iter()
+                    .any(|name| is_dep(name));
+            if blocked_dep && !blocked.iter().any(|name| name == "vael:otel") {
+                blocked.push("vael:otel".to_owned());
+            }
+            blocked
+        };
         let node_compat = node_compat && !in_virtual_fs;
         #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
         let _ = ffi_allowed;
@@ -1936,6 +1959,20 @@ impl Runtime {
             for overridden in host_table.overridden_builtins() {
                 if !blocked.contains(&overridden) {
                     blocked.push(overridden);
+                }
+            }
+            #[cfg(feature = "vael-otel")]
+            {
+                let blocked_dep = blocked.iter().any(|name| {
+                    matches!(
+                        name.as_str(),
+                        "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                    )
+                });
+                if (blocked_dep || telemetry_provider_lock)
+                    && !blocked.iter().any(|name| name == "vael:otel")
+                {
+                    blocked.push("vael:otel".to_owned());
                 }
             }
             blocked
@@ -4139,6 +4176,10 @@ impl Drop for Runtime {
         }
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         self.stop_node_network();
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        if let Some(context) = &self.context {
+            context.with(|ctx| crate::otel::shutdown_runtime(&ctx));
+        }
         // Clear all Persistent roots and cancel/abort background work while the
         // QuickJS Context and Runtime are still alive.
         self.reactor.borrow_mut().shutdown_and_clear();

@@ -131,6 +131,9 @@ vael-trace = ["vaeljs-builtins/vael-trace"]
 # The shared `vael:metrics` bounded instruments module backed by
 # `vaeljs-builtins` telemetry.
 vael-metrics = ["vaeljs-builtins/vael-metrics"]
+# Optimized opt-in native OTLP/HTTP exporter (`vael:otel`) backed by
+# `vaeljs-std/otel` and the shared telemetry factory. Never in `default`.
+vael-otel = ["vael-log", "vael-trace", "vael-metrics", "vaeljs-builtins/vael-otel", "vaeljs-std/otel"]
 # Node.js compatibility modules (`node:*` specifiers). Enabled by default;
 # opt-outable at compile time via `--no-default-features` and at runtime via
 # `RuntimeOptions::with_node_compat(false)`.

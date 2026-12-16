@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use vaeljs_dts::{
-    OPTIONAL_V8_VAEL_MODULES, Profile, expected_exports, files, globals_dts, module_dts,
-    parse_declared_exports, render_bundle, write_types_dir,
+    OPTIONAL_NATIVE_VAEL_MODULES, OPTIONAL_V8_VAEL_MODULES, Profile, expected_exports, files,
+    globals_dts, module_dts, parse_declared_exports, render_bundle, write_types_dir,
 };
 
 const ALWAYS_FORBIDDEN_GLOBALS: &[&str] = &["Deno", "Bun", "window", "document", "require"];
@@ -357,6 +357,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:os/signals",
     "vael:os/sysinfo",
     "vael:os/user",
+    "vael:otel",
     "vael:path",
     "vael:redis",
     "vael:resilience",
@@ -485,6 +486,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:os/signals",
     "vael:os/sysinfo",
     "vael:os/user",
+    "vael:otel",
     "vael:path",
     "vael:resilience",
     "vael:resilience/http",
@@ -873,6 +875,12 @@ fn profile_specifiers_and_metadata_match_expectations() {
     for specifier in OPTIONAL_V8_VAEL_MODULES {
         assert!(module_dts(Profile::V8, specifier).is_some());
         assert!(module_dts(Profile::Lite, specifier).is_none());
+    }
+    assert_eq!(OPTIONAL_NATIVE_VAEL_MODULES, &["vael:otel"]);
+    for specifier in OPTIONAL_NATIVE_VAEL_MODULES {
+        assert!(module_dts(Profile::V8, specifier).is_some());
+        assert!(module_dts(Profile::Lite, specifier).is_some());
+        assert!(!V8_ONLY_SPECIFIERS.contains(specifier));
     }
     assert_eq!(
         v8_expected
@@ -1371,6 +1379,7 @@ fn wave2_modules_exist_in_both_profiles_and_match_runtime_export_counts() {
         ("vael:log", 11usize),
         ("vael:trace", 17usize),
         ("vael:metrics", 11usize),
+        ("vael:otel", 9usize),
     ];
 
     for (specifier, count) in expected_counts {

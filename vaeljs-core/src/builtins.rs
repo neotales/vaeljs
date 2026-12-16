@@ -317,6 +317,9 @@ const TRACE_REGISTRY_TOKEN: &str = "// __VAEL_TRACE_REGISTRY_ENTRY__";
 /// The marker replaced with the `metrics` registry entry.
 const METRICS_REGISTRY_TOKEN: &str = "// __VAEL_METRICS_REGISTRY_ENTRY__";
 
+/// The marker replaced with the opt-in `vael:otel` registry entry.
+const OTEL_REGISTRY_TOKEN: &str = "// __VAEL_OTEL_REGISTRY_ENTRY__";
+
 /// Marker replaced with lazy group registrations for enabled optional `vael:*` modules.
 const LAZY_FACTORIES_TOKEN: &str = "// __VAEL_LAZY_FACTORIES__";
 
@@ -394,6 +397,7 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         weakMapGet, weakMapSet, weakMapHas, weakMapDelete,
         weakSetAdd, weakSetHas, weakSetDelete,
         promiseThen, unwrapUnit, engine, getBuiltIn, getVaelChars, fetchInstrumentation,
+        primordials,
         WeakMap, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
         Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry, Number, String,
     }} = v;
@@ -580,9 +584,18 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
             "return makeBag({{ __proto__: null, \"vael:concurrency\": (\n{}\n)(makeBag({{ __proto__: null, error: getBuiltIn(\"vael:error\"), results: getBuiltIn(\"vael:results\"), getModule: undefined, isNativePromise: coreIsPromise, createTimer: (ms, onFire, unref) => coreCreateTimer(onFire, ms, undefined, false, !unref, false), cancelTimer: (timer) => coreCancelTimer(timer) }})) }});",
             vaeljs_builtins::concurrency::INSTALLER_SOURCE
         ))),
-        #[cfg(any(feature = "vael-log", feature = "vael-trace", feature = "vael-metrics"))]
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
         "telemetry" => Some(cached_lazy_vael!(format!(
-            "const telemetry = (\n{}\n)(makeBag({{ __proto__: null, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, getDiagnosticsChannelModule: () => getBuiltIn(\"node:diagnostics_channel\"), fetchInstrumentation }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
+            "const installOtel = (\n{otel}\n);\nconst otelTimerHandles = new Map();\nlet otelNextTimerHandle = 1;\nconst otelTimer = {{ schedule: (ms, cb, unref) => {{ try {{ let handle = 0; const wrapped = (...args) => {{ if (handle !== 0) otelTimerHandles.delete(handle); return cb(...args); }}; const timer = coreCreateTimer(wrapped, ms, undefined, false, !unref, false); handle = otelNextTimerHandle++; otelTimerHandles.set(handle, timer); return '{{\"ok\":true,\"value\":' + handle + '}}'; }} catch {{ return '{{\"ok\":false,\"code\":\"VAEL_OTEL_UNAVAILABLE\"}}'; }} }}, cancelTimer: (handle) => {{ try {{ const timer = otelTimerHandles.get(handle); if (timer !== undefined) {{ otelTimerHandles.delete(handle); coreCancelTimer(timer); }} return '{{\"ok\":true}}'; }} catch {{ return '{{\"ok\":false,\"code\":\"VAEL_OTEL_INTERNAL\"}}'; }} }} }};\nconst otelOps = makeBag({{ __proto__: null, prepare: ops.op_vael_otel_prepare, activate: ops.op_vael_otel_activate, enqueue: ops.op_vael_otel_enqueue, noteDrop: ops.op_vael_otel_note_drop, begin: ops.op_vael_otel_begin, remaining: ops.op_vael_otel_remaining, seal: ops.op_vael_otel_seal, poll: ops.op_vael_otel_poll, cancel: ops.op_vael_otel_cancel, stats: ops.op_vael_otel_stats, isProxy: ops.op_vael_otel_is_proxy, schedule: otelTimer.schedule, cancelTimer: otelTimer.cancelTimer }});\nconst telemetry = (\n{}\n)(makeBag({{ __proto__: null, primordials, installOtel, otelOps, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, getDiagnosticsChannelModule: () => getBuiltIn(\"node:diagnostics_channel\"), fetchInstrumentation }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics, \"vael:otel\": telemetry.otel }});",
+            vaeljs_builtins::telemetry::INSTALLER_SOURCE,
+            otel = vaeljs_builtins::telemetry::OTEL_INSTALLER_SOURCE
+        ))),
+        #[cfg(all(
+            any(feature = "vael-log", feature = "vael-trace", feature = "vael-metrics"),
+            not(all(feature = "vael-otel", not(target_arch = "wasm32")))
+        ))]
+        "telemetry" => Some(cached_lazy_vael!(format!(
+            "const telemetry = (\n{}\n)(makeBag({{ __proto__: null, primordials, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, getDiagnosticsChannelModule: () => getBuiltIn(\"node:diagnostics_channel\"), fetchInstrumentation }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
             vaeljs_builtins::telemetry::INSTALLER_SOURCE
         ))),
         #[cfg(feature = "vael-resilience")]
@@ -820,6 +833,10 @@ fn build_lazy_factories_init() -> String {
         if cfg!(feature = "vael-metrics") {
             specs.push_str("\"vael:metrics\",");
         }
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        if cfg!(feature = "vael-otel") {
+            specs.push_str("\"vael:otel\",");
+        }
         specs.push(']');
         out.push_str(&format!("        registerLazy(\"telemetry\", {specs});\n"));
     }
@@ -1052,6 +1069,13 @@ fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
         } else {
             ""
         })),
+        OTEL_REGISTRY_TOKEN => Some(Cow::Borrowed(
+            if cfg!(all(feature = "vael-otel", not(target_arch = "wasm32"))) {
+                "[\"vael:otel\", null],"
+            } else {
+                ""
+            },
+        )),
         RESILIENCE_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-resilience") {
             "[\"vael:resilience\", null],\n        [\"vael:resilience/http\", null],"
         } else {
@@ -1131,6 +1155,7 @@ fn build_vael_shim() -> String {
     debug_assert!(!shim.contains(LOG_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(TRACE_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(METRICS_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(OTEL_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(RESILIENCE_REGISTRY_TOKEN));
     shim
 }
@@ -1277,6 +1302,14 @@ pub(crate) const METRICS_SPECIFIER: &str = vaeljs_builtins::telemetry::METRICS_S
 /// ECMAScript module source served for [`METRICS_SPECIFIER`].
 #[cfg(feature = "vael-metrics")]
 const METRICS_MODULE: &str = vaeljs_builtins::telemetry::METRICS_ESM_SOURCE;
+
+/// The canonical opt-in `vael:otel` module specifier.
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+pub(crate) const OTEL_SPECIFIER: &str = vaeljs_builtins::telemetry::OTEL_SPECIFIER;
+
+/// ECMAScript module source served for [`OTEL_SPECIFIER`].
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+const OTEL_MODULE: &str = vaeljs_builtins::telemetry::OTEL_ESM_SOURCE;
 
 /// The canonical module specifier for the `cron` built-in.
 ///
@@ -1945,6 +1978,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("os/signals", OS_SIGNALS_SPECIFIER),
     ("os/sysinfo", OS_SYSINFO_SPECIFIER),
     ("os/user", OS_USER_SPECIFIER),
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    ("otel", OTEL_SPECIFIER),
     ("path", PATH_SPECIFIER),
     #[cfg(feature = "vael-redis")]
     ("redis", REDIS_SPECIFIER),
@@ -2115,6 +2150,8 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         LOG_SPECIFIER => Some(LOG_MODULE),
         #[cfg(feature = "vael-metrics")]
         METRICS_SPECIFIER => Some(METRICS_MODULE),
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        OTEL_SPECIFIER => Some(OTEL_MODULE),
         #[cfg(feature = "vael-nats")]
         NATS_SPECIFIER => Some(NATS_MODULE),
         OS_SPECIFIER => Some(OS_MODULE),

@@ -10,13 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 78 `vael:*` built-in modules — 75 default
-//!   plus 3 opt-in messaging modules — and 54 `node:*` compatibility modules —
-//!   132 modules total).
+//!   `console.{log,debug,info,warn,error}`, 79 `vael:*` built-in modules — 75 default
+//!   plus 3 opt-in messaging and 1 opt-in native OTLP module — and 54 `node:*`
+//!   compatibility modules — 133 modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   70 `vael:*` built-in modules, and 54 `node:*` compatibility modules —
-//!   124 default native modules. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
+//!   71 `vael:*` built-in modules, and 54 `node:*` compatibility modules —
+//!   125 default modules. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
 //!   `node:quic`, `node:ffi` and `node:repl` are native-only, excluded with
 //!   `node:vm` on `wasm32`).
 
@@ -49,12 +49,13 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 78 `vael:*` built-ins — 75 default + 3 opt-in messaging — and
-    /// 54 `node:*` compatibility modules — 132 modules total).
+    /// methods, 79 `vael:*` built-ins — 75 default + 3 opt-in messaging + 1 opt-in
+    /// native OTLP module — and 54 `node:*` compatibility modules — 133
+    /// modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 70 `vael:*` built-ins, and 54
-    /// `node:*` compatibility modules — 124 default native modules).
+    /// `console.{log,debug,info,warn,error}`, 71 `vael:*` built-ins, and 54
+    /// `node:*` compatibility modules — 125 default modules).
     Lite,
 }
 
@@ -191,6 +192,11 @@ impl DeclaredModuleExports {
 /// `vael-messaging`) is enabled.
 pub const OPTIONAL_V8_VAEL_MODULES: &[&str] = &["vael:redis", "vael:nats", "vael:amqp"];
 
+/// Opt-in native `vael:*` module specifiers included in both profile
+/// declarations for IDE typing, present at runtime only when the opt-in
+/// `vael-otel` Cargo feature is enabled.
+pub const OPTIONAL_NATIVE_VAEL_MODULES: &[&str] = &["vael:otel"];
+
 const V8_GLOBALS_DTS: &str = include_str!("../types/v8/globals.d.ts");
 const V8_INDEX_DTS: &str = include_str!("../types/v8/index.d.ts");
 const LITE_GLOBALS_DTS: &str = include_str!("../types/lite/globals.d.ts");
@@ -249,6 +255,7 @@ const VAEL_OS_SERVICE_DTS: &str = include_str!("../types/vael/os/service.d.ts");
 const VAEL_OS_SIGNALS_DTS: &str = include_str!("../types/vael/os/signals.d.ts");
 const VAEL_OS_SYSINFO_DTS: &str = include_str!("../types/vael/os/sysinfo.d.ts");
 const VAEL_OS_USER_DTS: &str = include_str!("../types/vael/os/user.d.ts");
+const VAEL_OTEL_DTS: &str = include_str!("../types/vael/otel.d.ts");
 const VAEL_PATH_DTS: &str = include_str!("../types/vael/path.d.ts");
 const VAEL_REDIS_DTS: &str = include_str!("../types/vael/redis.d.ts");
 const VAEL_RESILIENCE_DTS: &str = include_str!("../types/vael/resilience.d.ts");
@@ -597,6 +604,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/os/user.d.ts",
         specifier: Some("vael:os/user"),
         content: VAEL_OS_USER_DTS,
+    },
+    DtsFile {
+        path: "vael/otel.d.ts",
+        specifier: Some("vael:otel"),
+        content: VAEL_OTEL_DTS,
     },
     DtsFile {
         path: "vael/path.d.ts",
@@ -1235,6 +1247,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/os/user.d.ts",
         specifier: Some("vael:os/user"),
         content: VAEL_OS_USER_DTS,
+    },
+    DtsFile {
+        path: "vael/otel.d.ts",
+        specifier: Some("vael:otel"),
+        content: VAEL_OTEL_DTS,
     },
     DtsFile {
         path: "vael/path.d.ts",
@@ -2438,6 +2455,22 @@ const OS_SYSINFO_EXPORTS: ModuleExports = ModuleExports {
 const OS_PROC_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:os/proc",
     exports: &["current", "list", "get", "findByName", "isRunning"],
+    has_default: false,
+};
+
+const OTEL_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:otel",
+    exports: &[
+        "OtelError",
+        "OtlpExporter",
+        "OtlpLogProvider",
+        "OtlpMeterProvider",
+        "OtlpTracerProvider",
+        "configureOtel",
+        "createOtlpExporter",
+        "flush",
+        "shutdown",
+    ],
     has_default: false,
 };
 
@@ -4398,6 +4431,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     OS_SIGNALS_EXPORTS,
     OS_SYSINFO_EXPORTS,
     OS_USER_EXPORTS,
+    OTEL_EXPORTS,
     PATH_EXPORTS,
     REDIS_EXPORTS,
     RESILIENCE_EXPORTS,
@@ -4526,6 +4560,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     OS_SIGNALS_EXPORTS,
     OS_SYSINFO_EXPORTS,
     OS_USER_EXPORTS,
+    OTEL_EXPORTS,
     PATH_EXPORTS,
     RESILIENCE_EXPORTS,
     RESILIENCE_HTTP_EXPORTS,

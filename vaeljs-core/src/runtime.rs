@@ -1977,7 +1977,24 @@ impl Runtime {
         host_config: HostRuntimeConfig,
     ) -> Result<Self, Error> {
         let host_table = HostModuleTable::from_modules(&host_config.host_modules);
-        let inherited_blocked_builtins = host_config.blocked_builtins.clone();
+        let mut inherited_blocked_builtins = host_config.blocked_builtins.clone();
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        {
+            let is_dep = |name: &str| {
+                matches!(
+                    name,
+                    "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                )
+            };
+            let blocked_dep = inherited_blocked_builtins.iter().any(|name| is_dep(name))
+                || host_table
+                    .overridden_builtins()
+                    .iter()
+                    .any(|name| is_dep(name));
+            if blocked_dep && !inherited_blocked_builtins.iter().any(|n| n == "vael:otel") {
+                inherited_blocked_builtins.push("vael:otel".to_owned());
+            }
+        }
         #[cfg(feature = "npm")]
         let files = {
             let mut loader = FileModuleLoader::with_npm(
@@ -2066,6 +2083,27 @@ impl Runtime {
         >,
         host_config: HostRuntimeConfig,
     ) -> Result<Self, Error> {
+        let effective_blocked_builtins = {
+            let mut blocked = host_config.blocked_builtins.clone();
+            #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+            {
+                let is_dep = |name: &str| {
+                    matches!(
+                        name,
+                        "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                    )
+                };
+                let blocked_dep = blocked.iter().any(|name| is_dep(name))
+                    || HostModuleTable::from_modules(&host_config.host_modules)
+                        .overridden_builtins()
+                        .iter()
+                        .any(|name| is_dep(name));
+                if blocked_dep && !blocked.iter().any(|name| name == "vael:otel") {
+                    blocked.push("vael:otel".to_owned());
+                }
+            }
+            blocked
+        };
         let mut driver_builder = tokio::runtime::Builder::new_multi_thread();
         driver_builder
             .worker_threads(1)
@@ -2168,6 +2206,8 @@ impl Runtime {
         extensions.push(crate::fetch::vaeljs_fetch::init());
         #[cfg(feature = "vael-s3")]
         extensions.push(crate::s3::vaeljs_s3::init());
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        extensions.push(crate::otel::vaeljs_otel::init());
         #[cfg(feature = "vael-html")]
         extensions.push(crate::html::vaeljs_html::init());
         #[cfg(feature = "vael-http")]
@@ -2327,6 +2367,8 @@ impl Runtime {
                 locked: host_config.telemetry_provider_lock,
                 sink: host_config.telemetry_sink,
             });
+            #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+            state.put(crate::otel::OtelState::new());
             state.put(host_config.io_sinks);
             if let Some(stdin) = host_config.stdin {
                 state.put(stdin);
@@ -2549,7 +2591,7 @@ impl Runtime {
             strings_cleanup?;
             let host_reg_result = install_vael_host_modules(js, &host_config.host_modules);
             let disable_result = if host_reg_result.is_ok() {
-                disable_vael_builtins(js, &host_config.blocked_builtins)
+                disable_vael_builtins(js, &effective_blocked_builtins)
             } else {
                 Ok(())
             };
@@ -2575,13 +2617,19 @@ impl Runtime {
                     effective_memory_limit,
                     host_config.worker_entry_policy,
                     {
-                        let mut child_blocked = host_config.blocked_builtins.clone();
+                        let mut child_blocked = effective_blocked_builtins.clone();
                         for overridden in HostModuleTable::from_modules(&host_config.host_modules)
                             .overridden_builtins()
                         {
                             if !child_blocked.contains(&overridden) {
                                 child_blocked.push(overridden);
                             }
+                        }
+                        #[cfg(feature = "vael-otel")]
+                        if host_config.telemetry_provider_lock
+                            && !child_blocked.iter().any(|name| name == "vael:otel")
+                        {
+                            child_blocked.push("vael:otel".to_owned());
                         }
                         child_blocked
                     },
@@ -2602,7 +2650,7 @@ impl Runtime {
                     enable_cjs,
                     node_globals && node_compat,
                     host_config.memory_limit,
-                    &host_config.blocked_builtins,
+                    &effective_blocked_builtins,
                     host_config.sea_assets.clone(),
                 )
                 .map_err(Error::NativeBuiltins)?;
@@ -2611,7 +2659,7 @@ impl Runtime {
                 #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
                 crate::node_compat::configure_sqlite(
                     js,
-                    host_config.blocked_builtins.iter().any(|name| {
+                    effective_blocked_builtins.iter().any(|name| {
                         matches!(name.as_str(), "node:fs" | "node:fs/promises" | "vael:fs")
                     }),
                 );
@@ -3450,6 +3498,8 @@ impl Drop for Runtime {
             let _guard = self.driver.as_ref().map(tokio::runtime::Runtime::enter);
             self.callbacks.callbacks.borrow_mut().clear();
             if let Some(js) = self.js.as_mut() {
+                #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+                crate::otel::shutdown_state(js);
                 crate::fs::shutdown(js);
                 #[cfg(feature = "node-compat")]
                 crate::node_compat::cancel_web_fetches(js);

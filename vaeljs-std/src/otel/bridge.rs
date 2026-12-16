@@ -731,6 +731,32 @@ impl ExporterTable {
         })
     }
 
+    /// Non-blocking reaper for finished closed exporter workers.
+    ///
+    /// Joins only owners whose worker has already finished and removes those
+    /// slots. Never blocks while a worker is still running.
+    pub fn reap_finished(&self) {
+        let mut finished = Vec::new();
+        {
+            let mut slots = self.inner.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<u64> = slots
+                .iter()
+                .filter(|(_, slot)| {
+                    slot.shared.as_ref().is_some_and(|shared| {
+                        matches!(worker::phase(shared), ExporterState::Closed)
+                    }) && slot.owner.as_ref().is_some_and(|owner| owner.is_finished())
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                if let Some(slot) = slots.remove(&id) {
+                    finished.push(slot);
+                }
+            }
+        }
+        drop(finished); // Owner::drop joins a finished worker outside the lock.
+    }
+
     /// Cancels every slot before joining any worker and removes all slots.
     ///
     /// # Errors

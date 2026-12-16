@@ -89,6 +89,9 @@ vael-trace = ["dep:tracing"]
 # The shared `vael:metrics` bounded instruments module (CardinalityGuard,
 # Prometheus 0.0.4 and console-summary renderers). Pure ECMAScript.
 vael-metrics = []
+# The opt-in native `vael:otel` OTLP/HTTP glue over the shared telemetry
+# factory. Requires the three telemetry signal modules; never in `default`.
+vael-otel = ["vael-log", "vael-trace", "vael-metrics"]
 # The shared `vael:test` ECMAScript implementation and descriptor. Zero engine
 # dependencies and zero I/O; each engine supplies output, Promise, and queue
 # hooks.

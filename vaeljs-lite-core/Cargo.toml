@@ -182,6 +182,10 @@ vael-trace = ["vaeljs-builtins/vael-trace"]
 # The shared `metrics` (`vael:metrics`) bounded instruments module over the
 # telemetry factory (zero Tokio).
 vael-metrics = ["vaeljs-builtins/vael-metrics"]
+# Opt-in native OTLP/HTTP exporter (`vael:otel`) backed by `vaeljs-std/otel`
+# (zero Tokio, zero V8) plus timers for promise completion/collection and
+# `vael-crypto` for CSPRNG IDs without `node-compat`. Never in `default`.
+vael-otel = ["vael-log", "vael-trace", "vael-metrics", "vael-crypto", "timers", "dep:vaeljs-std", "vaeljs-builtins/vael-otel", "vaeljs-std/otel"]
 # Pure-Rust PE `VS_VERSIONINFO` byte parser (`vael:win32/pe` `parseVersionInfo`)
 # backed by `vaeljs-std/win32-pe` (zero `unsafe`, zero Tokio, zero `windows-sys`).
 vael-win32-pe = ["dep:vaeljs-std", "vaeljs-std/win32-pe"]
@@ -360,6 +364,10 @@ required-features = ["node-compat"]
 [[test]]
 name = "node_lite_net"
 required-features = ["node-compat", "timers"]
+
+[[test]]
+name = "otel"
+required-features = ["vael-otel"]
 
 [[test]]
 name = "s3"

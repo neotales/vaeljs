@@ -1,0 +1,10 @@
+const otel = Vael.getBuiltInModule("vael:otel");
+export const OtelError = otel.OtelError;
+export const OtlpExporter = otel.OtlpExporter;
+export const OtlpLogProvider = otel.OtlpLogProvider;
+export const OtlpMeterProvider = otel.OtlpMeterProvider;
+export const OtlpTracerProvider = otel.OtlpTracerProvider;
+export const configureOtel = otel.configureOtel;
+export const createOtlpExporter = otel.createOtlpExporter;
+export const flush = otel.flush;
+export const shutdown = otel.shutdown;

@@ -132,6 +132,12 @@ pub(super) struct VaelState {
     /// The frozen public `vael:metrics` object, when selected.
     #[cfg(feature = "vael-metrics")]
     pub(super) telemetry_metrics: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:otel` object, when selected.
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    pub(super) telemetry_otel: RefCell<Option<Persistent<Object<'static>>>>,
+    /// Per-context OTLP exporter table and ticket map.
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    pub(super) otel_state: RefCell<Option<crate::otel::OtelState>>,
     /// Private bootstrap slot shared by `vael:fetch` and telemetry for
     /// auto-instrumentation; created once per context from Rust and handed
     /// to both factories as a host-only value (never a guest global).
@@ -646,6 +652,7 @@ pub(super) fn install<'js>(
                     jsonParse: JSON.parse,
                     jsonStringify: JSON.stringify,
                     makeWeakMap: WeakMap,
+                    WeakMap: WeakMap,
                     weakMapGet: bind(wm.get),
                     weakMapSet: bind(wm.set),
                     weakMapHas: bind(wm.has),
@@ -654,12 +661,48 @@ pub(super) fn install<'js>(
                     promiseThen: bind(Promise.prototype.then),
                     symbolToStringTag: Symbol.toStringTag,
                     makeUint8Array: Uint8Array,
+                    Uint8Array: Uint8Array,
                     uint8Set: bind(Uint8Array.prototype.set),
                     taIndexOf: bind(tp.indexOf),
                     taByteLength: bind(Object.getOwnPropertyDescriptor(tp, "byteLength").get),
                     taTag: bind(Object.getOwnPropertyDescriptor(tp, Symbol.toStringTag).get),
                     strLower: bind(String.prototype.toLowerCase),
                     strUpper: bind(String.prototype.toUpperCase),
+                    objectGetOwnPropertyNames: Object.getOwnPropertyNames,
+                    objectGetOwnPropertySymbols: Object.getOwnPropertySymbols,
+                    objectGetPrototypeOf: Object.getPrototypeOf,
+                    arrayPush: bind(Array.prototype.push),
+                    arrayIsArray: Array.isArray,
+                    numberIsFinite: Number.isFinite,
+                    numberIsInteger: Number.isInteger,
+                    numberIsSafeInteger: Number.isSafeInteger,
+                    maxSafeInteger: Number.MAX_SAFE_INTEGER,
+                    mathFloor: Math.floor,
+                    mathMin: Math.min,
+                    mathMax: Math.max,
+                    stringCharCodeAt: bind(String.prototype.charCodeAt),
+                    stringSlice: bind(String.prototype.slice),
+                    stringIndexOf: bind(String.prototype.indexOf),
+                    stringToLowerCase: bind(String.prototype.toLowerCase),
+                    dateNow: Date.now,
+                    Date: Date,
+                    dateParse: Date.parse,
+                    dateToIsoString: bind(Date.prototype.toISOString),
+                    BigInt: typeof BigInt === "function" ? BigInt : undefined,
+                    Error: Error,
+                    TypeError: TypeError,
+                    RangeError: RangeError,
+                    Map: Map,
+                    Set: Set,
+                    mapGet: bind(Map.prototype.get),
+                    mapSet: bind(Map.prototype.set),
+                    mapHas: bind(Map.prototype.has),
+                    mapDelete: bind(Map.prototype.delete),
+                    setHas: bind(Set.prototype.has),
+                    setAdd: bind(Set.prototype.add),
+                    setDelete: bind(Set.prototype.delete),
+                    symbolDispose: Symbol.dispose,
+                    symbolAsyncDispose: Symbol.asyncDispose,
                 });
             })()"#,
         )?;
@@ -873,6 +916,10 @@ pub(super) fn install<'js>(
         telemetry_trace: RefCell::new(None),
         #[cfg(feature = "vael-metrics")]
         telemetry_metrics: RefCell::new(None),
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        telemetry_otel: RefCell::new(None),
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        otel_state: RefCell::new(Some(crate::otel::OtelState::new())),
         #[cfg(any(
             feature = "vael-fetch",
             feature = "vael-log",
@@ -2105,13 +2152,16 @@ fn ensure_concurrency<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 }
 
 #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
-fn build_telemetry<'js>(
-    ctx: &Ctx<'js>,
-) -> Result<(
-    Option<Object<'js>>,
-    Option<Object<'js>>,
-    Option<Object<'js>>,
-)> {
+struct TelemetryBundle<'js> {
+    log: Option<Object<'js>>,
+    trace: Option<Object<'js>>,
+    metrics: Option<Object<'js>>,
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    otel: Option<Object<'js>>,
+}
+
+#[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::telemetry::INSTALLER_SOURCE)?;
     let host = crate::native::new_null_proto_object(ctx)?;
     let (stdout_sink, stderr_sink, force_tty, locked, telemetry_sink, in_virtual_fs) = {
@@ -2288,12 +2338,31 @@ fn build_telemetry<'js>(
             }
         })?,
     )?;
+    {
+        let boot = ctx
+            .userdata::<VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?
+            .boot_intrinsics
+            .clone()
+            .restore(ctx)?;
+        crate::native::define_own_prop(ctx, &host, "primordials", boot)?;
+    }
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    crate::otel::attach_host(ctx, &host)?;
     crate::native::freeze_native(ctx, &host)?;
     let bundle: Object<'js> = factory.call((host,))?;
     let log = bundle.get::<_, Option<Object<'js>>>("log")?;
     let trace = bundle.get::<_, Option<Object<'js>>>("trace")?;
     let metrics = bundle.get::<_, Option<Object<'js>>>("metrics")?;
-    Ok((log, trace, metrics))
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    let otel = bundle.get::<_, Option<Object<'js>>>("otel")?;
+    Ok(TelemetryBundle {
+        log,
+        trace,
+        metrics,
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        otel,
+    })
 }
 
 #[cfg(any(
@@ -2337,21 +2406,25 @@ fn ensure_telemetry<'js>(ctx: &Ctx<'js>) -> Result<()> {
             return Ok(());
         }
     }
-    let (log, trace, metrics) = build_telemetry(ctx)?;
+    let bundle = build_telemetry(ctx)?;
     let state = ctx
         .userdata::<VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
     #[cfg(feature = "vael-log")]
-    if let Some(obj) = log {
+    if let Some(obj) = bundle.log {
         *state.telemetry_log.borrow_mut() = Some(Persistent::save(ctx, obj));
     }
     #[cfg(feature = "vael-trace")]
-    if let Some(obj) = trace {
+    if let Some(obj) = bundle.trace {
         *state.telemetry_trace.borrow_mut() = Some(Persistent::save(ctx, obj));
     }
     #[cfg(feature = "vael-metrics")]
-    if let Some(obj) = metrics {
+    if let Some(obj) = bundle.metrics {
         *state.telemetry_metrics.borrow_mut() = Some(Persistent::save(ctx, obj));
+    }
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    if let Some(obj) = bundle.otel {
+        *state.telemetry_otel.borrow_mut() = Some(Persistent::save(ctx, obj));
     }
     Ok(())
 }
@@ -2734,6 +2807,20 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         if name == vaeljs_builtins::telemetry::METRICS_SPECIFIER
             && let Some(existing) = state.telemetry_metrics.borrow().as_ref()
         {
+            return Ok(Some(existing.clone().restore(ctx)?.into_value()));
+        }
+        return Ok(None);
+    }
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    if name == vaeljs_builtins::telemetry::OTEL_SPECIFIER {
+        if in_virtual_fs {
+            return Ok(None);
+        }
+        ensure_telemetry(ctx)?;
+        let state = ctx
+            .userdata::<VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        if let Some(existing) = state.telemetry_otel.borrow().as_ref() {
             return Ok(Some(existing.clone().restore(ctx)?.into_value()));
         }
         return Ok(None);
@@ -3444,6 +3531,10 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     if !in_virtual_fs {
         specs.push(super::platform_os::os_facades::KEYRING_SPECIFIER);
         specs.push(super::platform_os::os_facades::SERVICE_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    if !in_virtual_fs {
+        specs.push(vaeljs_builtins::telemetry::OTEL_SPECIFIER);
     }
     #[cfg(feature = "vael-path")]
     specs.push(vaeljs_builtins::path::SPECIFIER);

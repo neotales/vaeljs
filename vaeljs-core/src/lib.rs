@@ -445,6 +445,8 @@ mod http;
 mod import_with;
 #[cfg(feature = "vael-keepass")]
 mod keepass;
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+mod otel;
 #[cfg(feature = "vael-s3")]
 mod s3;
 // The transport-backed loader for the private JSR resolver. `Runtime::new` does

@@ -131,7 +131,7 @@ fn run_remote_command(
 
 * **Zero engine or async runtime dependencies:** Carries zero JavaScript engine crates (`v8`, `deno_core`, `deno_ast`, `rquickjs`), zero `tokio`, and zero `hyper`.
 * **Fail-closed defaults:** Secret buffers use `Zeroizing` where applicable, error messages avoid echoing secrets or caller paths, and bounded readers/limits cap memory usage.
-* **`wasm32` portable subset:** The `crypto`, `darwin-plist`, `dotenv`, `env` (in-memory store, no command substitution), `html`, `os` (dirs/pure parsers), `template`, and `win32-pe` features compile cleanly without OS socket or process dependencies (used by `vaeljs-playground-wasm` via `vaeljs-lite-core`). Features that require host processes, sockets, OS services/keyrings/registries, or native filesystem descriptors (`archive`, `darwin`, `exec`, `fetch`, `freebsd`, `fs`, `keepass`, `linux`, `platform-facades`, `s3`, `ssh`, `unix`, `win32`) target native Unix/Windows hosts.
+* **`wasm32` portable subset:** The `crypto`, `darwin-plist`, `dotenv`, `env` (in-memory store, no command substitution), `html`, `os` (dirs/pure parsers), `template`, and `win32-pe` features compile cleanly without OS socket or process dependencies (used by `vaeljs-playground-wasm` via `vaeljs-lite-core`). Features that require host processes, sockets, OS services/keyrings/registries, or native filesystem descriptors (`archive`, `darwin`, `exec`, `fetch`, `freebsd`, `fs`, `keepass`, `linux`, `otel`, `platform-facades`, `s3`, `ssh`, `unix`, `win32`) target native Unix/Windows hosts.
 
 ## Features
 
@@ -149,6 +149,7 @@ All module features are opt-in (`default = []`):
 | `exec` | No | `vaeljs_std::exec` | `vael:exec` (argv-only process execution, `which`, advisory `FileLock`) |
 | `fetch` | No | `vaeljs_std::fetch` | `vael:fetch` (SSRF-guarded synchronous HTTP fetch via `ureq` and atomic streaming download) |
 | `s3` | No | `vaeljs_std::s3` | `vael:s3` (sync SigV4 S3 core over `ureq`: smart addressing, bounded XML, checksums, multipart with abort cleanup, presign, live streaming reads) |
+| `otel` | No | `vaeljs_std::otel` | `vael:otel` (native-only OTLP/HTTP exporter core: strict config/env policy, protobuf/JSON codecs, gzip, guarded transport/retries, bounded worker; zero engine deps) |
 | `freebsd` | No | `vaeljs_std::freebsd` | `vael:freebsd/{jails,rc}` (FreeBSD jail introspection and `rc.d`/`sysrc`) |
 | `fs` | No | `vaeljs_std::fs` | `vael:fs` and `vael:fs/acl` (fail-closed filesystem primitives, virtual FD table, ACL/xattr) |
 | `html` | No | `vaeljs_std::html` | `vael:html` (synchronous HTML5 parser, CSS selector queries, DOM manipulation; Wasm-compatible) |
@@ -168,7 +169,7 @@ All module features are opt-in (`default = []`):
 
 * **Synchronous only:** Every API blocks the calling thread. Async JS wrappers (`Promise` scheduling, Tokio I/O, Hyper server loops) live in the runtime crates (`vaeljs-core` / `vaeljs-lite-core`), not here. `vael:config` reload/watch is a post-alpha.19 follow-up; snapshots are immutable once loaded.
 * **Compile-time surface selection, not a sandbox:** Cargo features are additive across the dependency graph and select which backends are compiled in; runtime permission enforcement belongs to the host runtime.
-* **Targeted `unsafe`:** The crate root uses `#![deny(unsafe_code)]`; `archive`, `crypto`, `darwin`, `darwin-plist`, `dotenv`, `fetch`, `freebsd`, `html`, `http`, `platform-facades`, `ssh`, `template`, and `win32-pe` use `#[forbid(unsafe_code)]`, while `exec`, `fs`, `linux`, `os`, `unix`, and `win32` contain audited platform-specific FFI. The `env` module is the narrow exception on native targets: only `env::process::{set, remove}` carry `#[allow(unsafe_code)]` for POSIX/native `std::env::{set_var, remove_var}`, under a documented single-threaded / no-concurrent-process-env-access precondition; on `wasm32` those writers are compiled out and `env` restores `#[forbid(unsafe_code)]`.
+* **Targeted `unsafe`:** The crate root uses `#![deny(unsafe_code)]`; `archive`, `crypto`, `darwin`, `darwin-plist`, `dotenv`, `fetch`, `freebsd`, `html`, `http`, `otel`, `platform-facades`, `ssh`, `template`, and `win32-pe` use `#[forbid(unsafe_code)]`, while `exec`, `fs`, `linux`, `os`, `unix`, and `win32` contain audited platform-specific FFI. The `env` module is the narrow exception on native targets: only `env::process::{set, remove}` carry `#[allow(unsafe_code)]` for POSIX/native `std::env::{set_var, remove_var}`, under a documented single-threaded / no-concurrent-process-env-access precondition; on `wasm32` those writers are compiled out and `env` restores `#[forbid(unsafe_code)]`.
 
 ## Verification
 

@@ -260,7 +260,9 @@ writeTextFile(reportPath, JSON.stringify(report));
     let declared = parse_declared_exports(&bundle);
 
     let vael_enabled = |spec: &str| {
-        if vaeljs_dts::OPTIONAL_V8_VAEL_MODULES.contains(&spec) {
+        if vaeljs_dts::OPTIONAL_NATIVE_VAEL_MODULES.contains(&spec) {
+            spec == "vael:otel" && cfg!(all(feature = "vael-otel", not(target_arch = "wasm32")))
+        } else if vaeljs_dts::OPTIONAL_V8_VAEL_MODULES.contains(&spec) {
             (spec == "vael:redis" && cfg!(feature = "vael-redis"))
                 || (spec == "vael:nats" && cfg!(feature = "vael-nats"))
                 || (spec == "vael:amqp" && cfg!(feature = "vael-amqp"))

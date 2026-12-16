@@ -1,6 +1,6 @@
 //! Embedded TypeScript declaration index built from `vaeljs-dts`.
 //!
-//! Parses all V8 profile `.d.ts` files (`78` `vael:*` and `48` `node:*`
+//! Parses all V8 profile `.d.ts` files (`79` `vael:*` and `54` `node:*`
 //! modules) using `deno_ast` so hover, completions, diagnostics, and
 //! go-to-definition resolve 1:1 against the runtime declaration bundles.
 
@@ -644,7 +644,7 @@ mod tests {
         let index = DtsIndex::build_v8();
         let vael_count = index.vael_specifiers().count();
         let node_count = index.node_specifiers().count();
-        assert_eq!(vael_count, 78, "expected 78 V8 vael:* modules");
+        assert_eq!(vael_count, 79, "expected 79 V8 vael:* modules");
         let documented_node = expected_exports(Profile::V8)
             .iter()
             .filter(|module| module.specifier.starts_with("node:"))
@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn indexes_lite_profile_modules() {
         let index = DtsIndex::build(Profile::Lite);
-        assert_eq!(index.vael_specifiers().count(), 70);
+        assert_eq!(index.vael_specifiers().count(), 71);
         let supported = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES;
         let node_set: BTreeSet<&str> = index.node_specifiers().collect();
         for canonical in supported {

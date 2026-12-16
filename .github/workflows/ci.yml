@@ -251,6 +251,9 @@ jobs:
           cargo nextest run --locked -p vaeljs-core -p vaeljs
           cargo test --locked --doc -p vaeljs-core -p vaeljs
 
+      - name: Test vaeljs-core and vaeljs (opt-in vael-otel)
+        run: cargo nextest run --locked -p vaeljs-core -p vaeljs --features vael-otel
+
       - name: Test vaeljs-core and vaeljs (--no-default-features)
         run: cargo nextest run --locked -p vaeljs-core -p vaeljs --no-default-features
 
@@ -276,7 +279,7 @@ jobs:
       - name: Verify vaeljs-core solo-feature compilation and clippy
         run: |
           set -euo pipefail
-          for feat in node-compat vael-redis vael-nats vael-amqp vael-error vael-results vael-concurrency vael-resilience vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html; do
+          for feat in node-compat vael-redis vael-nats vael-amqp vael-error vael-results vael-concurrency vael-resilience vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html vael-otel; do
             cargo clippy --locked -p vaeljs-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
@@ -346,7 +349,9 @@ jobs:
           set -euo pipefail
           cargo test --locked -p vaeljs-std --all-features
           cargo test --locked -p vaeljs-std --no-default-features
-          for feat in archive crypto exec fetch fs http os ssh template env dotenv win32-pe win32 darwin-plist darwin unix linux freebsd platform-facades html; do
+          cargo test --locked -p vaeljs-std --no-default-features --features otel
+          cargo test --locked -p vaeljs-std --features otel,s3 --test fetch --test s3 --test otel
+          for feat in archive crypto exec fetch fs http os ssh template env dotenv win32-pe win32 darwin-plist darwin unix linux freebsd platform-facades html otel; do
             cargo clippy --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
@@ -444,6 +449,9 @@ jobs:
           cargo nextest run --locked -p vaeljs-lite-core -p vaeljs-lite
           cargo test --locked --doc -p vaeljs-lite-core -p vaeljs-lite
 
+      - name: Test vaeljs-lite-core and vaeljs-lite (opt-in vael-otel)
+        run: cargo nextest run --locked -p vaeljs-lite-core -p vaeljs-lite --features vael-otel
+
       - name: Test vaeljs-lite CLI (--no-default-features)
         run: cargo nextest run --locked -p vaeljs-lite --no-default-features
 
@@ -459,7 +467,7 @@ jobs:
       - name: Verify vaeljs-lite-core solo-feature clippy
         run: |
           set -euo pipefail
-          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html vael-win32-pe vael-darwin-plist; do
+          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html vael-win32-pe vael-darwin-plist vael-otel; do
             cargo clippy --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
@@ -587,6 +595,27 @@ jobs:
 
       - name: Verify isolated Lite SBOM workspace generation
         run: python3 eng/generate-lite-sbom-ws.py --self-test
+
+      - name: Verify opt-in vael-otel isolated Lite SBOM graph
+        run: |
+          set -euo pipefail
+          isolated="${RUNNER_TEMP}/vaeljs-otel-isolated"
+          rm -rf "${isolated}"
+          python3 eng/generate-lite-sbom-ws.py prepare "${isolated}"
+          python3 - "${isolated}/vaeljs-lite/Cargo.toml" <<'PY'
+          import sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          original = path.read_text()
+          assert original.count('"vael-otel"') == 0, "vael-otel already present"
+          start = original.index("default = [")
+          end = original.index("]", start)
+          updated = original[:end] + ', "vael-otel"' + original[end:]
+          assert updated != original and updated.count('"vael-otel"') == 1
+          path.write_text(updated)
+          PY
+          python3 eng/generate-lite-sbom-ws.py verify "${isolated}" --platform x86_64-unknown-linux-gnu
+          python3 eng/generate-lite-sbom-ws.py verify "${GITHUB_WORKSPACE}" --platform x86_64-unknown-linux-gnu
 
       - name: Verify V8 graph excludes QuickJS and default vaeljs excludes vaeljs-messaging-core
         run: |

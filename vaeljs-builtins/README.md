@@ -186,6 +186,7 @@ All module features are opt-in (`default = []`):
 | `vael-log` | No | `vael:log` structured logger (Console/Memory/Noop providers, redaction, provider locking) |
 | `vael-metrics` | No | `vael:metrics` bounded instruments, Prometheus 0.0.4 and console-summary renderers |
 | `vael-trace` | No | `vael:trace` W3C spans, `TracingChannel` auto-instrumentation, and optional Rust `tracing` bridge (`tracing`) |
+| `vael-otel` | No | Native-only `vael:otel` shared glue via `otel.js` over the telemetry factory (`vael-log`/`vael-trace`/`vael-metrics`; engine supplies private host ops, never default) |
 | `web-url` | No | Shared Rust WHATWG URL parser/updater (`url`) and `web_url.js` factory (`web-intrinsics`) |
 
 ## Limitations

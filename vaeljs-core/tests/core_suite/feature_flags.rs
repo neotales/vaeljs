@@ -1459,3 +1459,39 @@ if (imported) throw new Error("vael:html importable while disabled");
 "#)
     .expect("html absent");
 }
+
+#[test]
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+fn otel_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:otel")) throw new Error(`otel missing: ${JSON.stringify(list)}`);
+if (list.includes("otel")) throw new Error("bare otel listed");
+const registry = Vael.getBuiltInModule("vael:otel");
+if (registry === undefined || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("otel registry missing or unfrozen");
+}
+if (Vael.getBuiltInModule("otel") !== undefined) throw new Error("bare otel accepted");
+const namespace = await import("vael:otel");
+if (namespace.configureOtel !== registry.configureOtel) throw new Error("namespace differs");
+"#)
+    .expect("otel feature");
+}
+
+#[test]
+#[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
+fn otel_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:otel") || list.includes("otel")) {
+    throw new Error(`otel still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:otel") !== undefined) {
+    throw new Error("otel registry object present");
+}
+let imported = false;
+try { await import("vael:otel"); imported = true; } catch {}
+if (imported) throw new Error("otel importable while disabled");
+"#)
+    .expect("otel absent");
+}

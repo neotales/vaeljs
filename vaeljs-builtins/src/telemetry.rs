@@ -91,6 +91,32 @@ pub const TRACE_ESM_SOURCE: &str = include_str!("telemetry_trace.esm.js");
 /// ECMAScript module source for `vael:metrics`.
 pub const METRICS_ESM_SOURCE: &str = include_str!("telemetry_metrics.esm.js");
 
+/// The canonical `vael:otel` module specifier and registry key.
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+pub const OTEL_SPECIFIER: &str = "vael:otel";
+
+/// The named exports of `vael:otel`, matching `telemetry_otel.esm.js`.
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+pub const OTEL_EXPORTS: &[&str] = &[
+    "OtelError",
+    "OtlpExporter",
+    "OtlpLogProvider",
+    "OtlpMeterProvider",
+    "OtlpTracerProvider",
+    "configureOtel",
+    "createOtlpExporter",
+    "flush",
+    "shutdown",
+];
+
+/// Factory expression `(function installOtel(ops, internals) { ... })`.
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+pub const OTEL_INSTALLER_SOURCE: &str = concat!("(\n", include_str!("otel.js"), "\n)");
+
+/// ECMAScript module source for `vael:otel`.
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+pub const OTEL_ESM_SOURCE: &str = include_str!("telemetry_otel.esm.js");
+
 /// Shared descriptor for `vael:log`.
 pub const LOG_MODULE: BuiltinModule = BuiltinModule {
     specifier: LOG_SPECIFIER,
@@ -109,6 +135,14 @@ pub const TRACE_MODULE: BuiltinModule = BuiltinModule {
 pub const METRICS_MODULE: BuiltinModule = BuiltinModule {
     specifier: METRICS_SPECIFIER,
     exports: METRICS_EXPORTS,
+    backend: Backend::Ecmascript,
+};
+
+/// Shared descriptor for `vael:otel`.
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+pub const OTEL_MODULE: BuiltinModule = BuiltinModule {
+    specifier: OTEL_SPECIFIER,
+    exports: OTEL_EXPORTS,
     backend: Backend::Ecmascript,
 };
 
@@ -224,6 +258,8 @@ mod tests {
             (LOG_EXPORTS, LOG_ESM_SOURCE, &LOG_MODULE),
             (TRACE_EXPORTS, TRACE_ESM_SOURCE, &TRACE_MODULE),
             (METRICS_EXPORTS, METRICS_ESM_SOURCE, &METRICS_MODULE),
+            #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+            (OTEL_EXPORTS, OTEL_ESM_SOURCE, &OTEL_MODULE),
         ] {
             for pair in exports.windows(2) {
                 assert!(
@@ -246,6 +282,12 @@ mod tests {
         assert_eq!(LOG_MODULE.specifier, "vael:log");
         assert_eq!(TRACE_MODULE.specifier, "vael:trace");
         assert_eq!(METRICS_MODULE.specifier, "vael:metrics");
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        {
+            assert_eq!(OTEL_MODULE.specifier, "vael:otel");
+            assert!(OTEL_INSTALLER_SOURCE.contains("function installOtel(ops, internals)"));
+            assert_eq!(OTEL_EXPORTS.len(), 9);
+        }
     }
 
     #[test]

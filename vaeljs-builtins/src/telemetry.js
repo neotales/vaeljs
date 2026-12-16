@@ -66,6 +66,9 @@ function installVaelTelemetry(host) {
     if (!host || typeof host !== "object") {
         throw new NativeTypeError("vael telemetry host must be an object");
     }
+    const hostPrimordials = host.primordials && typeof host.primordials === "object"
+        ? host.primordials
+        : null;
     const hostPrint = typeof host.print === "function" ? host.print : null;
     const hostGetEnv = typeof host.getEnv === "function" ? host.getEnv : null;
     const hostLockedInitially = host.hostLocked === true;
@@ -256,10 +259,19 @@ function installVaelTelemetry(host) {
                                     } catch { /* best effort unwind */ }
                                 }
                             };
-                            if (bootQueueMicrotask) {
-                                bootQueueMicrotask(reset);
-                            } else {
-                                bootPromiseThen(bootResolvedPromise, reset);
+                            // Creating a derived promise for the fallback
+                            // microtask must not itself be injected while the
+                            // restored context is active, or QuickJS would
+                            // recursively schedule restore reactions forever.
+                            registry.__vaelInjecting = true;
+                            try {
+                                if (bootQueueMicrotask) {
+                                    bootQueueMicrotask(reset);
+                                } else {
+                                    bootPromiseThen(bootResolvedPromise, reset);
+                                }
+                            } finally {
+                                registry.__vaelInjecting = false;
                             }
                         };
                         // Mark the restore reaction so the node:async_hooks
@@ -898,6 +910,12 @@ function installVaelTelemetry(host) {
     }
 
     // ------------------------------------------------------------ provider core
+    // Private WeakMaps for OTLP sampler branding and meter-reader attach/detach
+    // bookkeeping. They live only in this closure; public provider objects carry
+    // no properties and cannot forge membership.
+    const providerSamplers = new WeakMap();
+    const meterReaders = new WeakMap();
+    let otelTransactionBusy = false;
     // Dispatch functions and policy state live only in closure-private slots
     // captured at registration time. Guest code never receives a mutable
     // handle to them: when locked, getters return a frozen facade whose
@@ -1030,6 +1048,11 @@ function installVaelTelemetry(host) {
             const current = currentProvider(state);
             if (veto && veto(provider, current) === false) throw vetoedError();
             validate(provider);
+            const newReader = state.kind === "meter" ? weakMapGet(meterReaders, provider) : undefined;
+            if (newReader && typeof newReader.start === "function") newReader.start();
+            const oldReader = state.kind === "meter" && state.provider !== provider
+                ? weakMapGet(meterReaders, state.provider)
+                : undefined;
             const dispatch = captureDispatch(state.kind, provider);
             state.provider = provider;
             state.dispatch = dispatch;
@@ -1038,6 +1061,9 @@ function installVaelTelemetry(host) {
             if (lockNext) {
                 state.locked = true;
                 try { freeze(provider); } catch { /* best effort */ }
+            }
+            if (oldReader && oldReader !== newReader && typeof oldReader.stop === "function") {
+                try { oldReader.stop(); } catch { /* best effort */ }
             }
         } finally {
             state.busy = false;
@@ -1053,11 +1079,17 @@ function installVaelTelemetry(host) {
             const current = currentProvider(state);
             const veto = state.veto;
             if (veto && veto(next, current) === false) throw vetoedError();
+            const oldReader = state.kind === "meter"
+                ? weakMapGet(meterReaders, state.provider)
+                : undefined;
             const dispatch = captureDispatch(state.kind, next);
             state.provider = next;
             state.dispatch = dispatch;
             state.veto = null;
             state.facade = null;
+            if (oldReader && typeof oldReader.stop === "function") {
+                try { oldReader.stop(); } catch { /* best effort */ }
+            }
             return next;
         } finally {
             state.busy = false;
@@ -2153,6 +2185,30 @@ function installVaelTelemetry(host) {
         return active || null;
     }
 
+    function samplerDecision(binding, traceId, isRoot) {
+        if (!binding || !binding.sampler) return null;
+        const mode = binding.sampler;
+        if (mode === "always_on") return true;
+        if (mode === "always_off") return false;
+        if (mode === "traceidratio") return ratioSample(binding.threshold, traceId);
+        if (mode === "parentbased_always_on") return isRoot ? true : null;
+        if (mode === "parentbased_always_off") return isRoot ? false : null;
+        if (mode === "parentbased_traceidratio") {
+            return isRoot ? ratioSample(binding.threshold, traceId) : null;
+        }
+        return null;
+    }
+    function ratioSample(threshold, traceId) {
+        if (!threshold || threshold === "0") return false;
+        const Big = typeof BigInt === "function" ? BigInt : null;
+        if (!Big) return false;
+        const thresholdValue = Big(threshold);
+        const limit = Big("9223372036854775808");
+        if (thresholdValue >= limit) return true;
+        if (thresholdValue <= Big("0")) return false;
+        const low = Big("0x" + traceId.slice(16)) & (limit - Big("1"));
+        return low < thresholdValue;
+    }
     function startSpan(name, opts) {
         if (typeof name !== "string" || name === "") {
             throw typeErr("startSpan(name) requires a non-empty string name");
@@ -2164,6 +2220,16 @@ function installVaelTelemetry(host) {
         let traceFlags = 1;
         if (parent && typeof parent.traceFlags === "number") traceFlags = parent.traceFlags;
         else if (options.sampled === false) traceFlags = 0;
+        const traceProvider = currentProvider(traceState);
+        const samplerBinding = weakMapGet(providerSamplers, traceProvider);
+        if (samplerBinding && samplerBinding.active !== false) {
+            const isRoot = !parent;
+            if (!(isRoot && options.sampled === false)) {
+                const decision = samplerDecision(samplerBinding, traceId, isRoot);
+                if (decision === true) traceFlags = (traceFlags | 1) & 0xff;
+                else if (decision === false) traceFlags = traceFlags & ~1;
+            }
+        }
         const record = {
             name: cleanMessage(name, defaultRedactor),
             kind: typeof options.kind === "string" ? options.kind : "internal",
@@ -2796,12 +2862,12 @@ function installVaelTelemetry(host) {
                 series = mapGet(st.series, key);
                 if (!series) {
                     series = newSeriesValue(this.type, st.buckets || DEFAULT_BUCKETS);
-                    mapSet(st.series, key, { labels, data: series });
+                    mapSet(st.series, key, { labels, data: series, startMs: undefined });
                 }
                 return { labels, entry: mapGet(st.series, key) };
             }
             series = newSeriesValue(this.type, st.buckets || DEFAULT_BUCKETS);
-            const entry = { labels, data: series };
+            const entry = { labels, data: series, startMs: undefined };
             mapSet(st.series, key, entry);
             return { labels, entry };
         }
@@ -2813,12 +2879,17 @@ function installVaelTelemetry(host) {
             const data = entry.data;
             if (this.type === "counter") {
                 if (value < 0) return;
+                if (entry.startMs === undefined) entry.startMs = dateNow();
                 data.value += value;
             } else if (this.type === "upDownCounter" || this.type === "gauge"
                 || this.type === "observableGauge") {
                 if (this.type === "gauge" || this.type === "observableGauge") data.value = value;
-                else data.value += value;
+                else {
+                    if (entry.startMs === undefined) entry.startMs = dateNow();
+                    data.value += value;
+                }
             } else if (this.type === "histogram") {
+                if (entry.startMs === undefined) entry.startMs = dateNow();
                 data.count += 1;
                 data.sum += value;
                 if (value < data.min) data.min = value;
@@ -3214,6 +3285,489 @@ function installVaelTelemetry(host) {
         return `${lines.join("\n")}\n`;
     }
 
+    // ------------------------------------------------------ OTLP integration seams
+    // Bounded rotating metric collector used only by the opt-in OTLP meter
+    // reader. Public `snapshotMetrics` keeps its original full immutable shape.
+    function sortedOtelInstruments(registry) {
+        return Array.from(regState(registry).instruments.values()).sort((a, b) => {
+            if (a.meter !== b.meter) return a.meter < b.meter ? -1 : 1;
+            if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+            return a.type < b.type ? -1 : 1;
+        });
+    }
+    function collectOtelMetricPoints(maxPoints, cursor, nowMs) {
+        const instruments = sortedOtelInstruments(defaultRegistry);
+        const entries = [];
+        const observableKeys = new Map();
+        for (const instrument of instruments) {
+            if (instrument.type === "observableGauge") {
+                const collected = collectObservableSeries(instrument);
+                const keys = Array.from(collected.keys()).sort();
+                const values = [];
+                for (const key of keys) {
+                    const item = collected.get(key);
+                    values.push({
+                        labels: objectAssign({}, item.labels),
+                        value: item.value,
+                    });
+                }
+                observableKeys.set(instrument, values);
+                for (const item of values) {
+                    entries.push({
+                        meter: instrument.meter,
+                        name: instrument.name,
+                        type: instrument.type,
+                        description: instrument.description,
+                        unit: instrument.unit,
+                        labels: item.labels,
+                        value: item.value,
+                    });
+                }
+            } else {
+                const held = instrumentStateOf(instrument).series;
+                const keys = Array.from(held.keys()).sort();
+                for (const key of keys) {
+                    const entry = held.get(key);
+                    if (instrument.type === "histogram") {
+                        const d = entry.data;
+                        const point = {
+                            meter: instrument.meter,
+                            name: instrument.name,
+                            type: instrument.type,
+                            description: instrument.description,
+                            unit: instrument.unit,
+                            labels: objectAssign({}, entry.labels),
+                            count: d.count,
+                            sum: d.sum,
+                            buckets: d.buckets.map((b) => ({
+                                bound: b.bound === Infinity ? "+Inf" : b.bound,
+                                count: b.count,
+                            })),
+                        };
+                        if (entry.startMs !== undefined) point.startMs = entry.startMs;
+                        if (d.count > 0) {
+                            point.min = d.min;
+                            point.max = d.max;
+                        }
+                        entries.push(point);
+                    } else {
+                        const point = {
+                            meter: instrument.meter,
+                            name: instrument.name,
+                            type: instrument.type,
+                            description: instrument.description,
+                            unit: instrument.unit,
+                            labels: objectAssign({}, entry.labels),
+                            value: entry.data.value,
+                        };
+                        if (instrument.type !== "gauge" && instrument.type !== "observableGauge") {
+                            if (entry.startMs === undefined) continue;
+                            point.startMs = entry.startMs;
+                        }
+                        entries.push(point);
+                    }
+                }
+            }
+        }
+        const total = entries.length;
+        if (total === 0) {
+            return { points: [], truncated: false, nextCursor: 0, total: 0 };
+        }
+        const limit = maxPoints > 0 ? maxPoints : total;
+        const start = total > 0 ? (cursor % total) : 0;
+        const count = mathMin(limit, total);
+        const points = [];
+        for (let i = 0; i < count; i += 1) {
+            const entry = entries[(start + i) % total];
+            const point = {
+                meter: entry.meter,
+                name: entry.name,
+                type: entry.type,
+                description: entry.description,
+                unit: entry.unit,
+                labels: entry.labels,
+            };
+            if (entry.startMs !== undefined) point.startMs = entry.startMs;
+            if (entry.type === "histogram") {
+                point.count = entry.count;
+                point.sum = entry.sum;
+                if (entry.min !== undefined) point.min = entry.min;
+                if (entry.max !== undefined) point.max = entry.max;
+                point.buckets = entry.buckets;
+            } else {
+                point.value = entry.value;
+            }
+            arrayPush(points, point);
+        }
+        const truncated = count < total;
+        const nextCursor = truncated ? (start + count) % total : 0;
+        return { points, truncated, nextCursor, total };
+    }
+
+    function otelWeakMapGet(map, key) { return weakMapGet(map, key); }
+    function otelWeakMapSet(map, key, value) { return weakMapSet(map, key, value); }
+    function otelWeakMapDelete(map, key) { return weakMapDelete(map, key); }
+
+    function captureDispatchPublic(kind, provider) {
+        return captureDispatch(kind, provider);
+    }
+
+    function makeLogComposite(priorDispatch, binding) {
+        const priorLevel = levelRank(priorDispatch.level, LEVEL_RANKS.trace);
+        const bindingLevelRank = levelRank(binding.level, LEVEL_RANKS.trace);
+        const provider = create(null);
+        provider.name = "composite";
+        defineProperty(provider, "level", {
+            enumerable: true,
+            configurable: false,
+            get() {
+                if (binding.active !== true) return priorDispatch.level;
+                return priorLevel <= bindingLevelRank ? priorDispatch.level : binding.level;
+            },
+        });
+        provider.emit = function compositeLogEmit(record) {
+            const rank = levelRank(record && record.level, LEVEL_RANKS.trace);
+            let priorError = null;
+            let threw = false;
+            if (rank >= priorLevel && typeof priorDispatch.emit === "function") {
+                try { priorDispatch.emit(record); } catch (error) { threw = true; priorError = error; }
+            }
+            if (binding.active === true && rank >= bindingLevelRank
+                && typeof binding.emit === "function") {
+                try { binding.emit(record); } catch { /* OTLP cannot introduce a throw */ }
+            }
+            if (threw) throw priorError;
+        };
+        provider.flush = function compositeLogFlush(timeoutMs) {
+            return combineOtelHooks(
+                typeof priorDispatch.flush === "function" ? () => priorDispatch.flush() : null,
+                typeof binding.flush === "function" ? () => binding.flush(timeoutMs) : null,
+            );
+        };
+        provider.shutdown = function compositeLogShutdown(timeoutMs) {
+            return typeof binding.shutdown === "function"
+                ? binding.shutdown(timeoutMs)
+                : Promise.resolve();
+        };
+        return provider;
+    }
+
+    function makeTraceComposite(priorDispatch, binding) {
+        const provider = create(null);
+        provider.name = "composite";
+        provider.onStart = function compositeOnStart(record) {
+            let priorError = null;
+            let threw = false;
+            if (typeof priorDispatch.onStart === "function") {
+                try { priorDispatch.onStart(record); } catch (error) { threw = true; priorError = error; }
+            }
+            if (binding.active === true && typeof binding.onStart === "function") {
+                try { binding.onStart(record); } catch { /* ignore */ }
+            }
+            if (threw) throw priorError;
+        };
+        provider.onEnd = function compositeOnEnd(record) {
+            let priorError = null;
+            let threw = false;
+            if (typeof priorDispatch.onEnd === "function") {
+                try { priorDispatch.onEnd(record); } catch (error) { threw = true; priorError = error; }
+            }
+            if (binding.active === true && typeof binding.onEnd === "function") {
+                try { binding.onEnd(record); } catch { /* ignore */ }
+            }
+            if (threw) throw priorError;
+        };
+        provider.flush = function compositeTraceFlush(timeoutMs) {
+            return combineOtelHooks(
+                typeof priorDispatch.flush === "function" ? () => priorDispatch.flush() : null,
+                typeof binding.flush === "function" ? () => binding.flush(timeoutMs) : null,
+            );
+        };
+        provider.shutdown = function compositeTraceShutdown(timeoutMs) {
+            return typeof binding.shutdown === "function"
+                ? binding.shutdown(timeoutMs)
+                : Promise.resolve();
+        };
+        return provider;
+    }
+
+    function makeMeterComposite(priorDispatch, binding) {
+        const provider = create(null);
+        provider.name = "composite";
+        if (typeof priorDispatch.onRecord === "function") {
+            provider.onRecord = function compositeOnRecord(sample) {
+                let priorError = null;
+                let threw = false;
+                try { priorDispatch.onRecord(sample); } catch (error) { threw = true; priorError = error; }
+                if (binding.active === true && typeof binding.onRecord === "function") {
+                    try { binding.onRecord(sample); } catch { /* ignore */ }
+                }
+                if (threw) throw priorError;
+            };
+        }
+        provider.snapshot = function compositeSnapshot() {
+            if (typeof priorDispatch.snapshot === "function") return priorDispatch.snapshot();
+            if (binding.active === true && typeof binding.snapshot === "function") return binding.snapshot();
+            return snapshotMetrics();
+        };
+        provider.flush = function compositeMeterFlush(timeoutMs) {
+            return combineOtelHooks(
+                typeof priorDispatch.flush === "function" ? () => priorDispatch.flush() : null,
+                typeof binding.flush === "function" ? () => binding.flush(timeoutMs) : null,
+            );
+        };
+        provider.shutdown = function compositeMeterShutdown(timeoutMs) {
+            return typeof binding.shutdown === "function"
+                ? binding.shutdown(timeoutMs)
+                : Promise.resolve();
+        };
+        return provider;
+    }
+
+    function combineOtelHooks(first, second) {
+        const hooks = [first, second];
+        const PromiseCtor = hostPrimordials && typeof hostPrimordials.Promise === "function"
+            ? hostPrimordials.Promise
+            : Promise;
+        return new PromiseCtor((resolve, reject) => {
+            let remaining = hooks.filter(Boolean).length;
+            let firstError = null;
+            let finished = false;
+            if (remaining === 0) {
+                resolve();
+                return;
+            }
+            const finish = () => {
+                if (finished) return;
+                remaining -= 1;
+                if (remaining > 0) return;
+                finished = true;
+                if (firstError !== null) reject(firstError);
+                else resolve();
+            };
+            for (const hook of hooks) {
+                if (!hook) continue;
+                let result;
+                try {
+                    result = hook();
+                } catch (error) {
+                    if (firstError === null) firstError = error;
+                    finish();
+                    continue;
+                }
+                if (result && typeof result.then === "function") {
+                    const then = result.then;
+                    try {
+                        then.call(result, () => finish(), (error) => {
+                            if (firstError === null) firstError = error;
+                            finish();
+                        });
+                    } catch (error) {
+                        if (firstError === null) firstError = error;
+                        finish();
+                    }
+                } else {
+                    finish();
+                }
+            }
+        });
+    }
+
+    function beginOtelTransaction() {
+        if (hostLockedInitially || logState.locked || traceState.locked || meterState.locked) {
+            throw lockedError();
+        }
+        if (logState.busy || traceState.busy || meterState.busy || otelTransactionBusy) {
+            throw vetoedError();
+        }
+        logState.busy = true;
+        traceState.busy = true;
+        meterState.busy = true;
+        otelTransactionBusy = true;
+        return { active: true };
+    }
+    function finishOtelTransaction(token) {
+        if (!token || token.active !== true) return;
+        token.active = false;
+        logState.busy = false;
+        traceState.busy = false;
+        meterState.busy = false;
+        otelTransactionBusy = false;
+    }
+    function installOtelProviders(token, bindings) {
+        if (!token || token.active !== true) throw vetoedError();
+        const logPrev = currentProvider(logState);
+        const logPrevDispatch = logState.dispatch;
+        const tracePrev = currentProvider(traceState);
+        const tracePrevDispatch = traceState.dispatch;
+        const meterPrev = currentProvider(meterState);
+        const meterPrevDispatch = meterState.dispatch;
+        const logCandidate = makeLogComposite(logPrevDispatch, bindings.log);
+        const traceCandidate = makeTraceComposite(tracePrevDispatch, bindings.trace);
+        const meterCandidate = makeMeterComposite(meterPrevDispatch, bindings.meter);
+        const checkVeto = (state, candidate, previous) => {
+            const veto = state.veto;
+            if (!veto) return;
+            let verdict;
+            try {
+                verdict = veto(candidate, previous);
+            } catch {
+                throw vetoedError();
+            }
+            if (verdict === false) throw vetoedError();
+        };
+        checkVeto(logState, logCandidate, logPrev);
+        checkVeto(traceState, traceCandidate, tracePrev);
+        checkVeto(meterState, meterCandidate, meterPrev);
+        validateLogProvider(logCandidate);
+        validateTracerProvider(traceCandidate);
+        validateMeterProvider(meterCandidate);
+        // Enable private bindings and attach sampler/reader metadata before
+        // capturing dispatch. No guest code runs in this commit section.
+        if (bindings.log && typeof bindings.log.setActive === "function") bindings.log.setActive(true);
+        if (bindings.trace) {
+            if (typeof bindings.trace.setActive === "function") bindings.trace.setActive(true);
+            weakMapSet(providerSamplers, traceCandidate, bindings.trace);
+        }
+        if (bindings.meter) {
+            if (typeof bindings.meter.setActive === "function") bindings.meter.setActive(true);
+            if (bindings.meter.reader) weakMapSet(meterReaders, meterCandidate, bindings.meter.reader);
+        }
+        const logDispatch = captureDispatch("log", logCandidate);
+        const traceDispatch = captureDispatch("trace", traceCandidate);
+        const meterDispatch = captureDispatch("meter", meterCandidate);
+        logState.provider = logCandidate;
+        logState.dispatch = logDispatch;
+        logState.facade = null;
+        traceState.provider = traceCandidate;
+        traceState.dispatch = traceDispatch;
+        traceState.facade = null;
+        meterState.provider = meterCandidate;
+        meterState.dispatch = meterDispatch;
+        meterState.facade = null;
+        const prevMeterReader = weakMapGet(meterReaders, meterPrev);
+        if (prevMeterReader && prevMeterReader !== (bindings.meter && bindings.meter.reader)
+            && typeof prevMeterReader.stop === "function") {
+            try { prevMeterReader.stop(); } catch { /* best effort */ }
+        }
+        return {
+            log: { candidate: logCandidate, priorProvider: logPrev, priorDispatch: logPrevDispatch },
+            trace: { candidate: traceCandidate, priorProvider: tracePrev, priorDispatch: tracePrevDispatch },
+            meter: { candidate: meterCandidate, priorProvider: meterPrev, priorDispatch: meterPrevDispatch },
+        };
+    }
+
+    function deactivateOtelProviderBinding(binding) {
+        if (binding && typeof binding.deactivate === "function") {
+            try { binding.deactivate(); } catch { /* best effort */ }
+        }
+    }
+
+    function restoreOtelProviders(record, bindings) {
+        const states = [
+            ["log", logState, record.log, bindings && bindings.log],
+            ["trace", traceState, record.trace, bindings && bindings.trace],
+            ["meter", meterState, record.meter, bindings && bindings.meter],
+        ];
+        const pending = states.filter(([, state, entry]) => entry && state.provider === entry.candidate);
+        // Always make the OTLP binding inert first.
+        for (const [, , , binding] of states) deactivateOtelProviderBinding(binding);
+        if (pending.length === 0) return false;
+        const blocked = hostLockedInitially
+            || otelTransactionBusy
+            || pending.some(([, state]) => state.locked || state.busy);
+        if (!blocked) {
+            logState.busy = true;
+            traceState.busy = true;
+            meterState.busy = true;
+            otelTransactionBusy = true;
+            try {
+                let vetoDenied = false;
+                for (const [, state, entry] of pending) {
+                    if (!state.veto) continue;
+                    let verdict;
+                    try {
+                        verdict = state.veto(entry.priorProvider, entry.candidate);
+                    } catch {
+                        vetoDenied = true;
+                        break;
+                    }
+                    if (verdict === false) {
+                        vetoDenied = true;
+                        break;
+                    }
+                }
+                if (!vetoDenied) {
+                    for (const [kind, state, entry] of pending) {
+                        if (kind === "meter") {
+                            const priorReader = weakMapGet(meterReaders, entry.priorProvider);
+                            if (priorReader && typeof priorReader.start === "function") {
+                                try { priorReader.start(); } catch { vetoDenied = true; break; }
+                            }
+                        }
+                    }
+                }
+                if (!vetoDenied) {
+                    for (const [kind, state, entry] of pending) {
+                        state.provider = entry.priorProvider;
+                        state.dispatch = entry.priorDispatch;
+                        state.facade = null;
+                        if (kind === "trace") weakMapDelete(providerSamplers, entry.candidate);
+                        if (kind === "meter") {
+                            const priorReader = weakMapGet(meterReaders, entry.priorProvider);
+                            const candidateReader = record.meter && bindings && bindings.meter
+                                ? bindings.meter.reader
+                                : undefined;
+                            if (priorReader && typeof priorReader.start === "function") {
+                                try { priorReader.start(); } catch { /* best effort */ }
+                            }
+                            if (candidateReader && typeof candidateReader.stop === "function") {
+                                try { candidateReader.stop(); } catch { /* best effort */ }
+                            }
+                        }
+                    }
+                    return true;
+                }
+            } finally {
+                logState.busy = false;
+                traceState.busy = false;
+                meterState.busy = false;
+                otelTransactionBusy = false;
+            }
+        }
+        // Denied: leave wrappers active as pass-throughs with no sampler/timer.
+        for (const [kind, state, entry, binding] of pending) {
+            weakMapDelete(providerSamplers, entry.candidate);
+            if (kind === "meter") {
+                const reader = weakMapGet(meterReaders, entry.candidate);
+                if (reader && typeof reader.stop === "function") {
+                    try { reader.stop(); } catch { /* best effort */ }
+                }
+            }
+            if (!state.locked) {
+                try {
+                    state.dispatch = captureDispatch(kind, entry.candidate);
+                } catch { /* leave previous dispatch */ }
+                state.facade = null;
+            }
+            if (binding && typeof binding.setActive === "function") binding.setActive(false);
+        }
+        return false;
+    }
+
+    function registerSampler(provider, binding) {
+        if (provider && typeof provider === "object") weakMapSet(providerSamplers, provider, binding);
+    }
+    function unregisterSampler(provider) {
+        if (provider && typeof provider === "object") weakMapDelete(providerSamplers, provider);
+    }
+    function registerMeterReader(provider, reader) {
+        if (provider && typeof provider === "object") weakMapSet(meterReaders, provider, reader);
+    }
+    function unregisterMeterReader(provider) {
+        if (provider && typeof provider === "object") weakMapDelete(meterReaders, provider);
+    }
+
     const metricsModule = freeze({
         __proto__: null,
         ConsoleMeterProvider,
@@ -3229,10 +3783,59 @@ function installVaelTelemetry(host) {
         snapshotMetrics,
     });
 
-    return freeze({
+    const otelInternals = freeze({
+        __proto__: null,
+        primordials: hostPrimordials,
+        TelemetryError,
+        isHostLocked: () => hostLockedInitially,
+        lockedError: () => lockedError(),
+        vetoedError: () => vetoedError(),
+        runOutsideContext: (fn) => carrierRun(undefined, fn, undefined, []),
+        beginOtelTransaction,
+        finishOtelTransaction,
+        installOtelProviders,
+        restoreOtelProviders,
+        registerSampler,
+        unregisterSampler,
+        registerMeterReader,
+        unregisterMeterReader,
+        collectOtelMetricPoints,
+        snapshotMetrics,
+        redactValue: (value) => redactValue(value, 0, defaultRedactor),
+        boundedFields: (source) => boundedFields(source, defaultRedactor),
+        cleanMessage: (text) => cleanMessage(text, defaultRedactor),
+        sanitizeLabels,
+        isSensitiveKey,
+        REDACTED,
+        normalizeTracestate,
+        serializeTracestate,
+        normalizeStatus,
+        levelRank,
+        levelName,
+        LEVEL_RANKS,
+        isHexLower,
+        isAllZero,
+        ownDataValue,
+        objectKeys,
+        hasOwn,
+        cleanText: (text, maxBytes) => sanitizeLabelPart(text, maxBytes || MAX_STRING_BYTES),
+        dateNow,
+        maxAttrs: MAX_ATTRS,
+        maxStringBytes: MAX_STRING_BYTES,
+        maxMessageBytes: MAX_MESSAGE_BYTES,
+    });
+
+    let otelModule = null;
+    if (typeof host.installOtel === "function" && host.otelOps && typeof host.otelOps === "object") {
+        otelModule = host.installOtel(host.otelOps, otelInternals);
+    }
+
+    const telemetryBundle = {
         __proto__: null,
         log: logModule,
         trace: traceModule,
         metrics: metricsModule,
-    });
+    };
+    if (otelModule) telemetryBundle.otel = otelModule;
+    return freeze(telemetryBundle);
 }

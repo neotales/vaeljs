@@ -104,6 +104,7 @@ console.log(typeof Vael.getBuiltInModule("vael:os/release"));
 console.log(typeof Vael.getBuiltInModule("vael:os/signals"));
 console.log(typeof Vael.getBuiltInModule("vael:os/sysinfo"));
 console.log(typeof Vael.getBuiltInModule("vael:os/user"));
+console.log(typeof Vael.getBuiltInModule("vael:otel"));
 console.log(typeof Vael.getBuiltInModule("vael:path"));
 console.log(typeof Vael.getBuiltInModule("vael:slices"));
 console.log(typeof Vael.getBuiltInModule("vael:ssh"));
@@ -184,7 +185,11 @@ console.log(typeof Vael.getBuiltInModule("vael:trace"));
         + usize::from(cfg!(feature = "vael-log"))
         + usize::from(cfg!(feature = "vael-metrics"))
         + usize::from(cfg!(all(feature = "vael-s3", not(target_arch = "wasm32"))))
-        + usize::from(cfg!(feature = "vael-trace"));
+        + usize::from(cfg!(feature = "vael-trace"))
+        + usize::from(cfg!(all(
+            feature = "vael-otel",
+            not(target_arch = "wasm32")
+        )));
     let expected_ansi = if cfg!(feature = "vael-ansi") {
         "object"
     } else {
@@ -310,8 +315,13 @@ console.log(typeof Vael.getBuiltInModule("vael:trace"));
     } else {
         "undefined"
     };
+    let expected_otel = if cfg!(all(feature = "vael-otel", not(target_arch = "wasm32"))) {
+        "object"
+    } else {
+        "undefined"
+    };
     let expected = format!(
-        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\n{expected_html}\n{expected_keepass}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n{expected_darwin_host}\n{expected_darwin_host}\n{expected_darwin_plist}\n{expected_freebsd}\n{expected_freebsd}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_os_facades}\n{expected_os_facades}\n{expected_unix}\n{expected_unix}\n{expected_unix}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_pe}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_config}\n{expected_config_keepass}\n{expected_log}\n{expected_metrics}\n{expected_s3}\n{expected_trace}\n"
+        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\n{expected_html}\n{expected_keepass}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_otel}\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n{expected_darwin_host}\n{expected_darwin_host}\n{expected_darwin_plist}\n{expected_freebsd}\n{expected_freebsd}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_os_facades}\n{expected_os_facades}\n{expected_unix}\n{expected_unix}\n{expected_unix}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_pe}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_config}\n{expected_config_keepass}\n{expected_log}\n{expected_metrics}\n{expected_s3}\n{expected_trace}\n"
     );
     assert_eq!(stdout(&output), expected);
     assert_eq!(stderr(&output), "");
@@ -3761,3 +3771,9 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
 const B2_BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
 #[path = "../../tests/compat_and_scripts.rs"]
 mod compat_and_scripts;
+
+#[cfg(feature = "vael-otel")]
+mod otel {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+    include!("../../tests/cli/otel.rs");
+}

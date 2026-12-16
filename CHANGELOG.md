@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in native `vael:otel` OTLP/HTTP export for logs, traces, and metrics in both `vjs` and `vjs-lite` behind the `vael-otel` Cargo feature (never default, native-only, no new packages or policy exemptions): strict allowlisted config/env resolution with SSRF/loopback policy, protobuf and JSON codecs with gzip/none, bounded retry/queue/worker lifecycle, explicit flush/shutdown/disposal, metric reader/visitor integration, TypeScript declarations and LSP indexing, and real-binary loopback collector E2E tests.
+
 ## [0.0.0-alpha.20] - 2026-12-16
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.20` supersedes [`0.0.0-alpha.19`](#000-alpha19---2026-12-15) (which published all 18 crates to crates.io without GitHub Release binaries after release smoke tests caught a missing UID/GID passwd entry in the Alpine 3.21 musl smoke image and an off-heap `Uint8Array` GC churn flake in `node_top1000_compat.test.js`), delivering the full `v0.0.0-alpha.19` feature set and breaking changes (`vael:s3`, `vael:config`, `vael:config/keepass`, `vael:log`, `vael:trace`, `vael:metrics`, dynamic musl `linux-{amd64,arm64}-musl` targets, XDG installers, `ureq 3.6.0`, pinned `rusty_v8 v158.1.0`) together with both smoke fixes. `latest.txt` remains at `v0.0.0-alpha.18` until the `v0.0.0-alpha.20` GitHub Release assets are live.

@@ -3401,6 +3401,7 @@
         ["vael:os/signals", osSignals],
         ["vael:os/sysinfo", osSysinfo],
         ["vael:os/user", osUser],
+        // __VAEL_OTEL_REGISTRY_ENTRY__
         ["vael:path", null],
         // __VAEL_REDIS_REGISTRY_ENTRY__
         // __VAEL_RESILIENCE_REGISTRY_ENTRIES__
@@ -3436,9 +3437,82 @@
     const vaelFetchInstrumentationSlot = vaelObjectFacade.create(null);
     vaelFetchInstrumentationSlot.handler = null;
 
+    const primUncurry = (fn) => Function.prototype.call.bind(fn);
+    const primStringCharCodeAt = primUncurry(String.prototype.charCodeAt);
+    const primStringSlice = primUncurry(String.prototype.slice);
+    const primStringIndexOf = primUncurry(String.prototype.indexOf);
+    const primStringToLowerCase = lowerCase;
+    const primDateCtor = Date;
+    const primDateParse = Date.parse;
+    const primDateNow = Date.now;
+    const primDateToIsoString = primUncurry(Date.prototype.toISOString);
+    const primNumberIsFinite = Number.isFinite;
+    const primNumberIsInteger = Number.isInteger;
+    const primNumberIsSafeInteger = Number.isSafeInteger;
+    const primArrayIsArray = Array.isArray;
+    const primArrayPush = primUncurry(Array.prototype.push);
+    const primHasOwn = primUncurry(Object.prototype.hasOwnProperty);
+    const primMaxSafeInteger = Number.MAX_SAFE_INTEGER;
+    const primBigInt = typeof BigInt === "function" ? BigInt : undefined;
+    const primSymbolDispose = NativeSymbolCtor.dispose;
+    const primSymbolAsyncDispose = NativeSymbolCtor.asyncDispose;
+    const vaelPrimordials = freeze({
+        __proto__: null,
+        objectCreate: vaelObjectFacade.create,
+        objectDefineProperty: vaelObjectFacade.defineProperty,
+        objectFreeze: vaelObjectFacade.freeze,
+        objectGetOwnPropertyDescriptor: vaelObjectFacade.getOwnPropertyDescriptor,
+        objectGetOwnPropertyNames: vaelObjectFacade.getOwnPropertyNames,
+        objectGetOwnPropertySymbols: vaelObjectFacade.getOwnPropertySymbols,
+        objectGetPrototypeOf: vaelObjectFacade.getPrototypeOf,
+        objectKeys: vaelObjectFacade.keys,
+        hasOwn: primHasOwn,
+        arrayIsArray: primArrayIsArray,
+        arrayPush: primArrayPush,
+        jsonParse: vaelJsonFacade.parse,
+        jsonStringify: vaelJsonFacade.stringify,
+        numberIsFinite: primNumberIsFinite,
+        numberIsInteger: primNumberIsInteger,
+        numberIsSafeInteger: primNumberIsSafeInteger,
+        maxSafeInteger: primMaxSafeInteger,
+        mathFloor: vaelMathFacade.floor,
+        mathMin: vaelMathFacade.min,
+        mathMax: vaelMathFacade.max,
+        stringCharCodeAt: primStringCharCodeAt,
+        stringSlice: primStringSlice,
+        stringIndexOf: primStringIndexOf,
+        stringToLowerCase: primStringToLowerCase,
+        dateNow: primDateNow,
+        Date: primDateCtor,
+        dateParse: primDateParse,
+        dateToIsoString: primDateToIsoString,
+        BigInt: primBigInt,
+        Promise: makePromise,
+        Error: makeError,
+        TypeError: makeTypeError,
+        RangeError: makeRangeError,
+        WeakMap: makeWeakMap,
+        Map,
+        Set,
+        Uint8Array: makeUint8Array,
+        weakMapGet,
+        weakMapSet,
+        weakMapHas,
+        weakMapDelete,
+        setHas: primUncurry(Set.prototype.has),
+        setAdd: primUncurry(Set.prototype.add),
+        setDelete: primUncurry(Set.prototype.delete),
+        mapGet,
+        mapSet,
+        mapHas: Function.prototype.call.bind(Map.prototype.has),
+        mapDelete,
+        symbolDispose: primSymbolDispose,
+        symbolAsyncDispose: primSymbolAsyncDispose,
+    });
     const vaelEnv = freeze({
         __proto__: null,
         fetchInstrumentation: vaelFetchInstrumentationSlot,
+        primordials: vaelPrimordials,
         Deno: bootDeno,
         ops: vaelOps,
         coreIsPromise,

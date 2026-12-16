@@ -219,6 +219,9 @@ fn expected_list() -> (String, usize) {
         entries.push(r#""vael:os/keyring""#);
         entries.push(r#""vael:os/service""#);
     }
+    if cfg!(all(feature = "vael-otel", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:otel""#);
+    }
     if cfg!(feature = "vael-path") {
         entries.push(r#""vael:path""#);
     }
