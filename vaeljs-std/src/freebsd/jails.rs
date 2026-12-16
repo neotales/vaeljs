@@ -561,7 +561,7 @@ mod freebsd_impl {
 
     use super::{JailInfo, MAX_JLS_JSON_BYTES, parse_jls_json};
     use crate::freebsd::FreeBsdError;
-    use crate::freebsd::process::{COMMAND_TIMEOUT, run_command};
+    use crate::freebsd::process::{COMMAND_TIMEOUT, PostExitPolicy, run_command};
 
     pub(super) fn sysctl_i32(name: &CStr) -> Result<i32, FreeBsdError> {
         unsafe extern "C" {
@@ -601,6 +601,7 @@ mod freebsd_impl {
             "jls output exceeded 4 MiB",
             COMMAND_TIMEOUT,
             "jls",
+            PostExitPolicy::FailOnLingeringPipes,
         )
     }
 

@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fmt::Write as _;
 
 /// Maximum input byte length accepted by plist parsers (`16 MiB`).
 pub const MAX_PLIST_BYTES: usize = 16 * 1024 * 1024;
@@ -846,13 +845,6 @@ impl<'a> BplistDecoder<'a> {
 // Serializers (XML and bplist00)
 // ============================================================================
 
-fn check_xml_output_len(out: &str) -> Result<(), PlistError> {
-    if out.len() > MAX_PLIST_BYTES {
-        return Err(PlistError::LimitExceeded("XML plist output exceeds 16 MiB"));
-    }
-    Ok(())
-}
-
 fn ensure_xml_capacity(out: &str, additional: usize) -> Result<(), PlistError> {
     if out
         .len()
@@ -864,6 +856,15 @@ fn ensure_xml_capacity(out: &str, additional: usize) -> Result<(), PlistError> {
     Ok(())
 }
 
+/// Appends `text` to the XML output after verifying the document stays within
+/// [`MAX_PLIST_BYTES`]. Every write to the XML buffer goes through this helper
+/// so fixed tags and document framing are bounded before allocation too.
+fn push_xml(out: &mut String, text: &str) -> Result<(), PlistError> {
+    ensure_xml_capacity(out, text.len())?;
+    out.push_str(text);
+    Ok(())
+}
+
 /// Serializes a [`PlistValue`] as an XML Property List document.
 ///
 /// # Errors
@@ -871,16 +872,17 @@ fn ensure_xml_capacity(out: &str, additional: usize) -> Result<(), PlistError> {
 /// Returns [`PlistError`] if nesting depth, object count, or output size
 /// bounds are exceeded or if a float/date is non-finite.
 pub fn to_xml(value: &PlistValue) -> Result<String, PlistError> {
-    let mut out = String::from(
+    let mut out = String::new();
+    push_xml(
+        &mut out,
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
          \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\">\n",
-    );
+    )?;
     let mut count = 0usize;
     write_xml_value(value, 0, &mut count, &mut out)?;
-    out.push_str("</plist>\n");
-    check_xml_output_len(&out)?;
+    push_xml(&mut out, "</plist>\n")?;
     Ok(out)
 }
 
@@ -897,49 +899,48 @@ fn write_xml_value(
     if *count > MAX_PLIST_OBJECTS {
         return Err(PlistError::LimitExceeded("too many plist objects"));
     }
-    check_xml_output_len(out)?;
     let indent = "\t".repeat(depth);
     match value {
         PlistValue::Dict(map) => {
+            push_xml(out, &indent)?;
             if map.is_empty() {
-                let _ = writeln!(out, "{indent}<dict/>");
-                return check_xml_output_len(out);
+                return push_xml(out, "<dict/>\n");
             }
-            let _ = writeln!(out, "{indent}<dict>");
+            push_xml(out, "<dict>\n")?;
             let inner_indent = "\t".repeat(depth + 1);
             for (k, v) in map {
-                ensure_xml_capacity(out, inner_indent.len() + k.len() + 24)?;
-                let escaped_key = escape_xml(k);
-                ensure_xml_capacity(out, escaped_key.len() + 16)?;
-                let _ = writeln!(out, "{inner_indent}<key>{escaped_key}</key>");
-                check_xml_output_len(out)?;
+                push_xml(out, &inner_indent)?;
+                push_xml(out, "<key>")?;
+                write_escaped_xml(out, k)?;
+                push_xml(out, "</key>\n")?;
                 write_xml_value(v, depth + 1, count, out)?;
             }
-            let _ = writeln!(out, "{indent}</dict>");
-            check_xml_output_len(out)?;
+            push_xml(out, &indent)?;
+            push_xml(out, "</dict>\n")?;
         }
         PlistValue::Array(items) => {
+            push_xml(out, &indent)?;
             if items.is_empty() {
-                let _ = writeln!(out, "{indent}<array/>");
-                return check_xml_output_len(out);
+                return push_xml(out, "<array/>\n");
             }
-            let _ = writeln!(out, "{indent}<array>");
+            push_xml(out, "<array>\n")?;
             for item in items {
                 write_xml_value(item, depth + 1, count, out)?;
             }
-            let _ = writeln!(out, "{indent}</array>");
-            check_xml_output_len(out)?;
+            push_xml(out, &indent)?;
+            push_xml(out, "</array>\n")?;
         }
         PlistValue::String(s) => {
-            ensure_xml_capacity(out, s.len() + indent.len() + 24)?;
-            let escaped = escape_xml(s);
-            ensure_xml_capacity(out, escaped.len() + indent.len() + 24)?;
-            let _ = writeln!(out, "{indent}<string>{escaped}</string>");
-            check_xml_output_len(out)?;
+            push_xml(out, &indent)?;
+            push_xml(out, "<string>")?;
+            write_escaped_xml(out, s)?;
+            push_xml(out, "</string>\n")?;
         }
         PlistValue::Integer(n) => {
-            let _ = writeln!(out, "{indent}<integer>{n}</integer>");
-            check_xml_output_len(out)?;
+            push_xml(out, &indent)?;
+            push_xml(out, "<integer>")?;
+            push_xml(out, &n.to_string())?;
+            push_xml(out, "</integer>\n")?;
         }
         PlistValue::Real(r) => {
             if !r.is_finite() {
@@ -947,13 +948,14 @@ fn write_xml_value(
                     "non-finite real cannot be serialized to XML plist".to_owned(),
                 ));
             }
-            let _ = writeln!(out, "{indent}<real>{r}</real>");
-            check_xml_output_len(out)?;
+            push_xml(out, &indent)?;
+            push_xml(out, "<real>")?;
+            push_xml(out, &r.to_string())?;
+            push_xml(out, "</real>\n")?;
         }
         PlistValue::Boolean(b) => {
-            let tag = if *b { "<true/>" } else { "<false/>" };
-            let _ = writeln!(out, "{indent}{tag}");
-            check_xml_output_len(out)?;
+            push_xml(out, &indent)?;
+            push_xml(out, if *b { "<true/>\n" } else { "<false/>\n" })?;
         }
         PlistValue::Data(bytes) => {
             let encoded_len = bytes
@@ -961,33 +963,57 @@ fn write_xml_value(
                 .div_ceil(3)
                 .checked_mul(4)
                 .ok_or(PlistError::LimitExceeded("base64 output size overflow"))?;
-            ensure_xml_capacity(out, encoded_len + indent.len() + 24)?;
+            let overhead = indent
+                .len()
+                .checked_add("<data>".len() + "</data>\n".len())
+                .ok_or(PlistError::LimitExceeded("XML plist output exceeds 16 MiB"))?;
+            ensure_xml_capacity(
+                out,
+                encoded_len
+                    .checked_add(overhead)
+                    .ok_or(PlistError::LimitExceeded("XML plist output exceeds 16 MiB"))?,
+            )?;
             let encoded = encode_base64(bytes);
-            let _ = writeln!(out, "{indent}<data>{encoded}</data>");
-            check_xml_output_len(out)?;
+            push_xml(out, &indent)?;
+            push_xml(out, "<data>")?;
+            push_xml(out, &encoded)?;
+            push_xml(out, "</data>\n")?;
         }
         PlistValue::Date(secs) => {
             let formatted = format_iso8601_apple_secs(*secs)?;
-            let _ = writeln!(out, "{indent}<date>{formatted}</date>");
-            check_xml_output_len(out)?;
+            push_xml(out, &indent)?;
+            push_xml(out, "<date>")?;
+            push_xml(out, &formatted)?;
+            push_xml(out, "</date>\n")?;
         }
     }
     Ok(())
 }
 
-fn escape_xml(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
+/// Streams XML-escaped `input` directly into `out`, checking the global
+/// [`MAX_PLIST_BYTES`] cap before every chunk/entity is appended so a hostile
+/// string cannot allocate an escaped copy many times larger than the cap.
+fn write_escaped_xml(out: &mut String, input: &str) -> Result<(), PlistError> {
+    let mut last = 0;
+    for (idx, ch) in input.char_indices() {
+        let escaped = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            _ => continue,
+        };
+        if idx > last {
+            push_xml(out, &input[last..idx])?;
         }
+        push_xml(out, escaped)?;
+        last = idx + ch.len_utf8();
     }
-    out
+    if last < input.len() {
+        push_xml(out, &input[last..])?;
+    }
+    Ok(())
 }
 
 /// Serializes a [`PlistValue`] as a binary `bplist00` buffer.
@@ -998,7 +1024,9 @@ fn escape_xml(input: &str) -> String {
 /// bounds are exceeded.
 pub fn to_binary(value: &PlistValue) -> Result<Vec<u8>, PlistError> {
     let mut nodes = Vec::new();
-    let top_idx = collect_binary_nodes(value, 0, &mut nodes)?;
+    let mut budget = BinaryCollectBudget::new();
+    budget.reserve_node()?;
+    let top_idx = collect_binary_nodes(value, 0, &mut nodes, &mut budget)?;
     let num_objects = nodes.len();
     let ref_size = min_uint_bytes(num_objects as u64);
 
@@ -1118,17 +1146,53 @@ enum BinaryNode<'a> {
     Dict(Vec<(usize, usize)>),
 }
 
+/// Shared accounting for binary encoding reservations across nested containers.
+///
+/// Both budgets cover not just already-pushed nodes but also slots reserved by
+/// open ancestors for their direct children, so nested containers cannot each
+/// reserve against the same unspent object/reference budget.
+struct BinaryCollectBudget {
+    remaining_objects: usize,
+    remaining_refs: usize,
+}
+
+impl BinaryCollectBudget {
+    fn new() -> Self {
+        Self {
+            remaining_objects: MAX_PLIST_OBJECTS,
+            remaining_refs: MAX_PLIST_OBJECTS,
+        }
+    }
+
+    fn reserve_node(&mut self) -> Result<(), PlistError> {
+        if self.remaining_objects == 0 {
+            return Err(PlistError::LimitExceeded("too many plist objects"));
+        }
+        self.remaining_objects -= 1;
+        Ok(())
+    }
+
+    fn reserve_children(&mut self, refs: usize) -> Result<(), PlistError> {
+        if refs > self.remaining_objects || refs > self.remaining_refs {
+            return Err(PlistError::LimitExceeded("too many plist objects"));
+        }
+        self.remaining_objects -= refs;
+        self.remaining_refs -= refs;
+        Ok(())
+    }
+}
+
 fn collect_binary_nodes<'a>(
     value: &'a PlistValue,
     depth: usize,
     nodes: &mut Vec<BinaryNode<'a>>,
+    budget: &mut BinaryCollectBudget,
 ) -> Result<usize, PlistError> {
     if depth > MAX_PLIST_DEPTH {
         return Err(PlistError::LimitExceeded("plist nesting exceeds depth 64"));
     }
-    if nodes.len() >= MAX_PLIST_OBJECTS {
-        return Err(PlistError::LimitExceeded("too many plist objects"));
-    }
+    // This node's object slot was reserved by the caller (the root through
+    // `reserve_node`, every child through its container's `reserve_children`).
     let idx = nodes.len();
     match value {
         PlistValue::Boolean(b) => nodes.push(BinaryNode::Boolean(*b)),
@@ -1138,23 +1202,29 @@ fn collect_binary_nodes<'a>(
         PlistValue::Data(bytes) => nodes.push(BinaryNode::Data(bytes)),
         PlistValue::String(s) => nodes.push(BinaryNode::Str(s)),
         PlistValue::Array(items) => {
+            let count = items.len();
+            // Deduct the container's child slots before reserving reference
+            // storage so nested containers share one budget.
+            budget.reserve_children(count)?;
+            let mut refs = Vec::with_capacity(count);
             nodes.push(BinaryNode::Array(Vec::new()));
-            let mut refs = Vec::with_capacity(items.len());
             for item in items {
-                refs.push(collect_binary_nodes(item, depth + 1, nodes)?);
+                refs.push(collect_binary_nodes(item, depth + 1, nodes, budget)?);
             }
             nodes[idx] = BinaryNode::Array(refs);
         }
         PlistValue::Dict(map) => {
+            let pair_count = map.len();
+            let child_count = pair_count
+                .checked_mul(2)
+                .ok_or(PlistError::LimitExceeded("too many plist objects"))?;
+            budget.reserve_children(child_count)?;
+            let mut pairs = Vec::with_capacity(pair_count);
             nodes.push(BinaryNode::Dict(Vec::new()));
-            let mut pairs = Vec::with_capacity(map.len());
             for (k, v) in map {
-                if nodes.len() >= MAX_PLIST_OBJECTS {
-                    return Err(PlistError::LimitExceeded("too many plist objects"));
-                }
                 let k_idx = nodes.len();
                 nodes.push(BinaryNode::Str(k));
-                let v_idx = collect_binary_nodes(v, depth + 1, nodes)?;
+                let v_idx = collect_binary_nodes(v, depth + 1, nodes, budget)?;
                 pairs.push((k_idx, v_idx));
             }
             nodes[idx] = BinaryNode::Dict(pairs);
@@ -1980,5 +2050,98 @@ mod tests {
             to_binary(&value),
             Err(PlistError::LimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn xml_escaping_streams_into_bounded_output() {
+        // 6x expansion: raw input is well under 16 MiB, escaped output is over.
+        let quoted = "\"".repeat(MAX_PLIST_BYTES / 6 + 1024);
+        assert!(quoted.len() < MAX_PLIST_BYTES);
+        let value = PlistValue::String(quoted);
+        assert!(matches!(to_xml(&value), Err(PlistError::LimitExceeded(_))));
+
+        // Plain oversized strings fail before being copied into the buffer.
+        let plain = "a".repeat(MAX_PLIST_BYTES + 1024);
+        assert!(matches!(
+            to_xml(&PlistValue::String(plain)),
+            Err(PlistError::LimitExceeded(_))
+        ));
+
+        // Escaping remains correct below the cap.
+        let mut root = BTreeMap::new();
+        root.insert(
+            "a&b".to_owned(),
+            PlistValue::String("<x> \"q\" 's'".to_owned()),
+        );
+        let xml = to_xml(&PlistValue::Dict(root)).expect("to_xml");
+        assert_eq!(parse_xml_plist(&xml).unwrap(), {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "a&b".to_owned(),
+                PlistValue::String("<x> \"q\" 's'".to_owned()),
+            );
+            PlistValue::Dict(map)
+        });
+    }
+
+    #[test]
+    fn binary_serializer_checks_container_budget_before_reserving() {
+        let oversized_array = PlistValue::Array(vec![PlistValue::Boolean(true); MAX_PLIST_OBJECTS]);
+        assert!(matches!(
+            to_binary(&oversized_array),
+            Err(PlistError::LimitExceeded(_))
+        ));
+
+        let mut oversized_dict = BTreeMap::new();
+        for i in 0..=(MAX_PLIST_OBJECTS / 2) {
+            oversized_dict.insert(format!("k{i}"), PlistValue::Boolean(false));
+        }
+        assert!(matches!(
+            to_binary(&PlistValue::Dict(oversized_dict)),
+            Err(PlistError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn xml_push_helper_checks_capacity_before_writing() {
+        let mut out = "a".repeat(MAX_PLIST_BYTES);
+        assert!(matches!(
+            push_xml(&mut out, "<string>"),
+            Err(PlistError::LimitExceeded(_))
+        ));
+        assert_eq!(out.len(), MAX_PLIST_BYTES);
+        assert!(out.bytes().all(|b| b == b'a'));
+
+        let mut out = "a".repeat(MAX_PLIST_BYTES - 1);
+        push_xml(&mut out, "b").expect("exact cap allowed");
+        assert_eq!(out.len(), MAX_PLIST_BYTES);
+        assert!(matches!(
+            push_xml(&mut out, "c"),
+            Err(PlistError::LimitExceeded(_))
+        ));
+        assert!(out.ends_with("ab"));
+    }
+
+    #[test]
+    fn binary_serializer_tracks_nested_container_budget() {
+        // Each container alone would fit the remaining object count, but their
+        // pending reservations share one budget, so the nested inner container
+        // must fail before reserving its reference storage.
+        let half = MAX_PLIST_OBJECTS / 2 + 1;
+        let inner = PlistValue::Array(vec![PlistValue::Boolean(false); half]);
+        let mut outer_items = Vec::with_capacity(half);
+        outer_items.push(inner);
+        outer_items.resize_with(half, || PlistValue::Boolean(false));
+        let outer = PlistValue::Array(outer_items);
+        assert!(matches!(
+            to_binary(&outer),
+            Err(PlistError::LimitExceeded(_))
+        ));
+
+        // A nested container exactly at the object cap still succeeds.
+        let inner = PlistValue::Array(vec![PlistValue::Boolean(true); MAX_PLIST_OBJECTS - 2]);
+        let nested = PlistValue::Array(vec![inner]);
+        let bytes = to_binary(&nested).expect("nested container at exact object cap");
+        assert!(bytes.starts_with(b"bplist00"));
     }
 }

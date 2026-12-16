@@ -401,12 +401,13 @@ mod freebsd_impl {
         parse_service_status,
     };
     use crate::freebsd::FreeBsdError;
-    use crate::freebsd::process::{COMMAND_TIMEOUT, run_command};
+    use crate::freebsd::process::{COMMAND_TIMEOUT, PostExitPolicy, run_command};
 
     fn run_bin(
         bin: &str,
         args: &[&str],
         context: &'static str,
+        post_exit: PostExitPolicy,
     ) -> Result<(Option<i32>, String, String), FreeBsdError> {
         let mut cmd = Command::new(bin);
         cmd.args(args);
@@ -416,11 +417,17 @@ mod freebsd_impl {
             "freebsd service output exceeded 4 MiB",
             COMMAND_TIMEOUT,
             context,
+            post_exit,
         )
     }
 
     pub(super) fn list() -> Result<Vec<String>, FreeBsdError> {
-        let (code, stdout, _) = run_bin("/usr/sbin/service", &["-l"], "service -l")?;
+        let (code, stdout, _) = run_bin(
+            "/usr/sbin/service",
+            &["-l"],
+            "service -l",
+            PostExitPolicy::FailOnLingeringPipes,
+        )?;
         if code != Some(0) {
             return Err(FreeBsdError::CommandFailed {
                 context: "service -l",
@@ -431,8 +438,12 @@ mod freebsd_impl {
     }
 
     pub(super) fn status(service: &str) -> Result<RcServiceStatus, FreeBsdError> {
-        let (code, stdout, stderr) =
-            run_bin("/usr/sbin/service", &[service, "status"], "service status")?;
+        let (code, stdout, stderr) = run_bin(
+            "/usr/sbin/service",
+            &[service, "status"],
+            "service status",
+            PostExitPolicy::FailOnLingeringPipes,
+        )?;
         let lower_err = stderr.to_ascii_lowercase();
         if lower_err.contains("does not exist in") {
             return Err(FreeBsdError::NotFound);
@@ -446,7 +457,12 @@ mod freebsd_impl {
     }
 
     pub(super) fn service_verb(service: &str, verb: &'static str) -> Result<(), FreeBsdError> {
-        let (code, _, stderr) = run_bin("/usr/sbin/service", &[service, verb], "service action")?;
+        let (code, _, stderr) = run_bin(
+            "/usr/sbin/service",
+            &[service, verb],
+            "service action",
+            PostExitPolicy::CloseLingeringPipes,
+        )?;
         if code == Some(0) {
             Ok(())
         } else {
@@ -465,8 +481,12 @@ mod freebsd_impl {
     }
 
     pub(super) fn rcvar(service: &str) -> Result<Vec<RcVarEntry>, FreeBsdError> {
-        let (code, stdout, stderr) =
-            run_bin("/usr/sbin/service", &[service, "rcvar"], "service rcvar")?;
+        let (code, stdout, stderr) = run_bin(
+            "/usr/sbin/service",
+            &[service, "rcvar"],
+            "service rcvar",
+            PostExitPolicy::FailOnLingeringPipes,
+        )?;
         if code != Some(0) {
             let lower = stderr.to_ascii_lowercase();
             if lower.contains("does not exist in") {
@@ -481,7 +501,12 @@ mod freebsd_impl {
     }
 
     pub(super) fn get_sysrc(key: &str) -> Result<Option<String>, FreeBsdError> {
-        let (code, stdout, stderr) = run_bin("/usr/sbin/sysrc", &["-n", key], "sysrc -n")?;
+        let (code, stdout, stderr) = run_bin(
+            "/usr/sbin/sysrc",
+            &["-n", key],
+            "sysrc -n",
+            PostExitPolicy::FailOnLingeringPipes,
+        )?;
         if code == Some(0) {
             Ok(Some(stdout.trim().to_owned()))
         } else {
@@ -498,7 +523,12 @@ mod freebsd_impl {
 
     pub(super) fn set_sysrc(key: &str, value: &str) -> Result<(), FreeBsdError> {
         let assignment = format!("{key}={value}");
-        let (code, _, stderr) = run_bin("/usr/sbin/sysrc", &[&assignment], "sysrc set")?;
+        let (code, _, stderr) = run_bin(
+            "/usr/sbin/sysrc",
+            &[&assignment],
+            "sysrc set",
+            PostExitPolicy::FailOnLingeringPipes,
+        )?;
         if code == Some(0) {
             Ok(())
         } else {

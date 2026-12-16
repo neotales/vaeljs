@@ -474,3 +474,301 @@ test("printf width and precision are bounded and negative * is handled", () => {
     assert.strictEquals(sprintf("%.*s", -3, "hello"), "%!(BAD PREC '-3')");
     assert.strictEquals(sprintf("%*s", -3, "hi"), "hi ");
 });
+
+test("inspect bounds array index scanning and printf %< sparse arrays", () => {
+    const dense = new Array(200_000).fill(1);
+    const denseStarted = Date.now();
+    const denseOut = inspect(dense);
+    const denseElapsed = Date.now() - denseStarted;
+    assert.ok(denseElapsed < 500, `dense inspect took ${denseElapsed}ms`);
+    assert.ok(denseOut.includes("1"));
+    assert.ok(denseOut.includes("more item(s)"));
+
+    const sparse = [];
+    sparse.length = 4294967295;
+    const sparseStarted = Date.now();
+    const sparseOut = inspect(sparse, { iterableLimit: Infinity });
+    const sparseElapsed = Date.now() - sparseStarted;
+    assert.ok(sparseElapsed < 500, `sparse inspect took ${sparseElapsed}ms`);
+    assert.ok(sparseOut.length < 100_000, `sparse output too large: ${sparseOut.length}`);
+
+    const printfStarted = Date.now();
+    const sparsePrintf = sprintf("%<.2f", sparse);
+    const printfElapsed = Date.now() - printfStarted;
+    assert.ok(printfElapsed < 500, `sparse %< took ${printfElapsed}ms`);
+    assert.ok(
+        sparsePrintf.length < 100_000,
+        `sparse %< output too large: ${sparsePrintf.length}`,
+    );
+
+    const densePrintf = sprintf("%<.2f", dense);
+    assert.ok(densePrintf.length < 200_000, "dense %< output must stay bounded");
+    assert.ok(densePrintf.includes("more item(s)"));
+});
+
+test("inspect charges output budget before escaping large keys and strings", () => {
+    const hugeEscape = '"'.repeat(2 * 1024 * 1024 + 1024);
+    const started = Date.now();
+    const strOut = inspect(hugeEscape, { colors: false });
+    const keyObj = {};
+    keyObj[hugeEscape] = 1;
+    const keyOut = inspect(keyObj, { colors: false });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 15000, `huge escaped inspect took ${elapsed}ms`);
+    assert.ok(strOut.length <= 2 * 1024 * 1024, `string output too large: ${strOut.length}`);
+    assert.ok(keyOut.length <= 2 * 1024 * 1024, `key output too large: ${keyOut.length}`);
+});
+
+test("printf %< bounds huge elements and reports accurate omitted counts", () => {
+    const huge = sprintf("%<s", ["x".repeat(150_150)]);
+    assert.ok(huge.length <= 100_000, `huge %< output too large: ${huge.length}`);
+    assert.ok(huge.includes("more item(s)"), `huge %< missing marker: ${huge}`);
+    assert.ok(huge.includes("... 1 more item(s)"), `huge %< wrong omitted count: ${huge}`);
+
+    const budgetHit = sprintf("%<s", Array(3).fill("x".repeat(60_000)));
+    assert.ok(budgetHit.length <= 100_000, `budget hit %< too large: ${budgetHit.length}`);
+    assert.ok(
+        budgetHit.includes("... 2 more item(s)"),
+        `budget hit %< wrong omitted count: ${budgetHit.slice(-80)}`,
+    );
+    assert.ok(!budgetHit.includes("... 0 more item(s)"), "must not report zero omitted items");
+
+    const hugeJson = sprintf("%<j", ["y".repeat(150_150)]);
+    assert.ok(hugeJson.length <= 100_000, `huge %<j output too large: ${hugeJson.length}`);
+    assert.ok(hugeJson.includes("more item(s)"), "huge %<j missing marker");
+});
+
+test("inspect marks top-level truncated strings and bounds huge errors and labels", () => {
+    const maxChars = 2 * 1024 * 1024;
+    const hugeString = "x".repeat(maxChars + 16);
+    const strOut = inspect(hugeString, { colors: false });
+    assert.ok(strOut.length <= maxChars, `truncated string too large: ${strOut.length}`);
+    assert.ok(
+        strOut.endsWith("... (truncated)"),
+        "truncated top-level string must end with marker",
+    );
+
+    const hugeError = new Error("m".repeat(maxChars + 1024));
+    hugeError.name = "E".repeat(maxChars + 1024);
+    const errStarted = Date.now();
+    const errOut = inspect(hugeError, { colors: false });
+    const errElapsed = Date.now() - errStarted;
+    assert.ok(errElapsed < 5000, `huge Error inspect took ${errElapsed}ms`);
+    assert.ok(errOut.length <= maxChars, `huge Error output too large: ${errOut.length}`);
+    assert.ok(errOut.endsWith("... (truncated)"), "huge Error output must be marked truncated");
+
+    const Ctor = function Ctor() {};
+    Object.defineProperty(Ctor, "name", { value: "C".repeat(maxChars + 1024) });
+    const instance = Object.create(Ctor.prototype);
+    const ctorStarted = Date.now();
+    const ctorOut = inspect(instance, { colors: false });
+    const ctorElapsed = Date.now() - ctorStarted;
+    assert.ok(ctorElapsed < 5000, `huge constructor label inspect took ${ctorElapsed}ms`);
+    assert.ok(ctorOut.length <= maxChars, `huge constructor output too large: ${ctorOut.length}`);
+    assert.ok(
+        ctorOut.endsWith("... (truncated)"),
+        "huge constructor output must be marked truncated",
+    );
+});
+
+test("printf %<x and %<j bound huge elements before encoding", () => {
+    const hugeHex = "ab".repeat(1_000_000);
+    const hexStarted = Date.now();
+    const hexOut = sprintf("%<x", [hugeHex, "ok"]);
+    const hexElapsed = Date.now() - hexStarted;
+    assert.ok(hexOut.length <= 100_000, `huge %<x output too large: ${hexOut.length}`);
+    assert.ok(hexOut.includes("... 2 more item(s)"), "huge %<x missing accurate marker");
+    assert.ok(hexElapsed < 5000, `huge %<x took ${hexElapsed}ms`);
+
+    const hugeUpper = sprintf("%<X", [hugeHex]);
+    assert.ok(hugeUpper.length <= 100_000, `huge %<X output too large: ${hugeUpper.length}`);
+    assert.ok(hugeUpper.includes("... 1 more item(s)"), "huge %<X missing marker");
+
+    const hugeObject = { data: "y".repeat(1_000_000), extra: { nested: [1, 2, 3] } };
+    const jsonStarted = Date.now();
+    const jsonOut = sprintf("%<j", [hugeObject, 1]);
+    const jsonElapsed = Date.now() - jsonStarted;
+    assert.ok(jsonOut.length <= 100_000, `huge %<j output too large: ${jsonOut.length}`);
+    assert.ok(jsonOut.includes("... 2 more item(s)"), "huge %<j missing accurate marker");
+    assert.ok(jsonElapsed < 5000, `huge %<j took ${jsonElapsed}ms`);
+
+    assert.strictEquals(
+        sprintf("%<j", [{ a: 1, b: [true, "x"] }]),
+        '[ {"a":1,"b":[true,"x"]} ]',
+    );
+    assert.strictEquals(sprintf("%<j", [undefined]), "[ undefined ]");
+});
+
+test("inspect bounds huge symbol descriptions before building labels", () => {
+    const maxChars = 2 * 1024 * 1024;
+    const sym = Symbol("s".repeat(maxChars + 1024));
+    const started = Date.now();
+    const valueOut = inspect(sym, { colors: false });
+    const keyObj = {};
+    keyObj[sym] = 1;
+    const keyOut = inspect(keyObj, { colors: false, showHidden: true });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 5000, `huge symbol inspect took ${elapsed}ms`);
+    assert.ok(valueOut.length <= maxChars, `symbol value too large: ${valueOut.length}`);
+    assert.ok(keyOut.length <= maxChars, `symbol key too large: ${keyOut.length}`);
+    assert.ok(valueOut.startsWith("Symbol("), "symbol value prefix must be preserved");
+    assert.ok(
+        valueOut.endsWith("... (truncated)"),
+        "huge symbol value must be marked truncated",
+    );
+    assert.ok(
+        keyOut.endsWith("... (truncated)"),
+        "huge symbol key must be marked truncated",
+    );
+});
+
+test("inspect handles non-string Error fields without coercion", () => {
+    const err = new Error("message");
+    let coerced = false;
+    err.message = {
+        toString() {
+            coerced = true;
+            throw new Error("message must not be coerced");
+        },
+    };
+    const out = inspect(err, { colors: false });
+    assert.strictEquals(coerced, false);
+    assert.ok(out.startsWith("Error: "), `unexpected error output: ${out}`);
+
+    const huge = new Error();
+    huge.name = {
+        toString() {
+            coerced = true;
+            return "x";
+        },
+    };
+    huge.message = { nested: "z".repeat(100_000) };
+    const started = Date.now();
+    const hugeOut = inspect(huge, { colors: false });
+    const elapsed = Date.now() - started;
+    assert.strictEquals(coerced, false);
+    assert.ok(hugeOut.length <= 2 * 1024 * 1024, `huge error output too large: ${hugeOut.length}`);
+    assert.ok(elapsed < 5000, `non-string huge error inspect took ${elapsed}ms`);
+});
+
+test("printf %<j matches JSON.stringify for boxed primitives and lone surrogates", () => {
+    const values = [
+        new Number(7),
+        new Number(NaN),
+        new String("fmt"),
+        new String(""),
+        new Boolean(false),
+        new Boolean(true),
+        "\uD800",
+        "\uDC00",
+        "a\uD800b",
+        "\uD83D\uDE00",
+    ];
+    for (const value of values) {
+        assert.strictEquals(
+            sprintf("%<j", [value]),
+            "[ " + JSON.stringify(value) + " ]",
+            "boxed/string JSON parity failed",
+        );
+    }
+    assert.strictEquals(sprintf("%<j", ["\uD800"]), '[ "\\ud800" ]');
+    const nested = { value: new Number(7), text: new String("ok"), flag: new Boolean(false) };
+    assert.strictEquals(sprintf("%<j", [nested]), "[ " + JSON.stringify(nested) + " ]");
+});
+
+test("printf %<j honors overridden boxed primitive coercion and BigInt.prototype.toJSON", () => {
+    const num = new Number(1);
+    num.valueOf = () => 42;
+    assert.strictEquals(sprintf("%<j", [num]), "[ " + JSON.stringify(num) + " ]");
+    assert.strictEquals(sprintf("%<j", [num]), "[ 42 ]");
+
+    const str = new String("a");
+    str.toString = () => "custom";
+    assert.strictEquals(sprintf("%<j", [str]), "[ " + JSON.stringify(str) + " ]");
+    assert.strictEquals(sprintf("%<j", [str]), '[ "custom" ]');
+
+    // ToNumber must throw TypeError when a boxed Number's valueOf returns a BigInt.
+    const boxedWithBigIntValueOf = new Number(1);
+    boxedWithBigIntValueOf.valueOf = () => 1n;
+    assert.throws(() => JSON.stringify(boxedWithBigIntValueOf), TypeError);
+    assert.throws(() => sprintf("%<j", [boxedWithBigIntValueOf]), TypeError);
+
+    // Boolean uses [[BooleanData]], not an overridden valueOf.
+    const bool = new Boolean(false);
+    bool.valueOf = () => true;
+    assert.strictEquals(sprintf("%<j", [bool]), "[ false ]");
+
+    try {
+        BigInt.prototype.toJSON = function () {
+            return "big:" + this.toString();
+        };
+        assert.strictEquals(sprintf("%<j", [1n]), "[ " + JSON.stringify(1n) + " ]");
+        assert.strictEquals(sprintf("%<j", [1n]), '[ "big:1" ]');
+    } finally {
+        delete BigInt.prototype.toJSON;
+    }
+});
+
+test("printf %<j bounds property visits for omitted getters", () => {
+    const target = {};
+    let getterCalls = 0;
+    for (let i = 0; i < 200_000; i++) {
+        Object.defineProperty(target, "k" + i, {
+            enumerable: true,
+            get() {
+                getterCalls++;
+                return undefined;
+            },
+        });
+    }
+    const started = Date.now();
+    const out = sprintf("%<j", [target]);
+    const elapsed = Date.now() - started;
+    assert.ok(out.length <= 100_000, `getter object output too large: ${out.length}`);
+    assert.ok(out.includes("more item(s)"), "getter object output must be marked truncated");
+    assert.ok(getterCalls <= 4096, `invoked ${getterCalls} omitted getters`);
+    assert.ok(elapsed < 5000, `getter object serialization took ${elapsed}ms`);
+});
+
+test("inspect sorts huge symbol keys with bounded descriptions", () => {
+    const small = {};
+    small[Symbol("b")] = 2;
+    small[Symbol("a")] = 1;
+    const sortedSmall = inspect(small, { colors: false, showHidden: true, sorted: true });
+    assert.ok(
+        sortedSmall.indexOf("Symbol(a)") < sortedSmall.indexOf("Symbol(b)"),
+        `symbol keys not sorted: ${sortedSmall}`,
+    );
+
+    const maxChars = 2 * 1024 * 1024;
+    const hugeA = Symbol("a".repeat(maxChars + 1024));
+    const hugeB = Symbol("b".repeat(maxChars + 1024));
+    const hugeKeys = { [hugeB]: 2, [hugeA]: 1 };
+    const started = Date.now();
+    const out = inspect(hugeKeys, { colors: false, showHidden: true, sorted: true });
+    const elapsed = Date.now() - started;
+    assert.ok(out.length <= maxChars, `huge symbol keys output too large: ${out.length}`);
+    assert.ok(elapsed < 5000, `huge symbol key sort took ${elapsed}ms`);
+});
+
+test("inspect does not coerce non-string Function name or huge BigInt", () => {
+    let coerced = false;
+    function fn() {}
+    Object.defineProperty(fn, "name", {
+        value: {
+            toString() {
+                coerced = true;
+                return "label";
+            },
+        },
+    });
+    assert.strictEquals(inspect(fn, { colors: false }), "[Function]");
+    assert.strictEquals(coerced, false);
+
+    const started = Date.now();
+    const bigOut = inspect(1n << 20000n, { colors: false });
+    const elapsed = Date.now() - started;
+    assert.ok(bigOut.length <= 2 * 1024 * 1024, `huge BigInt output too large: ${bigOut.length}`);
+    assert.ok(bigOut.endsWith("... (truncated)"), `huge BigInt not marked truncated: ${bigOut}`);
+    assert.ok(elapsed < 5000, `huge BigInt inspect took ${elapsed}ms`);
+});
