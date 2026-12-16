@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.20] - 2026-12-16
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.20` supersedes [`0.0.0-alpha.19`](#000-alpha19---2026-12-15) (which published all 18 crates to crates.io without GitHub Release binaries after release smoke tests caught a missing UID/GID passwd entry in the Alpine 3.21 musl smoke image and an off-heap `Uint8Array` GC churn flake in `node_top1000_compat.test.js`), delivering the full `v0.0.0-alpha.19` feature set and breaking changes (`vael:s3`, `vael:config`, `vael:config/keepass`, `vael:log`, `vael:trace`, `vael:metrics`, dynamic musl `linux-{amd64,arm64}-musl` targets, XDG installers, `ureq 3.6.0`, pinned `rusty_v8 v158.1.0`) together with both smoke fixes. `latest.txt` remains at `v0.0.0-alpha.18` until the `v0.0.0-alpha.20` GitHub Release assets are live.
+
+### Fixed
+
+- Added the smoke runner's UID/GID passwd entry to the Alpine 3.21 musl image, passing the host IDs as build arguments so container startup succeeds under the runner's numeric user.
+- Reworked `node:util` finalization GC churn to retain flattened on-heap strings and boxed objects across macrotask yields, promoting allocations into old space instead of relying on off-heap `Uint8Array` backing stores.
+
 ## [0.0.0-alpha.19] - 2026-12-15
 
 ### Breaking Changes
@@ -627,7 +636,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.19...dev
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.20...dev
+[0.0.0-alpha.20]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.19...v0.0.0-alpha.20
 [0.0.0-alpha.19]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.18...v0.0.0-alpha.19
 [0.0.0-alpha.18]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.17...v0.0.0-alpha.18
 [0.0.0-alpha.17]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.16...v0.0.0-alpha.17
