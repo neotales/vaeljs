@@ -59,6 +59,7 @@ test("vael:path registry, namespaces, and host constants share frozen identity",
         "SEPARATOR_PATTERN",
         "basename",
         "common",
+        "delimiter",
         "dirname",
         "extname",
         "format",
@@ -69,6 +70,7 @@ test("vael:path registry, namespaces, and host constants share frozen identity",
         "posix",
         "relative",
         "resolve",
+        "sep",
         "toNamespacedPath",
         "win32",
     ];
@@ -76,6 +78,10 @@ test("vael:path registry, namespaces, and host constants share frozen identity",
     assert.equals(Object.keys(registry).sort(), expectedNames);
 
     for (const name of expectedNames) {
+        if (name === "SEPARATOR_PATTERN") {
+            assert.strictEquals(path[name].source, registry[name].source);
+            continue;
+        }
         assert.strictEquals(path[name], registry[name], `${name} differs from registry`);
     }
 
@@ -188,7 +194,9 @@ test("vael:path.win32 lexical operations match contract", () => {
     assert.strictEquals(win32.normalize("\\\\server\\share"), "\\\\server\\share\\");
     assert.strictEquals(win32.normalize("\\\\server\\share\\..\\foo"), "\\\\server\\share\\foo");
     assert.strictEquals(win32.normalize("\\\\\\foo"), "\\foo");
-    assert.strictEquals(win32.normalize("1:\\foo"), "1:\\foo");
+    assert.strictEquals(win32.normalize("1:\\foo"), ".\\1:\\foo");
+    assert.strictEquals(win32.normalize("a\\1:"), ".\\a\\1:");
+    assert.strictEquals(win32.normalize("a\\1:\\foo"), ".\\a\\1:\\foo");
 
     assert.strictEquals(win32.join("C:", "foo"), "C:\\foo");
     assert.strictEquals(win32.join("//server", "share"), "\\\\server\\share\\");

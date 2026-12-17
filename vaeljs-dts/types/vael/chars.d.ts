@@ -4,6 +4,13 @@
  * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes.
  * All classification predicates are total and never throw.
  *
+ * Predicates take a numeric Unicode scalar value, not a string: string input
+ * always returns `false`. Iterate strings with `for...of` / spread or
+ * `codePointAt(i)` and pass the number; `charCodeAt(i)` gives a UTF-16 code
+ * unit and misclassifies astral code points. For scanning or transforming text,
+ * use `vael:slices` `CharSlice`; `vael:chars` is per-code-point and pays one
+ * native call per character.
+ *
  * @example
  * ```ts
  * import { isDigit, isLetter, isSpace, toLower, toUpper } from "vael:chars";
@@ -35,7 +42,7 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isChar(value: unknown): boolean;
+  export function isChar(value: number): boolean;
 
   /**
    * Return `true` if `value` is an ASCII scalar value (`0..=0x7F`). Total predicate.
@@ -51,7 +58,7 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isAscii(value: unknown): boolean;
+  export function isAscii(value: number): boolean;
 
   /**
    * Return `true` if `value` is a Latin-1 scalar value (`0..=0xFF`). Total predicate.
@@ -67,7 +74,7 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isLatin1(value: unknown): boolean;
+  export function isLatin1(value: number): boolean;
 
   /**
    * Return `true` if `value` is a Unicode control character (category `Cc`). Total predicate.
@@ -83,7 +90,7 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isControl(value: unknown): boolean;
+  export function isControl(value: number): boolean;
 
   /**
    * Return `true` if `value` is a decimal digit (Unicode category `Nd`). Total predicate.
@@ -99,7 +106,7 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isDigit(value: unknown): boolean;
+  export function isDigit(value: number): boolean;
 
   /**
    * Return `true` if `value` is a Unicode letter (category `L`: `Lu | Ll | Lt | Lm | Lo`). Total predicate.
@@ -115,7 +122,7 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isLetter(value: unknown): boolean;
+  export function isLetter(value: number): boolean;
 
   /**
    * Return `true` if `value` is a Unicode letter (`L`) or decimal digit (`Nd`). Total predicate.
@@ -131,7 +138,7 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isLetterOrDigit(value: unknown): boolean;
+  export function isLetterOrDigit(value: number): boolean;
 
   /**
    * Return `true` if `value` is a lowercase letter (Unicode category `Ll`). Total predicate.
@@ -147,7 +154,7 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isLower(value: unknown): boolean;
+  export function isLower(value: number): boolean;
 
   /**
    * Return `true` if `value` is an uppercase letter (Unicode category `Lu`). Total predicate.
@@ -163,7 +170,7 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isUpper(value: unknown): boolean;
+  export function isUpper(value: number): boolean;
 
   /**
    * Return `true` if `value` is Unicode punctuation (category `P`). Total predicate.
@@ -179,13 +186,32 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isPunc(value: unknown): boolean;
+  export function isPunc(value: number): boolean;
+
+  /**
+   * Alias of `isPunc` with the Go/Rust `IsPunct` spelling.
+   *
+   * @param value Candidate value to test.
+   * @returns `true` when `value` is a Unicode punctuation scalar.
+   * @example
+   * ```ts
+   * import { isPunct } from "vael:chars";
+   *
+   * console.log(isPunct("!".codePointAt(0))); // true
+   * ```
+   * @since 0.0.0-alpha.0
+   */
+  export function isPunct(value: number): boolean;
 
   /**
    * Return `true` if `value` is whitespace (`\t`, `\n`, `\v`, `\f`, `\r`, space,
    * `U+0085`, or Unicode categories `Zs`, `Zl`, `Zp`).
    *
    * Follows Go `unicode.IsSpace` semantics: `U+FEFF` and `U+200B` return `false`.
+   * This is not ECMAScript `\s` or `String.prototype.trim`: it disagrees with
+   * `String.prototype.trim` and `vael:strings.trim` on U+0085 (whitespace here,
+   * not in `trim`) and U+FEFF (whitespace in `trim`, not here). See
+   * `vael:strings`.
    * Total predicate.
    *
    * @param value Candidate value to test.
@@ -199,7 +225,7 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isSpace(value: unknown): boolean;
+  export function isSpace(value: number): boolean;
 
   /**
    * Return `true` if `value` is a Unicode symbol (category `S`, including emoji). Total predicate.
@@ -215,12 +241,16 @@ declare module "vael:chars" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function isSymbol(value: unknown): boolean;
+  export function isSymbol(value: number): boolean;
 
   /**
-   * Map a Unicode scalar value to its single-code-point lowercase equivalent.
+   * Map a Unicode scalar value to its Unicode 16.0 simple lowercase equivalent.
    *
-   * Multi-code-point expansions leave the scalar unchanged.
+   * A code point whose unconditional `SpecialCasing.txt` mapping expands to
+   * more than one code point is returned unchanged. Because of that rule 28
+   * code points with a one-code-point simple mapping are also returned unchanged,
+   * including `U+0130` and the Greek polytonic letters `U+1F80..=U+1F87`,
+   * `U+1F90..=U+1F97`, `U+1FA0..=U+1FA7`, `U+1FB3`, `U+1FC3`, and `U+1FF3`.
    *
    * @param value Unicode scalar value (`0..=0x10FFFF`, excluding surrogates).
    * @returns Lowercase Unicode scalar code point.
@@ -237,9 +267,12 @@ declare module "vael:chars" {
   export function toLower(value: number): number;
 
   /**
-   * Map a Unicode scalar value to its single-code-point uppercase equivalent.
+   * Map a Unicode scalar value to its Unicode 16.0 simple uppercase equivalent.
    *
-   * Multi-code-point expansions such as `U+00DF` (`ß`) leave the scalar unchanged.
+   * A code point whose unconditional `SpecialCasing.txt` mapping expands to
+   * more than one code point, such as `U+00DF` (`ß`), is returned unchanged;
+   * the same rule applies to 27 polytonic Greek code points with simple
+   * uppercase mappings (see `toLower`).
    *
    * @param value Unicode scalar value (`0..=0x10FFFF`, excluding surrogates).
    * @returns Uppercase Unicode scalar code point.

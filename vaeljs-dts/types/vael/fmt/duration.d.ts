@@ -34,7 +34,7 @@ declare module "vael:fmt/duration" {
 
     /**
      * Omit zero-value components (`"narrow"` and `"full"`) or trailing zero
-     * components (`"digital"`). Defaults to `false`.
+     * components (`"digital"`), keeping at least one component. Defaults to `false`.
      *
      * @since 0.0.0-alpha.2
      */
@@ -44,8 +44,9 @@ declare module "vael:fmt/duration" {
   /**
    * Format a duration in `milliseconds` into a human-readable string.
    *
-   * Negative durations are formatted using their absolute value. Throws a
-   * `TypeError` when `options.style` is not `"narrow"`, `"full"`, or `"digital"`.
+   * Negative durations are formatted using their absolute value. Fractional
+   * milliseconds are rounded to the nearest nanosecond before decomposition, so
+   * carries across unit boundaries are preserved.
    *
    * @param milliseconds Duration in milliseconds (may include fractional sub-millisecond digits).
    * @param options Optional formatting configuration.
@@ -61,4 +62,22 @@ declare module "vael:fmt/duration" {
    * @since 0.0.0-alpha.2
    */
   export function format(milliseconds: number, options?: FormatOptions): string;
+
+  /**
+   * Alias of `format` with an unambiguous name.
+   *
+   * @param milliseconds Duration in milliseconds.
+   * @param options Optional formatting configuration.
+   * @returns Formatted duration string.
+   * @throws {TypeError} when `milliseconds` is not a number or the style is invalid.
+   * @throws {RangeError} when `milliseconds` is not finite.
+   * @example
+   * ```ts
+   * import { formatDuration } from "vael:fmt/duration";
+   *
+   * console.log(formatDuration(1000, { ignoreZero: true })); // "1s"
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function formatDuration(milliseconds: number, options?: FormatOptions): string;
 }

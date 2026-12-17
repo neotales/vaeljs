@@ -109,6 +109,12 @@
     const typedArrayByteLength = Function.prototype.call.bind(
         Object.getOwnPropertyDescriptor(typedArrayProto, "byteLength").get,
     );
+    const typedArrayLength = Function.prototype.call.bind(
+        Object.getOwnPropertyDescriptor(typedArrayProto, "length").get,
+    );
+    const typedArrayBuffer = Function.prototype.call.bind(
+        Object.getOwnPropertyDescriptor(typedArrayProto, "buffer").get,
+    );
     const typedArrayToStringTag = Function.prototype.call.bind(
         Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get,
     );
@@ -3550,8 +3556,232 @@
         symbolDispose: primSymbolDispose,
         symbolAsyncDispose: primSymbolAsyncDispose,
     });
+    const primStringCodePointAt = primUncurry(String.prototype.codePointAt);
+    const primStringIncludes = primUncurry(String.prototype.includes);
+    const primStringSplit = primUncurry(String.prototype.split);
+    const primStringLastIndexOf = primUncurry(String.prototype.lastIndexOf);
+    const primArrayJoin = primUncurry(Array.prototype.join);
+    const primArraySlice = primUncurry(Array.prototype.slice);
+    const primArrayPop = primUncurry(Array.prototype.pop);
+    const primArraySort = primUncurry(Array.prototype.sort);
+    const primObjectKeys = vaelObjectFacade.keys;
+    const primGetOwnPropertyDescriptor = vaelObjectFacade.getOwnPropertyDescriptor;
+    const primFnCall = primUncurry(Function.prototype.call);
+    const primObjectIs = Object.is;
+    const primNumberCtor = Number;
+    const primBooleanCtor = Boolean;
+    const primNumberIsNaN = Number.isNaN;
+    const primNumberParseInt = Number.parseInt;
+    const primNumberToString = primUncurry(Number.prototype.toString);
+    const primNumberToExponential = primUncurry(Number.prototype.toExponential);
+    const primNumberToPrecision = primUncurry(Number.prototype.toPrecision);
+    const primNumberToFixed = primUncurry(Number.prototype.toFixed);
+    const primNumberToLocaleString = primUncurry(Number.prototype.toLocaleString);
+    const primNumberValueOf = primUncurry(Number.prototype.valueOf);
+    const primStringValueOf = primUncurry(String.prototype.valueOf);
+    const primBooleanValueOf = primUncurry(Boolean.prototype.valueOf);
+    const primBigIntValueOf =
+        primBigInt === undefined ? undefined : primUncurry(primBigInt.prototype.valueOf);
+    const primBigIntToString =
+        primBigInt === undefined ? undefined : primUncurry(primBigInt.prototype.toString);
+    const primMathAbs = Math.abs;
+    const primMathRound = Math.round;
+    const primMathFloor = Math.floor;
+    const primMathTrunc = Math.trunc;
+    const primMathPow = Math.pow;
+    const primMathLog = Math.log;
+    const primMathLog10 = Math.log10;
+    const primStringStartsWith = primUncurry(String.prototype.startsWith);
+    const primStringPadStart = primUncurry(String.prototype.padStart);
+    const primStringPadEnd = primUncurry(String.prototype.padEnd);
+    const primStringRepeat = primUncurry(String.prototype.repeat);
+    const primStringToUpperCase = primUncurry(String.prototype.toUpperCase);
+    const primRegexpExec = primUncurry(RegExp.prototype.exec);
+    const primRegexpToString = primUncurry(RegExp.prototype.toString);
+    const primRegexpGetter = (name) => {
+        const descriptor = Object.getOwnPropertyDescriptor(RegExp.prototype, name);
+        return descriptor && typeof descriptor.get === "function"
+            ? primUncurry(descriptor.get)
+            : undefined;
+    };
+    const primRegexpSourceGet = primRegexpGetter("source");
+    const primRegexpHasIndicesGet = primRegexpGetter("hasIndices");
+    const primRegexpGlobalGet = primRegexpGetter("global");
+    const primRegexpIgnoreCaseGet = primRegexpGetter("ignoreCase");
+    const primRegexpMultilineGet = primRegexpGetter("multiline");
+    const primRegexpDotAllGet = primRegexpGetter("dotAll");
+    const primRegexpUnicodeGet = primRegexpGetter("unicode");
+    const primRegexpUnicodeSetsGet = primRegexpGetter("unicodeSets");
+    const primRegexpStickyGet = primRegexpGetter("sticky");
+    const primErrorIsError =
+        typeof Error.isError === "function" ? Error.isError.bind(Error) : null;
+    const primNativeDate = Date;
+    const primNativeMap = Map;
+    const primNativeSet = Set;
+    const primSymbolDescriptionGet = (() => {
+        const description = Object.getOwnPropertyDescriptor(Symbol.prototype, "description");
+        return description && typeof description.get === "function"
+            ? primUncurry(description.get)
+            : undefined;
+    })();
+    const primMakeWeakSet = WeakSet;
+    const primMapSizeGet = primUncurry(
+        Object.getOwnPropertyDescriptor(Map.prototype, "size").get,
+    );
+    const primSetSizeGet = primUncurry(
+        Object.getOwnPropertyDescriptor(Set.prototype, "size").get,
+    );
+    const primDateValueOf = primUncurry(Date.prototype.valueOf);
+    const primDateToISOString = primUncurry(Date.prototype.toISOString);
+    const primMapEntries = primUncurry(Map.prototype.entries);
+    const primSetValues = primUncurry(Set.prototype.values);
+    const primMapIteratorNext = primUncurry(
+        Object.getPrototypeOf(new Map().entries()).next,
+    );
+    const primSetIteratorNext = primUncurry(
+        Object.getPrototypeOf(new Set().values()).next,
+    );
+    const primArrayBufferIsView = ArrayBuffer.isView;
+    const vaelIntrinsics = freeze({
+        __proto__: null,
+        NativeError: makeError,
+        NativeTypeError: makeTypeError,
+        NativeRangeError: makeRangeError,
+        NativeRegExp: RegExp,
+        NativeDate: primNativeDate,
+        NativeMap: primNativeMap,
+        NativeSet: primNativeSet,
+        NativeBigInt: primBigInt,
+        TypeError: makeTypeError,
+        RangeError: makeRangeError,
+        defineProperty,
+        freeze,
+        create: vaelObjectFacade.create,
+        objectCreate: vaelObjectFacade.create,
+        objectDefineProperty: vaelObjectFacade.defineProperty,
+        objectFreeze: vaelObjectFacade.freeze,
+        objectKeys: primObjectKeys,
+        getPrototypeOf: vaelObjectFacade.getPrototypeOf,
+        getOwnPropertyDescriptor: primGetOwnPropertyDescriptor,
+        objectGetPrototypeOf: vaelObjectFacade.getPrototypeOf,
+        objectGetOwnPropertyDescriptor: vaelObjectFacade.getOwnPropertyDescriptor,
+        objectPrototype: vaelObjectFacade.prototype,
+        ownKeys: vaelReflectFacade.ownKeys,
+        hasOwn: primHasOwn,
+        fnCall: primFnCall,
+        objectIs: primObjectIs,
+        isArray: primArrayIsArray,
+        arrayIsArray: primArrayIsArray,
+        isInteger: primNumberIsInteger,
+        numberIsInteger: primNumberIsInteger,
+        isSafeInteger: primNumberIsSafeInteger,
+        numberIsSafeInteger: primNumberIsSafeInteger,
+        numberIsNaN: primNumberIsNaN,
+        numberIsFinite: primNumberIsFinite,
+        numberParseInt: primNumberParseInt,
+        numberToString: primNumberToString,
+        numberToExponential: primNumberToExponential,
+        numberToPrecision: primNumberToPrecision,
+        numberToFixed: primNumberToFixed,
+        numberToLocaleString: primNumberToLocaleString,
+        numberValueOf: primNumberValueOf,
+        stringValueOf: primStringValueOf,
+        booleanValueOf: primBooleanValueOf,
+        bigintValueOf: primBigIntValueOf,
+        bigintToString: primBigIntToString,
+        toNativeBoolean: primBooleanCtor,
+        toNativeNumber: primNumberCtor,
+        toNativeString: String,
+        mathMin: vaelMathFacade.min,
+        mathMax: vaelMathFacade.max,
+        mathAbs: primMathAbs,
+        mathRound: primMathRound,
+        mathFloor: primMathFloor,
+        mathTrunc: primMathTrunc,
+        mathPow: primMathPow,
+        mathLog: primMathLog,
+        mathLog10: primMathLog10,
+        charCodeAt: primStringCharCodeAt,
+        codePointAt: primStringCodePointAt,
+        fromCodePoint: String.fromCodePoint,
+        slice: primStringSlice,
+        strSlice: primStringSlice,
+        indexOf: primStringIndexOf,
+        strIndexOf: primStringIndexOf,
+        strIncludes: primStringIncludes,
+        strToLowerCase: primStringToLowerCase,
+        strStartsWith: primStringStartsWith,
+        strPadStart: primStringPadStart,
+        strPadEnd: primStringPadEnd,
+        strRepeat: primStringRepeat,
+        strToUpperCase: primStringToUpperCase,
+        split: primStringSplit,
+        lower: primStringToLowerCase,
+        lastIndexOf: primStringLastIndexOf,
+        includes: primStringIncludes,
+        regexpExec: primRegexpExec,
+        regexpToString: primRegexpToString,
+        regexpSourceGet: primRegexpSourceGet,
+        regexpHasIndicesGet: primRegexpHasIndicesGet,
+        regexpGlobalGet: primRegexpGlobalGet,
+        regexpIgnoreCaseGet: primRegexpIgnoreCaseGet,
+        regexpMultilineGet: primRegexpMultilineGet,
+        regexpDotAllGet: primRegexpDotAllGet,
+        regexpUnicodeGet: primRegexpUnicodeGet,
+        regexpUnicodeSetsGet: primRegexpUnicodeSetsGet,
+        regexpStickyGet: primRegexpStickyGet,
+        errorIsError: primErrorIsError,
+        symbolDescriptionGet: primSymbolDescriptionGet,
+        Symbol: NativeSymbolCtor,
+        makeWeakSet: primMakeWeakSet,
+        weakSetAdd: primWeakSetAdd,
+        weakSetHas,
+        weakSetDelete,
+        mapSizeGet: primMapSizeGet,
+        setSizeGet: primSetSizeGet,
+        mapEntries: primMapEntries,
+        setValues: primSetValues,
+        mapIteratorNext: primMapIteratorNext,
+        setIteratorNext: primSetIteratorNext,
+        dateValueOf: primDateValueOf,
+        dateToISOString: primDateToISOString,
+        arrayBufferIsView: primArrayBufferIsView,
+        typedArrayLengthGet: typedArrayLength,
+        typedArrayTagGet: typedArrayToStringTag,
+        arrayPush: primArrayPush,
+        arrayPop: primArrayPop,
+        arrayJoin: primArrayJoin,
+        arraySlice: primArraySlice,
+        arraySort: primArraySort,
+        joinArray: primArrayJoin,
+        sliceArray: primArraySlice,
+        Map,
+        mapGet,
+        mapSet,
+        mapDelete,
+        Uint8Array: makeUint8Array,
+        Uint32Array,
+        Int8Array,
+        Uint8ClampedArray,
+        Int16Array,
+        Uint16Array,
+        Int32Array,
+        Float32Array,
+        Float64Array,
+        BigInt64Array,
+        BigUint64Array,
+        Float16Array: typeof Float16Array === "function" ? Float16Array : undefined,
+        reflectApply: vaelReflectFacade.apply,
+        symbolIterator: NativeSymbolCtor.iterator,
+        symbolToStringTag: NativeSymbolCtor.toStringTag,
+        typedArrayPrototype: typedArrayProto,
+        typedArrayLengthOf: typedArrayLength,
+        typedArrayBufferOf: typedArrayBuffer,
+        typedArrayTagOf: typedArrayToStringTag,
+    });
     const vaelEnv = freeze({
         __proto__: null,
+        intrinsics: vaelIntrinsics,
         fetchInstrumentation: vaelFetchInstrumentationSlot,
         primordials: vaelPrimordials,
         Deno: bootDeno,

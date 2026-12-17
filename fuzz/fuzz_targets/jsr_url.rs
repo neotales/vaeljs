@@ -4,8 +4,8 @@ use libfuzzer_sys::fuzz_target;
 use url::Url;
 use vaeljs_remote::github_url;
 use vaeljs_remote::jsr::{
-    PackageMetadata, PackageVersion, Specifier, VersionConstraint, VersionMetadata, file_url,
-    parse_module_url, validate_manifest_path,
+    PackageId, PackageMetadata, PackageVersion, Specifier, VersionConstraint, VersionMetadata,
+    file_url, parse_module_url, validate_manifest_path,
 };
 use vaeljs_remote::{diagnostic_url, display_url, validate_url};
 
@@ -18,7 +18,11 @@ fuzz_target!(|data: &[u8]| {
     let _ = VersionConstraint::parse(text);
     let _ = validate_manifest_path(text);
     let _ = PackageMetadata::parse(text);
-    if let Ok(ver) = PackageVersion::parse("@std/fs@1.0.0") {
+    if let Ok(constraint) = VersionConstraint::parse("1.0.0")
+        && let Some(version) = constraint.exact
+        && let Ok(package) = PackageId::new("std", "fs")
+    {
+        let ver = PackageVersion { package, version };
         let _ = VersionMetadata::parse(text, ver.clone());
         let _ = file_url(&ver, text);
     }

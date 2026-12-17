@@ -35,6 +35,7 @@ test("vael:slices registry and module namespace share frozen identity", async ()
         "ReadOnlySlice",
         "Slice",
         "charSlice",
+        "isSlice",
         "readonlyCharSlice",
         "readonlySlice",
         "slice",

@@ -75,7 +75,7 @@ declare module "vael:ansi" {
    *
    * @since 0.0.0-alpha.2
    */
-  export type AnsiColorValue = AnsiColorName | number | readonly [number, number, number] | string;
+  export type AnsiColorValue = AnsiColorName | number | readonly [number, number, number] | `#${string}`;
 
   /**
    * Combined SGR styling options accepted by `style`.
@@ -123,6 +123,21 @@ declare module "vael:ansi" {
   }
 
   /**
+   * Options accepted by `hyperlink`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface HyperlinkOptions {
+    /**
+     * Emit the label verbatim instead of stripping ANSI/control/format
+     * characters from it. Defaults to `false` (label sanitized).
+     *
+     * @since 0.0.0-alpha.2
+     */
+    rawLabel?: boolean;
+  }
+
+  /**
    * Options accepted by `wrap`.
    *
    * @since 0.0.0-alpha.2
@@ -130,7 +145,7 @@ declare module "vael:ansi" {
   export interface WrapOptions {
     /**
      * Break words longer than `maxWidth` mid-word instead of overflowing.
-     * Defaults to `false`.
+     * Defaults to `true`; pass `false` to allow long words to exceed `maxWidth`.
      *
      * @since 0.0.0-alpha.2
      */
@@ -1019,6 +1034,62 @@ declare module "vael:ansi" {
   export function bgHex(color: string, text: string): string;
 
   /**
+   * Apply a foreground color specification to `text`. The color may be a named
+   * 16-color identifier, an ANSI 256-color index, an RGB triple, or a
+   * `#rgb`/`#rrggbb` hex string.
+   *
+   * @param color Foreground color specification.
+   * @param text Text to style.
+   * @returns Styled text, restoring the outer foreground afterwards.
+   * @throws {TypeError} when the color or text has the wrong type.
+   * @throws {RangeError} when the color is invalid.
+   * @example
+   * ```ts
+   * import { fg } from "vael:ansi";
+   *
+   * console.log(fg("red", "error"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function fg(color: AnsiColorValue, text: string): string;
+
+  /**
+   * Apply a background color specification to `text`.
+   *
+   * @param color Background color specification.
+   * @param text Text to style.
+   * @returns Styled text, restoring the outer background afterwards.
+   * @throws {TypeError} when the color or text has the wrong type.
+   * @throws {RangeError} when the color is invalid.
+   * @example
+   * ```ts
+   * import { bg } from "vael:ansi";
+   *
+   * console.log(bg("blue", "notice"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function bg(color: AnsiColorValue, text: string): string;
+
+  /**
+   * Apply a 24-bit RGB foreground color from an options object to `text`.
+   *
+   * @param spec RGB object with `r`, `g`, and `b` bytes (`0..=255`).
+   * @param text Text to style.
+   * @returns Styled text, restoring the outer foreground afterwards.
+   * @throws {TypeError} when `spec` is not an object or `text` is not a string.
+   * @throws {RangeError} when a channel is not a byte.
+   * @example
+   * ```ts
+   * import { rgb } from "vael:ansi";
+   *
+   * console.log(rgb({ r: 255, g: 136, b: 0 }, "warn"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function rgb(spec: { r: number; g: number; b: number }, text: string): string;
+
+  /**
    * Apply multiple SGR attributes and foreground/background colors to `text`
    * in a single builder call.
    *
@@ -1523,14 +1594,17 @@ declare module "vael:ansi" {
   export function setTitle(title: string): string;
 
   /**
-   * Build an OSC 8 clickable terminal hyperlink sequence, stripping control
-   * characters from `url` and optional `id` to prevent terminal injection.
+   * Build an OSC 8 clickable terminal hyperlink sequence, stripping control,
+   * C1, bidi, and ANSI escape characters from `url`, optional `id`, and the
+   * label `text` by default to prevent terminal injection. Pass
+   * `{ rawLabel: true }` to emit a pre-sanitized/styled label verbatim.
    *
-   * @param text Visible link label text.
+   * @param text Visible link label text (sanitized unless `rawLabel` is set).
    * @param url Target hyperlink URL.
    * @param id Optional OSC 8 `id` parameter grouping multi-span links.
-   * @returns Sanitized OSC 8 hyperlink sequence wrapping `text`.
-   * @throws {TypeError} when `text`, `url`, or defined `id` is not a string.
+   * @param options Optional label handling settings.
+   * @returns Sanitized OSC 8 hyperlink sequence wrapping the label.
+   * @throws {TypeError} when `text`, `url`, defined `id`, or `options` is invalid.
    * @example
    * ```ts
    * import { hyperlink } from "vael:ansi";
@@ -1539,7 +1613,7 @@ declare module "vael:ansi" {
    * ```
    * @since 0.0.0-alpha.2
    */
-  export function hyperlink(text: string, url: string, id?: string): string;
+  export function hyperlink(text: string, url: string, id?: string, options?: HyperlinkOptions): string;
 
   /**
    * Wrap `content` in DEC 2026 synchronized output markers
@@ -1602,7 +1676,15 @@ declare module "vael:ansi" {
   export function beep(): string;
 
   /**
-   * Remove all ANSI CSI, OSC, and escape sequences from `text`.
+   * Remove all ANSI CSI, OSC, DCS/SOS/PM/APC, SGR, and 8-bit C1 escape and
+   * control sequences from `text`. Unlike byte-preserving strippers, an
+   * unterminated escape introducer is dropped (its payload remains as literal
+   * text). Complete escape/control sequences and bare ESC/C1 controls
+   * (`0x80..0x9F`) are removed. The text controls TAB (`\x09`), LF (`\x0A`),
+   * CR (`\x0D`), BS (`\x08`), and DEL (`\x7F`) are preserved; other C0
+   * controls are removed so output is terminal-safe. `hyperlink` and
+   * `setTitle` additionally sanitize every C0/DEL/C1 and bidi control from
+   * their dynamic fields.
    *
    * @param text Input string potentially containing ANSI escape sequences.
    * @returns Plain string without ANSI escape sequences.
@@ -1619,8 +1701,10 @@ declare module "vael:ansi" {
 
   /**
    * Compute the visible terminal column width of `text`, ignoring ANSI escape
-   * sequences, counting combining marks as width `0`, and counting wide CJK /
-   * emoji graphemes as width `2`.
+   * sequences and measuring grapheme clusters: combining marks and ZWJ/skin
+   * tone/keycap/flag sequences count as one cluster, wide CJK/emoji count as
+   * width `2`, and TAB counts as width `0` (pre-expand tabs if you need tab
+   * stops).
    *
    * @param text Input string (may contain ANSI escape sequences).
    * @returns Non-negative display column width.
@@ -1637,7 +1721,10 @@ declare module "vael:ansi" {
 
   /**
    * Truncate `input` to fit within `maxWidth` visible columns while preserving
-   * ANSI escape sequences and closing any active SGR styles before `ellipsis`.
+   * ANSI escape sequences. `ellipsis` is appended inside any active SGR style
+   * and active SGR/OSC 8 state is closed afterwards; if `maxWidth` is no wider
+   * than `ellipsis`, the input is clipped to `maxWidth` columns without an
+   * ellipsis instead of returning an empty string. TAB counts as width `0`.
    *
    * @param input Input string (may contain ANSI escape sequences).
    * @param maxWidth Maximum visible column width (`>= 0`).
@@ -1657,7 +1744,10 @@ declare module "vael:ansi" {
 
   /**
    * Word-wrap `input` to `maxWidth` visible columns while preserving active
-   * ANSI SGR styles across line breaks.
+   * ANSI SGR styles and OSC 8 hyperlinks across line breaks (closing before and
+   * re-opening after each break). Words longer than `maxWidth` are split by
+   * default (`hard: true`) on grapheme-cluster boundaries. TAB counts as width
+   * `0`.
    *
    * @param input Input string (may contain ANSI escape sequences).
    * @param maxWidth Maximum visible column width per line (`>= 1`).
@@ -1677,7 +1767,9 @@ declare module "vael:ansi" {
 
   /**
    * Detect the terminal's supported ANSI color level (`0`..`3`) from runtime
-   * environment and TTY capabilities.
+   * environment and TTY capabilities. The result is cached per realm until
+   * `setColorLevel` is called. `TERM=dumb` is case-insensitive; `CLICOLOR`,
+   * `CLICOLOR_FORCE`, `ANSICON`, and `ConEmuANSI` are also honored.
    *
    * @returns Detected `ColorLevelValue` (`0`, `1`, `2`, or `3`).
    * @example
@@ -1707,4 +1799,23 @@ declare module "vael:ansi" {
    * @since 0.0.0-alpha.2
    */
   export function isColorEnabled(): boolean;
+  /**
+   * Override the detected color level for this realm, or pass `undefined` to
+   * clear the override and recompute from the environment on the next call.
+   *
+   * @param level Color level (`0`..`3`), or `undefined` to reset.
+   * @throws {TypeError} when `level` is defined and not a number.
+   * @throws {RangeError} when `level` is not an integer between `0` and `3`.
+   * @example
+   * ```ts
+   * import { ColorLevel, detectColorLevel, setColorLevel } from "vael:ansi";
+   *
+   * setColorLevel(ColorLevel.BASIC);
+   * console.log(detectColorLevel()); // 1
+   * setColorLevel(undefined);
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function setColorLevel(level: ColorLevelValue | undefined): void;
+
 }

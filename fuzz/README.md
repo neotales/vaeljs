@@ -1,8 +1,8 @@
 # VaelJS Parser Fuzz Targets
 
-Standalone `cargo-fuzz` (`libfuzzer-sys`) targets covering all 9 security-critical
+Standalone `cargo-fuzz` (`libfuzzer-sys`) targets covering 11 security-critical
 parsers and validators, excluded from the root Cargo workspace so stable builds
-and `Cargo.lock` remain untouched.
+and the root `Cargo.lock` remain untouched.
 
 ## Targets
 
@@ -15,6 +15,8 @@ and `Cargo.lock` remain untouched.
 7. `sql_rewriter` — `vaeljs-dbapi` `compile` across SQLite, PostgreSQL, MySQL, and MSSQL dialects.
 8. `templates` — `vaeljs-std` (`template`) template compilation/rendering and HTML5 contextual auto-escaping.
 9. `crypto_envelopes` — `vaeljs-std` (`crypto`) NEO1 envelopes, AES-GCM/CBC ciphers, Shamir combine, BLAKE, HKDF, scrypt, and bcrypt validation.
+10. `fuzz_fmt_ansi_parsers` — FMT-32 printf format parser, ANSI strip/control scanner, and bounded bytes/duration helper invariants.
+11. `fuzz_strings_fold` — STRINGS-09 differential checks of `equal_fold`, `starts_with_fold`, `ends_with_fold`, `trim`, and `index_of_fold`/`last_index_of_fold` against reference simple case folding.
 
 ## Running with Nightly `cargo-fuzz`
 

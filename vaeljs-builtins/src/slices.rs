@@ -17,6 +17,7 @@ pub const EXPORTS: &[&str] = &[
     "ReadOnlySlice",
     "Slice",
     "charSlice",
+    "isSlice",
     "readonlyCharSlice",
     "readonlySlice",
     "slice",

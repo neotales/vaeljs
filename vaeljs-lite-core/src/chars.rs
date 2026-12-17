@@ -16,79 +16,43 @@ use vaeljs_builtins::chars as logic;
 /// as the matching registry property.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
-    crate::native::define_own_prop(ctx, &object, "isChar", Function::new(ctx.clone(), is_char))?;
-    crate::native::define_own_prop(
-        ctx,
-        &object,
-        "isAscii",
-        Function::new(ctx.clone(), is_ascii),
-    )?;
-    crate::native::define_own_prop(
-        ctx,
-        &object,
-        "isLatin1",
-        Function::new(ctx.clone(), is_latin1),
-    )?;
-    crate::native::define_own_prop(
-        ctx,
-        &object,
-        "isControl",
-        Function::new(ctx.clone(), is_control),
-    )?;
-    crate::native::define_own_prop(
-        ctx,
-        &object,
-        "isDigit",
-        Function::new(ctx.clone(), is_digit),
-    )?;
-    crate::native::define_own_prop(
-        ctx,
-        &object,
-        "isLetter",
-        Function::new(ctx.clone(), is_letter),
-    )?;
-    crate::native::define_own_prop(
-        ctx,
-        &object,
-        "isLetterOrDigit",
-        Function::new(ctx.clone(), is_letter_or_digit),
-    )?;
-    crate::native::define_own_prop(
-        ctx,
-        &object,
-        "isLower",
-        Function::new(ctx.clone(), is_lower),
-    )?;
-    crate::native::define_own_prop(
-        ctx,
-        &object,
-        "isUpper",
-        Function::new(ctx.clone(), is_upper),
-    )?;
-    crate::native::define_own_prop(ctx, &object, "isPunc", Function::new(ctx.clone(), is_punc))?;
-    crate::native::define_own_prop(
-        ctx,
-        &object,
-        "isSpace",
-        Function::new(ctx.clone(), is_space),
-    )?;
-    crate::native::define_own_prop(
-        ctx,
-        &object,
-        "isSymbol",
-        Function::new(ctx.clone(), is_symbol),
-    )?;
-    crate::native::define_own_prop(
+    macro_rules! predicate {
+        ($name:literal, $function:ident) => {{
+            crate::native::define_own_method(
+                ctx,
+                &object,
+                $name,
+                Function::new(ctx.clone(), $function)?,
+                1,
+            )?;
+        }};
+    }
+    predicate!("isChar", is_char);
+    predicate!("isAscii", is_ascii);
+    predicate!("isLatin1", is_latin1);
+    predicate!("isControl", is_control);
+    predicate!("isDigit", is_digit);
+    predicate!("isLetter", is_letter);
+    predicate!("isLetterOrDigit", is_letter_or_digit);
+    predicate!("isLower", is_lower);
+    predicate!("isUpper", is_upper);
+    predicate!("isPunc", is_punc);
+    predicate!("isPunct", is_punc);
+    predicate!("isSpace", is_space);
+    predicate!("isSymbol", is_symbol);
+    crate::native::define_own_method(
         ctx,
         &object,
         "toLower",
         Function::new(ctx.clone(), to_lower)?,
+        1,
     )?;
-    crate::native::define_own_prop(
+    crate::native::define_own_method(
         ctx,
         &object,
         "toUpper",
         Function::new(ctx.clone(), to_upper)?,
+        1,
     )?;
     super::vael::freeze(ctx, &object)?;
     Ok(object)

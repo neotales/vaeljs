@@ -395,7 +395,7 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         typedArrayToStringTag, uint8Slice, stringToLowerCase,
         os, mapGet, mapSet, mapDelete,
         weakMapGet, weakMapSet, weakMapHas, weakMapDelete,
-        weakSetAdd, weakSetHas, weakSetDelete,
+        weakSetAdd, weakSetHas, weakSetDelete, intrinsics,
         promiseThen, unwrapUnit, engine, getBuiltIn, getVaelChars, fetchInstrumentation,
         primordials,
         WeakMap, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
@@ -433,7 +433,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
             vaeljs_builtins::assert::FACTORY_SOURCE
         ))),
         "path" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:path\": (\n{}\n)(makeBag({{ __proto__: null, isWindows: ops.op_vael_path_is_windows(), readCwd: ops.op_vael_path_cwd }})) }});",
+            "return makeBag({{ __proto__: null, \"vael:path\": (\n{}\n)(makeBag({{ __proto__: null, isWindows: ops.op_vael_path_is_windows(), readCwd: ops.op_vael_path_cwd, intrinsics }})) }});",
             vaeljs_builtins::path::FACTORY_SOURCE
         ))),
         "test" => Some(cached_lazy_vael!(format!(
@@ -454,17 +454,17 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-ansi")]
         "ansi" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:ansi\": (\n{}\n)(makeBag({{ __proto__: null, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty }})) }});",
+            "return makeBag({{ __proto__: null, \"vael:ansi\": (\n{}\n)(makeBag({{ __proto__: null, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, intrinsics }})) }});",
             vaeljs_builtins::ansi::INSTALLER_SOURCE
         ))),
         #[cfg(feature = "vael-fmt")]
         "fmt" => Some(cached_lazy_vael!(format!(
-            "return makeBag((\n{}\n)(makeBag({{ __proto__: null, writeStdout: ops.op_vael_fmt_write_stdout, getEnv: ops.op_vael_ansi_fmt_get_env }})));",
+            "return makeBag((\n{}\n)(makeBag({{ __proto__: null, writeStdout: ops.op_vael_fmt_write_stdout, writeStderr: ops.op_vael_fmt_write_stderr, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, intrinsics }})));",
             vaeljs_builtins::fmt::INSTALLER_SOURCE
         ))),
         #[cfg(feature = "vael-slices")]
         "slices" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:slices\": (\n{}\n)(getVaelChars()) }});",
+            "return makeBag({{ __proto__: null, \"vael:slices\": (\n{}\n)(makeBag({{ __proto__: null, toUpper: getVaelChars().toUpper, toLower: getVaelChars().toLower, intrinsics }})) }});",
             vaeljs_builtins::slices::FACTORY_SOURCE
         ))),
         #[cfg(feature = "vael-db")]

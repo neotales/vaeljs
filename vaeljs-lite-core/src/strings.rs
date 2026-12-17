@@ -155,6 +155,7 @@ fn required_string<'js>(
     ctx: &Ctx<'js>,
     value: &Opt<Value<'js>>,
     message: &str,
+    budget: &logic::ScratchBudget,
 ) -> Result<Vec<u16>> {
     let Some(value) = value.0.as_ref() else {
         return Err(Exception::throw_type(ctx, message));
@@ -162,7 +163,7 @@ fn required_string<'js>(
     if !value.is_string() {
         return Err(Exception::throw_type(ctx, message));
     }
-    js_units(ctx, value)
+    js_units(ctx, value, budget)
 }
 
 /// Reads a required string argument without copying it.
@@ -208,7 +209,8 @@ fn js_length<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<usize> {
 /// QuickJS has no public per-code-unit accessor. The adapter calls the
 /// captured `String.prototype.slice` intrinsic and converts only one bounded
 /// window at a time, so a small `fromIndex` does not copy the whole string.
-struct Utf16Text<'js> {
+struct Utf16Text<'a, 'js> {
+    budget: &'a logic::ScratchBudget,
     ctx: Ctx<'js>,
     text: Value<'js>,
     slice: Function<'js>,
@@ -218,8 +220,8 @@ struct Utf16Text<'js> {
     window: Vec<u16>,
 }
 
-impl<'js> Utf16Text<'js> {
-    fn new(ctx: &Ctx<'js>, text: &Value<'js>) -> Result<Self> {
+impl<'a, 'js> Utf16Text<'a, 'js> {
+    fn new(ctx: &Ctx<'js>, text: &Value<'js>, budget: &'a logic::ScratchBudget) -> Result<Self> {
         let state = ctx
             .userdata::<super::vael::VaelState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -230,18 +232,29 @@ impl<'js> Utf16Text<'js> {
             .clone()
             .restore(ctx)?;
         let length = js_length(ctx, text)?;
+        let window_bytes = logic::WINDOW_UNITS
+            .checked_mul(2)
+            .ok_or_else(|| Exception::throw_range(ctx, logic::SCRATCH_LIMIT_MESSAGE))?;
+        if !budget.charge(window_bytes) {
+            return Err(Exception::throw_range(ctx, logic::SCRATCH_LIMIT_MESSAGE));
+        }
+        let mut window = Vec::new();
+        if window.try_reserve_exact(logic::WINDOW_UNITS).is_err() {
+            return Err(Exception::throw_range(ctx, logic::SCRATCH_LIMIT_MESSAGE));
+        }
         Ok(Self {
+            budget,
             ctx: ctx.clone(),
             text: text.clone(),
             slice,
             length,
             read_limit: usize::MAX,
             window_start: 0,
-            window: Vec::new(),
+            window,
         })
     }
 
-    fn load(&mut self, start: usize) -> Result<()> {
+    fn load(&mut self, requested: usize) -> Result<()> {
         #[cfg(feature = "test-support")]
         if should_fail_load() {
             return Err(Exception::throw_message(
@@ -249,12 +262,61 @@ impl<'js> Utf16Text<'js> {
                 "injected strings read failure",
             ));
         }
+        // Align loads to fixed block boundaries so backward scans reuse each
+        // window instead of reloading on every code unit.
+        let start = requested & !(logic::WINDOW_UNITS - 1);
         let end = (start + logic::WINDOW_UNITS)
             .min(self.length)
-            .min(self.read_limit.max(start + 1));
-        let piece: Value<'js> = self.slice.call((This(self.text.clone()), start, end))?;
-        let units = js_units(&self.ctx, &piece)?;
-        self.window = units;
+            .min(self.read_limit.max(requested + 1));
+        // The QuickJS UTF-16 conversion buffer is live at the same time as the
+        // retained window slice, so charge that conversion peak before
+        // allocating it and release it once the C buffer is dropped.
+        let temp_units = end.saturating_sub(start).min(logic::WINDOW_UNITS);
+        let temp_bytes = temp_units
+            .checked_mul(2)
+            .ok_or_else(|| Exception::throw_range(&self.ctx, logic::SCRATCH_LIMIT_MESSAGE))?;
+        if !self.budget.charge(temp_bytes) {
+            return Err(Exception::throw_range(
+                &self.ctx,
+                logic::SCRATCH_LIMIT_MESSAGE,
+            ));
+        }
+        let piece: Value<'js> = match self.slice.call((This(self.text.clone()), start, end)) {
+            Ok(piece) => piece,
+            Err(error) => {
+                self.budget.release(temp_bytes);
+                return Err(error);
+            }
+        };
+        {
+            let mut length: qjs::size_t = 0;
+            let raw = unsafe {
+                qjs::JS_ToCStringLenUTF16(self.ctx.as_raw().as_ptr(), &mut length, piece.as_raw())
+            };
+            if raw.is_null() {
+                self.budget.release(temp_bytes);
+                return Err(if self.ctx.has_exception() {
+                    rquickjs::Error::Exception
+                } else {
+                    rquickjs::Error::Unknown
+                });
+            }
+            // SAFETY: QuickJS returns `length` initialized UTF-16 code units
+            // valid until `JS_FreeCStringUTF16`.
+            let units = unsafe { slice::from_raw_parts(raw, length as usize) };
+            if units.len() > logic::WINDOW_UNITS || units.len() > temp_units {
+                unsafe { qjs::JS_FreeCStringUTF16(self.ctx.as_raw().as_ptr(), raw) };
+                self.budget.release(temp_bytes);
+                return Err(Exception::throw_range(
+                    &self.ctx,
+                    logic::SCRATCH_LIMIT_MESSAGE,
+                ));
+            }
+            self.window.clear();
+            self.window.extend_from_slice(units);
+            unsafe { qjs::JS_FreeCStringUTF16(self.ctx.as_raw().as_ptr(), raw) };
+        }
+        self.budget.release(temp_bytes);
         self.window_start = start;
         #[cfg(feature = "test-support")]
         {
@@ -265,7 +327,7 @@ impl<'js> Utf16Text<'js> {
     }
 }
 
-impl logic::Utf16Source for Utf16Text<'_> {
+impl logic::Utf16Source for Utf16Text<'_, '_> {
     type Error = rquickjs::Error;
 
     fn len(&self) -> usize {
@@ -296,6 +358,7 @@ fn optional_string<'js>(
     ctx: &Ctx<'js>,
     value: &Opt<Value<'js>>,
     message: &str,
+    budget: &logic::ScratchBudget,
 ) -> Result<Option<Vec<u16>>> {
     let Some(value) = value.0.as_ref() else {
         return Ok(None);
@@ -303,7 +366,7 @@ fn optional_string<'js>(
     if value.is_undefined() {
         return Ok(None);
     }
-    required_string(ctx, &Opt(Some(value.clone())), message).map(Some)
+    required_string(ctx, &Opt(Some(value.clone())), message, budget).map(Some)
 }
 
 /// Reads an optional numeric index argument.
@@ -324,12 +387,37 @@ fn optional_index<'js>(ctx: &Ctx<'js>, value: &Opt<Value<'js>>) -> Result<Option
 }
 
 /// Converts a JavaScript string to UTF-16 code units without replacing lone
-/// surrogates.
-fn js_units<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Vec<u16>> {
-    let mut length: qjs::size_t = 0;
-    let raw =
-        unsafe { qjs::JS_ToCStringLenUTF16(ctx.as_raw().as_ptr(), &mut length, value.as_raw()) };
+/// surrogates, enforcing the bounded scratch limit and fallible reservation.
+fn js_units<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    budget: &logic::ScratchBudget,
+) -> Result<Vec<u16>> {
+    let length = js_length(ctx, value)?;
+    if length > logic::MAX_SCRATCH_UNITS {
+        return Err(Exception::throw_range(ctx, logic::SCRATCH_LIMIT_MESSAGE));
+    }
+    let bytes = length
+        .checked_mul(2)
+        .ok_or_else(|| Exception::throw_range(ctx, logic::SCRATCH_LIMIT_MESSAGE))?;
+    // Charge the owned Rust UTF-16 vector.
+    if !budget.charge(bytes) {
+        return Err(Exception::throw_range(ctx, logic::SCRATCH_LIMIT_MESSAGE));
+    }
+    // The QuickJS conversion buffer is live at the same time as the Rust
+    // vector, so charge that peak as well and release it once the C buffer is
+    // dropped.
+    if !budget.charge(bytes) {
+        budget.release(bytes);
+        return Err(Exception::throw_range(ctx, logic::SCRATCH_LIMIT_MESSAGE));
+    }
+    let mut unit_count: qjs::size_t = 0;
+    let raw = unsafe {
+        qjs::JS_ToCStringLenUTF16(ctx.as_raw().as_ptr(), &mut unit_count, value.as_raw())
+    };
     if raw.is_null() {
+        budget.release(bytes);
+        budget.release(bytes);
         return Err(if ctx.has_exception() {
             rquickjs::Error::Exception
         } else {
@@ -338,9 +426,25 @@ fn js_units<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Vec<u16>> {
     }
     // SAFETY: QuickJS returns `length` initialized UTF-16 code units that stay
     // valid until `JS_FreeCStringUTF16`.
-    let units = unsafe { slice::from_raw_parts(raw, length as usize) }.to_vec();
+    let units = unsafe { slice::from_raw_parts(raw, unit_count as usize) };
+    if units.len() > length {
+        unsafe { qjs::JS_FreeCStringUTF16(ctx.as_raw().as_ptr(), raw) };
+        budget.release(bytes);
+        budget.release(bytes);
+        return Err(Exception::throw_range(ctx, logic::SCRATCH_LIMIT_MESSAGE));
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(units.len()).is_err() {
+        unsafe { qjs::JS_FreeCStringUTF16(ctx.as_raw().as_ptr(), raw) };
+        budget.release(bytes);
+        budget.release(bytes);
+        return Err(Exception::throw_range(ctx, logic::SCRATCH_LIMIT_MESSAGE));
+    }
+    out.extend_from_slice(units);
     unsafe { qjs::JS_FreeCStringUTF16(ctx.as_raw().as_ptr(), raw) };
-    Ok(units)
+    // The conversion buffer is gone; keep only the owned vector charged.
+    budget.release(bytes);
+    Ok(out)
 }
 
 /// Converts UTF-16 code units to a JavaScript string, preserving lone
@@ -369,30 +473,100 @@ fn index_value(index: Option<usize>) -> f64 {
     index.map_or(-1.0, |index| index as f64)
 }
 
-fn equal_fold<'js>(ctx: Ctx<'js>, text: Opt<Value<'js>>, other: Opt<Value<'js>>) -> Result<bool> {
-    let text = required_string(&ctx, &text, logic::TEXT_MESSAGE)?;
-    let other = required_string(&ctx, &other, logic::OTHER_MESSAGE)?;
-    Ok(logic::equal_fold(&text, &other))
+fn ascii_only_option<'js>(ctx: &Ctx<'js>, value: &Opt<Value<'js>>) -> Result<bool> {
+    let Some(value) = value.0.as_ref() else {
+        return Ok(false);
+    };
+    if value.is_undefined() {
+        return Ok(false);
+    }
+    if !value.is_object() || value.is_proxy() || value.is_array() || value.is_function() {
+        return Err(Exception::throw_type(ctx, "options must be a plain object"));
+    }
+    let Some(object) = value.as_object() else {
+        return Err(Exception::throw_type(ctx, "options must be a plain object"));
+    };
+    let raw = ctx.as_raw().as_ptr();
+    let atom = unsafe { qjs::JS_NewAtom(raw, c"asciiOnly".as_ptr()) };
+    if atom == qjs::JS_ATOM_NULL {
+        return Err(Exception::throw_type(ctx, "options must be a plain object"));
+    }
+    let found = unsafe { qjs::JS_GetOwnProperty(raw, std::ptr::null_mut(), object.as_raw(), atom) };
+    unsafe { qjs::JS_FreeAtom(raw, atom) };
+    if found < 0 {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            Exception::throw_type(ctx, "options must be a plain object")
+        });
+    }
+    if found == 0 {
+        return Ok(false);
+    }
+    let field: Value<'js> = object.get("asciiOnly")?;
+    if field.is_undefined() {
+        return Ok(false);
+    }
+    field
+        .as_bool()
+        .ok_or_else(|| Exception::throw_type(ctx, "options.asciiOnly must be a boolean"))
+}
+
+fn equal_fold<'js>(
+    ctx: Ctx<'js>,
+    text: Opt<Value<'js>>,
+    other: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
+) -> Result<bool> {
+    let text_value = required_string_value(&ctx, &text, logic::TEXT_MESSAGE)?;
+    let other_value = required_string_value(&ctx, &other, logic::OTHER_MESSAGE)?;
+    let ascii_only = ascii_only_option(&ctx, &options)?;
+    let text_length = js_length(&ctx, &text_value)?;
+    let other_length = js_length(&ctx, &other_value)?;
+    let budget = logic::ScratchBudget::new();
+    if text_length >= other_length {
+        let other_units = js_units(&ctx, &other_value, &budget)?;
+        let mut source = Utf16Text::new(&ctx, &text_value, &budget)?;
+        logic::equal_fold_source_slice(&mut source, &other_units, ascii_only)
+    } else {
+        let text_units = js_units(&ctx, &text_value, &budget)?;
+        let mut source = Utf16Text::new(&ctx, &other_value, &budget)?;
+        logic::equal_fold_source_slice(&mut source, &text_units, ascii_only)
+    }
 }
 
 fn starts_with_fold<'js>(
     ctx: Ctx<'js>,
     text: Opt<Value<'js>>,
     prefix: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
 ) -> Result<bool> {
-    let text = required_string(&ctx, &text, logic::TEXT_MESSAGE)?;
-    let prefix = required_string(&ctx, &prefix, logic::PREFIX_MESSAGE)?;
-    Ok(logic::starts_with_fold(&text, &prefix))
+    let text_value = required_string_value(&ctx, &text, logic::TEXT_MESSAGE)?;
+    let prefix_value = required_string_value(&ctx, &prefix, logic::PREFIX_MESSAGE)?;
+    // Validate options before copying the needle: a reentrant `asciiOnly`
+    // getter can then never overlap multiple independently budgeted copies.
+    let ascii_only = ascii_only_option(&ctx, &options)?;
+    let budget = logic::ScratchBudget::new();
+    let prefix = js_units(&ctx, &prefix_value, &budget)?;
+    let mut source = Utf16Text::new(&ctx, &text_value, &budget)?;
+    logic::starts_with_fold_source(&mut source, &prefix, ascii_only)
 }
 
 fn ends_with_fold<'js>(
     ctx: Ctx<'js>,
     text: Opt<Value<'js>>,
     suffix: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
 ) -> Result<bool> {
-    let text = required_string(&ctx, &text, logic::TEXT_MESSAGE)?;
-    let suffix = required_string(&ctx, &suffix, logic::SUFFIX_MESSAGE)?;
-    Ok(logic::ends_with_fold(&text, &suffix))
+    let text_value = required_string_value(&ctx, &text, logic::TEXT_MESSAGE)?;
+    let suffix_value = required_string_value(&ctx, &suffix, logic::SUFFIX_MESSAGE)?;
+    // Validate options before copying the needle: a reentrant `asciiOnly`
+    // getter can then never overlap multiple independently budgeted copies.
+    let ascii_only = ascii_only_option(&ctx, &options)?;
+    let budget = logic::ScratchBudget::new();
+    let suffix = js_units(&ctx, &suffix_value, &budget)?;
+    let mut source = Utf16Text::new(&ctx, &text_value, &budget)?;
+    logic::ends_with_fold_source(&mut source, &suffix, ascii_only)
 }
 
 fn index_of_fold<'js>(
@@ -402,12 +576,16 @@ fn index_of_fold<'js>(
     from_index: Opt<Value<'js>>,
 ) -> Result<f64> {
     let text = required_string_value(&ctx, &text, logic::TEXT_MESSAGE)?;
-    let search = required_string(&ctx, &search, logic::SEARCH_MESSAGE)?;
+    let budget = logic::ScratchBudget::new();
+    let search = required_string(&ctx, &search, logic::SEARCH_MESSAGE, &budget)?;
     let from_index = optional_index(&ctx, &from_index)?;
-    let mut source = Utf16Text::new(&ctx, &text)?;
-    match logic::index_of_fold_source(&mut source, &search, from_index) {
+    let mut source = Utf16Text::new(&ctx, &text, &budget)?;
+    match logic::index_of_fold_source_with_budget(&mut source, &search, from_index, &budget) {
         Ok(index) => Ok(index_value(index)),
         Err(logic::SearchError::Index(error)) => Err(Exception::throw_range(&ctx, error.message())),
+        Err(logic::SearchError::Limit) => {
+            Err(Exception::throw_range(&ctx, logic::SCRATCH_LIMIT_MESSAGE))
+        }
         Err(logic::SearchError::Source(error)) => Err(error),
     }
 }
@@ -419,21 +597,30 @@ fn last_index_of_fold<'js>(
     from_index: Opt<Value<'js>>,
 ) -> Result<f64> {
     let text = required_string_value(&ctx, &text, logic::TEXT_MESSAGE)?;
-    let search = required_string(&ctx, &search, logic::SEARCH_MESSAGE)?;
+    let budget = logic::ScratchBudget::new();
+    let search = required_string(&ctx, &search, logic::SEARCH_MESSAGE, &budget)?;
     let from_index = optional_index(&ctx, &from_index)?;
-    let mut source = Utf16Text::new(&ctx, &text)?;
-    match logic::last_index_of_fold_source(&mut source, &search, from_index) {
+    let mut source = Utf16Text::new(&ctx, &text, &budget)?;
+    match logic::last_index_of_fold_source_with_budget(&mut source, &search, from_index, &budget) {
         Ok(index) => Ok(index_value(index)),
         Err(logic::SearchError::Index(error)) => Err(Exception::throw_range(&ctx, error.message())),
+        Err(logic::SearchError::Limit) => {
+            Err(Exception::throw_range(&ctx, logic::SCRATCH_LIMIT_MESSAGE))
+        }
         Err(logic::SearchError::Source(error)) => Err(error),
     }
 }
 
 fn trim<'js>(ctx: Ctx<'js>, text: Opt<Value<'js>>, chars: Opt<Value<'js>>) -> Result<Value<'js>> {
-    let text = required_string(&ctx, &text, logic::TEXT_MESSAGE)?;
-    let chars = optional_string(&ctx, &chars, logic::CHARS_MESSAGE)?;
-    let result = logic::trim(&text, chars.as_deref());
-    js_string(&ctx, &result)
+    let original = required_string_value(&ctx, &text, logic::TEXT_MESSAGE)?;
+    let budget = logic::ScratchBudget::new();
+    let text = required_string(&ctx, &text, logic::TEXT_MESSAGE, &budget)?;
+    let chars = optional_string(&ctx, &chars, logic::CHARS_MESSAGE, &budget)?;
+    match logic::trim_opt_with_budget(&text, chars.as_deref(), &budget) {
+        Ok(Some(result)) => js_string(&ctx, &result),
+        Ok(None) => Ok(original),
+        Err(logic::ScratchLimit) => Err(Exception::throw_range(&ctx, logic::SCRATCH_LIMIT_MESSAGE)),
+    }
 }
 
 fn trim_start<'js>(
@@ -441,10 +628,15 @@ fn trim_start<'js>(
     text: Opt<Value<'js>>,
     chars: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let text = required_string(&ctx, &text, logic::TEXT_MESSAGE)?;
-    let chars = optional_string(&ctx, &chars, logic::CHARS_MESSAGE)?;
-    let result = logic::trim_start(&text, chars.as_deref());
-    js_string(&ctx, &result)
+    let original = required_string_value(&ctx, &text, logic::TEXT_MESSAGE)?;
+    let budget = logic::ScratchBudget::new();
+    let text = required_string(&ctx, &text, logic::TEXT_MESSAGE, &budget)?;
+    let chars = optional_string(&ctx, &chars, logic::CHARS_MESSAGE, &budget)?;
+    match logic::trim_start_opt_with_budget(&text, chars.as_deref(), &budget) {
+        Ok(Some(result)) => js_string(&ctx, &result),
+        Ok(None) => Ok(original),
+        Err(logic::ScratchLimit) => Err(Exception::throw_range(&ctx, logic::SCRATCH_LIMIT_MESSAGE)),
+    }
 }
 
 fn trim_end<'js>(
@@ -452,10 +644,15 @@ fn trim_end<'js>(
     text: Opt<Value<'js>>,
     chars: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let text = required_string(&ctx, &text, logic::TEXT_MESSAGE)?;
-    let chars = optional_string(&ctx, &chars, logic::CHARS_MESSAGE)?;
-    let result = logic::trim_end(&text, chars.as_deref());
-    js_string(&ctx, &result)
+    let original = required_string_value(&ctx, &text, logic::TEXT_MESSAGE)?;
+    let budget = logic::ScratchBudget::new();
+    let text = required_string(&ctx, &text, logic::TEXT_MESSAGE, &budget)?;
+    let chars = optional_string(&ctx, &chars, logic::CHARS_MESSAGE, &budget)?;
+    match logic::trim_end_opt_with_budget(&text, chars.as_deref(), &budget) {
+        Ok(Some(result)) => js_string(&ctx, &result),
+        Ok(None) => Ok(original),
+        Err(logic::ScratchLimit) => Err(Exception::throw_range(&ctx, logic::SCRATCH_LIMIT_MESSAGE)),
+    }
 }
 
 /// The native QuickJS module served for `vael:strings`.

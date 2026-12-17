@@ -87,25 +87,79 @@ impl std::fmt::Debug for StdoutSink {
     }
 }
 
-/// Writes raw UTF-8 text to the configured stdout sink (or process stdout)
-/// without appending a newline, and flushes.
-pub(super) fn write_stdout_text(sink: Option<&StdoutSink>, text: &str) {
-    use std::io::Write;
+/// Maps an I/O error to a stable short error code.
+#[cfg(feature = "vael-fmt")]
+fn io_error_code(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::BrokenPipe => "EPIPE".to_string(),
+        io::ErrorKind::WouldBlock => "EWOULDBLOCK".to_string(),
+        io::ErrorKind::StorageFull => "ENOSPC".to_string(),
+        _ => match error.raw_os_error() {
+            Some(28) => "ENOSPC".to_string(),
+            Some(32) => "EPIPE".to_string(),
+            _ => "EIO".to_string(),
+        },
+    }
+}
 
+/// Writes bytes to a stream with bounded `WouldBlock` retries.
+#[cfg(feature = "vael-fmt")]
+fn write_stream_checked<W: io::Write + ?Sized>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> std::result::Result<(), String> {
+    let mut pending = bytes;
+    let mut would_block_retries = 0usize;
+    while !pending.is_empty() {
+        match writer.write(pending) {
+            Ok(0) => return Err("EIO".to_string()),
+            Ok(written) => pending = &pending[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                would_block_retries += 1;
+                if would_block_retries > 1024 {
+                    return Err("EWOULDBLOCK".to_string());
+                }
+                std::thread::yield_now();
+            }
+            Err(error) => return Err(io_error_code(&error)),
+        }
+    }
+    writer.flush().map_err(|error| io_error_code(&error))
+}
+
+/// Writes raw UTF-8 text to a sink (or process stdout/stderr) without cascading
+/// a write failure into a Rust panic.
+fn write_text_best_effort(sink: Option<&StdoutSink>, text: &str, to_stderr: bool) {
+    use std::io::Write;
     if let Some(sink) = sink {
         let mut writer = sink.0.lock().unwrap_or_else(|poison| poison.into_inner());
         let _ = writer.write_all(text.as_bytes());
         let _ = writer.flush();
+    } else if to_stderr {
+        let stderr = io::stderr();
+        let mut handle = stderr.lock();
+        let _ = handle.write_all(text.as_bytes());
+        let _ = handle.flush();
     } else {
-        print!("{text}");
-        let _ = std::io::stdout().flush();
+        let stdout = io::stdout();
+        let mut handle = stdout.lock();
+        let _ = handle.write_all(text.as_bytes());
+        let _ = handle.flush();
     }
+}
+
+/// Writes raw UTF-8 text to the configured stdout sink (or process stdout)
+/// without appending a newline, and flushes.
+pub(super) fn write_stdout_text(sink: Option<&StdoutSink>, text: &str) {
+    write_text_best_effort(sink, text, false);
 }
 
 /// Returns whether stdout is an interactive terminal (`false` when redirected
 /// to a custom sink unless overridden via [`RuntimeOptions::with_force_tty`]).
 #[cfg(any(
     feature = "vael-ansi",
+    feature = "vael-fmt",
     feature = "vael-log",
     feature = "vael-metrics",
     feature = "vael-trace",
@@ -180,25 +234,66 @@ pub(super) fn host_print(
     Ok(())
 }
 
-/// Writes raw UTF-8 text from `vael:fmt` (`printf`, `print`, `echo`, `echof`)
-/// to Lite's configured stdout sink without appending a newline.
+/// Converts a QuickJS string primitive to Rust UTF-8, normalizing lone
+/// surrogates to one U+FFFD each (matching V8's WTF-16 to UTF-8 conversion).
+/// Propagates a failed conversion instead of swallowing its pending exception.
 #[cfg(feature = "vael-fmt")]
-pub(super) fn write_stdout_arg(
+fn string_primitive_well_formed(ctx: &Ctx<'_>, value: qjs::JSValue) -> rquickjs::Result<String> {
+    let mut len: qjs::size_t = 0;
+    let raw = ctx.as_raw().as_ptr();
+    let ptr = unsafe { qjs::JS_ToCStringLenUTF16(raw, &mut len, value) };
+    if ptr.is_null() {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    let units = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let text: String = char::decode_utf16(units.iter().copied())
+        .map(|result| result.unwrap_or('\u{FFFD}'))
+        .collect();
+    unsafe { qjs::JS_FreeCStringUTF16(raw, ptr) };
+    Ok(text)
+}
+
+/// Writes raw text from `vael:fmt` to the configured stdout or stderr sink.
+/// Returns an empty string on success or an error code for the installer.
+#[cfg(feature = "vael-fmt")]
+pub(super) fn write_stream_arg(
     ctx: &Ctx<'_>,
     sink: Option<&StdoutSink>,
     text: Opt<Value<'_>>,
-) -> rquickjs::Result<()> {
+    to_stderr: bool,
+) -> rquickjs::Result<String> {
     let Some(value) = text.0 else {
-        return Ok(());
+        return Ok(String::new());
     };
     if !value.is_string() {
-        return Ok(());
+        return Ok(String::new());
     }
-    let Some(text) = string_primitive(ctx, value.as_raw()) else {
-        return Ok(());
-    };
-    write_stdout_text(sink, &text);
-    Ok(())
+    let text = string_primitive_well_formed(ctx, value.as_raw())?;
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some(sink) = sink {
+        let mut writer = sink.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        return Ok(write_stream_checked(&mut *writer, text.as_bytes())
+            .err()
+            .unwrap_or_default());
+    }
+    if to_stderr {
+        let stderr = io::stderr();
+        let mut handle = stderr.lock();
+        return Ok(write_stream_checked(&mut handle, text.as_bytes())
+            .err()
+            .unwrap_or_default());
+    }
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    Ok(write_stream_checked(&mut handle, text.as_bytes())
+        .err()
+        .unwrap_or_default())
 }
 
 /// Unhandled promise rejections recorded by QuickJS's host rejection tracker.

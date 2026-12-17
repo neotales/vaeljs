@@ -48,7 +48,9 @@ declare module "vael:fmt/bytes" {
 
     /**
      * Use localized number formatting (`true` for default locale, or a BCP 47
-     * locale tag / tag list). Defaults to `false`.
+     * locale tag / tag list). Defaults to `false`. Malformed tags throw
+     * `RangeError` on both runtimes. On runtimes without locale separators (for
+     * example Lite), common languages use a deterministic decimal separator.
      *
      * @since 0.0.0-alpha.2
      */
@@ -86,4 +88,22 @@ declare module "vael:fmt/bytes" {
    * @since 0.0.0-alpha.2
    */
   export function format(num: number, options?: FormatOptions): string;
+
+  /**
+   * Alias of `format` with an unambiguous name.
+   *
+   * @param num Finite number of bytes (may be negative or fractional).
+   * @param options Optional formatting configuration.
+   * @returns Human-readable size string.
+   * @throws {TypeError} when `num` is not a finite number or options are invalid.
+   * @throws {RangeError} when a locale tag or fraction-digit option is invalid.
+   * @example
+   * ```ts
+   * import { formatBytes } from "vael:fmt/bytes";
+   *
+   * console.log(formatBytes(1337)); // "1.34 kB"
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function formatBytes(num: number, options?: FormatOptions): string;
 }

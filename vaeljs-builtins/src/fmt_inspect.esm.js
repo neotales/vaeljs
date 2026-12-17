@@ -3,3 +3,4 @@
 const fmtInspect = Vael.getBuiltInModule("vael:fmt/inspect");
 
 export const inspect = fmtInspect.inspect;
+export const setNoColor = fmtInspect.setNoColor;

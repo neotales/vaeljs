@@ -79,39 +79,93 @@ deno_core::extension!(
     docs = "Private TTY detection host op for `vael:ansi` and telemetry modules."
 );
 
-/// Writes raw UTF-8 bytes directly to the configured stdout sink (or standard
-/// output) without appending a newline, retrying `WouldBlock` and `Interrupted`
-/// and flushing before return.
+/// Maps an I/O error to a stable short error code for the JavaScript boundary.
 #[cfg(feature = "vael-fmt")]
-#[op2(fast)]
-fn op_vael_fmt_write_stdout(state: &mut OpState, #[string] text: &str) {
-    use std::io::{ErrorKind, Write};
+fn io_error_code(error: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::BrokenPipe => "EPIPE",
+        ErrorKind::WouldBlock => "EWOULDBLOCK",
+        ErrorKind::StorageFull => "ENOSPC",
+        _ => match error.raw_os_error() {
+            Some(28) => "ENOSPC",
+            Some(32) => "EPIPE",
+            _ => "EIO",
+        },
+    }
+}
 
+/// Writes bytes to a blocking stream with bounded `WouldBlock` retries.
+#[cfg(feature = "vael-fmt")]
+fn write_stream_checked<W: std::io::Write>(writer: &mut W, bytes: &[u8]) -> String {
+    use std::io::ErrorKind;
+    let mut pending = bytes;
+    let mut would_block_retries = 0usize;
+    while !pending.is_empty() {
+        match writer.write(pending) {
+            Ok(0) => return "EIO".to_string(),
+            Ok(written) => pending = &pending[written..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                would_block_retries += 1;
+                if would_block_retries > 1024 {
+                    return "EWOULDBLOCK".to_string();
+                }
+                std::thread::yield_now();
+            }
+            Err(error) => return io_error_code(&error).to_string(),
+        }
+    }
+    match writer.flush() {
+        Ok(()) => String::new(),
+        Err(error) => io_error_code(&error).to_string(),
+    }
+}
+
+/// Writes raw UTF-8 bytes to the configured stdout sink (or standard output)
+/// without appending a newline. Returns an empty string on success or a short
+/// error code (`EPIPE`, `ENOSPC`, `EWOULDBLOCK`, `EIO`) the installer throws.
+#[cfg(feature = "vael-fmt")]
+#[op2]
+#[string]
+fn op_vael_fmt_write_stdout(state: &mut OpState, #[string] text: &str) -> String {
     if text.is_empty() {
-        return;
+        return String::new();
     }
     if let Some(sinks) = state.try_borrow::<HostIoSinks>() {
-        let _ = sinks.write_stdout(text.as_bytes());
-        return;
+        return match sinks.write_stdout(text.as_bytes()) {
+            Ok(()) => String::new(),
+            Err(error) => io_error_code(&error).to_string(),
+        };
     }
     let stdout = std::io::stdout();
     let mut handle = stdout.lock();
-    let mut pending = text.as_bytes();
-    while !pending.is_empty() {
-        match handle.write(pending) {
-            Ok(0) => break,
-            Ok(written) => pending = &pending[written..],
-            Err(error) if error.kind() == ErrorKind::WouldBlock => std::thread::yield_now(),
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => break,
-        }
+    write_stream_checked(&mut handle, text.as_bytes())
+}
+
+/// Writes raw UTF-8 bytes to the configured stderr sink (or standard error)
+/// without appending a newline.
+#[cfg(feature = "vael-fmt")]
+#[op2]
+#[string]
+fn op_vael_fmt_write_stderr(state: &mut OpState, #[string] text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
     }
-    let _ = handle.flush();
+    if let Some(sinks) = state.try_borrow::<HostIoSinks>() {
+        return match sinks.write_stderr(text.as_bytes()) {
+            Ok(()) => String::new(),
+            Err(error) => io_error_code(&error).to_string(),
+        };
+    }
+    let stderr = std::io::stderr();
+    let mut handle = stderr.lock();
+    write_stream_checked(&mut handle, text.as_bytes())
 }
 
 #[cfg(feature = "vael-fmt")]
 deno_core::extension!(
     vaeljs_fmt,
-    ops = [op_vael_fmt_write_stdout],
+    ops = [op_vael_fmt_write_stdout, op_vael_fmt_write_stderr],
     docs = "Private raw stdout host op for `vael:fmt`."
 );

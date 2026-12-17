@@ -23,6 +23,7 @@ export const ReadOnlyCharSlice = slices.ReadOnlyCharSlice;
 export const ReadOnlySlice = slices.ReadOnlySlice;
 export const Slice = slices.Slice;
 export const charSlice = slices.charSlice;
+export const isSlice = slices.isSlice;
 export const readonlyCharSlice = slices.readonlyCharSlice;
 export const readonlySlice = slices.readonlySlice;
 export const slice = slices.slice;

@@ -45,6 +45,8 @@ if ("default" in chars) fail("chars must not have a default export");
 for (const name of registered) {
     equal(typeof chars[name], "function", `${name} is a function`);
     equal(chars[name], registry[name], `${name} identity`);
+    equal(chars[name].name, name, `${name} function name`);
+    equal(chars[name].length, 1, `${name} function length`);
 }
 
 // One module instance for static, dynamic, and repeated dynamic imports.
@@ -62,7 +64,7 @@ if (dynamic === registry) {
 const invalid = ["A", null, undefined, NaN, Infinity, -1, 1.5, 0x110000, 0xD800, 0xDFFF];
 for (const name of [
     "isChar", "isAscii", "isLatin1", "isControl", "isDigit", "isLetter",
-    "isLetterOrDigit", "isLower", "isUpper", "isPunc", "isSpace", "isSymbol",
+    "isLetterOrDigit", "isLower", "isUpper", "isPunc", "isPunct", "isSpace", "isSymbol",
 ]) {
     for (const value of invalid) {
         equal(chars[name](value), false, `${name}(${String(value)})`);
@@ -101,6 +103,7 @@ const cases = [
     ["isUpper", 0x0391, true],
     ["isUpper", 0x61, false],
     ["isPunc", 0x21, true],
+    ["isPunct", 0x21, true],
     ["isPunc", 0x2C, true],
     ["isPunc", 0x24, false],
     ["isSpace", 0x20, true],
@@ -141,6 +144,7 @@ const mapping = [
     ["toUpper", 0x03B1, 0x0391],
     ["toLower", 0x1E9E, 0x00DF],
     ["toLower", 0x0130, 0x0130],
+    ["toUpper", 0x1F80, 0x1F80],
     ["toUpper", 0x00DF, 0x00DF],
 ];
 for (const [method, value, expected] of mapping) {

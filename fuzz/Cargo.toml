@@ -13,7 +13,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 serde_json = "1"
 url = "2"
+vaeljs-builtins = { path = "../vaeljs-builtins", features = ["ansi", "fmt", "strings"] }
 vaeljs-dbapi = { path = "../vaeljs-dbapi" }
+vaeljs-lite-core = { path = "../vaeljs-lite-core", default-features = false, features = ["vael-fmt", "vael-ansi"] }
 vaeljs-manifest = { path = "../vaeljs-manifest" }
 vaeljs-npm = { path = "../vaeljs-npm" }
 vaeljs-remote = { path = "../vaeljs-remote", default-features = false }
@@ -106,6 +108,20 @@ bench = false
 [[bin]]
 name = "html"
 path = "fuzz_targets/html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_fmt_ansi_parsers"
+path = "fuzz_targets/fuzz_fmt_ansi_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_strings_fold"
+path = "fuzz_targets/fuzz_strings_fold.rs"
 test = false
 doc = false
 bench = false
