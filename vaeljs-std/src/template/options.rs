@@ -3,7 +3,44 @@
 /// Hard ceiling on parser/evaluation nesting depth, independent of the
 /// caller-supplied [`TemplateOptions::max_nesting_depth`]. Keeps the recursive
 /// parser well below the native stack limit.
-pub(crate) const MAX_NESTING_DEPTH: usize = 128;
+pub const MAX_NESTING_DEPTH: usize = 128;
+
+/// Hard ceiling for `max_source_length` shared by both JS runtimes (TMPL-09/13).
+pub const MAX_SOURCE_LENGTH_CEILING: usize = 16 * 1024 * 1024;
+/// Hard ceiling for `max_output_length` shared by both JS runtimes.
+pub const MAX_OUTPUT_LENGTH_CEILING: usize = 16 * 1024 * 1024;
+/// Hard ceiling for `max_iterations` shared by both JS runtimes.
+pub const MAX_ITERATIONS_CEILING: usize = 1_000_000;
+/// Hard ceiling for `max_function_calls` shared by both JS runtimes.
+pub const MAX_FUNCTION_CALLS_CEILING: usize = 1_000_000;
+/// Shared cumulative JSON data string-byte budget (TMPL-08/13).
+pub const MAX_DATA_BYTES: usize = 8 * 1024 * 1024;
+/// Sandboxed / wasm32 cumulative data string-byte budget.
+pub const MAX_DATA_BYTES_SANDBOXED: usize = 1024 * 1024;
+/// Shared JSON data nesting depth limit.
+pub const MAX_DATA_DEPTH: usize = 128;
+/// Shared JSON data node-count limit.
+pub const MAX_DATA_NODES: usize = 100_000;
+
+/// What a field access naming nothing produces (TMPL-11).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MissingValue {
+    /// Stop rendering with a missing-value diagnostic.
+    Error,
+    /// Evaluate a missing final field as `nil` (`<no value>` when printed),
+    /// so `if`/`with`/`default` can guard optional fields. Missing parents
+    /// still error. This is the module default (matching Go's `<no value>`).
+    #[default]
+    Null,
+}
+
+/// Allowance for HTML-escape rewriting expansion over the user source limit,
+/// at 128 bytes per `{{` action plus a flat 64 (TMPL-14).
+pub(crate) fn rewritten_source_limit(max_source_length: usize, source: &str) -> usize {
+    max_source_length
+        .saturating_add(source.matches("{{").count().saturating_mul(128))
+        .saturating_add(64)
+}
 
 /// Options controlling helper registration, HTML escaping, and resource bounds.
 ///
@@ -46,6 +83,8 @@ pub struct TemplateOptions {
     pub max_iterations: usize,
     /// Maximum helper function invocations in a single render (default: `100_000`).
     pub max_function_calls: usize,
+    /// Missing final-field behavior (default: [`MissingValue::Null`], TMPL-11).
+    pub missing_value: MissingValue,
 }
 
 impl Default for TemplateOptions {
@@ -61,6 +100,7 @@ impl Default for TemplateOptions {
             max_output_length: render.max_output_length,
             max_iterations: render.max_iterations,
             max_function_calls: render.max_function_calls,
+            missing_value: MissingValue::Null,
         }
     }
 }
@@ -74,6 +114,26 @@ impl TemplateOptions {
 
     pub(crate) fn effective_max_nesting_depth(&self) -> usize {
         self.max_nesting_depth.min(MAX_NESTING_DEPTH)
+    }
+
+    /// Source-length bound after applying the shared ceiling (TMPL-09/13).
+    pub(crate) fn effective_max_source_length(&self) -> usize {
+        self.max_source_length.min(MAX_SOURCE_LENGTH_CEILING)
+    }
+
+    /// Output-length bound after applying the shared ceiling.
+    pub(crate) fn effective_max_output_length(&self) -> usize {
+        self.max_output_length.min(MAX_OUTPUT_LENGTH_CEILING)
+    }
+
+    /// Iteration bound after applying the shared ceiling.
+    pub(crate) fn effective_max_iterations(&self) -> usize {
+        self.max_iterations.min(MAX_ITERATIONS_CEILING)
+    }
+
+    /// Function-call bound after applying the shared ceiling.
+    pub(crate) fn effective_max_function_calls(&self) -> usize {
+        self.max_function_calls.min(MAX_FUNCTION_CALLS_CEILING)
     }
 
     pub(crate) fn to_parse_options(
@@ -94,10 +154,14 @@ impl TemplateOptions {
         // default also picks up its new `max_live_value_bytes` ceiling,
         // which VaelJS does not expose as its own option.
         let mut options = neotales_gotmpl::RenderOptions::default();
-        options.max_output_length = self.max_output_length;
-        options.max_iterations = self.max_iterations;
-        options.max_function_calls = self.max_function_calls;
+        options.max_output_length = self.effective_max_output_length();
+        options.max_iterations = self.effective_max_iterations();
+        options.max_function_calls = self.effective_max_function_calls();
         options.max_nesting_depth = self.effective_max_nesting_depth();
+        options.missing_value = match self.missing_value {
+            MissingValue::Error => neotales_gotmpl::MissingValueBehavior::Error,
+            MissingValue::Null => neotales_gotmpl::MissingValueBehavior::Null,
+        };
         options
     }
 }

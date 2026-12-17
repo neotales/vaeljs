@@ -40,7 +40,8 @@ declare module "vael:html" {
     | "VAEL_HTML_INVALID_OPTION"
     | "VAEL_HTML_INVALID_ATTRIBUTE"
     | "VAEL_HTML_TOO_LARGE"
-    | "VAEL_HTML_TOO_MANY_DOCUMENTS";
+    | "VAEL_HTML_TOO_MANY_DOCUMENTS"
+    | "VAEL_HTML_LIMIT_EXCEEDED";
 
   /**
    * Typed error thrown by `vael:html` parsing, selector, and DOM operations,
@@ -102,6 +103,12 @@ declare module "vael:html" {
      * @since 0.0.0-alpha.8
      */
     maxBytes?: number;
+    /** Maximum retained nodes (default `1_000_000`). @since 0.0.0-alpha.20 */
+    maxNodes?: number;
+    /** Maximum nesting depth, including `<template>` contents (default `4096`). @since 0.0.0-alpha.20 */
+    maxDepth?: number;
+    /** Maximum materialized query or child-list results. @since 0.0.0-alpha.20 */
+    maxQueryResults?: number;
   }
 
   /**
@@ -366,6 +373,7 @@ declare module "vael:html" {
     /**
      * Value of the `id` attribute (`""` when absent).
      *
+     * @throws {HtmlError} with `"VAEL_HTML_TOO_LARGE"` if the attribute exceeds the mutation budget, or `"VAEL_HTML_DISPOSED"` if the owning doc was disposed.
      * @example
      * ```ts
      * import { parse } from "vael:html";
@@ -382,6 +390,7 @@ declare module "vael:html" {
     /**
      * Raw `class` attribute string (`""` when absent).
      *
+     * @throws {HtmlError} with `"VAEL_HTML_TOO_LARGE"` if the class attribute exceeds the mutation budget, or `"VAEL_HTML_DISPOSED"` if the owning doc was disposed.
      * @example
      * ```ts
      * import { parse } from "vael:html";
@@ -797,6 +806,29 @@ declare module "vael:html" {
     matches(selector: string): boolean;
 
     /**
+     * Return `true` when `other` is an `HtmlElement` wrapper for the same native
+     * node in the same parsed doc. Repeated lookups of the same node may return
+     * distinct wrapper objects (`el !== doc.querySelector("div")`), so use this
+     * method for DOM-style node identity checks.
+     *
+     * @param other Candidate value (non-elements return `false`).
+     * @returns `true` when both wrappers address the same doc and node.
+     * @throws {TypeError} on wrong argument count or forged receiver.
+     * @throws {HtmlError} with `"VAEL_HTML_DISPOSED"` if the owning doc was disposed.
+     * @example
+     * ```ts
+     * import { parse } from "vael:html";
+     *
+     * using doc = parse('<div id="a"></div>');
+     * const one = doc.getElementById("a");
+     * const two = doc.querySelector("div");
+     * console.log(one !== two, one!.isSameNode(two)); // true true
+     * ```
+     * @since 0.0.0-alpha.15
+     */
+    isSameNode(other: unknown): boolean;
+
+    /**
      * Detach this element from its parent in the DOM tree.
      *
      * @throws {HtmlError} with `"VAEL_HTML_DISPOSED"` if the owning `HtmlDocument` has been disposed.
@@ -850,6 +882,59 @@ declare module "vael:html" {
      * @since 0.0.0-alpha.8
      */
     append(html: string): void;
+    /**
+     * Append text without parsing it as HTML. Empty text is a no-op.
+     * @param text Text to append.
+     * @example
+     * ```ts
+     * import { parse } from "vael:html";
+     * const doc = parse("<div id=\"d\"></div>");
+     * doc.getElementById("d").appendText("hi");
+     * doc.dispose();
+     * ```
+     * @since 0.0.0-alpha.20
+     */
+    appendText(text: string): void;
+    /**
+     * Prepend text without parsing it as HTML. Empty text is a no-op.
+     * @param text Text to prepend.
+     * @example
+     * ```ts
+     * import { parse } from "vael:html";
+     * const doc = parse("<div id=\"d\">tail</div>");
+     * doc.getElementById("d").prependText("hi");
+     * doc.dispose();
+     * ```
+     * @since 0.0.0-alpha.20
+     */
+    prependText(text: string): void;
+    /**
+     * Replace text content. Empty text clears the node without adding an empty text node.
+     * @param text Replacement text.
+     * @example
+     * ```ts
+     * import { parse } from "vael:html";
+     * const doc = parse("<div id=\"d\">old</div>");
+     * doc.getElementById("d").setTextContent("new");
+     * doc.dispose();
+     * ```
+     * @since 0.0.0-alpha.20
+     */
+    setTextContent(text: string): void;
+    /**
+     * Resolve a URL and return it only for http, https, mailto, or tel.
+     * @param value Optional URL or path to resolve against the base URL.
+     * @returns The safe URL, or null.
+     * @example
+     * ```ts
+     * import { parse } from "vael:html";
+     * const doc = parse("<a id=\"a\" href=\"https://example.test\"></a>");
+     * doc.getElementById("a").resolveSafeUrl();
+     * doc.dispose();
+     * ```
+     * @since 0.0.0-alpha.20
+     */
+    resolveSafeUrl(value?: string): string | null;
 
     /**
      * Parse `html` as a fragment and prepend its nodes as the first children of
@@ -1094,8 +1179,9 @@ declare module "vael:html" {
 
     /**
      * Release the native DOM arena associated with this `HtmlDocument`. Idempotent;
-     * subsequent operations on the `HtmlDocument` or its elements throw `HtmlError`
-     * with code `"VAEL_HTML_DISPOSED"`.
+     * `dispose()` itself may be called repeatedly and `doc.disposed` returns `true`
+     * after disposal, while other operations on the `HtmlDocument` or its elements
+     * throw `HtmlError` with code `"VAEL_HTML_DISPOSED"`.
      *
      * @example
      * ```ts

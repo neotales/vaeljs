@@ -631,11 +631,12 @@ fn template_set_handles_nested_control_flow_self_define_cycles_and_bundles() {
 #[test]
 fn template_set_enforces_max_source_length_on_composed_render() {
     let opts = TemplateOptions {
-        max_source_length: 40,
+        max_source_length: 48,
         ..TemplateOptions::default()
     };
     let mut set = TemplateSet::new(opts);
-    // Cumulative source bytes stay <= 40, but the composed output with `{{define}}` exceeds 40.
+    // Names are charged with sources, so 48 admits both entries. Composition
+    // still wraps them in `{{define}}` and exceeds that cap at render.
     set.add("part", "012345678901234").unwrap();
     set.add("main", "{{template \"part\" .}}abcd").unwrap();
     assert!(matches!(
@@ -1528,6 +1529,20 @@ fn html_escape_hardening_rejects_unsafe_url_schemes_and_isolates_rcdata() {
         .unwrap(),
         "<img src=\"data:image/png;base64,iVBOR\"><a href=\"https&#58;//example.com/v1:8080\">ok</a>"
     );
+
+    // RCDATA must not invoke a callee compiled as HTML text.
+    for src in [
+        "<textarea>{{ template \"body\" . }}</textarea>",
+        "<<textarea>{{ template \"x\" }}</textarea>",
+        "<title>{{ template \"body\" . }}</title>",
+        "<textarea>{{ block \"body\" . }}x{{ end }}</textarea>",
+        "<title>{{ block \"title\" . }}x{{ end }}</title>",
+    ] {
+        assert!(
+            matches!(render(src, &json!({}), &opts), Err(TemplateError::Parse(_))),
+            "expected RCDATA template/block rejection for {src}"
+        );
+    }
 
     // 7. RCDATA isolation (`<textarea>`, `<title>`).
     assert_eq!(

@@ -38,6 +38,9 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(all(feature = "archive", unix, not(target_arch = "wasm32")))]
+mod archive_pin;
+
 #[cfg(feature = "archive")]
 #[forbid(unsafe_code)]
 pub mod archive;

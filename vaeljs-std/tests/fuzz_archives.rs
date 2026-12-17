@@ -194,7 +194,10 @@ fn assert_safe_unpacked(entries: &[vaeljs_std::archive::UnpackedEntry], limits: 
         assert!(!entry.path.is_empty());
         assert!(!entry.path.starts_with('/'));
         assert!(!entry.path.contains('\\'));
-        assert!(!entry.path.contains(':'));
+        // ARCHIVE-19: `:` is a normal POSIX filename byte.
+        if cfg!(windows) {
+            assert!(!entry.path.contains(':'));
+        }
         assert!(!entry.path.contains('\0'));
         assert!(entry.path.split('/').all(|seg| seg != ".."));
         assert!(entry.path.len() <= limits.max_path_len);

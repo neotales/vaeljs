@@ -149,6 +149,11 @@ impl AclPrincipal {
                     let uid = uid_str
                         .parse::<u32>()
                         .map_err(|_| AclError::invalid_argument("POSIX user uid overflows u32"))?;
+                    if uid == u32::MAX {
+                        return Err(AclError::invalid_argument(
+                            "POSIX user id must not be ACL_UNDEFINED_ID",
+                        ));
+                    }
                     Ok(Self::User(uid))
                 } else if let Some(gid_str) = principal.strip_prefix("group:") {
                     if gid_str.is_empty() || !gid_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -159,6 +164,11 @@ impl AclPrincipal {
                     let gid = gid_str
                         .parse::<u32>()
                         .map_err(|_| AclError::invalid_argument("POSIX group gid overflows u32"))?;
+                    if gid == u32::MAX {
+                        return Err(AclError::invalid_argument(
+                            "POSIX group id must not be ACL_UNDEFINED_ID",
+                        ));
+                    }
                     Ok(Self::NamedGroup(gid))
                 } else {
                     Err(AclError::invalid_argument(
@@ -439,16 +449,14 @@ pub fn set_mode(path: impl AsRef<Path>, mode: u32, follow_symlinks: bool) -> Res
                 Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(
                     AclError::symlink_refused("refusing to set mode on symbolic link"),
                 ),
-                Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
-                    // Non-readable target owned by the caller (e.g., mode 0o000): verify it is
-                    // still not a symlink via `lstat` before invoking path-based `chmod`.
-                    let meta = fs::symlink_metadata(target.as_ref()).map_err(map_io_error)?;
-                    if is_symlink_or_reparse(&meta) {
-                        return Err(AclError::symlink_refused(
-                            "refusing to set mode on symbolic link",
-                        ));
-                    }
-                    fs::set_permissions(target.as_ref(), perms).map_err(map_io_error)
+                Err(ref err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // FS-02: never fall back to path-based `chmod` after an
+                    // `lstat` — a symlink swap in between retargets it. The
+                    // no-follow handle could not be opened, so refuse rather
+                    // than race; callers fix readability and retry.
+                    Err(AclError::unsupported(
+                        "cannot open non-follow target to set mode safely; fix readability and retry",
+                    ))
                 }
                 Err(err) => Err(map_io_error(err)),
             }
@@ -457,11 +465,28 @@ pub fn set_mode(path: impl AsRef<Path>, mode: u32, follow_symlinks: bool) -> Res
 
     #[cfg(not(unix))]
     {
-        let mut perms = fs::metadata(target.as_ref())
-            .map_err(map_io_error)?
-            .permissions();
-        perms.set_readonly((mode & 0o200) == 0);
-        fs::set_permissions(target.as_ref(), perms).map_err(map_io_error)
+        if follow_symlinks {
+            let mut perms = fs::metadata(target.as_ref())
+                .map_err(map_io_error)?
+                .permissions();
+            perms.set_readonly((mode & 0o200) == 0);
+            fs::set_permissions(target.as_ref(), perms).map_err(map_io_error)
+        } else {
+            #[cfg(windows)]
+            {
+                return crate::fs::acl::windows::set_readonly_nofollow(
+                    target.as_ref(),
+                    (mode & 0o200) == 0,
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = target;
+                Err(AclError::unsupported(
+                    "no-follow set_mode is not supported on this platform",
+                ))
+            }
+        }
     }
 }
 

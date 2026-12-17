@@ -79,6 +79,7 @@ function prepareFsHost(host, web, virtualFs) {
     host.ReadableStream = Readable || unavailable;
     host.WritableStream = Writable || unavailable;
     host.disposeSymbol = Symbol.dispose || Symbol("dispose");
+    host.asyncDisposeSymbol = typeof Symbol.asyncDispose === "symbol" ? Symbol.asyncDispose : null;
     const asynchronous = host.async;
     const cwd = host.sync;
     const parse = host.path.parse;
@@ -115,7 +116,7 @@ function prepareFsHost(host, web, virtualFs) {
     };
     const resourceAsync = host.resourceAsync;
     host.resourceAsync = async (token, op, request, cancellation) => {
-        const original = op === "read" ? host.bytes(request.data, false) : null;
+        const original = op === "read" || op === "readAt" ? host.bytes(request.data, false) : null;
         const result = await resourceAsync(token, op, request, cancellation);
         if (original) {
             const current = host.bytes(request.data, false);

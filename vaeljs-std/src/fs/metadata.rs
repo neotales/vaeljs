@@ -1,5 +1,7 @@
 //! Additive metadata: legacy Node struct literals remain unchanged.
 #![forbid(unsafe_code)]
+#[cfg(windows)]
+use super::ops::{windows_file_identity, windows_volume_serial};
 use super::{
     FsError,
     error::map_io_error,
@@ -96,6 +98,9 @@ pub(crate) fn from_metadata(meta: &Metadata) -> FsFileInfo {
         is_fifo: None,
         is_socket: None,
     };
+    // Windows `dev` is applied by the stat entry points from stable
+    // `GetFileInformationByHandle`. `MetadataExt::volume_serial_number` is
+    // nightly-only (`windows_by_handle`) and must not be called here.
     #[cfg(unix)]
     let info = {
         let mut info = info;
@@ -118,22 +123,46 @@ pub(crate) fn from_metadata(meta: &Metadata) -> FsFileInfo {
     };
     info
 }
+/// FS-13: Windows `dev` is the volume serial so identities cannot collide
+/// across volumes. `ino` stays absent. Non-Windows leaves `info` unchanged.
+#[cfg(windows)]
+fn apply_volume_serial(mut info: FsFileInfo, dev: Option<u64>) -> FsFileInfo {
+    if let Some(dev) = dev {
+        info.dev = dev;
+    }
+    info
+}
+
 /// Following metadata snapshot.
+///
+/// On Windows, `dev` is the volume serial from stable
+/// `GetFileInformationByHandle`, so a `dev:ino` identity cannot collide
+/// across volumes. `ino` stays absent.
 pub fn stat_rich(path: impl AsRef<Path>) -> Result<FsFileInfo, FsError> {
     validate_path(path.as_ref())?;
-    Ok(from_metadata(
-        &std::fs::metadata(path).map_err(map_io_error)?,
-    ))
+    let info = from_metadata(&std::fs::metadata(path.as_ref()).map_err(map_io_error)?);
+    #[cfg(windows)]
+    let info = apply_volume_serial(info, windows_volume_serial(path.as_ref(), true));
+    Ok(info)
 }
 /// No-follow snapshot; terminal separators are stripped, terminal dot rejected.
+///
+/// On Windows the volume serial is read from the terminal reparse point
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`), not from the link target.
 pub fn lstat_rich(path: impl AsRef<Path>) -> Result<FsFileInfo, FsError> {
     validate_path(path.as_ref())?;
     let path = normalize_no_follow_path(path.as_ref())?;
-    Ok(from_metadata(
-        &std::fs::symlink_metadata(path).map_err(map_io_error)?,
-    ))
+    let info = from_metadata(&std::fs::symlink_metadata(path.as_ref()).map_err(map_io_error)?);
+    #[cfg(windows)]
+    let info = apply_volume_serial(info, windows_volume_serial(path.as_ref(), false));
+    Ok(info)
 }
 /// Snapshot from an already open native file.
+///
+/// On Windows, `dev` comes from `GetFileInformationByHandle` on `file`.
 pub fn fstat_rich(file: &File) -> Result<FsFileInfo, FsError> {
-    Ok(from_metadata(&file.metadata().map_err(map_io_error)?))
+    let info = from_metadata(&file.metadata().map_err(map_io_error)?);
+    #[cfg(windows)]
+    let info = apply_volume_serial(info, windows_file_identity(file).map(|(dev, _ino)| dev));
+    Ok(info)
 }

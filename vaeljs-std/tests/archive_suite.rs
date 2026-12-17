@@ -691,7 +691,13 @@ fn adversarial_compression_bombs_rejected_without_small_file_false_positive() {
             bomb_bytes.len()
         );
 
-        let err = unpack_bytes(&bomb_bytes, Some(fmt), &ArchiveLimits::default()).unwrap_err();
+        // ARCHIVE-14: the default ratio (10_000x over the floor) accepts this
+        // module's own output; an explicit tight ratio still catches bombs.
+        let bomb_limits = ArchiveLimits {
+            max_compression_ratio: 100,
+            ..Default::default()
+        };
+        let err = unpack_bytes(&bomb_bytes, Some(fmt), &bomb_limits).unwrap_err();
         assert_eq!(
             err.code(),
             ArchiveErrorCode::ZipBombDetected,
@@ -705,6 +711,7 @@ fn adversarial_compression_bombs_rejected_without_small_file_false_positive() {
             &tmp.path().join(format!("bomb_out_{fmt}")),
             &ExtractOptions {
                 format: Some(fmt),
+                limits: bomb_limits.clone(),
                 ..Default::default()
             },
         )
@@ -728,7 +735,10 @@ fn adversarial_compression_bombs_rejected_without_small_file_false_positive() {
     let split_err = unpack_bytes(
         &split_zip,
         Some(ArchiveFormat::Zip),
-        &ArchiveLimits::default(),
+        &ArchiveLimits {
+            max_compression_ratio: 100,
+            ..Default::default()
+        },
     )
     .unwrap_err();
     assert_eq!(split_err.code(), ArchiveErrorCode::ZipBombDetected);
@@ -787,7 +797,9 @@ fn error_messages_never_echo_host_paths() {
 fn security_hardening_ads_case_dup_limits_trailing_slash_and_gzip_header() {
     use vaeljs_std::archive::{HARD_MAX_COMPRESSION_RATIO, HARD_MAX_DEPTH, HARD_MAX_PATH_LEN};
 
-    // 1. Colon / ADS / device-stream paths blocked
+    // 1. ARCHIVE-19: `:` is a POSIX filename byte; only Windows rejects
+    // colon/ADS segments. Reserved device names stay rejected everywhere.
+    #[cfg(windows)]
     for bad in ["CON:stream", "notes.txt:hidden:$DATA", "dir/sub:ads"] {
         let err = pack_bytes(
             &[PackEntry::file(bad, b"x".to_vec())],
@@ -797,19 +809,42 @@ fn security_hardening_ads_case_dup_limits_trailing_slash_and_gzip_header() {
         .unwrap_err();
         assert_eq!(err.code(), ArchiveErrorCode::UnsafePath, "for {bad}");
     }
+    #[cfg(not(windows))]
+    {
+        let ok = pack_bytes(
+            &[PackEntry::file("logs/12:30.log", b"x".to_vec())],
+            ArchiveFormat::Tar,
+            None,
+        )
+        .unwrap();
+        assert!(!ok.is_empty());
+        for bad in ["CON", "NUL.txt", "aux .c", "CONIN$", "NUL .txt"] {
+            let err = pack_bytes(
+                &[PackEntry::file(bad, b"x".to_vec())],
+                ArchiveFormat::Tar,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), ArchiveErrorCode::UnsafePath, "for {bad}");
+        }
+    }
 
-    // 2. Case-folded duplicate rejection across pack & unpack
+    // 2. ARCHIVE-18: case-distinct entries are valid on case-sensitive
+    // targets; case-folded duplicates only collide on Windows/macOS.
     for fmt in [ArchiveFormat::Tar, ArchiveFormat::Zip] {
-        let dup_err = pack_bytes(
+        let packed = pack_bytes(
             &[
                 PackEntry::file("foo.txt", b"a".to_vec()),
                 PackEntry::file("FOO.TXT", b"b".to_vec()),
             ],
             fmt,
             None,
-        )
-        .unwrap_err();
-        assert_eq!(dup_err.code(), ArchiveErrorCode::DuplicateEntry);
+        );
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(packed.unwrap_err().code(), ArchiveErrorCode::DuplicateEntry);
+        } else {
+            assert!(packed.is_ok(), "case-distinct POSIX entries must pack");
+        }
     }
 
     // 3. Hard ArchiveLimits ceilings enforced
@@ -879,5 +914,6 @@ fn security_hardening_ads_case_dup_limits_trailing_slash_and_gzip_header() {
         &ArchiveLimits::default(),
     )
     .unwrap_err();
-    assert_eq!(gz_err.code(), ArchiveErrorCode::InvalidArchive);
+    // ARCHIVE-23: a gzip header over the 64 KiB cap is a limit, not a format error.
+    assert_eq!(gz_err.code(), ArchiveErrorCode::LimitExceeded);
 }

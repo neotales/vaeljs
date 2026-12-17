@@ -8,7 +8,8 @@
  * POSIX.1e ACLs (`user:<uid>` / `group:<gid>`) and `xattr` support.
  *
  * Available in both native `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`)
- * runtimes; not available on `wasm32` / `virtual-fs`. On Windows, principals
+ * runtimes; not available on `wasm32` / `virtual-fs`. Every operation is
+ * synchronous (`*Sync` only) and runs on the engine thread. On Windows, principals
  * must be passed strictly as locale-independent SID strings (parsed via
  * `ConvertStringSidToSidW`, e.g. `"S-1-5-18"`, `"S-1-5-32-544"`, or
  * `"S-1-5-21-..."`, matching `icacls *S-1-5-...` without `*` — account names

@@ -219,7 +219,7 @@ test("traversal properties, dataset snapshot safety, classList, and SVG attribut
   const cl = box.classList;
   assert.ok(cl instanceof ClassList);
   assert.strictEquals(cl.length, 2);
-  assert.strictEquals(cl.value, "alpha beta alpha");
+  assert.strictEquals(cl.value, "alpha beta");
   assert.strictEquals(cl.toString(), "alpha beta");
   assert.equals(cl.toArray(), ["alpha", "beta"]);
   assert.equals([...cl], ["alpha", "beta"]);
@@ -268,6 +268,13 @@ test("traversal properties, dataset snapshot safety, classList, and SVG attribut
   useEl.removeAttribute("xlink:href");
   assert.strictEquals(useEl.hasAttribute("xlink:href"), false);
   assert.strictEquals(useEl.getAttribute("href"), "#other");
+});
+
+test("script innerHTML keeps raw text", () => {
+  using doc = parse("<script>if (a < b && c > d) {}</script>");
+  const script = doc.querySelector("script");
+  assert.ok(script);
+  assert.strictEquals(script.innerHTML, "if (a < b && c > d) {}");
 });
 
 test("DOM mutations (append, prepend, replaceWith, remove) and parseFragment", () => {

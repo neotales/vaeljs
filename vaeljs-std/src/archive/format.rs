@@ -75,6 +75,12 @@ pub fn detect_format_from_bytes(bytes: &[u8]) -> Option<ArchiveFormat> {
     if bytes.len() >= 262 && &bytes[257..262] == b"ustar" {
         return Some(ArchiveFormat::Tar);
     }
+    // ARCHIVE-16: an empty TAR is just zero blocks (no `ustar` magic); treat
+    // an all-zero buffer of at least two blocks as TAR so
+    // `unpackBytesSync(packBytesSync([], {format:"tar"}))` round-trips.
+    if bytes.len() >= 1024 && bytes.iter().all(|&b| b == 0) {
+        return Some(ArchiveFormat::Tar);
+    }
     None
 }
 

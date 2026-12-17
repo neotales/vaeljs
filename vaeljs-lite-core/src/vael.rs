@@ -430,6 +430,9 @@ pub(super) struct VaelState {
     /// Intrinsic `RangeError` constructor captured at installation time.
     #[cfg(feature = "vael-template")]
     pub(super) range_error_ctor: Option<Persistent<Function<'static>>>,
+    /// Live compiled template and template-set handles for this context.
+    #[cfg(feature = "vael-template")]
+    pub(super) template_slots: std::rc::Rc<std::cell::Cell<usize>>,
     /// The frozen public `vael:test` object, when the feature is selected.
     #[cfg(feature = "vael-test")]
     pub(super) test: RefCell<Option<Persistent<Object<'static>>>>,
@@ -1328,6 +1331,8 @@ pub(super) fn install<'js>(
         type_error_ctor: Some(type_error_ctor),
         #[cfg(feature = "vael-template")]
         range_error_ctor: Some(range_error_ctor),
+        #[cfg(feature = "vael-template")]
+        template_slots: std::rc::Rc::new(std::cell::Cell::new(0)),
         #[cfg(feature = "vael-test")]
         test: RefCell::new(None),
         #[cfg(feature = "vael-test")]

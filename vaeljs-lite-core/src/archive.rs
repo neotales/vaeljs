@@ -23,7 +23,7 @@ use vaeljs_std::archive::{
     ArchiveLimits, CreateOptions, CreateResult, CreateSource, DEFAULT_MAX_FILE_BYTES,
     DEFAULT_MAX_TOTAL_BYTES, ExtractOptions, ExtractResult, HARD_MAX_ENTRIES, PackEntry,
     UnpackedEntry, create_file, detect_format_from_bytes, detect_format_from_path, extract_file,
-    list_file, pack_bytes, read_entry_file, unpack_bytes,
+    list_file, pack_bytes_with_limits, read_entry_file, unpack_bytes,
 };
 
 use crate::native::{
@@ -226,16 +226,6 @@ fn read_strict_string_bounded<'js>(
     }
 }
 
-fn read_uint8_copy<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -> Result<Vec<u8>> {
-    with_uint8_array_bytes(ctx, value, type_msg, |slice| {
-        let mut out = Vec::new();
-        out.try_reserve_exact(slice.len())
-            .map_err(|_| Exception::throw_range(ctx, "byte buffer exceeds allocation limit"))?;
-        out.extend_from_slice(slice);
-        Ok(out)
-    })
-}
-
 fn read_uint8_copy_bounded<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
@@ -347,8 +337,9 @@ fn validate_level_for_format(
     Ok(())
 }
 
-fn parse_limits_object<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<ArchiveLimits> {
+fn parse_limits_object<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<(ArchiveLimits, bool)> {
     let mut limits = ArchiveLimits::default();
+    let mut dup_explicit = false;
     parse_options(
         ctx,
         Some(val),
@@ -396,16 +387,21 @@ fn parse_limits_object<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<ArchiveL
                 }
                 Ok(())
             }
-            "allowDuplicateEntries" => opt_bool(
-                ctx,
-                field,
-                &mut limits.allow_duplicate_entries,
-                "options.limits.allowDuplicateEntries must be a boolean",
-            ),
+            "allowDuplicateEntries" => {
+                if !field.is_undefined() {
+                    dup_explicit = true;
+                }
+                opt_bool(
+                    ctx,
+                    field,
+                    &mut limits.allow_duplicate_entries,
+                    "options.limits.allowDuplicateEntries must be a boolean",
+                )
+            }
             _ => Err(Exception::throw_type(ctx, "unknown option key")),
         },
     )?;
-    Ok(limits)
+    Ok((limits, dup_explicit))
 }
 
 fn parse_format_value<'js>(
@@ -423,6 +419,8 @@ fn parse_unpack_options<'js>(
 ) -> Result<std::result::Result<(Option<ArchiveFormat>, ArchiveLimits), ArchiveError>> {
     let mut format_str: Option<String> = None;
     let mut limits = ArchiveLimits::default();
+    let mut allow_dup_override: Option<bool> = None;
+    let mut limits_dup_explicit = false;
     parse_options(
         ctx,
         value,
@@ -438,15 +436,39 @@ fn parse_unpack_options<'js>(
                 }
                 Ok(())
             }
+            "allowDuplicateEntries" => {
+                if !val.is_undefined() {
+                    let mut flag = false;
+                    opt_bool(
+                        ctx,
+                        val,
+                        &mut flag,
+                        "options.allowDuplicateEntries must be a boolean",
+                    )?;
+                    allow_dup_override = Some(flag);
+                }
+                Ok(())
+            }
             "limits" => {
                 if !val.is_undefined() {
-                    limits = parse_limits_object(ctx, val)?;
+                    let (parsed, explicit) = parse_limits_object(ctx, val)?;
+                    limits_dup_explicit = explicit;
+                    limits = parsed;
                 }
                 Ok(())
             }
             _ => Err(Exception::throw_type(ctx, "unknown option key")),
         },
     )?;
+    if let Some(flag) = allow_dup_override {
+        if limits_dup_explicit && limits.allow_duplicate_entries != flag {
+            return Err(Exception::throw_type(
+                ctx,
+                "specify allowDuplicateEntries either at the top level or in limits, not both with different values",
+            ));
+        }
+        limits.allow_duplicate_entries = flag;
+    }
     let format = match format_str {
         Some(raw) => match ArchiveFormat::parse(&raw) {
             Ok(f) => Some(f),
@@ -464,6 +486,7 @@ fn parse_extract_options<'js>(
     let mut opts = ExtractOptions::default();
     let mut format_str: Option<String> = None;
     let mut allow_dup_override: Option<bool> = None;
+    let mut limits_dup_explicit = false;
     parse_options(
         ctx,
         value,
@@ -507,7 +530,9 @@ fn parse_extract_options<'js>(
             }
             "limits" => {
                 if !val.is_undefined() {
-                    opts.limits = parse_limits_object(ctx, val)?;
+                    let (limits, explicit) = parse_limits_object(ctx, val)?;
+                    limits_dup_explicit = explicit;
+                    opts.limits = limits;
                 }
                 Ok(())
             }
@@ -515,6 +540,12 @@ fn parse_extract_options<'js>(
         },
     )?;
     if let Some(b) = allow_dup_override {
+        if limits_dup_explicit && opts.limits.allow_duplicate_entries != b {
+            return Err(Exception::throw_type(
+                ctx,
+                "specify allowDuplicateEntries either at the top level or in limits, not both with different values",
+            ));
+        }
         opts.limits.allow_duplicate_entries = b;
     }
     opts.format = match format_str {
@@ -765,6 +796,7 @@ fn host_pack_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ob
     }
     let mut format_val: Option<Value<'js>> = None;
     let mut level: Option<i32> = None;
+    let mut limits = ArchiveLimits::default();
     parse_options(
         &ctx,
         Some(opts_val),
@@ -788,6 +820,12 @@ fn host_pack_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ob
                 }
                 Ok(())
             }
+            "limits" => {
+                if !val.is_undefined() {
+                    limits = parse_limits_object(ctx, val)?.0;
+                }
+                Ok(())
+            }
             _ => Err(Exception::throw_type(ctx, "unknown option key")),
         },
     )?;
@@ -800,7 +838,7 @@ fn host_pack_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ob
     };
     validate_level_for_format(&ctx, format, level)?;
 
-    match pack_bytes(&entries, format, level) {
+    match pack_bytes_with_limits(&entries, format, level, &limits) {
         Ok(bytes) => {
             let ta = TypedArray::<u8>::new(ctx.clone(), bytes)?;
             ok_result(&ctx, ta)
@@ -816,9 +854,18 @@ fn host_unpack_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
             "unpackBytesSync takes one or two arguments",
         ));
     }
-    let bytes = read_uint8_copy(&ctx, &args.0[0], "bytes must be a Uint8Array")?;
     let (format, limits) = match parse_unpack_options(&ctx, args.0.get(1))? {
         Ok(v) => v,
+        Err(err) => return err_result(&ctx, &err),
+    };
+    // Encoded-input ceiling is independent of `maxTotalBytes`.
+    let bytes = match read_uint8_copy_bounded(
+        &ctx,
+        &args.0[0],
+        "bytes must be a Uint8Array",
+        256 * 1024 * 1024,
+    )? {
+        Ok(bytes) => bytes,
         Err(err) => return err_result(&ctx, &err),
     };
 
@@ -1203,7 +1250,7 @@ fn parse_create_args<'js>(
                 ),
                 "limits" => {
                     if !val.is_undefined() {
-                        opts.limits = parse_limits_object(ctx, val)?;
+                        opts.limits = parse_limits_object(ctx, val)?.0;
                     }
                     Ok(())
                 }

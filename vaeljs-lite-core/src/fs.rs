@@ -25,11 +25,18 @@ pub(super) struct FsState {
     table: Arc<FileResourceTable>,
     process: ProcessFsContext,
     cursors: Mutex<HashMap<usize, DirectoryCursor>>,
+    walks: Mutex<HashMap<usize, WalkCursor>>,
     next_cursor: AtomicUsize,
+    next_walk: AtomicUsize,
     admission: Mutex<Admission>,
 }
 struct DirectoryCursor {
     entries: VecDeque<DirEntry>,
+    _slot: FileReservation,
+}
+struct WalkCursor {
+    walk: NativeWalk,
+    pending_error: Option<FsError>,
     _slot: FileReservation,
 }
 impl FsState {
@@ -38,7 +45,9 @@ impl FsState {
             table: Arc::new(FileResourceTable::new()),
             process: ProcessFsContext::new(worker),
             cursors: Mutex::new(HashMap::new()),
+            walks: Mutex::new(HashMap::new()),
             next_cursor: AtomicUsize::new(1),
+            next_walk: AtomicUsize::new(1),
             admission: Mutex::new(Admission::default()),
         }
     }
@@ -48,6 +57,7 @@ impl FsState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.walks.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 impl Drop for FsState {
@@ -96,6 +106,7 @@ struct Budget {
     bytes: usize,
     buffered: bool,
     exclusive: bool,
+    charged: bool,
 }
 impl Budget {
     fn reserve(state: &Arc<FsState>, bytes: usize, whole_read: bool) -> NativeResult<Self> {
@@ -114,6 +125,7 @@ impl Budget {
             bytes,
             buffered,
             exclusive: false,
+            charged: true,
         })
     }
 
@@ -126,6 +138,9 @@ impl Budget {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let total = admission.staged.checked_add(bytes).ok_or_else(too_large)?;
+        if self.bytes.saturating_add(bytes) > STAGING_LIMIT {
+            return Err(too_large());
+        }
         if total > STAGING_LIMIT && !self.exclusive {
             if admission.buffer_jobs != 1 {
                 return Err(too_large());
@@ -140,6 +155,9 @@ impl Budget {
 }
 impl Drop for Budget {
     fn drop(&mut self) {
+        if !self.charged {
+            return;
+        }
         let mut admission = self
             .state
             .admission
@@ -203,6 +221,7 @@ struct Request {
     data: Vec<u8>,
     options: Options,
     len: u64,
+    position: f64,
     mode: u32,
     uid: Option<u32>,
     gid: Option<u32>,
@@ -226,6 +245,12 @@ struct Options {
     overwrite: bool,
     sync: bool,
     preserve_timestamps: bool,
+    follow_symlinks: bool,
+    canonicalize: bool,
+    include_files: bool,
+    include_dirs: bool,
+    include_symlinks: bool,
+    max_depth: usize,
     max_bytes: Option<u64>,
     mode: Option<u32>,
     kind: Option<SymlinkKind>,
@@ -255,6 +280,26 @@ fn snapshot<'js>(
             preserve_timestamps: opts
                 .get::<_, Option<bool>>("preserveTimestamps")?
                 .unwrap_or(false),
+            follow_symlinks: opts
+                .get::<_, Option<bool>>("followSymlinks")?
+                .unwrap_or(false),
+            canonicalize: opts.get::<_, Option<bool>>("canonicalize")?.unwrap_or(true),
+            include_files: opts.get::<_, Option<bool>>("includeFiles")?.unwrap_or(true),
+            include_dirs: opts.get::<_, Option<bool>>("includeDirs")?.unwrap_or(true),
+            include_symlinks: opts
+                .get::<_, Option<bool>>("includeSymlinks")?
+                .unwrap_or(true),
+            max_depth: opts
+                .get::<_, Option<f64>>("maxDepth")?
+                .map(|n| {
+                    if n.is_finite() && n >= 0.0 {
+                        n as usize
+                    } else {
+                        64
+                    }
+                })
+                .unwrap_or(64)
+                .min(64),
             max_bytes: opts.get::<_, Option<f64>>("maxBytes")?.map(|n| n as u64),
             mode: opts.get("mode")?,
             kind: match opts.get::<_, Option<String>>("type")?.as_deref() {
@@ -277,6 +322,7 @@ fn snapshot<'js>(
             .get::<_, Option<f64>>("length")?
             .or(obj.get("len")?)
             .unwrap_or(0.) as u64,
+        position: obj.get::<_, Option<f64>>("position")?.unwrap_or(0.),
         mode: obj.get::<_, Option<u32>>("mode")?.unwrap_or(0),
         uid: obj.get("uid")?,
         gid: obj.get("gid")?,
@@ -291,7 +337,15 @@ fn snapshot<'js>(
     let reserve =
         |bytes, whole_read| Budget::reserve(state, bytes, whole_read).map_err(|e| throw(ctx, e));
     let value: Value = obj.get("data")?;
-    let budget = if op == "read" {
+    let budget = if op == "walkClose" || op == "directoryClose" {
+        Budget {
+            state: state.clone(),
+            bytes: 0,
+            buffered: false,
+            exclusive: false,
+            charged: false,
+        }
+    } else if op == "read" || op == "readAt" {
         let len = usize::try_from(request.len).map_err(|_| throw(ctx, too_large()))?;
         reserve(len, false)?
     } else if !value.is_undefined() {
@@ -324,6 +378,7 @@ enum Output {
     Bytes(Vec<u8>),
     Info(FsFileInfo),
     Entries(Vec<DirEntry>),
+    Walk(Vec<WalkEntry>),
     Token(FileHandleId),
 }
 
@@ -340,8 +395,16 @@ fn read_staged(
         id,
     };
     let mut lease = state.table.acquire(id)?;
+    // FS-05: the open is non-blocking (Unix); now reject any non-regular
+    // target on the opened handle before reading.
+    let info = lease.stat()?;
+    if !info.is_file {
+        return Err(FsError::InvalidArgument {
+            reason: "target path must be a regular file",
+        });
+    }
     if let Some(limit) = max {
-        let size = lease.stat()?.size;
+        let size = info.size;
         if size > limit {
             return Err(FsError::TooLarge {
                 limit,
@@ -535,6 +598,69 @@ fn execute(
                 .remove(&r.cursor);
             Output::Void
         }
+        "walkOpen" => {
+            let slot = state.table.reserve()?;
+            let options = NativeWalkOptions {
+                max_depth: o.max_depth,
+                max_entries: 65_536,
+                follow_symlinks: o.follow_symlinks,
+                canonicalize: o.canonicalize,
+                include_files: o.include_files,
+                include_dirs: o.include_dirs,
+                include_symlinks: o.include_symlinks,
+            };
+            let walk = NativeWalk::new(p, options)?;
+            let cursor = state.next_walk.fetch_add(1, Ordering::Relaxed).max(1);
+            state
+                .walks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    cursor,
+                    WalkCursor {
+                        walk,
+                        pending_error: None,
+                        _slot: slot,
+                    },
+                );
+            Output::Number(cursor as f64)
+        }
+        "walkSkip" => {
+            let mut walks = state.walks.lock().unwrap_or_else(|e| e.into_inner());
+            let cursor = walks.get_mut(&r.cursor).ok_or(FsError::BadResource)?;
+            cursor.walk.skip_descendants();
+            Output::Void
+        }
+        "walkRead" => {
+            let mut walks = state.walks.lock().unwrap_or_else(|e| e.into_inner());
+            let cursor = walks.get_mut(&r.cursor).ok_or(FsError::BadResource)?;
+            if let Some(error) = cursor.pending_error.take() {
+                return Err(error);
+            }
+            let batch = cursor.walk.next_batch(r.limit.min(256));
+            let mut entries = Vec::new();
+            for item in batch {
+                match item {
+                    Ok(entry) => entries.push(entry),
+                    Err(error) => {
+                        if entries.is_empty() {
+                            return Err(error.cause);
+                        }
+                        cursor.pending_error = Some(error.cause);
+                        break;
+                    }
+                }
+            }
+            Output::Walk(entries)
+        }
+        "walkClose" => {
+            state
+                .walks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&r.cursor);
+            Output::Void
+        }
         "cwd" => Output::Text(cwd()?),
         "uid" => uid()
             .map(|n| Output::Number(n as f64))
@@ -606,6 +732,20 @@ fn execute(
     Ok(result)
 }
 
+fn safe_position(position: f64) -> NativeResult<u64> {
+    if !position.is_finite()
+        || position.fract() != 0.0
+        || position < 0.0
+        || position > 9_007_199_254_740_991.0
+    {
+        return Err(FsError::InvalidArgument {
+            reason: "position must be a non-negative safe integer",
+        });
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(position as u64)
+}
+
 fn resource(
     mut lease: FileLease,
     op: &str,
@@ -616,6 +756,11 @@ fn resource(
     check(cancel)?;
     Ok(match op {
         "read" => match lease.read(r.len as usize)? {
+            Some(b) => Output::Bytes(b),
+            None => Output::Null,
+        },
+        "seek" => Output::Number(lease.seek(safe_position(r.position)?)? as f64),
+        "readAt" => match lease.read_at(r.len as usize, safe_position(r.position)?)? {
             Some(b) => Output::Bytes(b),
             None => Output::Null,
         },
@@ -700,6 +845,19 @@ fn output<'js>(ctx: &Ctx<'js>, state: &FsState, value: Output) -> Result<Value<'
             let array = Array::new(ctx.clone())?;
             for (i, entry) in entries.into_iter().enumerate() {
                 let obj = crate::native::new_null_proto_object(ctx)?;
+                obj.set("name", entry.name)?;
+                obj.set("isFile", entry.is_file)?;
+                obj.set("isDirectory", entry.is_directory)?;
+                obj.set("isSymlink", entry.is_symlink)?;
+                array.set(i, obj)?;
+            }
+            Ok(array.into_value())
+        }
+        Output::Walk(entries) => {
+            let array = Array::new(ctx.clone())?;
+            for (i, entry) in entries.into_iter().enumerate() {
+                let obj = crate::native::new_null_proto_object(ctx)?;
+                obj.set("path", entry.path)?;
                 obj.set("name", entry.name)?;
                 obj.set("isFile", entry.is_file)?;
                 obj.set("isDirectory", entry.is_directory)?;
@@ -798,7 +956,15 @@ fn asynchronous<'js>(
     token: Option<Object<'js>>,
 ) -> Result<Value<'js>> {
     let state = state(&ctx)?;
-    let (request, budget) = snapshot(&ctx, &state, &op, request)?;
+    let (request, mut budget) = snapshot(&ctx, &state, &op, request)?;
+    // Close must not depend on a fallible worker admission. Drop the cursor
+    // against the handle table on this thread.
+    if op == "walkClose" || op == "directoryClose" {
+        return match execute(&state, &op, request, &AtomicBool::new(false), &mut budget) {
+            Ok(value) => output(&ctx, &budget.state, value),
+            Err(error) => Err(throw(&ctx, error)),
+        };
+    }
     let cancel = cancellation(&ctx, token)?;
     dispatch(&ctx, budget, cancel, move |cancel, budget| {
         execute(&state, &op, request, cancel, budget)

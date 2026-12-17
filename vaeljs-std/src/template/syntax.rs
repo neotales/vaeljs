@@ -9,9 +9,9 @@ use crate::template::html::{
     AUTO_ESCAPE_JS_ATTR_RAW_FN, AUTO_ESCAPE_JS_ATTR_RAW_UNQUOTED_FN, AUTO_ESCAPE_JS_ATTR_STR_FN,
     AUTO_ESCAPE_JS_ATTR_STR_UNQUOTED_FN, AUTO_ESCAPE_JS_ATTR_TPL_FN,
     AUTO_ESCAPE_JS_ATTR_TPL_UNQUOTED_FN, AUTO_ESCAPE_JS_RAW_FN, AUTO_ESCAPE_JS_STR_FN,
-    AUTO_ESCAPE_JS_TPL_FN, AUTO_ESCAPE_UNQUOTED_FN, AUTO_ESCAPE_URL_CONT_NO_COLON_FN,
-    AUTO_ESCAPE_URL_CONT_NO_COLON_UNQUOTED_FN, AUTO_ESCAPE_URL_START_FN,
-    AUTO_ESCAPE_URL_START_UNQUOTED_FN,
+    AUTO_ESCAPE_JS_TPL_FN, AUTO_ESCAPE_TEXT_FN, AUTO_ESCAPE_UNQUOTED_FN,
+    AUTO_ESCAPE_URL_CONT_NO_COLON_FN, AUTO_ESCAPE_URL_CONT_NO_COLON_UNQUOTED_FN,
+    AUTO_ESCAPE_URL_START_FN, AUTO_ESCAPE_URL_START_UNQUOTED_FN,
 };
 
 /// Result of decomposing a template source for [`crate::template::TemplateSet`] or
@@ -2149,7 +2149,9 @@ impl HtmlScanner {
     }
 
     fn allows_template_or_block_call(&self) -> bool {
-        matches!(self.state, HtmlState::Text | HtmlState::Rcdata { .. })
+        // RCDATA (`textarea`/`title`) is not HTML text. A callee compiled in
+        // HTML text would emit a raw close tag and break out of the element.
+        matches!(self.state, HtmlState::Text)
     }
 
     fn validate_action_in_context(
@@ -2535,19 +2537,30 @@ impl HtmlScanner {
                 if ch == '/' {
                     *is_end_tag = true;
                     *sub = TagSubState::EndTagOpen;
+                    ch.len_utf8()
                 } else if ch == '!' {
                     next_state = Some(HtmlState::BogusComment(BogusCommentPrefix::Bang));
+                    ch.len_utf8()
                 } else if ch == '?' {
                     next_state = Some(HtmlState::BogusComment(BogusCommentPrefix::Other));
+                    ch.len_utf8()
                 } else if ch == '>' {
                     next_state = Some(HtmlState::Text);
+                    ch.len_utf8()
                 } else if ch.is_ascii_alphabetic() {
                     push_ascii_lower_bounded(tag_name, ch, MAX_SCANNER_NAME_BYTES);
                     *sub = TagSubState::TagName;
+                    ch.len_utf8()
+                } else if ch == '<' {
+                    // HTML5 §13.2.5.6: an invalid first tag character emits the
+                    // already-consumed `<` and is reconsumed in the data state.
+                    // `<<textarea>` must reopen TagOpen, not swallow the second `<`.
+                    next_state = Some(HtmlState::Text);
+                    0
                 } else {
                     next_state = Some(HtmlState::Text);
+                    ch.len_utf8()
                 }
-                ch.len_utf8()
             }
             TagSubState::EndTagOpen => {
                 if ch == '>' {
@@ -2600,9 +2613,10 @@ impl HtmlScanner {
 
     fn escape_fn_for_action(&mut self) -> Result<&'static str, TemplateError> {
         match &mut self.state {
-            HtmlState::Text | HtmlState::Rcdata { .. } | HtmlState::RawText { .. } => {
-                Ok(AUTO_ESCAPE_FN)
-            }
+            HtmlState::Text => Ok(AUTO_ESCAPE_FN),
+            // `safeHtml` is raw only in HTML text. RCDATA and other raw-text
+            // elements must still escape.
+            HtmlState::Rcdata { .. } | HtmlState::RawText { .. } => Ok(AUTO_ESCAPE_TEXT_FN),
             HtmlState::Comment(CommentSubState::Body) | HtmlState::BogusComment(_) => {
                 Ok(AUTO_ESCAPE_COMMENT_FN)
             }
@@ -2824,7 +2838,8 @@ fn escape_fn_for_url_attr(
         UrlPrefixState::Safe => Ok(if unquoted {
             AUTO_ESCAPE_UNQUOTED_FN
         } else {
-            AUTO_ESCAPE_FN
+            // A static safe prefix does not make a later interpolation HTML.
+            AUTO_ESCAPE_TEXT_FN
         }),
         UrlPrefixState::Initial(_) => {
             *url = UrlPrefixState::DynamicNoColon;
@@ -2893,7 +2908,7 @@ fn escape_fn_for_tag(
                 AttrKind::Normal => Ok(if unquoted {
                     AUTO_ESCAPE_UNQUOTED_FN
                 } else {
-                    AUTO_ESCAPE_FN
+                    AUTO_ESCAPE_TEXT_FN
                 }),
                 AttrKind::Style => Ok(if unquoted {
                     AUTO_ESCAPE_CSS_UNQUOTED_FN

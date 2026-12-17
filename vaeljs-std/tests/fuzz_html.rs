@@ -107,6 +107,7 @@ fn fuzz_html_parser_and_mutation_budgets_no_panic() {
             ParseOptions {
                 base_url: None,
                 max_bytes: Some(128),
+                ..ParseOptions::default()
             },
         )
         .expect("parse");
@@ -130,6 +131,7 @@ fn fuzz_html_parser_and_mutation_budgets_no_panic() {
     let opts = ParseOptions {
         base_url: Some("https://example.com/root/index.html".to_owned()),
         max_bytes: Some(8192),
+        ..ParseOptions::default()
     };
     let mut rng = SplitMix64::new(0x4854_4d4c_5f30_3501);
     for i in 0..2_500 {

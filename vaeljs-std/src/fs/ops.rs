@@ -216,7 +216,14 @@ pub(crate) fn open_with_creation_gate(
     }
     let mut existing = open.clone();
     existing.create(false).create_new(false);
+    // A creation race must not spin forever if the name keeps appearing.
+    const MAX_CREATE_RACE_RETRIES: u32 = 16;
+    let mut retries = 0u32;
     loop {
+        if retries >= MAX_CREATE_RACE_RETRIES {
+            return Err(io::Error::other("file creation raced more than 16 times"));
+        }
+        retries += 1;
         match existing.open(path) {
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {}
             result => return result,
@@ -233,7 +240,6 @@ pub(crate) fn open_with_creation_gate(
                 if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
                     #[cfg(unix)]
                     {
-                        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
                         use std::os::unix::fs::OpenOptionsExt;
                         let result = {
                             let _gate = super::creation_gate();
@@ -242,12 +248,10 @@ pub(crate) fn open_with_creation_gate(
                         match result {
                             Err(err) if err.raw_os_error() == Some(libc::ENXIO) => continue,
                             Err(err) => return Err(err),
-                            Ok(file) => {
-                                let mut flags = fcntl_getfl(&file)?;
-                                flags.remove(OFlags::NONBLOCK);
-                                fcntl_setfl(&file, flags)?;
-                                return Ok(file);
-                            }
+                            // Keep O_NONBLOCK until the caller’s regular-file
+                            // fstat gate clears it. Clearing it here would let
+                            // a FIFO block before that check.
+                            Ok(file) => return Ok(file),
                         }
                     }
                     #[cfg(not(unix))]
@@ -307,6 +311,316 @@ pub(crate) fn pin_windows_entry(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// One child classified from the parent handle's `FILE_FULL_DIR_INFO`.
+#[cfg(windows)]
+pub(crate) struct NoFollowChild {
+    /// Entry name, excluding `.` and `..`.
+    pub name: String,
+    /// `FILE_ATTRIBUTE_DIRECTORY` set and the entry is not a reparse point.
+    pub is_dir: bool,
+    /// Neither a directory nor a reparse point.
+    pub is_file: bool,
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` set (symlink, junction, or mount point).
+    pub is_reparse: bool,
+}
+
+/// Names and attributes read from one no-follow directory handle, plus that
+/// handle's canonical NT path.
+#[cfg(windows)]
+pub(crate) struct NoFollowListing {
+    /// Children classified from `FILE_FULL_DIR_INFO.FileAttributes`.
+    pub children: Vec<NoFollowChild>,
+    /// `GetFinalPathNameByHandleW` result (`FILE_NAME_NORMALIZED | VOLUME_NAME_NT`).
+    pub nt_final_path: String,
+}
+
+/// UTF-16 code units, including the NUL, accepted from `GetFinalPathNameByHandleW`.
+#[cfg(windows)]
+const MAX_NT_FINAL_PATH_CHARS: u32 = 32 * 1024;
+
+/// Canonical NT path of an open handle.
+///
+/// The buffer grows until the call succeeds or [`MAX_NT_FINAL_PATH_CHARS`] is
+/// exceeded. A zero return is an OS failure, not an empty path.
+///
+/// # Errors
+///
+/// Returns [`FsError::TooLarge`] when the required buffer exceeds the cap,
+/// [`FsError::InvalidUtf8`] when the path is not Unicode, and [`FsError::Io`]
+/// when the Win32 call fails.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn nt_final_path(file: &File) -> Result<String, FsError> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
+    };
+    let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
+    let mut cap = 512u32;
+    loop {
+        if cap == 0 || cap > MAX_NT_FINAL_PATH_CHARS {
+            return Err(FsError::TooLarge {
+                limit: u64::from(MAX_NT_FINAL_PATH_CHARS),
+                actual: None,
+            });
+        }
+        let mut buf = vec![0u16; cap as usize];
+        // SAFETY: `file` is an open handle. `buf` is writable for `cap` code
+        // units. The call does not retain the pointer. `flags` requests a
+        // normalized NT path and does not follow the opened reparse point
+        // because the handle was opened with `FILE_FLAG_OPEN_REPARSE_POINT`.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle().cast(), buf.as_mut_ptr(), cap, flags)
+        };
+        if n == 0 {
+            return Err(map_io_error(io::Error::last_os_error()));
+        }
+        if n >= cap {
+            let next = n;
+            if next <= cap || next > MAX_NT_FINAL_PATH_CHARS {
+                return Err(FsError::TooLarge {
+                    limit: u64::from(MAX_NT_FINAL_PATH_CHARS),
+                    actual: Some(u64::from(n)),
+                });
+            }
+            cap = next;
+            continue;
+        }
+        let wide = &buf[..n as usize];
+        return String::from_utf16(wide).map_err(|_| FsError::InvalidUtf8 {
+            reason: "NT final path is not Unicode",
+        });
+    }
+}
+
+/// True when `child_nt` is exactly `parent_nt\child_name`.
+///
+/// Comparison is case-sensitive. `parent_nt` comes from
+/// `GetFinalPathNameByHandleW` and `child_name` from `FILE_FULL_DIR_INFO` on
+/// that same parent handle, so both already carry the filesystem's casing.
+/// Exact equality holds on case-insensitive and case-sensitive NTFS and does
+/// not accept a distinct case-sensitive sibling. A trailing backslash on a
+/// volume root is stripped before the separator is added, so
+/// `\Device\HarddiskVolume2\` and `\Device\HarddiskVolume2` both parent
+/// `child` as `\Device\HarddiskVolume2\child`.
+#[cfg(windows)]
+fn nt_child_matches(parent_nt: &str, child_name: &str, child_nt: &str) -> bool {
+    let parent = parent_nt.trim_end_matches('\\');
+    let actual = child_nt.trim_end_matches('\\');
+    if child_name.is_empty() || child_name.contains('\\') || child_name.contains('/') {
+        return false;
+    }
+    let mut expected = String::with_capacity(
+        parent
+            .len()
+            .saturating_add(child_name.len())
+            .saturating_add(1),
+    );
+    expected.push_str(parent);
+    expected.push('\\');
+    expected.push_str(child_name);
+    actual == expected
+}
+
+/// Enumerates `path` from a no-follow directory handle.
+///
+/// The directory is opened with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`
+/// and rejected unless the opened handle is a real directory. When
+/// `parent_nt_path` is set, the handle's NT final path must equal
+/// `{parent_nt_path}\{child_name}` before any entry is read, so a junction
+/// swapped onto an ancestor cannot redirect the walk. Child kind comes from
+/// `FILE_FULL_DIR_INFO.FileAttributes` on that handle, not from a later
+/// path-based `symlink_metadata`.
+///
+/// # Errors
+///
+/// Returns [`FsError::InvalidPath`] when the opened handle is not a directory,
+/// is a reparse point, or its NT path does not match the parent chain,
+/// [`FsError::InvalidUtf8`] for a name that is not Unicode, [`FsError::TooLarge`]
+/// when `cap`, `max_bytes`, or the NT path cap is exceeded, and [`FsError::Io`]
+/// for any other Win32 failure.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn readdir_nofollow_handle(
+    path: &Path,
+    parent_nt_path: Option<&str>,
+    child_name: Option<&str>,
+    cap: usize,
+    max_bytes: usize,
+) -> Result<NoFollowListing, FsError> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FileFullDirectoryInfo,
+        GetFileInformationByHandleEx,
+    };
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(map_io_error)?;
+    let meta = file.metadata().map_err(map_io_error)?;
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return Err(FsError::InvalidPath {
+            reason: "refusing to enumerate a non-directory or reparse point",
+            source: None,
+        });
+    }
+    let nt_final_path = nt_final_path(&file)?;
+    match (parent_nt_path, child_name) {
+        (None, None) => {}
+        (Some(parent), Some(name)) if nt_child_matches(parent, name, &nt_final_path) => {}
+        _ => {
+            return Err(FsError::InvalidPath {
+                reason: "directory final path escaped its parent",
+                source: None,
+            });
+        }
+    }
+
+    // 8-byte aligned 64 KiB buffer. `FILE_FULL_DIR_INFO` records are 8-aligned.
+    let mut buf = [0u64; 8192];
+    let buf_bytes = std::mem::size_of_val(&buf);
+    let mut children = Vec::new();
+    let mut used = 0usize;
+    let too_large = |limit: usize| FsError::TooLarge {
+        limit: limit as u64,
+        actual: None,
+    };
+    loop {
+        // SAFETY: `file` is an open directory handle. `buf` is writable, aligned,
+        // and its byte length is passed as the Win32 buffer size. The call does
+        // not retain the pointer.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle().cast(),
+                FileFullDirectoryInfo,
+                buf.as_mut_ptr().cast(),
+                buf_bytes as u32,
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                break;
+            }
+            return Err(map_io_error(err));
+        }
+        let mut offset = 0usize;
+        loop {
+            let name_field = core::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+            let header_end = offset.checked_add(name_field).ok_or_else(|| {
+                map_io_error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "directory record truncated",
+                ))
+            })?;
+            // `read_unaligned` copies the one-unit `FileName` placeholder too.
+            let header_bytes = offset
+                .checked_add(std::mem::size_of::<FILE_FULL_DIR_INFO>())
+                .ok_or_else(|| {
+                    map_io_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "directory record truncated",
+                    ))
+                })?;
+            if header_end > buf_bytes || header_bytes > buf_bytes {
+                return Err(map_io_error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "directory record truncated",
+                )));
+            }
+            // SAFETY: `header_bytes` is inside `buf`, and `offset` addresses the
+            // start of a `FILE_FULL_DIR_INFO` written by the call above.
+            // `read_unaligned` copies the fixed header without requiring the
+            // record's alignment.
+            let header = unsafe {
+                std::ptr::read_unaligned(
+                    buf.as_ptr()
+                        .cast::<u8>()
+                        .add(offset)
+                        .cast::<FILE_FULL_DIR_INFO>(),
+                )
+            };
+            let name_len = header.FileNameLength as usize;
+            let name_end =
+                header_end
+                    .checked_add(name_len)
+                    .ok_or_else(|| FsError::InvalidUtf8 {
+                        reason: "entry name is not UTF-8",
+                    })?;
+            if name_len % 2 != 0 || name_end > buf_bytes {
+                return Err(FsError::InvalidUtf8 {
+                    reason: "entry name is not UTF-8",
+                });
+            }
+            let mut wide = vec![0u16; name_len / 2];
+            // SAFETY: `name_end` is inside `buf` and `name_len` is a multiple of 2.
+            // The copy does not interpret the bytes as aligned `u16` in place.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    buf.as_ptr().cast::<u8>().add(header_end),
+                    wide.as_mut_ptr().cast(),
+                    name_len,
+                );
+            }
+            let os_name = std::ffi::OsString::from_wide(&wide);
+            let name = match (os_name.into_string(), String::from_utf16(&wide)) {
+                (Ok(name), Ok(utf16)) if name == utf16 => name,
+                _ => {
+                    return Err(FsError::InvalidUtf8 {
+                        reason: "entry name is not UTF-8",
+                    });
+                }
+            };
+            if name == "." || name == ".." || name.is_empty() {
+                // Directory cursors are not entries.
+            } else if children.len() >= cap {
+                return Err(too_large(cap));
+            } else {
+                let next = used.saturating_add(name.len());
+                if next > max_bytes {
+                    return Err(too_large(max_bytes));
+                }
+                used = next;
+                children.try_reserve(1).map_err(|_| too_large(cap))?;
+                let is_reparse = (header.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                let is_dir = (header.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && !is_reparse;
+                let is_file =
+                    !is_reparse && (header.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+                children.push(NoFollowChild {
+                    name,
+                    is_dir,
+                    is_file,
+                    is_reparse,
+                });
+            }
+            if header.NextEntryOffset == 0 {
+                break;
+            }
+            let next = offset
+                .checked_add(header.NextEntryOffset as usize)
+                .filter(|next| *next > offset && *next < buf_bytes)
+                .ok_or_else(|| {
+                    map_io_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "directory record truncated",
+                    ))
+                })?;
+            offset = next;
+        }
+    }
+    children.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(NoFollowListing {
+        children,
+        nt_final_path,
+    })
+}
+
 #[cfg(unix)]
 pub(crate) mod pinned {
     use super::*;
@@ -352,11 +666,22 @@ pub(crate) mod pinned {
     }
 
     pub(crate) fn sorted_names(dir: &File, cap: usize) -> Result<Vec<String>, FsError> {
+        sorted_names_budget(dir, cap, None)
+    }
+
+    /// Like [`sorted_names`], charging each name's bytes before it is retained
+    /// or sorted when `max_bytes` is set.
+    pub(crate) fn sorted_names_budget(
+        dir: &File,
+        cap: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<String>, FsError> {
         let too_large = || FsError::TooLarge {
             limit: cap as u64,
             actual: None,
         };
         let mut names = Vec::new();
+        let mut used = 0usize;
         for item in Dir::read_from(dir).map_err(fs_error)? {
             let item = item.map_err(fs_error)?;
             let name = item.file_name();
@@ -369,6 +694,16 @@ pub(crate) mod pinned {
             let name = name.to_str().map_err(|_| FsError::InvalidUtf8 {
                 reason: "entry name is not UTF-8",
             })?;
+            if let Some(limit) = max_bytes {
+                let next = used.saturating_add(name.len());
+                if next > limit {
+                    return Err(FsError::TooLarge {
+                        limit: limit as u64,
+                        actual: None,
+                    });
+                }
+                used = next;
+            }
             names.try_reserve(1).map_err(|_| too_large())?;
             names.push(name.to_owned());
         }
@@ -432,7 +767,7 @@ fn remove_symlink_entry(path: &Path, file_type: &fs::FileType) -> io::Result<()>
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn windows_file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+fn windows_by_handle_parts(file: &File) -> io::Result<(u32, u32, u32)> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -454,10 +789,48 @@ fn windows_file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
     ))
 }
 
+/// Volume serial and file index for an open handle.
+///
+/// Uses stable Win32 `GetFileInformationByHandle` (`BY_HANDLE_FILE_INFORMATION`),
+/// not nightly `MetadataExt::volume_serial_number`. The first value is
+/// `dwVolumeSerialNumber` widened to `u64`. The second is
+/// `(nFileIndexHigh << 32) | nFileIndexLow`, which may be zero when the
+/// filesystem does not supply an index. `None` when the query fails.
+#[cfg(windows)]
+pub(crate) fn windows_file_identity(file: &File) -> Option<(u64, u64)> {
+    let (vol, high, low) = windows_by_handle_parts(file).ok()?;
+    Some((u64::from(vol), (u64::from(high) << 32) | u64::from(low)))
+}
+
+/// Volume serial for `path`, or `None` if the handle cannot be queried.
+///
+/// Opens with `FILE_READ_ATTRIBUTES` and `FILE_FLAG_BACKUP_SEMANTICS` so
+/// directories succeed. When `follow_symlinks` is false, also sets
+/// `FILE_FLAG_OPEN_REPARSE_POINT` and reports the terminal link's volume
+/// rather than the target's.
+#[cfg(windows)]
+pub(crate) fn windows_volume_serial(path: &Path, follow_symlinks: bool) -> Option<u64> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow_symlinks {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(flags)
+        .open(path)
+        .ok()?;
+    windows_file_identity(&file).map(|(dev, _ino)| dev)
+}
+
 #[cfg(windows)]
 fn windows_same_file_handles(a: &File, b: &File) -> io::Result<bool> {
-    let (vol_a, high_a, low_a) = windows_file_identity(a)?;
-    let (vol_b, high_b, low_b) = windows_file_identity(b)?;
+    let (vol_a, high_a, low_a) = windows_by_handle_parts(a)?;
+    let (vol_b, high_b, low_b) = windows_by_handle_parts(b)?;
     if (high_a | low_a) == 0 || (high_b | low_b) == 0 {
         return Ok(false);
     }
@@ -734,11 +1107,28 @@ pub fn read_file(path: impl AsRef<Path>, options: ReadOptions) -> Result<Vec<u8>
     let path = path.as_ref();
     validate_path(path)?;
 
-    let file = File::open(path).map_err(|err| map_open_file_error(path, err))?;
+    // FS-05: open non-blockingly (Unix) and require a regular file on the
+    // opened handle before reading. A FIFO must not block `open`, and a
+    // device such as `/dev/zero` must not be read without bound.
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|err| map_open_file_error(path, err))?;
     let meta = file.metadata().map_err(map_io_error)?;
     if meta.is_dir() {
         return Err(FsError::IsADirectory {
             source: io::Error::from(io::ErrorKind::IsADirectory),
+        });
+    }
+    if !meta.is_file() {
+        return Err(FsError::InvalidArgument {
+            reason: "target path must be a regular file",
         });
     }
 
@@ -939,23 +1329,26 @@ pub fn write_file_with_creation_mode(
         .write(true)
         .create(options.create)
         .create_new(options.create_new)
-        .append(options.append)
-        .truncate(!options.append && !options.create_new);
+        .append(options.append);
+    // Truncate only after the opened fd is known to be a regular file.
+    #[cfg(not(unix))]
+    {
+        open_opts.truncate(!options.append && !options.create_new);
+    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         open_opts.mode(mode & 0o7777);
+        open_opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     #[cfg(not(unix))]
     let _ = mode;
 
-    let mut file = {
-        let _gate = super::creation_gate();
-        open_opts
-            .open(path)
-            .map_err(|err| map_open_file_error(path, err))?
-    };
+    let mut file = open_with_creation_gate(&open_opts, path, options.create, options.create_new)
+        .map_err(|err| map_open_file_error(path, err))?;
+    #[cfg(unix)]
+    require_regular_then_prepare(&file, !options.append && !options.create_new)?;
     file.write_all(bytes.as_ref()).map_err(map_io_error)?;
     Ok(())
 }
@@ -1091,11 +1484,11 @@ pub fn write_file_atomic(
         super::parity::publish_exclusive(guard.path(), path)?;
     }
 
+    // FS-10: propagate the directory flush error when `sync: true`.
     #[cfg(unix)]
-    if options.sync
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if options.sync {
+        let dir = File::open(parent).map_err(map_io_error)?;
+        dir.sync_all().map_err(map_io_error)?;
     }
 
     Ok(())
@@ -1703,6 +2096,24 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), FsErro
     fs::rename(from, to).map_err(map_io_error)
 }
 
+/// Permissions for a copy destination: the source's `0o777` bits only.
+///
+/// FS-01: setuid/setgid/sticky bits are never propagated to the copy, matching
+/// `cp(1)` without `-p` and this crate's archive extractor. The full
+/// `Permissions` object carries `S_ISUID`/`S_ISGID` on Unix, so it must be
+/// masked before `set_permissions`.
+#[cfg(unix)]
+fn stripped_copy_permissions(meta: &fs::Metadata) -> fs::Permissions {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::Permissions::from_mode(meta.permissions().mode() & 0o777)
+}
+
+/// Non-Unix copy permissions (no special bits exist in `Permissions` there).
+#[cfg(not(unix))]
+fn stripped_copy_permissions(meta: &fs::Metadata) -> fs::Permissions {
+    meta.permissions()
+}
+
 /// Copies a regular file from `from` to `to` according to `options`.
 ///
 /// Fails with [`crate::fs::FsErrorCode::IsADirectory`] if `from` resolves to a
@@ -1752,7 +2163,18 @@ pub fn copy_file(
     validate_path(from)?;
     validate_path(to)?;
 
-    let mut src = File::open(from).map_err(|err| map_open_file_error(from, err))?;
+    // FS-05: non-blocking open so a FIFO source is rejected by the
+    // regular-file check below instead of blocking in `open(2)`.
+    let mut src_opts = OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        src_opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let mut src = src_opts
+        .open(from)
+        .map_err(|err| map_open_file_error(from, err))?;
     let src_meta = src.metadata().map_err(map_io_error)?;
     if src_meta.is_dir() {
         return Err(FsError::IsADirectory {
@@ -1794,7 +2216,7 @@ pub fn copy_file(
         {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             dst_opts.mode((src_meta.mode() & 0o777) | 0o200);
-            dst_opts.custom_flags(unix_o_nofollow());
+            dst_opts.custom_flags(unix_o_nofollow() | libc::O_NONBLOCK | libc::O_CLOEXEC);
         }
         #[cfg(windows)]
         {
@@ -1845,7 +2267,7 @@ pub fn copy_file(
         };
         dst.set_len(0).map_err(map_io_error)?;
         io::copy(&mut src, &mut dst).map_err(map_io_error)?;
-        if let Err(err) = dst.set_permissions(src_meta.permissions())
+        if let Err(err) = dst.set_permissions(stripped_copy_permissions(&src_meta))
             && err.kind() != io::ErrorKind::Unsupported
         {
             return Err(map_io_error(err));
@@ -1874,7 +2296,7 @@ pub fn copy_file(
     {
         let mut dst = dst;
         io::copy(&mut src, &mut dst).map_err(map_io_error)?;
-        if let Err(err) = dst.set_permissions(src_meta.permissions())
+        if let Err(err) = dst.set_permissions(stripped_copy_permissions(&src_meta))
             && err.kind() != io::ErrorKind::Unsupported
         {
             return Err(map_io_error(err));
@@ -2060,6 +2482,11 @@ pub fn truncate(path: impl AsRef<Path>, len: u64) -> Result<(), FsError> {
 
     let mut opts = OpenOptions::new();
     opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -2069,12 +2496,35 @@ pub fn truncate(path: impl AsRef<Path>, len: u64) -> Result<(), FsError> {
     let file = opts
         .open(path)
         .map_err(|err| map_open_file_error(path, err))?;
-    if file.metadata().map_err(map_io_error)?.is_dir() {
+    require_regular_then_prepare(&file, false)?;
+    file.set_len(len).map_err(map_io_error)
+}
+
+/// Reject non-regular files on the opened fd, then optionally truncate and
+/// clear `O_NONBLOCK` so later I/O is not stuck in nonblocking mode.
+pub(crate) fn require_regular_then_prepare(file: &File, truncate: bool) -> Result<(), FsError> {
+    let meta = file.metadata().map_err(map_io_error)?;
+    if meta.is_dir() {
         return Err(FsError::IsADirectory {
             source: io::Error::from(io::ErrorKind::IsADirectory),
         });
     }
-    file.set_len(len).map_err(map_io_error)
+    if !meta.is_file() {
+        return Err(FsError::InvalidArgument {
+            reason: "target path must be a regular file",
+        });
+    }
+    if truncate {
+        file.set_len(0).map_err(map_io_error)?;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        let mut flags = fcntl_getfl(file).map_err(|err| map_io_error(err.into()))?;
+        flags.remove(OFlags::NONBLOCK);
+        fcntl_setfl(file, flags).map_err(|err| map_io_error(err.into()))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_path_for_descendant_check(path: &Path) -> Result<PathBuf, FsError> {

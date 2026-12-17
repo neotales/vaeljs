@@ -16,7 +16,7 @@ categories = ["cryptography", "filesystem", "template-engine", "network-programm
 [features]
 default = []
 # Hardened synchronous archive core (`tar`, `tar.gz`, `tar.zst`, `zip`) for `vael:archive`.
-archive = ["dep:flate2", "dep:getrandom", "dep:libc", "dep:thiserror", "dep:zstd"]
+archive = ["dep:flate2", "dep:getrandom", "dep:libc", "dep:thiserror", "dep:windows-sys", "dep:zstd"]
 # Synchronous cryptographic core for `vael:crypto`.
 crypto = [
     "dep:aes",

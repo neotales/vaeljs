@@ -1,6 +1,7 @@
 //! Multi-template composition (`TemplateSet`) supporting layouts and partials.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use crate::template::syntax::{
     DecomposedTemplate, TemplatePart, decompose_template, format_go_string, rewrite_html_escape,
@@ -10,6 +11,8 @@ use crate::template::{TemplateError, TemplateOptions};
 
 /// Maximum number of distinct named templates allowed in a single [`TemplateSet`].
 pub const MAX_SET_TEMPLATES: usize = 256;
+
+type CompiledCache = BTreeMap<String, (usize, Arc<neotales_gotmpl::Template>)>;
 
 /// A named collection of templates supporting Go `{{define}}`, `{{template}}`,
 /// and `{{block}}` layouts and partials.
@@ -39,12 +42,29 @@ pub const MAX_SET_TEMPLATES: usize = 256;
 /// );
 /// # Ok::<(), vaeljs_std::template::TemplateError>(())
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TemplateSet {
     options: TemplateOptions,
     entries: BTreeMap<String, DecomposedTemplate>,
     source_lens: BTreeMap<String, usize>,
     total_source_bytes: usize,
+    /// TMPL-05: memoized composed/`FuncMap`-built templates per entry name,
+    /// invalidated by every `add`. Avoids a full re-parse per render.
+    /// The `usize` is the composed source weight charged against the set cap.
+    cache: Arc<Mutex<CompiledCache>>,
+}
+
+impl Clone for TemplateSet {
+    fn clone(&self) -> Self {
+        Self {
+            options: self.options.clone(),
+            entries: self.entries.clone(),
+            source_lens: self.source_lens.clone(),
+            total_source_bytes: self.total_source_bytes,
+            // Diverged clones must not share a mutable compiled-template cache.
+            cache: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
 }
 
 impl Default for TemplateSet {
@@ -62,6 +82,7 @@ impl TemplateSet {
             entries: BTreeMap::new(),
             source_lens: BTreeMap::new(),
             total_source_bytes: 0,
+            cache: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -95,27 +116,28 @@ impl TemplateSet {
                 "template set exceeds maximum of {MAX_SET_TEMPLATES} templates"
             )));
         }
-        if source.len() > self.options.max_source_length {
+        if source.len() > self.options.effective_max_source_length() {
             return Err(TemplateError::LimitExceeded(format!(
                 "template source length {} exceeds limit {}",
                 source.len(),
-                self.options.max_source_length
+                self.options.effective_max_source_length()
             )));
         }
         let old_len = self.source_lens.get(name).copied().unwrap_or(0);
+        let charged = source.len().saturating_add(name.len());
         let next_total = self
             .total_source_bytes
             .checked_sub(old_len)
-            .and_then(|v| v.checked_add(source.len()))
+            .and_then(|v| v.checked_add(charged))
             .ok_or_else(|| {
                 TemplateError::LimitExceeded(
                     "template set cumulative source length overflow".to_owned(),
                 )
             })?;
-        if next_total > self.options.max_source_length {
+        if next_total > self.options.effective_max_source_length() {
             return Err(TemplateError::LimitExceeded(format!(
                 "template set cumulative source length {next_total} exceeds limit {}",
-                self.options.max_source_length
+                self.options.effective_max_source_length()
             )));
         }
 
@@ -124,9 +146,19 @@ impl TemplateSet {
             source,
             self.options.effective_max_nesting_depth(),
         )?;
-        let parse_opts = self
-            .options
-            .to_parse_options(standalone.len().max(self.options.max_source_length));
+        // TMPL-14: account for lowering expansion explicitly.
+        let parse_bound = crate::template::rewritten_source_limit(
+            self.options.effective_max_source_length(),
+            source,
+        );
+        if standalone.len() > parse_bound {
+            return Err(TemplateError::LimitExceeded(format!(
+                "lowered template source length {} exceeds limit {}",
+                standalone.len(),
+                parse_bound
+            )));
+        }
+        let parse_opts = self.options.to_parse_options(parse_bound);
         neotales_gotmpl::Template::parse_with_options(&standalone, parse_opts)?;
 
         let decomposed =
@@ -141,8 +173,11 @@ impl TemplateSet {
             }
         }
         self.total_source_bytes = next_total;
-        self.source_lens.insert(name.to_owned(), source.len());
+        self.source_lens.insert(name.to_owned(), charged);
         self.entries.insert(name.to_owned(), decomposed);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
         Ok(self)
     }
 
@@ -172,23 +207,59 @@ impl TemplateSet {
             .ok_or_else(|| TemplateError::TemplateNotFound(name.to_owned()))?;
         let typed_data = json_object_to_map(data)?;
 
-        let root_body = entry
-            .defines
-            .get(name)
-            .map_or(entry.main_body.as_str(), |part| part.body.as_str());
-        let resolved_defs = self.resolve_definitions(name, entry, root_body)?;
-        let combined = self.compose_combined_source(root_body, &resolved_defs)?;
-
-        let parse_opts = if self.options.html_escape {
-            self.options
-                .to_parse_options(combined.len().max(self.options.max_source_length))
+        // TMPL-05: reuse the memoized composed template when present.
+        let cached = self
+            .cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(name).map(|(_, compiled)| compiled.clone()));
+        let compiled = if let Some(compiled) = cached {
+            compiled
         } else {
-            self.options
-                .to_parse_options(self.options.max_source_length)
+            let root_body = entry
+                .defines
+                .get(name)
+                .map_or(entry.main_body.as_str(), |part| part.body.as_str());
+            let resolved_defs = self.resolve_definitions(name, entry, root_body)?;
+            let combined = self.compose_combined_source(root_body, &resolved_defs)?;
+
+            // TMPL-14: bound the rewritten composed source explicitly.
+            let parse_bound = self.compose_allowance(root_body, &resolved_defs);
+            if combined.len() > parse_bound {
+                return Err(TemplateError::LimitExceeded(format!(
+                    "rewritten composed template source length {} exceeds limit {} after HTML escape rewriting",
+                    combined.len(),
+                    parse_bound
+                )));
+            }
+            let parse_opts = self.options.to_parse_options(parse_bound);
+            let functions = build_func_map(&self.options);
+            let compiled = Arc::new(
+                neotales_gotmpl::Template::parse_with_options(&combined, parse_opts)?
+                    .with_funcs(functions),
+            );
+            if let Ok(mut cache) = self.cache.lock() {
+                let cap = self.options.effective_max_source_length();
+                let weight = combined.len();
+                if weight <= cap {
+                    loop {
+                        let retained = cache
+                            .values()
+                            .fold(0usize, |sum, (bytes, _)| sum.saturating_add(*bytes));
+                        if retained.saturating_add(weight) <= cap || cache.is_empty() {
+                            break;
+                        }
+                        if let Some(oldest) = cache.keys().next().cloned() {
+                            cache.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                    cache.insert(name.to_owned(), (weight, compiled.clone()));
+                }
+            }
+            compiled
         };
-        let functions = build_func_map(&self.options);
-        let compiled = neotales_gotmpl::Template::parse_with_options(&combined, parse_opts)?
-            .with_funcs(functions);
 
         let rendered =
             compiled.render_typed_with_options(&typed_data, self.options.to_render_options())?;
@@ -337,33 +408,61 @@ impl TemplateSet {
                 .saturating_add(def_body.len())
                 .saturating_add("{{end}}".len());
         }
-        if pre_escape_len > self.options.max_source_length {
+        if pre_escape_len > self.options.effective_max_source_length() {
             return Err(TemplateError::LimitExceeded(format!(
                 "composed template source length {pre_escape_len} exceeds limit {}",
-                self.options.max_source_length
+                self.options.effective_max_source_length()
             )));
         }
 
-        let mut combined = String::with_capacity(pre_escape_len);
+        let allowance = self.compose_allowance(main_body, defs);
+        let mut combined = String::with_capacity(pre_escape_len.min(allowance));
         for (def_name, def_body) in defs {
             let processed_body = if self.options.html_escape {
                 rewrite_html_escape(def_body)?
             } else {
                 def_body.clone()
             };
-            combined.push_str("{{define ");
-            combined.push_str(&format_go_string(def_name));
-            combined.push_str("}}");
-            combined.push_str(&processed_body);
-            combined.push_str("{{end}}");
+            self.push_bounded(&mut combined, "{{define ", allowance)?;
+            self.push_bounded(&mut combined, &format_go_string(def_name), allowance)?;
+            self.push_bounded(&mut combined, "}}", allowance)?;
+            self.push_bounded(&mut combined, &processed_body, allowance)?;
+            self.push_bounded(&mut combined, "{{end}}", allowance)?;
         }
 
         if self.options.html_escape {
-            combined.push_str(&rewrite_html_escape(main_body)?);
+            let rewritten = rewrite_html_escape(main_body)?;
+            self.push_bounded(&mut combined, &rewritten, allowance)?;
         } else {
-            combined.push_str(main_body);
+            self.push_bounded(&mut combined, main_body, allowance)?;
         }
         Ok(combined)
+    }
+
+    fn compose_allowance(&self, main_body: &str, defs: &BTreeMap<String, String>) -> usize {
+        let mut actions = main_body.matches("{{").count();
+        for body in defs.values() {
+            actions = actions.saturating_add(body.matches("{{").count());
+        }
+        self.options
+            .effective_max_source_length()
+            .saturating_add(actions.saturating_mul(128))
+            .saturating_add(64)
+    }
+
+    fn push_bounded(
+        &self,
+        combined: &mut String,
+        piece: &str,
+        allowance: usize,
+    ) -> Result<(), TemplateError> {
+        if combined.len().saturating_add(piece.len()) > allowance {
+            return Err(TemplateError::LimitExceeded(format!(
+                "rewritten composed template source exceeds limit {allowance}"
+            )));
+        }
+        combined.push_str(piece);
+        Ok(())
     }
 }
 
@@ -397,13 +496,13 @@ mod tests {
             max_source_length: 20,
             ..TemplateOptions::default()
         });
-        set.add("a", "0123456789").unwrap();
-        set.add("b", "0123456789").unwrap();
+        set.add("a", "012345678").unwrap();
+        set.add("b", "012345678").unwrap();
         let err = set.add("c", "x").unwrap_err();
         assert!(matches!(err, TemplateError::LimitExceeded(_)), "{err:?}");
         // Replacing an existing entry replaces its byte contribution cleanly.
-        set.add("b", "01234").unwrap();
-        set.add("c", "56789").unwrap();
+        set.add("b", "0123").unwrap();
+        set.add("c", "5678").unwrap();
 
         let mut big = TemplateSet::new(TemplateOptions::default());
         for i in 0..MAX_SET_TEMPLATES {

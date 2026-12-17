@@ -129,6 +129,14 @@ impl VirtualResourceTable {
 /// Namespace maps normalized names to stable inode identities. Directory path
 /// bytes retain the original VFS namespace accounting; file contents count once.
 #[derive(Clone, Debug)]
+struct VfsWalkEntry {
+    path: String,
+    name: String,
+    is_file: bool,
+    is_directory: bool,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct VirtualFs {
     files: BTreeMap<String, InodeId>,
     dirs: BTreeSet<String>,
@@ -140,6 +148,8 @@ pub(crate) struct VirtualFs {
     pending_closes: Rc<RefCell<Vec<(usize, u64)>>>,
     cursors: BTreeMap<u64, VecDeque<(String, bool)>>,
     next_cursor: u64,
+    walks: BTreeMap<u64, VecDeque<VfsWalkEntry>>,
+    next_walk: u64,
 }
 impl VirtualFs {
     pub(crate) fn normalize_path(raw: &str) -> VfsResult<String> {
@@ -147,6 +157,8 @@ impl VirtualFs {
             return Err(error("VAEL_FS_INVALID_PATH"));
         }
         let mut segments = Vec::new();
+        // Count the joined form (`/` + segments + separators) before allocating.
+        let mut normalized_len = 1usize;
         for segment in raw.split('/') {
             match segment {
                 "" | "." => {}
@@ -155,14 +167,17 @@ impl VirtualFs {
                     if segments.len() == MAX_VFS_DEPTH {
                         return Err(error("VAEL_FS_INVALID_PATH"));
                     }
+                    normalized_len = normalized_len
+                        .saturating_add(usize::from(!segments.is_empty()))
+                        .saturating_add(segment.len());
+                    if normalized_len > MAX_VFS_PATH_BYTES {
+                        return Err(error("VAEL_FS_INVALID_PATH"));
+                    }
                     segments.push(segment);
                 }
             }
         }
         let path = format!("/{}", segments.join("/"));
-        if path.len() > MAX_VFS_PATH_BYTES {
-            return Err(error("VAEL_FS_INVALID_PATH"));
-        }
         Ok(path)
     }
 
@@ -206,6 +221,8 @@ impl VirtualFs {
             pending_closes: Rc::new(RefCell::new(Vec::new())),
             cursors: BTreeMap::new(),
             next_cursor: 1,
+            walks: BTreeMap::new(),
+            next_walk: 1,
         };
         for (path, bytes) in initial {
             let norm = Self::file_path(&path)?;
@@ -661,6 +678,10 @@ fn metadata<'js>(
     ] {
         o.set(key, value)?;
     }
+    // FS-12: `dev` is non-nullable in the public FileInfo contract; use a
+    // stable virtual device id and virtual mode bits instead of null.
+    o.set("dev", 0.0)?;
+    o.set("mode", if directory { 0o755 } else { 0o644 })?;
     o.set("size", inode.map_or(0, |(_, i)| i.bytes.len()))?;
     o.set("nlink", inode.map_or(1, |(_, i)| i.links))?;
     o.set("modifiedMs", inode.map_or(0.0, |(_, i)| i.mtime_ms))?;
@@ -728,6 +749,52 @@ fn copy_tree(
     Ok(())
 }
 
+/// Rejects a QuickJS string before `to_cstring` can allocate past the path cap.
+fn bounded_js_string<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> JsResult<String> {
+    let Some(js) = value.as_string() else {
+        return Err(throw(ctx, error("VAEL_FS_INVALID_PATH")));
+    };
+    // UTF-16 length is a lower bound on UTF-8 bytes. Reject before to_cstring
+    // allocates a huge transcoded buffer.
+    let utf16_len = crate::native::js_string_utf16_len(ctx, value).unwrap_or(usize::MAX);
+    if utf16_len > MAX_VFS_PATH_BYTES {
+        return Err(throw(ctx, error("VAEL_FS_INVALID_PATH")));
+    }
+    let cstr = js.clone().to_cstring()?;
+    if cstr.len() > MAX_VFS_PATH_BYTES {
+        return Err(throw(ctx, error("VAEL_FS_INVALID_PATH")));
+    }
+    std::str::from_utf8(cstr.as_bytes())
+        .map(str::to_owned)
+        .map_err(|_| throw(ctx, error("VAEL_FS_INVALID_PATH")))
+}
+
+fn bounded_option_string<'js>(
+    ctx: &Ctx<'js>,
+    options: &Object<'js>,
+    key: &str,
+) -> JsResult<String> {
+    match read_optional_bounded_string(ctx, options, key)? {
+        Some(value) => Ok(value),
+        None => Ok(String::new()),
+    }
+}
+
+/// `None` for a missing, null, or undefined field. A present string is length-checked
+/// before it is converted to a Rust `String`.
+fn read_optional_bounded_string<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    key: &str,
+) -> JsResult<Option<String>> {
+    let value: Option<Value> = obj.get(key)?;
+    match value {
+        None => Ok(None),
+        Some(value) if value.is_undefined() || value.is_null() => Ok(None),
+        Some(value) => Ok(Some(bounded_js_string(ctx, &value)?)),
+    }
+}
+
 fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Value<'js>> {
     let fs = get_vfs(&ctx)?;
     let mut fs = fs.borrow_mut();
@@ -741,17 +808,16 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
         "Expected options DTO",
         |_, key, value| options.set(key, value.clone()),
     )?;
-    let raw = request
-        .get::<_, Option<String>>("path")?
-        .unwrap_or_default();
+    let raw = read_optional_bounded_string(&ctx, &request, "path")?.unwrap_or_default();
     let path = if raw.is_empty() {
         String::new()
     } else {
         VirtualFs::normalize_path(&raw).map_err(|e| throw(&ctx, e))?
     };
-    let to = request
-        .get::<_, Option<String>>("to")?
-        .map(|p| VirtualFs::normalize_path(&p))
+    let raw_to = read_optional_bounded_string(&ctx, &request, "to")?;
+    let to = raw_to
+        .as_deref()
+        .map(VirtualFs::normalize_path)
         .transpose()
         .map_err(|e| throw(&ctx, e))?
         .unwrap_or_default();
@@ -813,12 +879,14 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
             return path.into_js(&ctx);
         }
         "isDir" | "isFile" => {
-            return (if op == "isDir" {
+            // FS-12: a trailing slash on a file path is ENOTDIR on native
+            // backends, not a valid file lookup.
+            let present = if op == "isDir" {
                 fs.dirs.contains(&path)
             } else {
-                fs.files.contains_key(&path)
-            })
-            .into_js(&ctx);
+                fs.files.contains_key(&path) && VirtualFs::file_path(&raw).is_ok()
+            };
+            return present.into_js(&ctx);
         }
         "mkdir" => fs.mkdir(&raw, flag(&options, "recursive", false)?, now),
         "ensureDir" => fs.mkdir(&raw, true, now),
@@ -849,7 +917,9 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
             } else {
                 if fs.files.contains_key(&path) {
                     VirtualFs::file_path(&raw).map_err(|e| throw(&ctx, e))?;
-                    let raw_to: String = request.get("to")?;
+                    let raw_to = raw_to
+                        .clone()
+                        .ok_or_else(|| throw(&ctx, error("VAEL_FS_INVALID_PATH")))?;
                     VirtualFs::file_path(&raw_to).map_err(|e| throw(&ctx, e))?;
                 }
                 fs.rename(&path, &to)
@@ -858,7 +928,9 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
         "copyFile" | "cp" => {
             if op == "copyFile" {
                 VirtualFs::file_path(&raw).map_err(|e| throw(&ctx, e))?;
-                let raw_to: String = request.get("to")?;
+                let raw_to = raw_to
+                    .clone()
+                    .ok_or_else(|| throw(&ctx, error("VAEL_FS_INVALID_PATH")))?;
                 VirtualFs::file_path(&raw_to).map_err(|e| throw(&ctx, e))?;
                 if fs.dirs.contains(&path) {
                     return Err(throw(&ctx, error("VAEL_FS_IS_A_DIRECTORY")));
@@ -989,38 +1061,213 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
             }
             Ok(())
         }
+        "walkOpen" => {
+            let follow = options
+                .get::<_, Option<bool>>("followSymlinks")?
+                .unwrap_or(false);
+            let _ = follow; // virtual filesystem has no symlinks
+            let include_files = options
+                .get::<_, Option<bool>>("includeFiles")?
+                .unwrap_or(true);
+            let include_dirs = options
+                .get::<_, Option<bool>>("includeDirs")?
+                .unwrap_or(true);
+            let max_depth = options
+                .get::<_, Option<f64>>("maxDepth")?
+                .map(|n| {
+                    if n.is_finite() && n >= 0.0 {
+                        n as usize
+                    } else {
+                        64
+                    }
+                })
+                .unwrap_or(64)
+                .min(64);
+            if !fs.exists(&path) {
+                return Err(throw(&ctx, missing()));
+            }
+            let root_is_dir = fs.dirs.contains(&path);
+            let prefix = if path == "/" {
+                "/".to_owned()
+            } else {
+                format!("{path}/")
+            };
+            let depth_of = |candidate: &str| -> usize {
+                if candidate == path {
+                    return 0;
+                }
+                let rel = candidate.strip_prefix(&prefix).unwrap_or("");
+                rel.split('/').filter(|s| !s.is_empty()).count()
+            };
+            let mut candidates: Vec<VfsWalkEntry> = Vec::new();
+            if root_is_dir {
+                if include_dirs {
+                    candidates.push(VfsWalkEntry {
+                        path: path.clone(),
+                        name: path.rsplit('/').next().unwrap_or(&path).to_owned(),
+                        is_file: false,
+                        is_directory: true,
+                    });
+                }
+                for dir in &fs.dirs {
+                    if dir != &path && dir.starts_with(&prefix) {
+                        let depth = depth_of(dir);
+                        if depth <= max_depth && include_dirs {
+                            candidates.push(VfsWalkEntry {
+                                path: dir.clone(),
+                                name: dir.rsplit('/').next().unwrap_or(dir).to_owned(),
+                                is_file: false,
+                                is_directory: true,
+                            });
+                        }
+                    }
+                }
+                for file in fs.files.keys() {
+                    if file.starts_with(&prefix) {
+                        let depth = depth_of(file);
+                        if depth <= max_depth && include_files {
+                            candidates.push(VfsWalkEntry {
+                                path: file.clone(),
+                                name: file.rsplit('/').next().unwrap_or(file).to_owned(),
+                                is_file: true,
+                                is_directory: false,
+                            });
+                        }
+                    }
+                }
+            } else if include_files {
+                candidates.push(VfsWalkEntry {
+                    path: path.clone(),
+                    name: path.rsplit('/').next().unwrap_or(&path).to_owned(),
+                    is_file: true,
+                    is_directory: false,
+                });
+            }
+            candidates.sort_by(|a, b| a.path.cmp(&b.path));
+            if candidates.len() > 65_536 {
+                return Err(throw(&ctx, too_large()));
+            }
+            fs.require_slots(1).map_err(|e| throw(&ctx, e))?;
+            let id = fs.next_walk;
+            fs.next_walk += 1;
+            fs.walks.insert(id, candidates.into());
+            fs.used_slots += 1;
+            return id.into_js(&ctx);
+        }
+        "walkRead" => {
+            let id: u64 = request.get("cursor")?;
+            let limit: usize = request.get("limit")?;
+            let entries = fs
+                .walks
+                .get_mut(&id)
+                .ok_or_else(|| throw(&ctx, bad_resource()))?;
+            let count = limit.min(256).min(entries.len());
+            let array = Array::new(ctx.clone())?;
+            let mut emitted = 0usize;
+            for i in 0..count {
+                let entry = entries.pop_front().unwrap();
+                let directory = entry.is_directory;
+                let obj = crate::native::new_null_proto_object(&ctx)?;
+                obj.set("path", entry.path)?;
+                obj.set("name", entry.name)?;
+                obj.set("isFile", entry.is_file)?;
+                obj.set("isDirectory", entry.is_directory)?;
+                obj.set("isSymlink", false)?;
+                array.set(i, obj)?;
+                emitted += 1;
+                // Stop so the caller can prune before descendants are returned.
+                if directory {
+                    break;
+                }
+            }
+            let _ = emitted;
+            return array.into_js(&ctx);
+        }
+        "walkSkip" => {
+            let id: u64 = request.get("cursor")?;
+            let skipped = read_optional_bounded_string(&ctx, &request, "path")?
+                .ok_or_else(|| throw(&ctx, error("VAEL_FS_INVALID_PATH")))?;
+            let prefix = if skipped.ends_with('/') {
+                skipped
+            } else {
+                format!("{skipped}/")
+            };
+            let entries = fs
+                .walks
+                .get_mut(&id)
+                .ok_or_else(|| throw(&ctx, bad_resource()))?;
+            entries.retain(|entry| !entry.path.starts_with(&prefix));
+            Ok(())
+        }
+        "walkClose" => {
+            if fs.walks.remove(&request.get::<_, u64>("cursor")?).is_some() {
+                fs.used_slots -= 1;
+            }
+            Ok(())
+        }
         "mktemp" | "mkdtemp" => {
-            let dir = options
-                .get::<_, Option<String>>("dir")?
-                .unwrap_or("/tmp".into());
+            let dir = {
+                let raw = bounded_option_string(&ctx, &options, "dir")?;
+                if raw.is_empty() {
+                    "/tmp".to_owned()
+                } else {
+                    raw
+                }
+            };
             let dir = VirtualFs::normalize_path(&dir).map_err(|e| throw(&ctx, e))?;
             // A failed random source cannot mutate even the virtual temp tree.
             let mut random = [0u8; 16];
             getrandom::fill(&mut random).map_err(|_| throw(&ctx, error("VAEL_FS_IO")))?;
+            let prefix = bounded_option_string(&ctx, &options, "prefix")?;
+            let suffix = bounded_option_string(&ctx, &options, "suffix")?;
+            let dir_body = dir.trim_end_matches('/');
+            let joined_len = dir_body
+                .len()
+                .saturating_add(1)
+                .saturating_add(prefix.len())
+                .saturating_add(32)
+                .saturating_add(suffix.len());
+            if prefix.len() > MAX_VFS_PATH_BYTES
+                || suffix.len() > MAX_VFS_PATH_BYTES
+                || joined_len > MAX_VFS_PATH_BYTES
+            {
+                return Err(throw(&ctx, error("VAEL_FS_INVALID_PATH")));
+            }
             let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
-            let prefix = options
-                .get::<_, Option<String>>("prefix")?
-                .unwrap_or_default();
-            let suffix = options
-                .get::<_, Option<String>>("suffix")?
-                .unwrap_or_default();
-            let target = VirtualFs::normalize_path(&format!(
-                "{}/{prefix}{name}{suffix}",
-                dir.trim_end_matches('/')
-            ))
-            .map_err(|e| throw(&ctx, e))?;
-            // Preflight all temp namespace changes together.
-            let mut staged = fs.clone();
-            if dir == "/tmp" && !staged.exists(&dir) {
-                staged.mkdir(&dir, false, now).map_err(|e| throw(&ctx, e))?;
+            let target = VirtualFs::normalize_path(&format!("{dir_body}/{prefix}{name}{suffix}"))
+                .map_err(|e| throw(&ctx, e))?;
+            // FS-04: validate quota/parent state without deep-cloning the
+            // entire in-memory filesystem, then commit one new inode/dir.
+            let dir_missing = dir == "/tmp" && !fs.exists(&dir);
+            if fs.exists(&target) {
+                return Err(throw(&ctx, error("VAEL_FS_ALREADY_EXISTS")));
+            }
+            if !dir_missing {
+                let parent = VirtualFs::parent(&target);
+                if fs.files.contains_key(parent) {
+                    return Err(throw(&ctx, error("VAEL_FS_NOT_A_DIRECTORY")));
+                }
+                if !fs.dirs.contains(parent) {
+                    return Err(throw(&ctx, missing()));
+                }
+            }
+            let added_dirs = usize::from(dir_missing) + usize::from(op == "mkdtemp");
+            if fs.dirs.len() + added_dirs > MAX_VFS_DIRS {
+                return Err(throw(&ctx, too_large()));
+            }
+            let added_bytes = (if dir_missing { dir.len() } else { 0 })
+                + (if op == "mkdtemp" { target.len() } else { 0 });
+            fs.preflight(usize::from(op == "mktemp"), 0, added_bytes)
+                .map_err(|e| throw(&ctx, e))?;
+            if dir_missing {
+                fs.mkdir(&dir, false, now).map_err(|e| throw(&ctx, e))?;
             }
             if op == "mktemp" {
-                staged.write(&target, &[], true, true, false, now)
+                fs.write(&target, &[], true, true, false, now)
+                    .map_err(|e| throw(&ctx, e))?;
             } else {
-                staged.mkdir(&target, false, now)
+                fs.mkdir(&target, false, now).map_err(|e| throw(&ctx, e))?;
             }
-            .map_err(|e| throw(&ctx, e))?;
-            *fs = staged;
             return target.into_js(&ctx);
         }
         _ => Err(error("VAEL_FS_UNSUPPORTED")),
@@ -1075,9 +1322,9 @@ fn resource_dispatch<'js>(
                 return Err(throw(&ctx, bad_resource()));
             }
             let data = data(&ctx, &request)?;
-            let mut bytes = fs.inodes[&id].bytes.clone();
+            let current_len = fs.inodes[&id].bytes.len();
             let start = if resource.append {
-                bytes.len()
+                current_len
             } else {
                 resource.offset
             };
@@ -1086,10 +1333,15 @@ fn resource_dispatch<'js>(
                 .filter(|n| *n <= MAX_VFS_FILE_BYTES)
                 .ok_or_else(|| throw(&ctx, too_large()))?;
             if !data.is_empty() {
-                bytes.resize(bytes.len().max(end), 0);
-                bytes[start..end].copy_from_slice(&data);
-                fs.replace_bytes(id, bytes, now)
+                // FS-04: resize/write the inode in place after the same quota
+                // preflight, instead of cloning the whole byte vector.
+                let new_len = current_len.max(end);
+                fs.preflight(0, current_len, new_len)
                     .map_err(|e| throw(&ctx, e))?;
+                let inode = fs.inodes.get_mut(&id).unwrap();
+                inode.bytes.resize(new_len, 0);
+                inode.bytes[start..end].copy_from_slice(&data);
+                inode.mtime_ms = now;
                 fs.resources.slots[token.slot]
                     .resource
                     .as_mut()
@@ -1173,9 +1425,37 @@ pub(super) fn host<'js>(ctx: &Ctx<'js>) -> JsResult<Object<'js>> {
         "resolve",
         Function::new(
             ctx.clone(),
-            |ctx: Ctx<'js>, parts: rquickjs::function::Rest<String>| -> JsResult<String> {
-                let mut joined = String::new();
+            |ctx: Ctx<'js>, parts: rquickjs::function::Rest<Value<'js>>| -> JsResult<String> {
+                let mut checked = Vec::with_capacity(parts.0.len());
+                let mut joined_len = 0usize;
                 for part in &parts.0 {
+                    let Some(js) = part.as_string() else {
+                        return Err(throw(&ctx, error("VAEL_FS_INVALID_PATH")));
+                    };
+                    let utf16_len =
+                        crate::native::js_string_utf16_len(&ctx, part).unwrap_or(usize::MAX);
+                    if utf16_len > MAX_VFS_PATH_BYTES {
+                        return Err(throw(&ctx, error("VAEL_FS_INVALID_PATH")));
+                    }
+                    let cstr = js.clone().to_cstring()?;
+                    if cstr.len() > MAX_VFS_PATH_BYTES {
+                        return Err(throw(&ctx, error("VAEL_FS_INVALID_PATH")));
+                    }
+                    let text = std::str::from_utf8(cstr.as_bytes())
+                        .map_err(|_| throw(&ctx, error("VAEL_FS_INVALID_PATH")))?;
+                    if text.starts_with('/') {
+                        joined_len = 0;
+                    }
+                    joined_len = joined_len
+                        .saturating_add(usize::from(joined_len != 0))
+                        .saturating_add(text.len());
+                    if joined_len > MAX_VFS_PATH_BYTES {
+                        return Err(throw(&ctx, error("VAEL_FS_INVALID_PATH")));
+                    }
+                    checked.push(text.to_owned());
+                }
+                let mut joined = String::new();
+                for part in &checked {
                     if part.starts_with('/') {
                         joined.clear();
                     }

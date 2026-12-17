@@ -49,6 +49,7 @@ fn scrape_vpack_release_table_end_to_end() {
             ParseOptions {
                 base_url: Some("https://registry.vaeljs.dev/index.html".to_owned()),
                 max_bytes: None,
+                ..ParseOptions::default()
             },
         )
         .unwrap();
@@ -410,6 +411,7 @@ fn resolve_url_and_base_uri_edge_cases() {
             ParseOptions {
                 base_url: Some("not a valid url".to_owned()),
                 max_bytes: None,
+                ..ParseOptions::default()
             },
         )
         .unwrap_err();
@@ -432,6 +434,7 @@ fn limits_invalid_selectors_malformed_html_and_disposal() {
             ParseOptions {
                 base_url: None,
                 max_bytes: Some(0),
+                ..ParseOptions::default()
             },
         )
         .unwrap_err();
@@ -443,6 +446,7 @@ fn limits_invalid_selectors_malformed_html_and_disposal() {
             ParseOptions {
                 base_url: None,
                 max_bytes: Some(MAX_ALLOWED_HTML_BYTES + 1),
+                ..ParseOptions::default()
             },
         )
         .unwrap_err();
@@ -454,6 +458,7 @@ fn limits_invalid_selectors_malformed_html_and_disposal() {
             ParseOptions {
                 base_url: None,
                 max_bytes: Some(10),
+                ..ParseOptions::default()
             },
         )
         .unwrap_err();
@@ -553,6 +558,7 @@ fn svg_case_error_variants_and_mutation_byte_limits() {
             ParseOptions {
                 base_url: None,
                 max_bytes: Some(256),
+                            ..ParseOptions::default()
             },
         )
         .unwrap();
@@ -640,6 +646,7 @@ fn cumulative_mutation_budget_selector_preview_and_prefixed_svg_attrs() {
             ParseOptions {
                 base_url: None,
                 max_bytes: Some(100),
+                ..ParseOptions::default()
             },
         )
         .unwrap();
@@ -756,5 +763,111 @@ fn cumulative_mutation_budget_selector_preview_and_prefixed_svg_attrs() {
     assert_eq!(
         store.get_attribute_names(svg_set_doc, use2).unwrap(),
         vec!["xlink:href", "href"]
+    );
+}
+
+#[test]
+fn audit_batch_2a_html_context_budget_and_safe_url() {
+    let mut store = HtmlStore::new();
+    let doc = store
+        .parse(
+            "<table id=\"t\"></table><svg id=\"s\"></svg><template id=\"tpl\"><p>x</p></template><a id=\"js\" href=\"javascript:alert(1)\"></a><a id=\"ok\" href=\"https://example.com/a\"></a><div id=\"c\" class=\"a b a\"></div>",
+            ParseOptions::default(),
+        )
+        .unwrap();
+
+    let table = store.get_element_by_id(doc, "t").unwrap().unwrap();
+    store.append(doc, table, "<tr><td>cell</td></tr>").unwrap();
+    let html = store.outer_html(doc, table).unwrap();
+    assert!(
+        html.contains("<tr>") && html.contains("<td>"),
+        "table append must keep row markup, got {html}"
+    );
+    assert!(!html.contains("data-vael-html-sentinel"));
+
+    let svg = store.get_element_by_id(doc, "s").unwrap().unwrap();
+    store.append(doc, svg, "<circle r=\"5\"/>").unwrap();
+    let svg_html = store.outer_html(doc, svg).unwrap();
+    assert!(
+        svg_html.to_ascii_lowercase().contains("circle"),
+        "svg append must keep circle, got {svg_html}"
+    );
+
+    let tpl = store.get_element_by_id(doc, "tpl").unwrap().unwrap();
+    let inner = store.inner_html(doc, tpl).unwrap();
+    assert!(
+        inner.contains("<p>"),
+        "template innerHTML must include contents, got {inner}"
+    );
+
+    let js = store.get_element_by_id(doc, "js").unwrap().unwrap();
+    assert!(store.resolve_url(doc, js, None).unwrap().is_some());
+    assert!(store.resolve_safe_url(doc, js, None).unwrap().is_none());
+    let ok = store.get_element_by_id(doc, "ok").unwrap().unwrap();
+    assert!(
+        store
+            .resolve_safe_url(doc, ok, None)
+            .unwrap()
+            .unwrap()
+            .starts_with("https://")
+    );
+
+    let div = store.get_element_by_id(doc, "c").unwrap().unwrap();
+    assert_eq!(store.class_list(doc, div).unwrap(), vec!["a", "b"]);
+
+    let text = store
+        .parse("<p id=\"p\"></p>", ParseOptions::default())
+        .unwrap();
+    let p = store.get_element_by_id(text, "p").unwrap().unwrap();
+    store.append_text(text, p, "<b>safe</b>").unwrap();
+    let rendered = store.inner_html(text, p).unwrap();
+    assert!(
+        rendered.contains("&lt;b&gt;"),
+        "append_text must not parse markup, got {rendered}"
+    );
+
+    let too_deep = format!("<div>{}</div>", "<div>".repeat(8) + &"</div>".repeat(8));
+    let err = store
+        .parse(
+            &too_deep,
+            ParseOptions {
+                max_depth: Some(2),
+                ..ParseOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, HtmlError::TooLarge { .. }), "{err:?}");
+}
+
+#[test]
+fn detached_append_rejects_depth_without_mutating() {
+    let mut store = HtmlStore::new();
+    let doc = store
+        .parse(
+            "<div id=\"host\"><span id=\"inner\">x</span></div>",
+            ParseOptions {
+                max_depth: Some(6),
+                ..ParseOptions::default()
+            },
+        )
+        .unwrap();
+    let inner = store.get_element_by_id(doc, "inner").unwrap().unwrap();
+    let before = store.outer_html(doc, inner).unwrap();
+    store.remove(doc, inner).unwrap();
+    let doc_before = store.doc_outer_html(doc).unwrap();
+    let deep = format!("<div>{}</div>", "<div>".repeat(6) + &"</div>".repeat(6));
+    let err = store.append(doc, inner, &deep).unwrap_err();
+    assert!(matches!(err, HtmlError::TooLarge { .. }), "{err:?}");
+    assert_eq!(err.code().as_str(), "VAEL_HTML_TOO_LARGE");
+    assert_eq!(store.outer_html(doc, inner).unwrap(), before);
+    assert_eq!(store.doc_outer_html(doc).unwrap(), doc_before);
+    let err = store.prepend(doc, inner, &deep).unwrap_err();
+    assert!(matches!(err, HtmlError::TooLarge { .. }), "{err:?}");
+    assert_eq!(err.code().as_str(), "VAEL_HTML_TOO_LARGE");
+    assert_eq!(store.outer_html(doc, inner).unwrap(), before);
+    store.append(doc, inner, "<b>ok</b>").unwrap();
+    assert!(
+        store.outer_html(doc, inner).unwrap().contains("<b>"),
+        "a depth that still fits must mutate the detached node"
     );
 }

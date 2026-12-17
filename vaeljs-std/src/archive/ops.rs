@@ -19,14 +19,17 @@ use crate::archive::limits::{
     ExtractOptions, ExtractResult, PackEntry, UnpackedEntry,
 };
 use crate::archive::path_guard::{
-    apply_strip_components, create_unique_temp_file, ensure_safe_dest_root, ensure_safe_dir_chain,
-    is_symlink_or_reparse, open_safe_extract_file, open_safe_source_file,
+    ExtractPins, MetaBudget, apply_extract_file_metadata, apply_strip_components,
+    create_unique_temp_file, duplicate_key, is_symlink_or_reparse, open_safe_source_file,
     validate_and_normalize_archive_path, validate_host_path,
 };
 use crate::archive::tar::{
     CompressedCounterReader, DecompressGuardReader, TarWriter, read_tar_stream,
+    read_tar_stream_budget,
 };
-use crate::archive::zip_fmt::{ZipBombTracker, ZipWriter, read_zip_index, stream_zip_entry};
+use crate::archive::zip_fmt::{
+    ZipBombTracker, ZipWriter, read_zip_index, read_zip_index_budget, stream_zip_entry,
+};
 
 /// Packs in-memory [`PackEntry`] items into a `tar`, `tar.gz`, `tar.zst`, or `zip` byte buffer.
 ///
@@ -38,7 +41,24 @@ pub fn pack_bytes(
     format: ArchiveFormat,
     level: Option<i32>,
 ) -> Result<Vec<u8>, ArchiveError> {
-    let limits = ArchiveLimits::default();
+    pack_bytes_with_limits(entries, format, level, &ArchiveLimits::default())
+}
+
+/// Packs in-memory entries under caller-supplied `limits` (ARCHIVE-24).
+///
+/// # Errors
+///
+/// Returns [`ArchiveError::LimitExceeded`] if `limits` fall outside the hard
+/// ceilings or the entries exceed them, plus the same validation errors as
+/// [`pack_bytes`].
+pub fn pack_bytes_with_limits(
+    entries: &[PackEntry],
+    format: ArchiveFormat,
+    level: Option<i32>,
+    limits_in: &ArchiveLimits,
+) -> Result<Vec<u8>, ArchiveError> {
+    limits_in.validate()?;
+    let limits = limits_in;
     if entries.len() > limits.max_entries {
         return Err(ArchiveError::LimitExceeded {
             reason: format!(
@@ -52,6 +72,7 @@ pub fn pack_bytes(
     let mut validated = Vec::with_capacity(entries.len());
     let mut seen = BTreeSet::new();
     let mut total_bytes: u64 = 0;
+    let meta = MetaBudget::new();
 
     for entry in entries {
         let is_dir = entry.kind == ArchiveEntryKind::Directory;
@@ -71,9 +92,12 @@ pub fn pack_bytes(
                 reason: "cannot pack root `.` entry directly".to_owned(),
             });
         };
-        if !seen.insert(norm_path.to_lowercase()) {
+        let key = duplicate_key(&norm_path);
+        let key_len = key.len();
+        if !seen.insert(key) {
             return Err(ArchiveError::DuplicateEntry);
         }
+        meta.charge(key_len.saturating_add(norm_path.len()), limits, None)?;
         let size = entry.data.len() as u64;
         if size > limits.max_file_bytes {
             return Err(ArchiveError::LimitExceeded {
@@ -127,8 +151,11 @@ pub fn pack_bytes(
         }
         ArchiveFormat::TarZst => {
             let zlevel = zstd_compression_level(level);
-            let enc =
+            let mut enc =
                 zstd::stream::write::Encoder::new(Vec::new(), zlevel).map_err(map_io_error)?;
+            // ARCHIVE-13: bound the frame window to what our decoder accepts
+            // so levels 20-22 never emit self-unreadable frames.
+            enc.window_log(MAX_ZSTD_WINDOW_LOG).map_err(map_io_error)?;
             let mut tar = TarWriter::new(enc);
             for (norm_path, entry) in validated {
                 tar.write_entry_from_slice(
@@ -143,7 +170,7 @@ pub fn pack_bytes(
             enc.finish().map_err(map_io_error)
         }
         ArchiveFormat::Zip => {
-            let mut zip = ZipWriter::new(io::Cursor::new(Vec::new()), level);
+            let mut zip = ZipWriter::new(io::Cursor::new(Vec::new()), level, limits, &meta);
             for (norm_path, entry) in validated {
                 zip.write_entry_from_slice(
                     &norm_path,
@@ -237,17 +264,25 @@ pub fn list_file(
     match resolved {
         ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst => {
             let mut entries = Vec::new();
-            visit_tar_file(&mut file, resolved, limits, |meta, _payload| {
-                entries.push(ArchiveEntryInfo {
-                    path: meta.path,
-                    kind: meta.kind,
-                    size: meta.size,
-                    compressed_size: None,
-                    mode: meta.mode,
-                    mtime: meta.mtime,
-                });
-                Ok(())
-            })?;
+            let meta_budget = MetaBudget::new();
+            visit_tar_file(
+                &mut file,
+                resolved,
+                limits,
+                &std::cell::Cell::new(0),
+                &meta_budget,
+                |meta, _payload| {
+                    entries.push(ArchiveEntryInfo {
+                        path: meta.path,
+                        kind: meta.kind,
+                        size: meta.size,
+                        compressed_size: None,
+                        mode: meta.mode,
+                        mtime: meta.mtime,
+                    });
+                    Ok(true)
+                },
+            )?;
             Ok(entries)
         }
         ArchiveFormat::Zip => {
@@ -293,18 +328,34 @@ pub fn read_entry_file(
         ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst => {
             let mut found: Option<Vec<u8>> = None;
             let mut is_dir_match = false;
-            visit_tar_file(&mut file, resolved, limits, |meta, payload| {
-                if meta.path == target {
-                    if meta.kind == ArchiveEntryKind::Directory {
-                        is_dir_match = true;
-                        return Ok(());
+            let mut matches = 0usize;
+            let meta_budget = MetaBudget::new();
+            visit_tar_file(
+                &mut file,
+                resolved,
+                limits,
+                &std::cell::Cell::new(0),
+                &meta_budget,
+                |meta, payload| {
+                    if meta.path == target {
+                        matches += 1;
+                        if matches > 1 && !limits.allow_duplicate_entries {
+                            return Err(ArchiveError::DuplicateEntry);
+                        }
+                        if meta.kind == ArchiveEntryKind::Directory {
+                            is_dir_match = true;
+                            // Keep scanning after a directory hit so a later
+                            // duplicate is rejected the same way ZIP does.
+                            return Ok(true);
+                        }
+                        if found.is_none() {
+                            found = Some(payload.read_to_vec()?);
+                        }
+                        return Ok(!limits.allow_duplicate_entries || found.is_none());
                     }
-                    let data = payload.read_to_vec()?;
-                    is_dir_match = false;
-                    found = Some(data);
-                }
-                Ok(())
-            })?;
+                    Ok(true)
+                },
+            )?;
             if is_dir_match {
                 return Err(ArchiveError::UnsupportedEntryType {
                     reason: "requested archive entry is a directory, not a regular file".to_owned(),
@@ -316,10 +367,17 @@ pub fn read_entry_file(
             let mut reader = BufReader::new(file);
             let index = read_zip_index(&mut reader, limits)?;
             let mut matched = None;
+            let mut matches = 0usize;
             for entry in &index.entries {
                 if entry.path == target {
-                    matched = Some(entry);
-                    if !limits.allow_duplicate_entries {
+                    matches += 1;
+                    if matched.is_none() {
+                        matched = Some(entry);
+                    }
+                    if !limits.allow_duplicate_entries && matches > 1 {
+                        return Err(ArchiveError::DuplicateEntry);
+                    }
+                    if limits.allow_duplicate_entries {
                         break;
                     }
                 }
@@ -357,60 +415,89 @@ pub fn extract_file(
 ) -> Result<ExtractResult, ArchiveError> {
     options.limits.validate()?;
     let (mut file, resolved) = open_archive_for_read(archive_path, options.format)?;
-    let canon_dest = ensure_safe_dest_root(dest_dir)?;
+    let meta_budget = MetaBudget::new();
+    let mut pins = ExtractPins::open(dest_dir, &meta_budget)?;
 
     let mut seen_stripped = BTreeSet::new();
     let mut entries_extracted: usize = 0;
     let mut files_extracted: usize = 0;
     let mut dirs_created: usize = 0;
     let mut bytes_written: u64 = 0;
+    // ARCHIVE-17: directory mode/mtime applied after children land.
+    let mut dir_meta: Vec<(usize, Option<u32>, Option<u64>)> = Vec::new();
 
     match resolved {
         ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst => {
-            visit_tar_file(&mut file, resolved, &options.limits, |meta, payload| {
-                let Some(rel_path) = apply_strip_components(&meta.path, options.strip_components)
-                else {
-                    return Ok(());
-                };
-                if !options.limits.allow_duplicate_entries
-                    && !seen_stripped.insert(rel_path.to_lowercase())
-                {
-                    return Err(ArchiveError::DuplicateEntry);
-                }
+            let total = pins.total_bytes();
+            visit_tar_file(
+                &mut file,
+                resolved,
+                &options.limits,
+                &total,
+                &meta_budget,
+                |meta, payload| {
+                    let Some(rel_path) =
+                        apply_strip_components(&meta.path, options.strip_components)
+                    else {
+                        return Ok(true);
+                    };
+                    if !options.limits.allow_duplicate_entries {
+                        let key = duplicate_key(&rel_path);
+                        let key_len = key.len();
+                        if !seen_stripped.insert(key) {
+                            return Err(ArchiveError::DuplicateEntry);
+                        }
+                        meta_budget.charge(key_len, &options.limits, Some(&total))?;
+                    }
 
-                let segments: Vec<&str> = rel_path.split('/').collect();
-                match meta.kind {
-                    ArchiveEntryKind::Directory => {
-                        ensure_safe_dir_chain(dest_dir, &canon_dest, &segments)?;
-                        entries_extracted += 1;
-                        dirs_created += 1;
+                    let segments: Vec<&str> = rel_path.split('/').collect();
+                    match meta.kind {
+                        ArchiveEntryKind::Directory => {
+                            let dir_id = pins.ensure_dir(
+                                &segments,
+                                &options.limits,
+                                entries_extracted + 1,
+                                true,
+                            )?;
+                            dir_meta.push((dir_id, meta.mode, meta.mtime));
+                            entries_extracted += 1;
+                            dirs_created += 1;
+                        }
+                        ArchiveEntryKind::File => {
+                            let (dir_segs, file_name) = (
+                                &segments[..segments.len() - 1],
+                                segments[segments.len() - 1],
+                            );
+                            let parent_dir = pins.ensure_dir(
+                                dir_segs,
+                                &options.limits,
+                                entries_extracted + 1,
+                                false,
+                            )?;
+                            // ARCHIVE-15/05: write+verify into a sibling temp;
+                            // publish only on success, never truncate in place.
+                            let (mut guard, mut out_file) = pins.create_temp(parent_dir)?;
+                            let written = payload.copy_to_writer(&mut out_file)?;
+                            out_file.flush().map_err(map_io_error)?;
+                            out_file.sync_all().map_err(map_io_error)?;
+                            apply_extract_file_metadata(&out_file, meta.mode, meta.mtime)?;
+                            pins.publish(&mut guard, parent_dir, file_name, options.overwrite)?;
+                            entries_extracted += 1;
+                            files_extracted += 1;
+                            bytes_written = bytes_written.saturating_add(written);
+                        }
                     }
-                    ArchiveEntryKind::File => {
-                        let (dir_segs, file_name) = (
-                            &segments[..segments.len() - 1],
-                            segments[segments.len() - 1],
-                        );
-                        let parent_dir = ensure_safe_dir_chain(dest_dir, &canon_dest, dir_segs)?;
-                        let mut out_file = open_safe_extract_file(
-                            &parent_dir,
-                            &canon_dest,
-                            file_name,
-                            options.overwrite,
-                            meta.mode,
-                        )?;
-                        let written = payload.copy_to_writer(&mut out_file)?;
-                        out_file.flush().map_err(map_io_error)?;
-                        entries_extracted += 1;
-                        files_extracted += 1;
-                        bytes_written = bytes_written.saturating_add(written);
-                    }
-                }
-                Ok(())
-            })?;
+                    Ok(true)
+                },
+            )?;
+            for (dir_id, mode, mtime) in dir_meta.iter().rev() {
+                pins.apply_dir(*dir_id, *mode, *mtime)?;
+            }
         }
         ArchiveFormat::Zip => {
             let mut reader = BufReader::new(file);
-            let index = read_zip_index(&mut reader, &options.limits)?;
+            let total = pins.total_bytes();
+            let index = read_zip_index_budget(&mut reader, &options.limits, &total, &meta_budget)?;
             let mut tracker = ZipBombTracker::default();
 
             for entry in &index.entries {
@@ -418,16 +505,25 @@ pub fn extract_file(
                 else {
                     continue;
                 };
-                if !options.limits.allow_duplicate_entries
-                    && !seen_stripped.insert(rel_path.to_lowercase())
-                {
-                    return Err(ArchiveError::DuplicateEntry);
+                if !options.limits.allow_duplicate_entries {
+                    let key = duplicate_key(&rel_path);
+                    let key_len = key.len();
+                    if !seen_stripped.insert(key) {
+                        return Err(ArchiveError::DuplicateEntry);
+                    }
+                    meta_budget.charge(key_len, &options.limits, Some(&total))?;
                 }
 
                 let segments: Vec<&str> = rel_path.split('/').collect();
                 match entry.kind {
                     ArchiveEntryKind::Directory => {
-                        ensure_safe_dir_chain(dest_dir, &canon_dest, &segments)?;
+                        let dir_id = pins.ensure_dir(
+                            &segments,
+                            &options.limits,
+                            entries_extracted + 1,
+                            true,
+                        )?;
+                        dir_meta.push((dir_id, entry.mode, entry.mtime));
                         entries_extracted += 1;
                         dirs_created += 1;
                     }
@@ -436,14 +532,13 @@ pub fn extract_file(
                             &segments[..segments.len() - 1],
                             segments[segments.len() - 1],
                         );
-                        let parent_dir = ensure_safe_dir_chain(dest_dir, &canon_dest, dir_segs)?;
-                        let mut out_file = open_safe_extract_file(
-                            &parent_dir,
-                            &canon_dest,
-                            file_name,
-                            options.overwrite,
-                            entry.mode,
+                        let parent_dir = pins.ensure_dir(
+                            dir_segs,
+                            &options.limits,
+                            entries_extracted + 1,
+                            false,
                         )?;
+                        let (mut guard, mut out_file) = pins.create_temp(parent_dir)?;
                         let written = stream_zip_entry(
                             &mut reader,
                             index.cd_offset,
@@ -453,11 +548,17 @@ pub fn extract_file(
                             &mut out_file,
                         )?;
                         out_file.flush().map_err(map_io_error)?;
+                        out_file.sync_all().map_err(map_io_error)?;
+                        apply_extract_file_metadata(&out_file, entry.mode, entry.mtime)?;
+                        pins.publish(&mut guard, parent_dir, file_name, options.overwrite)?;
                         entries_extracted += 1;
                         files_extracted += 1;
                         bytes_written = bytes_written.saturating_add(written);
                     }
                 }
+            }
+            for (dir_id, mode, mtime) in dir_meta.iter().rev() {
+                pins.apply_dir(*dir_id, *mode, *mtime)?;
             }
         }
     }
@@ -475,6 +576,10 @@ struct CollectedSource {
     archive_path: String,
     kind: ArchiveEntryKind,
     host_path: Option<PathBuf>,
+    #[cfg(unix)]
+    pinned_parent: Option<usize>,
+    #[cfg(unix)]
+    pinned_name: Option<std::ffi::OsString>,
     size: u64,
     mode: Option<u32>,
     mtime: Option<u64>,
@@ -497,11 +602,18 @@ pub fn create_file(
         });
     }
     let raw_bytes = dest_path.as_os_str().as_encoded_bytes();
-    if raw_bytes
-        .last()
-        .copied()
-        .is_some_and(|b| b == b'/' || b == b'\\')
-    {
+    // A Unix filename may end in `\`. Only a trailing `/` means a directory.
+    let trailing_separator = raw_bytes.last().copied().is_some_and(|b| {
+        #[cfg(unix)]
+        {
+            b == b'/'
+        }
+        #[cfg(not(unix))]
+        {
+            b == b'/' || b == b'\\'
+        }
+    });
+    if trailing_separator {
         return Err(ArchiveError::UnsafePath {
             reason: "archive destination path must name a file, not a directory".to_owned(),
         });
@@ -533,16 +645,30 @@ pub fn create_file(
     let mut seen_archive_paths = BTreeSet::new();
     let mut visited_dirs = BTreeSet::new();
     let mut total_payload_bytes: u64 = 0;
+    let meta_budget = MetaBudget::new();
+    #[cfg(unix)]
+    let mut source_pins = Vec::new();
+    // On Unix with follow_symlinks false, each top-level source is streamed
+    // while its own root pin is open. Collecting first would reopen by path.
+    #[cfg(unix)]
+    let stream_pinned = !options.follow_symlinks;
+    #[cfg(not(unix))]
+    let stream_pinned = false;
 
-    for source in sources {
-        collect_source_tree(
-            source,
-            options,
-            &mut collected,
-            &mut seen_archive_paths,
-            &mut visited_dirs,
-            &mut total_payload_bytes,
-        )?;
+    if !stream_pinned {
+        for source in sources {
+            collect_source_tree(
+                source,
+                options,
+                &mut collected,
+                &mut seen_archive_paths,
+                &mut visited_dirs,
+                &mut total_payload_bytes,
+                &meta_budget,
+                #[cfg(unix)]
+                &mut source_pins,
+            )?;
+        }
     }
 
     let parent = match dest_path.parent() {
@@ -560,13 +686,18 @@ pub fn create_file(
         match resolved {
             ArchiveFormat::Tar => {
                 let mut tar = TarWriter::new(writer);
-                write_collected_to_tar(
+                emit_create_entries(
                     &mut tar,
+                    sources,
+                    options,
                     &collected,
-                    options.follow_symlinks,
+                    #[cfg(unix)]
+                    &source_pins,
+                    stream_pinned,
                     &mut entries_written,
                     &mut files_written,
                     &mut dirs_created,
+                    &meta_budget,
                 )?;
                 let w = tar.finish()?;
                 w.get_ref().sync_all().map_err(map_io_error)?;
@@ -575,13 +706,18 @@ pub fn create_file(
                 let comp = gzip_compression(options.level);
                 let gz = GzEncoder::new(writer, comp);
                 let mut tar = TarWriter::new(gz);
-                write_collected_to_tar(
+                emit_create_entries(
                     &mut tar,
+                    sources,
+                    options,
                     &collected,
-                    options.follow_symlinks,
+                    #[cfg(unix)]
+                    &source_pins,
+                    stream_pinned,
                     &mut entries_written,
                     &mut files_written,
                     &mut dirs_created,
+                    &meta_budget,
                 )?;
                 let gz = tar.finish()?;
                 let w = gz.finish().map_err(map_io_error)?;
@@ -589,57 +725,42 @@ pub fn create_file(
             }
             ArchiveFormat::TarZst => {
                 let zlevel = zstd_compression_level(options.level);
-                let enc =
+                let mut enc =
                     zstd::stream::write::Encoder::new(writer, zlevel).map_err(map_io_error)?;
+                enc.window_log(MAX_ZSTD_WINDOW_LOG).map_err(map_io_error)?;
                 let mut tar = TarWriter::new(enc);
-                write_collected_to_tar(
+                emit_create_entries(
                     &mut tar,
+                    sources,
+                    options,
                     &collected,
-                    options.follow_symlinks,
+                    #[cfg(unix)]
+                    &source_pins,
+                    stream_pinned,
                     &mut entries_written,
                     &mut files_written,
                     &mut dirs_created,
+                    &meta_budget,
                 )?;
                 let enc = tar.finish()?;
                 let w = enc.finish().map_err(map_io_error)?;
                 w.get_ref().sync_all().map_err(map_io_error)?;
             }
             ArchiveFormat::Zip => {
-                let mut zip = ZipWriter::new(writer, options.level);
-                for item in &collected {
-                    match item.kind {
-                        ArchiveEntryKind::Directory => {
-                            zip.write_entry_from_slice(
-                                &item.archive_path,
-                                ArchiveEntryKind::Directory,
-                                &[],
-                                item.mode,
-                                item.mtime,
-                            )?;
-                            entries_written += 1;
-                            dirs_created += 1;
-                        }
-                        ArchiveEntryKind::File => {
-                            let host =
-                                item.host_path.as_deref().ok_or_else(|| ArchiveError::Io {
-                                    reason: "missing host path for regular file source".to_owned(),
-                                    source: None,
-                                })?;
-                            let (mut src_file, _) =
-                                open_safe_source_file(host, options.follow_symlinks)?;
-                            zip.write_entry_from_reader(
-                                &item.archive_path,
-                                ArchiveEntryKind::File,
-                                &mut src_file,
-                                item.size,
-                                item.mode,
-                                item.mtime,
-                            )?;
-                            entries_written += 1;
-                            files_written += 1;
-                        }
-                    }
-                }
+                let mut zip = ZipWriter::new(writer, options.level, &options.limits, &meta_budget);
+                emit_create_entries(
+                    &mut zip,
+                    sources,
+                    options,
+                    &collected,
+                    #[cfg(unix)]
+                    &source_pins,
+                    stream_pinned,
+                    &mut entries_written,
+                    &mut files_written,
+                    &mut dirs_created,
+                    &meta_budget,
+                )?;
                 let w = zip.finish()?;
                 w.get_ref().sync_all().map_err(map_io_error)?;
             }
@@ -655,15 +776,15 @@ pub fn create_file(
                 let _ = fs::remove_file(guard.path());
                 guard.disarm();
             }
+            // ARCHIVE-06: never degrade to check-then-rename on filesystems
+            // without hard links; that race silently overwrites despite
+            // `overwrite: false`. Fail and clean up the temp instead.
             Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                match fs::symlink_metadata(dest_path) {
-                    Ok(_) => return Err(ArchiveError::AlreadyExists),
-                    Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
-                        fs::rename(guard.path(), dest_path).map_err(map_io_error)?;
-                        guard.disarm();
-                    }
-                    Err(meta_err) => return Err(map_io_error(meta_err)),
-                }
+                return Err(ArchiveError::Io {
+                    reason: "filesystem does not support hard links; refusing racy no-overwrite publication"
+                        .to_owned(),
+                    source: None,
+                });
             }
             Err(err) => return Err(map_io_error(err)),
         }
@@ -679,36 +800,52 @@ pub fn create_file(
     })
 }
 
-fn write_collected_to_tar<W: Write>(
-    tar: &mut TarWriter<W>,
+#[allow(clippy::too_many_arguments)]
+fn emit_create_entries<S: CreateSink>(
+    sink: &mut S,
+    sources: &[CreateSource],
+    options: &CreateOptions,
     collected: &[CollectedSource],
-    follow_symlinks: bool,
+    #[cfg(unix)] pins: &[crate::archive_pin::PinnedDir],
+    stream_pinned: bool,
     entries_written: &mut usize,
     files_written: &mut usize,
     dirs_created: &mut usize,
+    meta_budget: &MetaBudget,
 ) -> Result<(), ArchiveError> {
+    #[cfg(unix)]
+    if stream_pinned {
+        return stream_pinned_sources(
+            sink,
+            sources,
+            options,
+            entries_written,
+            files_written,
+            dirs_created,
+            meta_budget,
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = (sources, stream_pinned);
+    // Collected paths already charged this budget; the pinned walker is the
+    // only other create-path consumer, and it returns above.
+    let _ = meta_budget;
     for item in collected {
         match item.kind {
             ArchiveEntryKind::Directory => {
-                tar.write_entry_from_slice(
-                    &item.archive_path,
-                    ArchiveEntryKind::Directory,
-                    &[],
-                    item.mode,
-                    item.mtime,
-                )?;
+                sink.write_dir(&item.archive_path, item.mode, item.mtime)?;
                 *entries_written += 1;
                 *dirs_created += 1;
             }
             ArchiveEntryKind::File => {
-                let host = item.host_path.as_deref().ok_or_else(|| ArchiveError::Io {
-                    reason: "missing host path for regular file source".to_owned(),
-                    source: None,
-                })?;
-                let (mut src_file, _) = open_safe_source_file(host, follow_symlinks)?;
-                tar.write_entry_from_reader(
+                let (mut src_file, _) = open_collected_file(
+                    item,
+                    options.follow_symlinks,
+                    #[cfg(unix)]
+                    pins,
+                )?;
+                sink.write_file(
                     &item.archive_path,
-                    ArchiveEntryKind::File,
                     &mut src_file,
                     item.size,
                     item.mode,
@@ -722,6 +859,563 @@ fn write_collected_to_tar<W: Write>(
     Ok(())
 }
 
+#[cfg(unix)]
+fn open_pinned_descendant(
+    root: &crate::archive_pin::PinnedDir,
+    relative: &std::ffi::OsStr,
+) -> Result<File, ArchiveError> {
+    let text = relative.to_string_lossy();
+    let mut parts = text.split('/').filter(|part| !part.is_empty());
+    let Some(first) = parts.next() else {
+        return Err(ArchiveError::Io {
+            reason: "missing pinned file name".to_owned(),
+            source: None,
+        });
+    };
+    let mut rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        return root
+            .open_regular_read(std::ffi::OsStr::new(first))
+            .map_err(map_io_error);
+    }
+    let file_name = rest.pop().unwrap_or(first);
+    let mut current = root
+        .open_child(std::ffi::OsStr::new(first))
+        .map_err(map_io_error)?;
+    for part in &rest {
+        current = current
+            .open_child(std::ffi::OsStr::new(part))
+            .map_err(map_io_error)?;
+    }
+    current
+        .open_regular_read(std::ffi::OsStr::new(file_name))
+        .map_err(map_io_error)
+}
+
+fn open_collected_file(
+    item: &CollectedSource,
+    follow_symlinks: bool,
+    #[cfg(unix)] pins: &[crate::archive_pin::PinnedDir],
+) -> Result<(File, fs::Metadata), ArchiveError> {
+    #[cfg(unix)]
+    if let (Some(parent), Some(name)) = (item.pinned_parent, item.pinned_name.as_deref()) {
+        let root = pins.get(parent).ok_or_else(|| ArchiveError::Io {
+            reason: "missing pinned directory for archive source".to_owned(),
+            source: None,
+        })?;
+        let file = open_pinned_descendant(root, name)?;
+        let meta = file.metadata().map_err(map_io_error)?;
+        return Ok((file, meta));
+    }
+    let host = item.host_path.as_deref().ok_or_else(|| ArchiveError::Io {
+        reason: "missing host path for regular file source".to_owned(),
+        source: None,
+    })?;
+    open_safe_source_file(host, follow_symlinks)
+}
+
+trait CreateSink {
+    fn write_dir(
+        &mut self,
+        path: &str,
+        mode: Option<u32>,
+        mtime: Option<u64>,
+    ) -> Result<(), ArchiveError>;
+
+    fn write_file(
+        &mut self,
+        path: &str,
+        file: &mut File,
+        size: u64,
+        mode: Option<u32>,
+        mtime: Option<u64>,
+    ) -> Result<(), ArchiveError>;
+}
+
+impl<W: Write> CreateSink for TarWriter<W> {
+    fn write_dir(
+        &mut self,
+        path: &str,
+        mode: Option<u32>,
+        mtime: Option<u64>,
+    ) -> Result<(), ArchiveError> {
+        self.write_entry_from_slice(path, ArchiveEntryKind::Directory, &[], mode, mtime)
+    }
+
+    fn write_file(
+        &mut self,
+        path: &str,
+        file: &mut File,
+        size: u64,
+        mode: Option<u32>,
+        mtime: Option<u64>,
+    ) -> Result<(), ArchiveError> {
+        self.write_entry_from_reader(path, ArchiveEntryKind::File, file, size, mode, mtime)
+    }
+}
+
+impl<W: Write + Seek> CreateSink for ZipWriter<'_, W> {
+    fn write_dir(
+        &mut self,
+        path: &str,
+        mode: Option<u32>,
+        mtime: Option<u64>,
+    ) -> Result<(), ArchiveError> {
+        self.write_entry_from_slice(path, ArchiveEntryKind::Directory, &[], mode, mtime)
+    }
+
+    fn write_file(
+        &mut self,
+        path: &str,
+        file: &mut File,
+        size: u64,
+        mode: Option<u32>,
+        mtime: Option<u64>,
+    ) -> Result<(), ArchiveError> {
+        self.write_entry_from_reader(path, ArchiveEntryKind::File, file, size, mode, mtime)
+    }
+}
+
+#[cfg(unix)]
+struct PinnedStream<'a> {
+    entries: &'a mut usize,
+    files: &'a mut usize,
+    dirs: &'a mut usize,
+    seen: BTreeSet<String>,
+    total_payload: u64,
+    depth: usize,
+    meta: &'a MetaBudget,
+}
+
+#[cfg(unix)]
+fn stream_pinned_sources<S: CreateSink>(
+    sink: &mut S,
+    sources: &[CreateSource],
+    options: &CreateOptions,
+    entries_written: &mut usize,
+    files_written: &mut usize,
+    dirs_created: &mut usize,
+    // Same budget `create_file` passes to `ZipWriter`. Pinned duplicate keys
+    // and directory-name buffers must not get a second 64 MiB allowance.
+    meta: &MetaBudget,
+) -> Result<(), ArchiveError> {
+    let mut stats = PinnedStream {
+        entries: entries_written,
+        files: files_written,
+        dirs: dirs_created,
+        seen: BTreeSet::new(),
+        total_payload: 0,
+        depth: 0,
+        meta,
+    };
+    for source in sources {
+        stream_one_pinned(sink, source, options, &mut stats)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn pinned_archive_prefix(source: &CreateSource, is_dir: bool) -> Result<String, ArchiveError> {
+    match &source.archive_path {
+        Some(custom) => {
+            if is_dir
+                && custom.ends_with('/')
+                && !custom.starts_with('/')
+                && !custom.starts_with('\\')
+            {
+                let trimmed = custom.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    return Err(ArchiveError::UnsafePath {
+                        reason: "archive directory prefix must not be empty".to_owned(),
+                    });
+                }
+                Ok(trimmed.to_owned())
+            } else {
+                Ok(custom.clone())
+            }
+        }
+        None => match source
+            .source_path
+            .file_name()
+            .and_then(|name| name.to_str())
+        {
+            Some(name) => Ok(name.to_owned()),
+            None if is_dir => Ok(String::new()),
+            None => Err(ArchiveError::UnsafePath {
+                reason: "source file has no valid UTF-8 file name".to_owned(),
+            }),
+        },
+    }
+}
+
+/// `(st_dev, st_ino)` widened to `u64`.
+///
+/// Darwin's `libc::stat` fields are `i32`; `MetadataExt::dev` / `ino` are `u64`.
+/// The cast is a no-op on platforms where `libc` already uses `u64`.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn libc_stat_id(stat: &libc::stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+#[cfg(unix)]
+fn stream_one_pinned<S: CreateSink>(
+    sink: &mut S,
+    source: &CreateSource,
+    options: &CreateOptions,
+    stats: &mut PinnedStream<'_>,
+) -> Result<(), ArchiveError> {
+    use std::os::unix::fs::MetadataExt as _;
+    validate_host_path(&source.source_path)?;
+    let pre = fs::symlink_metadata(&source.source_path).map_err(map_io_error)?;
+    // Classified before the pin is acquired. The opened fd must still be this
+    // inode; a swap between lstat and open must not be archived.
+    let classified = (pre.dev(), pre.ino());
+    if is_symlink_or_reparse(&pre) {
+        return Err(ArchiveError::UnsafePath {
+            reason: "source path is a symbolic link and follow_symlinks is false".to_owned(),
+        });
+    }
+    if pre.is_file() {
+        let parent = source
+            .source_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = source
+            .source_path
+            .file_name()
+            .ok_or_else(|| ArchiveError::UnsafePath {
+                reason: "source file has no file name".to_owned(),
+            })?;
+        let archive_path = match &source.archive_path {
+            Some(custom) => custom.clone(),
+            None => name
+                .to_str()
+                .ok_or_else(|| ArchiveError::UnsafePath {
+                    reason: "source file has no valid UTF-8 file name".to_owned(),
+                })?
+                .to_owned(),
+        };
+        let parent_pin = crate::archive_pin::PinnedDir::open_root(parent).map_err(map_io_error)?;
+        let stat = parent_pin.lstat(name).map_err(map_io_error)?;
+        if libc_stat_id(&stat) != classified {
+            return Err(ArchiveError::UnsafePath {
+                reason: "source file replaced before pin".to_owned(),
+            });
+        }
+        let mut file = parent_pin.open_regular_read(name).map_err(map_io_error)?;
+        let meta = file.metadata().map_err(map_io_error)?;
+        if libc_stat_id(&stat) != (meta.dev(), meta.ino()) || (meta.dev(), meta.ino()) != classified
+        {
+            return Err(ArchiveError::UnsafePath {
+                reason: "source file replaced during open".to_owned(),
+            });
+        }
+        let wrote = write_pinned_file(sink, &archive_path, &mut file, &meta, options, stats);
+        drop(file);
+        drop(parent_pin);
+        return wrote;
+    }
+    if !pre.is_dir() {
+        return Err(ArchiveError::UnsupportedEntryType {
+            reason: "source path is neither a regular file nor a directory".to_owned(),
+        });
+    }
+    let root =
+        crate::archive_pin::PinnedDir::open_root(&source.source_path).map_err(map_io_error)?;
+    let root_meta = root.metadata().map_err(map_io_error)?;
+    if (root_meta.dev(), root_meta.ino()) != classified {
+        return Err(ArchiveError::UnsafePath {
+            reason: "source directory replaced before pin".to_owned(),
+        });
+    }
+    let mut visited = BTreeSet::new();
+    visited.insert((root_meta.dev(), root_meta.ino()));
+    let base_prefix = pinned_archive_prefix(source, true)?;
+    let walked = walk_pinned_write(
+        sink,
+        &root,
+        &base_prefix,
+        &root_meta,
+        options,
+        stats,
+        &mut visited,
+    );
+    drop(root);
+    walked
+}
+
+#[cfg(unix)]
+fn write_pinned_file<S: CreateSink>(
+    sink: &mut S,
+    raw_archive_path: &str,
+    file: &mut File,
+    meta: &fs::Metadata,
+    options: &CreateOptions,
+    stats: &mut PinnedStream<'_>,
+) -> Result<(), ArchiveError> {
+    let Some(norm_path) = validate_and_normalize_archive_path(
+        raw_archive_path,
+        false,
+        options.limits.max_path_len,
+        options.limits.max_depth,
+    )?
+    else {
+        return Err(ArchiveError::UnsafePath {
+            reason: "invalid archive path for source file".to_owned(),
+        });
+    };
+    if *stats.entries >= options.limits.max_entries {
+        return Err(ArchiveError::LimitExceeded {
+            reason: format!(
+                "source entry count exceeds max_entries limit of {}",
+                options.limits.max_entries
+            ),
+        });
+    }
+    if !options.limits.allow_duplicate_entries {
+        let key = duplicate_key(&norm_path);
+        let key_len = key.len();
+        if !stats.seen.insert(key) {
+            return Err(ArchiveError::DuplicateEntry);
+        }
+        stats.meta.charge(key_len, &options.limits, None)?;
+    }
+    let size = meta.len();
+    if size > options.limits.max_file_bytes {
+        return Err(ArchiveError::LimitExceeded {
+            reason: format!(
+                "source file size {size} exceeds max_file_bytes limit of {}",
+                options.limits.max_file_bytes
+            ),
+        });
+    }
+    stats.total_payload = stats
+        .total_payload
+        .checked_add(size)
+        .filter(|&tot| tot <= options.limits.max_total_bytes)
+        .ok_or_else(|| ArchiveError::LimitExceeded {
+            reason: format!(
+                "total source bytes exceed max_total_bytes limit of {}",
+                options.limits.max_total_bytes
+            ),
+        })?;
+    sink.write_file(
+        &norm_path,
+        file,
+        size,
+        extract_unix_mode(meta),
+        extract_mtime_secs(meta),
+    )?;
+    *stats.entries += 1;
+    *stats.files += 1;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn walk_pinned_write<S: CreateSink>(
+    sink: &mut S,
+    dir: &crate::archive_pin::PinnedDir,
+    archive_prefix: &str,
+    dir_meta: &fs::Metadata,
+    options: &CreateOptions,
+    stats: &mut PinnedStream<'_>,
+    visited: &mut BTreeSet<(u64, u64)>,
+) -> Result<(), ArchiveError> {
+    use std::os::unix::fs::MetadataExt as _;
+    if stats.depth > options.limits.max_depth {
+        return Err(ArchiveError::LimitExceeded {
+            reason: format!(
+                "source directory depth exceeds max_depth limit of {}",
+                options.limits.max_depth
+            ),
+        });
+    }
+    if !archive_prefix.is_empty()
+        && let Some(norm_dir) = validate_and_normalize_archive_path(
+            archive_prefix,
+            true,
+            options.limits.max_path_len,
+            options.limits.max_depth,
+        )?
+    {
+        if *stats.entries >= options.limits.max_entries {
+            return Err(ArchiveError::LimitExceeded {
+                reason: format!(
+                    "source entry count exceeds max_entries limit of {}",
+                    options.limits.max_entries
+                ),
+            });
+        }
+        if !options.limits.allow_duplicate_entries {
+            let key = duplicate_key(&norm_dir);
+            let key_len = key.len();
+            if !stats.seen.insert(key) {
+                return Err(ArchiveError::DuplicateEntry);
+            }
+            stats.meta.charge(key_len, &options.limits, None)?;
+        }
+        sink.write_dir(
+            &norm_dir,
+            extract_unix_mode(dir_meta),
+            extract_mtime_secs(dir_meta),
+        )?;
+        *stats.entries += 1;
+        *stats.dirs += 1;
+    }
+    let remaining = options.limits.max_entries.saturating_sub(*stats.entries);
+    let mut charged_names = 0usize;
+    let names = match dir.read_names_charged(remaining, |len| {
+        stats.meta.charge(len, &options.limits, None)?;
+        charged_names = charged_names.saturating_add(len);
+        Ok(())
+    }) {
+        Ok(names) => names,
+        Err(crate::archive_pin::ChargedReadError::Charge(err)) => {
+            stats.meta.credit(charged_names);
+            return Err(err);
+        }
+        Err(crate::archive_pin::ChargedReadError::Io(err))
+            if err.kind() == io::ErrorKind::FileTooLarge =>
+        {
+            stats.meta.credit(charged_names);
+            return Err(ArchiveError::LimitExceeded {
+                reason: format!(
+                    "inspected directory children exceed max_entries limit of {}",
+                    options.limits.max_entries
+                ),
+            });
+        }
+        Err(crate::archive_pin::ChargedReadError::Io(err)) => {
+            stats.meta.credit(charged_names);
+            return Err(map_io_error(err));
+        }
+    };
+    let mut names = names;
+    names.sort();
+    let held_names = Cell::new(charged_names);
+    let _names = MetaHold {
+        budget: stats.meta,
+        bytes: &held_names,
+    };
+    let ident = (dir_meta.dev(), dir_meta.ino());
+    for name in names {
+        let name_str = name.to_str().ok_or_else(|| ArchiveError::UnsafePath {
+            reason: "directory entry name is not valid UTF-8".to_owned(),
+        })?;
+        let stat = match dir.lstat(&name) {
+            Ok(stat) => stat,
+            Err(err) => {
+                visited.remove(&ident);
+                return Err(map_io_error(err));
+            }
+        };
+        let child_archive = if archive_prefix.is_empty() {
+            name_str.to_owned()
+        } else {
+            format!("{archive_prefix}/{name_str}")
+        };
+        if crate::archive_pin::is_lnk_mode(stat.st_mode) {
+            continue;
+        }
+        if crate::archive_pin::is_dir_mode(stat.st_mode) {
+            let child = match dir.open_child(&name) {
+                Ok(child) => child,
+                Err(err) => {
+                    visited.remove(&ident);
+                    return Err(map_io_error(err));
+                }
+            };
+            let child_meta = match child.metadata() {
+                Ok(meta) => meta,
+                Err(err) => {
+                    visited.remove(&ident);
+                    return Err(map_io_error(err));
+                }
+            };
+            if libc_stat_id(&stat) != (child_meta.dev(), child_meta.ino()) {
+                visited.remove(&ident);
+                return Err(ArchiveError::UnsafePath {
+                    reason: "source directory replaced during open".to_owned(),
+                });
+            }
+            let child_ident = (child_meta.dev(), child_meta.ino());
+            if !visited.insert(child_ident) {
+                visited.remove(&ident);
+                return Err(ArchiveError::UnsafePath {
+                    reason: "directory cycle detected while walking archive sources".to_owned(),
+                });
+            }
+            stats.depth += 1;
+            let walked = walk_pinned_write(
+                sink,
+                &child,
+                &child_archive,
+                &child_meta,
+                options,
+                stats,
+                visited,
+            );
+            stats.depth -= 1;
+            drop(child);
+            if let Err(err) = walked {
+                visited.remove(&ident);
+                return Err(err);
+            }
+            visited.remove(&child_ident);
+        } else if (stat.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            let mut file = match dir.open_regular_read(&name) {
+                Ok(file) => file,
+                Err(err) => {
+                    visited.remove(&ident);
+                    return Err(map_io_error(err));
+                }
+            };
+            let meta = match file.metadata() {
+                Ok(meta) => meta,
+                Err(err) => {
+                    visited.remove(&ident);
+                    return Err(map_io_error(err));
+                }
+            };
+            if libc_stat_id(&stat) != (meta.dev(), meta.ino()) {
+                visited.remove(&ident);
+                return Err(ArchiveError::UnsafePath {
+                    reason: "source file replaced during open".to_owned(),
+                });
+            }
+            if let Err(err) =
+                write_pinned_file(sink, &child_archive, &mut file, &meta, options, stats)
+            {
+                drop(file);
+                visited.remove(&ident);
+                return Err(err);
+            }
+            drop(file);
+        } else {
+            visited.remove(&ident);
+            return Err(ArchiveError::UnsupportedEntryType {
+                reason: "encountered unsupported special file while walking directory".to_owned(),
+            });
+        }
+    }
+    visited.remove(&ident);
+    Ok(())
+}
+
+struct MetaHold<'a> {
+    budget: &'a MetaBudget,
+    bytes: &'a Cell<usize>,
+}
+
+impl Drop for MetaHold<'_> {
+    fn drop(&mut self) {
+        self.budget.credit(self.bytes.get());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_source_tree(
     source: &CreateSource,
     options: &CreateOptions,
@@ -729,7 +1423,11 @@ fn collect_source_tree(
     seen_paths: &mut BTreeSet<String>,
     visited_dirs: &mut BTreeSet<PathBuf>,
     total_payload_bytes: &mut u64,
+    meta_budget: &MetaBudget,
+    #[cfg(unix)] pins: &mut Vec<crate::archive_pin::PinnedDir>,
 ) -> Result<(), ArchiveError> {
+    #[cfg(unix)]
+    let _ = pins;
     validate_host_path(&source.source_path)?;
 
     let meta = if options.follow_symlinks {
@@ -785,6 +1483,7 @@ fn collect_source_tree(
             collected,
             seen_paths,
             total_payload_bytes,
+            meta_budget,
         )?;
         return Ok(());
     }
@@ -804,6 +1503,7 @@ fn collect_source_tree(
         seen_paths,
         visited_dirs,
         total_payload_bytes,
+        meta_budget,
     )
 }
 
@@ -817,6 +1517,7 @@ fn walk_dir_recursive(
     seen_paths: &mut BTreeSet<String>,
     visited_dirs: &mut BTreeSet<PathBuf>,
     total_payload_bytes: &mut u64,
+    meta_budget: &MetaBudget,
 ) -> Result<(), ArchiveError> {
     let canon_dir = fs::canonicalize(dir_path).map_err(map_io_error)?;
     if !visited_dirs.insert(canon_dir.clone()) {
@@ -841,13 +1542,23 @@ fn walk_dir_recursive(
                 ),
             });
         }
-        if !options.limits.allow_duplicate_entries && !seen_paths.insert(norm_dir.to_lowercase()) {
-            return Err(ArchiveError::DuplicateEntry);
+        if !options.limits.allow_duplicate_entries {
+            let key = duplicate_key(&norm_dir);
+            let key_len = key.len();
+            if !seen_paths.insert(key) {
+                return Err(ArchiveError::DuplicateEntry);
+            }
+            meta_budget.charge(key_len, &options.limits, None)?;
         }
+        meta_budget.charge(norm_dir.len(), &options.limits, None)?;
         collected.push(CollectedSource {
             archive_path: norm_dir,
             kind: ArchiveEntryKind::Directory,
             host_path: None,
+            #[cfg(unix)]
+            pinned_parent: None,
+            #[cfg(unix)]
+            pinned_name: None,
             size: 0,
             mode: extract_unix_mode(dir_meta),
             mtime: extract_mtime_secs(dir_meta),
@@ -855,13 +1566,33 @@ fn walk_dir_recursive(
     }
 
     let mut children = Vec::new();
+    let held = Cell::new(0usize);
+    let _child_names = MetaHold {
+        budget: meta_budget,
+        bytes: &held,
+    };
+    let mut inspected = 0usize;
     for entry_res in fs::read_dir(dir_path).map_err(map_io_error)? {
+        inspected += 1;
+        if inspected > options.limits.max_entries {
+            return Err(ArchiveError::LimitExceeded {
+                reason: format!(
+                    "inspected directory children exceed max_entries limit of {}",
+                    options.limits.max_entries
+                ),
+            });
+        }
         let entry = entry_res.map_err(map_io_error)?;
         let name_os = entry.file_name();
         let name = name_os.to_str().ok_or_else(|| ArchiveError::UnsafePath {
             reason: "directory entry name is not valid UTF-8".to_owned(),
         })?;
-        children.push((name.to_owned(), entry.path()));
+        let owned = name.to_owned();
+        let child_path = entry.path();
+        let add = owned.len().saturating_add(child_path.as_os_str().len());
+        meta_budget.charge(add, &options.limits, None)?;
+        held.set(held.get().saturating_add(add));
+        children.push((owned, child_path));
     }
     children.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -899,6 +1630,7 @@ fn walk_dir_recursive(
                 seen_paths,
                 visited_dirs,
                 total_payload_bytes,
+                meta_budget,
             )?;
         } else if resolved_meta.is_file() {
             record_file_source(
@@ -909,6 +1641,7 @@ fn walk_dir_recursive(
                 collected,
                 seen_paths,
                 total_payload_bytes,
+                meta_budget,
             )?;
         } else {
             visited_dirs.remove(&canon_dir);
@@ -922,6 +1655,7 @@ fn walk_dir_recursive(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_file_source(
     host_path: &Path,
     raw_archive_path: &str,
@@ -930,6 +1664,7 @@ fn record_file_source(
     collected: &mut Vec<CollectedSource>,
     seen_paths: &mut BTreeSet<String>,
     total_payload_bytes: &mut u64,
+    meta_budget: &MetaBudget,
 ) -> Result<(), ArchiveError> {
     let Some(norm_path) = validate_and_normalize_archive_path(
         raw_archive_path,
@@ -951,9 +1686,19 @@ fn record_file_source(
             ),
         });
     }
-    if !options.limits.allow_duplicate_entries && !seen_paths.insert(norm_path.to_lowercase()) {
-        return Err(ArchiveError::DuplicateEntry);
+    if !options.limits.allow_duplicate_entries {
+        let key = duplicate_key(&norm_path);
+        let key_len = key.len();
+        if !seen_paths.insert(key) {
+            return Err(ArchiveError::DuplicateEntry);
+        }
+        meta_budget.charge(key_len, &options.limits, None)?;
     }
+    meta_budget.charge(
+        norm_path.len().saturating_add(host_path.as_os_str().len()),
+        &options.limits,
+        None,
+    )?;
 
     let size = meta.len();
     if size > options.limits.max_file_bytes {
@@ -978,6 +1723,10 @@ fn record_file_source(
         archive_path: norm_path,
         kind: ArchiveEntryKind::File,
         host_path: Some(host_path.to_path_buf()),
+        #[cfg(unix)]
+        pinned_parent: None,
+        #[cfg(unix)]
+        pinned_name: None,
         size,
         mode: extract_unix_mode(meta),
         mtime: extract_mtime_secs(meta),
@@ -990,6 +1739,9 @@ fn open_archive_for_read(
     format: Option<ArchiveFormat>,
 ) -> Result<(File, ArchiveFormat), ArchiveError> {
     validate_host_path(path)?;
+    #[cfg(unix)]
+    let mut file = crate::archive_pin::open_regular_nonblock(path).map_err(map_io_error)?;
+    #[cfg(not(unix))]
     let mut file = File::open(path).map_err(map_io_error)?;
     let meta = file.metadata().map_err(map_io_error)?;
     if !meta.is_file() {
@@ -1041,7 +1793,7 @@ fn unpack_tar_stream<R: Read>(
             mode: meta.mode,
             mtime: meta.mtime,
         });
-        Ok(())
+        Ok(true)
     })?;
     Ok(out)
 }
@@ -1050,13 +1802,15 @@ fn visit_tar_file<F>(
     file: &mut File,
     format: ArchiveFormat,
     limits: &ArchiveLimits,
+    total_bytes: &std::cell::Cell<u64>,
+    meta: &MetaBudget,
     mut on_entry: F,
 ) -> Result<(), ArchiveError>
 where
     F: FnMut(
         crate::archive::tar::TarEntryMeta,
         &mut crate::archive::tar::TarPayloadReader<'_, Box<dyn Read + '_>>,
-    ) -> Result<(), ArchiveError>,
+    ) -> Result<bool, ArchiveError>,
 {
     match format {
         ArchiveFormat::Tar => {
@@ -1064,7 +1818,9 @@ where
                 Box::new(BufReader::new(file)) as Box<dyn Read>,
                 limits,
             );
-            read_tar_stream(&mut stream, limits, |meta, payload| on_entry(meta, payload))
+            read_tar_stream_budget(&mut stream, limits, total_bytes, meta, |entry, payload| {
+                on_entry(entry, payload)
+            })
         }
         ArchiveFormat::TarGz => {
             let counter = Rc::new(Cell::new(0));
@@ -1075,7 +1831,9 @@ where
                 counter,
                 limits,
             );
-            read_tar_stream(&mut stream, limits, |meta, payload| on_entry(meta, payload))
+            read_tar_stream_budget(&mut stream, limits, total_bytes, meta, |entry, payload| {
+                on_entry(entry, payload)
+            })
         }
         ArchiveFormat::TarZst => {
             let counter = Rc::new(Cell::new(0));
@@ -1086,7 +1844,9 @@ where
                 counter,
                 limits,
             );
-            read_tar_stream(&mut stream, limits, |meta, payload| on_entry(meta, payload))
+            read_tar_stream_budget(&mut stream, limits, total_bytes, meta, |entry, payload| {
+                on_entry(entry, payload)
+            })
         }
         ArchiveFormat::Zip => unreachable!("visit_tar_file called for Zip"),
     }
@@ -1112,22 +1872,61 @@ fn new_bounded_zstd_decoder<R: Read>(
 }
 
 enum GzState<R: Read> {
-    Header(BufReader<R>),
-    Body(DeflateDecoder<BufReader<R>>, Crc, u32),
+    Header(BufReader<BudgetRead<R>>),
+    Body(DeflateDecoder<BufReader<BudgetRead<R>>>, Crc, u32),
     Eof,
     Poisoned,
 }
 
 /// Multi-member RFC 1952 gzip decoder that bounds header metadata (`FEXTRA`,
 /// `FNAME`, `FCOMMENT`) to `MAX_GZIP_HEADER_BYTES` before reading member payloads.
+const MAX_GZIP_MEMBERS: usize = 64;
+const MAX_GZIP_COMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
+struct BudgetRead<R: Read> {
+    inner: R,
+    read: u64,
+}
+
+impl<R: Read> Read for BudgetRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.read > MAX_GZIP_COMPRESSED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gzip compressed input exceeds budget",
+            ));
+        }
+        // EOF exactly at the ceiling is a complete input. Fail only when at
+        // least one more byte exists past 256 MiB.
+        if self.read == MAX_GZIP_COMPRESSED_BYTES {
+            let mut probe = [0u8; 1];
+            let extra = self.inner.read(&mut probe)?;
+            if extra == 0 {
+                return Ok(0);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gzip compressed input exceeds budget",
+            ));
+        }
+        let room = (MAX_GZIP_COMPRESSED_BYTES - self.read) as usize;
+        let limit = buf.len().min(room);
+        let n = self.inner.read(&mut buf[..limit])?;
+        self.read = self.read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
 struct BoundedMultiGzDecoder<R: Read> {
     state: GzState<R>,
+    members: usize,
 }
 
 impl<R: Read> BoundedMultiGzDecoder<R> {
     fn new(inner: R) -> Self {
         Self {
-            state: GzState::Header(BufReader::new(inner)),
+            state: GzState::Header(BufReader::new(BudgetRead { inner, read: 0 })),
+            members: 0,
         }
     }
 }
@@ -1229,6 +2028,14 @@ impl<R: Read> Read for BoundedMultiGzDecoder<R> {
             match state {
                 GzState::Header(mut reader) => match read_bounded_gzip_header(&mut reader) {
                     Ok(true) => {
+                        self.members += 1;
+                        if self.members > MAX_GZIP_MEMBERS {
+                            self.state = GzState::Eof;
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "gzip member count exceeds limit",
+                            ));
+                        }
                         self.state = GzState::Body(DeflateDecoder::new(reader), Crc::new(), 0);
                     }
                     Ok(false) => {

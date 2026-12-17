@@ -17,8 +17,8 @@ struct SprigLimits {
 impl SprigLimits {
     fn from_options(options: &TemplateOptions) -> Self {
         Self {
-            output_length: options.max_output_length,
-            iterations: options.max_iterations,
+            output_length: options.effective_max_output_length(),
+            iterations: options.effective_max_iterations(),
             nesting_depth: options.effective_max_nesting_depth(),
         }
     }
@@ -146,6 +146,12 @@ pub(crate) fn json_object_to_map(
 /// assert_eq!(out, Value::String("HELLO".to_owned()));
 /// ```
 pub fn sprig_call(name: &str, arguments: &[GotmplValue]) -> Result<GotmplValue, GotmplError> {
+    if matches!(name, "env" | "expandenv") {
+        return Err(GotmplError::Function {
+            name: name.to_owned(),
+            message: format!("unknown template function: {name}"),
+        });
+    }
     sprig_call_bounded(
         name,
         arguments,
@@ -1256,13 +1262,22 @@ pub(crate) fn build_func_map(options: &TemplateOptions) -> FuncMap {
     let bounded_call =
         move |name: &str, arguments: &[GotmplValue]| sprig_call_bounded(name, arguments, limits);
     if options.sprig {
+        // TMPL-18: `env`/`expandenv` dispatch through a context with no
+        // environment, so they would silently return "". Do not register
+        // them; templates fail loudly with an unknown-function error.
+        let not_env = |names: Vec<&'static str>| -> Vec<&'static str> {
+            names
+                .into_iter()
+                .filter(|n| !matches!(*n, "env" | "expandenv"))
+                .collect()
+        };
         if options.hermetic {
-            let names = neotales_sprig::hermetic_names();
+            let names = not_env(neotales_sprig::hermetic_names());
             functions
                 .register_group("sprig-hermetic", &names, bounded_call)
                 .expect("group name is non-empty");
         } else {
-            let names = neotales_sprig::helper_names();
+            let names = not_env(neotales_sprig::helper_names());
             functions
                 .register_group("sprig", &names, bounded_call)
                 .expect("group name is non-empty");

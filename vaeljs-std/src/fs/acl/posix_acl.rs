@@ -15,11 +15,11 @@ use crate::fs::acl::error::AclErrorCode;
 #[cfg(unix)]
 use crate::fs::acl::error::map_io_error;
 #[cfg(target_os = "linux")]
-use crate::fs::acl::xattr::{get_xattr, remove_xattr, set_xattr};
+use crate::fs::acl::xattr::get_xattr;
 #[cfg(unix)]
 use crate::fs::acl::{
     AclInfo, AclScheme, SetAclOptions, get_mode, is_symlink_or_reparse, normalize_no_follow_path,
-    set_mode, validate_path,
+    validate_path,
 };
 
 use crate::fs::acl::xattr::MAX_XATTR_SIZE;
@@ -109,6 +109,11 @@ pub fn parse_posix_acl_xattr(bytes: &[u8]) -> Result<Vec<AclEntry>, AclError> {
             ));
         }
 
+        if matches!(tag, ACL_USER | ACL_GROUP) && id == ACL_UNDEFINED_ID {
+            return Err(AclError::invalid_argument(
+                "named POSIX ACL entry must not use ACL_UNDEFINED_ID",
+            ));
+        }
         let principal = match tag {
             ACL_USER_OBJ => "owner".to_owned(),
             ACL_USER => format!("user:{id}"),
@@ -128,6 +133,34 @@ pub fn parse_posix_acl_xattr(bytes: &[u8]) -> Result<Vec<AclEntry>, AclError> {
         }
 
         entries.push(entry_from_bits(principal, perm));
+    }
+
+    let mut has_owner = false;
+    let mut has_group = false;
+    let mut has_other = false;
+    let mut has_mask = false;
+    let mut has_named = false;
+    for entry in &entries {
+        match entry.principal.as_str() {
+            "owner" => has_owner = true,
+            "group" => has_group = true,
+            "other" => has_other = true,
+            "mask" => has_mask = true,
+            principal if principal.starts_with("user:") || principal.starts_with("group:") => {
+                has_named = true;
+            }
+            _ => {}
+        }
+    }
+    if !has_owner || !has_group || !has_other {
+        return Err(AclError::invalid_argument(
+            "POSIX ACL must include owner, group, and other entries",
+        ));
+    }
+    if has_named && !has_mask {
+        return Err(AclError::invalid_argument(
+            "POSIX ACL with named user or group entries must include a mask",
+        ));
     }
 
     Ok(entries)
@@ -355,13 +388,14 @@ pub(crate) fn set_acl_unix(
         }
     }
 
-    let current_mode = get_mode(target.as_ref(), opts.follow_symlinks)?;
-    let special_bits = current_mode.permissions & 0o7000;
+    let pinned = open_acl_fd(target.as_ref(), opts.follow_symlinks)?;
+    let current_mode = pinned_mode(&pinned)?;
+    let special_bits = current_mode & 0o7000;
 
     let merged: Vec<AclEntry> = if opts.replace {
         entries.to_vec()
     } else {
-        let current = get_acl_unix(target.as_ref(), opts.follow_symlinks)?;
+        let current = acl_from_fd(&pinned, current_mode)?;
         let mut combined = current.entries;
         for incoming in entries {
             let canonical = AclPrincipal::parse_posix(&incoming.principal)?.canonical_string();
@@ -381,6 +415,25 @@ pub(crate) fn set_acl_unix(
         }
         combined
     };
+
+    // FS-07: a replacing ACL must name all three base classes. Seeding omitted
+    // classes with zero silently zeroes owner/group/other (a lockout footgun).
+    if opts.replace {
+        let mut has = [false; 3];
+        for entry in &merged {
+            match AclPrincipal::parse_posix(&entry.principal)? {
+                AclPrincipal::Owner => has[0] = true,
+                AclPrincipal::Group => has[1] = true,
+                AclPrincipal::Other => has[2] = true,
+                _ => {}
+            }
+        }
+        if !has.iter().all(|v| *v) {
+            return Err(AclError::invalid_argument(
+                "replace ACL entries must include owner, group and other principals",
+            ));
+        }
+    }
 
     let mut owner_bits: u32 = 0;
     let mut group_bits: u32 = 0;
@@ -405,25 +458,12 @@ pub(crate) fn set_acl_unix(
     }
 
     if !has_extended {
+        let new_mode = special_bits | (owner_bits << 6) | (group_bits << 3) | other_bits;
         #[cfg(target_os = "linux")]
         if opts.replace {
-            match remove_xattr(
-                target.as_ref(),
-                POSIX_ACL_ACCESS_XATTR,
-                opts.follow_symlinks,
-            ) {
-                Ok(()) => {}
-                Err(err)
-                    if matches!(
-                        err.code(),
-                        AclErrorCode::NotFound | AclErrorCode::Unsupported
-                    ) => {}
-                Err(err) => return Err(err),
-            }
+            return commit_mode_on_fd(&pinned, new_mode, true);
         }
-
-        let new_mode = special_bits | (owner_bits << 6) | (group_bits << 3) | other_bits;
-        return set_mode(target.as_ref(), new_mode, opts.follow_symlinks);
+        return commit_mode_on_fd(&pinned, new_mode, false);
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -461,22 +501,159 @@ pub(crate) fn set_acl_unix(
         }
 
         let encoded = encode_posix_acl_xattr(&complete)?;
-        set_xattr(
-            target.as_ref(),
-            POSIX_ACL_ACCESS_XATTR,
-            &encoded,
-            opts.follow_symlinks,
-        )?;
-
+        fset_xattr(&pinned, &encoded)?;
         if special_bits != 0 {
-            let updated_mode = get_mode(target.as_ref(), opts.follow_symlinks)?;
-            set_mode(
-                target.as_ref(),
-                special_bits | (updated_mode.permissions & 0o777),
-                opts.follow_symlinks,
-            )?;
+            let updated = pinned_mode(&pinned)?;
+            commit_mode_on_fd(&pinned, special_bits | (updated & 0o777), false)?;
         }
-
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+struct PinnedAcl {
+    file: fs::File,
+}
+
+#[cfg(unix)]
+fn open_acl_fd(path: &Path, follow_symlinks: bool) -> Result<PinnedAcl, AclError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    validate_path(path)?;
+    let mut open_opts = fs::OpenOptions::new();
+    let flags =
+        libc::O_CLOEXEC | libc::O_NONBLOCK | if follow_symlinks { 0 } else { libc::O_NOFOLLOW };
+    open_opts.read(true).custom_flags(flags);
+    let file = match open_opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(AclError::symlink_refused(
+                "refusing to set ACL through a symbolic link",
+            ));
+        }
+        Err(err) => return Err(map_io_error(err)),
+    };
+    let meta = file.metadata().map_err(map_io_error)?;
+    if is_symlink_or_reparse(&meta) || !(meta.is_file() || meta.is_dir()) {
+        return Err(AclError::unsupported(
+            "ACL replacement requires a regular file or directory",
+        ));
+    }
+    Ok(PinnedAcl { file })
+}
+
+#[cfg(unix)]
+fn pinned_mode(pinned: &PinnedAcl) -> Result<u32, AclError> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(pinned.file.metadata().map_err(map_io_error)?.mode() & 0o7777)
+}
+
+#[cfg(unix)]
+fn acl_from_fd(pinned: &PinnedAcl, mode: u32) -> Result<AclInfo, AclError> {
+    #[cfg(target_os = "linux")]
+    let entries = match fget_xattr(pinned)? {
+        Some(raw) => parse_posix_acl_xattr(&raw)?,
+        None => mode_entries_from_permissions(mode),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let entries = mode_entries_from_permissions(mode);
+    Ok(AclInfo {
+        scheme: AclScheme::Posix,
+        mode: Some(mode),
+        entries,
+    })
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn commit_mode_on_fd(pinned: &PinnedAcl, mode: u32, remove_extended: bool) -> Result<(), AclError> {
+    use std::os::fd::AsRawFd;
+    let fd = pinned.file.as_raw_fd();
+    if remove_extended {
+        // Probe the pinned fd before any mode change. Unsupported xattrs must
+        // fail here, and a missing ACL xattr must not require fremovexattr.
+        #[cfg(target_os = "linux")]
+        let has_extended = match fget_xattr(pinned) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) => return Err(err),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let has_extended = false;
+        if has_extended {
+            let restrictive = mode & !0o070;
+            if unsafe { libc::fchmod(fd, restrictive as libc::mode_t) } != 0 {
+                return Err(map_io_error(std::io::Error::last_os_error()));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let name =
+                    std::ffi::CString::new(POSIX_ACL_ACCESS_XATTR).expect("static xattr name");
+                let removed = unsafe { libc::fremovexattr(fd, name.as_ptr()) };
+                if removed != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ENODATA) {
+                        return Err(map_io_error(err));
+                    }
+                }
+            }
+        }
+    }
+    if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
+        return Err(map_io_error(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn fget_xattr(pinned: &PinnedAcl) -> Result<Option<Vec<u8>>, AclError> {
+    use std::os::fd::AsRawFd;
+    let name = std::ffi::CString::new(POSIX_ACL_ACCESS_XATTR).expect("static xattr name");
+    let fd = pinned.file.as_raw_fd();
+    let mut size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
+    if size < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENODATA) {
+            return Ok(None);
+        }
+        return Err(map_io_error(err));
+    }
+    if size as usize > MAX_XATTR_SIZE {
+        return Err(AclError::limit_exceeded(
+            "extended attribute value exceeds 64 KiB limit",
+        ));
+    }
+    let mut buf = vec![0u8; size as usize];
+    size = unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if size < 0 {
+        return Err(map_io_error(std::io::Error::last_os_error()));
+    }
+    buf.truncate(size as usize);
+    Ok(Some(buf))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn fset_xattr(pinned: &PinnedAcl, value: &[u8]) -> Result<(), AclError> {
+    use std::os::fd::AsRawFd;
+    if value.len() > MAX_XATTR_SIZE {
+        return Err(AclError::limit_exceeded(
+            "extended attribute value exceeds 64 KiB limit",
+        ));
+    }
+    let name = std::ffi::CString::new(POSIX_ACL_ACCESS_XATTR).expect("static xattr name");
+    let rc = unsafe {
+        libc::fsetxattr(
+            pinned.file.as_raw_fd(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(map_io_error(std::io::Error::last_os_error()))
     }
 }

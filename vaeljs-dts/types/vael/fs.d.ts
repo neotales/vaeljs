@@ -188,10 +188,12 @@ declare module "vael:fs" {
    * Caller-owned open file; close/dispose on every exit, after awaiting active work.
    * One operation may be in flight: concurrent calls fail VAEL_FS_BAD_RESOURCE.
    * Streams share the cursor and own their direction until terminal/cancel/abort;
-   * EOF or stream close never closes this file. There is no seek or raw descriptor.
+   * EOF or stream close never closes this file. `seek` moves that shared cursor.
+   * `readAt` is positional and does not move it. There is no raw descriptor.
+   * Whole-file reads are capped at 32 MiB even when `maxBytes` is omitted.
    * @since 0.0.0-alpha.15
    */
-  export interface FsFile extends Disposable {
+  export interface FsFile extends Disposable, AsyncDisposable {
     /**
      * Cached 64 KiB pull stream; requires read access. Caller still owns file disposal.
      * @throws {Error} VAEL_FS_BAD_RESOURCE for closed/forged/non-readable handles.
@@ -486,6 +488,118 @@ declare module "vael:fs" {
    * @since 0.0.0-alpha.15
    */
     truncateSync(len?: number): void;
+  /**
+   * Move the shared file cursor to an absolute byte offset.
+   * @param position Nonnegative safe-integer byte offset.
+   * @returns The resulting cursor position.
+   * @throws {TypeError} Position is not a number.
+   * @throws {RangeError} Position is negative, fractional, or not a safe integer.
+   * @throws {Error} VAEL_FS_BAD_RESOURCE for a closed, forged, or busy handle.
+   * @example
+   * ```ts
+   * import { mktemp, open, rm, writeFile } from "vael:fs";
+   * const path = await mktemp();
+   * try { await writeFile(path, "abcdef"); using file = await open(path); await file.seek(2); }
+   * finally { await rm(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+    seek(position: number): Promise<number>;
+  /**
+   * Synchronously move the shared file cursor.
+   * @param position Nonnegative safe-integer byte offset.
+   * @returns The resulting cursor position.
+   * @throws {TypeError} Position is not a number.
+   * @throws {RangeError} Position is negative, fractional, or not a safe integer.
+   * @throws {Error} VAEL_FS_BAD_RESOURCE for a closed, forged, or busy handle.
+   * @example
+   * ```ts
+   * import { mktempSync, openSync, rmSync, writeFileSync } from "vael:fs";
+   * const path = mktempSync();
+   * try { writeFileSync(path, "abcdef"); using file = openSync(path); file.seekSync(2); }
+   * finally { rmSync(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+    seekSync(position: number): number;
+  /**
+   * Read into a buffer at an absolute offset without moving the shared cursor.
+   * @param buffer Destination view, at most 1 MiB.
+   * @param position Nonnegative safe-integer byte offset.
+   * @returns Bytes copied, or 0 at EOF.
+   * @throws {TypeError} Destination view or position is invalid.
+   * @throws {RangeError} Position is not a safe integer, or the buffer exceeds 1 MiB.
+   * @throws {Error} VAEL_FS_BAD_RESOURCE for a closed, non-readable, or busy handle.
+   * @example
+   * ```ts
+   * import { mktemp, open, rm, writeFile } from "vael:fs";
+   * const path = await mktemp();
+   * try { await writeFile(path, "abcdef"); using file = await open(path); await file.readAt(new Uint8Array(3), 2); }
+   * finally { await rm(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+    readAt(buffer: Uint8Array, position: number): Promise<number>;
+  /**
+   * Synchronously read at an absolute offset without moving the shared cursor.
+   * @param buffer Destination view, at most 1 MiB.
+   * @param position Nonnegative safe-integer byte offset.
+   * @returns Bytes copied, or 0 at EOF.
+   * @throws {TypeError} Destination view or position is invalid.
+   * @throws {RangeError} Position is not a safe integer, or the buffer exceeds 1 MiB.
+   * @throws {Error} VAEL_FS_BAD_RESOURCE for a closed, non-readable, or busy handle.
+   * @example
+   * ```ts
+   * import { mktempSync, openSync, rmSync, writeFileSync } from "vael:fs";
+   * const path = mktempSync();
+   * try { writeFileSync(path, "abcdef"); using file = openSync(path); file.readAtSync(new Uint8Array(3), 2); }
+   * finally { rmSync(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+    readAtSync(buffer: Uint8Array, position: number): number;
+  /**
+   * Read from the shared cursor until EOF, capped at 32 MiB.
+   * @returns The bytes that were read.
+   * @throws {Error} VAEL_FS_TOO_LARGE above 32 MiB, or VAEL_FS_BAD_RESOURCE when closed or busy.
+   * @example
+   * ```ts
+   * import { mktemp, open, rm, writeFile } from "vael:fs";
+   * const path = await mktemp();
+   * try { await writeFile(path, "hi"); using file = await open(path); await file.readAll(); }
+   * finally { await rm(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+    readAll(): Promise<Uint8Array>;
+  /**
+   * Synchronously read from the shared cursor until EOF, capped at 32 MiB.
+   * @returns The bytes that were read.
+   * @throws {Error} VAEL_FS_TOO_LARGE above 32 MiB, or VAEL_FS_BAD_RESOURCE when closed or busy.
+   * @example
+   * ```ts
+   * import { mktempSync, openSync, rmSync, writeFileSync } from "vael:fs";
+   * const path = mktempSync();
+   * try { writeFileSync(path, "hi"); using file = openSync(path); file.readAllSync(); }
+   * finally { rmSync(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+    readAllSync(): Uint8Array;
+  /**
+   * Wait for in-flight work, then close this file.
+   * @returns Nothing after the handle is closed.
+   * @throws {Error} VAEL_FS_BAD_RESOURCE for a forged or busy receiver.
+   * @example
+   * ```ts
+   * import { mktemp, open, rm } from "vael:fs";
+   * const path = await mktemp();
+   * try { const file = await open(path); await file[Symbol.asyncDispose](); }
+   * finally { await rm(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+    [Symbol.asyncDispose](): Promise<void>;
   /**
    * Set access/modification times on this inode, including virtual files.
    * @param atime Access instant: epoch seconds or a valid Date.
@@ -972,7 +1086,7 @@ declare module "vael:fs" {
    * @param dir Directory path or local file URL.
    * @returns Completion; concurrent writers and partial failures are not rolled back.
    * @throws {TypeError} Invalid path type.
-   * @throws {Error} VAEL_FS_INVALID_ARGUMENT for a terminal symlink;
+   * @throws {Error} VAEL_FS_NOT_A_DIRECTORY for a terminal symlink;
    * VAEL_FS_NOT_A_DIRECTORY, VAEL_FS_INVALID_PATH or VAEL_FS_PERMISSION_DENIED
    * for path failures; VAEL_FS_TOO_LARGE for quotas; VAEL_FS_IO on deletion/creation failure.
    * @example
@@ -990,7 +1104,7 @@ declare module "vael:fs" {
    * @param dir Directory path or local file URL.
    * @returns Nothing after completion; partial removals are not rolled back.
    * @throws {TypeError} Invalid path type.
-   * @throws {Error} VAEL_FS_INVALID_ARGUMENT for a terminal symlink;
+   * @throws {Error} VAEL_FS_NOT_A_DIRECTORY for a terminal symlink;
    * VAEL_FS_NOT_A_DIRECTORY, VAEL_FS_INVALID_PATH or VAEL_FS_PERMISSION_DENIED
    * for path failures; VAEL_FS_TOO_LARGE for quotas; VAEL_FS_IO on deletion/creation failure.
    * @example
@@ -1760,6 +1874,66 @@ declare module "vael:fs" {
    */
   export function readTextFile(path: string | URL, options?: ReadFileOptions): Promise<string>;
   /**
+   * Read a UTF-8 file and parse it as JSON.
+   * @param path File path or local file URL.
+   * @param options Optional read limits.
+   * @returns Parsed JSON value.
+   * @example
+   * ```ts
+   * import { readJson, writeJson, mktemp, rm } from "vael:fs";
+   * const path = await mktemp();
+   * try { await writeJson(path, { ok: true }); await readJson(path); }
+   * finally { await rm(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+  export function readJson(path: string | URL, options?: ReadFileOptions): Promise<unknown>;
+  /**
+   * Synchronously read a UTF-8 file and parse it as JSON.
+   * @param path File path or local file URL.
+   * @param options Optional read limits.
+   * @returns Parsed JSON value.
+   * @example
+   * ```ts
+   * import { readJsonSync, writeJsonSync, mktempSync, rmSync } from "vael:fs";
+   * const path = mktempSync();
+   * try { writeJsonSync(path, { ok: true }); readJsonSync(path); }
+   * finally { rmSync(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+  export function readJsonSync(path: string | URL, options?: ReadFileOptions): unknown;
+  /**
+   * Read a UTF-8 file and yield its lines.
+   * @param path File path or local file URL.
+   * @param options Optional read limits.
+   * @returns Async iterator of lines without trailing newlines.
+   * @example
+   * ```ts
+   * import { readTextFileLines, writeTextFile, mktemp, rm } from "vael:fs";
+   * const path = await mktemp();
+   * try { await writeTextFile(path, "a\nb\n"); for await (const line of readTextFileLines(path)) { line; } }
+   * finally { await rm(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+  export function readTextFileLines(path: string | URL, options?: ReadFileOptions): AsyncIterableIterator<string>;
+  /**
+   * Synchronously read a UTF-8 file and return its lines.
+   * @param path File path or local file URL.
+   * @param options Optional read limits.
+   * @returns Frozen array of lines without a trailing empty line.
+   * @example
+   * ```ts
+   * import { readTextFileLinesSync, writeTextFileSync, mktempSync, rmSync } from "vael:fs";
+   * const path = mktempSync();
+   * try { writeTextFileSync(path, "a\nb\n"); readTextFileLinesSync(path); }
+   * finally { rmSync(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+  export function readTextFileLinesSync(path: string | URL, options?: ReadFileOptions): readonly string[];
+  /**
    * Synchronously decode a whole file as strict UTF-8, preserving BOM contents.
    * @param path File path or local file URL, following terminal links.
    * @param options Encoded-byte ceiling, unlimited by default within quotas; defined signals refused.
@@ -2398,6 +2572,38 @@ declare module "vael:fs" {
    * @since 0.0.0-alpha.0
    */
   export function writeTextFile(path: string | URL, data: string | ReadableStream<string>, options?: WriteFileOptions): Promise<void>;
+  /**
+   * Atomically write `value` as JSON text.
+   * @param path Destination path or local file URL.
+   * @param value JSON-serializable value.
+   * @param options Atomic write options.
+   * @returns Resolves when the name is published.
+   * @example
+   * ```ts
+   * import { writeJson, mktemp, rm } from "vael:fs";
+   * const path = await mktemp();
+   * try { await writeJson(path, { ok: true }); }
+   * finally { await rm(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+  export function writeJson(path: string | URL, value: unknown, options?: AtomicWriteOptions): Promise<void>;
+  /**
+   * Synchronously and atomically write `value` as JSON text.
+   * @param path Destination path or local file URL.
+   * @param value JSON-serializable value.
+   * @param options Atomic write options.
+   * @returns Nothing after the name is published.
+   * @example
+   * ```ts
+   * import { writeJsonSync, mktempSync, rmSync } from "vael:fs";
+   * const path = mktempSync();
+   * try { writeJsonSync(path, { ok: true }); }
+   * finally { rmSync(path); }
+   * ```
+   * @since 0.0.0-alpha.20
+   */
+  export function writeJsonSync(path: string | URL, value: unknown, options?: AtomicWriteOptions): void;
   /**
    * Synchronously write strict UTF-8, rejecting unpaired surrogates before file creation/truncation.
    * Create/truncate by default; operational failure can leave partial output.

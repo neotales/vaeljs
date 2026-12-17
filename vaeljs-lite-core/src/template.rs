@@ -21,7 +21,11 @@ use rquickjs::{
     object::Property,
     qjs,
 };
-use vaeljs_std::template::{CompiledTemplate, TemplateError, TemplateOptions, TemplateSet};
+use vaeljs_std::template::{
+    CompiledTemplate, MAX_FUNCTION_CALLS_CEILING, MAX_ITERATIONS_CEILING, MAX_NESTING_DEPTH,
+    MAX_OUTPUT_LENGTH_CEILING, MAX_SOURCE_LENGTH_CEILING, MissingValue, TemplateError,
+    TemplateOptions, TemplateSet,
+};
 
 use crate::native::{define_own_method, freeze_native, parse_options, throw_coded_error};
 
@@ -32,10 +36,40 @@ const EXPORTS: &[&str] = &["render", "compile", "createTemplateSet", "escapeHtml
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 const MAX_DATA_DEPTH: usize = 128;
 const MAX_DATA_NODES: usize = 100_000;
-const MAX_DATA_BYTES_DEFAULT: usize = 4 * 1024 * 1024;
+const MAX_DATA_BYTES_DEFAULT: usize = 8 * 1024 * 1024;
 const MAX_DATA_BYTES_SANDBOXED: usize = 1024 * 1024;
 
-struct TemplateBrand(CompiledTemplate);
+const MAX_TEMPLATE_HANDLES: usize = 4096;
+
+struct TemplateSlot(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl Drop for TemplateSlot {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+fn reserve_template_slot(ctx: &Ctx<'_>) -> Result<TemplateSlot> {
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let slots = state.template_slots.clone();
+    drop(state);
+    if slots.get() >= MAX_TEMPLATE_HANDLES {
+        // Reclaim unreachable compiled templates before refusing.
+        unsafe { qjs::JS_RunGC(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) };
+    }
+    if slots.get() >= MAX_TEMPLATE_HANDLES {
+        return Err(throw_template_error(
+            ctx,
+            TemplateError::LimitExceeded("compiled template handle count exceeds 4096".to_owned()),
+        ));
+    }
+    slots.set(slots.get() + 1);
+    Ok(TemplateSlot(slots))
+}
+
+struct TemplateBrand(CompiledTemplate, #[allow(dead_code)] TemplateSlot);
 
 impl<'js> Trace<'js> for TemplateBrand {
     fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
@@ -54,7 +88,7 @@ impl<'js> JsClass<'js> for TemplateBrand {
     }
 }
 
-struct TemplateSetBrand(RefCell<TemplateSet>);
+struct TemplateSetBrand(RefCell<TemplateSet>, #[allow(dead_code)] TemplateSlot);
 
 impl<'js> Trace<'js> for TemplateSetBrand {
     fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
@@ -236,6 +270,45 @@ fn throw_coded_range_error(ctx: &Ctx<'_>, code: &str, message: &str) -> rquickjs
     throw_coded_native_error(ctx, ctor.as_ref(), code, message)
 }
 
+fn read_budgeted_string<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    bytes: &mut usize,
+    max_data_bytes: usize,
+    code: &str,
+    type_msg: &str,
+    surrogate_err: fn(String) -> TemplateError,
+) -> Result<String> {
+    if !value.is_string() {
+        return Err(throw_coded_type_error(ctx, code, type_msg));
+    }
+    let js_str = JsString::from_value(value.clone())
+        .map_err(|_| throw_coded_type_error(ctx, code, type_msg))?;
+    // Every UTF-16 code unit is at least one UTF-8 byte, so an over-long
+    // string is rejected before QuickJS transcodes it.
+    let remaining = max_data_bytes.saturating_sub(*bytes);
+    let utf16_len = crate::native::js_string_utf16_len(ctx, value).unwrap_or(usize::MAX);
+    if utf16_len > remaining {
+        return Err(throw_template_error(
+            ctx,
+            TemplateError::InvalidData(format!(
+                "template data cumulative string bytes exceed maximum {max_data_bytes}"
+            )),
+        ));
+    }
+    let cstring = js_str
+        .to_cstring()
+        .map_err(|_| throw_coded_type_error(ctx, code, type_msg))?;
+    consume_data_bytes(ctx, bytes, cstring.as_bytes().len(), max_data_bytes)?;
+    match std::str::from_utf8(cstring.as_bytes()) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(_) => Err(throw_template_error(
+            ctx,
+            surrogate_err("string contains an unpaired UTF-16 surrogate".to_owned()),
+        )),
+    }
+}
+
 fn read_strict_string<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
@@ -288,11 +361,11 @@ fn parse_template_options<'js>(
         )
     } else {
         (
-            1_048_576usize,
-            64usize,
-            4_194_304usize,
-            100_000usize,
-            100_000usize,
+            MAX_SOURCE_LENGTH_CEILING,
+            MAX_NESTING_DEPTH,
+            MAX_OUTPUT_LENGTH_CEILING,
+            MAX_ITERATIONS_CEILING,
+            MAX_FUNCTION_CALLS_CEILING,
         )
     };
 
@@ -356,6 +429,31 @@ fn parse_template_options<'js>(
                 "options.maxIterations must be a non-negative safe integer",
                 "options.maxIterations exceeds maximum allowed limit",
             ),
+            "missingValue" => {
+                // Explicit undefined is absent, matching V8 and ordinary JS options.
+                if val.is_undefined() || val.is_null() {
+                    return Ok(());
+                }
+                let text = read_strict_string(
+                    ctx,
+                    val,
+                    "INVALID_DATA",
+                    "options.missingValue must be \"error\" or \"null\"",
+                    TemplateError::InvalidData,
+                )?;
+                opts.missing_value = match text.as_str() {
+                    "error" => MissingValue::Error,
+                    "null" => MissingValue::Null,
+                    _ => {
+                        return Err(throw_coded_type_error(
+                            ctx,
+                            "INVALID_DATA",
+                            "options.missingValue must be \"error\" or \"null\"",
+                        ));
+                    }
+                };
+                Ok(())
+            }
             "maxFunctionCalls" => opt_usize_bounded(
                 ctx,
                 val,
@@ -577,14 +675,15 @@ fn js_value_to_json<'js>(
         return Ok(serde_json::Value::Number(number));
     }
     if value.is_string() {
-        let text = read_strict_string(
+        let text = read_budgeted_string(
             ctx,
             value,
+            bytes,
+            max_data_bytes,
             "INVALID_DATA",
             "template data string expected",
             TemplateError::InvalidData,
         )?;
-        consume_data_bytes(ctx, bytes, text.len(), max_data_bytes)?;
         return Ok(serde_json::Value::String(text));
     }
     if value.is_undefined() || value.is_symbol() || value.is_big_int() || value.is_proxy() {
@@ -782,17 +881,16 @@ fn js_value_to_json<'js>(
             if field_val.is_undefined() {
                 continue;
             }
-            let key = read_strict_string(
+            let key = read_budgeted_string(
                 ctx,
                 &atom_val,
+                bytes,
+                max_data_bytes,
                 "INVALID_DATA",
                 "template data key must be a string",
                 TemplateError::InvalidData,
             )
             .inspect_err(|_| {
-                ancestors.pop();
-            })?;
-            consume_data_bytes(ctx, bytes, key.len(), max_data_bytes).inspect_err(|_| {
                 ancestors.pop();
             })?;
             let converted = js_value_to_json(
@@ -858,8 +956,11 @@ fn compile<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
         }
     };
     let options = parse_template_options(&ctx, args.0.get(1))?;
-    let compiled = CompiledTemplate::compile(&source, &options)
-        .map_err(|err| throw_template_error(&ctx, err))?;
+    let slot = reserve_template_slot(&ctx)?;
+    let compiled = match CompiledTemplate::compile(&source, &options) {
+        Ok(compiled) => compiled,
+        Err(err) => return Err(throw_template_error(&ctx, err)),
+    };
 
     let proto = {
         let state = ctx
@@ -873,7 +974,7 @@ fn compile<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
             .clone()
             .restore(&ctx)?
     };
-    let cls = Class::instance_proto(TemplateBrand(compiled), proto)?;
+    let cls = Class::instance_proto(TemplateBrand(compiled, slot), proto)?;
     let render_fn = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| -> Result<String> {
@@ -901,6 +1002,7 @@ fn compile<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
 
 fn create_template_set<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let options = parse_template_options(&ctx, args.0.first())?;
+    let slot = reserve_template_slot(&ctx)?;
     let set = TemplateSet::new(options);
 
     let proto = {
@@ -915,7 +1017,7 @@ fn create_template_set<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
             .clone()
             .restore(&ctx)?
     };
-    let cls = Class::instance_proto(TemplateSetBrand(RefCell::new(set)), proto)?;
+    let cls = Class::instance_proto(TemplateSetBrand(RefCell::new(set), slot), proto)?;
 
     let add_fn = Function::new(
         ctx.clone(),

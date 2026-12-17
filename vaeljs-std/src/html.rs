@@ -14,17 +14,23 @@
 //! `HtmlDocument` / `HtmlElement` wrappers with deterministic `Symbol.dispose`
 //! memory reclamation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use dom_query::Matcher;
 use dom_query::NodeId as DomNodeId;
 use dom_query::NodeRef;
-use dom_query::{Document, local_name};
+use dom_query::{Document, Selection, local_name};
 use thiserror::Error;
 use url::Url;
 
 const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
+const MATHML_NAMESPACE: &str = "http://www.w3.org/1998/Math/MathML";
+/// Hard ceiling for a single serialization result (HTML-15).
+pub const MAX_HTML_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Marker attribute used only while relocating a fragment into table/foreign context.
+const INSERT_SENTINEL_ATTR: &str = "data-vael-html-sentinel";
 
 #[inline]
 fn is_html_element(el: &dom_query::Element) -> bool {
@@ -44,6 +50,22 @@ pub const MAX_ALLOWED_HTML_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of concurrently open, undisposed HTML documents per
 /// [`HtmlStore`] (`4096`).
 pub const MAX_OPEN_DOCUMENTS: usize = 4096;
+
+/// Default maximum element/node count per document (`1_000_000`, HTML-03).
+pub const DEFAULT_MAX_HTML_NODES: usize = 1_000_000;
+/// Hard ceiling for `ParseOptions::max_nodes` (`8_000_000`).
+pub const MAX_ALLOWED_HTML_NODES: usize = 8_000_000;
+/// Default maximum element nesting depth per document (`4096`, HTML-03).
+///
+/// Matches [`MAX_ALLOWED_HTML_DEPTH`] so ordinary documents are not rejected;
+/// callers lower `ParseOptions::max_depth` to tighten the budget.
+pub const DEFAULT_MAX_HTML_DEPTH: usize = 4096;
+/// Hard ceiling for `ParseOptions::max_depth` (`4096`).
+pub const MAX_ALLOWED_HTML_DEPTH: usize = 4096;
+/// Maximum results materialized by one query call (`1_000_000`, HTML-03).
+pub const MAX_QUERY_RESULTS: usize = 1_000_000;
+
+const MAX_CLASS_TOKENS: usize = 4_096;
 
 /// Opaque handle identifying a parsed HTML document or fragment inside
 /// [`HtmlStore`].
@@ -75,6 +97,8 @@ pub enum HtmlErrorCode {
     TooLarge,
     /// Open document count reached `MAX_OPEN_DOCUMENTS`.
     TooManyDocuments,
+    /// A query or child list matched more nodes than `max_query_results`.
+    LimitExceeded,
 }
 
 impl HtmlErrorCode {
@@ -91,6 +115,7 @@ impl HtmlErrorCode {
             Self::InvalidAttribute => "VAEL_HTML_INVALID_ATTRIBUTE",
             Self::TooLarge => "VAEL_HTML_TOO_LARGE",
             Self::TooManyDocuments => "VAEL_HTML_TOO_MANY_DOCUMENTS",
+            Self::LimitExceeded => "VAEL_HTML_LIMIT_EXCEEDED",
         }
     }
 }
@@ -168,6 +193,13 @@ pub enum HtmlError {
         /// Maximum simultaneous open documents.
         limit: usize,
     },
+
+    /// A list query matched more results than the configured cap.
+    #[error("HTML query matched more than {limit} results")]
+    TooManyResults {
+        /// Maximum results the caller allowed.
+        limit: usize,
+    },
 }
 
 impl HtmlError {
@@ -184,6 +216,7 @@ impl HtmlError {
             Self::InvalidAttribute { .. } => HtmlErrorCode::InvalidAttribute,
             Self::TooLarge { .. } => HtmlErrorCode::TooLarge,
             Self::TooManyDocuments { .. } => HtmlErrorCode::TooManyDocuments,
+            Self::TooManyResults { .. } => HtmlErrorCode::LimitExceeded,
         }
     }
 }
@@ -197,6 +230,16 @@ pub struct ParseOptions {
     /// Maximum HTML input size in bytes. Defaults to [`DEFAULT_MAX_HTML_BYTES`]
     /// (`16 MiB`) and must be in `1..=MAX_ALLOWED_HTML_BYTES` (`64 MiB`).
     pub max_bytes: Option<usize>,
+    /// Maximum element/node count. Defaults to [`DEFAULT_MAX_HTML_NODES`]
+    /// (`1_000_000`); the `<` (tag-open) count is rejected before parsing and
+    /// the exact tree size after (HTML-03).
+    pub max_nodes: Option<usize>,
+    /// Maximum element nesting depth. Defaults to
+    /// [`DEFAULT_MAX_HTML_DEPTH`] (`4096`, HTML-03).
+    pub max_depth: Option<usize>,
+    /// Maximum nodes returned by one query or child list. Defaults to
+    /// [`MAX_QUERY_RESULTS`] and is also clamped by `max_nodes`.
+    pub max_query_results: Option<usize>,
 }
 
 impl ParseOptions {
@@ -214,6 +257,13 @@ struct HtmlDocumentEntry {
     base_url: Option<Url>,
     is_fragment: bool,
     max_bytes: usize,
+    max_nodes: usize,
+    max_depth: usize,
+    max_query_results: usize,
+    /// HTML-07: memoized effective base URL; invalidated (`base_dirty`) by
+    /// any mutation that could add/change/remove a `<base>` element.
+    cached_base_url: std::cell::RefCell<Option<Option<Url>>>,
+    base_dirty: std::cell::Cell<bool>,
     cumulative_bytes: usize,
     nodes: HashMap<NodeId, DomNodeId>,
     node_ids: HashMap<DomNodeId, NodeId>,
@@ -226,6 +276,9 @@ impl fmt::Debug for HtmlDocumentEntry {
             .field("base_url", &self.base_url.as_ref().map(Url::as_str))
             .field("is_fragment", &self.is_fragment)
             .field("max_bytes", &self.max_bytes)
+            .field("max_nodes", &self.max_nodes)
+            .field("max_depth", &self.max_depth)
+            .field("max_query_results", &self.max_query_results)
             .field("cumulative_bytes", &self.cumulative_bytes)
             .field("interned_nodes", &self.nodes.len())
             .finish()
@@ -233,11 +286,15 @@ impl fmt::Debug for HtmlDocumentEntry {
 }
 
 impl HtmlDocumentEntry {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         doc: Document,
         base_url: Option<Url>,
         is_fragment: bool,
         max_bytes: usize,
+        max_nodes: usize,
+        max_depth: usize,
+        max_query_results: usize,
         initial_bytes: usize,
     ) -> Self {
         Self {
@@ -245,6 +302,11 @@ impl HtmlDocumentEntry {
             base_url,
             is_fragment,
             max_bytes,
+            max_nodes,
+            max_depth,
+            max_query_results,
+            cached_base_url: std::cell::RefCell::new(None),
+            base_dirty: std::cell::Cell::new(true),
             cumulative_bytes: initial_bytes,
             nodes: HashMap::new(),
             node_ids: HashMap::new(),
@@ -323,10 +385,29 @@ impl HtmlDocumentEntry {
         Ok(node)
     }
 
+    fn invalidate_base_cache(&self) {
+        self.base_dirty.set(true);
+    }
+
     /// Computes effective `baseURI` per the HTML standard:
     /// the first `<base href="...">` element resolved against `self.base_url`,
     /// or `self.base_url` if no resolvable `<base href>` exists.
     fn effective_base_url(&self) -> Option<Url> {
+        if !self.base_dirty.get()
+            && let Ok(cache) = self.cached_base_url.try_borrow()
+            && let Some(cached) = cache.as_ref()
+        {
+            return cached.clone();
+        }
+        let computed = self.compute_effective_base_url();
+        if let Ok(mut cache) = self.cached_base_url.try_borrow_mut() {
+            *cache = Some(computed.clone());
+        }
+        self.base_dirty.set(false);
+        computed
+    }
+
+    fn compute_effective_base_url(&self) -> Option<Url> {
         let root = self.query_root()?;
         let base_href = root
             .descendants_it()
@@ -413,6 +494,16 @@ impl HtmlStore {
         doc_id >= 1 && doc_id < self.next_doc_id && !self.documents.contains_key(&doc_id)
     }
 
+    /// Confirms `doc_id` is open and `node_id` still names an element.
+    ///
+    /// Bindings call this after the receiver brand check and before converting
+    /// a large JavaScript string, so a disposed document fails with
+    /// [`HtmlError::Disposed`] without copying the argument.
+    pub fn require_live(&self, doc_id: DocId, node_id: NodeId) -> Result<(), HtmlError> {
+        let entry = self.entry(doc_id)?;
+        entry.element_ref(node_id).map(|_| ())
+    }
+
     fn entry(&self, doc_id: DocId) -> Result<&HtmlDocumentEntry, HtmlError> {
         if let Some(entry) = self.documents.get(&doc_id) {
             Ok(entry)
@@ -453,6 +544,18 @@ impl HtmlStore {
                 limit: max_bytes,
             });
         }
+        let max_nodes = validate_max_nodes(opts.max_nodes)?;
+        let max_depth = validate_max_depth(opts.max_depth)?;
+        let max_query_results = validate_max_query_results(opts.max_query_results)?;
+        // HTML-03: every element needs a `<`, so a pre-parse tag-open count
+        // bounds node allocation before the parser runs.
+        let tag_opens = html.bytes().filter(|&b| b == b'<').count();
+        if tag_opens > max_nodes {
+            return Err(HtmlError::TooLarge {
+                bytes: tag_opens,
+                limit: max_nodes,
+            });
+        }
 
         let base_url = match opts.base_url {
             Some(raw) => Some(Url::parse(&raw).map_err(|err| HtmlError::InvalidUrl {
@@ -466,6 +569,21 @@ impl HtmlStore {
         } else {
             Document::from(html)
         };
+        // HTML-03: exact post-parse node/depth budgets.
+        let node_total = doc.tree.len();
+        if node_total > max_nodes {
+            return Err(HtmlError::TooLarge {
+                bytes: node_total,
+                limit: max_nodes,
+            });
+        }
+        let depth = document_max_depth(&doc);
+        if depth > max_depth {
+            return Err(HtmlError::TooLarge {
+                bytes: depth,
+                limit: max_depth,
+            });
+        }
 
         let doc_id = self.next_doc_id;
         self.next_doc_id = self
@@ -477,7 +595,16 @@ impl HtmlStore {
 
         self.documents.insert(
             doc_id,
-            HtmlDocumentEntry::new(doc, base_url, is_fragment, max_bytes, html.len()),
+            HtmlDocumentEntry::new(
+                doc,
+                base_url,
+                is_fragment,
+                max_bytes,
+                max_nodes,
+                max_depth,
+                max_query_results,
+                html.len(),
+            ),
         );
         Ok(doc_id)
     }
@@ -540,14 +667,17 @@ impl HtmlStore {
         scope_node: Option<NodeId>,
         selector: &str,
     ) -> Result<Option<NodeId>, HtmlError> {
-        let matcher = parse_selector(selector)?;
+        // HTML-12: disposed/invalid handles report DISPOSED before selector
+        // validation errors.
         let entry = self.entry_mut(doc_id)?;
+        let _ = resolve_scope(entry, scope_node)?;
+        let matcher = parse_selector(selector)?;
         let matched = {
             let scope = resolve_scope(entry, scope_node)?;
             scope.and_then(|root| {
-                find_descendant_matches(root, &matcher, true)
-                    .into_iter()
-                    .next()
+                find_descendant_matches(root, &matcher, true, 1)
+                    .ok()
+                    .and_then(|matched| matched.into_iter().next())
             })
         };
         Ok(matched.map(|id| entry.intern_node(id)))
@@ -566,13 +696,16 @@ impl HtmlStore {
         scope_node: Option<NodeId>,
         selector: &str,
     ) -> Result<Vec<NodeId>, HtmlError> {
-        let matcher = parse_selector(selector)?;
         let entry = self.entry_mut(doc_id)?;
+        let _ = resolve_scope(entry, scope_node)?;
+        let matcher = parse_selector(selector)?;
         let matched = {
             let scope = resolve_scope(entry, scope_node)?;
-            scope.map_or_else(Vec::new, |root| {
-                find_descendant_matches(root, &matcher, false)
-            })
+            let cap = query_cap(entry);
+            scope.map_or_else(
+                || Ok(Vec::new()),
+                |root| find_descendant_matches(root, &matcher, false, cap),
+            )?
         };
         Ok(matched
             .into_iter()
@@ -619,24 +752,31 @@ impl HtmlStore {
         tag: &str,
     ) -> Result<Vec<NodeId>, HtmlError> {
         let entry = self.entry_mut(doc_id)?;
+        let cap = query_cap(entry);
         let matched = {
             let scope = resolve_scope(entry, scope_node)?;
-            scope.map_or_else(Vec::new, |root| {
-                root.descendants_it()
-                    .filter(|n| {
-                        n.element_ref().is_some_and(|el| {
-                            if tag == "*" {
-                                true
-                            } else if is_html_element(&el) {
-                                str::eq_ignore_ascii_case(&el.name.local, tag)
-                            } else {
-                                &*el.name.local == tag
-                            }
-                        })
-                    })
-                    .map(|n| n.id)
-                    .collect()
-            })
+            let mut matched = Vec::new();
+            if let Some(root) = scope {
+                for node in root.descendants_it() {
+                    let hit = node.element_ref().is_some_and(|el| {
+                        if tag == "*" {
+                            true
+                        } else if is_html_element(&el) {
+                            str::eq_ignore_ascii_case(&el.name.local, tag)
+                        } else {
+                            &*el.name.local == tag
+                        }
+                    });
+                    if !hit {
+                        continue;
+                    }
+                    if matched.len() == cap {
+                        return Err(too_many_results(cap.saturating_add(1), cap));
+                    }
+                    matched.push(node.id);
+                }
+            }
+            matched
         };
         Ok(matched
             .into_iter()
@@ -658,24 +798,32 @@ impl HtmlStore {
         scope_node: Option<NodeId>,
         class_names: &str,
     ) -> Result<Vec<NodeId>, HtmlError> {
-        let tokens: Vec<&str> = class_names.split_ascii_whitespace().collect();
         let entry = self.entry_mut(doc_id)?;
+        let tokens: Vec<&str> = class_names.split_ascii_whitespace().collect();
         if tokens.is_empty() {
             // Still validate `scope_node` when supplied.
             let _ = resolve_scope(entry, scope_node)?;
             return Ok(Vec::new());
         }
+        let cap = query_cap(entry);
         let matched = {
             let scope = resolve_scope(entry, scope_node)?;
-            scope.map_or_else(Vec::new, |root| {
-                root.descendants_it()
-                    .filter(|n| {
-                        n.element_ref()
-                            .is_some_and(|el| tokens.iter().all(|tok| el.has_class(tok)))
-                    })
-                    .map(|n| n.id)
-                    .collect()
-            })
+            let mut matched = Vec::new();
+            if let Some(root) = scope {
+                for node in root.descendants_it() {
+                    let hit = node
+                        .element_ref()
+                        .is_some_and(|el| tokens.iter().all(|tok| el.has_class(tok)));
+                    if !hit {
+                        continue;
+                    }
+                    if matched.len() == cap {
+                        return Err(too_many_results(cap.saturating_add(1), cap));
+                    }
+                    matched.push(node.id);
+                }
+            }
+            matched
         };
         Ok(matched
             .into_iter()
@@ -696,8 +844,9 @@ impl HtmlStore {
         node_id: NodeId,
         selector: &str,
     ) -> Result<Option<NodeId>, HtmlError> {
-        let matcher = parse_selector(selector)?;
         let entry = self.entry_mut(doc_id)?;
+        let _ = entry.element_ref(node_id)?;
+        let matcher = parse_selector(selector)?;
         let wrapper_id = entry.fragment_wrapper_id();
         let found = {
             let node = entry.element_ref(node_id)?;
@@ -725,9 +874,9 @@ impl HtmlStore {
         node_id: NodeId,
         selector: &str,
     ) -> Result<bool, HtmlError> {
-        let matcher = parse_selector(selector)?;
         let entry = self.entry(doc_id)?;
         let node = entry.element_ref(node_id)?;
+        let matcher = parse_selector(selector)?;
         Ok(node.is_match(&matcher))
     }
 
@@ -819,17 +968,12 @@ impl HtmlStore {
     pub fn doc_outer_html(&self, doc_id: DocId) -> Result<String, HtmlError> {
         let entry = self.entry(doc_id)?;
         if entry.is_fragment {
-            Ok(entry
-                .query_root()
-                .and_then(|r| r.try_inner_html())
-                .map(|s| s.to_string())
-                .unwrap_or_default())
+            match entry.query_root() {
+                Some(root) => serialize_html(root, false),
+                None => Ok(String::new()),
+            }
         } else {
-            Ok(entry
-                .doc
-                .try_html()
-                .map(|s| s.to_string())
-                .unwrap_or_default())
+            serialize_html(entry.doc.root(), true)
         }
     }
 
@@ -881,9 +1025,22 @@ impl HtmlStore {
     /// [`HtmlError::InvalidNode`].
     pub fn children(&mut self, doc_id: DocId, node_id: NodeId) -> Result<Vec<NodeId>, HtmlError> {
         let entry = self.entry_mut(doc_id)?;
+        let cap = query_cap(entry);
         let child_ids: Vec<DomNodeId> = {
             let node = entry.element_ref(node_id)?;
-            node.element_children().into_iter().map(|n| n.id).collect()
+            let mut ids = Vec::new();
+            let mut child = node.first_child();
+            while let Some(current) = child {
+                let next = current.next_sibling();
+                if current.is_element() {
+                    if ids.len() == cap {
+                        return Err(too_many_results(cap.saturating_add(1), cap));
+                    }
+                    ids.push(current.id);
+                }
+                child = next;
+            }
+            ids
         };
         Ok(child_ids
             .into_iter()
@@ -1105,25 +1262,32 @@ impl HtmlStore {
         node_id: NodeId,
         tokens: &[&str],
     ) -> Result<(), HtmlError> {
+        let entry = self.entry_mut(doc_id)?;
+        let _ = entry.element_ref(node_id)?;
         for tok in tokens {
             validate_class_token(tok)?;
         }
-        let entry = self.entry_mut(doc_id)?;
         if tokens.is_empty() {
-            let _ = entry.element_ref(node_id)?;
             return Ok(());
         }
         let (list, added_bytes) = {
             let node = entry.element_ref(node_id)?;
             let existing_raw = node.class().map(|s| s.to_string()).unwrap_or_default();
             let mut list = dedup_tokens(&existing_raw);
+            let mut seen: HashSet<String> = list.iter().cloned().collect();
             let mut added_bytes = 0usize;
             for tok in tokens {
-                if !list.iter().any(|existing| existing == tok) {
+                if seen.insert((*tok).to_owned()) {
                     if !list.is_empty() {
                         added_bytes = added_bytes.saturating_add(1);
                     }
                     added_bytes = added_bytes.saturating_add(tok.len());
+                    if list.len() >= MAX_CLASS_TOKENS || added_bytes > entry.max_bytes {
+                        return Err(HtmlError::TooLarge {
+                            bytes: added_bytes,
+                            limit: entry.max_bytes,
+                        });
+                    }
                     list.push((*tok).to_owned());
                 }
             }
@@ -1151,17 +1315,18 @@ impl HtmlStore {
         node_id: NodeId,
         tokens: &[&str],
     ) -> Result<(), HtmlError> {
+        let entry = self.entry_mut(doc_id)?;
+        let node = entry.element_ref(node_id)?;
         for tok in tokens {
             validate_class_token(tok)?;
         }
-        let entry = self.entry_mut(doc_id)?;
-        let node = entry.element_ref(node_id)?;
         if tokens.is_empty() {
             return Ok(());
         }
         if let Some(existing_raw) = node.class() {
+            let drop: HashSet<&str> = tokens.iter().copied().collect();
             let mut list = dedup_tokens(&existing_raw);
-            list.retain(|existing| !tokens.contains(&existing.as_str()));
+            list.retain(|existing| !drop.contains(existing.as_str()));
             node.set_attr("class", &list.join(" "));
         }
         Ok(())
@@ -1182,18 +1347,30 @@ impl HtmlStore {
         token: &str,
         force: Option<bool>,
     ) -> Result<bool, HtmlError> {
-        validate_class_token(token)?;
         let entry = self.entry_mut(doc_id)?;
         let node = entry.element_ref(node_id)?;
+        validate_class_token(token)?;
         let existing_raw = node.class().map(|s| s.to_string()).unwrap_or_default();
         let mut list = dedup_tokens(&existing_raw);
         let contains = list.iter().any(|c| c == token);
 
         let should_add = force.unwrap_or(!contains);
+        if should_add && !contains && list.len() >= MAX_CLASS_TOKENS {
+            return Err(HtmlError::TooLarge {
+                bytes: list.len().saturating_add(1),
+                limit: MAX_CLASS_TOKENS,
+            });
+        }
         if should_add {
             if !contains {
+                // HTML-04: toggle charges the mutation budget like add/replace.
+                let added_bytes = token
+                    .len()
+                    .saturating_add(if list.is_empty() { 0 } else { 1 });
+                let next_bytes = entry.validate_mutation_bytes(added_bytes)?;
                 list.push(token.to_owned());
                 node.set_attr("class", &list.join(" "));
+                entry.cumulative_bytes = next_bytes;
             }
             Ok(true)
         } else {
@@ -1220,9 +1397,10 @@ impl HtmlStore {
         old_token: &str,
         new_token: &str,
     ) -> Result<bool, HtmlError> {
+        let entry = self.entry_mut(doc_id)?;
+        let _ = entry.element_ref(node_id)?;
         validate_class_token(old_token)?;
         validate_class_token(new_token)?;
-        let entry = self.entry_mut(doc_id)?;
         let replaced = {
             let node = entry.element_ref(node_id)?;
             let Some(existing_raw) = node.class() else {
@@ -1232,6 +1410,7 @@ impl HtmlStore {
             if !list.iter().any(|c| c == old_token) {
                 return Ok(false);
             }
+            let mut seen = HashSet::new();
             let mut replaced = Vec::with_capacity(list.len());
             for item in list {
                 let candidate = if item == old_token {
@@ -1239,7 +1418,7 @@ impl HtmlStore {
                 } else {
                     item
                 };
-                if !replaced.contains(&candidate) {
+                if seen.insert(candidate.clone()) {
                     replaced.push(candidate);
                 }
             }
@@ -1290,8 +1469,9 @@ impl HtmlStore {
         name: &str,
         value: &str,
     ) -> Result<(), HtmlError> {
-        validate_attr_name(name)?;
         let entry = self.entry_mut(doc_id)?;
+        let _ = entry.element_ref(node_id)?;
+        validate_attr_name(name)?;
         let next_bytes = entry.validate_mutation_bytes(name.len().saturating_add(value.len()))?;
         {
             let node = entry.element_ref(node_id)?;
@@ -1322,6 +1502,7 @@ impl HtmlStore {
             });
         }
         entry.cumulative_bytes = next_bytes;
+        entry.invalidate_base_cache();
         Ok(())
     }
 
@@ -1345,6 +1526,7 @@ impl HtmlStore {
                 el.attrs.retain(|a| !attr_matches_name(a, name, is_html));
             }
         });
+        entry.invalidate_base_cache();
         Ok(())
     }
 
@@ -1480,6 +1662,12 @@ impl HtmlStore {
 
     /// Serializes the child nodes of `node_id` as an HTML string.
     ///
+    /// `<template>` contents live in a separate fragment, not as element
+    /// children. This method serializes that fragment so `innerHTML` round-trips
+    /// template markup (HTML-11). `dom_query` does not expose a template-content
+    /// accessor, so the fragment root is read from the public `template_contents`
+    /// field.
+    ///
     /// # Errors
     ///
     /// Returns [`HtmlError::Disposed`], [`HtmlError::InvalidDocument`], or
@@ -1487,10 +1675,19 @@ impl HtmlStore {
     pub fn inner_html(&self, doc_id: DocId, node_id: NodeId) -> Result<String, HtmlError> {
         let entry = self.entry(doc_id)?;
         let node = entry.element_ref(node_id)?;
-        Ok(node
-            .try_inner_html()
-            .map(|s| s.to_string())
-            .unwrap_or_default())
+        let template_root = node.element_ref().and_then(|el| {
+            str::eq_ignore_ascii_case(&el.name.local, "template")
+                .then_some(el.template_contents)
+                .flatten()
+        });
+        if let Some(contents_id) = template_root {
+            let frag = NodeRef::new(contents_id, node.tree);
+            return serialize_html(frag, false);
+        }
+        let raw_text = node
+            .element_ref()
+            .is_some_and(|el| is_html_element(&el) && is_raw_text_element(&el.name.local));
+        serialize_html_raw(node, false, raw_text)
     }
 
     /// Serializes `node_id` and its descendants as an HTML string.
@@ -1502,12 +1699,16 @@ impl HtmlStore {
     pub fn outer_html(&self, doc_id: DocId, node_id: NodeId) -> Result<String, HtmlError> {
         let entry = self.entry(doc_id)?;
         let node = entry.element_ref(node_id)?;
-        Ok(node.try_html().map(|s| s.to_string()).unwrap_or_default())
+        serialize_html(node, true)
     }
 
     /// Resolves the URL stored in attribute `attr` (default `"href"`) on
     /// `node_id` against the document's effective `baseURI` (`<base href>`
     /// resolved over `ParseOptions::base_url`).
+    ///
+    /// This is URL resolution, not sanitization. `javascript:` and `data:`
+    /// values are returned unchanged when they parse. Use
+    /// [`Self::resolve_safe_url`] when the result will be placed in `href`/`src`.
     ///
     /// Returns `Ok(None)` if the attribute is absent or if the attribute holds
     /// a relative/malformed URL when no effective base URL is available.
@@ -1537,6 +1738,48 @@ impl HtmlStore {
         Ok(Url::parse(trimmed).ok().map(String::from))
     }
 
+    /// Like [`Self::resolve_url`], but returns `Ok(None)` unless the resolved
+    /// URL uses `http`, `https`, `mailto`, or `tel` (HTML-10).
+    ///
+    /// Relative values are safe only after they resolve against the document
+    /// base into one of those schemes. `javascript:` and `data:` are dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same handle errors as [`Self::resolve_url`].
+    pub fn resolve_safe_url(
+        &self,
+        doc_id: DocId,
+        node_id: NodeId,
+        attr: Option<&str>,
+    ) -> Result<Option<String>, HtmlError> {
+        Ok(self
+            .resolve_url(doc_id, node_id, attr)?
+            .filter(|url| is_safe_resolved_url(url)))
+    }
+
+    /// Reports whether the raw attribute value is a safe URL (relative, `http`,
+    /// `https`, `mailto`, `tel`), without resolving or mutating (HTML-10).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same handle errors as [`Self::resolve_url`].
+    pub fn is_safe_url(
+        &self,
+        doc_id: DocId,
+        node_id: NodeId,
+        attr: Option<&str>,
+    ) -> Result<bool, HtmlError> {
+        let entry = self.entry(doc_id)?;
+        let node = entry.element_ref(node_id)?;
+        let attr_name = attr.unwrap_or("href");
+        let Some(raw_val) = get_attr_ci(&node, attr_name) else {
+            return Ok(false);
+        };
+        let trimmed = raw_val.trim_matches(|c: char| c.is_ascii_whitespace());
+        Ok(is_safe_raw_url(trimmed))
+    }
+
     // -------------------------------------------------------------------------
     // Mutation
     // -------------------------------------------------------------------------
@@ -1551,10 +1794,14 @@ impl HtmlStore {
         let entry = self.entry_mut(doc_id)?;
         let node = entry.element_ref(node_id)?;
         node.remove_from_parent();
+        entry.invalidate_base_cache();
         Ok(())
     }
 
     /// Replaces `node_id` in its parent with the parsed HTML fragment `html`.
+    ///
+    /// A node with no parent (for example after [`Self::remove`]) is a WHATWG
+    /// DOM no-op: `html` is not parsed and the tree is left unchanged.
     ///
     /// # Errors
     ///
@@ -1570,21 +1817,19 @@ impl HtmlStore {
         html: &str,
     ) -> Result<(), HtmlError> {
         let entry = self.entry_mut(doc_id)?;
-        let next_bytes = entry.validate_mutation(html)?;
-        {
-            let node = entry.element_ref(node_id)?;
-            if html.is_empty() {
-                node.remove_from_parent();
-            } else {
-                node.replace_with_html(html);
-            }
-        }
-        entry.cumulative_bytes = next_bytes;
-        Ok(())
+        let dom_id = entry.element_ref(node_id)?.id;
+        commit_html_mutation(entry, dom_id, html, HtmlInsert::Replace)
     }
 
     /// Parses `html` as a fragment and appends its nodes as the last children
     /// of `node_id`.
+    ///
+    /// Table and foreign (SVG/MathML) targets are parsed in that element's
+    /// context. `dom_query` 0.30 only exposes parent-context parsing on
+    /// `replace_with_html`, and `Document::fragment_with_context` is
+    /// crate-private, so table insertion goes through a sentinel plus
+    /// `replace_with_html`, and SVG/MathML insertion copies nodes out of a
+    /// wrapper document (HTML-01).
     ///
     /// # Errors
     ///
@@ -1594,20 +1839,18 @@ impl HtmlStore {
     /// [`HtmlError::Disposed`] / [`HtmlError::InvalidDocument`] /
     /// [`HtmlError::InvalidNode`].
     pub fn append(&mut self, doc_id: DocId, node_id: NodeId, html: &str) -> Result<(), HtmlError> {
-        let entry = self.entry_mut(doc_id)?;
-        let next_bytes = entry.validate_mutation(html)?;
-        {
-            let node = entry.element_ref(node_id)?;
-            if !html.is_empty() {
-                node.append_html(html);
-            }
+        if html.is_empty() {
+            let entry = self.entry(doc_id)?;
+            entry.element_ref(node_id)?;
+            return Ok(());
         }
-        entry.cumulative_bytes = next_bytes;
-        Ok(())
+        let entry = self.entry_mut(doc_id)?;
+        let dom_id = entry.element_ref(node_id)?.id;
+        commit_html_mutation(entry, dom_id, html, HtmlInsert::Append)
     }
 
     /// Parses `html` as a fragment and prepends its nodes as the first children
-    /// of `node_id`.
+    /// of `node_id`. See [`Self::append`] for context-sensitive parsing.
     ///
     /// # Errors
     ///
@@ -1617,16 +1860,184 @@ impl HtmlStore {
     /// [`HtmlError::Disposed`] / [`HtmlError::InvalidDocument`] /
     /// [`HtmlError::InvalidNode`].
     pub fn prepend(&mut self, doc_id: DocId, node_id: NodeId, html: &str) -> Result<(), HtmlError> {
+        if html.is_empty() {
+            let entry = self.entry(doc_id)?;
+            entry.element_ref(node_id)?;
+            return Ok(());
+        }
         let entry = self.entry_mut(doc_id)?;
-        let next_bytes = entry.validate_mutation(html)?;
+        let dom_id = entry.element_ref(node_id)?.id;
+        commit_html_mutation(entry, dom_id, html, HtmlInsert::Prepend)
+    }
+
+    /// Replaces the children of `node_id` with a single text node.
+    ///
+    /// The text is not parsed as HTML (HTML-09). Markup characters are stored
+    /// as text and escaped on serialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HtmlError::TooLarge`] when `text` exceeds the mutation budget,
+    /// or a handle error.
+    pub fn set_text_content(
+        &mut self,
+        doc_id: DocId,
+        node_id: NodeId,
+        text: &str,
+    ) -> Result<(), HtmlError> {
+        let entry = self.entry_mut(doc_id)?;
+        if text.is_empty() {
+            let node = entry.element_ref(node_id)?;
+            node.remove_children();
+            entry.invalidate_base_cache();
+            return Ok(());
+        }
+        let next_bytes = {
+            let node = entry.element_ref(node_id)?;
+            ensure_text_fits(entry, &node)?;
+            entry.validate_mutation(text)?
+        };
         {
             let node = entry.element_ref(node_id)?;
-            if !html.is_empty() {
-                node.prepend_html(html);
+            node.set_text(text);
+        }
+        entry.cumulative_bytes = next_bytes;
+        entry.invalidate_base_cache();
+        Ok(())
+    }
+
+    /// Appends a text node to `node_id` without parsing `text` as HTML.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HtmlError::TooLarge`] when `text` exceeds the mutation budget,
+    /// or a handle error.
+    pub fn append_text(
+        &mut self,
+        doc_id: DocId,
+        node_id: NodeId,
+        text: &str,
+    ) -> Result<(), HtmlError> {
+        self.insert_text(doc_id, node_id, text, false)
+    }
+
+    /// Prepends a text node to `node_id` without parsing `text` as HTML.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HtmlError::TooLarge`] when `text` exceeds the mutation budget,
+    /// or a handle error.
+    pub fn prepend_text(
+        &mut self,
+        doc_id: DocId,
+        node_id: NodeId,
+        text: &str,
+    ) -> Result<(), HtmlError> {
+        self.insert_text(doc_id, node_id, text, true)
+    }
+
+    fn insert_text(
+        &mut self,
+        doc_id: DocId,
+        node_id: NodeId,
+        text: &str,
+        prepend: bool,
+    ) -> Result<(), HtmlError> {
+        if text.is_empty() {
+            let entry = self.entry(doc_id)?;
+            entry.element_ref(node_id)?;
+            return Ok(());
+        }
+        let entry = self.entry_mut(doc_id)?;
+        let next_bytes = {
+            let node = entry.element_ref(node_id)?;
+            ensure_text_fits(entry, &node)?;
+            entry.validate_mutation(text)?
+        };
+        {
+            let node = entry.element_ref(node_id)?;
+            let text_node = node.tree.new_text(text);
+            if prepend {
+                node.prepend_child(&text_node);
+            } else {
+                node.append_child(&text_node);
             }
         }
         entry.cumulative_bytes = next_bytes;
         Ok(())
+    }
+}
+
+fn validate_max_nodes(max_nodes: Option<usize>) -> Result<usize, HtmlError> {
+    let limit = max_nodes.unwrap_or(DEFAULT_MAX_HTML_NODES);
+    if limit == 0 {
+        return Err(HtmlError::InvalidOption {
+            reason: "max_nodes must be greater than zero",
+        });
+    }
+    if limit > MAX_ALLOWED_HTML_NODES {
+        return Err(HtmlError::InvalidOption {
+            reason: "max_nodes exceeds MAX_ALLOWED_HTML_NODES (8000000)",
+        });
+    }
+    Ok(limit)
+}
+
+fn validate_max_query_results(max_query_results: Option<usize>) -> Result<usize, HtmlError> {
+    let limit = max_query_results.unwrap_or(MAX_QUERY_RESULTS);
+    if limit == 0 {
+        return Err(HtmlError::InvalidOption {
+            reason: "max_query_results must be greater than zero",
+        });
+    }
+    if limit > MAX_QUERY_RESULTS {
+        return Err(HtmlError::InvalidOption {
+            reason: "max_query_results exceeds MAX_QUERY_RESULTS (1000000)",
+        });
+    }
+    Ok(limit)
+}
+
+fn query_cap(entry: &HtmlDocumentEntry) -> usize {
+    entry.max_query_results.min(entry.max_nodes)
+}
+
+fn too_many_results(_count: usize, limit: usize) -> HtmlError {
+    HtmlError::TooManyResults { limit }
+}
+
+fn validate_max_depth(max_depth: Option<usize>) -> Result<usize, HtmlError> {
+    let limit = max_depth.unwrap_or(DEFAULT_MAX_HTML_DEPTH);
+    if limit == 0 {
+        return Err(HtmlError::InvalidOption {
+            reason: "max_depth must be greater than zero",
+        });
+    }
+    if limit > MAX_ALLOWED_HTML_DEPTH {
+        return Err(HtmlError::InvalidOption {
+            reason: "max_depth exceeds MAX_ALLOWED_HTML_DEPTH (4096)",
+        });
+    }
+    Ok(limit)
+}
+
+/// Exact maximum element nesting depth of a parsed document (iterative).
+fn document_max_depth(doc: &Document) -> usize {
+    subtree_max_depth(&doc.root())
+}
+
+fn push_depth_children<'a>(
+    stack: &mut Vec<(NodeRef<'a>, usize)>,
+    node: &NodeRef<'a>,
+    depth: usize,
+) {
+    if let Some(el) = node.element_ref()
+        && let Some(contents) = el.template_contents
+    {
+        stack.push((NodeRef::new(contents, node.tree), depth + 1));
+    }
+    for child in node.children_it(false) {
+        stack.push((child, depth + 1));
     }
 }
 
@@ -1758,17 +2169,21 @@ fn find_descendant_matches(
     root: NodeRef<'_>,
     matcher: &Matcher,
     stop_after_first: bool,
-) -> Vec<DomNodeId> {
+    cap: usize,
+) -> Result<Vec<DomNodeId>, HtmlError> {
     let mut matched = Vec::new();
     for node in root.descendants_it() {
         if node.is_match(matcher) {
+            if !stop_after_first && matched.len() == cap {
+                return Err(too_many_results(cap.saturating_add(1), cap));
+            }
             matched.push(node.id);
             if stop_after_first {
                 break;
             }
         }
     }
-    matched
+    Ok(matched)
 }
 
 fn attr_qualified_name(attr: &dom_query::Attr) -> String {
@@ -1809,13 +2224,713 @@ fn collapse_ascii_whitespace(raw: &str) -> String {
 }
 
 fn dedup_tokens(raw: &str) -> Vec<String> {
+    // HTML-02: first-seen order, O(n) rather than a linear scan per token.
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for tok in raw.split_ascii_whitespace() {
-        if !out.iter().any(|existing| existing == tok) {
+        if seen.insert(tok) {
             out.push(tok.to_owned());
         }
     }
     out
+}
+
+#[derive(Clone, Copy)]
+enum HtmlInsert {
+    Append,
+    Prepend,
+    Replace,
+}
+
+fn is_virtual_root(node: &NodeRef<'_>) -> bool {
+    use dom_query::NodeData;
+    node.query(|inner| matches!(inner.data, NodeData::Document | NodeData::Fragment))
+        .unwrap_or(false)
+}
+
+/// Element depth of `node`, matching [`subtree_max_depth`] on attached and
+/// detached trees. Document and fragment roots count as 0.
+fn element_depth(node: &NodeRef<'_>) -> usize {
+    if is_virtual_root(node) || !node.is_element() {
+        return node
+            .ancestors(None)
+            .iter()
+            .filter(|ancestor| ancestor.is_element())
+            .count();
+    }
+    node.ancestors(None)
+        .iter()
+        .filter(|ancestor| ancestor.is_element())
+        .count()
+        .saturating_add(1)
+}
+
+/// [`subtree_max_depth`] plus element ancestors it does not count.
+fn rooted_subtree_depth(node: &NodeRef<'_>) -> usize {
+    let local = subtree_max_depth(node);
+    if is_virtual_root(node) {
+        return local;
+    }
+    node.ancestors(None)
+        .iter()
+        .filter(|ancestor| ancestor.is_element())
+        .count()
+        .saturating_add(local)
+}
+
+fn connected_root<'a>(node: &NodeRef<'a>) -> NodeRef<'a> {
+    let mut current = *node;
+    while let Some(parent) = current.parent() {
+        current = parent;
+    }
+    current
+}
+
+/// Maximum nesting depth from `node`, including `<template>` contents.
+///
+/// A document or fragment root is virtual and is not counted, matching
+/// [`document_max_depth`]. An element root counts as depth 1.
+fn subtree_max_depth(node: &NodeRef<'_>) -> usize {
+    use dom_query::NodeData;
+    let virtual_root = node
+        .query(|inner| matches!(inner.data, NodeData::Document | NodeData::Fragment))
+        .unwrap_or(false);
+    if virtual_root {
+        let mut max_depth = 0usize;
+        let mut stack: Vec<(NodeRef<'_>, usize)> =
+            node.children_it(false).map(|child| (child, 1)).collect();
+        while let Some((current, depth)) = stack.pop() {
+            max_depth = max_depth.max(depth);
+            push_depth_children(&mut stack, &current, depth);
+        }
+        return max_depth;
+    }
+    let mut max_depth = 1usize;
+    let mut stack = vec![(*node, 1usize)];
+    while let Some((current, depth)) = stack.pop() {
+        max_depth = max_depth.max(depth);
+        push_depth_children(&mut stack, &current, depth);
+    }
+    max_depth
+}
+
+fn ensure_text_fits(entry: &HtmlDocumentEntry, node: &NodeRef<'_>) -> Result<(), HtmlError> {
+    let depth = element_depth(node).saturating_add(1);
+    if depth > entry.max_depth {
+        return Err(HtmlError::TooLarge {
+            bytes: depth,
+            limit: entry.max_depth,
+        });
+    }
+    let nodes = entry.doc.tree.len().saturating_add(1);
+    if nodes > entry.max_nodes {
+        return Err(HtmlError::TooLarge {
+            bytes: nodes,
+            limit: entry.max_nodes,
+        });
+    }
+    Ok(())
+}
+
+/// Depth of the document root and of every connected root the mutation can
+/// reach.
+///
+/// [`Document::root`] does not include a subtree detached by `remove()`.
+/// Walking `target.parent()` up to that node's connected root, and the
+/// connected root captured before the mutation (where `replace_with_html`
+/// inserts), measures those trees as well. Both must stay within `max_depth`.
+fn enforced_mutation_depth(doc: &Document, target: DomNodeId, anchor: DomNodeId) -> usize {
+    let document = rooted_subtree_depth(&doc.root());
+    let node = NodeRef::new(target, &doc.tree);
+    let connected = connected_root(&node);
+    let target_depth = rooted_subtree_depth(&connected);
+    let anchor_depth = rooted_subtree_depth(&NodeRef::new(anchor, &doc.tree));
+    document.max(target_depth).max(anchor_depth)
+}
+
+/// Post-mutation node count and depth of `html` in a clone of the target document.
+///
+/// A synthetic `<svg>`, `<math>`, `<body>`, or standalone table wrapper can
+/// drop or rewrite foreign and table context (foreignObject, annotation-xml,
+/// tbody/tr/colgroup) and undercount relative to the committed mutation.
+/// Measuring a clone after the same `insert_html` / `replace_with_html` path
+/// includes that ancestor chain, so the preflight cannot undercount. The
+/// depth is the max of the document root and the mutated target's connected
+/// root, so a detached `remove()` + `append` cannot hide a deep tree.
+fn measure_mutation(
+    doc: &Document,
+    dom_id: DomNodeId,
+    html: &str,
+    kind: HtmlInsert,
+) -> (usize, usize) {
+    let trial = doc.clone();
+    let anchor = {
+        let node = NodeRef::new(dom_id, &trial.tree);
+        connected_root(&node).id
+    };
+    {
+        let node = NodeRef::new(dom_id, &trial.tree);
+        match kind {
+            HtmlInsert::Append => insert_html(&node, html, false),
+            HtmlInsert::Prepend => insert_html(&node, html, true),
+            // Parentless `replaceWith` is a DOM no-op. Parsing here would
+            // allocate orphans in the trial arena outside every measured root.
+            HtmlInsert::Replace if node.parent().is_some() => node.replace_with_html(html),
+            HtmlInsert::Replace => {}
+        }
+    }
+    (
+        trial.tree.len(),
+        enforced_mutation_depth(&trial, dom_id, anchor),
+    )
+}
+
+fn commit_html_mutation(
+    entry: &mut HtmlDocumentEntry,
+    dom_id: DomNodeId,
+    html: &str,
+    kind: HtmlInsert,
+) -> Result<(), HtmlError> {
+    if matches!(kind, HtmlInsert::Replace)
+        && NodeRef::new(dom_id, &entry.doc.tree).parent().is_none()
+    {
+        // WHATWG DOM: `ChildNode.replaceWith` on a parentless node returns
+        // without converting `html`. Do not parse it into this arena.
+        return Ok(());
+    }
+    let next_bytes = entry.validate_mutation(html)?;
+    {
+        let node = NodeRef::new(dom_id, &entry.doc.tree);
+        let connected = connected_root(&node);
+        let context = if matches!(kind, HtmlInsert::Replace) {
+            node.parent()
+                .filter(|parent| parent.is_element())
+                .unwrap_or(node)
+        } else {
+            node
+        };
+        let base_depth = element_depth(&context);
+        // `replaceWith` inserts at the replaced node's depth, which is the
+        // parent's depth plus the fragment. Do not add another level — that
+        // rejects a replacement that still fits under `max_depth`.
+        let insert_depth = if matches!(kind, HtmlInsert::Replace) {
+            base_depth
+        } else {
+            element_depth(&node).saturating_add(1)
+        };
+        if rooted_subtree_depth(&connected) > entry.max_depth || insert_depth > entry.max_depth {
+            return Err(HtmlError::TooLarge {
+                bytes: insert_depth,
+                limit: entry.max_depth,
+            });
+        }
+        if !html.is_empty() {
+            let (projected_nodes, projected_depth) =
+                measure_mutation(&entry.doc, dom_id, html, kind);
+            if projected_nodes > entry.max_nodes {
+                return Err(HtmlError::TooLarge {
+                    bytes: projected_nodes,
+                    limit: entry.max_nodes,
+                });
+            }
+            if projected_depth > entry.max_depth {
+                return Err(HtmlError::TooLarge {
+                    bytes: projected_depth,
+                    limit: entry.max_depth,
+                });
+            }
+        }
+    }
+    let trial = entry.doc.clone();
+    let anchor = {
+        let node = NodeRef::new(dom_id, &trial.tree);
+        connected_root(&node).id
+    };
+    {
+        let node = NodeRef::new(dom_id, &trial.tree);
+        match kind {
+            HtmlInsert::Append => insert_html(&node, html, false),
+            HtmlInsert::Prepend => insert_html(&node, html, true),
+            HtmlInsert::Replace if node.parent().is_none() => {}
+            HtmlInsert::Replace => {
+                if html.is_empty() {
+                    node.remove_from_parent();
+                } else {
+                    node.replace_with_html(html);
+                }
+            }
+        }
+    }
+    let nodes = trial.tree.len();
+    if nodes > entry.max_nodes {
+        return Err(HtmlError::TooLarge {
+            bytes: nodes,
+            limit: entry.max_nodes,
+        });
+    }
+    // Document root and the mutated target's connected root. A table foster
+    // parent can land nodes above the insertion parent, and `remove()` leaves
+    // a detached subtree that `trial.root()` does not walk.
+    let depth = enforced_mutation_depth(&trial, dom_id, anchor);
+    if depth > entry.max_depth {
+        return Err(HtmlError::TooLarge {
+            bytes: depth,
+            limit: entry.max_depth,
+        });
+    }
+    entry.doc = trial;
+    entry.cumulative_bytes = next_bytes;
+    entry.invalidate_base_cache();
+    Ok(())
+}
+
+struct HtmlCap {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl HtmlCap {
+    fn push(&mut self, bytes: &[u8]) -> Result<(), HtmlError> {
+        let next = self.buf.len().saturating_add(bytes.len());
+        if next > self.limit {
+            return Err(HtmlError::TooLarge {
+                bytes: next,
+                limit: self.limit,
+            });
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn push_str(&mut self, text: &str) -> Result<(), HtmlError> {
+        self.push(text.as_bytes())
+    }
+}
+
+/// Serializes `node` into a buffer capped at [`MAX_HTML_OUTPUT_BYTES`].
+///
+/// The walk writes each node as it is visited and returns
+/// [`HtmlError::TooLarge`] as soon as the next chunk would exceed the cap,
+/// instead of building an unbounded string and checking afterwards.
+fn serialize_html(node: NodeRef<'_>, include_node: bool) -> Result<String, HtmlError> {
+    serialize_html_raw(node, include_node, false)
+}
+
+fn serialize_html_raw(
+    node: NodeRef<'_>,
+    include_node: bool,
+    raw_text: bool,
+) -> Result<String, HtmlError> {
+    let mut buf = HtmlCap {
+        buf: Vec::new(),
+        limit: MAX_HTML_OUTPUT_BYTES,
+    };
+    write_html_node(&node, include_node, raw_text, &mut buf)?;
+    String::from_utf8(buf.buf).map_err(|_| HtmlError::TooLarge {
+        bytes: MAX_HTML_OUTPUT_BYTES.saturating_add(1),
+        limit: MAX_HTML_OUTPUT_BYTES,
+    })
+}
+
+enum Written {
+    Transparent,
+    Leaf,
+    Element {
+        void: bool,
+        child_raw: bool,
+        template: Option<DomNodeId>,
+        include_node: bool,
+    },
+}
+
+fn write_html_node(
+    node: &NodeRef<'_>,
+    include_node: bool,
+    raw_text: bool,
+    buf: &mut HtmlCap,
+) -> Result<(), HtmlError> {
+    use dom_query::NodeData;
+    let written = node
+        .query(|inner| -> Result<Written, HtmlError> {
+            match &inner.data {
+                NodeData::Document | NodeData::Fragment => Ok(Written::Transparent),
+                NodeData::Text { contents } => {
+                    if include_node {
+                        if raw_text {
+                            buf.push_str(contents)?;
+                        } else {
+                            write_escaped(buf, contents, false)?;
+                        }
+                    }
+                    Ok(Written::Leaf)
+                }
+                NodeData::Comment { contents } => {
+                    if include_node {
+                        buf.push_str("<!--")?;
+                        buf.push_str(contents)?;
+                        buf.push_str("-->")?;
+                    }
+                    Ok(Written::Leaf)
+                }
+                NodeData::Doctype { name, .. } => {
+                    if include_node {
+                        buf.push_str("<!DOCTYPE ")?;
+                        buf.push_str(name)?;
+                        buf.push_str(">")?;
+                    }
+                    Ok(Written::Leaf)
+                }
+                NodeData::ProcessingInstruction { target, contents } => {
+                    if include_node {
+                        buf.push_str("<?")?;
+                        buf.push_str(target)?;
+                        buf.push_str(" ")?;
+                        buf.push_str(contents)?;
+                        buf.push_str(">")?;
+                    }
+                    Ok(Written::Leaf)
+                }
+                NodeData::Element(el) => {
+                    let html_ns = &*el.name.ns == HTML_NAMESPACE;
+                    let void = html_ns && is_void_element(&el.name.local);
+                    let child_raw = html_ns && is_raw_text_element(&el.name.local);
+                    if include_node {
+                        buf.push_str("<")?;
+                        buf.push_str(&el.name.local)?;
+                        for attr in &el.attrs {
+                            buf.push_str(" ")?;
+                            buf.push_str(attr_prefix(&attr.name.ns, &attr.name.local))?;
+                            buf.push_str(&attr.name.local)?;
+                            buf.push_str("=\"")?;
+                            write_escaped(buf, &attr.value, true)?;
+                            buf.push_str("\"")?;
+                        }
+                        buf.push_str(">")?;
+                    }
+                    Ok(Written::Element {
+                        void,
+                        child_raw,
+                        template: el.template_contents,
+                        include_node,
+                    })
+                }
+            }
+        })
+        .transpose()?;
+    match written {
+        None | Some(Written::Leaf) => Ok(()),
+        Some(Written::Transparent) => write_children(node, raw_text, buf),
+        Some(Written::Element {
+            void,
+            child_raw,
+            template,
+            include_node,
+        }) => {
+            if !include_node {
+                return write_children(node, raw_text, buf);
+            }
+            if !void {
+                if let Some(contents) = template {
+                    let frag = NodeRef::new(contents, node.tree);
+                    write_html_node(&frag, true, child_raw, buf)?;
+                }
+                write_children(node, child_raw, buf)?;
+                node.query(|inner| -> Result<(), HtmlError> {
+                    if let NodeData::Element(el) = &inner.data {
+                        buf.push_str("</")?;
+                        buf.push_str(&el.name.local)?;
+                        buf.push_str(">")?;
+                    }
+                    Ok(())
+                })
+                .transpose()?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_children(node: &NodeRef<'_>, raw_text: bool, buf: &mut HtmlCap) -> Result<(), HtmlError> {
+    let mut child = node.first_child();
+    while let Some(current) = child {
+        let next = current.next_sibling();
+        write_html_node(&current, true, raw_text, buf)?;
+        child = next;
+    }
+    Ok(())
+}
+
+fn attr_prefix(ns: &str, local: &str) -> &'static str {
+    if ns.is_empty() {
+        ""
+    } else if ns == "http://www.w3.org/XML/1998/namespace" {
+        "xml:"
+    } else if ns == "http://www.w3.org/2000/xmlns/" {
+        if local == "xmlns" { "" } else { "xmlns:" }
+    } else if ns == "http://www.w3.org/1999/xlink" {
+        "xlink:"
+    } else {
+        "unknown_namespace:"
+    }
+}
+
+fn is_void_element(local: &str) -> bool {
+    matches!(
+        local,
+        "area"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "br"
+            | "col"
+            | "embed"
+            | "frame"
+            | "hr"
+            | "img"
+            | "input"
+            | "keygen"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_raw_text_element(local: &str) -> bool {
+    matches!(
+        local,
+        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" | "noscript"
+    )
+}
+
+fn write_escaped(buf: &mut HtmlCap, text: &str, attr_mode: bool) -> Result<(), HtmlError> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let replacement = match bytes[index] {
+            b'&' => Some("&amp;"),
+            b'<' => Some("&lt;"),
+            b'>' => Some("&gt;"),
+            b'"' if attr_mode => Some("&quot;"),
+            0xC2 if bytes.get(index + 1) == Some(&0xA0) => {
+                if index > start {
+                    buf.push(&bytes[start..index])?;
+                }
+                buf.push_str("&nbsp;")?;
+                index += 2;
+                start = index;
+                continue;
+            }
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            if index > start {
+                buf.push(&bytes[start..index])?;
+            }
+            buf.push_str(replacement)?;
+            index += 1;
+            start = index;
+        } else {
+            index += 1;
+        }
+    }
+    if start < bytes.len() {
+        buf.push(&bytes[start..])?;
+    }
+    Ok(())
+}
+
+fn is_safe_resolved_url(url: &str) -> bool {
+    Url::parse(url)
+        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https" | "mailto" | "tel"))
+}
+
+fn is_safe_raw_url(trimmed: &str) -> bool {
+    let mut colon = None;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            ':' => {
+                colon = Some(idx);
+                break;
+            }
+            '/' | '?' | '#' => return true,
+            _ => {}
+        }
+    }
+    let Some(colon) = colon else {
+        return true;
+    };
+    let scheme = &trimmed[..colon];
+    if scheme.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "mailto" | "tel"
+    )
+}
+
+fn is_table_context_name(local: &str) -> bool {
+    matches!(
+        local,
+        "table" | "caption" | "colgroup" | "col" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th"
+    )
+}
+
+fn is_safe_wrapper_name(local: &str) -> bool {
+    !local.is_empty()
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Inserts `html` as children of `node`, parsing table and foreign fragments
+/// in the target's context rather than the body context `append_html` uses.
+fn insert_html(node: &NodeRef<'_>, html: &str, prepend: bool) {
+    if html.is_empty() {
+        return;
+    }
+    let Some(el) = node.element_ref() else {
+        insert_html_body(node, html, prepend);
+        return;
+    };
+    let local = el.name.local.to_string();
+    let ns = el.name.ns.to_string();
+    drop(el);
+    if ns == HTML_NAMESPACE && is_table_context_name(&local) {
+        insert_via_parent_context(node, html, prepend);
+        return;
+    }
+    if (ns == SVG_NAMESPACE || ns == MATHML_NAMESPACE) && is_safe_wrapper_name(&local) {
+        insert_via_foreign_wrapper(node, &local, &ns, html, prepend);
+        return;
+    }
+    insert_html_body(node, html, prepend);
+}
+
+fn insert_html_body(node: &NodeRef<'_>, html: &str, prepend: bool) {
+    if prepend {
+        node.prepend_html(html);
+    } else {
+        node.append_html(html);
+    }
+}
+
+fn insert_via_parent_context(node: &NodeRef<'_>, html: &str, prepend: bool) {
+    let marker = node.tree.new_element("span");
+    marker.set_attr(INSERT_SENTINEL_ATTR, "1");
+    let marker_id = marker.id;
+    if prepend {
+        node.prepend_child(&marker);
+    } else {
+        node.append_child(&marker);
+    }
+    NodeRef::new(marker_id, node.tree).replace_with_html(html);
+}
+
+fn foreign_context_attrs(node: &NodeRef<'_>) -> String {
+    let Some(el) = node.element_ref() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for attr in &el.attrs {
+        let name = attr_qualified_name(attr);
+        if name.eq_ignore_ascii_case("xmlns")
+            || name.eq_ignore_ascii_case(INSERT_SENTINEL_ATTR)
+            || name.starts_with("xmlns:")
+        {
+            continue;
+        }
+        out.push(' ');
+        out.push_str(&name);
+        out.push_str("=\"");
+        for ch in attr.value.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '"' => out.push_str("&quot;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+    }
+    out
+}
+
+fn insert_via_foreign_wrapper(
+    node: &NodeRef<'_>,
+    local: &str,
+    ns: &str,
+    html: &str,
+    prepend: bool,
+) {
+    let (open, close, root_name) = if ns == SVG_NAMESPACE {
+        (
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">",
+            "</svg>",
+            "svg",
+        )
+    } else {
+        (
+            "<math xmlns=\"http://www.w3.org/1998/Math/MathML\">",
+            "</math>",
+            "math",
+        )
+    };
+    let is_root = local.eq_ignore_ascii_case(root_name);
+    let copied_attrs = foreign_context_attrs(node);
+    let source = if is_root {
+        format!(
+            "<{root_name}{copied_attrs} xmlns=\"{}\">{html}</{root_name}>",
+            if ns == SVG_NAMESPACE {
+                SVG_NAMESPACE
+            } else {
+                MATHML_NAMESPACE
+            }
+        )
+    } else {
+        format!("{open}<{local}{copied_attrs} {INSERT_SENTINEL_ATTR}=\"1\">{html}</{local}>{close}")
+    };
+    let doc = Document::from(source);
+    let host = if is_root {
+        doc.select(root_name).nodes().first().copied()
+    } else {
+        find_sentinel(doc.root())
+    };
+    let Some(host) = host else {
+        insert_html_body(node, html, prepend);
+        return;
+    };
+    let Some(first) = host.first_child() else {
+        return;
+    };
+    let copied = Selection::from(first);
+    let target = Selection::from(*node);
+    if prepend {
+        target.prepend_selection(&copied);
+    } else {
+        target.append_selection(&copied);
+    }
+}
+
+fn find_sentinel(node: NodeRef<'_>) -> Option<NodeRef<'_>> {
+    if node.element_ref().is_some_and(|el| {
+        el.attrs
+            .iter()
+            .any(|attr| attr.name.prefix.is_none() && &*attr.name.local == INSERT_SENTINEL_ATTR)
+    }) {
+        return Some(node);
+    }
+    for child in node.children() {
+        if let Some(found) = find_sentinel(child) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn validate_class_token(token: &str) -> Result<(), HtmlError> {
@@ -1893,4 +3008,26 @@ fn dataset_key_to_attr(key: &str) -> Result<String, HtmlError> {
     }
     validate_attr_name(&out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_replace_with_is_dom_noop() {
+        let mut store = HtmlStore::new();
+        let doc = store
+            .parse(
+                "<div id=\"host\"><span id=\"gone\">x</span></div>",
+                ParseOptions::default(),
+            )
+            .unwrap();
+        let gone = store.get_element_by_id(doc, "gone").unwrap().unwrap();
+        store.remove(doc, gone).unwrap();
+        let before = store.documents.get(&doc).unwrap().doc.tree.len();
+        let deep_html = format!("<div>{}</div>", "<div>".repeat(8) + &"</div>".repeat(8));
+        store.replace_with(doc, gone, &deep_html).unwrap();
+        assert_eq!(store.documents.get(&doc).unwrap().doc.tree.len(), before);
+    }
 }

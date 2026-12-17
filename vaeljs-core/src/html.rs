@@ -217,6 +217,13 @@ fn read_html_string(
     Ok(s.to_rust_string_lossy(scope))
 }
 
+fn ensure_doc_live(state: &mut OpState, id: DocId) -> Result<(), BindingError> {
+    if with_store(state, |store| Ok(store.is_disposed(id)))? {
+        return Err(BindingError::Html(HtmlError::Disposed));
+    }
+    Ok(())
+}
+
 fn read_handle_id(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
@@ -383,9 +390,82 @@ fn read_parse_options(
             }
             Ok(())
         }
+        "maxNodes" => {
+            opts.max_nodes = read_positive_usize(
+                scope,
+                field,
+                "maxNodes",
+                vaeljs_std::html::MAX_ALLOWED_HTML_NODES,
+                "maxNodes exceeds MAX_ALLOWED_HTML_NODES (8000000)",
+            )?;
+            Ok(())
+        }
+        "maxDepth" => {
+            opts.max_depth = read_positive_usize(
+                scope,
+                field,
+                "maxDepth",
+                vaeljs_std::html::MAX_ALLOWED_HTML_DEPTH,
+                "maxDepth exceeds MAX_ALLOWED_HTML_DEPTH (4096)",
+            )?;
+            Ok(())
+        }
+        "maxQueryResults" => {
+            opts.max_query_results = read_positive_usize(
+                scope,
+                field,
+                "maxQueryResults",
+                vaeljs_std::html::MAX_QUERY_RESULTS,
+                "maxQueryResults exceeds MAX_QUERY_RESULTS (1000000)",
+            )?;
+            Ok(())
+        }
         _ => Err(BindingError::Type("unknown option in ParseOptions")),
     })?;
     Ok(opts)
+}
+
+fn read_positive_usize(
+    scope: &v8::PinScope<'_, '_>,
+    field: v8::Local<'_, v8::Value>,
+    name: &str,
+    ceiling: usize,
+    ceiling_msg: &'static str,
+) -> Result<Option<usize>, BindingError> {
+    if field.is_undefined() {
+        return Ok(None);
+    }
+    if !field.is_number() {
+        return Err(BindingError::Type("options value must be a number"));
+    }
+    let n = field
+        .number_value(scope)
+        .ok_or(BindingError::Type("options value must be a number"))?;
+    if !n.is_finite() || n.fract() != 0.0 || n <= 0.0 {
+        return Err(BindingError::InvalidOption(
+            "parse option must be a positive integer",
+        ));
+    }
+    let _ = name;
+    #[allow(clippy::cast_precision_loss)]
+    if n > ceiling as f64 {
+        return Err(BindingError::InvalidOption(ceiling_msg));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(Some(n as usize))
+}
+
+fn parse_into_store(
+    store: &mut HtmlStore,
+    html: &str,
+    opts: &ParseOptions,
+    is_fragment: bool,
+) -> Result<DocId, HtmlError> {
+    if is_fragment {
+        store.parse_fragment(html, opts.clone())
+    } else {
+        store.parse(html, opts.clone())
+    }
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -401,11 +481,7 @@ fn parse_impl<'s>(
         let limit = opts.max_bytes.unwrap_or(DEFAULT_MAX_HTML_BYTES);
         let html = read_html_string(scope, html_val, limit)?;
         let doc_id = with_store(state, |store| {
-            if is_fragment {
-                Ok(store.parse_fragment(&html, opts)?)
-            } else {
-                Ok(store.parse(&html, opts)?)
-            }
+            parse_into_store(store, &html, &opts, is_fragment).map_err(Into::into)
         })?;
         Ok(v8::Number::new(scope, doc_id as f64).into())
     })();
@@ -567,6 +643,7 @@ fn op_vael_html_doc_query_selector<'s>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let id = read_handle_id(scope, doc_id, "invalid HtmlDocument handle")?;
+        ensure_doc_live(state, id)?;
         let sel = read_strict_string(scope, selector, "selector must be a string")?;
         let node = with_store(state, |store| Ok(store.query_selector(id, None, &sel)?))?;
         Ok(v8_opt_node_id(scope, node))
@@ -583,6 +660,7 @@ fn op_vael_html_doc_query_selector_all<'s>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let id = read_handle_id(scope, doc_id, "invalid HtmlDocument handle")?;
+        ensure_doc_live(state, id)?;
         let sel = read_strict_string(scope, selector, "selector must be a string")?;
         let nodes = with_store(state, |store| Ok(store.query_selector_all(id, None, &sel)?))?;
         Ok(v8_node_id_array(scope, &nodes))
@@ -599,6 +677,7 @@ fn op_vael_html_doc_get_element_by_id<'s>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let id = read_handle_id(scope, doc_id, "invalid HtmlDocument handle")?;
+        ensure_doc_live(state, id)?;
         let target_id = read_strict_string(scope, elem_id, "id must be a string")?;
         let node = with_store(state, |store| Ok(store.get_element_by_id(id, &target_id)?))?;
         Ok(v8_opt_node_id(scope, node))
@@ -615,6 +694,7 @@ fn op_vael_html_doc_get_elements_by_tag_name<'s>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let id = read_handle_id(scope, doc_id, "invalid HtmlDocument handle")?;
+        ensure_doc_live(state, id)?;
         let tag = read_strict_string(scope, tag_name, "tagName must be a string")?;
         let nodes = with_store(state, |store| {
             Ok(store.get_elements_by_tag_name(id, None, &tag)?)
@@ -633,6 +713,7 @@ fn op_vael_html_doc_get_elements_by_class_name<'s>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let id = read_handle_id(scope, doc_id, "invalid HtmlDocument handle")?;
+        ensure_doc_live(state, id)?;
         let names = read_strict_string(scope, class_names, "classNames must be a string")?;
         let nodes = with_store(state, |store| {
             Ok(store.get_elements_by_class_name(id, None, &names)?)
@@ -643,12 +724,16 @@ fn op_vael_html_doc_get_elements_by_class_name<'s>(
 }
 
 fn read_el_ids(
+    state: &mut OpState,
     scope: &mut v8::PinScope<'_, '_>,
     doc_id: v8::Local<'_, v8::Value>,
     node_id: v8::Local<'_, v8::Value>,
 ) -> Result<(DocId, NodeId), BindingError> {
     let d = read_handle_id(scope, doc_id, "invalid HtmlDocument handle")?;
     let n = read_handle_id(scope, node_id, "invalid HtmlElement handle")?;
+    if with_store(state, |store| Ok(store.is_disposed(d)))? {
+        return Err(BindingError::Html(HtmlError::Disposed));
+    }
     Ok((d, n))
 }
 
@@ -660,7 +745,7 @@ fn op_vael_html_el_tag_name<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let val = with_store(state, |store| Ok(store.tag_name(d, n)?))?;
         v8_string(scope, &val)
     })();
@@ -675,7 +760,7 @@ fn op_vael_html_el_local_name<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let val = with_store(state, |store| Ok(store.local_name(d, n)?))?;
         v8_string(scope, &val)
     })();
@@ -690,7 +775,7 @@ fn op_vael_html_el_id<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let val = with_store(state, |store| Ok(store.id(d, n)?))?;
         v8_string(scope, &val)
     })();
@@ -706,7 +791,7 @@ fn op_vael_html_el_set_id<'s>(
     value: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let val = read_strict_string(scope, value, "id must be a string")?;
         with_store(state, |store| Ok(store.set_id(d, n, &val)?))
     })();
@@ -721,7 +806,7 @@ fn op_vael_html_el_class_name<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let val = with_store(state, |store| Ok(store.class_name(d, n)?))?;
         v8_string(scope, &val)
     })();
@@ -737,7 +822,7 @@ fn op_vael_html_el_set_class_name<'s>(
     value: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let val = read_strict_string(scope, value, "className must be a string")?;
         with_store(state, |store| Ok(store.set_class_name(d, n, &val)?))
     })();
@@ -752,7 +837,7 @@ fn op_vael_html_el_dataset<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let entries = with_store(state, |store| Ok(store.dataset(d, n)?))?;
         let mut elems = Vec::with_capacity(entries.len() * 2);
         for (k, v) in &entries {
@@ -772,7 +857,7 @@ fn op_vael_html_el_text_content<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let val = with_store(state, |store| Ok(store.text_content(d, n)?))?;
         v8_string(scope, &val)
     })();
@@ -787,7 +872,7 @@ fn op_vael_html_el_own_text<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let val = with_store(state, |store| Ok(store.own_text(d, n)?))?;
         v8_string(scope, &val)
     })();
@@ -802,7 +887,7 @@ fn op_vael_html_el_inner_html<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let val = with_store(state, |store| Ok(store.inner_html(d, n)?))?;
         v8_string(scope, &val)
     })();
@@ -817,7 +902,7 @@ fn op_vael_html_el_outer_html<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let val = with_store(state, |store| Ok(store.outer_html(d, n)?))?;
         v8_string(scope, &val)
     })();
@@ -832,7 +917,7 @@ fn op_vael_html_el_parent_element<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let node = with_store(state, |store| Ok(store.parent_element(d, n)?))?;
         Ok(v8_opt_node_id(scope, node))
     })();
@@ -847,7 +932,7 @@ fn op_vael_html_el_children<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let nodes = with_store(state, |store| Ok(store.children(d, n)?))?;
         Ok(v8_node_id_array(scope, &nodes))
     })();
@@ -862,7 +947,7 @@ fn op_vael_html_el_first_element_child<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let node = with_store(state, |store| Ok(store.first_element_child(d, n)?))?;
         Ok(v8_opt_node_id(scope, node))
     })();
@@ -877,7 +962,7 @@ fn op_vael_html_el_last_element_child<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let node = with_store(state, |store| Ok(store.last_element_child(d, n)?))?;
         Ok(v8_opt_node_id(scope, node))
     })();
@@ -892,7 +977,7 @@ fn op_vael_html_el_next_element_sibling<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let node = with_store(state, |store| Ok(store.next_element_sibling(d, n)?))?;
         Ok(v8_opt_node_id(scope, node))
     })();
@@ -907,7 +992,7 @@ fn op_vael_html_el_previous_element_sibling<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let node = with_store(state, |store| Ok(store.previous_element_sibling(d, n)?))?;
         Ok(v8_opt_node_id(scope, node))
     })();
@@ -923,7 +1008,7 @@ fn op_vael_html_el_get_attribute<'s>(
     name: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let attr = read_strict_string(scope, name, "attribute name must be a string")?;
         let val = with_store(state, |store| Ok(store.get_attribute(d, n, &attr)?))?;
         v8_opt_string(scope, val)
@@ -941,7 +1026,7 @@ fn op_vael_html_el_set_attribute<'s>(
     value: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let attr = read_strict_string(scope, name, "attribute name must be a string")?;
         let val = read_strict_string(scope, value, "attribute value must be a string")?;
         with_store(state, |store| Ok(store.set_attribute(d, n, &attr, &val)?))
@@ -958,7 +1043,7 @@ fn op_vael_html_el_remove_attribute<'s>(
     name: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let attr = read_strict_string(scope, name, "attribute name must be a string")?;
         with_store(state, |store| Ok(store.remove_attribute(d, n, &attr)?))
     })();
@@ -974,7 +1059,7 @@ fn op_vael_html_el_has_attribute<'s>(
     name: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let attr = read_strict_string(scope, name, "attribute name must be a string")?;
         let has = with_store(state, |store| Ok(store.has_attribute(d, n, &attr)?))?;
         Ok(v8::Boolean::new(scope, has).into())
@@ -990,7 +1075,7 @@ fn op_vael_html_el_get_attribute_names<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let names = with_store(state, |store| Ok(store.get_attribute_names(d, n)?))?;
         v8_string_array(scope, &names)
     })();
@@ -1006,7 +1091,7 @@ fn op_vael_html_el_resolve_url<'s>(
     attr: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let attr_opt = if attr.is_undefined() {
             None
         } else {
@@ -1033,7 +1118,7 @@ fn op_vael_html_el_query_selector<'s>(
     selector: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let sel = read_strict_string(scope, selector, "selector must be a string")?;
         let found = with_store(state, |store| Ok(store.query_selector(d, Some(n), &sel)?))?;
         Ok(v8_opt_node_id(scope, found))
@@ -1050,7 +1135,7 @@ fn op_vael_html_el_query_selector_all<'s>(
     selector: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let sel = read_strict_string(scope, selector, "selector must be a string")?;
         let nodes = with_store(state, |store| {
             Ok(store.query_selector_all(d, Some(n), &sel)?)
@@ -1069,7 +1154,7 @@ fn op_vael_html_el_get_elements_by_tag_name<'s>(
     tag_name: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let tag = read_strict_string(scope, tag_name, "tagName must be a string")?;
         let nodes = with_store(state, |store| {
             Ok(store.get_elements_by_tag_name(d, Some(n), &tag)?)
@@ -1088,7 +1173,7 @@ fn op_vael_html_el_get_elements_by_class_name<'s>(
     class_names: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let names = read_strict_string(scope, class_names, "classNames must be a string")?;
         let nodes = with_store(state, |store| {
             Ok(store.get_elements_by_class_name(d, Some(n), &names)?)
@@ -1107,7 +1192,7 @@ fn op_vael_html_el_closest<'s>(
     selector: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let sel = read_strict_string(scope, selector, "selector must be a string")?;
         let found = with_store(state, |store| Ok(store.closest(d, n, &sel)?))?;
         Ok(v8_opt_node_id(scope, found))
@@ -1124,7 +1209,7 @@ fn op_vael_html_el_matches<'s>(
     selector: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let sel = read_strict_string(scope, selector, "selector must be a string")?;
         let matched = with_store(state, |store| Ok(store.matches(d, n, &sel)?))?;
         Ok(v8::Boolean::new(scope, matched).into())
@@ -1140,7 +1225,7 @@ fn op_vael_html_el_remove<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         with_store(state, |store| Ok(store.remove(d, n)?))
     })();
     outcome_unit(scope, res)
@@ -1155,7 +1240,8 @@ fn op_vael_html_el_replace_with<'s>(
     html: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
+        with_store(state, |store| Ok(store.require_live(d, n)?))?;
         let frag = read_html_string(scope, html, MAX_ALLOWED_HTML_BYTES)?;
         with_store(state, |store| Ok(store.replace_with(d, n, &frag)?))
     })();
@@ -1171,11 +1257,90 @@ fn op_vael_html_el_append<'s>(
     html: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
+        with_store(state, |store| Ok(store.require_live(d, n)?))?;
         let frag = read_html_string(scope, html, MAX_ALLOWED_HTML_BYTES)?;
         with_store(state, |store| Ok(store.append(d, n, &frag)?))
     })();
     outcome_unit(scope, res)
+}
+
+#[op2]
+fn op_vael_html_el_append_text<'s>(
+    state: &mut OpState,
+    scope: &mut v8::PinScope<'s, '_>,
+    doc_id: v8::Local<'s, v8::Value>,
+    node_id: v8::Local<'s, v8::Value>,
+    text: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let res = (|| {
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
+        with_store(state, |store| Ok(store.require_live(d, n)?))?;
+        let text = read_html_string(scope, text, MAX_ALLOWED_HTML_BYTES)?;
+        with_store(state, |store| Ok(store.append_text(d, n, &text)?))
+    })();
+    outcome_unit(scope, res)
+}
+
+#[op2]
+fn op_vael_html_el_prepend_text<'s>(
+    state: &mut OpState,
+    scope: &mut v8::PinScope<'s, '_>,
+    doc_id: v8::Local<'s, v8::Value>,
+    node_id: v8::Local<'s, v8::Value>,
+    text: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let res = (|| {
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
+        with_store(state, |store| Ok(store.require_live(d, n)?))?;
+        let text = read_html_string(scope, text, MAX_ALLOWED_HTML_BYTES)?;
+        with_store(state, |store| Ok(store.prepend_text(d, n, &text)?))
+    })();
+    outcome_unit(scope, res)
+}
+
+#[op2]
+fn op_vael_html_el_set_text_content<'s>(
+    state: &mut OpState,
+    scope: &mut v8::PinScope<'s, '_>,
+    doc_id: v8::Local<'s, v8::Value>,
+    node_id: v8::Local<'s, v8::Value>,
+    text: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let res = (|| {
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
+        with_store(state, |store| Ok(store.require_live(d, n)?))?;
+        let text = read_html_string(scope, text, MAX_ALLOWED_HTML_BYTES)?;
+        with_store(state, |store| Ok(store.set_text_content(d, n, &text)?))
+    })();
+    outcome_unit(scope, res)
+}
+
+#[op2]
+fn op_vael_html_el_resolve_safe_url<'s>(
+    state: &mut OpState,
+    scope: &mut v8::PinScope<'s, '_>,
+    doc_id: v8::Local<'s, v8::Value>,
+    node_id: v8::Local<'s, v8::Value>,
+    attr: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let res = (|| {
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
+        let attr_opt = if attr.is_undefined() {
+            None
+        } else {
+            Some(read_strict_string(
+                scope,
+                attr,
+                "attribute name must be a string",
+            )?)
+        };
+        let resolved = with_store(state, |store| {
+            Ok(store.resolve_safe_url(d, n, attr_opt.as_deref())?)
+        })?;
+        v8_opt_string(scope, resolved)
+    })();
+    outcome_value(scope, res)
 }
 
 #[op2]
@@ -1187,7 +1352,8 @@ fn op_vael_html_el_prepend<'s>(
     html: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
+        with_store(state, |store| Ok(store.require_live(d, n)?))?;
         let frag = read_html_string(scope, html, MAX_ALLOWED_HTML_BYTES)?;
         with_store(state, |store| Ok(store.prepend(d, n, &frag)?))
     })();
@@ -1202,7 +1368,7 @@ fn op_vael_html_class_list<'s>(
     node_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let tokens = with_store(state, |store| Ok(store.class_list(d, n)?))?;
         v8_string_array(scope, &tokens)
     })();
@@ -1218,12 +1384,34 @@ fn op_vael_html_class_list_contains<'s>(
     token: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let tok = read_strict_string(scope, token, "token must be a string")?;
         let contains = with_store(state, |store| Ok(store.class_list_contains(d, n, &tok)?))?;
         Ok(v8::Boolean::new(scope, contains).into())
     })();
     outcome_value(scope, res)
+}
+
+fn read_budgeted_token(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    budget: &mut usize,
+    msg: &'static str,
+) -> Result<String, BindingError> {
+    if !value.is_string() {
+        return Err(BindingError::Type(msg));
+    }
+    let s = v8::Local::<v8::String>::try_from(value).map_err(|_| BindingError::Type(msg))?;
+    let len = s.utf8_length(scope);
+    let next = budget.saturating_add(len);
+    if next > 1_048_576 {
+        return Err(BindingError::Html(HtmlError::TooLarge {
+            bytes: next,
+            limit: 1_048_576,
+        }));
+    }
+    *budget = next;
+    Ok(s.to_rust_string_lossy(scope))
 }
 
 fn read_token_vec(
@@ -1236,16 +1424,39 @@ fn read_token_vec(
     let arr = v8::Local::<v8::Array>::try_from(tokens_val)
         .map_err(|_| BindingError::Type("tokens must be an array of strings"))?;
     let len = arr.length() as usize;
+    if len > 4_096 {
+        return Err(BindingError::Html(HtmlError::TooLarge {
+            bytes: len,
+            limit: 4_096,
+        }));
+    }
     let mut tokens = Vec::with_capacity(len.min(1024));
+    let mut bytes = 0usize;
     for i in 0..arr.length() {
+        if tokens.len() >= 4_096 {
+            return Err(BindingError::Html(HtmlError::TooLarge {
+                bytes: tokens.len().saturating_add(1),
+                limit: 4_096,
+            }));
+        }
         let item = arr
             .get_index(scope, i)
             .ok_or(BindingError::Type("classList tokens must be strings"))?;
-        tokens.push(read_strict_string(
-            scope,
-            item,
-            "classList tokens must be strings",
-        )?);
+        if !item.is_string() {
+            return Err(BindingError::Type("classList tokens must be strings"));
+        }
+        let s = v8::Local::<v8::String>::try_from(item)
+            .map_err(|_| BindingError::Type("classList tokens must be strings"))?;
+        let len = s.utf8_length(scope);
+        let next = bytes.saturating_add(len);
+        if next > 1_048_576 {
+            return Err(BindingError::Html(HtmlError::TooLarge {
+                bytes: next,
+                limit: 1_048_576,
+            }));
+        }
+        bytes = next;
+        tokens.push(s.to_rust_string_lossy(scope));
     }
     Ok(tokens)
 }
@@ -1259,7 +1470,7 @@ fn op_vael_html_class_list_add<'s>(
     tokens: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let owned = read_token_vec(scope, tokens)?;
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
         with_store(state, |store| Ok(store.class_list_add(d, n, &refs)?))
@@ -1276,7 +1487,7 @@ fn op_vael_html_class_list_remove<'s>(
     tokens: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
         let owned = read_token_vec(scope, tokens)?;
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
         with_store(state, |store| Ok(store.class_list_remove(d, n, &refs)?))
@@ -1294,8 +1505,9 @@ fn op_vael_html_class_list_toggle<'s>(
     force: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
-        let tok = read_strict_string(scope, token, "token must be a string")?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
+        let mut budget = 0usize;
+        let tok = read_budgeted_token(scope, token, &mut budget, "token must be a string")?;
         let force_opt = if force.is_undefined() {
             None
         } else if force.is_boolean() {
@@ -1321,9 +1533,12 @@ fn op_vael_html_class_list_replace<'s>(
     new_token: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let (d, n) = read_el_ids(scope, doc_id, node_id)?;
-        let old_tok = read_strict_string(scope, old_token, "oldToken must be a string")?;
-        let new_tok = read_strict_string(scope, new_token, "newToken must be a string")?;
+        let (d, n) = read_el_ids(state, scope, doc_id, node_id)?;
+        let mut budget = 0usize;
+        let old_tok =
+            read_budgeted_token(scope, old_token, &mut budget, "oldToken must be a string")?;
+        let new_tok =
+            read_budgeted_token(scope, new_token, &mut budget, "newToken must be a string")?;
         let replaced = with_store(state, |store| {
             Ok(store.class_list_replace(d, n, &old_tok, &new_tok)?)
         })?;
@@ -1384,6 +1599,10 @@ deno_core::extension!(
         op_vael_html_el_replace_with,
         op_vael_html_el_append,
         op_vael_html_el_prepend,
+        op_vael_html_el_append_text,
+        op_vael_html_el_prepend_text,
+        op_vael_html_el_set_text_content,
+        op_vael_html_el_resolve_safe_url,
         op_vael_html_class_list,
         op_vael_html_class_list_contains,
         op_vael_html_class_list_add,
