@@ -59,7 +59,7 @@ if (JSON.stringify(exported) !== JSON.stringify(registered)) {
 }
 const expected = [
     "CharSlice", "ReadOnlyCharSlice", "ReadOnlySlice", "Slice",
-    "charSlice", "readonlyCharSlice", "readonlySlice", "slice",
+    "charSlice", "isSlice", "readonlyCharSlice", "readonlySlice", "slice",
 ];
 if (JSON.stringify(registered) !== JSON.stringify(expected)) {
     throw new Error(`unexpected exports: ${registered}`);
@@ -406,7 +406,7 @@ fn typed_array_detachment_resizable_and_shared_buffers() {
 import { slice } from "vael:slices";
 
 // Detaching after construction leaves the fixed range readable as undefined
-// and writable as a no-op; copying refuses to invent zeros.
+// and writes/copies refuse a range that no longer fits; the target is untouched.
 const detached = new Uint8Array([1, 2, 3]);
 const detachedView = slice(detached);
 if (typeof detached.buffer.transfer === "function") {
@@ -419,7 +419,15 @@ if (typeof detached.buffer.transfer === "function") {
 if (detached.length !== 0) throw new Error("detach did not empty the target");
 if (detachedView.length !== 3) throw new Error("the fixed length changed after detach");
 if (detachedView.at(0) !== undefined) throw new Error("a detached read is not undefined");
-detachedView.set(0, 9);
+let detachedWriteError;
+try {
+    detachedView.set(0, 9);
+} catch (error) {
+    detachedWriteError = error;
+}
+if (!(detachedWriteError instanceof RangeError)) {
+    throw new Error("a detached write did not throw RangeError");
+}
 if (detached.length !== 0) throw new Error("a detached write extended the view");
 let copyError;
 try {
@@ -440,7 +448,15 @@ if (resizableView.length !== 8) throw new Error("resizable view length is wrong"
 resizable.resize(4);
 if (resizableView.length !== 8) throw new Error("the fixed length changed after shrink");
 if (resizableView.at(5) !== undefined) throw new Error("a shrunk read is not undefined");
-resizableView.set(5, 9);
+let shrinkWriteError;
+try {
+    resizableView.set(5, 9);
+} catch (error) {
+    shrinkWriteError = error;
+}
+if (!(shrinkWriteError instanceof RangeError)) {
+    throw new Error("a shrunk write did not throw RangeError");
+}
 let shrinkCopyError;
 try {
     resizableView.copy();
@@ -752,10 +768,12 @@ if (!(rangeError instanceof RangeError)) {
     throw new Error("an invalid code point did not throw RangeError");
 }
 
+if (charSlice("abc").toString() !== "abc") {
+    throw new Error("charSlice string input failed");
+}
 const failures = [
     [() => charSlice(new Uint8Array(3)), TypeError],
     [() => charSlice([1, 2, 3]), TypeError],
-    [() => charSlice("abc"), TypeError],
     [() => CharSlice.fromString(1), TypeError],
     [() => charSlice(new Uint32Array(3), 0, 4), RangeError],
 ];

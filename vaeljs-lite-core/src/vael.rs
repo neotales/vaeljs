@@ -1848,6 +1848,15 @@ impl SharedEnvStore {
         key: &str,
         value: &str,
     ) -> std::result::Result<(), ProcessEnvError> {
+        // Node.js silently ignores invalid-syntax environment writes and writes
+        // to brand-new keys containing `=`. Existing non-OS keys seeded by an
+        // explicit worker snapshot remain mutable.
+        if !process_env_snapshot_key_valid(key) || !process_env_value_valid(value) {
+            return Ok(());
+        }
+        if key.contains('=') && self.existing_value_bytes(key).is_none() {
+            return Ok(());
+        }
         self.check_entry(key, value)?;
         self.insert_snapshot(key, value)
     }
@@ -2483,7 +2492,10 @@ fn build_concurrency<'js>(
         )?;
     }
     crate::native::freeze_native(ctx, &host)?;
-    factory.call((host,))
+    let promise_hooks = crate::runtime::promise_hooks_carrier(ctx)
+        .map(|carrier| carrier.into_value())
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    factory.call((host, promise_hooks))
 }
 
 #[cfg(feature = "vael-resilience")]
@@ -3140,7 +3152,10 @@ fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
         crate::otel::attach_host(ctx, &host)?;
     }
     crate::native::freeze_native(ctx, &host)?;
-    let bundle: Object<'js> = factory.call((host,))?;
+    let promise_hooks = crate::runtime::promise_hooks_carrier(ctx)
+        .map(|carrier| carrier.into_value())
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let bundle: Object<'js> = factory.call((host, promise_hooks))?;
     let log = bundle.get::<_, Option<Object<'js>>>("log")?;
     let trace = bundle.get::<_, Option<Object<'js>>>("trace")?;
     let metrics = bundle.get::<_, Option<Object<'js>>>("metrics")?;

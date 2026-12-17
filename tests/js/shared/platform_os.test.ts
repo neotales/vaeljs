@@ -1,8 +1,9 @@
 import test from "vael:test";
 import assert from "vael:assert";
 import { sleep } from "vael:concurrency";
-import { get as envGet, remove as envRemove, set as envSet } from "vael:env";
+
 import { spawn, whichSync } from "vael:exec";
+import process from "node:process";
 import { isNotFoundError, statSync, mkdirSync, readTextFileSync, rmSync } from "vael:fs";
 /** Return whether a path exists; propagate other filesystem errors. */
 function pathExists(path: string): boolean {
@@ -321,10 +322,69 @@ if (LINUX) {
   });
 
   test("Linux systemd sd_notify with temp Unix socket and headless systemctl check", async () => {
-    const prevNotify = envGet("NOTIFY_SOCKET");
-    envRemove("NOTIFY_SOCKET");
-    assert.strictEquals(linuxSystemd.notifySync("READY=1"), false);
-    assert.strictEquals(linuxSystemd.watchdogUsec(), null);
+    const execPath = process.execPath;
+    assert.strictEquals(typeof execPath, "string");
+    assert.ok(execPath.length > 0, "process.execPath must name this runtime");
+    // Child OS env, not the parent guest overlay. `clearEnv` drops a live
+    // systemd socket even when this process was started with NOTIFY_SOCKET set.
+    // Only the launch vars needed on Linux, macOS, and Windows are copied back.
+    function childEnv(extra?: Record<string, string>): Record<string, string> {
+      const env: Record<string, string> = {};
+      const parentEnv = process.env;
+      for (const key of ["PATH", "HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"]) {
+        if (key === "NOTIFY_SOCKET" || key === "WATCHDOG_USEC" || key === "WATCHDOG_PID") continue;
+        const value = parentEnv[key];
+        if (typeof value === "string" && value.length > 0) env[key] = value;
+      }
+      if (extra) {
+        for (const key of Object.keys(extra)) {
+          if (key === "WATCHDOG_USEC" || key === "WATCHDOG_PID") continue;
+          env[key] = extra[key];
+        }
+      }
+      return env;
+    }
+
+    async function assertIsolatedNotify(overlayPath: string): Promise<void> {
+      const probe = spawn(
+        [
+          execPath,
+          "-e",
+          [
+            'import * as s from "vael:linux/systemd";',
+            'import { set as envSet } from "vael:env";',
+            'if (s.notifySync("READY=1") !== false) throw new Error("unset NOTIFY_SOCKET must not notify");',
+            'if (s.watchdogUsec() !== null) throw new Error("watchdogUsec must be null without WATCHDOG_USEC");',
+            `envSet("NOTIFY_SOCKET", ${JSON.stringify(overlayPath)});`,
+            'if (s.notifySync("READY=1") !== false) throw new Error("guest envSet(NOTIFY_SOCKET) must not redirect host sd_notify");',
+            'if ((await s.ready()) !== false) throw new Error("guest envSet(NOTIFY_SOCKET) must not redirect ready()");',
+          ].join("\n"),
+        ],
+        {
+          clearEnv: true,
+          env: childEnv(),
+          stdin: "null",
+          stdout: "piped",
+          stderr: "piped",
+        },
+      );
+      let probeOut: { success: boolean; code: number; errorText: () => string } | null = null;
+      try {
+        probeOut = await probe.waitWithOutput();
+      } finally {
+        try {
+          probe.kill("SIGKILL");
+        } catch {
+          // already exited
+        }
+      }
+      assert.ok(probeOut !== null);
+      assert.strictEquals(
+        probeOut.success,
+        true,
+        `isolated sd_notify probe failed code=${probeOut.code} stderr=${probeOut.errorText()}`,
+      );
+    }
 
     const py = whichSync("python3");
     if (py !== null) {
@@ -357,10 +417,40 @@ if (LINUX) {
           await sleep(20);
         }
         assert.strictEquals(pathExists(sockPath), true, "python notify socket did not appear");
-        envSet("NOTIFY_SOCKET", sockPath);
-        assert.strictEquals(await linuxSystemd.ready(), true);
-        assert.strictEquals(linuxSystemd.notifyStatusSync("serving"), true);
-        assert.strictEquals(await linuxSystemd.stopping(), true);
+        // Probe has no OS NOTIFY_SOCKET. The socket exists, so a guest overlay
+        // that reached host sd_notify would send and return true.
+        await assertIsolatedNotify(sockPath);
+
+        const notifyChild = spawn(
+          [
+            execPath,
+            "-e",
+            'import * as s from "vael:linux/systemd"; if (!(await s.ready())) throw new Error("ready"); if (!s.notifyStatusSync("serving")) throw new Error("status"); if (!(await s.stopping())) throw new Error("stopping");',
+          ],
+          {
+            clearEnv: true,
+            env: childEnv({ NOTIFY_SOCKET: sockPath }),
+            stdin: "null",
+            stdout: "piped",
+            stderr: "piped",
+          },
+        );
+        let notifyOut: { success: boolean; code: number; errorText: () => string } | null = null;
+        try {
+          notifyOut = await notifyChild.waitWithOutput();
+        } finally {
+          try {
+            notifyChild.kill("SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+        assert.ok(notifyOut !== null);
+        assert.strictEquals(
+          notifyOut.success,
+          true,
+          `sd_notify child failed code=${notifyOut.code} stderr=${notifyOut.errorText()}`,
+        );
 
         const res = await child.wait();
         assert.strictEquals(res.success, true, `python listener failed code=${res.code}`);
@@ -369,11 +459,6 @@ if (LINUX) {
         assert.ok(received.includes("STATUS=serving"));
         assert.ok(received.includes("STOPPING=1"));
       } finally {
-        if (prevNotify !== undefined) {
-          envSet("NOTIFY_SOCKET", prevNotify);
-        } else {
-          envRemove("NOTIFY_SOCKET");
-        }
         try {
           child.kill("SIGKILL");
         } catch {
@@ -383,8 +468,8 @@ if (LINUX) {
           rmSync(dir, { recursive: true });
         }
       }
-    } else if (prevNotify !== undefined) {
-      envSet("NOTIFY_SOCKET", prevNotify);
+    } else {
+      await assertIsolatedNotify(join(tempDir(), "vael-notify-overlay-ignored.sock"));
     }
 
     if (!linuxSystemd.isAvailable()) {

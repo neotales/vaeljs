@@ -1131,6 +1131,15 @@ impl WorkerEnvData {
         allow(dead_code)
     )]
     fn insert_checked(&mut self, key: &str, value: &str) -> Result<(), ProcessEnvError> {
+        // Node.js silently ignores invalid-syntax environment writes and writes
+        // to brand-new keys containing `=`. Existing non-OS keys seeded by an
+        // explicit worker snapshot remain mutable.
+        if !process_env_snapshot_key_valid(key) || !process_env_value_valid(value) {
+            return Ok(());
+        }
+        if key.contains('=') && self.existing_value_bytes(key).is_none() {
+            return Ok(());
+        }
         self.check_entry(key, value)?;
         self.insert_snapshot(key, value)
     }
@@ -3043,107 +3052,13 @@ impl Runtime {
             )
             .map_err(|error| Error::Core(error.into()))?;
             // Install the frozen promise-hook multiplexer before any guest or
-            // lazy module runs so `node:async_hooks` (`AsyncLocalStorage`) and
-            // `vael:trace` (`withSpan`) compose regardless of initialization
-            // order and cannot be replaced by guest code.
-            js.execute_script(
-                "<vaeljs:promise-hooks>",
-                deno_core::ModuleCodeString::from_static(
-                    r#"(() => {
-                        const { setPromiseHooks } = Deno.core;
-                        if (typeof setPromiseHooks !== "function") return;
-                        const registryKey = Symbol.for("vael.telemetry.promiseHooks");
-                        const define = Object.defineProperty;
-                        const freeze = Object.freeze;
-                        const create = Object.create;
-                        const WeakMapCtor = WeakMap;
-                        const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
-                        const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
-                        const arrayPush = Function.prototype.call.bind(Array.prototype.push);
-                        const subs = [];
-                        const states = new WeakMapCtor();
-                        let stackTop = null;
-                        const registry = {
-                            __proto__: null,
-                            __vaelHookInstalled: true,
-                            register(capture, restore) {
-                                if (typeof capture !== "function" || typeof restore !== "function") return;
-                                arrayPush(subs, { __proto__: null, capture, restore });
-                            },
-                            __init(promise) {
-                                if (subs.length === 0) return;
-                                const m = create(null);
-                                for (let i = 0; i < subs.length; i += 1) {
-                                    try {
-                                        m[i] = subs[i].capture();
-                                    } catch {
-                                        m[i] = undefined;
-                                    }
-                                }
-                                try {
-                                    weakMapSet(states, promise, m);
-                                } catch {
-                                    // Non-object promises cannot carry context; ignore.
-                                }
-                            },
-                            __before(promise) {
-                                if (subs.length === 0) {
-                                    stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
-                                    return;
-                                }
-                                let m = null;
-                                try {
-                                    m = weakMapGet(states, promise);
-                                } catch {
-                                    m = null;
-                                }
-                                if (!m) {
-                                    stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
-                                    return;
-                                }
-                                const prevs = create(null);
-                                for (let i = 0; i < subs.length; i += 1) {
-                                    try {
-                                        prevs[i] = subs[i].restore(m[i]);
-                                    } catch {
-                                        prevs[i] = undefined;
-                                    }
-                                }
-                                stackTop = { __proto__: null, prevs, count: subs.length, prev: stackTop };
-                            },
-                            __after() {
-                                const node = stackTop;
-                                if (!node) return;
-                                stackTop = node.prev;
-                                const prevs = node.prevs;
-                                if (!prevs) return;
-                                for (let i = node.count - 1; i >= 0; i -= 1) {
-                                    try {
-                                        subs[i].restore(prevs[i]);
-                                    } catch {
-                                        // Isolate a failing hook from the others.
-                                    }
-                                }
-                            },
-                        };
-                        freeze(registry);
-                        define(globalThis, registryKey, {
-                            __proto__: null,
-                            value: registry,
-                            writable: false,
-                            configurable: false,
-                            enumerable: false,
-                        });
-                        setPromiseHooks(
-                            (promise) => registry.__init(promise),
-                            (promise) => registry.__before(promise),
-                            () => registry.__after(),
-                            null,
-                        );
-                    })();"#,
-                ),
-            )
-            .map_err(|error| Error::Core(error.into()))?;
+            // lazy module runs. The carrier is not published on globalThis:
+            // native hooks close over the adopted registry, and internal
+            // factories receive the same carrier object. A guest-planted
+            // `Symbol.for("vael.telemetry.promiseHooks")` is never consulted.
+            let promise_hooks_carrier = js
+                .execute_script("<vaeljs:promise-hooks>", promise_hooks_bootstrap_source())
+                .map_err(|error| Error::Core(error.into()))?;
             // Immutable global lexical binding (not a globalThis property).
             // Native eager facades and the private lazy node registry share
             // this bootstrap own-read boundary; no guest .call lookup occurs.
@@ -3169,8 +3084,10 @@ impl Runtime {
             let shim_result = (|| -> Result<(), Error> {
                 js.execute_script("<vaeljs:console>", console)
                     .map_err(|error| Error::Core(error.into()))?;
-                js.execute_script("<vaeljs:builtins>", builtins)
-                    .map_err(|error| Error::Core(error.into()))?;
+                publish_promise_hooks_carrier(js, &promise_hooks_carrier)?;
+                let builtins_result = js.execute_script("<vaeljs:builtins>", builtins);
+                clear_promise_hooks_carrier(js);
+                builtins_result.map_err(|error| Error::Core(error.into()))?;
                 Ok(())
             })();
             #[cfg(feature = "vael-chars")]
@@ -3249,6 +3166,7 @@ impl Runtime {
                     host_config.memory_limit,
                     &effective_blocked_builtins,
                     host_config.sea_assets.clone(),
+                    &promise_hooks_carrier,
                 )
                 .map_err(Error::NativeBuiltins)?;
                 #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
@@ -4320,6 +4238,144 @@ fn remove_builtin_registry_hooks(js: &mut JsRuntime) {
         if let Some(key) = v8::String::new(scope, name) {
             let _ = global.delete(scope, key.into());
         }
+    }
+}
+
+const PROMISE_HOOKS_TEMP: &str = "__vaelPromiseHooksCarrier";
+
+/// Bootstrap script that creates the private promise-hook carrier and, when
+/// `Deno.core.setPromiseHooks` exists, adopts the multiplexer into it.
+///
+/// The carrier is the script's completion value. It is not stored on
+/// `globalThis`.
+fn promise_hooks_bootstrap_source() -> String {
+    let mut script = String::from(
+        r#"(() => {
+            const carrier = "#,
+    );
+    script.push_str(vaeljs_builtins::PROMISE_HOOKS_CARRIER_SOURCE);
+    script.push_str(
+        r#";
+            const core = globalThis.Deno && globalThis.Deno.core;
+            const setPromiseHooks = core && core.setPromiseHooks;
+            if (typeof setPromiseHooks !== "function" || typeof carrier.adopt !== "function") {
+                return carrier;
+            }
+            const freeze = Object.freeze;
+            const create = Object.create;
+            const WeakMapCtor = WeakMap;
+            const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+            const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
+            const arrayPush = Function.prototype.call.bind(Array.prototype.push);
+            const subs = [];
+            const states = new WeakMapCtor();
+            let stackTop = null;
+            const registry = {
+                __proto__: null,
+                __vaelHookInstalled: true,
+                register(capture, restore) {
+                    if (typeof capture !== "function" || typeof restore !== "function") return;
+                    arrayPush(subs, { __proto__: null, capture, restore });
+                },
+                __init(promise) {
+                    if (subs.length === 0) return;
+                    const m = create(null);
+                    for (let i = 0; i < subs.length; i += 1) {
+                        try {
+                            m[i] = subs[i].capture();
+                        } catch {
+                            m[i] = undefined;
+                        }
+                    }
+                    try {
+                        weakMapSet(states, promise, m);
+                    } catch {
+                        // Non-object promises cannot carry context; ignore.
+                    }
+                },
+                __before(promise) {
+                    if (subs.length === 0) {
+                        stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
+                        return;
+                    }
+                    let m = null;
+                    try {
+                        m = weakMapGet(states, promise);
+                    } catch {
+                        m = null;
+                    }
+                    if (!m) {
+                        stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
+                        return;
+                    }
+                    const prevs = create(null);
+                    for (let i = 0; i < subs.length; i += 1) {
+                        try {
+                            prevs[i] = subs[i].restore(m[i]);
+                        } catch {
+                            prevs[i] = undefined;
+                        }
+                    }
+                    stackTop = { __proto__: null, prevs, count: subs.length, prev: stackTop };
+                },
+                __after() {
+                    const node = stackTop;
+                    if (!node) return;
+                    stackTop = node.prev;
+                    const prevs = node.prevs;
+                    if (!prevs) return;
+                    for (let i = node.count - 1; i >= 0; i -= 1) {
+                        try {
+                            subs[i].restore(prevs[i]);
+                        } catch {
+                            // Isolate a failing hook from the others.
+                        }
+                    }
+                },
+            };
+            freeze(registry);
+            carrier.adopt(registry);
+            setPromiseHooks(
+                (promise) => registry.__init(promise),
+                (promise) => registry.__before(promise),
+                () => registry.__after(),
+                null,
+            );
+            return carrier;
+        })()"#,
+    );
+    script
+}
+
+/// Puts the bootstrap carrier on `globalThis` for the immediately following
+/// builtins script. The script must delete the property before it returns;
+/// [`clear_promise_hooks_carrier`] removes it if that script throws.
+fn publish_promise_hooks_carrier(
+    js: &mut JsRuntime,
+    carrier: &v8::Global<v8::Value>,
+) -> Result<(), Error> {
+    deno_core::scope!(scope, js);
+    let global = scope.get_current_context().global(scope);
+    let Some(key) = v8::String::new(scope, PROMISE_HOOKS_TEMP) else {
+        return Err(Error::NativeBuiltins(
+            "cannot allocate promise-hooks carrier key".to_string(),
+        ));
+    };
+    let value = v8::Local::new(scope, carrier);
+    if global.set(scope, key.into(), value).is_none() {
+        return Err(Error::NativeBuiltins(
+            "cannot install promise-hooks carrier".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Removes the temporary promise-hooks carrier property, if present.
+fn clear_promise_hooks_carrier(js: &mut JsRuntime) {
+    deno_core::scope!(scope, js);
+    let global = scope.get_current_context().global(scope);
+    if let Some(key) = v8::String::new(scope, PROMISE_HOOKS_TEMP) {
+        let _ = global.delete(scope, key.into());
     }
 }
 

@@ -6777,7 +6777,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         let web_fetch_available = cfg!(all(feature = "vael-fetch", not(target_arch = "wasm32")));
         Box::leak(
             format!(
-                r#"(() => {{
+                r#"((promiseHooks) => {{
     const ops = Deno.core.ops;
     const blockedBuiltins = globalThis.__vaelBlockedBuiltins || [];
     const ffiEnabled = globalThis.__vaelFfiEnabled === true;
@@ -7059,6 +7059,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
 
     const host = {{
         isV8: true,
+        promiseHooks,
         blockedBuiltins: blockedBuiltins,
         nodeTestManaged: ops.op_node_test_managed,
         nodeTestOnEntryDone: ops.op_node_test_on_entry_done,
@@ -7456,34 +7457,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
                 : rows;
         }},
         asyncContextHook: (hooks) => {{
-            const __vaelHookRegistry = globalThis[Symbol.for("vael.telemetry.promiseHooks")];
-            if (__vaelHookRegistry && typeof __vaelHookRegistry.register === "function") {{
-                __vaelHookRegistry.register(hooks.capture, hooks.restore);
-                return;
+            if (!hooks || typeof hooks.capture !== "function" || typeof hooks.restore !== "function") return;
+            if (promiseHooks && typeof promiseHooks.enqueue === "function") {{
+                promiseHooks.enqueue(hooks.capture, hooks.restore, hooks.isActive);
             }}
-            const promiseStates = new WeakMap();
-            let asyncContextTop = null;
-            Deno.core.setPromiseHooks(
-                (promise) => {{
-                    weakMapSet(promiseStates, promise, hooks.capture());
-                }},
-                (promise) => {{
-                    const state = weakMapGet(promiseStates, promise);
-                    asyncContextTop = {{
-                        __proto__: null,
-                        prev: asyncContextTop,
-                        restored: state ? hooks.restore(state) : null,
-                    }};
-                }},
-                () => {{
-                    const node = asyncContextTop;
-                    if (node !== null) {{
-                        asyncContextTop = node.prev;
-                        if (node.restored !== null) hooks.restore(node.restored);
-                    }}
-                }},
-                null,
-            );
         }},
         webFetchAvailable: {web_fetch_available},
         webFetchStart: (url, method, headers, body, redirect, requestId) => {{
@@ -7583,7 +7560,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         writable: false,
     }});
     return root;
-}})();
+}})
 "#,
                 factory = vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE,
                 web_platform = crate::web_platform::bootstrap(allow_web_crypto),
@@ -7663,6 +7640,7 @@ fn remove_node_bootstrap_global(js: &mut JsRuntime) -> Result<(), String> {
 /// When `node_globals` is true, [`install_globals`] runs after registration
 /// and before [`NODE_BOOTSTRAP_GLOBAL`] is deleted, so user code and later
 /// `npm:` evaluation see the globals and the bootstrap key does not leak.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn install(
     js: &mut JsRuntime,
     exit_state: Rc<RefCell<ProcessExitState>>,
@@ -7671,6 +7649,7 @@ pub(crate) fn install(
     memory_limit: Option<usize>,
     blocked_builtins: &[String],
     sea_assets: Option<Arc<SeaAssets>>,
+    promise_hooks: &v8::Global<v8::Value>,
 ) -> Result<(), String> {
     js.op_state().borrow_mut().put(exit_state);
     js.op_state().borrow_mut().put(NodeProcessState::default());
@@ -7690,9 +7669,24 @@ pub(crate) fn install(
         ),
     )
     .map_err(|err| err.to_string())?;
-    let modules_val = js
+    let factory_val = js
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))
         .map_err(|err| err.to_string())?;
+    let modules_val = {
+        let context = js.main_context();
+        v8::scope!(let scope, js.v8_isolate());
+        let context_local = v8::Local::new(scope, context);
+        let scope = &mut v8::ContextScope::new(scope, context_local);
+        let factory_local = v8::Local::new(scope, factory_val);
+        let factory = v8::Local::<v8::Function>::try_from(factory_local)
+            .map_err(|_| "node bootstrap did not return a function".to_owned())?;
+        let carrier = v8::Local::new(scope, promise_hooks);
+        let recv = v8::undefined(scope);
+        let Some(root) = factory.call(scope, recv.into(), &[carrier]) else {
+            return Err("node bootstrap failed".to_owned());
+        };
+        v8::Global::new(scope, root)
+    };
     js.execute_script(
         "<vaeljs:blocked-builtins-cleanup>",
         "delete globalThis.__vaelBlockedBuiltins;",

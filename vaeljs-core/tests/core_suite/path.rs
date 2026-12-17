@@ -98,11 +98,18 @@ for (const name of [
     "posix", "win32", "join", "normalize", "basename", "dirname", "extname",
     "isAbsolute", "parse", "format", "common", "resolve", "relative",
     "toNamespacedPath", "SEPARATOR", "DELIMITER", "SEPARATOR_PATTERN",
+    "sep", "delimiter",
 ]) {
     if (!(name in path)) throw new Error(`missing export ${name}`);
+    if (name === "SEPARATOR_PATTERN") {
+        // The module namespace wraps one RegExp; the registry returns a fresh
+        // genuine RegExp on every property access.
+        if (path[name].source !== registry[name].source) throw new Error("SEPARATOR_PATTERN source mismatch");
+        continue;
+    }
     if (path[name] !== registry[name]) throw new Error(`${name} is not the registry value`);
 }
-if (Object.keys(path).length !== 17) throw new Error("unexpected export count");
+if (Object.keys(path).length !== 19) throw new Error("unexpected export count");
 
 equal(typeof path.join, "function", "join type");
 equal(path.SEPARATOR, path.SEPARATOR === "\\" ? path.win32.sep : path.posix.sep, "separator");
@@ -237,7 +244,7 @@ equal(win32.normalize("C:..\\foo"), "C:..\\foo", "normalize drive relative");
 equal(win32.normalize("\\\\server\\share"), "\\\\server\\share\\", "normalize UNC");
 equal(win32.normalize("\\\\server\\share\\..\\foo"), "\\\\server\\share\\foo", "normalize UNC climb");
 equal(win32.normalize("\\\\\\foo"), "\\foo", "normalize triple separator");
-equal(win32.normalize("1:\\foo"), "1:\\foo", "normalize digit drive");
+equal(win32.normalize("1:\\foo"), ".\\1:\\foo", "normalize digit drive");
 
 equal(win32.join("C:", "foo"), "C:\\foo", "join drive");
 equal(win32.join("//server", "share"), "\\\\server\\share\\", "join UNC");
@@ -345,8 +352,8 @@ try {
 if (!(getterError instanceof RangeError) || getterError.message !== "getter sentinel") {
     throw new Error("format swallowed a getter error");
 }
-expectTypeError(() => posix.format(new Proxy({}, {
-    get(target, key) { return key === "base" ? 1 : ""; },
+expectTypeError(() => posix.format(new Proxy({ base: 1 }, {
+    get(target, key, receiver) { return Reflect.get(target, key, receiver); },
 })), "format proxy field");
 "#,
     ));

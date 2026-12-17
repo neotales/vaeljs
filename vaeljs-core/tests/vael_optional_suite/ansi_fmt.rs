@@ -266,11 +266,17 @@ import { format as formatBytes } from "vael:fmt/bytes";
 import { format as formatDuration } from "vael:fmt/duration";
 
 const expected = {
-    "vael:fmt": ["echo", "echof", "errorf", "inspect", "print", "printf", "setNoColor", "sprintf", "stripAnsiCode"],
-    "vael:fmt/bytes": ["format"],
-    "vael:fmt/duration": ["format"],
-    "vael:fmt/inspect": ["inspect"],
-    "vael:fmt/printf": ["echo", "echof", "errorf", "print", "printf", "setNoColor", "sprintf"],
+    "vael:fmt": [
+        "echo", "echof", "eerrorf", "eprint", "eprintf", "errorf", "formatBytes", "formatDuration",
+        "inspect", "print", "printf", "setNoColor", "sprintf", "stripAnsiCode", "write", "writeLine",
+    ],
+    "vael:fmt/bytes": ["format", "formatBytes"],
+    "vael:fmt/duration": ["format", "formatDuration"],
+    "vael:fmt/inspect": ["inspect", "setNoColor"],
+    "vael:fmt/printf": [
+        "echo", "echof", "eerrorf", "eprint", "eprintf", "errorf", "print", "printf", "setNoColor",
+        "sprintf", "write", "writeLine",
+    ],
     "vael:fmt/strip-ansi-code": ["stripAnsiCode"],
 };
 const namespaces = {
@@ -356,9 +362,13 @@ printf("");
         "NO_COLOR=1 should suppress ANSI codes: {no_color_out}"
     );
 
-    let color_out = run_isolated_env(&color_script, &[], &["NO_COLOR", "COLOR"]);
+    let color_out = run_isolated_env(
+        &color_script,
+        &[("FORCE_COLOR", "1")],
+        &["NO_COLOR", "COLOR"],
+    );
     assert!(
         color_out.contains("\\u001b["),
-        "default COLOR should emit ANSI codes for %I: {color_out}"
+        "FORCE_COLOR=1 should emit ANSI codes for %I: {color_out}"
     );
 }

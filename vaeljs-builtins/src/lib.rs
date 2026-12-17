@@ -50,6 +50,14 @@
 
 #![forbid(unsafe_code)]
 
+/// Bootstrap promise-hook carrier shared by both engines.
+///
+/// Evaluates to a frozen `{ get, adopt, enqueue, isTrusted }` object. The
+/// trusted-registry `WeakSet` is closed over and is not published on
+/// `globalThis`. Engines must pass this object only into internal factories
+/// and the native promise-hook callback, before guest code runs.
+pub const PROMISE_HOOKS_CARRIER_SOURCE: &str = include_str!("promise_hooks_carrier.js");
+
 /// The backend that implements a shared module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {

@@ -453,22 +453,37 @@ mod tests {
 
     #[test]
     fn exports_match_declaration_and_type_inventory() {
-        const DTS: &str = include_str!("../../vaeljs-dts/types/vael/chars.d.ts");
-        const LIB: &str = include_str!("../../vaeljs-dts/src/lib.rs");
-        let start = LIB
+        // Read the sibling declaration crate at test time instead of embedding
+        // it with `include_str!`, so a packaged `vaeljs-builtins` tarball does
+        // not depend on files outside its crate root at compile time.
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // `Path::exists` collapses permission and I/O errors into `false`.
+        // A missing workspace manifest is a packaged tarball; any other
+        // metadata error must surface, and a present workspace must be able
+        // to read the sibling declaration crate.
+        match std::fs::metadata(manifest.join("../Cargo.toml")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("failed to stat workspace Cargo.toml: {e}"),
+            Ok(_) => {}
+        }
+        let dts = std::fs::read_to_string(manifest.join("../vaeljs-dts/types/vael/chars.d.ts"))
+            .expect("workspace vaeljs-dts/types/vael/chars.d.ts must be readable");
+        let lib = std::fs::read_to_string(manifest.join("../vaeljs-dts/src/lib.rs"))
+            .expect("workspace vaeljs-dts/src/lib.rs must be readable");
+        let start = lib
             .find("const CHARS_EXPORTS")
             .expect("CHARS_EXPORTS inventory present");
-        let tail = &LIB[start..];
+        let tail = &lib[start..];
         let end = tail.find("};").expect("CHARS_EXPORTS block ends");
         let block = &tail[..end];
         assert_eq!(
-            DTS.matches("export function ").count(),
+            dts.matches("export function ").count(),
             EXPORTS.len(),
             "chars.d.ts function count differs from EXPORTS"
         );
         for name in EXPORTS {
             assert!(
-                DTS.contains(&format!("export function {name}(")),
+                dts.contains(&format!("export function {name}(")),
                 "chars.d.ts is missing {name}"
             );
             assert!(

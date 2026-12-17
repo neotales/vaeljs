@@ -1,4 +1,4 @@
-function installVaelConcurrency(host) {
+function installVaelConcurrency(host, promiseHooks) {
     "use strict";
 
     const NativeError = Error;
@@ -28,6 +28,7 @@ function installVaelConcurrency(host) {
     const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
     const makeWeakMap = WeakMap;
     const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+    const weakMapHas = Function.prototype.call.bind(WeakMap.prototype.has);
     const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
     const makeSet = Set;
     const NativeSet = makeSet;
@@ -54,7 +55,6 @@ function installVaelConcurrency(host) {
     const captureStackTrace = NativeError.captureStackTrace;
     const symbolIterator = NativeSymbol.iterator;
     const symbolAsyncIterator = NativeSymbol.asyncIterator;
-    const symbolFor = NativeSymbol.for;
     const symbolDispose =
         typeof NativeSymbol.dispose === "symbol" ? NativeSymbol.dispose : null;
     const symbolAsyncDispose =
@@ -1941,15 +1941,9 @@ function installVaelConcurrency(host) {
     }
 
     const scopeInternalCancel = new makeWeakMap();
-    const promiseHooksKey = symbolFor("vael.telemetry.promiseHooks");
-    const restoreReactionKey = symbolFor("vael.telemetry.restoreReaction");
-    const rawQueueMicrotask =
-        typeof globalThis === "object" &&
-        globalThis !== null &&
-        typeof globalThis.queueMicrotask === "function"
-            ? globalThis.queueMicrotask
-            : null;
-    const bootResolvedPromise = promiseResolve(undefined);
+    const promiseHooksCarrier = promiseHooks && typeof promiseHooks === "object"
+        ? promiseHooks
+        : null;
     let currentTaskExec = null;
 
     function captureTaskContext() {
@@ -1968,20 +1962,76 @@ function installVaelConcurrency(host) {
 
     function installTaskContextHook() {
         try {
-            if (typeof globalThis !== "object" || globalThis === null) return;
-            if (typeof symbolFor !== "function") return;
-            const existing = globalThis[promiseHooksKey];
-            if (existing && typeof existing.register === "function") {
-                existing.register(captureTaskContext, restoreTaskContext, isTaskContextActive);
-                return;
+            if (promiseHooksCarrier
+                && typeof promiseHooksCarrier.get === "function"
+                && typeof promiseHooksCarrier.isTrusted === "function") {
+                let existing = null;
+                try {
+                    existing = promiseHooksCarrier.get();
+                } catch {
+                    existing = null;
+                }
+                if (existing && promiseHooksCarrier.isTrusted(existing) === true
+                    && typeof existing.register === "function") {
+                    existing.register(captureTaskContext, restoreTaskContext, isTaskContextActive);
+                    return;
+                }
             }
             const subs = [];
             const states = new makeWeakMap();
+            const internalCallbacks = new makeWeakSet();
             let stackTop = null;
+            let scopeSeq = 0;
+            let activeRestoreDepth = 0;
+            let rootPrevs = null;
+            let lastRestored = null;
+            // Mutable injection flag stays in this closure. The published
+            // registry is frozen so guest code cannot flip it or replace
+            // `isInternalCallback`.
+            let injecting = false;
+
+            function captureSubscriberState() {
+                const m = create(null);
+                for (let i = 0; i < subs.length; i += 1) {
+                    try {
+                        m[i] = subs[i].capture();
+                    } catch {
+                        m[i] = undefined;
+                    }
+                }
+                return m;
+            }
+
+            function subscriberStateActive(m) {
+                if (!m) return false;
+                for (let i = 0; i < subs.length; i += 1) {
+                    const sub = subs[i];
+                    let active = m[i] !== undefined;
+                    if (sub.isActive) {
+                        try {
+                            active = sub.isActive(m[i]) === true;
+                        } catch {
+                            active = false;
+                        }
+                    }
+                    if (active) return true;
+                }
+                return false;
+            }
+
+            function sameCaptured(now, saved) {
+                return (
+                    now === saved ||
+                    (now &&
+                        saved &&
+                        typeof now === "object" &&
+                        typeof saved === "object" &&
+                        now.context === saved.context)
+                );
+            }
+
             const registry = {
                 __proto__: null,
-                __vaelHookInstalled: false,
-                __vaelInjecting: false,
                 register(capture, restore, isActive) {
                     if (typeof capture !== "function" || typeof restore !== "function") return;
                     arrayPush(subs, {
@@ -1991,103 +2041,145 @@ function installVaelConcurrency(host) {
                         isActive: typeof isActive === "function" ? isActive : null,
                     });
                 },
-                __init(promise) {
-                    if (subs.length === 0) return;
-                    const m = create(null);
-                    for (let i = 0; i < subs.length; i += 1) {
-                        try {
-                            m[i] = subs[i].capture();
-                        } catch {
-                            m[i] = undefined;
-                        }
-                    }
+                currentScopeSeq() {
+                    return scopeSeq;
+                },
+                isInternalCallback(fn) {
                     try {
-                        weakMapSet(states, promise, m);
+                        return weakSetHas(internalCallbacks, fn) === true;
+                    } catch {
+                        return false;
+                    }
+                },
+                rebindReturnedPromise(promise, seqStart) {
+                    if (typeof promise !== "object" || promise === null) return;
+                    let stored = null;
+                    try {
+                        if (weakMapHas(states, promise) !== true) return;
+                        stored = weakMapGet(states, promise);
                     } catch {
                         return;
                     }
-                    let anyActive = false;
-                    for (let i = 0; i < subs.length; i += 1) {
-                        const sub = subs[i];
-                        let active = m[i] !== undefined;
-                        if (active && sub.isActive) {
-                            try {
-                                active = sub.isActive(m[i]) === true;
-                            } catch {
-                                active = false;
-                            }
-                        }
-                        if (active) anyActive = true;
+                    if (!stored || typeof stored.seq !== "number" || !(stored.seq > seqStart)) return;
+                    const outer = captureSubscriberState();
+                    stored.vals = outer;
+                    // Always recompute. An inactive rebind followed by an active
+                    // rebind of the same promise must clear `cancelled`.
+                    stored.cancelled = !subscriberStateActive(outer);
+                },
+                __init(promise) {
+                    scopeSeq += 1;
+                    const seq = scopeSeq;
+                    if (subs.length === 0) return;
+                    const vals = captureSubscriberState();
+                    const stored = create(null);
+                    stored.vals = vals;
+                    stored.seq = seq;
+                    stored.cancelled = false;
+                    try {
+                        weakMapSet(states, promise, stored);
+                    } catch {
+                        return;
                     }
-                    if (!anyActive || registry.__vaelInjecting || !promise) return;
-                    registry.__vaelInjecting = true;
+                    if (!subscriberStateActive(vals) || injecting || !promise) return;
+                    injecting = true;
                     try {
                         const restoreReaction = () => {
-                            const prevs = create(null);
-                            for (let i = 0; i < subs.length; i += 1) {
-                                try {
-                                    prevs[i] = subs[i].restore(m[i]);
-                                } catch {
-                                    prevs[i] = undefined;
+                            // A cancelled rebind must not apply any snapshot.
+                            // Applying one without scheduling `reset` sticks
+                            // that store into the caller's continuation.
+                            if (stored.cancelled === true) return;
+                            const m = stored.vals;
+                            const wasZero = activeRestoreDepth === 0;
+                            const prevLast = lastRestored;
+                            const prevRoot = rootPrevs;
+                            let callPrevs = null;
+                            if (wasZero) {
+                                rootPrevs = create(null);
+                                for (let i = 0; i < subs.length; i += 1) {
+                                    try {
+                                        rootPrevs[i] = subs[i].restore(m[i]);
+                                    } catch {
+                                        rootPrevs[i] = undefined;
+                                    }
+                                }
+                            } else {
+                                callPrevs = create(null);
+                                for (let i = 0; i < subs.length; i += 1) {
+                                    try {
+                                        callPrevs[i] = subs[i].restore(m[i]);
+                                    } catch {
+                                        callPrevs[i] = undefined;
+                                    }
                                 }
                             }
+                            lastRestored = m;
+                            activeRestoreDepth += 1;
+                            // One-shot: a scheduler that both queues `reset` and
+                            // throws must not decrement `activeRestoreDepth` twice.
+                            let resetDone = false;
                             const reset = () => {
+                                if (resetDone) return;
+                                resetDone = true;
+                                activeRestoreDepth -= 1;
+                                if (activeRestoreDepth !== 0) return;
+                                const baseline = rootPrevs;
+                                const restored = lastRestored;
+                                rootPrevs = null;
+                                lastRestored = null;
+                                if (!baseline || !restored) return;
                                 for (let i = subs.length - 1; i >= 0; i -= 1) {
                                     try {
                                         const now = subs[i].capture();
-                                        const same =
-                                            now === m[i] ||
-                                            (now &&
-                                                m[i] &&
-                                                typeof now === "object" &&
-                                                typeof m[i] === "object" &&
-                                                now.context === m[i].context);
-                                        if (same) subs[i].restore(prevs[i]);
+                                        if (sameCaptured(now, restored[i])) subs[i].restore(baseline[i]);
                                     } catch {
                                         // Best-effort context unwind.
                                     }
                                 }
                             };
-                            defineProperty(reset, restoreReactionKey, {
-                                __proto__: null,
-                                value: true,
-                                writable: false,
-                                enumerable: false,
-                                configurable: false,
-                            });
-                            registry.__vaelInjecting = true;
+                            weakSetAdd(internalCallbacks, reset);
+                            injecting = true;
                             try {
-                                if (rawQueueMicrotask !== null) {
-                                    rawQueueMicrotask(reset);
-                                } else {
-                                    promiseThen(bootResolvedPromise, reset);
+                                promiseHooksCarrier.scheduleMicrotask(reset);
+                            } catch (err) {
+                                if (!resetDone) {
+                                    resetDone = true;
+                                    activeRestoreDepth -= 1;
+                                    const rollback = activeRestoreDepth === 0 ? rootPrevs : callPrevs;
+                                    if (rollback) {
+                                        for (let i = subs.length - 1; i >= 0; i -= 1) {
+                                            try {
+                                                subs[i].restore(rollback[i]);
+                                            } catch {
+                                                // Best-effort context rollback.
+                                            }
+                                        }
+                                    }
+                                    if (activeRestoreDepth === 0) rootPrevs = prevRoot;
+                                    lastRestored = prevLast;
                                 }
+                                throw err;
                             } finally {
-                                registry.__vaelInjecting = false;
+                                injecting = false;
                             }
                         };
-                        defineProperty(restoreReaction, restoreReactionKey, {
-                            __proto__: null,
-                            value: true,
-                            writable: false,
-                            enumerable: false,
-                            configurable: false,
-                        });
+                        weakSetAdd(internalCallbacks, restoreReaction);
                         const derived = promiseThen(promise, restoreReaction);
                         if (derived) promiseThen(derived, undefined, noop);
                     } catch {
                         // Best-effort context propagation.
                     } finally {
-                        registry.__vaelInjecting = false;
+                        injecting = false;
                     }
                 },
                 __before(promise) {
-                    let m = null;
+                    let stored = null;
                     try {
-                        m = weakMapGet(states, promise);
+                        stored = weakMapGet(states, promise);
                     } catch {
-                        m = null;
+                        stored = null;
                     }
+                    const m = stored && stored.cancelled !== true ? stored.vals : null;
                     if (!m) {
                         stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
                         return;
@@ -2117,33 +2209,35 @@ function installVaelConcurrency(host) {
                     }
                 },
             };
-            defineProperty(globalThis, promiseHooksKey, {
-                __proto__: null,
-                value: registry,
-                writable: false,
-                configurable: false,
-                enumerable: false,
-            });
-            registry.register(captureTaskContext, restoreTaskContext, isTaskContextActive);
-            const pendingHooks = globalThis[symbolFor("vael.telemetry.pendingHooks")];
-            if (
-                pendingHooks &&
-                typeof pendingHooks === "object" &&
-                pendingHooks.list &&
-                typeof pendingHooks.list.length === "number"
-            ) {
-                for (let i = 0; i < pendingHooks.list.length; i += 1) {
-                    const entry = pendingHooks.list[i];
-                    if (
-                        entry &&
-                        typeof entry.capture === "function" &&
-                        typeof entry.restore === "function"
-                    ) {
-                        registry.register(entry.capture, entry.restore, entry.isActive);
+            // `adopt` freezes with the bootstrap `Object.freeze`. Do not pass
+            // this registry through the factory-time `freeze` captured above.
+            let published = registry;
+            if (promiseHooksCarrier && typeof promiseHooksCarrier.adopt === "function") {
+                try {
+                    const adopted = promiseHooksCarrier.adopt(registry);
+                    if (adopted && promiseHooksCarrier.isTrusted(adopted) === true) {
+                        published = adopted;
+                    } else if (typeof promiseHooksCarrier.freeze === "function") {
+                        promiseHooksCarrier.freeze(registry);
+                    }
+                } catch {
+                    // Fall through to the local registry when adopt fails.
+                    if (typeof promiseHooksCarrier.freeze === "function") {
+                        try {
+                            promiseHooksCarrier.freeze(registry);
+                        } catch {
+                            // Best-effort freeze when adopt fails.
+                        }
                     }
                 }
-                pendingHooks.list.length = 0;
+            } else if (promiseHooksCarrier && typeof promiseHooksCarrier.freeze === "function") {
+                try {
+                    promiseHooksCarrier.freeze(registry);
+                } catch {
+                    // Best-effort freeze when adopt is unavailable.
+                }
             }
+            published.register(captureTaskContext, restoreTaskContext, isTaskContextActive);
         } catch {
             // Context tracking is best-effort where no promise hook exists.
         }

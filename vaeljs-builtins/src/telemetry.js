@@ -1,4 +1,4 @@
-function installVaelTelemetry(host) {
+function installVaelTelemetry(host, promiseHooks) {
     "use strict";
 
     // Shared `vael:log`, `vael:trace`, and `vael:metrics` implementation for
@@ -44,13 +44,11 @@ function installVaelTelemetry(host) {
     const hasOwn = P.hasOwn || Function.prototype.call.bind(Object.prototype.hasOwnProperty);
     // Boot-captured promise intrinsics for the QuickJS restore-reaction
     // injection in `__init` below, and for provider/lifecycle continuations.
+    // Microtask scheduling goes through the bootstrap carrier, never a
+    // factory-time `globalThis.queueMicrotask` capture.
     const bootPromiseThen = P.promiseThen || Function.prototype.call.bind(Promise.prototype.then);
     const PromiseCtor = P.Promise || Promise;
     const promiseResolve = P.promiseResolve || Function.prototype.call.bind(Promise.resolve, Promise);
-    const bootQueueMicrotask = typeof globalThis.queueMicrotask === "function"
-        ? globalThis.queueMicrotask
-        : null;
-    const bootResolvedPromise = promiseResolve(undefined);
     const arrayPush = P.arrayPush || Function.prototype.call.bind(Array.prototype.push);
     const arraySlice = P.arraySlice || Function.prototype.call.bind(Array.prototype.slice);
     const arraySplice = P.arraySplice || Function.prototype.call.bind(Array.prototype.splice);
@@ -85,6 +83,7 @@ function installVaelTelemetry(host) {
     const weakHas = P.weakSetHas || Function.prototype.call.bind(WeakSet.prototype.has);
     const weakDelete = P.weakSetDelete || Function.prototype.call.bind(WeakSet.prototype.delete);
     const weakMapGet = P.weakMapGet || Function.prototype.call.bind(WeakMap.prototype.get);
+    const weakMapHas = P.weakMapHas || Function.prototype.call.bind(WeakMap.prototype.has);
     const weakMapSet = P.weakMapSet || Function.prototype.call.bind(WeakMap.prototype.set);
     const weakMapDelete = P.weakMapDelete || Function.prototype.call.bind(WeakMap.prototype.delete);
     const reflectApply = P.reflectApply || Reflect.apply;
@@ -211,8 +210,10 @@ function installVaelTelemetry(host) {
     // bindings. It works on V8, QuickJS/Lite, `--no-node-compat`, and wasm32:
     //  1. a host AsyncLocalStorage class, when the engine provides one;
     //  2. otherwise Deno.core.setPromiseHooks through a multiplexer registry
-    //     stored on globalThis[Symbol.for("vael.telemetry.promiseHooks")] so
-    //     node:async_hooks can compose instead of clobbering;
+    //     held by the bootstrap promise-hook carrier (passed as `promiseHooks`,
+    //     never published on globalThis) so node:async_hooks can compose
+    //     instead of clobbering. A guest-planted
+    //     `Symbol.for("vael.telemetry.promiseHooks")` is ignored;
     //  3. otherwise a Promise.prototype.then zone patch (QuickJS/wasm32),
     //     which composes with node:async_hooks' own patch when both wrap.
     let currentCtx = undefined;
@@ -241,16 +242,83 @@ function installVaelTelemetry(host) {
     }
 
     let quickjsInject = false;
+    const hostHooksInstalledFor = new makeWeakSet();
+    // Captured at factory entry. The carrier is frozen and its WeakSet is not
+    // reachable from a guest-forged object, so a pre-populated
+    // `globalThis[Symbol.for("vael.telemetry.promiseHooks")]` cannot pass
+    // `isTrusted`.
+    const promiseHooksCarrier = promiseHooks && typeof promiseHooks === "object"
+        ? promiseHooks
+        : null;
+    function trustedRegistry() {
+        if (!promiseHooksCarrier
+            || typeof promiseHooksCarrier.get !== "function"
+            || typeof promiseHooksCarrier.isTrusted !== "function") {
+            return null;
+        }
+        let existing = null;
+        try {
+            existing = promiseHooksCarrier.get();
+        } catch {
+            return null;
+        }
+        if (!existing || promiseHooksCarrier.isTrusted(existing) !== true
+            || typeof existing.register !== "function") {
+            return null;
+        }
+        return existing;
+    }
     function promiseHookRegistry() {
-        const registryKey = Symbol.for("vael.telemetry.promiseHooks");
-        const existing = globalThis[registryKey];
-        if (existing && typeof existing.register === "function") return existing;
+        const existing = trustedRegistry();
+        if (existing) return existing;
         const subs = [];
         const states = new makeWeakMap();
+        // Identity of restore/reset callbacks. A WeakSet membership test does
+        // not read properties of the function, so guest code cannot forge it
+        // with `Symbol.for` or a proxy trap.
+        const internalCallbacks = new makeWeakSet();
         let stackTop = null;
+        let scopeSeq = 0;
+        let activeRestoreDepth = 0;
+        let rootPrevs = null;
+        let lastRestored = null;
+        // Mutable flags stay in this closure. The published registry is frozen,
+        // so guest code cannot flip injection or replace `isInternalCallback`.
+        let injecting = false;
+
+        function captureSubscriberState() {
+            const m = create(null);
+            for (let i = 0; i < subs.length; i += 1) {
+                try {
+                    m[i] = subs[i].capture();
+                } catch {
+                    m[i] = undefined;
+                }
+            }
+            return m;
+        }
+
+        function subscriberStateActive(m) {
+            if (!m) return false;
+            for (let i = 0; i < subs.length; i += 1) {
+                const sub = subs[i];
+                let active = m[i] !== undefined;
+                if (sub.isActive) {
+                    try { active = sub.isActive(m[i]) === true; } catch { active = false; }
+                }
+                if (active) return true;
+            }
+            return false;
+        }
+
+        function sameCaptured(now, saved) {
+            return now === saved
+                || (now && saved && typeof now === "object" && typeof saved === "object"
+                    && now.context === saved.context);
+        }
+
         const registry = {
-            __vaelHookInstalled: false,
-            __vaelInjecting: false,
+            __proto__: null,
             register(capture, restore, isActive) {
                 if (typeof capture !== "function" || typeof restore !== "function") return;
                 arrayPush(subs, {
@@ -259,17 +327,50 @@ function installVaelTelemetry(host) {
                     isActive: typeof isActive === "function" ? isActive : null,
                 });
             },
-            __init(promise) {
-                const m = create(null);
-                for (let i = 0; i < subs.length; i += 1) {
-                    try {
-                        m[i] = subs[i].capture();
-                    } catch {
-                        m[i] = undefined;
-                    }
-                }
+            // Monotonic id of the latest promise observed by `__init`. `als.run`
+            // snapshots this before invoking the callback so a promise created
+            // during that call can be distinguished from one merely returned.
+            currentScopeSeq() {
+                return scopeSeq;
+            },
+            isInternalCallback(fn) {
                 try {
-                    weakMapSet(states, promise, m);
+                    return weakHas(internalCallbacks, fn) === true;
+                } catch {
+                    return false;
+                }
+            },
+            // Rebind a promise created inside `als.run`/`als.exit` that is being
+            // returned to the caller. Inspects only the type and WeakMap
+            // membership of `promise` — no property lookup, no `.then`.
+            rebindReturnedPromise(promise, seqStart) {
+                if (typeof promise !== "object" || promise === null) return;
+                let entry = null;
+                try {
+                    if (weakMapHas(states, promise) !== true) return;
+                    entry = weakMapGet(states, promise);
+                } catch {
+                    return;
+                }
+                if (!entry || typeof entry.seq !== "number" || !(entry.seq > seqStart)) return;
+                const outer = captureSubscriberState();
+                // `restoreReaction` reads `entry.vals` / `entry.cancelled` when
+                // the promise fulfills, so this rewrite lands before that.
+                entry.vals = outer;
+                // Always recompute. An inactive rebind followed by an active
+                // rebind of the same promise must clear `cancelled`.
+                entry.cancelled = !subscriberStateActive(outer);
+            },
+            __init(promise) {
+                scopeSeq += 1;
+                const seq = scopeSeq;
+                const vals = captureSubscriberState();
+                const entry = create(null);
+                entry.vals = vals;
+                entry.seq = seq;
+                entry.cancelled = false;
+                try {
+                    weakMapSet(states, promise, entry);
                 } catch {
                     return;
                 }
@@ -279,75 +380,106 @@ function installVaelTelemetry(host) {
                 // context for await continuations; a guarded microtask then
                 // unwinds it behind already-queued user jobs. No rejection
                 // handler is attached to the source promise.
-                let anyActive = false;
-                for (let i = 0; i < subs.length; i += 1) {
-                    const sub = subs[i];
-                    let active = m[i] !== undefined;
-                    if (sub.isActive) {
-                        try { active = sub.isActive(m[i]) === true; } catch { active = false; }
-                    }
-                    if (active) anyActive = true;
-                }
-                if (anyActive && quickjsInject && !registry.__vaelInjecting
+                if (subscriberStateActive(vals) && quickjsInject && !injecting
                     && promise && bootPromiseThen) {
-                    registry.__vaelInjecting = true;
+                    injecting = true;
                     try {
                         const restoreReaction = () => {
-                            const prevs = create(null);
-                            for (let i = 0; i < subs.length; i += 1) {
-                                try { prevs[i] = subs[i].restore(m[i]); } catch { prevs[i] = undefined; }
+                            // A cancelled rebind must not apply any snapshot.
+                            // Applying one without scheduling `reset` sticks
+                            // that store into the caller's continuation.
+                            if (entry.cancelled === true) return;
+                            const m = entry.vals;
+                            const wasZero = activeRestoreDepth === 0;
+                            const prevLast = lastRestored;
+                            const prevRoot = rootPrevs;
+                            let callPrevs = null;
+                            if (wasZero) {
+                                rootPrevs = create(null);
+                                for (let i = 0; i < subs.length; i += 1) {
+                                    try { rootPrevs[i] = subs[i].restore(m[i]); } catch { rootPrevs[i] = undefined; }
+                                }
+                            } else {
+                                callPrevs = create(null);
+                                for (let i = 0; i < subs.length; i += 1) {
+                                    try { callPrevs[i] = subs[i].restore(m[i]); } catch { callPrevs[i] = undefined; }
+                                }
                             }
+                            lastRestored = m;
+                            activeRestoreDepth += 1;
+                            // One-shot: a scheduler that both queues `reset` and
+                            // throws must not decrement `activeRestoreDepth` twice.
+                            let resetDone = false;
                             const reset = () => {
+                                if (resetDone) return;
+                                resetDone = true;
+                                activeRestoreDepth -= 1;
+                                if (activeRestoreDepth !== 0) return;
+                                const baseline = rootPrevs;
+                                const restored = lastRestored;
+                                rootPrevs = null;
+                                lastRestored = null;
+                                if (!baseline || !restored) return;
                                 for (let i = subs.length - 1; i >= 0; i -= 1) {
                                     try {
                                         const now = subs[i].capture();
-                                        const same = now === m[i]
-                                            || (now && m[i] && typeof now === "object"
-                                                && typeof m[i] === "object" && now.context === m[i].context);
-                                        if (same) subs[i].restore(prevs[i]);
+                                        if (sameCaptured(now, restored[i])) subs[i].restore(baseline[i]);
                                     } catch { /* best effort unwind */ }
                                 }
                             };
-                            // Creating a derived promise for the fallback
-                            // microtask must not itself be injected while the
+                            // Private identity, not a forgeable well-known symbol.
+                            // The bootstrap carrier schedules `reset`. A guest
+                            // `queueMicrotask` (including the node:async_hooks
+                            // snapshot wrapper) must not run it: wrapping `reset`
+                            // would re-apply the store this microtask just cleared.
+                            weakAdd(internalCallbacks, reset);
+                            // Scheduling must not itself be injected while the
                             // restored context is active, or QuickJS would
                             // recursively schedule restore reactions forever.
-                            registry.__vaelInjecting = true;
+                            injecting = true;
                             try {
-                                if (bootQueueMicrotask) {
-                                    bootQueueMicrotask(reset);
-                                } else {
-                                    bootPromiseThen(bootResolvedPromise, reset);
+                                promiseHooksCarrier.scheduleMicrotask(reset);
+                            } catch (err) {
+                                if (!resetDone) {
+                                    resetDone = true;
+                                    activeRestoreDepth -= 1;
+                                    const rollback = activeRestoreDepth === 0 ? rootPrevs : callPrevs;
+                                    if (rollback) {
+                                        for (let i = subs.length - 1; i >= 0; i -= 1) {
+                                            try { subs[i].restore(rollback[i]); } catch { /* best-effort rollback */ }
+                                        }
+                                    }
+                                    if (activeRestoreDepth === 0) rootPrevs = prevRoot;
+                                    lastRestored = prevLast;
                                 }
+                                throw err;
                             } finally {
-                                registry.__vaelInjecting = false;
+                                injecting = false;
                             }
                         };
-                        // Mark the restore reaction so the node:async_hooks
-                        // `then` snapshot patch on Lite leaves it unwrapped:
-                        // wrapping it would restore the pre-job ALS context in
-                        // the wrapper's `finally`, clobbering this injection's
-                        // restore before queued user jobs/await resumes run
-                        // (the guarded `reset` microtask above owns unwinding).
-                        defineProperty(restoreReaction, Symbol.for("vael.telemetry.restoreReaction"), {
-                            value: true,
-                        });
+                        // Mark before `then` so the node:async_hooks snapshot
+                        // patch leaves this reaction unwrapped. Wrapping it
+                        // would restore the pre-job ALS context in the wrapper's
+                        // `finally`, clobbering this injection before queued
+                        // user jobs / await resumes run.
+                        weakAdd(internalCallbacks, restoreReaction);
                         const derived = bootPromiseThen(promise, restoreReaction);
                         if (derived) bootPromiseThen(derived, undefined, () => {});
                     } catch {
                         // Injection is best-effort context propagation.
                     } finally {
-                        registry.__vaelInjecting = false;
+                        injecting = false;
                     }
                 }
             },
             __before(promise) {
-                let m = null;
+                let entry = null;
                 try {
-                    m = weakMapGet(states, promise);
+                    entry = weakMapGet(states, promise);
                 } catch {
-                    m = null;
+                    entry = null;
                 }
+                const m = entry && entry.cancelled !== true ? entry.vals : null;
                 if (!m) {
                     stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
                     return;
@@ -377,30 +509,31 @@ function installVaelTelemetry(host) {
                 }
             },
         };
-        defineProperty(globalThis, registryKey, {
-            value: registry,
-            configurable: false,
-            writable: false,
-            enumerable: false,
-        });
-        return registry;
-    }
-
-    function drainPendingHooks(registry) {
-        try {
-            const pending = globalThis[Symbol.for("vael.telemetry.pendingHooks")];
-            if (pending && arrayIsArray(pending.list)) {
-                for (let i = 0; i < pending.list.length; i += 1) {
-                    const entry = pending.list[i];
-                    if (entry && typeof entry.capture === "function" && typeof entry.restore === "function") {
-                        registry.register(entry.capture, entry.restore, entry.isActive);
-                    }
-                }
-                pending.list.length = 0;
+        // `adopt` freezes with the bootstrap `Object.freeze`. Do not pass
+        // this registry through the factory-time `freeze` captured above.
+        if (promiseHooksCarrier && typeof promiseHooksCarrier.adopt === "function") {
+            let adopted = null;
+            try {
+                adopted = promiseHooksCarrier.adopt(registry);
+            } catch {
+                adopted = null;
             }
-        } catch {
-            // Pending-hook drain is best-effort.
+            if (adopted && promiseHooksCarrier.isTrusted(adopted) === true) return adopted;
+            if (typeof promiseHooksCarrier.freeze === "function") {
+                try {
+                    promiseHooksCarrier.freeze(registry);
+                } catch {
+                    // Best-effort freeze when adopt fails.
+                }
+            }
+        } else if (promiseHooksCarrier && typeof promiseHooksCarrier.freeze === "function") {
+            try {
+                promiseHooksCarrier.freeze(registry);
+            } catch {
+                // Best-effort freeze when adopt is unavailable.
+            }
         }
+        return registry;
     }
 
     function installPromiseHookCarrier() {
@@ -415,16 +548,17 @@ function installVaelTelemetry(host) {
             quickjsInject = true;
             const registry = promiseHookRegistry();
             registry.register(capture, restore, captureIsActive);
-            drainPendingHooks(registry);
             return true;
         }
         if (typeof host.setPromiseHooks !== "function") return false;
         try {
             const registry = promiseHookRegistry();
             registry.register(capture, restore, captureIsActive);
-            drainPendingHooks(registry);
-            if (!registry.__vaelHookInstalled) {
-                registry.__vaelHookInstalled = true;
+            // Engine bootstrap publishes a frozen registry with this flag
+            // already true. Registries created here keep the one-shot bit in
+            // `hostHooksInstalledFor` so the frozen object has no writable flag.
+            if (registry.__vaelHookInstalled !== true && !weakHas(hostHooksInstalledFor, registry)) {
+                weakAdd(hostHooksInstalledFor, registry);
                 host.setPromiseHooks(
                     (promise) => registry.__init(promise),
                     (promise) => registry.__before(promise),
@@ -433,7 +567,9 @@ function installVaelTelemetry(host) {
                 );
             }
             try {
-                freeze(registry);
+                if (promiseHooksCarrier && typeof promiseHooksCarrier.freeze === "function") {
+                    promiseHooksCarrier.freeze(registry);
+                }
             } catch {
                 // An engine-bootstrapped registry may already be frozen.
             }

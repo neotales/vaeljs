@@ -3,7 +3,7 @@
 //!
 //! The runtime logic for all three modules lives in `telemetry.js` as a
 //! single self-contained factory function
-//! `(function installVaelTelemetry(host) { ... })` returning frozen
+//! `(function installVaelTelemetry(host, promiseHooks) { ... })` returning frozen
 //! `{ log, trace, metrics }` module objects over one intrinsic
 //! async-context carrier. Neither file depends on V8 or QuickJS and neither
 //! pulls in Tokio, so the modules are available identically on the V8
@@ -80,7 +80,7 @@ pub const METRICS_EXPORTS: &[&str] = &[
     "snapshotMetrics",
 ];
 
-/// Factory expression `(function installVaelTelemetry(host) { ... })`
+/// Factory expression `(function installVaelTelemetry(host, promiseHooks) { ... })`
 /// returning the frozen `{ log, trace, metrics }` module-object bundle.
 pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("telemetry.js"), "\n)");
 
@@ -278,7 +278,7 @@ mod tests {
             }
             assert_eq!(module.exports, exports);
         }
-        assert!(INSTALLER_SOURCE.contains("function installVaelTelemetry(host)"));
+        assert!(INSTALLER_SOURCE.contains("function installVaelTelemetry(host, promiseHooks)"));
         assert_eq!(LOG_MODULE.specifier, "vael:log");
         assert_eq!(TRACE_MODULE.specifier, "vael:trace");
         assert_eq!(METRICS_MODULE.specifier, "vael:metrics");

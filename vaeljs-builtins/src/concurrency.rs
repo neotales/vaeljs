@@ -1,7 +1,7 @@
 //! Shared metadata and ECMAScript source for the `vael:concurrency` built-in module.
 //!
 //! The runtime logic lives in `concurrency.js` as a self-contained factory
-//! function `(function installVaelConcurrency(host) { ... })` parameterized by
+//! function `(function installVaelConcurrency(host, promiseHooks) { ... })` parameterized by
 //! `vael:error` exports, optional `vael:results` exports (for `Task.result()`
 //! and `allSettled()`), and optional host timer hooks (`createTimer`,
 //! `cancelTimer`), plus `concurrency.esm.js` for the ES module wrapper.
@@ -35,7 +35,7 @@ pub const EXPORTS: &[&str] = &[
     "timeout",
 ];
 
-/// Factory expression `(function installVaelConcurrency(host) { ... })`
+/// Factory expression `(function installVaelConcurrency(host, promiseHooks) { ... })`
 /// returning the frozen `vael:concurrency` module object.
 pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("concurrency.js"), "\n)");
 
@@ -65,7 +65,7 @@ mod tests {
             );
         }
         assert!(!ESM_SOURCE.contains("export default"));
-        assert!(INSTALLER_SOURCE.contains("function installVaelConcurrency(host)"));
+        assert!(INSTALLER_SOURCE.contains("function installVaelConcurrency(host, promiseHooks)"));
         for name in EXPORTS {
             let esm_binding = format!("export const {name} = concurrency.{name};");
             assert!(

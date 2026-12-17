@@ -67,6 +67,10 @@
 // the same way.
 (() => {
     "use strict";
+    // Taken from the bootstrap carrier published for this script only. Deleted
+    // before any later host or guest code can observe the property.
+    const promiseHooks = globalThis.__vaelPromiseHooksCarrier;
+    delete globalThis.__vaelPromiseHooksCarrier;
 
     // Capture the built-ins used below so later replacements in the same realm
     // do not change classification. This is not isolation from code that
@@ -3838,6 +3842,7 @@
         FinalizationRegistry: typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined,
         Number,
         String,
+        promiseHooks,
     });
 
     function ensureLazyGroup(group) {

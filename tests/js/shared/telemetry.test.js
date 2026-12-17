@@ -734,6 +734,29 @@ test("vael:trace span attribute and event caps", () => {
     assert.ok(record.events.length <= 64, "span events capped at 64");
 });
 
+test("vael:trace imported before node:async_hooks does not leak ALS after run", async () => {
+    // Module scope already imported vael:trace. That load order used to
+    // register ALS promise hooks without an isActive predicate, so every
+    // later promise looked active and the restore reaction re-entered the
+    // settled store into unrelated continuations.
+    let asyncHooks = null;
+    try {
+        asyncHooks = await import("node:async_hooks");
+    } catch {
+        asyncHooks = null;
+    }
+    assert.ok(asyncHooks && typeof asyncHooks.AsyncLocalStorage === "function", "async_hooks available");
+    const als = new asyncHooks.AsyncLocalStorage();
+    let seen = null;
+    await als.run("x", async () => {
+        seen = als.getStore();
+    });
+    assert.strictEquals(seen, "x", "store visible inside run");
+    assert.strictEquals(als.getStore(), undefined, "store cleared when run returns");
+    await Promise.resolve();
+    assert.strictEquals(als.getStore(), undefined, "store does not leak into a later microtask");
+});
+
 test("node:async_hooks AsyncLocalStorage coexists with vael:trace spans", async () => {
     let asyncHooks = null;
     try {
@@ -754,6 +777,142 @@ test("node:async_hooks AsyncLocalStorage coexists with vael:trace spans", async 
         assert.strictEquals(als.getStore(), "als-value");
     });
     assert.ok(memory.spans.some((s) => s.name === "als-spanned"), "span recorded alongside ALS");
+});
+
+test("AsyncLocalStorage run/exit preserve return identity and do not read then", async () => {
+    const asyncHooks = await import("node:async_hooks");
+    const als = new asyncHooks.AsyncLocalStorage();
+    const p = Promise.resolve(1);
+    assert.strictEquals(als.run(1, () => p), p, "run returns the exact promise");
+    assert.strictEquals(als.exit(() => p), p, "exit returns the exact promise");
+
+    let called = 0;
+    const thenable = {
+        get then() {
+            called += 1;
+            return (resolve) => resolve(42);
+        },
+    };
+    assert.strictEquals(als.run(1, () => thenable), thenable, "run returns the thenable unchanged");
+    assert.strictEquals(als.exit(() => thenable), thenable, "exit returns the thenable unchanged");
+    assert.strictEquals(called, 0, "run/exit must not invoke a then getter");
+});
+
+test("await als.run does not leak the store and overlapping restores unwind", async () => {
+    const asyncHooks = await import("node:async_hooks");
+    const als = new asyncHooks.AsyncLocalStorage();
+    await als.run("x", async () => {
+        await delay(1);
+        assert.strictEquals(als.getStore(), "x", "inner await keeps the run store");
+    });
+    assert.strictEquals(als.getStore(), undefined, "store cleared immediately after await als.run");
+    await Promise.resolve();
+    assert.strictEquals(als.getStore(), undefined, "store stays clear after a later microtask");
+
+    await Promise.all([
+        als.run("a", async () => {
+            await delay(5);
+            assert.strictEquals(als.getStore(), "a", "overlapping run a keeps its store");
+        }),
+        als.run("b", async () => {
+            await delay(5);
+            assert.strictEquals(als.getStore(), "b", "overlapping run b keeps its store");
+        }),
+    ]);
+    assert.strictEquals(als.getStore(), undefined, "overlapping runs do not leak");
+    await Promise.resolve();
+    assert.strictEquals(als.getStore(), undefined, "no leak after overlapping runs settle");
+});
+
+test("live Map.prototype.size does not observe the AsyncLocalStorage context map", async () => {
+    const asyncHooks = await import("node:async_hooks");
+    const als = new asyncHooks.AsyncLocalStorage();
+    const orig = Object.getOwnPropertyDescriptor(Map.prototype, "size");
+    assert.ok(orig && typeof orig.get === "function", "Map size getter present");
+    const seen = [];
+    Object.defineProperty(Map.prototype, "size", {
+        configurable: true,
+        enumerable: false,
+        get() {
+            seen.push(this);
+            return orig.get.call(this);
+        },
+    });
+    try {
+        await als.run("secret-store", async () => {
+            await delay(1);
+            assert.strictEquals(als.getStore(), "secret-store");
+        });
+        await Promise.resolve();
+    } finally {
+        Object.defineProperty(Map.prototype, "size", orig);
+    }
+    let leaked = false;
+    for (let i = 0; i < seen.length; i += 1) {
+        try {
+            if (seen[i] && typeof seen[i].get === "function" && seen[i].get(als) === "secret-store") {
+                leaked = true;
+            }
+        } catch {
+            // Not the internal ALS map.
+        }
+    }
+    assert.strictEquals(leaked, false, "live Map.prototype.size must not observe the ALS context map");
+});
+
+test("nested als.run and als.exit rebind unwind without leaking the store", async () => {
+    const asyncHooks = await import("node:async_hooks");
+    const als = new asyncHooks.AsyncLocalStorage();
+
+    let nestedSeen = null;
+    const nested = als.run("outer", () => als.run("inner", async () => {
+        nestedSeen = als.getStore();
+        await Promise.resolve();
+        assert.strictEquals(als.getStore(), "inner", "nested inner await keeps its store");
+        return als.getStore();
+    }));
+    assert.strictEquals(await nested, "inner");
+    assert.strictEquals(nestedSeen, "inner");
+    assert.strictEquals(als.getStore(), undefined, "nested run does not leak inner after await");
+    await Promise.resolve();
+    assert.strictEquals(als.getStore(), undefined, "nested run stays clear after a later microtask");
+
+    let exitInnerSeen = null;
+    await als.run("outer", async () => {
+        const exited = als.exit(() => als.run("inner", async () => {
+            exitInnerSeen = als.getStore();
+            await Promise.resolve();
+            assert.strictEquals(als.getStore(), "inner", "exit-then-run inner await keeps its store");
+            return als.getStore();
+        }));
+        assert.strictEquals(await exited, "inner");
+        assert.strictEquals(als.getStore(), "outer", "active rebind after inactive rebind restores outer");
+    });
+    assert.strictEquals(exitInnerSeen, "inner");
+    assert.strictEquals(als.getStore(), undefined, "exit-then-run does not leak after outer returns");
+    await Promise.resolve();
+    assert.strictEquals(als.getStore(), undefined, "exit-then-run stays clear after a later microtask");
+
+    const exitedOuter = als.exit(() => als.run("inner", async () => {
+        await Promise.resolve();
+        return als.getStore();
+    }));
+    assert.strictEquals(await exitedOuter, "inner");
+    assert.strictEquals(als.getStore(), undefined, "exit wrapping run does not leak inner");
+    await Promise.resolve();
+    assert.strictEquals(als.getStore(), undefined);
+
+    let exitSeen = null;
+    await als.run("outer", () => als.exit(async () => {
+        exitSeen = als.getStore();
+        await Promise.resolve();
+        assert.strictEquals(als.getStore(), undefined, "exit callback stays outside the outer store");
+        return "exited";
+    }));
+    assert.strictEquals(exitSeen, undefined);
+    assert.strictEquals(als.getStore(), undefined, "run-then-exit does not leak outer");
+    await Promise.resolve();
+    assert.strictEquals(als.getStore(), undefined, "run-then-exit stays clear after a later microtask");
 });
 
 test("provider lock and veto enforcement (must run last)", () => {

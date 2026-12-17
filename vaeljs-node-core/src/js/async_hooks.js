@@ -17,6 +17,29 @@
         const mapSet = fnCallBind(makeMap.prototype.set);
         const mapHas = fnCallBind(makeMap.prototype.has);
         const mapDelete = fnCallBind(makeMap.prototype.delete);
+        const mapSizeDesc = getOwnPropertyDescriptor(makeMap.prototype, "size");
+        const mapSize = mapSizeDesc && typeof mapSizeDesc.get === "function"
+            ? fnCallBind(mapSizeDesc.get)
+            : null;
+        // Bootstrap carrier, captured once. Guest code cannot replace this
+        // binding, and a pre-populated well-known symbol is never consulted.
+        const promiseHooksCarrier = host.promiseHooks && typeof host.promiseHooks === "object"
+            ? host.promiseHooks
+            : null;
+        function trustedPromiseRegistry() {
+            if (!promiseHooksCarrier
+                || typeof promiseHooksCarrier.get !== "function"
+                || typeof promiseHooksCarrier.isTrusted !== "function") {
+                return null;
+            }
+            try {
+                const registry = promiseHooksCarrier.get();
+                if (!registry || promiseHooksCarrier.isTrusted(registry) !== true) return null;
+                return registry;
+            } catch {
+                return null;
+            }
+        }
         const mapEntries = fnCallBind(makeMap.prototype.entries);
         const mapIteratorNext = fnCallBind(
             getPrototypeOf(new makeMap().entries()).next,
@@ -91,16 +114,70 @@
             }
         }
 
+        // Read `isInternalCallback` off the bootstrap carrier and invoke that
+        // function directly. The carrier's WeakSet is closed over at startup,
+        // so a guest-planted registry cannot pass `isTrusted`.
+        function isInternalRestoreCallback(fn) {
+            try {
+                const registry = trustedPromiseRegistry();
+                const method = registry && registry.isInternalCallback;
+                if (typeof method !== "function") return false;
+                return method(fn) === true;
+            } catch { /* fall through to the normal snapshot wrap */ }
+            return false;
+        }
+
+        function currentTelemetryScopeSeq() {
+            if (isV8) return null;
+            try {
+                const registry = trustedPromiseRegistry();
+                if (registry && typeof registry.currentScopeSeq === "function") {
+                    return registry.currentScopeSeq();
+                }
+            } catch { /* registry not installed yet */ }
+            return null;
+        }
+
+        function rebindReturnedPromise(result, seqStart) {
+            if (seqStart === null || seqStart === undefined) return result;
+            try {
+                const registry = trustedPromiseRegistry();
+                if (registry && typeof registry.rebindReturnedPromise === "function") {
+                    registry.rebindReturnedPromise(result, seqStart);
+                }
+            } catch { /* best-effort; never inspect result.then */ }
+            return result;
+        }
+
+        // Brand-check via the bootstrap-captured `Map.prototype.size` getter.
+        // `instanceof Map` consults `Map[Symbol.hasInstance]`, which guest code
+        // can replace.
+        function isNativeMap(v) {
+            if (typeof v !== "object" || v === null) return false;
+            try {
+                mapSize(v);
+                return true;
+            } catch {
+                return false;
+            }
+        }
+
+        function alsContextActive(state) {
+            if (!state || !isNativeMap(state.context) || mapSize === null) return false;
+            try {
+                return mapSize(state.context) > 0;
+            } catch {
+                return false;
+            }
+        }
+
         function wrapCallbackWithContext(fn) {
             if (typeof fn !== "function") return fn;
-            // Telemetry restore reactions must stay unwrapped (see the
-            // `then` patch below): their job is to *set* the ALS context
-            // for already-queued jobs, and the wrapper's finally-restore
-            // of the pre-job context would clobber that before await
-            // resumes run. The registry's guarded reset owns unwinding.
-            try {
-                if (fn[Symbol.for("vael.telemetry.restoreReaction")] === true) return fn;
-            } catch { /* fall through to the normal snapshot wrap */ }
+            // Telemetry restore reactions must stay unwrapped: their job is to
+            // *set* the ALS context for already-queued jobs, and the wrapper's
+            // finally-restore of the pre-job context would clobber that before
+            // await resumes. The registry's guarded reset owns unwinding.
+            if (isInternalRestoreCallback(fn)) return fn;
             const snapshot = currentAsyncContext;
             const trigId = currentExecutionAsyncId;
             const execId = nextAsyncResourceId++;
@@ -173,13 +250,14 @@
                         execId: currentExecutionAsyncId,
                         trigId: currentTriggerAsyncId,
                     };
-                    if (state && state.context instanceof makeMap) {
+                    if (state && isNativeMap(state.context)) {
                         currentAsyncContext = state.context;
                         currentExecutionAsyncId = state.execId;
                         currentTriggerAsyncId = state.trigId;
                     }
                     return prev;
                 },
+                isActive: alsContextActive,
             });
         }
         if (!hasAsyncContextHook || host.isV8 !== true) {
@@ -278,7 +356,14 @@
                 this._enabled = true;
                 const next = copyContextMap(currentAsyncContext);
                 mapSet(next, this, store);
-                return runWithCapturedContext(next, null, null, callback, undefined, args);
+                // Return `callback`'s value unchanged — including a Promise or
+                // a thenable — and never read `.then`. On Lite, rebind a
+                // promise created during this call so its restore reaction
+                // adopts the already-restored outer state instead of leaking
+                // this store into the caller's continuation.
+                const seqStart = currentTelemetryScopeSeq();
+                const result = runWithCapturedContext(next, null, null, callback, undefined, args);
+                return rebindReturnedPromise(result, seqStart);
             }
 
             exit(callback, ...args) {
@@ -290,7 +375,9 @@
                 }
                 const next = copyContextMap(currentAsyncContext);
                 mapDelete(next, this);
-                return runWithCapturedContext(next, null, null, callback, undefined, args);
+                const seqStart = currentTelemetryScopeSeq();
+                const result = runWithCapturedContext(next, null, null, callback, undefined, args);
+                return rebindReturnedPromise(result, seqStart);
             }
         }
 

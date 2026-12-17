@@ -35,9 +35,8 @@ const CONSOLE_SEQUENCE_ONE_HEX: &str = "7661656c3a636f6e736f6c6520686f7374207265
 /// `provide an absolute Windows base on the requested drive or share` from `vaeljs-builtins/src/path.js`.
 const PATH_SEQUENCE_ONE_HEX: &str = "70726f7669646520616e206162736f6c7574652057696e646f77732062617365206f6e2074686520726571756573746564206472697665206f72207368617265";
 
-/// `const CHAR_STATE = Symbol("charSliceState");` from `vaeljs-builtins/src/slices.js`.
-const SLICES_SEQUENCE_ONE_HEX: &str =
-    "636f6e737420434841525f5354415445203d2053796d626f6c282263686172536c696365537461746522293b";
+/// `const CHAR_STATE = SymbolCtor("charSliceState");` from `vaeljs-builtins/src/slices.js`.
+const SLICES_SEQUENCE_ONE_HEX: &str = "636f6e737420434841525f5354415445203d2053796d626f6c43746f72282263686172536c696365537461746522293b";
 
 /// `vael:ansi host.isStdoutTty must be a function` from `vaeljs-builtins/src/ansi.js`.
 const ANSI_SEQUENCE_ONE_HEX: &str =

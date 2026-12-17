@@ -7385,40 +7385,19 @@ pub(super) fn install<'js>(
         // the multiplexer covers native `await` continuations (which the
         // `then` patch cannot observe) when telemetry is present.
         let _: rquickjs::Result<()> = (|| {
-            let define = ctx.eval::<Function<'_>, _>("Object.defineProperty".to_string());
-            let _ = define;
-            ctx.eval::<Value<'_>, _>(
-                r#"(() => {
-                    const key = Symbol.for("vael.telemetry.pendingHooks");
-                    if (!globalThis[key]) {
-                        Object.defineProperty(globalThis, key, {
-                            value: { __proto__: null, list: [] },
-                            writable: false,
-                            configurable: false,
-                            enumerable: false,
-                        });
-                    }
-                    return globalThis[key];
-                })()"#,
-            )?;
-            let hook_fn: Function<'_> = ctx.eval(
-                r#"((hooks) => {
-                    const registry = globalThis[Symbol.for("vael.telemetry.promiseHooks")];
-                    if (registry && typeof registry.register === "function") {
-                        registry.register(hooks.capture, hooks.restore);
-                        return;
-                    }
-                    const pending = globalThis[Symbol.for("vael.telemetry.pendingHooks")];
-                    if (pending && Array.isArray(pending.list)) {
-                        pending.list.push({
-                            __proto__: null,
-                            capture: hooks.capture,
-                            restore: hooks.restore,
-                            isActive: (state) => !!(state && state.context && state.context.size > 0),
-                        });
+            let Some(carrier) = crate::runtime::promise_hooks_carrier(ctx) else {
+                return Ok(());
+            };
+            host.set("promiseHooks", carrier.clone())?;
+            let factory: Function<'_> = ctx.eval(
+                r#"((carrier) => (hooks) => {
+                    if (!hooks || typeof hooks.capture !== "function" || typeof hooks.restore !== "function") return;
+                    if (carrier && typeof carrier.enqueue === "function") {
+                        carrier.enqueue(hooks.capture, hooks.restore, hooks.isActive);
                     }
                 })"#,
             )?;
+            let hook_fn: Function<'_> = factory.call((carrier,))?;
             host.set("asyncContextHook", hook_fn)?;
             Ok(())
         })();

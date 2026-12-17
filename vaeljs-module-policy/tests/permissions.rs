@@ -798,6 +798,10 @@ fn env_selectors_case_glob_and_windows_ambiguity() {
     );
     assert!(allowed(&policy, env_ev(EnvVerb::Read, "APP_MODE")));
     assert!(allowed(&policy, env_ev(EnvVerb::List, "APP_MODE")));
+    // Windows host env globs (`APP_*`) are ASCII case-insensitive.
+    #[cfg(windows)]
+    assert!(allowed(&policy, env_ev(EnvVerb::Read, "app_mode")));
+    #[cfg(not(windows))]
     assert!(!allowed(&policy, env_ev(EnvVerb::Read, "app_mode")));
     assert!(!allowed(&policy, env_ev(EnvVerb::Read, "APP_PRIVATE")));
     assert!(!allowed(&policy, env_ev(EnvVerb::List, "APP_PRIVATE")));

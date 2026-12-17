@@ -369,6 +369,89 @@ fn promise_identity(promise: &Value<'_>) -> usize {
     unsafe { qjs::JS_VALUE_GET_PTR(promise.as_raw()) as usize }
 }
 
+/// Bootstrap promise-hook carrier. The object is not published on `globalThis`.
+pub(crate) struct PromiseHooksCarrier {
+    carrier: Persistent<Object<'static>>,
+}
+
+// SAFETY: `Persistent` is runtime-rooted and carries no `'js` lifetime.
+unsafe impl<'js> rquickjs::JsLifetime<'js> for PromiseHooksCarrier {
+    type Changed<'to> = PromiseHooksCarrier;
+}
+
+/// Evaluates the shared carrier and stores it in context userdata.
+pub(crate) fn install_promise_hooks_carrier(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    let carrier: Object<'_> = ctx.eval(vaeljs_builtins::PROMISE_HOOKS_CARRIER_SOURCE)?;
+    ctx.store_userdata(PromiseHooksCarrier {
+        carrier: Persistent::save(ctx, carrier),
+    })
+    .map_err(|_| rquickjs::Error::Unknown)?;
+    Ok(())
+}
+
+/// Restores the bootstrap carrier, if this context installed one.
+pub(crate) fn promise_hooks_carrier<'js>(ctx: &Ctx<'js>) -> Option<Object<'js>> {
+    let slot = ctx.userdata::<PromiseHooksCarrier>()?;
+    slot.carrier.clone().restore(ctx).ok()
+}
+
+/// Dispatches a native promise-hook event to the trusted registry only.
+#[cfg(any(
+    feature = "vael-concurrency",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn dispatch_promise_hook<'js>(ctx: &Ctx<'js>, method: &str, promise: Value<'js>) {
+    let Some(carrier) = promise_hooks_carrier(ctx) else {
+        return;
+    };
+    let get_fn = match carrier.get::<_, Function<'_>>("get") {
+        Ok(func) => func,
+        Err(_) => {
+            clear_pending_exception(ctx);
+            return;
+        }
+    };
+    let registry_val = match get_fn.call::<_, Value<'_>>(()) {
+        Ok(value) => value,
+        Err(_) => {
+            clear_pending_exception(ctx);
+            return;
+        }
+    };
+    let Some(registry) = registry_val.into_object() else {
+        return;
+    };
+    let is_trusted = match carrier.get::<_, Function<'_>>("isTrusted") {
+        Ok(func) => func,
+        Err(_) => {
+            clear_pending_exception(ctx);
+            return;
+        }
+    };
+    let trusted = match is_trusted.call::<_, Value<'_>>((registry.clone(),)) {
+        Ok(value) => value.as_bool() == Some(true),
+        Err(_) => {
+            clear_pending_exception(ctx);
+            return;
+        }
+    };
+    if !trusted {
+        return;
+    }
+    let method_fn = match registry.get::<_, Function<'_>>(method) {
+        Ok(func) => func,
+        Err(_) => {
+            clear_pending_exception(ctx);
+            return;
+        }
+    };
+    if method_fn.call::<_, Value<'_>>((promise,)).is_err() {
+        clear_pending_exception(ctx);
+    }
+}
+
 /// Clears a pending JavaScript exception, if any.
 ///
 /// Property getters and `String` can throw while formatting. The exception must
@@ -2309,8 +2392,9 @@ impl Runtime {
             // survives `await` even when no telemetry feature is enabled;
             // `vael:trace` reuses the same registry for span context. A
             // Promise.prototype.then patch cannot observe native await
-            // continuations on Lite/wasm32. The registry is looked up per
-            // event (never rooted in a Persistent) so runtimes drop cleanly.
+            // continuations on Lite/wasm32. The carrier lives in userdata and
+            // is looked up per event (never rooted in this closure) so
+            // runtimes drop cleanly. Guest `Symbol.for` values are ignored.
             runtime.set_promise_hook(Some(Box::new(
                 move |ctx: Ctx<'_>,
                       ty: rquickjs::promise::PromiseHookType,
@@ -2322,28 +2406,7 @@ impl Runtime {
                         rquickjs::promise::PromiseHookType::After => "__after",
                         rquickjs::promise::PromiseHookType::Resolve => return,
                     };
-                    let found: Result<Value<'_>, _> =
-                        ctx.eval("globalThis[Symbol.for('vael.telemetry.promiseHooks')]");
-                    let value = match found {
-                        Ok(value) => value,
-                        Err(_) => {
-                            clear_pending_exception(&ctx);
-                            return;
-                        }
-                    };
-                    let Some(registry) = value.into_object() else {
-                        return;
-                    };
-                    let found_method = match registry.get::<_, Function<'_>>(method) {
-                        Ok(func) => func,
-                        Err(_) => {
-                            clear_pending_exception(&ctx);
-                            return;
-                        }
-                    };
-                    if found_method.call::<_, Value<'_>>((promise,)).is_err() {
-                        clear_pending_exception(&ctx);
-                    }
+                    dispatch_promise_hook(&ctx, method, promise);
                 },
             )));
         }
@@ -2429,6 +2492,7 @@ impl Runtime {
         });
         context
             .with(|ctx| -> rquickjs::Result<()> {
+                install_promise_hooks_carrier(&ctx)?;
                 // QuickJS-NG's `Context::full` installs `globalThis.performance`
                 // plus `atob`, `btoa`, and `DOMException`. Always remove `performance`
                 // so `node:perf_hooks` provides it when `node_compat` is active; when

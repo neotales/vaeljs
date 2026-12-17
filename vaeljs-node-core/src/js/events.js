@@ -27,12 +27,9 @@
             && reflectApplyIntrinsic(nativeStringIndexOf, key, ["\0"]) === -1;
     }
 
-    function isValidProcessEnvEntry(key, value) {
-        return isValidProcessEnvKey(key)
-            && typeof value === "string"
-            && reflectApplyIntrinsic(nativeStringIndexOf, value, ["\0"]) === -1
-            && processEnvBytesWithinLimit(key, MAX_PROCESS_ENV_KEY_BYTES)
-            && processEnvBytesWithinLimit(value, MAX_PROCESS_ENV_VALUE_BYTES);
+    function isValidProcessEnvValue(value) {
+        return typeof value === "string"
+            && reflectApplyIntrinsic(nativeStringIndexOf, value, ["\0"]) === -1;
     }
 
     function isOsProcessEnvKey(key) {
@@ -626,7 +623,18 @@
                 envOverrides.delete(prop);
                 return true;
             }
-            if (!isValidProcessEnvEntry(prop, nextValue)) {
+            // Without a host store, mirror its Node.js semantics: ignore
+            // invalid-syntax writes and brand-new keys containing `=`, but keep
+            // capacity failures as RangeError.
+            if (!isValidProcessEnvKey(prop) || !isValidProcessEnvValue(nextValue)) {
+                return true;
+            }
+            if (reflectApplyIntrinsic(nativeStringIndexOf, prop, ["="]) !== -1
+                && processEnvGet(prop) === undefined) {
+                return true;
+            }
+            if (!processEnvBytesWithinLimit(prop, MAX_PROCESS_ENV_KEY_BYTES)
+                || !processEnvBytesWithinLimit(nextValue, MAX_PROCESS_ENV_VALUE_BYTES)) {
                 throw makeNodeError(
                     makeRangeError,
                     "ERR_OUT_OF_RANGE",
