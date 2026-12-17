@@ -140,7 +140,7 @@ pub fn read_vault(path: &str, max_bytes: u64) -> Result<Vec<u8>, KeePassError> {
 pub fn read_key_file(path: &str) -> Result<Vec<u8>, KeePassError> {
     validate_path(path, true)?;
     let (file, _) = open_readonly(path, "unable to read KDBX key file")?;
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     file.take((super::limits::MAX_KEY_FILE_BYTES as u64) + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| {
@@ -153,7 +153,7 @@ pub fn read_key_file(path: &str) -> Result<Vec<u8>, KeePassError> {
             "key file exceeds the configured limit",
         ));
     }
-    Ok(bytes)
+    Ok(std::mem::take(&mut *bytes))
 }
 
 fn temporary_name(path: &std::path::Path) -> Result<String, KeePassError> {
@@ -211,52 +211,100 @@ pub fn write_vault(path: &str, bytes: &[u8]) -> Result<(), KeePassError> {
             );
         }
     }
-    let parent = destination
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let temporary = parent.join(temporary_name(destination)?);
-    let result = write_temporary_and_rename(&temporary, destination, bytes);
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    let parent = match destination.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    write_anchored(&parent, destination, bytes)
 }
 
-fn write_temporary_and_rename(
-    temporary: &std::path::Path,
+fn io_error(error: &std::io::Error) -> KeePassError {
+    KeePassError::new(KeePassErrorCode::Io, "unable to write KDBX file")
+        .with_reason(read_reason(error))
+}
+
+fn write_anchored(
+    parent: &std::path::Path,
     destination: &std::path::Path,
     bytes: &[u8],
 ) -> Result<(), KeePassError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    let file_name = destination
+        .file_name()
+        .ok_or_else(|| KeePassError::new(KeePassErrorCode::Invalid, "KDBX path is invalid"))?;
+    #[cfg(not(unix))]
+    let _ = file_name;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        use rustix::fs::{AtFlags, Mode, OFlags, fstat, open, openat, renameat};
+        use std::io::Write;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let parent_meta = fs::symlink_metadata(parent).map_err(|error| io_error(&error))?;
+        if parent_meta.file_type().is_symlink() {
+            return Err(KeePassError::unsafe_path());
+        }
+        let dir = std::fs::File::from(
+            open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| io_error(&std::io::Error::from(error)))?,
+        );
+        let before = fstat(dir.as_fd()).map_err(|error| io_error(&std::io::Error::from(error)))?;
+        if (before.st_dev, before.st_ino) != (parent_meta.dev() as _, parent_meta.ino() as _) {
+            return Err(KeePassError::unsafe_path());
+        }
+        let temporary_name = temporary_name(destination)?;
+        let temp = std::fs::File::from(
+            openat(
+                dir.as_fd(),
+                temporary_name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(|error| io_error(&std::io::Error::from(error)))?,
+        );
+        let mut temp = temp;
+        let write_result = (|| {
+            temp.write_all(bytes).map_err(|error| io_error(&error))?;
+            temp.sync_all().map_err(|error| io_error(&error))?;
+            drop(temp);
+            let after =
+                fstat(dir.as_fd()).map_err(|error| io_error(&std::io::Error::from(error)))?;
+            if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino) {
+                return Err(KeePassError::unsafe_path());
+            }
+            renameat(dir.as_fd(), temporary_name.as_str(), dir.as_fd(), file_name)
+                .map_err(|error| io_error(&std::io::Error::from(error)))?;
+            match dir.sync_all() {
+                Ok(()) => Ok(()),
+                Err(error) if matches!(error.raw_os_error(), Some(22 | 30)) => Ok(()),
+                Err(error) => Err(io_error(&error)),
+            }
+        })();
+        if write_result.is_err() {
+            let _ = rustix::fs::unlinkat(dir.as_fd(), temporary_name.as_str(), AtFlags::empty());
+        }
+        write_result
     }
-    let mut file = options.open(temporary).map_err(|error| {
-        KeePassError::new(KeePassErrorCode::Io, "unable to write KDBX file")
-            .with_reason(read_reason(&error))
-    })?;
-    use std::io::Write;
-    file.write_all(bytes).map_err(|error| {
-        KeePassError::new(KeePassErrorCode::Io, "unable to write KDBX file")
-            .with_reason(read_reason(&error))
-    })?;
-    file.sync_all().map_err(|error| {
-        KeePassError::new(KeePassErrorCode::Io, "unable to write KDBX file")
-            .with_reason(read_reason(&error))
-    })?;
-    drop(file);
-    fs::rename(temporary, destination).map_err(|error| {
-        KeePassError::new(KeePassErrorCode::Io, "unable to write KDBX file")
-            .with_reason(read_reason(&error))
-    })?;
-    #[cfg(unix)]
+    #[cfg(not(unix))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = fs::Permissions::from_mode(0o600);
-        let _ = fs::set_permissions(destination, permissions);
+        let temporary = parent.join(temporary_name(destination)?);
+        let result = (|| {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            let mut file = options.open(&temporary).map_err(|error| io_error(&error))?;
+            use std::io::Write;
+            file.write_all(bytes).map_err(|error| io_error(&error))?;
+            file.sync_all().map_err(|error| io_error(&error))?;
+            drop(file);
+            fs::rename(&temporary, destination).map_err(|error| io_error(&error))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
     }
-    Ok(())
 }

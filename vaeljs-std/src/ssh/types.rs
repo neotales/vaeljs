@@ -11,12 +11,18 @@ use zeroize::Zeroizing;
 use crate::ssh::error::SshError;
 
 /// Largest command accepted by [`crate::ssh::Connection::exec`], in bytes, before the request is sent.
-pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+///
+/// This matches the SSH channel string cap (`MAX_CHANNEL_PACKET_SIZE`, 32 KiB).
+/// A larger command is rejected by the wire writer and would otherwise close
+/// the connection with `VAEL_SSH_SESSION`.
+pub const MAX_COMMAND_BYTES: usize = 32 * 1024;
 
 /// Largest stdout or stderr stream captured from one [`crate::ssh::Connection::exec`], in bytes.
 ///
-/// A command that produces more fails with [`crate::ssh::SshErrorCode::Limit`] and
-/// closes the connection rather than draining unbounded output.
+/// A command that produces more fails with [`crate::ssh::SshErrorCode::Limit`]
+/// after the exec channel is open and closes the connection rather than
+/// draining unbounded output. A command longer than [`MAX_COMMAND_BYTES`] is
+/// rejected before any channel opens and leaves the connection open.
 pub const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default deadline for the TCP connect plus handshake and authentication, in milliseconds.
@@ -58,15 +64,17 @@ pub const MAX_AGENT_SOCKET_BYTES: usize = 4_096;
 /// Largest accepted SFTP remote path, in bytes.
 pub const MAX_SFTP_PATH_BYTES: usize = 4_096;
 
-/// Default maximum transfer byte limit for [`crate::ssh::Connection::sftp_upload`]
-/// and [`crate::ssh::Connection::sftp_download`] (64 MiB).
-pub const DEFAULT_SFTP_MAX_BYTES: u64 = 64 * 1024 * 1024;
-
 /// Hard upper bound on `max_bytes` for SFTP file transfers (512 MiB).
 pub const HARD_MAX_SFTP_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Default maximum transfer byte limit for streaming
+/// [`crate::ssh::Connection::sftp_upload`] and
+/// [`crate::ssh::Connection::sftp_download`] (512 MiB). An explicit `maxBytes`
+/// is an opt-in lower guard.
+pub const DEFAULT_SFTP_MAX_BYTES: u64 = HARD_MAX_SFTP_BYTES;
+
 /// Hard ceiling for in-memory SFTP transfers (64 MiB per operation).
-pub const MAX_TRANSFER_BYTES: u64 = DEFAULT_SFTP_MAX_BYTES;
+pub const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum number of entries returned by [`crate::ssh::Connection::sftp_read_dir`].
 pub const MAX_SFTP_DIR_ENTRIES: usize = 100_000;
@@ -100,12 +108,128 @@ pub(crate) enum TrustInner {
     KnownHosts(KnownHosts),
 }
 
+fn host_key_text_forbidden(text: &str) -> bool {
+    // Horizontal tab is the only control that may separate fields on one line.
+    // Every other control, including `\r`, `\n`, `\0`, `\x0b`, `\x0c`, and
+    // `\x7f`, is rejected, as is every non-ASCII whitespace character.
+    text.chars().any(|ch| {
+        (ch.is_control() && ch != '\t') || (ch.is_whitespace() && ch != ' ' && ch != '\t')
+    })
+}
+
+fn max_host_key_base64_chars() -> usize {
+    MAX_HOST_KEY_BYTES.div_ceil(3).saturating_mul(4)
+}
+
+fn decode_host_key_text(text: &str) -> Result<Vec<u8>, SshError> {
+    if host_key_text_forbidden(text) {
+        return Err(SshError::argument(
+            "hostKey string must be a single line of ASCII space-separated text",
+        ));
+    }
+    let text = text.trim_matches([' ', '\t']);
+    if text.is_empty() || text.contains('\0') {
+        return Err(SshError::argument(
+            "hostKey string must be an OpenSSH public-key line or raw base64",
+        ));
+    }
+    let mut parts = text.split([' ', '\t']).filter(|part| !part.is_empty());
+    let first = parts
+        .next()
+        .ok_or_else(|| SshError::argument("hostKey string is empty"))?;
+    let Some(token) = parts.next() else {
+        return decode_standard_base64(first)
+            .map_err(|_| SshError::argument("hostKey string is not valid standard base64"));
+    };
+    let blob = decode_standard_base64(token)
+        .map_err(|_| SshError::argument("hostKey string is not valid standard base64"))?;
+    let mut reader = neotales_ssh::Reader::new(&blob);
+    let encoded = reader
+        .read_string_with_limit(64)
+        .map_err(|_| SshError::HostKey)?;
+    if encoded != first.as_bytes() {
+        return Err(SshError::argument(
+            "hostKey algorithm does not match the key blob",
+        ));
+    }
+    Ok(blob)
+}
+
+fn decode_standard_base64(input: &str) -> Result<Vec<u8>, ()> {
+    fn value(byte: u8) -> Result<u8, ()> {
+        match byte {
+            b'A'..=b'Z' => Ok(byte - b'A'),
+            b'a'..=b'z' => Ok(byte - b'a' + 26),
+            b'0'..=b'9' => Ok(byte - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(()),
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > max_host_key_base64_chars()
+        || !bytes.len().is_multiple_of(4)
+    {
+        return Err(());
+    }
+    let chunks = bytes.len() / 4;
+    let mut out = Vec::new();
+    out.try_reserve_exact(chunks * 3).map_err(|_| ())?;
+    for (chunk_index, chunk) in bytes.chunks(4).enumerate() {
+        let last = chunk_index + 1 == chunks;
+        let pad = chunk.iter().rev().take_while(|byte| **byte == b'=').count();
+        // RFC 4648: padding is a suffix of the final quantum only, and only
+        // one or two '=' characters are valid.
+        if pad > 2
+            || (pad > 0 && !last)
+            || chunk.iter().filter(|byte| **byte == b'=').count() != pad
+        {
+            return Err(());
+        }
+        let mut accum = 0u32;
+        for (index, byte) in chunk.iter().enumerate() {
+            let bits = if *byte == b'=' {
+                if index < 4 - pad {
+                    return Err(());
+                }
+                0
+            } else if pad > 0 && index >= 4 - pad {
+                return Err(());
+            } else {
+                u32::from(value(*byte)?)
+            };
+            accum = (accum << 6) | bits;
+        }
+        // Non-zero unused bits in the padding quantum are non-canonical.
+        if pad == 1 && (accum >> 6) & 0b11 != 0 {
+            return Err(());
+        }
+        if pad == 2 && (accum >> 12) & 0b1111 != 0 {
+            return Err(());
+        }
+        out.push((accum >> 16) as u8);
+        if pad < 2 {
+            out.push((accum >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(accum as u8);
+        }
+    }
+    Ok(out)
+}
+
 fn parse_host_public_key_blob(blob: &[u8]) -> Result<(Vec<u8>, &'static [&'static str]), SshError> {
     let mut reader = neotales_ssh::Reader::new(blob);
     let algorithm = reader
         .read_string_with_limit(64)
         .map_err(|_| SshError::HostKey)?;
     let algorithm = std::str::from_utf8(algorithm).map_err(|_| SshError::HostKey)?;
+    if algorithm.starts_with("sk-") || algorithm.contains("-cert-v01@openssh.com") {
+        return Err(SshError::argument(
+            "certificate and security-key host keys cannot be pinned with hostKey; use knownHosts",
+        ));
+    }
     match algorithm {
         "ssh-ed25519" => {
             let key = Ed25519PublicKey::from_blob(blob).map_err(|_| SshError::HostKey)?;
@@ -181,6 +305,22 @@ pub struct HostTrust {
 }
 
 impl HostTrust {
+    /// Trusts one OpenSSH `.pub` line (`"<alg> <base64>[ comment]"`) or a raw
+    /// standard-base64 wire blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ssh::SshErrorCode::Argument`] when the text is not a
+    /// single public-key line or strict base64, and the same errors as
+    /// [`Self::host_key`] for the decoded blob.
+    pub fn host_key_text(text: &str) -> Result<Self, SshError> {
+        let blob = decode_host_key_text(text)?;
+        Self::host_key(&blob)
+    }
+
+    /// Certificate and security-key host keys are rejected here. Pin them with
+    /// [`Self::known_hosts`] instead.
+    ///
     /// Trusts exactly one SSH-format public-key wire blob
     /// (`string alg || ...`), supporting classical (`ssh-ed25519`, `ssh-rsa`,
     /// `ecdsa-sha2-nistp256/384/521`), pure ML-DSA (`ssh-mldsa-44/65/87`), and
@@ -454,6 +594,11 @@ pub struct ConnectOptions {
     pub exec_timeout: Duration,
     /// Budget covering each SFTP operation (`1ms..=MAX_SFTP_TIMEOUT_MS`).
     pub sftp_timeout: Duration,
+    /// Absolute connect deadline captured by the caller before queueing.
+    ///
+    /// When set, DNS, TCP, handshake, and authentication share this instant so
+    /// time spent waiting for a worker counts against `connectTimeoutMs`.
+    pub connect_deadline: Option<std::time::Instant>,
 }
 
 impl ConnectOptions {
@@ -477,7 +622,15 @@ impl ConnectOptions {
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
             exec_timeout: Duration::from_millis(DEFAULT_EXEC_TIMEOUT_MS),
             sftp_timeout: Duration::from_millis(DEFAULT_SFTP_TIMEOUT_MS),
+            connect_deadline: None,
         }
+    }
+
+    /// Pins the connect deadline to an instant captured before queueing.
+    #[must_use]
+    pub const fn with_connect_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.connect_deadline = Some(deadline);
+        self
     }
 
     /// Sets [`ConnectOptions::connect_timeout`].
@@ -510,7 +663,14 @@ pub struct ExecOutput {
     /// Captured standard error bytes, bounded independently of stdout.
     pub stderr: Vec<u8>,
     /// Exit status reported by the remote process.
+    ///
+    /// When the peer sends `exit-signal` and no `exit-status`, this is `128`.
     pub status: u32,
+    /// Signal name from an RFC 4254 `exit-signal` request, without a `SIG` prefix.
+    ///
+    /// `None` when the peer reported a normal exit status. Signal termination is
+    /// a completed session, not a transport failure.
+    pub signal: Option<String>,
 }
 
 /// Metadata returned for a remote path by [`crate::ssh::Connection::sftp_stat`] or
@@ -600,4 +760,24 @@ impl Default for SftpTransferOptions {
 pub struct SftpTransferResult {
     /// Total number of payload bytes transferred.
     pub bytes_transferred: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_key_text_forbidden;
+
+    #[test]
+    fn host_key_text_allows_tab_and_rejects_other_controls_and_unicode_whitespace() {
+        assert!(!host_key_text_forbidden("ssh-ed25519\tAAAA"));
+        assert!(!host_key_text_forbidden("ssh-ed25519 AAAA"));
+        for ch in [
+            '\r', '\n', '\0', '\u{000b}', '\u{000c}', '\u{007f}', '\u{0085}', '\u{2028}',
+            '\u{2029}', '\u{00a0}',
+        ] {
+            assert!(
+                host_key_text_forbidden(&format!("ssh-ed25519{ch}AAAA")),
+                "accepted {ch:?}"
+            );
+        }
+    }
 }

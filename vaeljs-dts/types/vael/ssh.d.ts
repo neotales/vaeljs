@@ -33,15 +33,18 @@
 declare module "vael:ssh" {
   /**
    * Maximum command byte length accepted by `SshConnection.exec` and
-   * `SshConnection.execSync` (64 KiB).
+   * `SshConnection.execSync` (32 KiB / 32,768 bytes). A longer command is
+   * rejected before a channel opens and leaves the connection open.
    *
    * @since 0.0.0-alpha.0
    */
-  export const MAX_COMMAND_BYTES: 65536;
+  export const MAX_COMMAND_BYTES: 32768;
 
   /**
    * Maximum captured byte length per stream (8 MiB each for stdout and stderr).
-   * If either stream exceeds the limit, exec fails and closes the connection.
+   * If either stream exceeds the limit after the exec channel is open, exec
+   * fails, drops the transport, and closes the connection. A pre-flight
+   * `command.length > MAX_COMMAND_BYTES` rejection does not.
    *
    * @since 0.0.0-alpha.0
    */
@@ -101,14 +104,14 @@ declare module "vael:ssh" {
   export type SshHostTrustOptions =
     | {
         /**
-         * Explicit SSH-format host public-key wire blob (max 16 KiB; supports
-         * classical `ssh-ed25519`/`ssh-rsa`/`ecdsa-sha2-nistp*`, pure ML-DSA,
-         * and OpenSSH 10.6+ composite PQ `ssh-mldsa44-ed25519` /
-         * `ssh-mldsa87-p384` keys).
+         * Explicit SSH-format host public-key wire blob, an OpenSSH `.pub` line
+         * (`"<alg> <base64>[ comment]"`), or raw standard base64 (max 16 KiB).
+         * Certificate (`*-cert-v01@openssh.com`) and security-key (`sk-*`) host
+         * keys cannot be pinned here; use `knownHosts`.
          *
          * @since 0.0.0-alpha.0
          */
-        hostKey: Uint8Array;
+        hostKey: Uint8Array | string;
         /** Must be omitted when `hostKey` is provided. @since 0.0.0-alpha.0 */
         knownHosts?: undefined;
       }
@@ -234,7 +237,12 @@ declare module "vael:ssh" {
     connectTimeoutMs?: number;
     /** Per-command execution timeout in ms (`1..=600_000`, default `30_000`). @since 0.0.0-alpha.0 */
     execTimeoutMs?: number;
-    /** Per-operation SFTP timeout in ms (`1..=600_000`, default `60_000`). @since 0.0.0-alpha.2 */
+    /**
+     * SFTP inactivity timeout in ms (`1..=600_000`, default `60_000`).
+     * Re-armed on transfer progress. Metadata ops also use it as a wall-clock
+     * cap from enqueue. Transfers cannot outlive `600_000` ms from enqueue.
+     * @since 0.0.0-alpha.2
+     */
     sftpTimeoutMs?: number;
   } & SshHostTrustOptions &
     SshAuthOptions;
@@ -249,13 +257,19 @@ declare module "vael:ssh" {
     stdout: Uint8Array;
     /** Captured remote stderr bytes (at most `MAX_OUTPUT_BYTES`). @since 0.0.0-alpha.16 */
     stderr: Uint8Array;
-    /** Remote exit status code. @since 0.0.0-alpha.0 */
+    /** Remote exit status code. `128` when the peer sent only `exit-signal`. @since 0.0.0-alpha.0 */
     status: number;
+    /**
+     * Signal name from an RFC 4254 `exit-signal` request, without a `SIG` prefix.
+     * `null` when the peer reported a normal exit status. Signal termination does
+     * not close the connection.
+     */
+    signal: string | null;
 
     /**
-     * Decode stdout as UTF-8, replacing malformed sequences with U+FFFD.
-     * @throws {TypeError} if stdout is not a live, unshared Uint8Array.
-     * @throws {Error} if stdout exceeds `MAX_OUTPUT_BYTES`.
+     * Decode the stdout snapshot captured when this result was created, replacing
+     * malformed sequences with U+FFFD. Later mutation of `stdout` does not
+     * change the value. V8 and Lite both snapshot.
      * @example
      * ```ts
      * import type { SshExecResult } from "vael:ssh";
@@ -268,9 +282,9 @@ declare module "vael:ssh" {
     text(): string;
 
     /**
-     * Decode stderr as UTF-8, replacing malformed sequences with U+FFFD.
-     * @throws {TypeError} if stderr is not a live, unshared Uint8Array.
-     * @throws {Error} if stderr exceeds `MAX_OUTPUT_BYTES`.
+     * Decode the stderr snapshot captured when this result was created, replacing
+     * malformed sequences with U+FFFD. Later mutation of `stderr` does not
+     * change the value. V8 and Lite both snapshot.
      * @example
      * ```ts
      * import type { SshExecResult } from "vael:ssh";
@@ -350,13 +364,18 @@ declare module "vael:ssh" {
    * @since 0.0.0-alpha.2
    */
   export interface SftpUploadOptions {
-    /** Maximum bytes allowed to transfer (`1..=536_870_912`, default `67_108_864`). @since 0.0.0-alpha.2 */
+    /** Maximum bytes allowed to transfer (`1..=536_870_912`, default `536_870_912`). An explicit lower `maxBytes` is an opt-in guard. @since 0.0.0-alpha.2 */
     maxBytes?: number;
     /** Whether an existing remote file may be overwritten (default `true`). @since 0.0.0-alpha.2 */
     overwrite?: boolean;
     /** Optional POSIX permission bits (`0..=0o7777`) applied to the remote file. @since 0.0.0-alpha.2 */
     mode?: number;
-    /** Whether symbolic links are followed on the local source path (default `false`). @since 0.0.0-alpha.2 */
+    /**
+     * Whether symbolic links are followed on the local source path (default `false`).
+     * This flag does not inspect the remote destination. Upload opens that path
+     * directly; SFTP v3 has no `O_NOFOLLOW` and this method does not `lstat` it.
+     * @since 0.0.0-alpha.2
+     */
     followSymlinks?: boolean;
   }
 
@@ -366,10 +385,16 @@ declare module "vael:ssh" {
    * @since 0.0.0-alpha.2
    */
   export interface SftpDownloadOptions {
-    /** Maximum bytes allowed to transfer (`1..=536_870_912`, default `67_108_864`). @since 0.0.0-alpha.2 */
+    /** Maximum bytes allowed to transfer (`1..=536_870_912`, default `536_870_912`). An explicit lower `maxBytes` is an opt-in guard. @since 0.0.0-alpha.2 */
     maxBytes?: number;
     /** Whether an existing local destination file may be overwritten (default `true`). @since 0.0.0-alpha.2 */
     overwrite?: boolean;
+    /**
+     * POSIX mode for the downloaded file. Rejected on non-Unix platforms.
+     * Remote symlink following is advisory because SFTP v3 has no `O_NOFOLLOW`.
+     */
+    mode?: number;
+    followSymlinks?: boolean;
   }
 
   /**
@@ -390,6 +415,11 @@ declare module "vael:ssh" {
   export interface SftpReadOptions {
     /** Payload byte limit in `1..=64 MiB` (default 64 MiB), not a bound on total memory. @since 0.0.0-alpha.16 */
     maxBytes?: number;
+    /**
+     * Whether a remote symbolic link is followed (default `false`, matching `download`).
+     * SFTP v3 has no `O_NOFOLLOW`; `false` is an advisory `lstat` refusal.
+     */
+    followSymlinks?: boolean;
   }
 
   /**
@@ -922,8 +952,11 @@ declare module "vael:ssh" {
    * `using` / `await using` block aborts any in-flight operation immediately.
    * Always dispose connections explicitly via `await using` / `using` or
    * `close()` / `closeSync()` rather than relying on garbage collection; any
-   * `exec` / `execSync` failure (other than pre-flight validation) or fatal
-   * SFTP transport/session failure closes the connection automatically.
+   * `exec` / `execSync` failure after a channel is opened (including mid-stream
+   * stdout/stderr overflow) or fatal SFTP transport/session failure closes the
+   * connection automatically. Pre-flight `command` length checks
+   * (`command.length > MAX_COMMAND_BYTES`) return `VAEL_SSH_LIMIT` and leave
+   * the connection open.
    *
    * @since 0.0.0-alpha.0
    */
@@ -1103,7 +1136,7 @@ declare module "vael:ssh" {
    * await using conn = await connect({
    *   host: "10.0.0.15",
    *   username: "ci",
-   *   hostKey: readFile("./host_ed25519.pub.bin"),
+   *   hostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleOnlyNotARealKey comment",
    *   privateKey: readFile("./id_ed25519"),
    *   connectTimeoutMs: 5_000,
    * });

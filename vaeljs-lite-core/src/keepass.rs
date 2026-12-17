@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result, String as JsString, TypedArray, Value,
@@ -58,6 +58,8 @@ const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 /// Maximum live decrypted vault handles retained per context.
 const MAX_OPEN_DATABASES: usize = 256;
+/// Maximum async saves in flight for one database handle.
+const MAX_INFLIGHT_SAVES: usize = 2;
 
 enum Boundary {
     Js(rquickjs::Error),
@@ -83,6 +85,7 @@ type KResult<T> = std::result::Result<T, Boundary>;
 pub(super) struct KeepassTable {
     next: u64,
     handles: BTreeMap<u64, Option<Vault>>,
+    inflight_saves: BTreeMap<u64, Arc<AtomicUsize>>,
 }
 
 impl KeepassTable {
@@ -90,6 +93,7 @@ impl KeepassTable {
         Self {
             next: 0,
             handles: BTreeMap::new(),
+            inflight_saves: BTreeMap::new(),
         }
     }
 
@@ -102,7 +106,41 @@ impl KeepassTable {
         }
         self.next = self.next.checked_add(1).ok_or(Boundary::Internal)?;
         self.handles.insert(self.next, Some(vault));
+        self.inflight_saves
+            .insert(self.next, Arc::new(AtomicUsize::new(0)));
         Ok(self.next)
+    }
+
+    fn inflight_saves(&self, id: u64) -> Option<Arc<AtomicUsize>> {
+        self.inflight_saves.get(&id).cloned()
+    }
+}
+
+struct SaveInflightGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl SaveInflightGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> KResult<Self> {
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_INFLIGHT_SAVES).then_some(current + 1)
+            })
+            .map_err(|_| {
+                Boundary::Keepass(KeePassError::new(
+                    keepass::KeePassErrorCode::Limit,
+                    "too many concurrent save operations",
+                ))
+            })?;
+        Ok(Self {
+            counter: Arc::clone(counter),
+        })
+    }
+}
+
+impl Drop for SaveInflightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -111,10 +149,21 @@ fn type_error<'js>(ctx: &Ctx<'js>, message: &str) -> Boundary {
 }
 
 fn read_string<'js>(ctx: &Ctx<'js>, value: &Value<'js>, message: &str) -> KResult<String> {
+    let mut text = read_secret_string(ctx, value, message)?;
+    Ok(std::mem::take(&mut *text))
+}
+
+/// Copies a JS string into a zeroizing buffer before NUL or syntax checks.
+fn read_secret_string<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    message: &str,
+) -> KResult<zeroize::Zeroizing<String>> {
     let text = JsString::from_value(value.clone())
         .map_err(|_| type_error(ctx, message))?
         .to_string()
         .map_err(|_| type_error(ctx, message))?;
+    let text = zeroize::Zeroizing::new(text);
     if text.contains('\0') {
         return Err(type_error(ctx, message));
     }
@@ -356,7 +405,7 @@ fn parse_credentials<'js>(
         ));
     }
     if let Some(path) = key_path {
-        input.key_file = Some(keepass::file::read_key_file(&path)?);
+        input.key_file_path = Some(path);
     }
     Ok(input)
 }
@@ -636,10 +685,11 @@ fn parse_save_options<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> KResult<SaveOp
                         "preserve" => SavePreset::Preserve,
                         "recommended" => SavePreset::Recommended,
                         "compatible" => SavePreset::Compatible,
+                        "kdbx3" => SavePreset::Kdbx3,
                         _ => {
                             return Err(type_error(
                                 ctx,
-                                "options.preset must be preserve, recommended, or compatible",
+                                "options.preset must be preserve, recommended, compatible, or kdbx3",
                             ));
                         }
                     };
@@ -923,11 +973,24 @@ fn close_handle(ctx: &Ctx<'_>, handle: u64) -> KResult<()> {
         .userdata::<super::vael::VaelState>()
         .ok_or(Boundary::Internal)?;
     let mut table = state.keepass_state.borrow_mut();
+    table.inflight_saves.remove(&handle);
     if let Some(Some(mut vault)) = table.handles.remove(&handle) {
         use zeroize::Zeroize;
         vault.db.zeroize();
     }
     Ok(())
+}
+
+fn acquire_save_permit(ctx: &Ctx<'_>, handle: u64) -> KResult<SaveInflightGuard> {
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(Boundary::Internal)?;
+    let counter = state
+        .keepass_state
+        .borrow()
+        .inflight_saves(handle)
+        .ok_or_else(|| Boundary::Keepass(KeePassError::closed()))?;
+    SaveInflightGuard::try_acquire(&counter)
 }
 
 fn insert_vault(ctx: &Ctx<'_>, vault: Vault) -> KResult<u64> {
@@ -945,8 +1008,8 @@ fn now_seconds() -> u64 {
 
 fn encode_find(value: Option<keepass::FindResult>) -> String {
     match value {
-        Some(keepass::FindResult::Entry(entry)) => json::ok(&json::entry_info(&entry)),
-        Some(keepass::FindResult::Group(group)) => json::ok(&json::group_info(&group)),
+        Some(keepass::FindResult::Entry(entry)) => json::ok_entry_info(&entry),
+        Some(keepass::FindResult::Group(group)) => json::ok_group_info(&group),
         None => json::ok("null"),
     }
 }
@@ -1013,6 +1076,12 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
             Ok(json::ok(&id.to_string()))
         }
         "open" | "openFile" => {
+            if method == "openFile" && virtual_fs_refusal(ctx).is_some() {
+                return Err(Boundary::Keepass(KeePassError::new(
+                    keepass::KeePassErrorCode::Unsupported,
+                    "KDBX file helpers are unavailable in virtual-fs mode",
+                )));
+            }
             if !(2..=3).contains(&length) {
                 return Err(type_error(ctx, "open takes two or three arguments"));
             }
@@ -1041,8 +1110,10 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
                 return Err(type_error(ctx, "parseOtpUri takes one argument"));
             }
             let uri: Value = args.get(0)?;
-            let uri = read_string(ctx, &uri, "uri must be a string")?;
-            Ok(json::ok(&json::otp_config(&keepass::parse_otp_uri(&uri)?)))
+            let otp_uri = read_secret_string(ctx, &uri, "uri must be a string")?;
+            Ok(json::ok(&json::otp_config(&keepass::parse_otp_uri(
+                otp_uri.as_str(),
+            )?)))
         }
         "totp" => {
             if !(1..=2).contains(&length) {
@@ -1060,10 +1131,8 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
             } else {
                 now_seconds()
             };
-            Ok(json::ok_string(&keepass::totp(
-                &totp_params(&parsed),
-                timestamp,
-            )?))
+            let code = zeroize::Zeroizing::new(keepass::totp(&totp_params(&parsed), timestamp)?);
+            Ok(json::ok_string(&code))
         }
         "hotp" => {
             if length != 1 {
@@ -1167,7 +1236,7 @@ fn method_call<'js>(
             Ok(json::ok(&json::database_meta(&vault.meta())))
         }),
         "rootGroup" => with_vault(ctx, handle, |vault| {
-            Ok(json::ok(&json::group_info(&vault.root_group())))
+            Ok(json::ok_group_info(&vault.root_group()))
         }),
         "findEntryByPath" => {
             let path = string_arg(0, "path must be a string")?;
@@ -1179,7 +1248,7 @@ fn method_call<'js>(
             let comparison = parse_comparison(ctx, &query)?;
             with_vault(ctx, handle, |vault| {
                 Ok(match vault.find_entry_by_path(&path, comparison)? {
-                    Some(entry) => json::ok(&json::entry_info(&entry)),
+                    Some(entry) => json::ok_entry_info(&entry),
                     None => json::ok("null"),
                 })
             })
@@ -1194,7 +1263,7 @@ fn method_call<'js>(
             let comparison = parse_comparison(ctx, &query)?;
             with_vault(ctx, handle, |vault| {
                 Ok(match vault.find_group_by_path(&path, comparison)? {
-                    Some(group) => json::ok(&json::group_info(&group)),
+                    Some(group) => json::ok_group_info(&group),
                     None => json::ok("null"),
                 })
             })
@@ -1212,9 +1281,7 @@ fn method_call<'js>(
                 Value::new_undefined(ctx.clone())
             };
             let options = parse_list(ctx, &options_value)?;
-            with_vault(ctx, handle, |vault| {
-                Ok(json::ok(&json::entry_list(&vault.list_entries(options)?)))
-            })
+            with_vault(ctx, handle, |vault| Ok(vault.list_entries_json(options)?))
         }
         "listGroups" => {
             let options_value: Value = if length >= 1 {
@@ -1223,28 +1290,18 @@ fn method_call<'js>(
                 Value::new_undefined(ctx.clone())
             };
             let options = parse_list(ctx, &options_value)?;
-            with_vault(ctx, handle, |vault| {
-                Ok(json::ok(&json::group_list(&vault.list_groups(options)?)))
-            })
+            with_vault(ctx, handle, |vault| Ok(vault.list_groups_json(options)?))
         }
         "search" => {
             let query = string_arg(0, "query must be a string")?;
-            if length >= 2 {
+            let comparison = if length >= 2 {
                 let options: Value = args.get(1)?;
-                if !options.is_undefined() {
-                    visit_object(
-                        ctx,
-                        &options,
-                        "query options must be a plain object",
-                        |ctx, key, _value| match key {
-                            "comparison" => Ok(()),
-                            _ => Err(type_error(ctx, "unknown query option key")),
-                        },
-                    )?;
-                }
-            }
+                parse_comparison(ctx, &options)?
+            } else {
+                PathComparison::AsciiCaseInsensitive
+            };
             with_vault(ctx, handle, |vault| {
-                Ok(json::ok(&json::search_hits(&vault.search(&query)?)))
+                Ok(vault.search_json(&query, comparison)?)
             })
         }
         "createGroup" => {
@@ -1252,18 +1309,14 @@ fn method_call<'js>(
             let input_value: Value = args.get(1)?;
             let input = parse_group_input(ctx, &input_value)?;
             with_vault_mut(ctx, handle, |vault| {
-                Ok(json::ok(&json::group_info(
-                    &vault.create_group(&parent, &input)?,
-                )))
+                Ok(json::ok_group_info(&vault.create_group(&parent, &input)?))
             })
         }
         "renameGroup" => {
             let uuid = string_arg(0, "uuid must be a string")?;
             let name = string_arg(1, "name must be a string")?;
             with_vault_mut(ctx, handle, |vault| {
-                Ok(json::ok(&json::group_info(
-                    &vault.rename_group(&uuid, &name)?,
-                )))
+                Ok(json::ok_group_info(&vault.rename_group(&uuid, &name)?))
             })
         }
         "createEntry" => {
@@ -1271,9 +1324,7 @@ fn method_call<'js>(
             let input_value: Value = args.get(1)?;
             let input = parse_entry_input(ctx, &input_value)?;
             with_vault_mut(ctx, handle, |vault| {
-                Ok(json::ok(&json::entry_info(
-                    &vault.create_entry(&group, &input)?,
-                )))
+                Ok(json::ok_entry_info(&vault.create_entry(&group, &input)?))
             })
         }
         "updateEntry" => {
@@ -1281,9 +1332,7 @@ fn method_call<'js>(
             let patch_value: Value = args.get(1)?;
             let patch = parse_entry_patch(ctx, &patch_value)?;
             with_vault_mut(ctx, handle, |vault| {
-                Ok(json::ok(&json::entry_info(
-                    &vault.update_entry(&uuid, &patch)?,
-                )))
+                Ok(json::ok_entry_info(&vault.update_entry(&uuid, &patch)?))
             })
         }
         "setField" => {
@@ -1366,21 +1415,21 @@ fn method_call<'js>(
         "revealPassword" => {
             let uuid = string_arg(0, "uuid must be a string")?;
             with_vault(ctx, handle, |vault| {
-                Ok(json::ok_string(&vault.reveal_password(&uuid)?))
+                let revealed = zeroize::Zeroizing::new(vault.reveal_password(&uuid)?);
+                Ok(json::ok_string(&revealed))
             })
         }
         "revealField" => {
             let uuid = string_arg(0, "uuid must be a string")?;
             let key = string_arg(1, "key must be a string")?;
             with_vault(ctx, handle, |vault| {
-                Ok(json::ok_string(&vault.reveal_field(&uuid, &key)?))
+                let revealed = zeroize::Zeroizing::new(vault.reveal_field(&uuid, &key)?);
+                Ok(json::ok_string(&revealed))
             })
         }
         "history" => {
             let uuid = string_arg(0, "uuid must be a string")?;
-            with_vault(ctx, handle, |vault| {
-                Ok(json::ok(&json::entry_list(&vault.history(&uuid)?)))
-            })
+            with_vault(ctx, handle, |vault| Ok(vault.history_json(&uuid)?))
         }
         "restoreHistory" => {
             let uuid = string_arg(0, "uuid must be a string")?;
@@ -1389,9 +1438,7 @@ fn method_call<'js>(
                 usize::try_from(read_u64(ctx, &index_value, "index must be a safe integer")?)
                     .map_err(|_| type_error(ctx, "index must be a safe integer"))?;
             with_vault_mut(ctx, handle, |vault| {
-                Ok(json::ok(&json::entry_info(
-                    &vault.restore_history(&uuid, index)?,
-                )))
+                Ok(json::ok_entry_info(&vault.restore_history(&uuid, index)?))
             })
         }
         "totp" => {
@@ -1407,14 +1454,16 @@ fn method_call<'js>(
                 now_seconds()
             };
             with_vault(ctx, handle, |vault| {
-                Ok(json::ok_string(&vault.totp(&uuid, timestamp)?))
+                let code = zeroize::Zeroizing::new(vault.totp(&uuid, timestamp)?);
+                Ok(json::ok_string(&code))
             })
         }
         "setOtp" => {
             let uuid = string_arg(0, "uuid must be a string")?;
-            let uri = string_arg(1, "uri must be a string")?;
+            let uri_value: Value = args.get(1).map_err(Boundary::Js)?;
+            let otp_uri = read_secret_string(ctx, &uri_value, "uri must be a string")?;
             with_vault_mut(ctx, handle, |vault| {
-                vault.set_otp(&uuid, &uri)?;
+                vault.set_otp(&uuid, otp_uri.as_str())?;
                 Ok(json::ok_unit())
             })
         }
@@ -1543,10 +1592,10 @@ fn set_otp_params<'js>(ctx: &Ctx<'js>, handle: u64, uuid: &str, value: &Value<'j
     if !seen_secret {
         return Err(type_error(ctx, "params.secret is required"));
     }
-    let secret = match &parsed.secret {
+    let secret = zeroize::Zeroizing::new(match &parsed.secret {
         SecretInput::Base32(text) => text.clone(),
         SecretInput::Bytes(bytes) => keepass::encode_base32(bytes),
-    };
+    });
     let digits = match parsed.digits {
         OtpDigitsOption::Five => keepass::CrateOtpDigits::Five,
         OtpDigitsOption::Six => keepass::CrateOtpDigits::Six,
@@ -1585,7 +1634,12 @@ fn set_otp_params<'js>(ctx: &Ctx<'js>, handle: u64, uuid: &str, value: &Value<'j
 
 fn finish<'js>(ctx: &Ctx<'js>, result: KResult<String>) -> Result<Value<'js>> {
     match result {
-        Ok(text) => Ok(JsString::from_str(ctx.clone(), &text)?.into_value()),
+        Ok(text) => {
+            let secret_json = zeroize::Zeroizing::new(text);
+            let value = JsString::from_str(ctx.clone(), secret_json.as_str())?.into_value();
+            drop(secret_json);
+            Ok(value)
+        }
         Err(Boundary::Js(error)) => Err(error),
         Err(Boundary::Keepass(error)) => {
             Ok(JsString::from_str(ctx.clone(), &json::error(&error))?.into_value())
@@ -1996,6 +2050,11 @@ fn host_save<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
+    let permit = match acquire_save_permit(&ctx, handle) {
+        Ok(permit) => permit,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
     let snapshot = match with_vault_mut(&ctx, handle, |vault| {
         // Compact the live pool under the handle lock before cloning.
         vault.prepare_snapshot()?;
@@ -2008,19 +2067,20 @@ fn host_save<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
     spawn_keepass_op(
         &ctx,
         move || {
+            let _permit = permit;
             let mut snapshot = snapshot;
             let mut credentials = keepass::build_credentials(&input)?;
             let outcome = snapshot.save_with_result(&mut credentials, &options)?;
-            Ok(outcome.into_parts())
+            Ok(outcome.into_saved())
         },
-        move |ctx, (bytes, write_options)| {
-            if let Some(write_options) = write_options {
-                // Best effort: a concurrent close keeps the returned bytes valid.
-                let _ = with_vault_mut(ctx, handle, |vault| {
+        move |ctx, (bytes, write_options, version, rounds, compression)| {
+            let _ = with_vault_mut(ctx, handle, |vault| {
+                if let Some(write_options) = write_options {
                     vault.store_write_options(write_options);
-                    Ok(())
-                });
-            }
+                }
+                vault.store_saved_format(version, rounds, compression);
+                Ok(())
+            });
             ok_bytes(ctx, bytes)
         },
     )
@@ -2058,6 +2118,11 @@ fn host_save_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
+    let permit = match acquire_save_permit(&ctx, handle) {
+        Ok(permit) => permit,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
     let snapshot = match with_vault_mut(&ctx, handle, |vault| {
         vault.prepare_snapshot()?;
         Ok(vault.snapshot())
@@ -2069,19 +2134,22 @@ fn host_save_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
     spawn_keepass_op(
         &ctx,
         move || {
+            let _permit = permit;
             let mut snapshot = snapshot;
             let mut credentials = keepass::build_credentials(&input)?;
             let outcome = snapshot.save_with_result(&mut credentials, &options)?;
-            keepass::file::write_vault(&path, outcome.bytes())?;
-            Ok(outcome.into_parts().1)
+            let saved = outcome.into_saved();
+            keepass::file::write_vault(&path, &saved.0)?;
+            Ok((saved.1, saved.2, saved.3, saved.4))
         },
-        move |ctx, write_options| {
-            if let Some(write_options) = write_options {
-                let _ = with_vault_mut(ctx, handle, |vault| {
+        move |ctx, (write_options, version, rounds, compression)| {
+            let _ = with_vault_mut(ctx, handle, |vault| {
+                if let Some(write_options) = write_options {
                     vault.store_write_options(write_options);
-                    Ok(())
-                });
-            }
+                }
+                vault.store_saved_format(version, rounds, compression);
+                Ok(())
+            });
             Ok(JsString::from_str(ctx.clone(), &json::ok_unit())?.into_value())
         },
     )
@@ -2215,6 +2283,28 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         "symbolToStringTag",
         boot.get::<_, Value<'js>>("symbolToStringTag")?,
     )?;
+    define_own_prop(ctx, &host, "makeError", boot.get::<_, Value<'js>>("Error")?)?;
+    define_own_prop(
+        ctx,
+        &host,
+        "makeTypeError",
+        boot.get::<_, Value<'js>>("TypeError")?,
+    )?;
+    if let Ok(fr) = boot.get::<_, Value<'js>>("FinalizationRegistry") {
+        define_own_prop(ctx, &host, "FinalizationRegistry", fr)?;
+    }
+    if let Ok(function_call) = boot.get::<_, Value<'js>>("functionCall") {
+        define_own_prop(ctx, &host, "functionCall", function_call)?;
+    }
+    if let Ok(register) = boot.get::<_, Value<'js>>("registryRegister") {
+        define_own_prop(ctx, &host, "registryRegister", register)?;
+    }
+    if let Ok(unregister) = boot.get::<_, Value<'js>>("registryUnregister") {
+        define_own_prop(ctx, &host, "registryUnregister", unregister)?;
+    }
+    if let Ok(dispose) = boot.get::<_, Value<'js>>("symbolDispose") {
+        define_own_prop(ctx, &host, "symbolDispose", dispose)?;
+    }
     freeze_native(ctx, &host)?;
     let object: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &object)?;

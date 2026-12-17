@@ -60,7 +60,11 @@ pub(crate) fn fail_next_bcrypt_random() {
 
 /// Largest amount of copied input allowed to be pending across asynchronous
 /// calls.
-pub(crate) const MAX_PENDING_ASYNC_BYTES: usize = 64 * 1024 * 1024;
+///
+/// Above the 64 MiB Shamir share-byte cap so `shamirSplitAsync` can admit the
+/// documented maximum shape (packed shares plus noise) instead of failing with
+/// `VAEL_CRYPTO_BUSY`.
+pub(crate) const MAX_PENDING_ASYNC_BYTES: usize = 80 * 1024 * 1024;
 
 /// Largest number of asynchronous jobs allowed to be pending at once.
 pub(crate) const MAX_PENDING_ASYNC_JOBS: usize = 64;
@@ -76,6 +80,7 @@ enum HashErrorCode {
     NoExecutor,
     TooManyObjects,
     Detached,
+    Shared,
     Internal,
     Type,
     Range,
@@ -92,6 +97,7 @@ impl HashErrorCode {
             Self::NoExecutor => "VAEL_CRYPTO_NO_EXECUTOR",
             Self::TooManyObjects => "VAEL_CRYPTO_TOO_MANY_OBJECTS",
             Self::Detached => "VAEL_CRYPTO_DETACHED",
+            Self::Shared => "VAEL_CRYPTO_SHARED",
             Self::Internal => "VAEL_CRYPTO_INTERNAL",
             Self::Type | Self::Range => return None,
         })
@@ -132,6 +138,7 @@ impl HashError {
             }
             HashErrorCode::TooManyObjects => "too many incremental hash objects are open",
             HashErrorCode::Detached => "input is detached or out of bounds",
+            HashErrorCode::Shared => "SharedArrayBuffer-backed input cannot be copied coherently",
             HashErrorCode::Internal => "the hash worker failed",
             HashErrorCode::Type => "expected a Uint8Array or a string",
             HashErrorCode::Range => "numeric argument is outside its documented range",
@@ -144,6 +151,7 @@ impl From<CryptoError> for HashError {
         match error.code() {
             CryptoErrorCode::Type => Self::new(HashErrorCode::Type),
             CryptoErrorCode::Detached => Self::new(HashErrorCode::Detached),
+            CryptoErrorCode::Shared => Self::new(HashErrorCode::Shared),
             CryptoErrorCode::Limit => Self::new(HashErrorCode::Limit),
             _ => Self::new(HashErrorCode::Internal),
         }
@@ -243,8 +251,8 @@ impl Drop for AbortOnDrop {
 }
 
 struct WorkerOwned {
-    data: Vec<u8>,
-    key: Vec<u8>,
+    data: zeroize::Zeroizing<Vec<u8>>,
+    key: zeroize::Zeroizing<Vec<u8>>,
     _reservation: PendingReservation,
 }
 
@@ -777,6 +785,9 @@ fn input_length(
         return Ok(length);
     }
     let view: View<'_> = checked_view(scope, value)?;
+    if view.shared {
+        return Err(HashError::new(HashErrorCode::Shared));
+    }
     if view.length > limit {
         return Err(HashError::new(HashErrorCode::Limit));
     }
@@ -974,7 +985,7 @@ fn op_vael_crypto_hmac_create<'s, 'i>(
         let budget = state.borrow::<CryptoExecutor>().budget();
         let open = budget.reserve_open()?;
         let algorithm = parse_algorithm(scope, algorithm, HmacAlgorithm::parse)?;
-        let key = input_bytes(scope, key, MAX_HMAC_KEY_BYTES)?;
+        let key = zeroize::Zeroizing::new(input_bytes(scope, key, MAX_HMAC_KEY_BYTES)?);
         let digest = DigestState::hmac(algorithm, &key)?;
         Ok(state.resource_table.add(DigestResource::new(digest, open)))
     })();
@@ -1042,8 +1053,8 @@ fn op_vael_crypto_hash_digest<'s, 'i>(
             .take()
             .ok_or_else(|| HashError::new(HashErrorCode::Digested))?;
         let _ = state.resource_table.take::<DigestResource>(id);
-        let bytes = encode_digest(&digest.finalize(), encoding);
-        Ok((encoding, bytes))
+        let mut bytes = zeroize::Zeroizing::new(encode_digest(&digest.finalize(), encoding));
+        Ok((encoding, std::mem::take(&mut *bytes)))
     })();
     outcome_digest(scope, result)
 }
@@ -1095,11 +1106,11 @@ fn op_vael_crypto_async_submit<'s, 'i>(
             .checked_add(key_length)
             .ok_or_else(|| HashError::new(HashErrorCode::Busy))?;
         let reservation = budget.reserve_pending(pending_bytes)?;
-        let data = input_bytes(scope, data, MAX_HASH_INPUT_BYTES)?;
+        let data = zeroize::Zeroizing::new(input_bytes(scope, data, MAX_HASH_INPUT_BYTES)?);
         let key = if has_key {
-            input_bytes(scope, key, MAX_HMAC_KEY_BYTES)?
+            zeroize::Zeroizing::new(input_bytes(scope, key, MAX_HMAC_KEY_BYTES)?)
         } else {
-            Vec::new()
+            zeroize::Zeroizing::new(Vec::new())
         };
         debug_assert_eq!(data.len(), data_length);
         debug_assert_eq!(key.len(), key_length);
@@ -1155,6 +1166,48 @@ pub(crate) async fn op_vael_crypto_async_join(
         .map_err(|err| JsErrorBox::generic(err.message()))
 }
 
+#[op2]
+fn op_vael_crypto_hmac_verify<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    algorithm: v8::Local<'s, v8::Value>,
+    key: v8::Local<'s, v8::Value>,
+    data: v8::Local<'s, v8::Value>,
+    tag: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let algorithm = parse_algorithm(scope, algorithm, HmacAlgorithm::parse)?;
+        let key = zeroize::Zeroizing::new(input_bytes(scope, key, MAX_HMAC_KEY_BYTES)?);
+        let data = zeroize::Zeroizing::new(input_bytes(scope, data, MAX_HASH_INPUT_BYTES)?);
+        let tag = zeroize::Zeroizing::new(input_bytes(scope, tag, 128)?);
+        let mut digest = DigestState::hmac(algorithm, &key)?;
+        digest.update(&data)?;
+        let CoreDigestState::Hmac(mac) = digest.0 else {
+            return Err(HashError::new(HashErrorCode::Internal));
+        };
+        Ok(mac.verify(&tag))
+    })();
+    let object = crate::crypto::response(scope);
+    match result {
+        Ok(value) => {
+            crate::crypto::set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+            crate::crypto::set(
+                scope,
+                object,
+                "value",
+                v8::Boolean::new(scope, value).into(),
+            );
+        }
+        Err(error) => crate::crypto::set_failure_parts(
+            scope,
+            object,
+            error.code().js_class(),
+            error.code().as_str(),
+            error.message(),
+        ),
+    }
+    object.into()
+}
+
 deno_core::extension!(
     vaeljs_crypto_hash,
     ops = [
@@ -1163,6 +1216,7 @@ deno_core::extension!(
         op_vael_crypto_hash_release,
         op_vael_crypto_hash_update,
         op_vael_crypto_hash_digest,
+        op_vael_crypto_hmac_verify,
         op_vael_crypto_async_submit,
         op_vael_crypto_async_join,
         password::op_vael_crypto_pbkdf2,
@@ -1171,7 +1225,10 @@ deno_core::extension!(
         password::op_vael_crypto_bcrypt_hash,
         password::op_vael_crypto_bcrypt_hash_async_submit,
         password::op_vael_crypto_bcrypt_verify,
-        password::op_vael_crypto_bcrypt_verify_async_submit
+        password::op_vael_crypto_bcrypt_verify_async_submit,
+        password::op_vael_crypto_scrypt,
+        password::op_vael_crypto_scrypt_async_submit,
+        password::op_vael_crypto_hmac_verify_async_submit
     ],
     state = |state| {
         state.put(CryptoExecutor::capture());
@@ -1242,10 +1299,11 @@ mod tests {
     fn pending_budget_counts_bytes_and_jobs_and_releases() {
         let budget = Arc::new(Budget::default());
         let chunk = MAX_HASH_INPUT_BYTES;
-        let first = budget.reserve_pending(chunk).unwrap();
-        let second = budget.reserve_pending(chunk).unwrap();
-        let third = budget.reserve_pending(chunk).unwrap();
-        let fourth = budget.reserve_pending(chunk).unwrap();
+        let slots = MAX_PENDING_ASYNC_BYTES / chunk;
+        let mut held = Vec::new();
+        for _ in 0..slots {
+            held.push(budget.reserve_pending(chunk).unwrap());
+        }
         let error = match budget.reserve_pending(1) {
             Ok(_) => panic!("an over-limit reservation must fail"),
             Err(error) => error,
@@ -1253,15 +1311,13 @@ mod tests {
         assert_eq!(error.code(), HashErrorCode::Busy);
         {
             let state = budget.lock();
-            assert_eq!(state.pending_jobs, 4);
+            assert_eq!(state.pending_jobs, slots);
             assert_eq!(state.pending_bytes, MAX_PENDING_ASYNC_BYTES);
         }
-        drop(fourth);
-        let fifth = budget.reserve_pending(chunk).unwrap();
-        drop(first);
-        drop(second);
-        drop(third);
-        drop(fifth);
+        held.pop();
+        let again = budget.reserve_pending(chunk).unwrap();
+        drop(held);
+        drop(again);
         let state = budget.lock();
         assert_eq!(state.pending_jobs, 0);
         assert_eq!(state.pending_bytes, 0);
@@ -1355,8 +1411,8 @@ mod tests {
         let budget = Arc::new(Budget::default());
         let reservation = budget.reserve_pending(8).unwrap();
         let job = WorkerOwned {
-            data: vec![0u8; 8],
-            key: Vec::new(),
+            data: zeroize::Zeroizing::new(vec![0u8; 8]),
+            key: zeroize::Zeroizing::new(Vec::new()),
             _reservation: reservation,
         };
         assert_eq!(budget.lock().pending_jobs, 1);
@@ -1379,8 +1435,8 @@ mod tests {
         {
             let reservation = budget.reserve_pending(12).unwrap();
             let _job = WorkerOwned {
-                data: vec![1u8; 8],
-                key: vec![2u8; 4],
+                data: zeroize::Zeroizing::new(vec![1u8; 8]),
+                key: zeroize::Zeroizing::new(vec![2u8; 4]),
                 _reservation: reservation,
             };
             assert_eq!(budget.lock().pending_jobs, 1);

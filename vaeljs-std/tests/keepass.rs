@@ -19,6 +19,7 @@ fn credentials() -> neotales_keepass::KdbxCredentials {
     build_credentials(&CredentialInput {
         password: Some(PASSWORD.to_owned()),
         key_file: None,
+        key_file_path: None,
     })
     .expect("credentials")
 }
@@ -100,6 +101,7 @@ fn wrong_password_is_auth_without_the_canary() {
     let mut wrong = build_credentials(&CredentialInput {
         password: Some("wrong-password".to_owned()),
         key_file: None,
+        key_file_path: None,
     })
     .expect("credentials");
     let error = Vault::open(&bytes, &mut wrong, Limits::standard()).expect_err("wrong password");
@@ -127,12 +129,14 @@ fn key_file_only_and_password_plus_key_file_round_trip() {
     let mut creds = build_credentials(&CredentialInput {
         password: None,
         key_file: Some(key.clone()),
+        key_file_path: None,
     })
     .expect("key credentials");
     let bytes = vault.save(&mut creds, &recommended()).expect("save");
     let mut reopen = build_credentials(&CredentialInput {
         password: None,
         key_file: Some(key.clone()),
+        key_file_path: None,
     })
     .expect("key credentials");
     let reopened = Vault::open(&bytes, &mut reopen, Limits::standard()).expect("open");
@@ -146,6 +150,7 @@ fn key_file_only_and_password_plus_key_file_round_trip() {
         key_file: Some(
             b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec(),
         ),
+        key_file_path: None,
     })
     .expect("both credentials");
     let bytes = vault.save(&mut both, &recommended()).expect("save");
@@ -154,6 +159,7 @@ fn key_file_only_and_password_plus_key_file_round_trip() {
         key_file: Some(
             b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec(),
         ),
+        key_file_path: None,
     })
     .expect("both credentials");
     Vault::open(&bytes, &mut reopen, Limits::standard()).expect("open");
@@ -164,12 +170,14 @@ fn rejected_key_file_forms() {
     let empty = build_credentials(&CredentialInput {
         password: None,
         key_file: Some(Vec::new()),
+        key_file_path: None,
     })
     .expect_err("empty key file");
     assert_eq!(empty.code(), KeePassErrorCode::Invalid);
     let oversized = build_credentials(&CredentialInput {
         password: None,
         key_file: Some(vec![0u8; 64 * 1024 + 1]),
+        key_file_path: None,
     })
     .expect_err("oversized key file");
     assert_eq!(oversized.code(), KeePassErrorCode::Limit);
@@ -178,6 +186,7 @@ fn rejected_key_file_forms() {
     let empty_password = build_credentials(&CredentialInput {
         password: Some(String::new()),
         key_file: None,
+        key_file_path: None,
     })
     .expect_err("empty password");
     assert_eq!(empty_password.code(), KeePassErrorCode::Invalid);
@@ -782,11 +791,22 @@ fn search_returns_non_secret_hits_only() {
             },
         )
         .expect("entry");
-    let hits = vault.search("alpha").expect("search");
+    let hits = vault
+        .search("alpha", PathComparison::AsciiCaseInsensitive)
+        .expect("search");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].field, "title");
-    assert!(vault.search("needle").expect("search").is_empty());
-    assert!(vault.search(&"a".repeat(257)).is_err());
+    assert!(
+        vault
+            .search("needle", PathComparison::AsciiCaseInsensitive)
+            .expect("search")
+            .is_empty()
+    );
+    assert!(
+        vault
+            .search(&"a".repeat(257), PathComparison::Ordinal)
+            .is_err()
+    );
 }
 
 #[test]
@@ -968,7 +988,7 @@ fn unprotected_otp_fields_are_redacted_and_cleared() {
         })
         .expect("list");
     assert!(listed[0].has_otp);
-    let listed_json = vaeljs_std::keepass::json::entry_list(&listed);
+    let listed_json = vaeljs_std::keepass::json::entry_list(&listed).expect("json");
     assert!(!listed_json.contains(seed));
     let found = vault
         .find_entry_by_path("otp", PathComparison::AsciiCaseInsensitive)
@@ -989,7 +1009,11 @@ fn unprotected_otp_fields_are_redacted_and_cleared() {
         })
         .expect("list");
     assert!(!after[0].has_otp);
-    assert!(!vaeljs_std::keepass::json::entry_list(&after).contains(seed));
+    assert!(
+        !vaeljs_std::keepass::json::entry_list(&after)
+            .expect("json")
+            .contains(seed)
+    );
     let id = parse_uuid(&entry.uuid).expect("uuid");
     let live = vault.db.find_entry(id).expect("live entry");
     for key in [
@@ -1058,7 +1082,12 @@ fn protect_title_redacts_snapshot_titles_and_paths() {
     assert!(!listed[0].path.contains("title-secret"));
     let json_text = vaeljs_std::keepass::json::entry_info(&listed[0]);
     assert!(!json_text.contains("title-secret"));
-    assert!(vault.search("title-secret").expect("search").is_empty());
+    assert!(
+        vault
+            .search("title-secret", PathComparison::Ordinal)
+            .expect("search")
+            .is_empty()
+    );
     // `revealField` is the explicit reveal and still returns the title.
     assert_eq!(
         vault.reveal_field(&entry.uuid, "Title").expect("reveal"),
@@ -1087,7 +1116,12 @@ fn protect_title_redacts_snapshot_titles_and_paths() {
         .expect("list");
     assert!(!listed[0].title.contains("title-secret"));
     assert!(!listed[0].path.contains("title-secret"));
-    assert!(vault.search("title-secret").expect("search").is_empty());
+    assert!(
+        vault
+            .search("title-secret", PathComparison::Ordinal)
+            .expect("search")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1168,6 +1202,7 @@ fn secret_inputs_debug_is_redacted() {
     let credentials_input = CredentialInput {
         password: Some(CANARY.to_owned()),
         key_file: Some(vec![9u8; 32]),
+        key_file_path: None,
     };
     let debug = format!("{credentials_input:?}");
     assert!(!debug.contains(CANARY));
@@ -1313,4 +1348,223 @@ fn protected_value_debug_does_not_print_text() {
     let mut buffer = Cursor::new(Vec::new());
     use std::io::Write;
     buffer.write_all(debug.as_bytes()).expect("write");
+}
+
+#[test]
+fn loaded_version_distinguishes_kdbx_minor() {
+    let mut created = create_vault();
+    assert_eq!(created.meta().loaded_version, None);
+    let mut creds = credentials();
+    let saved = created.save(&mut creds, &recommended()).expect("save");
+    let opened = open(&saved, Limits::standard()).expect("open 4.1");
+    assert_eq!(opened.meta().loaded_version, Some("4.1"));
+
+    let legacy_bytes = {
+        let vault = create_vault();
+        let mut creds = credentials();
+        let mut output = Vec::new();
+        neotales_keepass::KdbxFile::save_kdbx3(
+            &vault.db,
+            &mut output,
+            &mut creds,
+            neotales_keepass::Kdbx3WriteOptions::default(),
+            &Limits::standard().read,
+        )
+        .expect("kdbx3");
+        let _ = vault;
+        output
+    };
+    let legacy = open(&legacy_bytes, Limits::standard()).expect("open 3.1");
+    assert_eq!(legacy.meta().loaded_version, Some("3.1"));
+}
+
+#[test]
+fn merge_with_a_copy_of_itself_uses_the_union() {
+    let limits = Limits::standard()
+        .apply(&KeePassLimits {
+            max_entries: Some(4),
+            ..KeePassLimits::default()
+        })
+        .expect("limits");
+    let mut vault = Vault::create(limits, Some("self".to_owned()), None).expect("create");
+    let root = vault.root_group();
+    for index in 0..2 {
+        vault
+            .create_entry(
+                &root.uuid,
+                &EntryInput {
+                    title: format!("item-{index}"),
+                    ..EntryInput::default()
+                },
+            )
+            .expect("entry");
+    }
+    let copy = vault.snapshot();
+    vault
+        .merge(&copy, MergeStrategyOption::KeepTarget)
+        .expect("merging a copy must not sum both trees");
+}
+
+#[test]
+fn create_entry_enforces_max_entries_without_counting_history() {
+    let limits = Limits::standard()
+        .apply(&KeePassLimits {
+            max_entries: Some(2),
+            ..KeePassLimits::default()
+        })
+        .expect("limits");
+    let mut vault = Vault::create(limits, Some("cap".to_owned()), None).expect("create");
+    let root = vault.root_group();
+    let entry = vault
+        .create_entry(
+            &root.uuid,
+            &EntryInput {
+                title: "only".to_owned(),
+                password: Some("one".to_owned()),
+                ..EntryInput::default()
+            },
+        )
+        .expect("first entry fits root+entry");
+    let error = vault
+        .create_entry(
+            &root.uuid,
+            &EntryInput {
+                title: "overflow".to_owned(),
+                ..EntryInput::default()
+            },
+        )
+        .expect_err("second entry exceeds the cap");
+    assert_eq!(error.code(), KeePassErrorCode::Limit);
+    for index in 0..5 {
+        vault
+            .update_entry(
+                &entry.uuid,
+                &EntryPatch {
+                    password: Some(format!("pw-{index}")),
+                    ..EntryPatch::default()
+                },
+            )
+            .expect("history must not consume max_entries");
+    }
+}
+
+#[test]
+fn search_ordinal_is_case_sensitive() {
+    let mut vault = create_vault();
+    let root = vault.root_group();
+    vault
+        .create_entry(
+            &root.uuid,
+            &EntryInput {
+                title: "Alpha".to_owned(),
+                ..EntryInput::default()
+            },
+        )
+        .expect("entry");
+    assert!(
+        vault
+            .search("alpha", PathComparison::Ordinal)
+            .expect("ordinal")
+            .is_empty()
+    );
+    assert_eq!(
+        vault
+            .search("Alpha", PathComparison::Ordinal)
+            .expect("ordinal hit")
+            .len(),
+        1
+    );
+    assert_eq!(
+        vault
+            .search("alpha", PathComparison::AsciiCaseInsensitive)
+            .expect("folded")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn incremental_json_cap_includes_envelope_overhead() {
+    use vaeljs_std::keepass::json::{
+        BoundedJsonWriter, MAX_JSON_OUTPUT_BYTES, OK_ARRAY_PREFIX, OK_ARRAY_SUFFIX_LEN,
+    };
+
+    assert_eq!(MAX_JSON_OUTPUT_BYTES, 64 * 1024 * 1024);
+    let item = "\"x\"";
+    let envelope = OK_ARRAY_PREFIX.len() + OK_ARRAY_SUFFIX_LEN;
+    let tight = envelope + item.len() - 1;
+    let mut writer = BoundedJsonWriter::begin_ok_array_limited(tight).expect("envelope fits");
+    let error = writer
+        .push_raw_item(item)
+        .expect_err("item that fits a body-only budget must fail once the envelope is reserved");
+    assert_eq!(error.code(), KeePassErrorCode::Limit);
+    assert_eq!(error.message(), "JSON output exceeds the configured limit");
+
+    let exact = envelope + item.len();
+    let mut writer = BoundedJsonWriter::begin_ok_array_limited(exact).expect("exact envelope");
+    writer.push_raw_item(item).expect("item fits with envelope");
+    let text = writer.finish().expect("close envelope");
+    assert_eq!(text.len(), exact);
+    assert!(text.starts_with(OK_ARRAY_PREFIX));
+    assert!(text.ends_with("]}"));
+
+    let mut vault = create_vault();
+    let root = vault.root_group();
+    let group = vault
+        .create_group(
+            &root.uuid,
+            &GroupInput {
+                name: "mail".to_owned(),
+                ..GroupInput::default()
+            },
+        )
+        .expect("group");
+    let entry = vault
+        .create_entry(
+            &group.uuid,
+            &EntryInput {
+                title: "alpha".to_owned(),
+                username: Some("alice".to_owned()),
+                notes: Some("note".to_owned()),
+                tags: Some(vec!["work".to_owned()]),
+                ..EntryInput::default()
+            },
+        )
+        .expect("entry");
+    vault
+        .update_entry(
+            &entry.uuid,
+            &EntryPatch {
+                notes: Some("changed".to_owned()),
+                ..EntryPatch::default()
+            },
+        )
+        .expect("history");
+    let options = ListOptions {
+        group: None,
+        recursive: true,
+    };
+    let listed = vault.list_entries(options).expect("list");
+    let via_vec = vaeljs_std::keepass::json::ok_entry_list(&listed).expect("vec json");
+    let via_stream = vault.list_entries_json(options).expect("stream json");
+    assert_eq!(via_stream, via_vec);
+    let groups = vault.list_groups(options).expect("groups");
+    assert_eq!(
+        vault.list_groups_json(options).expect("stream groups"),
+        vaeljs_std::keepass::json::ok_group_list(&groups).expect("group json")
+    );
+    let hits = vault
+        .search("alpha", PathComparison::Ordinal)
+        .expect("hits");
+    assert_eq!(
+        vault
+            .search_json("alpha", PathComparison::Ordinal)
+            .expect("stream hits"),
+        vaeljs_std::keepass::json::ok_search_hits(&hits).expect("hit json")
+    );
+    let history = vault.history(&entry.uuid).expect("history");
+    assert_eq!(
+        vault.history_json(&entry.uuid).expect("stream history"),
+        vaeljs_std::keepass::json::ok_entry_list(&history).expect("history json")
+    );
 }

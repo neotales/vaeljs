@@ -13,7 +13,7 @@ use vaeljs_std::crypto::shamir::{
 use super::{
     CryptoAsyncOutcome, busy_error, bytes_to_uint8_array, catch_to_rejected_promise,
     detached_error, limit_error, read_integer, read_uint8_bytes, reserve_async_budget,
-    shared_buffer_error, spawn_crypto_async, throw_crypto_error,
+    shamir_shared_error, spawn_crypto_async, throw_crypto_error,
 };
 use crate::native::{
     freeze_native, own_array_element, own_data_property, with_uint8_array_bytes_ex,
@@ -66,7 +66,7 @@ pub(super) fn shamir_split<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
         detached_error,
         |slice, is_shared| {
             if is_shared {
-                return Err(shared_buffer_error(&ctx));
+                return Err(shamir_shared_error(&ctx));
             }
             Ok(slice.len())
         },
@@ -216,7 +216,7 @@ pub(super) fn shamir_combine<'js>(
             detached_error,
             |slice, is_shared| {
                 if is_shared {
-                    return Err(shared_buffer_error(&ctx));
+                    return Err(shamir_shared_error(&ctx));
                 }
                 Ok(slice.len())
             },
@@ -379,7 +379,7 @@ pub(super) fn shamir_split_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> 
             detached_error,
             |slice, is_shared| {
                 if is_shared {
-                    return Err(shared_buffer_error(ctx));
+                    return Err(shamir_shared_error(ctx));
                 }
                 Ok(slice.len())
             },
@@ -531,7 +531,7 @@ pub(super) fn shamir_combine_async<'js>(
                 detached_error,
                 |slice, is_shared| {
                     if is_shared {
-                        return Err(shared_buffer_error(ctx));
+                        return Err(shamir_shared_error(ctx));
                     }
                     Ok(slice.len())
                 },

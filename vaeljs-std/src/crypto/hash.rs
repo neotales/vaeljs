@@ -2,6 +2,11 @@
 //!
 //! Supported hashes are `sha256`, `sha384`, and `sha512` (case-insensitive).
 //! HMAC additionally accepts `sha1` for legacy interoperability.
+//! HMAC key copies made by [`HmacHasher::new`] are wrapped in [`Zeroizing`].
+//! The workspace `hmac` dependency enables `features = ["zeroize"]` (and `sha2`
+//! enables `zeroize`), so dropping [`HmacHasher`] / [`DigestState`] runs
+//! `ZeroizeOnDrop` on the `Hmac<Sha*>` ipad/opad state. That is a best-effort
+//! wipe of the Rust HMAC state, not a guarantee about the JavaScript heap.
 //! Output encodings are `binary` (raw digest bytes), `hex`, `base64`,
 //! `base64url` (unpadded), and `latin1`.
 
@@ -17,6 +22,7 @@ use sha2::Sha256;
 use sha2::Sha384;
 use sha2::Sha512;
 use thiserror::Error;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Largest input accepted by one hash or HMAC object or one-shot call.
 pub const MAX_HASH_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -385,19 +391,20 @@ impl HmacHasher {
         if key.len() > MAX_HMAC_KEY_BYTES {
             return Err(HashError::new(HashErrorCode::Limit));
         }
+        let key = Zeroizing::new(key.to_vec());
         let failed = || HashError::new(HashErrorCode::Internal);
         let inner = match algorithm.into() {
             HmacAlgorithm::Sha1 => {
-                HmacInner::Sha1(Hmac::<Sha1>::new_from_slice(key).map_err(|_| failed())?)
+                HmacInner::Sha1(Hmac::<Sha1>::new_from_slice(&key).map_err(|_| failed())?)
             }
             HmacAlgorithm::Sha2(HashAlgorithm::Sha256) => {
-                HmacInner::Sha256(Hmac::<Sha256>::new_from_slice(key).map_err(|_| failed())?)
+                HmacInner::Sha256(Hmac::<Sha256>::new_from_slice(&key).map_err(|_| failed())?)
             }
             HmacAlgorithm::Sha2(HashAlgorithm::Sha384) => {
-                HmacInner::Sha384(Hmac::<Sha384>::new_from_slice(key).map_err(|_| failed())?)
+                HmacInner::Sha384(Hmac::<Sha384>::new_from_slice(&key).map_err(|_| failed())?)
             }
             HmacAlgorithm::Sha2(HashAlgorithm::Sha512) => {
-                HmacInner::Sha512(Hmac::<Sha512>::new_from_slice(key).map_err(|_| failed())?)
+                HmacInner::Sha512(Hmac::<Sha512>::new_from_slice(&key).map_err(|_| failed())?)
             }
         };
         Ok(Self { total: 0, inner })
@@ -457,6 +464,11 @@ impl HmacHasher {
     }
 }
 
+// `Hmac<Sha*>` drops SHA-2 cores that implement `ZeroizeOnDrop` when `sha2/zeroize`
+// is enabled (`hmac/zeroize` enables the digest side). No wrapper `Drop` is
+// implemented: `finalize`/`verify` must move the inner MAC out.
+impl ZeroizeOnDrop for HmacHasher {}
+
 impl fmt::Debug for HmacHasher {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let algorithm = match self.inner {
@@ -481,6 +493,8 @@ pub enum DigestState {
     /// Incremental HMAC.
     Hmac(HmacHasher),
 }
+
+impl ZeroizeOnDrop for DigestState {}
 
 impl DigestState {
     /// Create a hash state for `algorithm`.

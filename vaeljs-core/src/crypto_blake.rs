@@ -18,7 +18,7 @@ use vaeljs_std::crypto::blake::{
 use vaeljs_std::crypto::hash::MAX_HASH_INPUT_BYTES;
 use zeroize::Zeroizing;
 
-use crate::crypto::{bytes_to_v8, response, set, set_failure_parts};
+use crate::crypto::{bytes_to_v8, response, set, set_failure_parts, uint8_view_out_of_bounds};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BlakeBindingErrorCode {
@@ -141,7 +141,7 @@ fn read_strict_uint8_array(
     let Some(buffer) = view.buffer(scope) else {
         return Err(BlakeBindingError::detached());
     };
-    if buffer.was_detached() {
+    if buffer.was_detached() || uint8_view_out_of_bounds(view, buffer) {
         return Err(BlakeBindingError::detached());
     }
     let store = buffer.get_backing_store();
@@ -150,11 +150,9 @@ fn read_strict_uint8_array(
             "SharedArrayBuffer-backed Uint8Array is not supported",
         ));
     }
-    if store.is_resizable_by_user_javascript() {
-        return Err(BlakeBindingError::type_err(
-            "ResizableArrayBuffer-backed Uint8Array is not supported",
-        ));
-    }
+    // In-bounds resizable buffers are accepted. `copy_contents` snapshots the
+    // view on this single-threaded isolate, matching envelope/hash/cipher.
+    let _ = store.is_resizable_by_user_javascript();
     let length = view.byte_length();
     if length > limit {
         return Err(BlakeBindingError::limit());
@@ -443,7 +441,7 @@ fn read_blake_key_bytes(
     let Some(buffer) = view.buffer(scope) else {
         return Err(BlakeBindingError::detached());
     };
-    if buffer.was_detached() {
+    if buffer.was_detached() || uint8_view_out_of_bounds(view, buffer) {
         return Err(BlakeBindingError::detached());
     }
     let store = buffer.get_backing_store();
@@ -452,11 +450,9 @@ fn read_blake_key_bytes(
             "SharedArrayBuffer-backed Uint8Array is not supported",
         ));
     }
-    if store.is_resizable_by_user_javascript() {
-        return Err(BlakeBindingError::type_err(
-            "ResizableArrayBuffer-backed Uint8Array is not supported",
-        ));
-    }
+    // In-bounds resizable buffers are accepted. `copy_contents` snapshots the
+    // view on this single-threaded isolate, matching envelope/hash/cipher.
+    let _ = store.is_resizable_by_user_javascript();
     let length = view.byte_length();
     if !valid_len(length) {
         return Err(BlakeError::new(BlakeErrorCode::Key).into());

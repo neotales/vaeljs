@@ -2,7 +2,8 @@
 //!
 //! Enforces explicit `maxmem` bounds (`128 * N * r * (p + 1) <= maxmem`,
 //! default [`DEFAULT_SCRYPT_MAXMEM`] = 32 MiB, hard cap [`HARD_MAX_SCRYPT_MAXMEM`]
-//! = 128 MiB) and wraps copied inputs and outputs in [`Zeroizing`].
+//! = 128 MiB). The derived-key buffer is wrapped in [`Zeroizing`]. Password and
+//! salt are borrowed; this function does not allocate a second copy of either.
 
 use std::fmt;
 
@@ -13,8 +14,16 @@ use zeroize::Zeroizing;
 /// Default scrypt memory ceiling (`32 MiB`).
 pub const DEFAULT_SCRYPT_MAXMEM: usize = 32 * 1024 * 1024;
 
-/// Hard scrypt memory ceiling (`128 MiB`).
+/// Hard scrypt memory ceiling (`128 MiB`) for direct library callers.
 pub const HARD_MAX_SCRYPT_MAXMEM: usize = 128 * 1024 * 1024;
+
+/// `vael:crypto` `maxmem` ceiling (`64 MiB`).
+///
+/// One `scryptAsync` call charges this scratch plus the password, salt, and
+/// `keyLen` (each at most 1 MiB) against the shared 80 MiB pending budget, so
+/// the module cap is below [`HARD_MAX_SCRYPT_MAXMEM`]. A single maximum call
+/// therefore fits, and concurrent scratch stays inside that budget.
+pub const VAEL_CRYPTO_SCRYPT_MAXMEM: usize = 64 * 1024 * 1024;
 
 /// Maximum scrypt derived key length in bytes (`1 MiB`).
 pub const MAX_SCRYPT_KEYLEN: usize = 1024 * 1024;
@@ -90,12 +99,53 @@ impl ScryptError {
     }
 }
 
+/// ROMix scratch bytes `128 * N * r * (p + 1)` for a validated parameter set.
+///
+/// `vael:crypto` charges this, capped by the caller's `maxmem`, against the
+/// shared async budget together with the password, salt, and output lengths.
+pub fn scrypt_scratch_bytes(
+    log_n: u8,
+    r: u32,
+    p: u32,
+    maxmem: Option<usize>,
+) -> Result<usize, ScryptError> {
+    let effective_maxmem = maxmem.unwrap_or(DEFAULT_SCRYPT_MAXMEM);
+    if effective_maxmem > HARD_MAX_SCRYPT_MAXMEM {
+        return Err(ScryptError::new(ScryptErrorCode::Limit));
+    }
+    let required = scrypt_required_mem(log_n, r, p)?;
+    if required > effective_maxmem as u128 {
+        return Err(ScryptError::new(ScryptErrorCode::Limit));
+    }
+    usize::try_from(required).map_err(|_| ScryptError::new(ScryptErrorCode::Limit))
+}
+
+fn scrypt_required_mem(log_n: u8, r: u32, p: u32) -> Result<u128, ScryptError> {
+    if log_n == 0 || log_n >= 31 || r == 0 || p == 0 {
+        return Err(ScryptError::new(ScryptErrorCode::Range));
+    }
+    let n = 1u128
+        .checked_shl(u32::from(log_n))
+        .ok_or_else(|| ScryptError::new(ScryptErrorCode::Range))?;
+    128u128
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(u128::from(r)))
+        .and_then(|v| v.checked_mul(u128::from(p) + 1))
+        .ok_or_else(|| ScryptError::new(ScryptErrorCode::Limit))
+}
+
 /// Derives `keylen` bytes using RFC 7914 `scrypt(password, salt, N=2^log_n, r, p)`.
 ///
 /// Validates `128 * N * r * (p + 1) <= effective_maxmem` (where `maxmem` defaults
 /// to [`DEFAULT_SCRYPT_MAXMEM`] and is capped at [`HARD_MAX_SCRYPT_MAXMEM`]),
-/// caps `keylen <= MAX_SCRYPT_KEYLEN`, and zeroizes intermediate password, salt,
-/// and output buffers.
+/// caps `keylen <= MAX_SCRYPT_KEYLEN`, and zeroizes the derived-key buffer.
+///
+/// Password and salt are passed through as slices so derivation does not
+/// allocate a second copy. Callers that need those inputs wiped retain their
+/// own [`Zeroizing`] buffers. The derived-key buffer is wrapped in
+/// [`Zeroizing`] and wiped on drop. The pinned `scrypt` 0.12.0 crate does not
+/// wipe its internal ROMix scratch; that allocation is bounded by `maxmem` and
+/// freed on return, but its contents are not overwritten by the crate.
 pub fn scrypt_derive(
     password: &[u8],
     salt: &[u8],
@@ -116,19 +166,7 @@ pub fn scrypt_derive(
     if effective_maxmem > HARD_MAX_SCRYPT_MAXMEM {
         return Err(ScryptError::new(ScryptErrorCode::Limit));
     }
-
-    if log_n == 0 || log_n >= 31 || r == 0 || p == 0 {
-        return Err(ScryptError::new(ScryptErrorCode::Range));
-    }
-
-    let n = 1u128
-        .checked_shl(u32::from(log_n))
-        .ok_or_else(|| ScryptError::new(ScryptErrorCode::Range))?;
-    let required_mem = 128u128
-        .checked_mul(n)
-        .and_then(|v| v.checked_mul(u128::from(r)))
-        .and_then(|v| v.checked_mul(u128::from(p) + 1))
-        .ok_or_else(|| ScryptError::new(ScryptErrorCode::Limit))?;
+    let required_mem = scrypt_required_mem(log_n, r, p)?;
     if required_mem > effective_maxmem as u128 {
         return Err(ScryptError::new(ScryptErrorCode::Limit));
     }
@@ -139,17 +177,18 @@ pub fn scrypt_derive(
         return Ok(Vec::new());
     }
 
-    let password_copy = Zeroizing::new(password.to_vec());
-    let salt_copy = Zeroizing::new(salt.to_vec());
     let mut output = Zeroizing::new(Vec::new());
     output
         .try_reserve_exact(keylen)
         .map_err(|_| ScryptError::new(ScryptErrorCode::Limit))?;
     output.resize(keylen, 0);
 
-    scrypt(&password_copy, &salt_copy, &params, &mut output)
+    scrypt(password, salt, &params, &mut output)
         .map_err(|_| ScryptError::new(ScryptErrorCode::Internal))?;
 
+    // `scrypt` 0.12.0 does not wipe the ROMix scratch it allocates internally.
+    // The derived-key buffer is wiped when `output` drops if this value is not
+    // taken by the caller.
     Ok(std::mem::take(&mut *output))
 }
 

@@ -400,7 +400,8 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         primordials,
         promiseHooks,
         WeakMap, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
-        Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry, Number, String,
+        Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry,
+        functionCall, registryRegister, registryUnregister, Number, String,
     }} = v;
     const makeBag = (src) => {{
         const out = Object.create(null);
@@ -450,7 +451,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-keepass")]
         "keepass" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:keepass\": ((\n{}\n))(makeBag({{ __proto__: null, call: ops.op_vael_keepass_call, save: ops.op_vael_keepass_save, saveSync: ops.op_vael_keepass_save_sync, saveFile: ops.op_vael_keepass_save_file, saveFileSync: ops.op_vael_keepass_save_file_sync, open: ops.op_vael_keepass_open, openFile: ops.op_vael_keepass_open_file, revealAttachment: ops.op_vael_keepass_reveal_attachment, jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapDelete, Promise, promiseThen, symbolToStringTag: Symbol.toStringTag }})) }});",
+            "return makeBag({{ __proto__: null, \"vael:keepass\": ((\n{}\n))(makeBag({{ __proto__: null, call: ops.op_vael_keepass_call, save: ops.op_vael_keepass_save, saveSync: ops.op_vael_keepass_save_sync, saveFile: ops.op_vael_keepass_save_file, saveFileSync: ops.op_vael_keepass_save_file_sync, open: ops.op_vael_keepass_open, openFile: ops.op_vael_keepass_open_file, revealAttachment: ops.op_vael_keepass_reveal_attachment, jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapDelete, Promise, promiseThen, symbolToStringTag: Symbol.toStringTag, makeError, makeTypeError, FinalizationRegistry, functionCall, registryRegister, registryUnregister, symbolDispose: Symbol.dispose }})) }});",
             vaeljs_std::keepass::JS_FACADE
         ))),
         #[cfg(feature = "vael-ansi")]

@@ -72,7 +72,6 @@ declare module "vael:keepass" {
     | "not-found"
     | "permission"
     | "is-directory"
-    | "symlink"
     | "io";
 
   /**
@@ -120,7 +119,7 @@ declare module "vael:keepass" {
    * Writer preset.
    * @since 0.0.0-alpha.10
    */
-  export type KeePassSavePreset = "recommended" | "compatible" | "preserve";
+  export type KeePassSavePreset = "recommended" | "compatible" | "preserve" | "kdbx3";
 
   /**
    * Writer settings. `preserve` is the default.
@@ -173,7 +172,11 @@ declare module "vael:keepass" {
    * @since 0.0.0-alpha.10
    */
   export interface KeePassLimits {
-    /** Maximum complete input size. */
+    /**
+     * Maximum complete input size, and the maximum saved KDBX output size.
+     * `setAttachment` reserves framing headroom so an accepted pool cannot
+     * exceed this cap only after the KDF runs.
+     */
     maxInputBytes?: number;
     /** Maximum outer-header size. */
     maxHeaderBytes?: number;
@@ -201,7 +204,12 @@ declare module "vael:keepass" {
     maxBinaryBytes?: number;
     /** Maximum binary-pool record count. */
     maxBinaryRecords?: number;
-    /** Maximum groups + entries, including history snapshots. */
+    /**
+     * Maximum groups plus live entries. History snapshots are not counted;
+     * they are bounded by `historyMaxItems` and `historyMaxSize`. Creating or
+     * restoring a node past this cap throws `KeePassError` with
+     * `VAEL_KEEPASS_LIMIT`.
+     */
     maxEntries?: number;
   }
 
@@ -292,14 +300,14 @@ declare module "vael:keepass" {
     path: string;
     /** Title. `"[protected]"` when `meta.protectTitle` is set or the `Title` field is protected. */
     title: string;
-    /** Omitted when `meta.protectUsername` is set. */
-    username?: string;
+    /** `null` when `meta.protectUsername` is set. */
+    username: string | null;
     /** Password length only. Read it with `revealPassword`. */
     password: ProtectedField;
-    /** Omitted when `meta.protectUrl` is set. */
-    url?: string;
-    /** Omitted when `meta.protectNotes` is set. */
-    notes?: string;
+    /** `null` when `meta.protectUrl` is set. */
+    url: string | null;
+    /** `null` when `meta.protectNotes` is set. */
+    notes: string | null;
     /** Tags. */
     tags: string[];
     /** Standard icon id. */
@@ -390,6 +398,11 @@ declare module "vael:keepass" {
     loadedCipher: KeePassCipher | null;
     /** Compression captured at load, or `null` for a created vault. */
     loadedCompression: KeePassCompression | null;
+    /**
+     * Container version captured at open (`"3.1"`, `"4.0"`, or `"4.1"`), or `null` for a vault created here.
+     * `preserve` on a loaded 3.1 vault saves as KDBX 3.1 instead of upgrading.
+     */
+    loadedVersion: "3.1" | "4.0" | "4.1" | null;
   }
 
   /**
@@ -549,7 +562,8 @@ declare module "vael:keepass" {
     /** HMAC algorithm. Default `"SHA1"`. */
     algorithm?: "SHA1" | "SHA256" | "SHA512";
     /** Code width. Default `6`. */
-    digits?: 6 | 8;
+    /** `5` is Steam-only; `6` and `8` are the standard encoder. */
+    digits?: 5 | 6 | 8;
     /** Seconds. Default 30. Zero is rejected. */
     period?: number;
     /** Output encoder. Default `"standard"`. */
@@ -566,7 +580,8 @@ declare module "vael:keepass" {
     /** HMAC algorithm. Default `"SHA1"`. */
     algorithm?: "SHA1" | "SHA256" | "SHA512";
     /** Code width. Default `6`. */
-    digits?: 6 | 8;
+    /** `5` is Steam-only; `6` and `8` are the standard encoder. */
+    digits?: 5 | 6 | 8;
     /** Counter. Not incremented by `hotp`. */
     counter: number;
   }
@@ -630,6 +645,18 @@ declare module "vael:keepass" {
      * ```
      */
     close(): void;
+    /**
+     * Releases the database. Same as `close()`.
+     * @example
+     * ```ts
+     * import { create } from "vael:keepass";
+     * {
+     *   using db = create();
+     *   void db.closed;
+     * }
+     * ```
+     */
+    [Symbol.dispose](): void;
     /**
      * Returns metadata without secrets.
      *
@@ -874,6 +901,11 @@ declare module "vael:keepass" {
     removeField(uuid: KeePassUuid, key: string): void;
     /**
      * Adds or replaces an attachment. `options.protected` defaults to `true`.
+     *
+     * Replacing an existing name does not consume an extra record slot when
+     * compaction or content dedup frees one. History retains the previous
+     * attachment record until that snapshot is trimmed, so the pool can still
+     * grow across edits.
      *
      * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
      * @throws {KeePassError} for an operational failure; see its `code`.
@@ -1204,9 +1236,10 @@ declare module "vael:keepass" {
    * const code = totp({ secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" }, 59);
    * void code;
    * ```
-   * @throws {TypeError} for an unknown option, a zero period, or a Steam
-   * encoder with a digit count other than five.
-   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for a bad secret.
+   * @throws {TypeError} for an unknown option.
+   * @throws {KeePassError} with `VAEL_KEEPASS_INVALID` for a zero period or a
+   * Steam encoder whose digit count is not five, and `VAEL_KEEPASS_MALFORMED`
+   * for a bad secret.
    * @since 0.0.0-alpha.10
    */
   export function totp(params: TotpParams, timestamp?: number): string;
@@ -1237,9 +1270,10 @@ declare module "vael:keepass" {
    * const ok = verifyTotp("287082", params, 59, 1);
    * void ok;
    * ```
-   * @throws {TypeError} when the step count is above 5 or an option is invalid.
-   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for a bad secret, or
-   * `VAEL_KEEPASS_INVALID` when the decoded secret is under 16 bytes (128 bits).
+   * @throws {TypeError} when the step count is above 5 or an option is unknown.
+   * @throws {KeePassError} with `VAEL_KEEPASS_INVALID` for a zero period, a
+   * Steam encoder whose digit count is not five, or a decoded secret under 16
+   * bytes (128 bits), and `VAEL_KEEPASS_MALFORMED` for a bad secret.
    * @since 0.0.0-alpha.10
    */
   export function verifyTotp(code: string, params: TotpParams, timestamp?: number, window?: number): boolean;

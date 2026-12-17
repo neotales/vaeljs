@@ -1,5 +1,12 @@
 /**
- * Symmetric AES-256 encryption, SHA-2 hashes/HMACs, PBKDF2, bcrypt, and Shamir secret sharing.
+ * Symmetric AES-256 encryption, SHA-2 hashes/HMACs, PBKDF2, scrypt, bcrypt, and Shamir secret sharing.
+ *
+ * Automatic backing-store zeroization on GC applies to V8 (`vjs`) Shamir
+ * outputs. Lite (`vjs-lite`) copies Shamir outputs into standard QuickJS
+ * `Uint8Array`s; callers that need the copy cleared immediately should
+ * `.fill(0)` after use. HMAC key material in Rust is wrapped in zeroizing
+ * buffers, and dropping an HMAC state wipes its digest cores when `hmac` and
+ * `sha2` are built with `zeroize`.
  *
  * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`)
  * with both synchronous APIs and worker-pool `*Async` APIs (on `wasm32`,
@@ -25,7 +32,7 @@ declare module "vael:crypto" {
    *
    * @since 0.0.0-alpha.0
    */
-  export type HashAlgorithm = "sha256" | "sha384" | "sha512" | (string & {});
+  export type HashAlgorithm = "sha256" | "sha384" | "sha512";
 
   /** HMAC algorithms. SHA-1 is available only for legacy MAC interoperability. */
   export type HmacAlgorithm = "sha1" | HashAlgorithm;
@@ -35,21 +42,21 @@ declare module "vael:crypto" {
    *
    * @since 0.0.0-alpha.0
    */
-  export type CipherAlgorithm = "aes-256-cbc" | "aes-256-gcm" | (string & {});
+  export type CipherAlgorithm = "aes-256-cbc" | "aes-256-gcm";
 
   /**
    * Supported string input encoding (UTF-8 only, case-insensitive).
    *
    * @since 0.0.0-alpha.0
    */
-  export type InputEncoding = "utf8" | "utf-8" | (string & {});
+  export type InputEncoding = "utf8" | "utf-8";
 
   /**
    * Supported digest output encodings (case-insensitive).
    *
    * @since 0.0.0-alpha.0
    */
-  export type DigestEncoding = "hex" | "base64" | "base64url" | "latin1" | "binary" | (string & {});
+  export type DigestEncoding = "hex" | "base64" | "base64url" | "latin1" | "binary";
 
   /**
    * Options accepted by `createEncryptor` and `createDecryptor` (`aes-256-cbc`
@@ -137,6 +144,7 @@ declare module "vael:crypto" {
     | "VAEL_CRYPTO_RANDOM"
     | "VAEL_CRYPTO_LIMIT"
     | "VAEL_CRYPTO_DETACHED"
+    | "VAEL_CRYPTO_SHARED"
     | "VAEL_CRYPTO_ALGORITHM"
     | "VAEL_CRYPTO_IV"
     | "VAEL_CRYPTO_TAG"
@@ -165,12 +173,13 @@ declare module "vael:crypto" {
    */
   export interface Cipher {
     /**
-     * Accumulate bytes or a UTF-8 string into the cipher (at most 8 MiB per call).
-     * Always returns an empty `Uint8Array`; output is produced by `final()`.
+     * Accumulate bytes or a UTF-8 string into the cipher (at most 8 MiB total per cipher object).
+     * Buffers the chunk. Output is produced by `final()`. The total buffered
+     * input for one cipher object is at most 8 MiB, not 8 MiB per call.
      *
-     * @param data Input bytes or UTF-8 string (max 8 MiB per call).
+     * @param data Input bytes or UTF-8 string (at most 8 MiB total per cipher object).
      * @param encoding Optional string input encoding (`"utf8"` / `"utf-8"` when `data` is a string).
-     * @returns Always an empty `Uint8Array`; finalized bytes are returned by `final()`.
+     * @returns This cipher, so `update` can be chained. Finalized bytes are returned by `final()`.
      * @throws {TypeError} on wrong argument types or supplying an encoding with binary input.
      * @throws {Error} with `code` `"VAEL_CRYPTO_CLOSED"`, `"VAEL_CRYPTO_STATE"`, `"VAEL_CRYPTO_LIMIT"`, or `"VAEL_CRYPTO_DETACHED"`.
      * @example
@@ -187,7 +196,7 @@ declare module "vael:crypto" {
      * ```
      * @since 0.0.0-alpha.0
      */
-    update(data: Uint8Array | string, encoding?: InputEncoding): Uint8Array;
+    update(data: Uint8Array | string, encoding?: InputEncoding): this;
 
     /**
      * Perform the cipher operation over all buffered input and finalize the
@@ -354,7 +363,7 @@ declare module "vael:crypto" {
    */
   export interface Hash {
     /**
-     * Add bytes or a UTF-8 string (max 16 MiB per update).
+     * Add bytes or a UTF-8 string (at most 16 MiB total per hash object).
      *
      * @param data Input bytes or UTF-8 string (max 16 MiB).
      * @param encoding Optional string encoding (`"utf8"` / `"utf-8"` when `data` is a string).
@@ -472,6 +481,145 @@ declare module "vael:crypto" {
    * @since 0.0.0-alpha.0
    */
   export function randomBytes(length: number): Uint8Array;
+
+  /**
+   * Uniform random integer in `[min, max)` from the OS CSPRNG.
+   *
+   * Both bounds must be safe integers (`-(2^53 - 1)` through `2^53 - 1`,
+   * `±9_007_199_254_740_991`) and `min < max`. `max - min` must be at most
+   * `2^48 - 1`. The result is exact as a JavaScript number and is never
+   * rounded onto `max`.
+   *
+   * @throws {TypeError} when a bound is not a number or the arity is wrong.
+   * @throws {RangeError} when a bound is not a safe integer.
+   * @throws {Error} with `code = "VAEL_CRYPTO_LIMIT"` when `max <= min` or the
+   * span exceeds `2^48 - 1`, or `"VAEL_CRYPTO_RANDOM"` when the CSPRNG fails.
+   * @example
+   * ```ts
+   * import { randomInt } from "vael:crypto";
+   * const n = randomInt(0, 10);
+   * void n;
+   * ```
+   */
+  export function randomInt(min: number, max: number): number;
+
+  /**
+   * Constant-time `Uint8Array` equality.
+   *
+   * Both arguments must be non-detached, non-shared `Uint8Array`s of at most
+   * 8 MiB (`8_388_608` bytes). Unequal lengths return `false` without copying
+   * either view. Equal lengths are compared with a full XOR fold.
+   *
+   * @throws {TypeError} when an argument is not a `Uint8Array`.
+   * @throws {Error} with `code = "VAEL_CRYPTO_DETACHED"` for a detached or
+   * out-of-bounds view, `"VAEL_CRYPTO_SHARED"` for a `SharedArrayBuffer` view,
+   * or `"VAEL_CRYPTO_LIMIT"` when either view exceeds 8 MiB.
+   * @example
+   * ```ts
+   * import { timingSafeEqual } from "vael:crypto";
+   * const same = timingSafeEqual(new Uint8Array([1]), new Uint8Array([1]));
+   * void same;
+   * ```
+   */
+  export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean;
+
+  /**
+   * Full-length constant-time HMAC verification. Truncated tags return `false`.
+   *
+   * `algorithm` is `sha1`, `sha256`, `sha384`, or `sha512`. A string key or
+   * data is UTF-8. Shared or detached views fail before the MAC runs.
+   *
+   * @throws {TypeError} when an argument has the wrong type or the arity is not 4.
+   * @throws {Error} with `code = "VAEL_CRYPTO_ALGORITHM"`, `"VAEL_CRYPTO_LIMIT"`,
+   * `"VAEL_CRYPTO_DETACHED"`, or `"VAEL_CRYPTO_SHARED"`.
+   * @example
+   * ```ts
+   * import { hmacVerify } from "vael:crypto";
+   * const ok = hmacVerify("sha256", new Uint8Array(32), "data", new Uint8Array(32));
+   * void ok;
+   * ```
+   */
+  export function hmacVerify(
+    algorithm: "sha1" | "sha256" | "sha384" | "sha512",
+    key: Uint8Array | string,
+    data: Uint8Array | string,
+    tag: Uint8Array,
+  ): boolean;
+
+  /**
+   * Asynchronous {@link hmacVerify} on the crypto blocking pool.
+   *
+   * The boolean result is decoded without reading `Uint8Array.prototype`.
+   * Rejects with the same codes as {@link hmacVerify}, plus
+   * `"VAEL_CRYPTO_BUSY"` and `"VAEL_CRYPTO_NO_EXECUTOR"`.
+   * @example
+   * ```ts
+   * import { hmacVerifyAsync } from "vael:crypto";
+   * const ok = await hmacVerifyAsync("sha256", new Uint8Array(32), "data", new Uint8Array(32));
+   * void ok;
+   * ```
+   */
+  export function hmacVerifyAsync(
+    algorithm: "sha1" | "sha256" | "sha384" | "sha512",
+    key: Uint8Array | string,
+    data: Uint8Array | string,
+    tag: Uint8Array,
+  ): Promise<boolean>;
+
+  /**
+   * RFC 7914 scrypt.
+   *
+   * `N` is `2^logN`. Defaults are `N = 16384` (`logN = 14`), `r = 8`, `p = 1`,
+   * and `maxmem = 32 MiB`. `logN` is `1..=30`. `N`, when set, wins over `logN`
+   * and must be a power of two from 2 through `2^30`. `maxmem` is `1` through
+   * 64 MiB (`67_108_864`). The module cap is below the library's 128 MiB ceiling
+   * so one `scryptAsync` call — scratch `128 * N * r * (p + 1)` plus password,
+   * salt, and `keyLen`, each at most 1 MiB — fits the shared 80 MiB pending
+   * budget. Password, salt, and derived-key copies are zeroized on drop. The
+   * pinned `scrypt` 0.12.0 crate does not wipe its internal ROMix scratch.
+   *
+   * Options must be a plain data object. Proxies, arrays, accessors, symbol
+   * keys, and unknown keys are rejected without running getters.
+   *
+   * @throws {TypeError} for a bad argument or options object.
+   * @throws {RangeError} for an invalid `N`, `logN`, `r`, `p`, or `keyLen`.
+   * @throws {Error} with `code = "VAEL_CRYPTO_LIMIT"` when an input, `keyLen`,
+   * `maxmem`, or the scratch formula exceeds its cap, `"VAEL_CRYPTO_SHARED"`,
+   * `"VAEL_CRYPTO_DETACHED"`, or `"VAEL_CRYPTO_INTERNAL"`.
+   * @example
+   * ```ts
+   * import { scrypt } from "vael:crypto";
+   * const key = scrypt("password", "salt", 32);
+   * void key;
+   * ```
+   */
+  export function scrypt(
+    password: Uint8Array | string,
+    salt: Uint8Array | string,
+    keyLen: number,
+    options?: { N?: number; logN?: number; r?: number; p?: number; maxmem?: number },
+  ): Uint8Array;
+
+  /**
+   * Asynchronous {@link scrypt} on the crypto blocking pool.
+   *
+   * Charges password + salt + `keyLen` + scratch (`128 * N * r * (p + 1)`,
+   * capped by `maxmem` ≤ 64 MiB) against the shared 80 MiB pending budget.
+   * A single maximum-valid call fits. A second concurrent call that would
+   * exceed that budget rejects with `"VAEL_CRYPTO_BUSY"`.
+   * @example
+   * ```ts
+   * import { scryptAsync } from "vael:crypto";
+   * const key = await scryptAsync("password", "salt", 32);
+   * void key;
+   * ```
+   */
+  export function scryptAsync(
+    password: Uint8Array | string,
+    salt: Uint8Array | string,
+    keyLen: number,
+    options?: { N?: number; logN?: number; r?: number; p?: number; maxmem?: number },
+  ): Promise<Uint8Array>;
 
   /**
    * Synchronously encrypt `plaintext` (max 8 MiB) into a versioned NEO1

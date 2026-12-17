@@ -35,6 +35,12 @@ declare module "vael:age" {
   /**
    * Options accepted by {@link generateIdentity}.
    *
+   * The runtime accepts a plain object with enumerable string data properties
+   * only: no getters, setters, symbol keys, or unknown keys, and either
+   * `Object.prototype` or a null prototype. Class instances and objects created
+   * with a custom prototype are rejected. `algorithm` must be the lowercase
+   * string `"mlkem768x25519"` or `"x25519"`.
+   *
    * @since 0.0.0-alpha.10
    */
   export interface AgeGenerateIdentityOptions {
@@ -145,10 +151,14 @@ declare module "vael:age" {
    * module stores no keys, does not derive or rotate them for the caller, and
    * does not promise zeroization.
    *
-   * @param options Optional key-generation options (`{ algorithm?: "mlkem768x25519" | "x25519" }`).
+   * This function is synchronous and runs on the calling thread. Large follow-on
+   * `encrypt`/`decrypt` payloads (near the 8 MiB cap) should be offloaded to a
+   * `Worker` (`node:worker_threads`).
+   *
+   * @param options Optional plain-object key-generation options (`{ algorithm?: "mlkem768x25519" | "x25519" }`). Enumerable string data properties only; no getters, symbols, or unknown keys.
    * @returns A `{ identity, recipient }` pair.
-   * @throws {TypeError} when `options` or `options.algorithm` is invalid or extra arguments are supplied.
-   * @throws {Error} with `code = "VAEL_AGE_RANDOM"` when the OS CSPRNG fails.
+   * @throws {TypeError} when `options` is not a plain object, has getters/symbols/unknown keys, or `algorithm` is not `"mlkem768x25519"` or `"x25519"`.
+   * @throws {Error} with `code = "VAEL_AGE_RANDOM"` when the OS CSPRNG fails, or `"VAEL_AGE_INTERNAL"` when identity generation fails for another reason (including `"allocation failed"`).
    * @example
    * ```ts
    * import { generateIdentity } from "vael:age";
@@ -169,7 +179,10 @@ declare module "vael:age" {
    * `AGE-SECRET-KEY-PQ-1...` or `AGE-SECRET-KEY-1...` identity.
    *
    * Leading and trailing whitespace is trimmed; input is bounded to 4096 bytes.
-   * Other age identity types fail with `VAEL_AGE_UNSUPPORTED`.
+   * Recognized unsupported key formats — SSH/PEM text beginning with
+   * `-----BEGIN `, and `AGE-SECRET-KEY-` HRPs other than `AGE-SECRET-KEY-` and
+   * `AGE-SECRET-KEY-PQ-` — fail with `VAEL_AGE_UNSUPPORTED`. Unrecognized text
+   * fails with `VAEL_AGE_IDENTITY`.
    *
    * @param identity Bech32 `mlkem768x25519` or `X25519` identity string (max 4096 bytes).
    * @returns The corresponding `age1pq1...` or `age1...` Bech32 public recipient string.
@@ -192,10 +205,18 @@ declare module "vael:age" {
    *
    * Limits: `plaintext` is at most 8 MiB (`8_388_608` bytes), ciphertext at
    * most 9 MiB (`9_437_184` bytes), and recipient text at most 4096 bytes.
-   * ASCII armor, passphrases, tagged recipients, and SSH keys are not supported.
+   * ASCII armor, passphrases, and tagged recipients are not supported. Other
+   * `age1*` HRPs (separator is the last `1`) and OpenSSH recipient lines
+   * (`ssh-ed25519 `, `ssh-rsa `, `ecdsa-sha2-`) fail with `VAEL_AGE_UNSUPPORTED`
+   * rather than `VAEL_AGE_RECIPIENT`.
    *
    * A recipient whose X25519 public key is a low-order point cannot produce a
-   * usable shared secret and is rejected with `VAEL_AGE_RECIPIENT`.
+   * usable shared secret and is rejected with `VAEL_AGE_RECIPIENT`. That check
+   * covers both classical `age1...` recipients and the trailing X25519 share of
+   * an `age1pq1...` hybrid recipient.
+   *
+   * Synchronous. A payload near the 8 MiB cap blocks the calling thread; offload
+   * it to a `Worker` (`node:worker_threads`).
    *
    * Security: the backend draws the file key and payload nonce from the
    * operating system CSPRNG and throws `VAEL_AGE_RANDOM` on failure with no
@@ -232,13 +253,26 @@ declare module "vael:age" {
    * The recovered plaintext is a `Uint8Array` in the V8 heap and cannot be
    * zeroized in place; the module does not store keys or promise zeroization.
    *
+   * Hybrid low-order pre-screen is fail-closed for the whole file: if any
+   * `mlkem768x25519` stanza carries a low-order X25519 share, decryption returns
+   * `VAEL_AGE_FORMAT` before stanza selection. A second, otherwise valid stanza
+   * in the same header does not bypass that rejection.
+   *
+   * Synchronous. A payload near the 8 MiB cap blocks the calling thread; offload
+   * it to a `Worker` (`node:worker_threads`).
+   *
    * @param identity Bech32 `AGE-SECRET-KEY-PQ-1...` or `AGE-SECRET-KEY-1...` identity string.
    * @param ciphertext Attached `Uint8Array` containing a binary age v1 file.
    * @returns Authenticated plaintext bytes.
    * @throws {TypeError} when an argument has the wrong type or arity is wrong.
    * @throws {Error} with `code` `"VAEL_AGE_AUTH"`, `"VAEL_AGE_FORMAT"`,
-   * `"VAEL_AGE_IDENTITY"`, `"VAEL_AGE_IDENTITY_MISMATCH"`, `"VAEL_AGE_UNSUPPORTED"`,
-   * `"VAEL_AGE_LIMIT"`, `"VAEL_AGE_DETACHED"`, or `"VAEL_AGE_INTERNAL"`.
+   * `"VAEL_AGE_IDENTITY"`, `"VAEL_AGE_IDENTITY_MISMATCH"`, `"VAEL_AGE_LIMIT"`,
+   * `"VAEL_AGE_DETACHED"`, `"VAEL_AGE_UNSUPPORTED"`, or `"VAEL_AGE_INTERNAL"`.
+   * `VAEL_AGE_UNSUPPORTED` is thrown when `identity` is a recognized identity
+   * format this module will not use (for example an SSH/PEM private key, or a
+   * Bech32 identity whose HRP starts with `AGE-SECRET-KEY-` but neither the X25519 nor
+   * the hybrid HRP). Unsupported encrypted file shapes are `VAEL_AGE_FORMAT`,
+   * not `VAEL_AGE_UNSUPPORTED`.
    * @example
    * ```ts
    * import { decrypt, encrypt, generateIdentity } from "vael:age";

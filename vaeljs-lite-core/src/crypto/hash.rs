@@ -18,10 +18,9 @@ use vaeljs_std::crypto::hash::{
 use super::{
     CryptoAsyncOutcome, busy_error, bytes_to_uint8_array, catch_to_rejected_promise, define_method,
     detached_error, limit_error, read_ascii_or_utf8_string, read_uint8_bytes, read_utf8_bytes,
-    reserve_async_budget, spawn_crypto_async, throw_crypto_error, utf8_len_with_replacement,
-    with_string_utf16,
+    reserve_async_budget, shared_buffer_error, spawn_crypto_async, throw_crypto_error,
 };
-use crate::native::{freeze_native, with_uint8_array_bytes_ex};
+use crate::native::{freeze_native, js_string_utf16_len, with_uint8_array_bytes_ex};
 
 #[derive(Clone, Copy)]
 struct HashHandle {
@@ -117,6 +116,15 @@ fn parse_algorithm<'js, A>(
 }
 
 fn parse_hmac_algorithm<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<HmacAlgorithm> {
+    // UTF-16 length is a lower bound and does not copy. Reject before
+    // `JS_ToCStringLenUTF16` / `to_string()` materializes a huge algorithm name.
+    if value.is_string() && js_string_utf16_len(ctx, value).is_some_and(|len| len > 16) {
+        return Err(throw_crypto_error(
+            ctx,
+            "VAEL_CRYPTO_ALGORITHM",
+            "unsupported hash algorithm",
+        ));
+    }
     parse_algorithm(
         ctx,
         value,
@@ -404,8 +412,13 @@ fn build_hash_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> {
     define_method(&cls, "update", update_fn, 2)?;
     define_method(&cls, "digest", digest_fn, 1)?;
     define_method(&cls, "close", close_fn, 0)?;
-    define_method(&cls, "dispose", dispose_fn, 0)?;
+    define_method(&cls, "dispose", dispose_fn.clone(), 0)?;
+    if let Ok(dispose_sym) = crate::vael::symbol_dispose(ctx) {
+        let atom = rquickjs::Atom::from_value(ctx.clone(), &dispose_sym)?;
+        cls.prop(atom, Property::from(dispose_fn))?;
+    }
     freeze_native(ctx, &cls)?;
+    super::register_slot_gc(ctx, super::GcSlotKind::Hash, &cls, id)?;
     slot_guard.id = None;
     Ok((*cls).clone())
 }
@@ -421,25 +434,37 @@ fn close_hash_handle(ctx: &Ctx<'_>, handle: &Cell<HashHandle>) -> Result<()> {
         .userdata::<crate::vael::VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
     state.digest_table.borrow_mut().close(cur.id);
+    drop(state);
+    super::unregister_slot_gc(ctx, super::GcSlotKind::Hash, cur.id);
     Ok(())
 }
 
 fn measure_hash_input_len<'js>(ctx: &Ctx<'js>, value: &Value<'js>, limit: usize) -> Result<usize> {
     if value.is_string() {
-        with_string_utf16(ctx, value, "expected a Uint8Array or a string", |units| {
-            let len = utf8_len_with_replacement(units);
-            if len > limit {
-                return Err(limit_error(ctx, "input exceeds the hash size limit"));
-            }
-            Ok(len)
-        })
+        // UTF-16 length is a lower bound on the UTF-8 size and does not copy
+        // the string. Reject before `JS_ToCStringLenUTF16` extracts it.
+        let Some(utf16_len) = js_string_utf16_len(ctx, value) else {
+            return Err(Exception::throw_type(
+                ctx,
+                "expected a Uint8Array or a string",
+            ));
+        };
+        if utf16_len > limit {
+            return Err(limit_error(ctx, "input exceeds the hash size limit"));
+        }
+        // Worst-case UTF-8 expansion is 3 bytes per UTF-16 code unit. Charge
+        // that, capped at the documented limit, so admission covers the copy.
+        Ok(utf16_len.saturating_mul(3).min(limit))
     } else {
         with_uint8_array_bytes_ex(
             ctx,
             value,
             "expected a Uint8Array or a string",
             detached_error,
-            |slice, _| {
+            |slice, is_shared| {
+                if is_shared {
+                    return Err(shared_buffer_error(ctx));
+                }
                 if slice.len() > limit {
                     return Err(limit_error(ctx, "input exceeds the hash size limit"));
                 }
@@ -455,6 +480,15 @@ fn read_hash_input_zeroizing<'js>(
     limit: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
     if value.is_string() {
+        let Some(utf16_len) = js_string_utf16_len(ctx, value) else {
+            return Err(Exception::throw_type(
+                ctx,
+                "expected a Uint8Array or a string",
+            ));
+        };
+        if utf16_len > limit {
+            return Err(limit_error(ctx, "input exceeds the hash size limit"));
+        }
         read_utf8_bytes(
             ctx,
             value,
@@ -546,7 +580,7 @@ pub(super) fn hmac_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<V
         if args.0.len() < 3 || args.0.len() > 4 {
             return Err(Exception::throw_type(
                 ctx,
-                "hmacAsync takes three or four arguments",
+                "hmacAsync takes three or four arguments", // hmac-verify-anchor
             ));
         }
         let encoding = parse_output_encoding(ctx, args.0.get(3))?;
@@ -586,6 +620,91 @@ pub(super) fn hmac_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<V
                         message: err.message().to_owned(),
                     })
                 }
+            },
+        )
+    })
+}
+
+pub(super) fn hmac_verify<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
+    if args.0.len() != 4 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "hmacVerify takes exactly four arguments",
+        ));
+    }
+    let algorithm = parse_hmac_algorithm(&ctx, &args.0[0])?;
+    if args.0[1].is_string() {
+        measure_hash_input_len(&ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
+    }
+    if args.0[2].is_string() {
+        measure_hash_input_len(&ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+    }
+    // Tags are raw bytes. Reject a string before any extraction or decode.
+    if args.0[3].is_string() {
+        return Err(Exception::throw_type(&ctx, "hmac tag must be a Uint8Array"));
+    }
+    let key = read_hash_input_zeroizing(&ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
+    let data = read_hash_input_zeroizing(&ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+    let tag = read_hash_input_zeroizing(&ctx, &args.0[3], 128)?;
+    let mut state = DigestAlgorithm::Hmac(algorithm)
+        .start(&key)
+        .map_err(|err| throw_hash_error(&ctx, err))?;
+    state
+        .update(&data)
+        .map_err(|err| throw_hash_error(&ctx, err))?;
+    let vaeljs_std::crypto::hash::DigestState::Hmac(mac) = state else {
+        return Err(throw_hash_error(
+            &ctx,
+            HashError::new(HashErrorCode::Internal),
+        ));
+    };
+    Ok(mac.verify(&tag))
+}
+
+pub(super) fn hmac_verify_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        if args.0.len() != 4 {
+            return Err(Exception::throw_type(
+                ctx,
+                "hmacVerifyAsync takes exactly four arguments",
+            ));
+        }
+        let algorithm = parse_hmac_algorithm(ctx, &args.0[0])?;
+        if args.0[3].is_string() {
+            return Err(Exception::throw_type(ctx, "hmac tag must be a Uint8Array"));
+        }
+        let key_len = measure_hash_input_len(ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
+        let data_len = measure_hash_input_len(ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+        let tag_len = measure_hash_input_len(ctx, &args.0[3], 128)?;
+        let pending = key_len
+            .checked_add(data_len)
+            .and_then(|n| n.checked_add(tag_len))
+            .ok_or_else(|| busy_error(ctx, "too much asynchronous hash work is pending"))?;
+        let reservation =
+            reserve_async_budget(ctx, pending, "too much asynchronous hash work is pending")?;
+        let key = read_hash_input_zeroizing(ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
+        let data = read_hash_input_zeroizing(ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+        let tag = read_hash_input_zeroizing(ctx, &args.0[3], 128)?;
+        spawn_crypto_async(
+            ctx,
+            reservation,
+            move || -> std::result::Result<bool, HashError> {
+                let mut state = DigestAlgorithm::Hmac(algorithm).start(&key)?;
+                state.update(&data)?;
+                let vaeljs_std::crypto::hash::DigestState::Hmac(mac) = state else {
+                    return Err(HashError::new(HashErrorCode::Internal));
+                };
+                Ok(mac.verify(&tag))
+            },
+            move |ctx, res| match res {
+                Ok(value) => Ok(CryptoAsyncOutcome::Resolve(Value::new_bool(
+                    ctx.clone(),
+                    value,
+                ))),
+                Err(err) => Ok(CryptoAsyncOutcome::RejectCoded {
+                    code: err.code().as_str(),
+                    message: err.message().to_owned(),
+                }),
             },
         )
     })

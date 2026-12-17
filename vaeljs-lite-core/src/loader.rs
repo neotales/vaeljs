@@ -324,7 +324,7 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::os::PROC_SPECIFIER {
         return Some(crate::os::PROC_SPECIFIER);
     }
-    #[cfg(feature = "vael-ssh")]
+    #[cfg(all(feature = "vael-ssh", not(target_arch = "wasm32")))]
     if name == vaeljs_std::ssh::SPECIFIER {
         return Some(vaeljs_std::ssh::SPECIFIER);
     }
@@ -2543,7 +2543,7 @@ impl Loader for FileLoader {
         if name == crate::os::PROC_SPECIFIER {
             return Module::declare_def::<crate::os::OsProcModule, _>(ctx.clone(), name);
         }
-        #[cfg(feature = "vael-ssh")]
+        #[cfg(all(feature = "vael-ssh", not(target_arch = "wasm32")))]
         if name == vaeljs_std::ssh::SPECIFIER {
             return Module::declare_def::<crate::ssh::SshModule, _>(ctx.clone(), name);
         }

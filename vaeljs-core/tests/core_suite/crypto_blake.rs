@@ -177,25 +177,37 @@ expectTypeError(() => blake3("a", new Proxy({}, {})), "proxy option");
 expectTypeError(() => blake3("a", { get outputLength() { return 32; } }), "getter option");
 expectTypeError(() => blake2b("a", { key: "string-key" }), "blake2b string key");
 
-// Buffer safety: SharedArrayBuffer, ResizableArrayBuffer -> TypeError; detached -> VAEL_CRYPTO_DETACHED
+// Buffer safety: SharedArrayBuffer -> TypeError; non-shared resizable buffers
+// are snapshotted and accepted; detached -> VAEL_CRYPTO_DETACHED
 const shared = new SharedArrayBuffer(32);
 const sharedView = new Uint8Array(shared);
 const resizable = new ArrayBuffer(32, { maxByteLength: 64 });
 const resView = new Uint8Array(resizable);
+const plain = new Uint8Array(32);
+function sameBytes(left, right) {
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) if (left[i] !== right[i]) return false;
+    return true;
+}
+if (!sameBytes(blake3(resView), blake3(plain))) throw new Error("blake3 resizable");
+if (!sameBytes(blake3Keyed(resView, "a"), blake3Keyed(plain, "a"))) throw new Error("blake3Keyed key resizable");
+if (!sameBytes(blake3Keyed(key32, resView), blake3Keyed(key32, plain))) throw new Error("blake3Keyed data resizable");
+if (!sameBytes(blake3DeriveKey("ctx", resView), blake3DeriveKey("ctx", plain))) throw new Error("blake3DeriveKey resizable");
+if (!sameBytes(blake2b(resView), blake2b(plain))) throw new Error("blake2b resizable");
+if (!sameBytes(blake2b("a", { key: resView }), blake2b("a", { key: plain }))) throw new Error("blake2b key resizable");
+if (!sameBytes(blake2s(resView), blake2s(plain))) throw new Error("blake2s resizable");
+if (!sameBytes(blake2s("a", { key: resView }), blake2s("a", { key: plain }))) throw new Error("blake2s key resizable");
+expectTypeError(() => blake3(sharedView), "blake3 shared");
+expectTypeError(() => blake3Keyed(sharedView, "a"), "blake3Keyed key shared");
+expectTypeError(() => blake3Keyed(key32, sharedView), "blake3Keyed data shared");
+expectTypeError(() => blake3DeriveKey("ctx", sharedView), "blake3DeriveKey shared");
+expectTypeError(() => blake2b(sharedView), "blake2b shared");
+expectTypeError(() => blake2b("a", { key: sharedView }), "blake2b key shared");
+expectTypeError(() => blake2s(sharedView), "blake2s shared");
+expectTypeError(() => blake2s("a", { key: sharedView }), "blake2s key shared");
 const det = new ArrayBuffer(32);
 const detView = new Uint8Array(det);
 det.transfer();
-
-for (const view of [sharedView, resView]) {
-    expectTypeError(() => blake3(view), "blake3 shared/resizable");
-    expectTypeError(() => blake3Keyed(view, "a"), "blake3Keyed key shared/resizable");
-    expectTypeError(() => blake3Keyed(key32, view), "blake3Keyed data shared/resizable");
-    expectTypeError(() => blake3DeriveKey("ctx", view), "blake3DeriveKey shared/resizable");
-    expectTypeError(() => blake2b(view), "blake2b shared/resizable");
-    expectTypeError(() => blake2b("a", { key: view }), "blake2b key shared/resizable");
-    expectTypeError(() => blake2s(view), "blake2s shared/resizable");
-    expectTypeError(() => blake2s("a", { key: view }), "blake2s key shared/resizable");
-}
 
 expectCode(() => blake3(detView), "VAEL_CRYPTO_DETACHED", "blake3 detached");
 expectCode(() => blake3Keyed(detView, "a"), "VAEL_CRYPTO_DETACHED", "blake3Keyed key detached");

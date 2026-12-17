@@ -186,10 +186,16 @@ impl io::Write for DeadlineTcpStream {
     }
 }
 
+pub(crate) type SshSessions = ClientSessions<ClientTransport<DeadlineTcpStream>>;
+
 pub(crate) struct ActiveConnection {
-    pub(crate) sessions: ClientSessions<ClientTransport<DeadlineTcpStream>>,
+    pub(crate) sessions: Arc<Mutex<SshSessions>>,
     pub(crate) deadline: Arc<Mutex<Option<Instant>>>,
     pub(crate) shutdown_handle: ShutdownHandle,
+    /// Lazily opened SFTP subsystem client reused across consecutive SFTP calls.
+    pub(crate) cached_sftp: Option<sftp::CachedSftp>,
+    /// Number of times the SFTP subsystem channel was opened. Test-visible.
+    pub(crate) sftp_channel_opens: u32,
 }
 
 impl Drop for ActiveConnection {
@@ -238,6 +244,19 @@ impl ShutdownHandle {
     }
 }
 
+/// Which queued operation's timeout becomes the absolute deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueuedOp {
+    /// `exec` / `execSync`. Deadline is `enqueued + execTimeoutMs`.
+    Exec,
+    /// SFTP metadata (`stat`, `readDir`, `mkdir`, `remove`, `rmdir`).
+    /// Deadline is `enqueued + sftpTimeoutMs`.
+    SftpMetadata,
+    /// SFTP transfer (`upload`, `download`, in-memory read/write).
+    /// Deadline is `enqueued + MAX_SFTP_TIMEOUT_MS`.
+    SftpTransfer,
+}
+
 /// One authenticated SSH connection and its abortive shutdown socket handle.
 ///
 /// The transport wraps the live socket in `DeadlineTcpStream` to enforce
@@ -256,9 +275,70 @@ pub struct Connection {
     shutdown_handle: ShutdownHandle,
     exec_timeout: Duration,
     sftp_timeout: Duration,
+    /// Absolute deadline captured before the worker queue, if the binding set one.
+    operation_deadline: Option<Instant>,
+    /// Instant captured on the calling thread before a worker queue.
+    enqueued_at: Option<Instant>,
 }
 
 impl Connection {
+    /// Records when the caller queued this operation, before worker wait.
+    ///
+    /// `exec` and SFTP then measure their timeout from this instant so queue
+    /// wait counts against `execTimeoutMs` or `sftpTimeoutMs`.
+    pub fn note_enqueued(&mut self, at: Instant) {
+        self.enqueued_at = Some(at);
+    }
+
+    /// Sets an absolute deadline for the next `exec` or SFTP call.
+    ///
+    /// The deadline is consumed by that call. Bindings capture it on the
+    /// JavaScript thread before submitting work.
+    pub fn set_operation_deadline(&mut self, deadline: Instant) {
+        self.operation_deadline = Some(deadline);
+    }
+
+    fn take_exec_deadline(&mut self) -> Instant {
+        if let Some(deadline) = self.operation_deadline.take() {
+            self.enqueued_at = None;
+            return deadline;
+        }
+        let start = self.enqueued_at.take().unwrap_or_else(Instant::now);
+        start + self.exec_timeout
+    }
+
+    fn sftp_budget(&mut self, transfer: bool) -> sftp::SftpBudget {
+        let enqueued = self.enqueued_at.take().unwrap_or_else(Instant::now);
+        let caller = self.operation_deadline.take();
+        let computed = if transfer {
+            enqueued + Duration::from_millis(MAX_SFTP_TIMEOUT_MS)
+        } else {
+            enqueued + self.sftp_timeout
+        };
+        let hard_deadline = caller
+            .map(|deadline| deadline.min(computed))
+            .unwrap_or(computed);
+        sftp::SftpBudget {
+            inactivity: self.sftp_timeout,
+            hard_deadline,
+        }
+    }
+
+    /// Absolute deadline for work queued at `enqueued`.
+    ///
+    /// Bindings race the worker join against this instant and abort the socket
+    /// if it elapses. Metadata SFTP uses `sftpTimeoutMs` from enqueue.
+    /// Streaming transfers use [`MAX_SFTP_TIMEOUT_MS`] from enqueue so a trickle
+    /// peer cannot outlive the documented ceiling. `exec` uses `execTimeoutMs`.
+    #[must_use]
+    pub fn deadline_from(&self, enqueued: Instant, kind: QueuedOp) -> Instant {
+        match kind {
+            QueuedOp::Exec => enqueued + self.exec_timeout,
+            QueuedOp::SftpMetadata => enqueued + self.sftp_timeout,
+            QueuedOp::SftpTransfer => enqueued + Duration::from_millis(MAX_SFTP_TIMEOUT_MS),
+        }
+    }
+
     /// Runs one command synchronously and closes its session channel before
     /// returning.
     ///
@@ -267,10 +347,10 @@ impl Connection {
     ///
     /// * Returns [`crate::ssh::SshErrorCode::Closed`] if the connection is already
     ///   closed.
-    /// * Returns [`crate::ssh::SshErrorCode::Limit`] before sending anything if
+    /// * Returns [`crate::ssh::SshErrorCode::Limit`] before opening a channel if
     ///   `command` exceeds [`MAX_COMMAND_BYTES`], leaving the connection open.
-    /// * Any failure after the session is engaged drops the underlying
-    ///   transport and socket immediately (`self.is_closed() == true`).
+    /// * Output overflow and every other error after the session channel is
+    ///   opened drop the socket (`self.is_closed() == true`).
     pub fn exec(&mut self, command: &[u8]) -> Result<ExecOutput, SshError> {
         let Some(mut active) = self.active.take() else {
             return Err(SshError::Closed);
@@ -279,20 +359,33 @@ impl Connection {
             self.active = Some(active);
             return Err(SshError::default_limit());
         }
-        match run_exec(
-            &mut active.sessions,
-            &active.deadline,
-            self.exec_timeout,
-            command,
-        ) {
+        if let Err(err) = sftp::clear_cached_sftp(&mut active) {
+            drop(active);
+            self.shutdown_handle.shutdown();
+            return Err(err);
+        }
+        let deadline = self.take_exec_deadline();
+        if let Err(err) = set_deadline(&active.deadline, deadline) {
+            // The exec channel is not open yet. A missed deadline is not a
+            // dirty transport.
+            self.active = Some(active);
+            return Err(err);
+        }
+        let result = {
+            let mut sessions = active
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            run_exec(&mut sessions, &active.deadline, deadline, command)
+        };
+        match result {
             Ok(output) => {
                 self.active = Some(active);
                 Ok(output)
             }
             Err(error) => {
-                // `active` drops here and shuts down the shared ShutdownHandle
-                // TcpStream immediately so partially read packets cannot corrupt
-                // a later command and the peer sees EOF.
+                // The channel is engaged. Drop the transport immediately so a
+                // partial packet cannot be attributed to a later command.
                 drop(active);
                 self.shutdown_handle.shutdown();
                 Err(error)
@@ -313,7 +406,8 @@ impl Connection {
     /// ([`crate::ssh::SshErrorCode::Sftp`]) leave the connection open if
     /// cleanup succeeds. Fatal transport, timeout, or channel errors abort it.
     pub fn sftp_stat(&mut self, remote_path: &str) -> Result<SftpStat, SshError> {
-        let res = sftp::stat(&mut self.active, self.sftp_timeout, remote_path);
+        let budget = self.sftp_budget(false);
+        let res = sftp::stat(&mut self.active, budget, remote_path);
         self.finish_sftp(res)
     }
 
@@ -328,30 +422,29 @@ impl Connection {
         remote_path: &str,
         max_entries: Option<usize>,
     ) -> Result<Vec<SftpDirEntry>, SshError> {
-        let res = sftp::read_dir(
-            &mut self.active,
-            self.sftp_timeout,
-            remote_path,
-            max_entries,
-        );
+        let budget = self.sftp_budget(false);
+        let res = sftp::read_dir(&mut self.active, budget, remote_path, max_entries);
         self.finish_sftp(res)
     }
 
     /// Creates a remote directory at `remote_path` with optional POSIX permissions.
     pub fn sftp_mkdir(&mut self, remote_path: &str, mode: Option<u32>) -> Result<(), SshError> {
-        let res = sftp::mkdir(&mut self.active, self.sftp_timeout, remote_path, mode);
+        let budget = self.sftp_budget(false);
+        let res = sftp::mkdir(&mut self.active, budget, remote_path, mode);
         self.finish_sftp(res)
     }
 
     /// Removes a remote file or symbolic link at `remote_path`.
     pub fn sftp_remove(&mut self, remote_path: &str) -> Result<(), SshError> {
-        let res = sftp::remove(&mut self.active, self.sftp_timeout, remote_path);
+        let budget = self.sftp_budget(false);
+        let res = sftp::remove(&mut self.active, budget, remote_path);
         self.finish_sftp(res)
     }
 
     /// Removes an empty remote directory at `remote_path`.
     pub fn sftp_rmdir(&mut self, remote_path: &str) -> Result<(), SshError> {
-        let res = sftp::rmdir(&mut self.active, self.sftp_timeout, remote_path);
+        let budget = self.sftp_budget(false);
+        let res = sftp::rmdir(&mut self.active, budget, remote_path);
         self.finish_sftp(res)
     }
 
@@ -366,13 +459,8 @@ impl Connection {
         remote_path: &str,
         options: &SftpTransferOptions,
     ) -> Result<SftpTransferResult, SshError> {
-        let res = sftp::upload(
-            &mut self.active,
-            self.sftp_timeout,
-            local_path,
-            remote_path,
-            options,
-        );
+        let budget = self.sftp_budget(true);
+        let res = sftp::upload(&mut self.active, budget, local_path, remote_path, options);
         self.finish_sftp(res)
     }
 
@@ -388,13 +476,8 @@ impl Connection {
         local_path: &Path,
         options: &SftpTransferOptions,
     ) -> Result<SftpTransferResult, SshError> {
-        let res = sftp::download(
-            &mut self.active,
-            self.sftp_timeout,
-            remote_path,
-            local_path,
-            options,
-        );
+        let budget = self.sftp_budget(true);
+        let res = sftp::download(&mut self.active, budget, remote_path, local_path, options);
         self.finish_sftp(res)
     }
 
@@ -405,17 +488,41 @@ impl Connection {
         self.active.is_none()
     }
 
+    /// How many times this connection opened the SFTP subsystem channel.
+    #[must_use]
+    pub fn sftp_channel_opens(&self) -> u32 {
+        self.active
+            .as_ref()
+            .map(|active| active.sftp_channel_opens)
+            .unwrap_or(0)
+    }
+
     /// Reads a remote file into memory without creating a local file.
     /// `max_bytes` must be in `1..=MAX_TRANSFER_BYTES`. Success requires
     /// explicit EOF and an acknowledged close of the remote file handle.
-    pub fn sftp_read_file(&mut self, path: &str, max_bytes: u64) -> Result<Vec<u8>, SshError> {
-        let result = sftp::read_file(&mut self.active, self.sftp_timeout, path, max_bytes);
+    pub fn sftp_read_file(
+        &mut self,
+        path: &str,
+        max_bytes: u64,
+        follow_symlinks: bool,
+    ) -> Result<Vec<u8>, SshError> {
+        let budget = self.sftp_budget(true);
+        let result = sftp::read_file(&mut self.active, budget, path, max_bytes, follow_symlinks);
         self.finish_sftp(result)
     }
 
     /// Like `sftp_read_file`, but rejects invalid UTF-8 without closing the connection.
-    pub fn sftp_read_text_file(&mut self, path: &str, max_bytes: u64) -> Result<String, SshError> {
-        String::from_utf8(self.sftp_read_file(path, max_bytes)?).map_err(|_| SshError::InvalidUtf8)
+    ///
+    /// `follow_symlinks` defaults to `false` at the JavaScript boundary, matching
+    /// `download`. SFTP v3 has no `O_NOFOLLOW`; `false` is an advisory `lstat`.
+    pub fn sftp_read_text_file(
+        &mut self,
+        path: &str,
+        max_bytes: u64,
+        follow_symlinks: bool,
+    ) -> Result<String, SshError> {
+        String::from_utf8(self.sftp_read_file(path, max_bytes, follow_symlinks)?)
+            .map_err(|_| SshError::InvalidUtf8)
     }
 
     /// Writes bytes directly to a remote file. A failure after opening may
@@ -426,7 +533,8 @@ impl Connection {
         bytes: &[u8],
         options: &super::SftpWriteOptions,
     ) -> Result<(), SshError> {
-        let result = sftp::write_file(&mut self.active, self.sftp_timeout, path, bytes, options);
+        let budget = self.sftp_budget(true);
+        let result = sftp::write_file(&mut self.active, budget, path, bytes, options);
         self.finish_sftp(result)
     }
 
@@ -521,8 +629,9 @@ impl SshState {
     ///   [`crate::ssh::SshErrorCode::Limit`] before borrowing the connection,
     ///   leaving open connections usable.
     /// * Returns [`crate::ssh::SshErrorCode::Closed`] if `id` is not open.
-    /// * Any failure from [`Connection::exec`] removes and drops connection
-    ///   `id` before returning the error.
+    /// * Any failure from [`Connection::exec`] that closes the socket removes
+    ///   connection `id`. Pre-flight command-length [`crate::ssh::SshErrorCode::Limit`]
+    ///   does not.
     pub fn exec(&mut self, id: u32, command: &[u8]) -> Result<ExecOutput, SshError> {
         if command.len() > MAX_COMMAND_BYTES {
             return Err(SshError::default_limit());
@@ -533,10 +642,9 @@ impl SshState {
         match connection.exec(command) {
             Ok(output) => Ok(output),
             Err(error) => {
-                // Any failure after the connection was borrowed abandons it.
-                // The session may be mid-packet, so reusing it could mix
-                // responses.
-                self.connections.remove(&id);
+                if connection.is_closed() {
+                    self.connections.remove(&id);
+                }
                 Err(error)
             }
         }
@@ -695,6 +803,7 @@ struct ValidatedConnect {
     connect_timeout: Duration,
     exec_timeout: Duration,
     sftp_timeout: Duration,
+    connect_deadline: Option<Instant>,
 }
 
 fn validate_options(options: ConnectOptions) -> Result<ValidatedConnect, SshError> {
@@ -753,6 +862,7 @@ fn validate_options(options: ConnectOptions) -> Result<ValidatedConnect, SshErro
         connect_timeout: options.connect_timeout,
         exec_timeout: options.exec_timeout,
         sftp_timeout: options.sftp_timeout,
+        connect_deadline: options.connect_deadline,
     })
 }
 
@@ -765,7 +875,12 @@ fn connect_validated(
     }
     // DNS resolution, TCP connect, handshake, agent I/O, and authentication
     // all share one connect deadline.
-    let deadline = Instant::now() + options.connect_timeout;
+    let deadline = options
+        .connect_deadline
+        .unwrap_or_else(|| Instant::now() + options.connect_timeout);
+    if Instant::now() >= deadline {
+        return Err(SshError::Timeout);
+    }
     let stream = dial(&options.host, options.port, deadline, cancelled)?;
     if is_cancelled(cancelled) {
         return Err(SshError::Closed);
@@ -849,13 +964,17 @@ fn connect_validated(
 
     Ok(Connection {
         active: Some(ActiveConnection {
-            sessions: ClientSessions::new(transport),
+            sessions: Arc::new(Mutex::new(ClientSessions::new(transport))),
             deadline: deadline_cell,
             shutdown_handle: shutdown_handle.clone(),
+            cached_sftp: None,
+            sftp_channel_opens: 0,
         }),
         shutdown_handle,
         exec_timeout: options.exec_timeout,
         sftp_timeout: options.sftp_timeout,
+        operation_deadline: None,
+        enqueued_at: None,
     })
 }
 
@@ -900,33 +1019,90 @@ fn validate_timeout(timeout: Duration, max_ms: u64) -> Result<(), SshError> {
     Ok(())
 }
 
+fn exec_event_session(event: &SessionEvent) -> Option<u32> {
+    match event {
+        SessionEvent::Opened { session }
+        | SessionEvent::WindowAdjusted { session, .. }
+        | SessionEvent::Data { session, .. }
+        | SessionEvent::ExtendedData { session, .. }
+        | SessionEvent::Eof { session }
+        | SessionEvent::Close { session }
+        | SessionEvent::RequestSucceeded { session }
+        | SessionEvent::RequestFailed { session }
+        | SessionEvent::ExitStatus { session, .. }
+        | SessionEvent::ExitSignal { session, .. }
+        | SessionEvent::Request { session, .. }
+        | SessionEvent::PtyRequested { session, .. }
+        | SessionEvent::PtyRejected { session, .. }
+        | SessionEvent::EnvironmentRequested { session, .. }
+        | SessionEvent::UnsupportedRequest { session, .. }
+        | SessionEvent::ControlRequested { session, .. }
+        | SessionEvent::AgentForwardingRequested { session, .. } => Some(*session),
+        SessionEvent::OpenRejected { session, .. } => *session,
+        SessionEvent::AgentChannelOpen { .. } => None,
+        _ => None,
+    }
+}
+
 fn run_exec(
     sessions: &mut ClientSessions<ClientTransport<DeadlineTcpStream>>,
     deadline_cell: &Arc<Mutex<Option<Instant>>>,
-    exec_timeout: Duration,
+    deadline: Instant,
     command: &[u8],
 ) -> Result<ExecOutput, SshError> {
-    let deadline = Instant::now() + exec_timeout;
     let session = open_session(sessions, deadline_cell, deadline)?;
     set_deadline(deadline_cell, deadline)?;
     sessions
         .request_exec(session, command, true)
         .map_err(|error| map_session_error(error, deadline))?;
+    // Close remote stdin after the exec request is queued. OpenSSH does this
+    // when local stdin is `/dev/null`; without it, `cat` / `read` hang until
+    // the exec deadline and then destroy the connection.
+    let mut sent_stdin_eof = false;
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut status = None;
+    let mut signal = None;
     let mut sent_close = false;
     loop {
         set_deadline(deadline_cell, deadline)?;
-        match sessions
+        let event = sessions
             .dispatch_one()
-            .map_err(|error| map_session_error(error, deadline))?
-        {
-            SessionEvent::Opened { .. }
-            | SessionEvent::RequestSucceeded { .. }
-            | SessionEvent::WindowAdjusted { .. } => {}
-            SessionEvent::Data { data, .. } => {
+            .map_err(|error| map_session_error(error, deadline))?;
+        if exec_event_session(&event).is_none_or(|id| id != session) {
+            return Err(SshError::Session);
+        }
+        match event {
+            SessionEvent::Opened {
+                session: event_session,
+            }
+            | SessionEvent::RequestSucceeded {
+                session: event_session,
+            }
+            | SessionEvent::WindowAdjusted {
+                session: event_session,
+                ..
+            } if event_session == session => {
+                if !sent_stdin_eof {
+                    set_deadline(deadline_cell, deadline)?;
+                    sessions
+                        .send_eof(session)
+                        .map_err(|error| map_session_error(error, deadline))?;
+                    sent_stdin_eof = true;
+                }
+            }
+            SessionEvent::Data {
+                session: event_session,
+                data,
+            } if event_session == session => {
+                if !sent_stdin_eof {
+                    set_deadline(deadline_cell, deadline)?;
+                    sessions
+                        .send_eof(session)
+                        .map_err(|error| map_session_error(error, deadline))?;
+                    sent_stdin_eof = true;
+                }
                 // Data may arrive after the exit status. Keep collecting
                 // until the channel closes and enforce the bound across the
                 // whole response, not just the portion before status.
@@ -934,10 +1110,10 @@ fn run_exec(
                 return_credit(sessions, session, data.len(), deadline)?;
             }
             SessionEvent::ExtendedData {
+                session: event_session,
                 data,
                 data_type_code,
-                ..
-            } => {
+            } if event_session == session => {
                 // RFC 4254 defines type 1 as stderr. Other types are ignored
                 // but still consume channel credit.
                 if data_type_code == 1 {
@@ -946,13 +1122,26 @@ fn run_exec(
                 return_credit(sessions, session, data.len(), deadline)?;
             }
             SessionEvent::ExitStatus {
-                status: received, ..
-            } => {
+                session: event_session,
+                status: received,
+            } if event_session == session => {
                 if status.replace(received).is_some() {
                     return Err(SshError::Session);
                 }
             }
-            SessionEvent::Eof { .. } => {
+            SessionEvent::ExitSignal {
+                session: event_session,
+                signal_name,
+                ..
+            } if event_session == session => {
+                if signal.is_some() {
+                    return Err(SshError::Session);
+                }
+                signal = Some(String::from_utf8_lossy(&signal_name).into_owned());
+            }
+            SessionEvent::Eof {
+                session: event_session,
+            } if event_session == session => {
                 // The peer will send no more data. Half-close now so a
                 // server that waits for our CLOSE can finish.
                 if !sent_close {
@@ -963,7 +1152,9 @@ fn run_exec(
                     sent_close = true;
                 }
             }
-            SessionEvent::Close { .. } => {
+            SessionEvent::Close {
+                session: event_session,
+            } if event_session == session => {
                 // Complete the half-close if the peer closed before EOF.
                 // A failed reply means the protected transport is broken;
                 // propagate it so the caller removes the connection.
@@ -971,18 +1162,25 @@ fn run_exec(
                 finish_peer_close(sessions, session, deadline, sent_close)?;
                 break;
             }
-            SessionEvent::RequestFailed { .. } | SessionEvent::OpenRejected { .. } => {
-                return Err(SshError::Session);
-            }
+            SessionEvent::RequestFailed {
+                session: event_session,
+            } if event_session == session => return Err(SshError::Session),
+            SessionEvent::OpenRejected {
+                session: Some(event_session),
+                ..
+            } if event_session == session => return Err(SshError::Session),
             _ => return Err(SshError::Session),
         }
     }
 
-    let status = status.ok_or(SshError::Session)?;
+    if status.is_none() && signal.is_none() {
+        return Err(SshError::Session);
+    }
     Ok(ExecOutput {
         stdout,
         stderr,
-        status,
+        status: status.unwrap_or(128),
+        signal,
     })
 }
 
@@ -1721,7 +1919,7 @@ mod tests {
     // Unit test: exact documented bounds check.
     #[test]
     fn timeouts_and_limits_are_the_documented_values() {
-        assert_eq!(MAX_COMMAND_BYTES, 64 * 1024);
+        assert_eq!(MAX_COMMAND_BYTES, 32 * 1024);
         assert_eq!(MAX_OUTPUT_BYTES, 8 * 1024 * 1024);
         const {
             assert!(DEFAULT_CONNECT_TIMEOUT_MS <= MAX_CONNECT_TIMEOUT_MS);

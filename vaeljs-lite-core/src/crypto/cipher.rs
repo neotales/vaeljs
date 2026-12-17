@@ -263,10 +263,7 @@ fn build_cipher_object<'js>(
 
     let update_fn = Function::new(
         ctx.clone(),
-        |ctx: Ctx<'js>,
-         this: This<Value<'js>>,
-         args: Rest<Value<'js>>|
-         -> Result<TypedArray<'js, u8>> {
+        |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             let cls = check_receiver(&ctx, &this.0)?;
             let h = &cls.borrow().0;
             if args.0.is_empty() || args.0.len() > 2 {
@@ -326,7 +323,7 @@ fn build_cipher_object<'js>(
                     .update(&bytes)
                     .map_err(|e| throw_cipher_error(&ctx, e))?;
             }
-            TypedArray::<u8>::new(ctx, [])
+            Ok(this.0)
         },
     )?;
 
@@ -560,8 +557,13 @@ fn build_cipher_object<'js>(
     define_method(&cls, "getAuthTag", get_tag_fn, 0)?;
     define_method(&cls, "setAutoPadding", set_padding_fn, 1)?;
     define_method(&cls, "close", close_fn, 0)?;
-    define_method(&cls, "dispose", dispose_fn, 0)?;
+    define_method(&cls, "dispose", dispose_fn.clone(), 0)?;
+    if let Ok(dispose_sym) = crate::vael::symbol_dispose(ctx) {
+        let atom = rquickjs::Atom::from_value(ctx.clone(), &dispose_sym)?;
+        cls.prop(atom, Property::from(dispose_fn))?;
+    }
     freeze_native(ctx, &cls)?;
+    super::register_slot_gc(ctx, super::GcSlotKind::Cipher, &cls, id)?;
     slot_guard.id = None;
     Ok((*cls).clone())
 }
@@ -577,5 +579,7 @@ fn close_cipher_handle(ctx: &Ctx<'_>, handle: &Cell<CipherHandle>) -> Result<()>
         .userdata::<crate::vael::VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
     state.cipher_table.borrow_mut().close(cur.id);
+    drop(state);
+    super::unregister_slot_gc(ctx, super::GcSlotKind::Cipher, cur.id);
     Ok(())
 }

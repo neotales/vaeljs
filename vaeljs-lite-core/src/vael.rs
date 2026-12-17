@@ -41,6 +41,7 @@ pub(super) struct VaelState {
     #[cfg(any(
         feature = "vael-html",
         feature = "vael-ssh",
+        feature = "vael-crypto",
         all(not(target_arch = "wasm32"), feature = "vael-os")
     ))]
     pub(super) symbol_dispose: Option<Persistent<Value<'static>>>,
@@ -237,6 +238,19 @@ pub(super) struct VaelState {
     /// Shared pending job & byte budget for `*Async` `vael:crypto` helpers.
     #[cfg(feature = "vael-crypto")]
     pub(super) crypto_async_budget: std::sync::Arc<crate::crypto::CryptoAsyncBudget>,
+    /// Bootstrap-captured `FinalizationRegistry` handles for `vael:crypto`.
+    #[cfg(feature = "vael-crypto")]
+    pub(super) crypto_fr_ctor: Option<Persistent<Function<'static>>>,
+    #[cfg(feature = "vael-crypto")]
+    pub(super) crypto_fr_register: Option<Persistent<Function<'static>>>,
+    #[cfg(feature = "vael-crypto")]
+    pub(super) crypto_fr_unregister: Option<Persistent<Function<'static>>>,
+    /// Opaque-token GC cleanup for abandoned `Cipher` slots.
+    #[cfg(feature = "vael-crypto")]
+    pub(super) cipher_gc: RefCell<Option<crate::crypto::SlotGcRegistry>>,
+    /// Opaque-token GC cleanup for abandoned `Hash` slots.
+    #[cfg(feature = "vael-crypto")]
+    pub(super) hash_gc: RefCell<Option<crate::crypto::SlotGcRegistry>>,
     /// Internal QuickJS class ID for `SharedArrayBuffer`, if available.
     pub(super) shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID>,
     /// The frozen public `vael:exec` object, when the feature is selected.
@@ -748,6 +762,18 @@ pub(super) fn install<'js>(
                     promiseResolve: bind(Promise.resolve, Promise),
                     Error: Error,
                     TypeError: TypeError,
+                    FinalizationRegistry:
+                        typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined,
+                    functionCall: Function.prototype.call,
+                    registryRegister:
+                        typeof FinalizationRegistry === "function"
+                            ? bind(FinalizationRegistry.prototype.register)
+                            : undefined,
+                    registryUnregister:
+                        typeof FinalizationRegistry === "function"
+                            ? bind(FinalizationRegistry.prototype.unregister)
+                            : undefined,
+                    symbolDispose: Symbol.dispose,
                     RangeError: RangeError,
                     WeakMap: WeakMap,
                     WeakSet: WeakSet,
@@ -884,12 +910,14 @@ pub(super) fn install<'js>(
     #[cfg(any(
         feature = "vael-html",
         feature = "vael-ssh",
+        feature = "vael-crypto",
         all(not(target_arch = "wasm32"), feature = "vael-os")
     ))]
     let symbol_obj: Object<'js> = ctx.globals().get("Symbol")?;
     #[cfg(any(
         feature = "vael-html",
         feature = "vael-ssh",
+        feature = "vael-crypto",
         all(not(target_arch = "wasm32"), feature = "vael-os")
     ))]
     let symbol_dispose: Option<Persistent<Value<'static>>> = {
@@ -925,6 +953,22 @@ pub(super) fn install<'js>(
     };
     #[cfg(feature = "vael-ssh")]
     let (ssh_fr_ctor, ssh_fr_register, ssh_fr_unregister) = {
+        let fr_val: Value<'js> = ctx.globals().get("FinalizationRegistry")?;
+        if let Ok(fr_ctor) = Function::from_value(fr_val) {
+            let fr_proto: Object<'js> = fr_ctor.get("prototype")?;
+            let register_fn: Function<'js> = fr_proto.get("register")?;
+            let unregister_fn: Function<'js> = fr_proto.get("unregister")?;
+            (
+                Some(Persistent::save(ctx, fr_ctor)),
+                Some(Persistent::save(ctx, register_fn)),
+                Some(Persistent::save(ctx, unregister_fn)),
+            )
+        } else {
+            (None, None, None)
+        }
+    };
+    #[cfg(feature = "vael-crypto")]
+    let (crypto_fr_ctor, crypto_fr_register, crypto_fr_unregister) = {
         let fr_val: Value<'js> = ctx.globals().get("FinalizationRegistry")?;
         if let Ok(fr_ctor) = Function::from_value(fr_val) {
             let fr_proto: Object<'js> = fr_ctor.get("prototype")?;
@@ -1024,6 +1068,7 @@ pub(super) fn install<'js>(
         #[cfg(any(
             feature = "vael-html",
             feature = "vael-ssh",
+            feature = "vael-crypto",
             all(not(target_arch = "wasm32"), feature = "vael-os")
         ))]
         symbol_dispose,
@@ -1037,6 +1082,12 @@ pub(super) fn install<'js>(
         ssh_fr_register,
         #[cfg(feature = "vael-ssh")]
         ssh_fr_unregister,
+        #[cfg(feature = "vael-crypto")]
+        crypto_fr_ctor,
+        #[cfg(feature = "vael-crypto")]
+        crypto_fr_register,
+        #[cfg(feature = "vael-crypto")]
+        crypto_fr_unregister,
         #[cfg(any(
             feature = "vael-ansi",
             feature = "vael-fmt",
@@ -1154,6 +1205,10 @@ pub(super) fn install<'js>(
         digest_table: RefCell::new(vaeljs_std::crypto::hash::DigestTable::default()),
         #[cfg(feature = "vael-crypto")]
         crypto_async_budget: std::sync::Arc::new(crate::crypto::CryptoAsyncBudget::default()),
+        #[cfg(feature = "vael-crypto")]
+        cipher_gc: RefCell::new(None),
+        #[cfg(feature = "vael-crypto")]
+        hash_gc: RefCell::new(None),
         shared_array_buffer_class_id,
         #[cfg(feature = "vael-exec")]
         exec: RefCell::new(None),
@@ -2756,6 +2811,7 @@ fn test_is_job_pending(ctx: Ctx<'_>) -> bool {
 #[cfg(any(
     feature = "vael-html",
     feature = "vael-ssh",
+    feature = "vael-crypto",
     all(not(target_arch = "wasm32"), feature = "vael-os")
 ))]
 pub(super) fn symbol_dispose<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
@@ -3340,12 +3396,16 @@ fn ensure_crypto<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     }
     let cipher_proto = super::crypto::build_cipher_proto(ctx)?;
     let hash_proto = super::crypto::build_hash_proto(ctx)?;
+    let cipher_gc = super::crypto::init_slot_gc(ctx, super::crypto::GcSlotKind::Cipher)?;
+    let hash_gc = super::crypto::init_slot_gc(ctx, super::crypto::GcSlotKind::Hash)?;
     {
         let state = ctx
             .userdata::<VaelState>()
             .ok_or(rquickjs::Error::Unknown)?;
         *state.cipher_proto.borrow_mut() = Some(Persistent::save(ctx, cipher_proto));
         *state.hash_proto.borrow_mut() = Some(Persistent::save(ctx, hash_proto));
+        *state.cipher_gc.borrow_mut() = cipher_gc;
+        *state.hash_gc.borrow_mut() = hash_gc;
     }
     get_or_init_obj(ctx, |s| &s.crypto, super::crypto::object)
 }
@@ -3849,7 +3909,7 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(ctx, |s| &s.slices, |c| build_slices(c, chars_obj.as_ref()))?;
         return Ok(Some(obj.into_value()));
     }
-    #[cfg(feature = "vael-ssh")]
+    #[cfg(all(feature = "vael-ssh", not(target_arch = "wasm32")))]
     if name == vaeljs_std::ssh::SPECIFIER {
         return Ok(ensure_ssh(ctx)?.map(Object::into_value));
     }
@@ -4377,7 +4437,7 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     }
     #[cfg(feature = "vael-slices")]
     specs.push(vaeljs_builtins::slices::SPECIFIER);
-    #[cfg(feature = "vael-ssh")]
+    #[cfg(all(feature = "vael-ssh", not(target_arch = "wasm32")))]
     if !in_virtual_fs {
         specs.push(vaeljs_std::ssh::SPECIFIER);
     }

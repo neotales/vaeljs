@@ -722,7 +722,7 @@ const cbcKey = fromHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b
 const cbcIv = fromHex("101112131415161718191a1b1c1d1e1f");
 const cbcPlaintext = fromHex("6e656f6a73206369706865722063626320696e7465726f70");
 const cbc = createEncryptor("aes-256-cbc", cbcKey, cbcIv);
-if (cbc.update(cbcPlaintext).length !== 0) throw Error("update returned bytes");
+if (cbc.update(cbcPlaintext) !== cbc) throw Error("update must return the cipher");
 console.log(hex(cbc.final()));
 
 const gcmKey = fromHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");

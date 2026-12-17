@@ -114,9 +114,9 @@ pub enum KeePassIoReason {
     Permission,
     /// The path names a directory.
     IsDirectory,
-    /// The path is a symlink.
-    Symlink,
     /// Any other I/O failure.
+    ///
+    /// Symlink refusals use `VAEL_KEEPASS_UNSAFE_PATH`, not an I/O reason.
     Io,
 }
 
@@ -128,7 +128,6 @@ impl KeePassIoReason {
             Self::NotFound => "not-found",
             Self::Permission => "permission",
             Self::IsDirectory => "is-directory",
-            Self::Symlink => "symlink",
             Self::Io => "io",
         }
     }

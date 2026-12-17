@@ -13,8 +13,28 @@ function createVaelKeepass(deps) {
     const open = deps.open;
     const openFile = deps.openFile;
     const revealAttachment = deps.revealAttachment;
-    const makeError = Error;
-    const makeTypeError = TypeError;
+    const makeError = typeof deps.makeError === "function" ? deps.makeError : Error;
+    const makeTypeError = typeof deps.makeTypeError === "function" ? deps.makeTypeError : TypeError;
+    const FinalizationRegistryCtor =
+        typeof deps.FinalizationRegistry === "function" ? deps.FinalizationRegistry : undefined;
+    const symbolDispose = typeof deps.symbolDispose === "symbol" ? deps.symbolDispose : undefined;
+    // Prefer bootstrap-captured intrinsics so a later mutation of
+    // `Function.prototype` or `FinalizationRegistry.prototype` cannot hijack
+    // cleanup. Fall back only when an older host bag omitted them.
+    const functionCall =
+        typeof deps.functionCall === "function" ? deps.functionCall : Function.prototype.call;
+    const registryRegister =
+        typeof deps.registryRegister === "function"
+            ? deps.registryRegister
+            : FinalizationRegistryCtor
+              ? functionCall.bind(FinalizationRegistryCtor.prototype.register)
+              : null;
+    const registryUnregister =
+        typeof deps.registryUnregister === "function"
+            ? deps.registryUnregister
+            : FinalizationRegistryCtor
+              ? functionCall.bind(FinalizationRegistryCtor.prototype.unregister)
+              : null;
     const freeze = typeof deps.objectFreeze === "function" ? deps.objectFreeze : Object.freeze;
     const defineProperty =
         typeof deps.objectDefineProperty === "function"
@@ -110,6 +130,34 @@ function createVaelKeepass(deps) {
     const kConstruct = objectCreate(null);
     const knownDatabases = new makeWeakMap();
     const vaultIds = new makeWeakMap();
+    const databaseRegistry = FinalizationRegistryCtor
+        ? new FinalizationRegistryCtor((id) => {
+              try {
+                  call(id, "close", []);
+              } catch {
+                  // The isolate may already be tearing the handle table down.
+              }
+          })
+        : null;
+
+    function track(database) {
+        if (databaseRegistry && registryRegister) {
+            const id = weakMapGet(vaultIds, database);
+            if (id) {
+                try {
+                    registryRegister(databaseRegistry, database, id, database);
+                } catch (error) {
+                    try {
+                        call(id, "close", []);
+                    } catch {
+                        // The native handle must not survive a failed registration.
+                    }
+                    throw error;
+                }
+            }
+        }
+        return database;
+    }
 
     function requireHandle(receiver) {
         if (
@@ -142,11 +190,11 @@ function createVaelKeepass(deps) {
         close() {
             const id = requireHandle(this);
             if (id === 0) return;
-            try {
-                invokeHandle(id, "close", []);
-            } finally {
-                weakMapDelete(vaultIds, this);
-            }
+            const outcome = call(id, "close", []);
+            const parsed = typeof outcome === "string" ? parseJson(outcome) : outcome;
+            weakMapDelete(vaultIds, this);
+            if (databaseRegistry && registryUnregister) registryUnregister(databaseRegistry, this);
+            if (!parsed.ok) throwOutcome(parsed);
         }
 
         toString() {
@@ -367,6 +415,9 @@ function createVaelKeepass(deps) {
     defineOwn(Database.prototype, toStringTag, "KeePassDatabase", false, false);
     // Prevent Promise resolution (Get(db, "then")) from walking up to Object.prototype.then.
     defineOwn(Database.prototype, "then", undefined, false, false, false);
+    if (symbolDispose) {
+        defineOwn(Database.prototype, symbolDispose, Database.prototype.close, false, true);
+    }
     freeze(Database.prototype);
     freeze(Database);
 
@@ -405,13 +456,15 @@ function createVaelKeepass(deps) {
     }
 
     function wrapDatabasePromise(hostPromise) {
-        return wrapPromise(hostPromise, (outcome) => new Database(kConstruct, decode(outcome)));
+        return wrapPromise(hostPromise, (outcome) =>
+            track(new Database(kConstruct, decode(outcome))),
+        );
     }
 
     function create(options) {
         arity(arguments.length, 0, 1, "create");
         const handle = invoke(0, "create", [options]);
-        return new Database(kConstruct, handle);
+        return track(new Database(kConstruct, handle));
     }
 
     function openBytes(bytes, credentials, options) {
@@ -421,7 +474,9 @@ function createVaelKeepass(deps) {
 
     function openBytesSync(bytes, credentials, options) {
         arity(arguments.length, 2, 3, "openSync");
-        return new Database(kConstruct, decode(call(0, "open", [bytes, credentials, options])));
+        return track(
+            new Database(kConstruct, decode(call(0, "open", [bytes, credentials, options]))),
+        );
     }
 
     function openFilePath(path, credentials, options) {
@@ -431,9 +486,11 @@ function createVaelKeepass(deps) {
 
     function openFilePathSync(path, credentials, options) {
         arity(arguments.length, 2, 3, "openFileSync");
-        return new Database(
-            kConstruct,
-            decode(call(0, "openFile", [path, credentials, options])),
+        return track(
+            new Database(
+                kConstruct,
+                decode(call(0, "openFile", [path, credentials, options])),
+            ),
         );
     }
 

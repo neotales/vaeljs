@@ -22,6 +22,10 @@ pub struct CredentialInput {
     pub password: Option<String>,
     /// Raw key-file bytes. Parsed by the crate; never returned.
     pub key_file: Option<Vec<u8>>,
+    /// Key-file path. Read inside [`build_credentials`] so async open/save can
+    /// perform the I/O off the JavaScript thread. Mutually exclusive with
+    /// `key_file`.
+    pub key_file_path: Option<String>,
 }
 
 impl fmt::Debug for CredentialInput {
@@ -42,6 +46,13 @@ impl fmt::Debug for CredentialInput {
                     .as_ref()
                     .map(|value| format!("<redacted:{} bytes>", value.len())),
             )
+            .field(
+                "key_file_path",
+                &self
+                    .key_file_path
+                    .as_ref()
+                    .map(|value| format!("<path:{} bytes>", value.len())),
+            )
             .finish()
     }
 }
@@ -53,6 +64,9 @@ impl Zeroize for CredentialInput {
         }
         if let Some(key_file) = &mut self.key_file {
             key_file.zeroize();
+        }
+        if let Some(path) = &mut self.key_file_path {
+            path.zeroize();
         }
     }
 }
@@ -67,7 +81,7 @@ impl CredentialInput {
     /// Returns whether neither a password nor a key file was supplied.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.password.is_none() && self.key_file.is_none()
+        self.password.is_none() && self.key_file.is_none() && self.key_file_path.is_none()
     }
 }
 
@@ -85,18 +99,33 @@ pub fn build_credentials(input: &CredentialInput) -> Result<KdbxCredentials, Kee
             "a password or keyFile is required",
         ));
     }
-    let mut password = match input.password.as_deref() {
+    let password = match input.password.as_deref() {
         Some("") => {
             return Err(KeePassError::new(
                 KeePassErrorCode::Invalid,
                 "master password must not be empty",
             ));
         }
-        Some(password) => Some(password.as_bytes().to_vec()),
+        Some(password) if password.len() > super::limits::MAX_SECRET_BYTES => {
+            return Err(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "master password exceeds the configured limit",
+            ));
+        }
+        Some(password) => Some(zeroize::Zeroizing::new(password.as_bytes().to_vec())),
         None => None,
     };
     let mut providers: Vec<Box<dyn neotales_keepass::CredentialProvider + Send>> = Vec::new();
-    if let Some(bytes) = &input.key_file {
+    let path_bytes = if let Some(path) = &input.key_file_path {
+        Some(zeroize::Zeroizing::new(super::file::read_key_file(path)?))
+    } else {
+        None
+    };
+    let key_bytes = input
+        .key_file
+        .as_deref()
+        .or(path_bytes.as_deref().map(Vec::as_slice));
+    if let Some(bytes) = key_bytes {
         if bytes.is_empty() {
             return Err(KeePassError::new(
                 KeePassErrorCode::Invalid,
@@ -112,10 +141,10 @@ pub fn build_credentials(input: &CredentialInput) -> Result<KdbxCredentials, Kee
         let key_file = KdbxKeyFile::parse(bytes).map_err(KeePassError::from_kdbx)?;
         providers.push(Box::new(key_file));
     }
-    let credentials = KdbxCredentials::from_parts(password.as_deref(), providers);
-    // `KdbxCredentials` takes its own copy; wipe the intermediate right away.
-    if let Some(bytes) = password.as_mut() {
-        bytes.zeroize();
-    }
+    let credentials =
+        KdbxCredentials::from_parts(password.as_deref().map(Vec::as_slice), providers);
+    // Zeroizing drops wipe the password and key-file copies, including on error.
+    drop(password);
+    drop(path_bytes);
     credentials.map_err(KeePassError::from_kdbx)
 }

@@ -11,9 +11,10 @@ use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use neotales_keepass::{
-    Attachment, BinaryPool, Comparison, DeletedObject, Entry, Field, Group, KdbxCompression,
-    KdbxCredentials, KdbxFile, KdbxKdf, KdbxOuterCipher, KdbxTimestamp, KdbxUuid, KdbxWriteOptions,
-    KeePassDatabase, KeePassMeta, KeePassTimes, MergeStrategy, PathOptions, ProtectedValue,
+    Attachment, BinaryPool, Comparison, DeletedObject, Entry, Field, Group, Kdbx3WriteOptions,
+    KdbxCompression, KdbxCredentials, KdbxFile, KdbxKdf, KdbxOuterCipher, KdbxSourceFormat,
+    KdbxTimestamp, KdbxUuid, KdbxWriteOptions, KeePassDatabase, KeePassMeta, KeePassTimes,
+    MergeStrategy, PathOptions, ProtectedValue,
 };
 use zeroize::Zeroize;
 
@@ -203,6 +204,8 @@ pub struct DatabaseMeta {
     pub loaded_cipher: Option<&'static str>,
     /// Compression captured at load, or `None`.
     pub loaded_compression: Option<&'static str>,
+    /// Loaded container version (`"3.1"`, `"4.0"`, `"4.1"`), or `None` for a new vault.
+    pub loaded_version: Option<&'static str>,
 }
 
 /// A non-secret search hit.
@@ -343,6 +346,8 @@ pub enum SavePreset {
     Preserve,
     /// KDBX 4.1, Argon2id, AES-256-CBC, GZip, 64 MiB, time 2, one lane.
     Recommended,
+    /// Save as unauthenticated KDBX 3.1 (AES-KDF / AES-CBC) via `save_kdbx3`.
+    Kdbx3,
     /// The crate's legacy-compatible `KdbxWriteOptions::compatibility()`
     /// (AES-KDF, GZip). In 0.1 `KdbxWriteOptions::default()` became an alias
     /// for `recommended()` (Argon2id), so the old alpha default is spelled
@@ -466,6 +471,12 @@ pub struct Vault {
     /// Tracked here because neotales-keepass 0.1 keeps
     /// `KeePassDatabase::write_options` private (`source_write_options()`).
     write_options: Option<KdbxWriteOptions>,
+    /// `"3.1"` / `"4.1"` captured at open, or `None` for a vault created here.
+    loaded_version: Option<&'static str>,
+    /// AES-KDF rounds captured from a KDBX 3 header, if the file had field 6.
+    kdbx3_rounds: Option<u64>,
+    /// Compression captured from a KDBX 3 header field 3.
+    kdbx3_compression: Option<KdbxCompression>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -855,6 +866,23 @@ fn snapshot_standard_text(entry: &Entry, key: &str) -> Option<String> {
     }
 }
 
+/// A standard field marked protected on the entry itself, even when the
+/// database-wide memory-protection flag is off.
+fn standard_field_protected(entry: &Entry, key: &str) -> bool {
+    entry
+        .fields()
+        .iter()
+        .any(|field| field.key() == key && (field.protected || field.protect_in_memory))
+}
+
+fn exposed_standard_text(entry: &Entry, key: &str, globally_protected: bool) -> Option<String> {
+    if globally_protected || standard_field_protected(entry, key) {
+        None
+    } else {
+        snapshot_standard_text(entry, key)
+    }
+}
+
 /// Returns the title a snapshot may expose.
 ///
 /// `meta.protectTitle` is a KeePass memory-protection hint the crate does not
@@ -872,6 +900,15 @@ fn entry_snapshot(
     db: &KeePassDatabase,
     parent: &Group,
     entry: &Entry,
+) -> Result<EntryInfo, KeePassError> {
+    entry_snapshot_at(db, parent, entry, None)
+}
+
+fn entry_snapshot_at(
+    db: &KeePassDatabase,
+    parent: &Group,
+    entry: &Entry,
+    path: Option<String>,
 ) -> Result<EntryInfo, KeePassError> {
     let fields = entry
         .fields()
@@ -913,24 +950,31 @@ fn entry_snapshot(
         })
         .collect();
     let title = entry_display_title(db, entry);
+    let path = path.unwrap_or_else(|| entry_path_with_title(db, entry, &title).unwrap_or_default());
+    entry_info_from_parts(db, parent, entry, title, path, fields, attachments)
+}
+
+fn entry_info_from_parts(
+    db: &KeePassDatabase,
+    parent: &Group,
+    entry: &Entry,
+    title: String,
+    path: String,
+    fields: Vec<FieldInfo>,
+    attachments: Vec<AttachmentInfo>,
+) -> Result<EntryInfo, KeePassError> {
     Ok(EntryInfo {
         kind: "entry",
         uuid: uuid::format(&entry.id),
         parent_uuid: uuid::format(&parent.id),
-        path: entry_path_with_title(db, entry, &title).unwrap_or_default(),
+        path,
         title,
-        username: (!db.meta.protect_username)
-            .then(|| snapshot_standard_text(entry, "UserName"))
-            .flatten(),
+        username: exposed_standard_text(entry, "UserName", db.meta.protect_username),
         password: ProtectedField {
             length: entry.password().map_or(0, |value| value.len()),
         },
-        url: (!db.meta.protect_url)
-            .then(|| snapshot_standard_text(entry, "URL"))
-            .flatten(),
-        notes: (!db.meta.protect_notes)
-            .then(|| snapshot_standard_text(entry, "Notes"))
-            .flatten(),
+        url: exposed_standard_text(entry, "URL", db.meta.protect_url),
+        notes: exposed_standard_text(entry, "Notes", db.meta.protect_notes),
         tags: entry.tags.clone(),
         icon_id: entry.icon_id,
         custom_icon_id: uuid::format_optional(entry.custom_icon_id),
@@ -945,11 +989,19 @@ fn entry_snapshot(
 
 fn group_snapshot(db: &KeePassDatabase, group: &Group) -> GroupInfo {
     let parent_uuid = find_parent_group_id(&db.root, group.id).map(|id| uuid::format(&id));
+    group_snapshot_known(
+        group,
+        parent_uuid,
+        group_path(db, group.id).unwrap_or_default(),
+    )
+}
+
+fn group_snapshot_known(group: &Group, parent_uuid: Option<String>, path: String) -> GroupInfo {
     GroupInfo {
         kind: "group",
         uuid: uuid::format(&group.id),
         parent_uuid,
-        path: group_path(db, group.id).unwrap_or_default(),
+        path,
         name: group.name.clone(),
         notes: group.notes.clone(),
         tags: group.tags.clone(),
@@ -972,6 +1024,7 @@ fn write_options_from_existing(
         }
         SavePreset::Recommended => neotales_keepass::KdbxWriteOptions::recommended(),
         SavePreset::Compatible => neotales_keepass::KdbxWriteOptions::compatibility(),
+        SavePreset::Kdbx3 => neotales_keepass::KdbxWriteOptions::compatibility(),
     };
     let overrides = &options.overrides;
     if let Some(cipher) = overrides.cipher {
@@ -998,6 +1051,37 @@ fn write_options_from_existing(
     write
 }
 
+/// Container format actually written by a successful save.
+///
+/// `Kdbx3` is the legacy 3.1 stream. `Kdbx4` is the 4.1 stream emitted by
+/// `KdbxFile::save`. Callers apply [`KdbxVersion::as_str`] only after that
+/// write returns, and must not collapse every non-3.1 label to `"4.1"`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KdbxVersion {
+    /// Written by `KdbxFile::save_kdbx3`.
+    Kdbx3,
+    /// Written by `KdbxFile::save`.
+    Kdbx4,
+}
+
+impl KdbxVersion {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kdbx3 => "3.1",
+            Self::Kdbx4 => "4.1",
+        }
+    }
+}
+
+fn static_loaded_version(version: &str) -> Option<&'static str> {
+    match version {
+        "3.1" => Some("3.1"),
+        "4.0" => Some("4.0"),
+        "4.1" => Some("4.1"),
+        _ => None,
+    }
+}
+
 /// A completed save: the KDBX bytes and the writer settings that changed.
 ///
 /// The settings are `Some` only when the caller selected a preset or an
@@ -1006,6 +1090,10 @@ fn write_options_from_existing(
 pub struct SaveResult {
     bytes: Vec<u8>,
     write_options: Option<KdbxWriteOptions>,
+    /// Active format after this save, when the caller should persist it.
+    loaded_version: Option<&'static str>,
+    kdbx3_rounds: Option<u64>,
+    kdbx3_compression: Option<KdbxCompression>,
 }
 
 impl SaveResult {
@@ -1013,6 +1101,27 @@ impl SaveResult {
     #[must_use]
     pub fn into_parts(self) -> (Vec<u8>, Option<KdbxWriteOptions>) {
         (self.bytes, self.write_options)
+    }
+
+    /// Bytes, writer settings, and the format state a live handle should keep.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn into_saved(
+        self,
+    ) -> (
+        Vec<u8>,
+        Option<KdbxWriteOptions>,
+        Option<&'static str>,
+        Option<u64>,
+        Option<KdbxCompression>,
+    ) {
+        (
+            self.bytes,
+            self.write_options,
+            self.loaded_version,
+            self.kdbx3_rounds,
+            self.kdbx3_compression,
+        )
     }
 
     /// The saved KDBX bytes.
@@ -1048,6 +1157,9 @@ impl Vault {
             db,
             limits,
             write_options: None,
+            loaded_version: None,
+            kdbx3_rounds: None,
+            kdbx3_compression: None,
         })
     }
 
@@ -1076,11 +1188,27 @@ impl Vault {
                 "KDBX entry count exceeds the configured limit",
             ));
         }
+        let loaded_version =
+            loaded_version_from_header(bytes).or_else(|| match db.source_format() {
+                Some(KdbxSourceFormat::Kdbx3) => Some("3.1"),
+                Some(KdbxSourceFormat::Kdbx4) => Some("4.1"),
+                _ => None,
+            });
+        let mut db = db;
+        enforce_loaded_bounds(&mut db, &limits)?;
         let write_options = db.source_write_options();
+        let (kdbx3_rounds, kdbx3_compression) = if loaded_version == Some("3.1") {
+            kdbx3_header_params(bytes)
+        } else {
+            (None, None)
+        };
         Ok(Self {
             db,
             limits,
             write_options,
+            loaded_version,
+            kdbx3_rounds,
+            kdbx3_compression,
         })
     }
 
@@ -1124,10 +1252,55 @@ impl Vault {
             ));
         }
         compact_pool(&mut self.db)?;
+        let saving_kdbx3 = options.preset == SavePreset::Kdbx3
+            || (options.preset == SavePreset::Preserve && self.loaded_version == Some("3.1"));
+        if saving_kdbx3 {
+            if kdbx4_only_override(&options.overrides) {
+                return Err(KeePassError::new(
+                    KeePassErrorCode::Invalid,
+                    "KDBX 3.1 cannot apply Argon2 or ChaCha20 overrides",
+                ));
+            }
+            let mut kdbx3 = Kdbx3WriteOptions::default();
+            if options.preset == SavePreset::Preserve {
+                if let Some(rounds) = self.kdbx3_rounds {
+                    kdbx3.aes_kdf_rounds = rounds;
+                }
+                if let Some(compression) = self.kdbx3_compression {
+                    kdbx3.compression = compression;
+                }
+            }
+            if let Some(rounds) = options.overrides.aes_kdf_rounds {
+                kdbx3.aes_kdf_rounds = rounds;
+            }
+            if let Some(compression) = options.overrides.compression {
+                kdbx3.compression = compression;
+            }
+            let mut output = Vec::new();
+            KdbxFile::save_kdbx3(&self.db, &mut output, credentials, kdbx3, &self.limits.read)
+                .map_err(KeePassError::from_kdbx)?;
+            let version = KdbxVersion::Kdbx3;
+            self.loaded_version = Some(version.as_str());
+            self.kdbx3_rounds = Some(kdbx3.aes_kdf_rounds);
+            self.kdbx3_compression = Some(kdbx3.compression);
+            return Ok(SaveResult {
+                bytes: output,
+                write_options: None,
+                loaded_version: Some(version.as_str()),
+                kdbx3_rounds: self.kdbx3_rounds,
+                kdbx3_compression: self.kdbx3_compression,
+            });
+        }
         let write = write_options_from_existing(self.write_options_or_source(), options);
         let mut output = Vec::new();
         KdbxFile::save(&self.db, &mut output, credentials, write, &self.limits.read)
             .map_err(KeePassError::from_kdbx)?;
+        // Apply the written 4.1 label only after serialization succeeds so a
+        // failed save cannot convert a 3.1 handle or clear its KDBX 3 params.
+        let version = KdbxVersion::Kdbx4;
+        self.loaded_version = Some(version.as_str());
+        self.kdbx3_rounds = None;
+        self.kdbx3_compression = None;
         let store_write_options =
             if options.preset != SavePreset::Preserve || !options.overrides.is_empty() {
                 self.write_options = Some(write);
@@ -1138,6 +1311,9 @@ impl Vault {
         Ok(SaveResult {
             bytes: output,
             write_options: store_write_options,
+            loaded_version: Some(version.as_str()),
+            kdbx3_rounds: None,
+            kdbx3_compression: None,
         })
     }
 
@@ -1154,12 +1330,86 @@ impl Vault {
         compact_pool(&mut self.db)
     }
 
+    /// Approximate in-memory size of the document an async save worker will hold.
+    ///
+    /// Counts binary-pool bytes, group and entry text, history snapshots, and a
+    /// fixed framing allowance so a pending save is never charged as zero.
+    #[must_use]
+    pub fn estimated_job_bytes(&self) -> usize {
+        let mut total = usize::try_from(pool_bytes(&self.db)).unwrap_or(usize::MAX);
+        total = total
+            .saturating_add(self.db.meta.name.len())
+            .saturating_add(self.db.meta.description.len())
+            .saturating_add(self.db.meta.generator.len())
+            .saturating_add(512);
+        fn walk_group(group: &Group, total: &mut usize) {
+            *total = total
+                .saturating_add(group.name.len())
+                .saturating_add(group.notes.len());
+            for tag in &group.tags {
+                *total = total.saturating_add(tag.len());
+            }
+            for entry in &group.entries {
+                *total = total.saturating_add(
+                    usize::try_from(entry_approx_size(entry)).unwrap_or(usize::MAX),
+                );
+                for snapshot in &entry.history {
+                    *total = total.saturating_add(
+                        usize::try_from(entry_approx_size(snapshot)).unwrap_or(usize::MAX),
+                    );
+                }
+            }
+            for child in &group.groups {
+                walk_group(child, total);
+            }
+        }
+        walk_group(&self.db.root, &mut total);
+        total
+    }
+
+    /// Returns the entry's canonical `otpauth://` URI in a zeroizing buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VAEL_KEEPASS_NOT_FOUND` when the entry or its OTP field is
+    /// absent, and `VAEL_KEEPASS_MALFORMED` when a present field is invalid.
+    pub fn reveal_otp_uri(&self, uuid: &str) -> Result<zeroize::Zeroizing<String>, KeePassError> {
+        let id = uuid::parse(uuid)?;
+        let entry = self.db.find_entry(id).ok_or_else(KeePassError::not_found)?;
+        let parsed = otp::read_entry_otp(entry)?;
+        Ok(otp::reveal_otp_uri(&parsed))
+    }
+
     /// Stores writer settings produced by a successful save on this handle.
     ///
     /// The live document itself is not replaced, so concurrent mutations made
     /// while the save ran are preserved.
     pub fn store_write_options(&mut self, write: KdbxWriteOptions) {
         self.write_options = Some(write);
+    }
+
+    /// Applies the format state from a save that ran on a snapshot.
+    pub fn store_saved_format(
+        &mut self,
+        version: Option<&str>,
+        rounds: Option<u64>,
+        compression: Option<KdbxCompression>,
+    ) {
+        if let Some(version) = version
+            && let Some(exact) = static_loaded_version(version)
+        {
+            self.loaded_version = Some(exact);
+        }
+        if rounds.is_some() {
+            self.kdbx3_rounds = rounds;
+        }
+        if compression.is_some() {
+            self.kdbx3_compression = compression;
+        }
+        if matches!(self.loaded_version, Some("4.0" | "4.1")) {
+            self.kdbx3_rounds = None;
+            self.kdbx3_compression = None;
+        }
     }
 
     /// Effective captured writer options: the stored value, or the source
@@ -1193,6 +1443,7 @@ impl Vault {
                     KdbxCompression::GZip => "gzip",
                 }),
             ),
+            None if self.loaded_version == Some("3.1") => (Some("aes"), Some("aes"), Some("none")),
             None => (None, None, None),
         };
         DatabaseMeta {
@@ -1212,6 +1463,7 @@ impl Vault {
             loaded_kdf: kdf,
             loaded_cipher: cipher,
             loaded_compression: compression,
+            loaded_version: self.loaded_version,
         }
     }
 
@@ -1298,29 +1550,45 @@ impl Vault {
     ///
     /// Returns `VAEL_KEEPASS_NOT_FOUND` when the starting group is absent.
     pub fn list_entries(&self, options: ListOptions) -> Result<Vec<EntryInfo>, KeePassError> {
-        let start = match options.group {
-            Some(id) => find_group(&self.db.root, id).ok_or_else(KeePassError::not_found)?,
-            None => &self.db.root,
-        };
+        let start = self.list_start(options.group)?;
         let mut out = Vec::new();
-        fn visit(
-            db: &KeePassDatabase,
-            group: &Group,
-            recursive: bool,
-            out: &mut Vec<EntryInfo>,
-        ) -> Result<(), KeePassError> {
-            for entry in &group.entries {
-                out.push(entry_snapshot(db, group, entry)?);
-            }
-            if recursive {
-                for child in &group.groups {
-                    visit(db, child, true, out)?;
-                }
-            }
-            Ok(())
-        }
-        visit(&self.db, start, options.recursive, &mut out)?;
+        for_each_listed_entry(
+            &self.db,
+            start,
+            options.recursive,
+            |db, group, entry, ancestors| {
+                let title = entry_display_title(db, entry);
+                let path = join_path(ancestors, Some(title.as_str()));
+                out.push(entry_snapshot_at(db, group, entry, Some(path))?);
+                Ok(())
+            },
+        )?;
         Ok(out)
+    }
+
+    /// Streams `listEntries` into a bounded JSON envelope without building the
+    /// entry vector first.
+    ///
+    /// Ancestor names stay on a `Vec<&str>` stack. Each field is measured and
+    /// rejected before it is appended, so the payload, including
+    /// `{ "ok": true, "value": ... }`, never exceeds 64 MiB.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VAEL_KEEPASS_NOT_FOUND` when the starting group is absent and
+    /// `VAEL_KEEPASS_LIMIT` when the next field would exceed the cap.
+    pub fn list_entries_json(&self, options: ListOptions) -> Result<String, KeePassError> {
+        let start = self.list_start(options.group)?;
+        let mut writer = super::json::BoundedJsonWriter::begin_ok_array()?;
+        for_each_listed_entry(
+            &self.db,
+            start,
+            options.recursive,
+            |db, group, entry, ancestors| {
+                write_live_entry(&mut writer, db, group, entry, ancestors, None)
+            },
+        )?;
+        writer.finish()
     }
 
     /// Lists descendant groups, excluding the starting group.
@@ -1329,43 +1597,132 @@ impl Vault {
     ///
     /// Returns `VAEL_KEEPASS_NOT_FOUND` when the starting group is absent.
     pub fn list_groups(&self, options: ListOptions) -> Result<Vec<GroupInfo>, KeePassError> {
-        let start = match options.group {
-            Some(id) => find_group(&self.db.root, id).ok_or_else(KeePassError::not_found)?,
-            None => &self.db.root,
-        };
+        let start = self.list_start(options.group)?;
         let mut out = Vec::new();
-        fn visit<'a>(group: &'a Group, recursive: bool, out: &mut Vec<&'a Group>) {
-            for child in &group.groups {
-                out.push(child);
-                if recursive {
-                    visit(child, true, out);
-                }
-            }
-        }
-        let mut groups = Vec::new();
-        visit(start, options.recursive, &mut groups);
-        for group in groups {
-            out.push(group_snapshot(&self.db, group));
-        }
+        for_each_listed_group(
+            &self.db.root,
+            start,
+            options.recursive,
+            |parent, child, ancestors| {
+                out.push(group_snapshot_known(
+                    child,
+                    Some(uuid::format(&parent.id)),
+                    join_path(ancestors, None),
+                ));
+            },
+        );
         Ok(out)
     }
 
-    /// Searches non-secret fields by ASCII case-insensitive substring.
+    /// Streams `listGroups` into the bounded JSON envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VAEL_KEEPASS_NOT_FOUND` when the starting group is absent and
+    /// `VAEL_KEEPASS_LIMIT` when the next field would exceed the cap.
+    pub fn list_groups_json(&self, options: ListOptions) -> Result<String, KeePassError> {
+        let start = self.list_start(options.group)?;
+        let mut writer = super::json::BoundedJsonWriter::begin_ok_array()?;
+        let mut failed = None;
+        for_each_listed_group(
+            &self.db.root,
+            start,
+            options.recursive,
+            |parent, child, ancestors| {
+                if failed.is_some() {
+                    return;
+                }
+                if let Err(error) = write_live_group(&mut writer, parent, child, ancestors) {
+                    failed = Some(error);
+                }
+            },
+        );
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        writer.finish()
+    }
+
+    /// Searches non-secret fields.
+    ///
+    /// [`PathComparison::AsciiCaseInsensitive`] matches an ASCII-lowercased
+    /// substring. [`PathComparison::Ordinal`] matches the query bytes exactly,
+    /// including case.
     ///
     /// # Errors
     ///
     /// Returns `VAEL_KEEPASS_INVALID` when the query is empty or too long.
-    pub fn search(&self, query: &str) -> Result<Vec<SearchHit>, KeePassError> {
+    pub fn search(
+        &self,
+        query: &str,
+        comparison: PathComparison,
+    ) -> Result<Vec<SearchHit>, KeePassError> {
         if query.is_empty() || query.chars().count() > MAX_QUERY_CHARS {
             return Err(KeePassError::new(
                 KeePassErrorCode::Invalid,
                 "search query must be 1 to 256 characters",
             ));
         }
-        let needle = query.to_ascii_lowercase();
+        let ordinal = comparison == PathComparison::Ordinal;
+        let folded;
+        let needle = if ordinal {
+            query
+        } else {
+            folded = query.to_ascii_lowercase();
+            folded.as_str()
+        };
         let mut hits = Vec::new();
-        search_group(&self.db, &self.db.root, "", true, &needle, &mut hits);
+        search_group(
+            &self.db,
+            &self.db.root,
+            &mut Vec::new(),
+            true,
+            needle,
+            ordinal,
+            &mut |hit| {
+                hits.push(hit);
+                Ok(())
+            },
+        )?;
         Ok(hits)
+    }
+
+    /// Streams `searchEntries` into the bounded JSON envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VAEL_KEEPASS_INVALID` for an empty or oversized query and
+    /// `VAEL_KEEPASS_LIMIT` when the next hit would exceed the cap.
+    pub fn search_json(
+        &self,
+        query: &str,
+        comparison: PathComparison,
+    ) -> Result<String, KeePassError> {
+        if query.is_empty() || query.chars().count() > MAX_QUERY_CHARS {
+            return Err(KeePassError::new(
+                KeePassErrorCode::Invalid,
+                "search query must be 1 to 256 characters",
+            ));
+        }
+        let ordinal = comparison == PathComparison::Ordinal;
+        let folded;
+        let needle = if ordinal {
+            query
+        } else {
+            folded = query.to_ascii_lowercase();
+            folded.as_str()
+        };
+        let mut writer = super::json::BoundedJsonWriter::begin_ok_array()?;
+        search_group(
+            &self.db,
+            &self.db.root,
+            &mut Vec::new(),
+            true,
+            needle,
+            ordinal,
+            &mut |hit| write_search_hit_bounded(&mut writer, &hit),
+        )?;
+        writer.finish()
     }
 
     /// Creates a group under `parent_uuid`.
@@ -1380,7 +1737,9 @@ impl Vault {
         input: &GroupInput,
     ) -> Result<GroupInfo, KeePassError> {
         check_group_name(&input.name)?;
+        self.ensure_node_budget(1)?;
         let parent_id = uuid::parse(parent_uuid)?;
+        self.ensure_depth(parent_id, 1)?;
         let mut group = new_group(&input.name)?;
         if let Some(notes) = &input.notes {
             check_short("input.notes", notes)?;
@@ -1437,6 +1796,7 @@ impl Vault {
         if let Some(tags) = &input.tags {
             check_tags(tags)?;
         }
+        self.ensure_node_budget(1)?;
         let group_id = uuid::parse(group_uuid)?;
         let mut entry = new_entry(input.title.clone())?;
         if let Some(username) = &input.username {
@@ -1527,9 +1887,7 @@ impl Vault {
         }
         if let Some(password) = &patch.password {
             let equal = entry.password().is_some_and(|value| {
-                value
-                    .try_eq(&ProtectedValue::from_text(password.clone()))
-                    .unwrap_or(false)
+                secrets_equal(value, &ProtectedValue::from_text(password.clone())).unwrap_or(false)
             });
             changed |= !equal;
         }
@@ -1585,7 +1943,7 @@ impl Vault {
         let new_value = protected_field(key.to_owned(), value.to_owned(), protected)?;
         let changed = match entry.field(key) {
             Some(existing) => {
-                !existing.value.try_eq(&new_value.value).unwrap_or(false)
+                !secrets_equal(&existing.value, &new_value.value).unwrap_or(false)
                     || existing.protected != protected
             }
             None => true,
@@ -1633,28 +1991,60 @@ impl Vault {
     ) -> Result<(), KeePassError> {
         check_short("name", name)?;
         let id = uuid::parse(uuid)?;
-        let current: u64 = self
-            .db
-            .binary_pool
-            .records()
-            .iter()
-            .map(|record| u64::try_from(record.len()).unwrap_or(u64::MAX))
-            .sum();
-        let next = current.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
-        if next > self.limits.read.max_binary_bytes {
+        if self.db.find_entry(id).is_none() {
+            return Err(KeePassError::not_found());
+        }
+        // Drop unreferenced pool records before the cap check so a replacement
+        // is not rejected merely because a previous edit left a dead slot.
+        // History snapshots keep their previous records until history is trimmed.
+        compact_pool(&mut self.db)?;
+        let added = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if added > u64::try_from(self.limits.read.max_binary_record_bytes).unwrap_or(u64::MAX) {
+            return Err(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "attachment record exceeds the configured limit",
+            ));
+        }
+        let replaced = self.db.find_entry(id).and_then(|entry| {
+            entry
+                .attachments
+                .iter()
+                .find(|attachment| attachment.name == name)
+                .map(|attachment| attachment.reference)
+        });
+        // Discount the replaced record only when this entry is its sole
+        // reference and history will not keep a snapshot of it. A history
+        // snapshot is taken before the live attachment is replaced, so an
+        // enabled history limit keeps the old record alive.
+        let history_retains = self.db.meta.history_max_items != Some(0);
+        let exclusive = !history_retains
+            && replaced.is_some_and(|reference| binary_refcount(&self.db, reference) == 1);
+        let replaced_len = if exclusive {
+            replaced
+                .and_then(|reference| self.db.binary_pool.get(reference))
+                .map_or(0, |record| u64::try_from(record.len()).unwrap_or(u64::MAX))
+        } else {
+            0
+        };
+        let current = pool_bytes(&self.db);
+        let next = current.saturating_sub(replaced_len).saturating_add(added);
+        if next > self.limits.read.max_binary_bytes || next > attachment_save_budget(&self.limits) {
             return Err(KeePassError::new(
                 KeePassErrorCode::Limit,
                 "attachment bytes exceed the configured limit",
             ));
         }
-        if self.db.binary_pool.len() >= self.limits.read.max_binary_records {
+        let records = self.db.binary_pool.len();
+        let record_budget = if exclusive {
+            records.saturating_sub(1)
+        } else {
+            records
+        };
+        if record_budget >= self.limits.read.max_binary_records {
             return Err(KeePassError::new(
                 KeePassErrorCode::Limit,
                 "attachment record count exceeds the configured limit",
             ));
-        }
-        if self.db.find_entry(id).is_none() {
-            return Err(KeePassError::not_found());
         }
         let reference = self
             .db
@@ -1788,6 +2178,28 @@ impl Vault {
             .collect()
     }
 
+    /// Streams `entryHistory` into the bounded JSON envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VAEL_KEEPASS_NOT_FOUND` for a missing entry and
+    /// `VAEL_KEEPASS_LIMIT` when the next snapshot would exceed the cap.
+    pub fn history_json(&self, uuid: &str) -> Result<String, KeePassError> {
+        let id = uuid::parse(uuid)?;
+        let entry = self.db.find_entry(id).ok_or_else(KeePassError::not_found)?;
+        let parent_id =
+            find_entry_parent_id(&self.db.root, id).ok_or_else(KeePassError::internal)?;
+        let parent = find_group(&self.db.root, parent_id).ok_or_else(KeePassError::internal)?;
+        let title = entry_display_title(&self.db, entry);
+        let mut ancestors = Vec::new();
+        let _ = fill_entry_ancestors(&self.db.root, id, &mut ancestors);
+        let mut writer = super::json::BoundedJsonWriter::begin_ok_array()?;
+        for snapshot in &entry.history {
+            write_history_snapshot(&mut writer, &self.db, parent, snapshot, &ancestors, &title)?;
+        }
+        writer.finish()
+    }
+
     /// Restores a history snapshot and pushes the replaced live entry.
     ///
     /// # Errors
@@ -1840,6 +2252,12 @@ impl Vault {
         let id = uuid::parse(uuid)?;
         let entry = self.db.find_entry(id).ok_or_else(KeePassError::not_found)?;
         let uri = otp::read_entry_otp(entry)?;
+        if uri.encoder() == neotales_keepass::OtpEncoder::Steam && uri.secret().len() < 16 {
+            return Err(KeePassError::new(
+                KeePassErrorCode::Invalid,
+                "Steam OTP secret must be at least 16 bytes",
+            ));
+        }
         let code = uri
             .generate_code(timestamp)
             .map_err(KeePassError::from_kdbx)?;
@@ -1853,7 +2271,8 @@ impl Vault {
     /// Returns `VAEL_KEEPASS_MALFORMED` for an invalid URI and
     /// `VAEL_KEEPASS_NOT_FOUND` for a missing entry.
     pub fn set_otp(&mut self, uuid: &str, uri: &str) -> Result<(), KeePassError> {
-        let parsed = OtpUri::parse(uri).map_err(KeePassError::from_kdbx)?;
+        let otp_uri = zeroize::Zeroizing::new(uri.to_owned());
+        let parsed = OtpUri::parse(otp_uri.as_str()).map_err(KeePassError::from_kdbx)?;
         let id = uuid::parse(uuid)?;
         let meta = self.db.meta.clone();
         let entry = find_entry_mut(&mut self.db.root, id).ok_or_else(KeePassError::not_found)?;
@@ -1953,6 +2372,10 @@ impl Vault {
         {
             return Err(KeePassError::cycle());
         }
+        let added = find_group(&self.db.root, id)
+            .map(subtree_depth)
+            .unwrap_or(1);
+        self.ensure_depth(new_parent_id, added)?;
         let now = now_timestamp();
         if self.db.find_entry(id).is_some() {
             let old_parent =
@@ -2070,9 +2493,10 @@ impl Vault {
 
     /// Merges another document into this one.
     ///
-    /// Metadata and deleted objects are not merged. The merge is rejected
-    /// before any mutation when the combined entry/group count or binary-pool
-    /// bytes would exceed this handle's selected budget.
+    /// Metadata and deleted objects are not merged. The limit check uses the
+    /// post-merge union of entry/group UUIDs and attachment bytes, not the sum
+    /// of the two trees, so merging a vault with a copy of itself stays within
+    /// a budget the live document already satisfies.
     ///
     /// # Errors
     ///
@@ -2084,23 +2508,75 @@ impl Vault {
         source: &Vault,
         strategy: MergeStrategyOption,
     ) -> Result<(), KeePassError> {
-        let nodes = count_nodes(&self.db).saturating_add(count_nodes(&source.db));
-        if nodes > self.limits.max_entries {
+        let snapshot = self.db.clone();
+        if let Err(error) = self.db.merge_from(&source.db, strategy.to_crate()) {
+            self.db = snapshot;
+            return Err(KeePassError::from_kdbx(error));
+        }
+        if count_nodes(&self.db) > self.limits.max_entries {
+            self.db = snapshot;
             return Err(KeePassError::new(
                 KeePassErrorCode::Limit,
                 "merged entry count exceeds the configured limit",
             ));
         }
-        let bytes = pool_bytes(&self.db).saturating_add(pool_bytes(&source.db));
-        if bytes > self.limits.read.max_binary_bytes {
+        if pool_bytes(&self.db) > self.limits.read.max_binary_bytes
+            || pool_bytes(&self.db) > attachment_save_budget(&self.limits)
+        {
+            self.db = snapshot;
             return Err(KeePassError::new(
                 KeePassErrorCode::Limit,
                 "merged attachment bytes exceed the configured limit",
             ));
         }
-        self.db
-            .merge_from(&source.db, strategy.to_crate())
-            .map_err(KeePassError::from_kdbx)
+        if self.db.binary_pool.len() > self.limits.read.max_binary_records {
+            self.db = snapshot;
+            return Err(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "merged attachment record count exceeds the configured limit",
+            ));
+        }
+        if self
+            .db
+            .binary_pool
+            .records()
+            .iter()
+            .any(|record| record.len() > self.limits.read.max_binary_record_bytes)
+        {
+            self.db = snapshot;
+            return Err(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "merged attachment record exceeds the configured limit",
+            ));
+        }
+        if let Err(error) = enforce_loaded_bounds(&mut self.db, &self.limits) {
+            self.db = snapshot;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn ensure_depth(&self, parent: KdbxUuid, added: usize) -> Result<(), KeePassError> {
+        let parent_depth = group_depth(&self.db.root, parent).unwrap_or(1);
+        let next = parent_depth.saturating_add(added);
+        if next > self.limits.read.max_xml_depth {
+            return Err(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "KDBX group depth exceeds the configured limit",
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_node_budget(&self, additional: u64) -> Result<(), KeePassError> {
+        let next = count_nodes(&self.db).saturating_add(additional);
+        if next > self.limits.max_entries {
+            return Err(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "KDBX entry count exceeds the configured limit",
+            ));
+        }
+        Ok(())
     }
 
     fn recycle_bin_id(&self) -> Option<KdbxUuid> {
@@ -2115,6 +2591,8 @@ impl Vault {
         if let Some(id) = self.recycle_bin_id() {
             return Ok(id);
         }
+        self.ensure_node_budget(1)?;
+        self.ensure_depth(self.db.root.id, 1)?;
         let mut group = new_group("Recycle Bin")?;
         let id = group.id;
         group.icon_id = 43;
@@ -2150,6 +2628,9 @@ impl Vault {
             db: self.db.clone(),
             limits: self.limits,
             write_options: self.write_options,
+            loaded_version: self.loaded_version,
+            kdbx3_rounds: self.kdbx3_rounds,
+            kdbx3_compression: self.kdbx3_compression,
         }
     }
 }
@@ -2276,24 +2757,29 @@ fn push_history(entry: &mut Entry, meta: &KeePassMeta) -> Result<(), KeePassErro
     Ok(())
 }
 
+const FALLBACK_HISTORY_ITEMS: usize = 100;
+const FALLBACK_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
+
 fn trim_history(history: &mut Vec<Entry>, meta: &KeePassMeta) {
-    if let Some(limit) = meta.history_max_items
-        && limit >= 0
-    {
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        while history.len() > limit {
-            history.remove(0);
-        }
+    let item_limit = match meta.history_max_items {
+        Some(limit) if limit >= 0 => usize::try_from(limit)
+            .unwrap_or(usize::MAX)
+            .min(FALLBACK_HISTORY_ITEMS),
+        _ => FALLBACK_HISTORY_ITEMS,
+    };
+    while history.len() > item_limit {
+        history.remove(0);
     }
-    if let Some(limit) = meta.history_max_size
-        && limit >= 0
-    {
-        let limit = u64::try_from(limit).unwrap_or(u64::MAX);
-        let mut total: u64 = history.iter().map(entry_approx_size).sum();
-        while total > limit && !history.is_empty() {
-            let removed = history.remove(0);
-            total = total.saturating_sub(entry_approx_size(&removed));
-        }
+    let byte_limit = match meta.history_max_size {
+        Some(limit) if limit >= 0 => u64::try_from(limit)
+            .unwrap_or(u64::MAX)
+            .min(FALLBACK_HISTORY_BYTES),
+        _ => FALLBACK_HISTORY_BYTES,
+    };
+    let mut total: u64 = history.iter().map(entry_approx_size).sum();
+    while total > byte_limit && !history.is_empty() {
+        let removed = history.remove(0);
+        total = total.saturating_sub(entry_approx_size(&removed));
     }
 }
 
@@ -2320,18 +2806,189 @@ fn entry_approx_size(entry: &Entry) -> u64 {
     u64::try_from(total).unwrap_or(u64::MAX)
 }
 
-/// Counts groups plus entries including history snapshots.
+/// Counts groups plus live entries.
+///
+/// History snapshots are excluded: they are bounded by `history_max_items` /
+/// `history_max_size`, so editing an entry cannot push a vault that was under
+/// `max_entries` over that cap on reopen.
 fn count_nodes(db: &KeePassDatabase) -> u64 {
     let mut groups = 0u64;
     let mut entries = 0u64;
     db.walk(
         |_| groups = groups.saturating_add(1),
-        |entry| {
-            let history = u64::try_from(entry.history.len()).unwrap_or(u64::MAX);
-            entries = entries.saturating_add(1).saturating_add(history);
-        },
+        |_| entries = entries.saturating_add(1),
     );
     groups.saturating_add(entries)
+}
+
+/// Reads the KDBX minor/major version at bytes 8..12.
+///
+/// Signatures must match the KeePass magic. Newly created vaults have no
+/// header, so callers keep `None` until the first successful open.
+fn kdbx4_only_override(overrides: &SaveOverrides) -> bool {
+    matches!(overrides.cipher, Some(KdbxOuterCipher::ChaCha20))
+        || matches!(overrides.kdf, Some(KdbxKdf::Argon2d | KdbxKdf::Argon2id))
+        || overrides.argon2_memory_kib.is_some()
+        || overrides.argon2_time.is_some()
+        || overrides.argon2_lanes.is_some()
+}
+
+fn kdbx3_header_params(bytes: &[u8]) -> (Option<u64>, Option<KdbxCompression>) {
+    if bytes.len() < 12 {
+        return (None, None);
+    }
+    let mut offset = 12usize;
+    let mut rounds = None;
+    let mut compression = None;
+    while offset + 3 <= bytes.len() {
+        let id = bytes[offset];
+        let len = u16::from_le_bytes([bytes[offset + 1], bytes[offset + 2]]) as usize;
+        offset += 3;
+        if offset + len > bytes.len() {
+            break;
+        }
+        let value = &bytes[offset..offset + len];
+        offset += len;
+        if id == 0 {
+            break;
+        }
+        if id == 3 && value.len() == 4 {
+            let flag = u32::from_le_bytes(value.try_into().unwrap_or([0; 4]));
+            compression = Some(if flag == 0 {
+                KdbxCompression::None
+            } else {
+                KdbxCompression::GZip
+            });
+        }
+        if id == 6 && value.len() == 8 {
+            rounds = Some(u64::from_le_bytes(value.try_into().unwrap_or([0; 8])));
+        }
+    }
+    (rounds, compression)
+}
+
+fn loaded_version_from_header(bytes: &[u8]) -> Option<&'static str> {
+    const SIG1: u32 = 0x9aa2_d903;
+    const SIG2: u32 = 0xb54b_fb67;
+    if bytes.len() < 12 {
+        return None;
+    }
+    let sig1 = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let sig2 = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if sig1 != SIG1 || sig2 != SIG2 {
+        return None;
+    }
+    let minor = u16::from_le_bytes(bytes[8..10].try_into().ok()?);
+    let major = u16::from_le_bytes(bytes[10..12].try_into().ok()?);
+    match (major, minor) {
+        (3, 0 | 1) => Some("3.1"),
+        (4, 0) => Some("4.0"),
+        (4, 1) => Some("4.1"),
+        _ => None,
+    }
+}
+
+/// Byte budget for the binary pool that still leaves XML, header, and HMAC
+/// framing inside `max_input_bytes` on save.
+fn attachment_save_budget(limits: &Limits) -> u64 {
+    let input = limits.read.max_input_bytes;
+    let headroom = (input / 8).max(64 * 1024).min(input / 2);
+    input.saturating_sub(headroom)
+}
+
+/// Constant-time equality of two protected values.
+///
+/// Reveals into zeroizing buffers and XOR-folds the lengths and every byte so
+/// a differing prefix does not return early.
+fn secrets_equal(left: &ProtectedValue, right: &ProtectedValue) -> Result<bool, KeePassError> {
+    let left_bytes = left.reveal_bytes().map_err(KeePassError::from_kdbx)?;
+    let right_bytes = right.reveal_bytes().map_err(KeePassError::from_kdbx)?;
+    Ok(constant_time_eq(
+        left_bytes.as_slice(),
+        right_bytes.as_slice(),
+    ))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    let shared = left.len().min(right.len());
+    let mut index = 0;
+    while index < shared {
+        diff |= usize::from(left[index] ^ right[index]);
+        index += 1;
+    }
+    diff == 0
+}
+
+fn field_matches(haystack: &str, needle: &str, ordinal: bool) -> bool {
+    if ordinal {
+        haystack.contains(needle)
+    } else {
+        haystack.to_ascii_lowercase().contains(needle)
+    }
+}
+
+fn group_depth(group: &Group, id: KdbxUuid) -> Option<usize> {
+    fn walk(group: &Group, id: KdbxUuid, depth: usize) -> Option<usize> {
+        if group.id == id {
+            return Some(depth);
+        }
+        for child in &group.groups {
+            if let Some(found) = walk(child, id, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    walk(group, id, 1)
+}
+
+fn subtree_depth(group: &Group) -> usize {
+    1 + group.groups.iter().map(subtree_depth).max().unwrap_or(0)
+}
+
+fn enforce_loaded_bounds(db: &mut KeePassDatabase, limits: &Limits) -> Result<(), KeePassError> {
+    if subtree_depth(&db.root) > limits.read.max_xml_depth {
+        return Err(KeePassError::new(
+            KeePassErrorCode::Limit,
+            "KDBX group depth exceeds the configured limit",
+        ));
+    }
+    let meta = db.meta.clone();
+    fn trim_entries(group: &mut Group, meta: &KeePassMeta) {
+        for entry in &mut group.entries {
+            trim_history(&mut entry.history, meta);
+        }
+        for child in &mut group.groups {
+            trim_entries(child, meta);
+        }
+    }
+    trim_entries(&mut db.root, &meta);
+    Ok(())
+}
+
+fn binary_refcount(db: &KeePassDatabase, reference: usize) -> usize {
+    let mut count = 0usize;
+    fn walk_entry(entry: &Entry, reference: usize, count: &mut usize) {
+        for attachment in &entry.attachments {
+            if attachment.reference == reference {
+                *count = count.saturating_add(1);
+            }
+        }
+        for snapshot in &entry.history {
+            walk_entry(snapshot, reference, count);
+        }
+    }
+    fn walk_group(group: &Group, reference: usize, count: &mut usize) {
+        for entry in &group.entries {
+            walk_entry(entry, reference, count);
+        }
+        for child in &group.groups {
+            walk_group(child, reference, count);
+        }
+    }
+    walk_group(&db.root, reference, &mut count);
+    count
 }
 
 fn pool_bytes(db: &KeePassDatabase) -> u64 {
@@ -2459,102 +3116,433 @@ pub fn parse_otp(uri: &str) -> Result<OtpConfig, KeePassError> {
     otp::parse_otp_uri(uri)
 }
 
-fn search_group(
-    db: &KeePassDatabase,
-    group: &Group,
-    path_prefix: &str,
-    is_root: bool,
-    needle: &str,
-    hits: &mut Vec<SearchHit>,
-) {
-    let group_path = if is_root {
-        String::new()
-    } else if path_prefix.is_empty() {
-        group.name.clone()
-    } else {
-        format!("{path_prefix}/{}", group.name)
-    };
-    if !is_root && group.name.to_ascii_lowercase().contains(needle) {
-        hits.push(SearchHit {
-            kind: "group",
-            uuid: uuid::format(&group.id),
-            path: group_path.clone(),
-            field: "name",
-        });
+fn list_start(vault: &Vault, group: Option<KdbxUuid>) -> Result<&Group, KeePassError> {
+    match group {
+        Some(id) => find_group(&vault.db.root, id).ok_or_else(KeePassError::not_found),
+        None => Ok(&vault.db.root),
     }
-    for entry in &group.entries {
-        let protect_title = db.meta.protect_title || title_field_protected(entry);
-        let display_title = if protect_title {
-            PROTECTED_TITLE.to_owned()
-        } else {
-            snapshot_standard_text(entry, "Title").unwrap_or_default()
-        };
-        let entry_path = if group_path.is_empty() {
-            display_title.to_owned()
-        } else {
-            format!("{group_path}/{display_title}")
-        };
-        if !protect_title && display_title.to_ascii_lowercase().contains(needle) {
-            hits.push(SearchHit {
-                kind: "entry",
-                uuid: uuid::format(&entry.id),
-                path: entry_path.clone(),
-                field: "title",
-            });
-        }
-        if !db.meta.protect_username
-            && snapshot_standard_text(entry, "UserName")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .contains(needle)
-        {
-            hits.push(SearchHit {
-                kind: "entry",
-                uuid: uuid::format(&entry.id),
-                path: entry_path.clone(),
-                field: "username",
-            });
-        }
-        if !db.meta.protect_url
-            && snapshot_standard_text(entry, "URL")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .contains(needle)
-        {
-            hits.push(SearchHit {
-                kind: "entry",
-                uuid: uuid::format(&entry.id),
-                path: entry_path.clone(),
-                field: "url",
-            });
-        }
-        if !db.meta.protect_notes
-            && snapshot_standard_text(entry, "Notes")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .contains(needle)
-        {
-            hits.push(SearchHit {
-                kind: "entry",
-                uuid: uuid::format(&entry.id),
-                path: entry_path.clone(),
-                field: "notes",
-            });
-        }
-        if entry
-            .tags
-            .iter()
-            .any(|tag| tag.to_ascii_lowercase().contains(needle))
-        {
-            hits.push(SearchHit {
-                kind: "entry",
-                uuid: uuid::format(&entry.id),
-                path: entry_path,
-                field: "tag",
-            });
-        }
+}
+
+impl Vault {
+    fn list_start(&self, group: Option<KdbxUuid>) -> Result<&Group, KeePassError> {
+        list_start(self, group)
+    }
+}
+
+fn fill_group_ancestors<'a>(group: &'a Group, target: KdbxUuid, stack: &mut Vec<&'a str>) -> bool {
+    if group.id == target {
+        return true;
     }
     for child in &group.groups {
-        search_group(db, child, &group_path, false, needle, hits);
+        stack.push(child.name.as_str());
+        if fill_group_ancestors(child, target, stack) {
+            return true;
+        }
+        stack.pop();
+    }
+    false
+}
+
+fn fill_entry_ancestors<'a>(group: &'a Group, target: KdbxUuid, stack: &mut Vec<&'a str>) -> bool {
+    if group.entries.iter().any(|entry| entry.id == target) {
+        return true;
+    }
+    for child in &group.groups {
+        stack.push(child.name.as_str());
+        if fill_entry_ancestors(child, target, stack) {
+            return true;
+        }
+        stack.pop();
+    }
+    false
+}
+
+fn join_path(ancestors: &[&str], leaf: Option<&str>) -> String {
+    let mut out = String::new();
+    for (index, part) in ancestors.iter().enumerate() {
+        if index > 0 {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    if let Some(leaf) = leaf {
+        if !ancestors.is_empty() {
+            out.push('/');
+        }
+        out.push_str(leaf);
+    }
+    out
+}
+
+fn for_each_listed_entry<'a, E>(
+    db: &'a KeePassDatabase,
+    start: &'a Group,
+    recursive: bool,
+    mut emit: impl FnMut(&'a KeePassDatabase, &'a Group, &'a Entry, &[&str]) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut ancestors = Vec::new();
+    if start.id != db.root.id {
+        let _ = fill_group_ancestors(&db.root, start.id, &mut ancestors);
+    }
+    fn visit<'a, E>(
+        db: &'a KeePassDatabase,
+        group: &'a Group,
+        ancestors: &mut Vec<&'a str>,
+        recursive: bool,
+        emit: &mut impl FnMut(&'a KeePassDatabase, &'a Group, &'a Entry, &[&str]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for entry in &group.entries {
+            emit(db, group, entry, ancestors)?;
+        }
+        if recursive {
+            for child in &group.groups {
+                ancestors.push(child.name.as_str());
+                visit(db, child, ancestors, true, emit)?;
+                ancestors.pop();
+            }
+        }
+        Ok(())
+    }
+    visit(db, start, &mut ancestors, recursive, &mut emit)
+}
+
+fn for_each_listed_group<'a>(
+    root: &'a Group,
+    start: &'a Group,
+    recursive: bool,
+    mut emit: impl FnMut(&'a Group, &'a Group, &[&str]),
+) {
+    let mut ancestors = Vec::new();
+    if start.id != root.id {
+        let _ = fill_group_ancestors(root, start.id, &mut ancestors);
+    }
+    fn visit<'a>(
+        parent: &'a Group,
+        ancestors: &mut Vec<&'a str>,
+        recursive: bool,
+        emit: &mut impl FnMut(&'a Group, &'a Group, &[&str]),
+    ) {
+        for child in &parent.groups {
+            ancestors.push(child.name.as_str());
+            emit(parent, child, ancestors);
+            if recursive {
+                visit(child, ancestors, true, emit);
+            }
+            ancestors.pop();
+        }
+    }
+    visit(start, &mut ancestors, recursive, &mut emit);
+}
+
+fn write_live_entry(
+    writer: &mut super::json::BoundedJsonWriter,
+    db: &KeePassDatabase,
+    parent: &Group,
+    entry: &Entry,
+    ancestors: &[&str],
+    path_leaf: Option<&str>,
+) -> Result<(), KeePassError> {
+    let mark = writer.begin_item()?;
+    let result = (|| {
+        writer.push_str("{\"kind\":\"entry\",\"uuid\":")?;
+        let uuid = uuid::format(&entry.id);
+        writer.push_escaped(&uuid)?;
+        writer.push_str(",\"parentUuid\":")?;
+        let parent_uuid = uuid::format(&parent.id);
+        writer.push_escaped(&parent_uuid)?;
+        writer.push_str(",\"path\":")?;
+        let title = entry_display_title(db, entry);
+        let path_leaf = path_leaf.unwrap_or(title.as_str());
+        writer.push_joined_path(ancestors, Some(path_leaf))?;
+        writer.push_str(",\"title\":")?;
+        writer.push_escaped(&title)?;
+        writer.push_str(",\"username\":")?;
+        let username = exposed_standard_text(entry, "UserName", db.meta.protect_username);
+        writer.push_option(username.as_deref())?;
+        writer.push_str(",\"password\":{\"protected\":true,\"length\":")?;
+        writer.push_usize(entry.password().map_or(0, |value| value.len()))?;
+        writer.push_str("},\"url\":")?;
+        let url = exposed_standard_text(entry, "URL", db.meta.protect_url);
+        writer.push_option(url.as_deref())?;
+        writer.push_str(",\"notes\":")?;
+        let notes = exposed_standard_text(entry, "Notes", db.meta.protect_notes);
+        writer.push_option(notes.as_deref())?;
+        writer.push_str(",\"tags\":")?;
+        writer.push_string_list(&entry.tags)?;
+        writer.push_str(",\"iconId\":")?;
+        writer.push_u64(u64::from(entry.icon_id))?;
+        writer.push_str(",\"customIconId\":")?;
+        let icon = uuid::format_optional(entry.custom_icon_id);
+        writer.push_option(icon.as_deref())?;
+        writer.push_str(",\"times\":")?;
+        writer.push_times(&times_from_millis(&entry.times))?;
+        writer.push_str(",\"fields\":[")?;
+        write_live_fields(writer, entry)?;
+        writer.push_str("],\"attachments\":[")?;
+        write_live_attachments(writer, db, entry)?;
+        writer.push_str("],\"historyCount\":")?;
+        writer.push_usize(entry.history.len())?;
+        writer.push_str(",\"hasOtp\":")?;
+        writer.push_bool(otp::has_otp_field(entry))?;
+        writer.push_str(",\"canSaveLosslessly\":")?;
+        writer.push_bool(db.can_save_losslessly())?;
+        writer.push_str("}")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        writer.rollback_item(mark);
+    }
+    result
+}
+
+fn write_live_fields(
+    writer: &mut super::json::BoundedJsonWriter,
+    entry: &Entry,
+) -> Result<(), KeePassError> {
+    let mut index = 0usize;
+    for field in entry.fields() {
+        if STANDARD_KEYS.contains(&field.key()) {
+            continue;
+        }
+        if index > 0 {
+            writer.push_str(",")?;
+        }
+        index += 1;
+        let protected =
+            field.protected || field.protect_in_memory || otp::is_otp_field(field.key());
+        if protected {
+            writer.push_str("{\"key\":")?;
+            writer.push_escaped(field.key())?;
+            writer.push_str(",\"protected\":true,\"length\":")?;
+            writer.push_usize(field.value.len())?;
+            writer.push_str("}")?;
+        } else {
+            let value = field.value.reveal_text().map_err(|_| {
+                KeePassError::new(KeePassErrorCode::Malformed, "field is not UTF-8")
+            })?;
+            writer.push_str("{\"key\":")?;
+            writer.push_escaped(field.key())?;
+            writer.push_str(",\"value\":")?;
+            writer.push_escaped(value.as_str())?;
+            writer.push_str(",\"protected\":false}")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_live_attachments(
+    writer: &mut super::json::BoundedJsonWriter,
+    db: &KeePassDatabase,
+    entry: &Entry,
+) -> Result<(), KeePassError> {
+    for (index, attachment) in entry.attachments.iter().enumerate() {
+        if index > 0 {
+            writer.push_str(",")?;
+        }
+        let record = db.binary_pool.get(attachment.reference);
+        writer.push_str("{\"name\":")?;
+        writer.push_escaped(&attachment.name)?;
+        writer.push_str(",\"protected\":")?;
+        writer.push_bool(record.is_some_and(|record| record.protected))?;
+        writer.push_str(",\"length\":")?;
+        writer.push_usize(record.map_or(0, |record| record.len()))?;
+        writer.push_str("}")?;
+    }
+    Ok(())
+}
+
+fn write_live_group(
+    writer: &mut super::json::BoundedJsonWriter,
+    parent: &Group,
+    group: &Group,
+    ancestors: &[&str],
+) -> Result<(), KeePassError> {
+    let mark = writer.begin_item()?;
+    let result = (|| {
+        writer.push_str("{\"kind\":\"group\",\"uuid\":")?;
+        let uuid = uuid::format(&group.id);
+        writer.push_escaped(&uuid)?;
+        writer.push_str(",\"parentUuid\":")?;
+        let parent_uuid = uuid::format(&parent.id);
+        writer.push_escaped(&parent_uuid)?;
+        writer.push_str(",\"path\":")?;
+        writer.push_joined_path(ancestors, None)?;
+        writer.push_str(",\"name\":")?;
+        writer.push_escaped(&group.name)?;
+        writer.push_str(",\"notes\":")?;
+        writer.push_escaped(&group.notes)?;
+        writer.push_str(",\"tags\":")?;
+        writer.push_string_list(&group.tags)?;
+        writer.push_str(",\"iconId\":")?;
+        writer.push_u64(u64::from(group.icon_id))?;
+        writer.push_str(",\"customIconId\":")?;
+        let icon = uuid::format_optional(group.custom_icon_id);
+        writer.push_option(icon.as_deref())?;
+        writer.push_str(",\"isExpanded\":")?;
+        writer.push_bool(group.is_expanded)?;
+        writer.push_str(",\"times\":")?;
+        writer.push_times(&times_from_millis(&group.times))?;
+        writer.push_str(",\"entryCount\":")?;
+        writer.push_usize(group.entries.len())?;
+        writer.push_str(",\"groupCount\":")?;
+        writer.push_usize(group.groups.len())?;
+        writer.push_str("}")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        writer.rollback_item(mark);
+    }
+    result
+}
+
+fn write_search_hit_bounded(
+    writer: &mut super::json::BoundedJsonWriter,
+    hit: &SearchHit,
+) -> Result<(), KeePassError> {
+    let mark = writer.begin_item()?;
+    let result = (|| {
+        writer.push_str("{\"kind\":")?;
+        writer.push_escaped(hit.kind)?;
+        writer.push_str(",\"uuid\":")?;
+        writer.push_escaped(&hit.uuid)?;
+        writer.push_str(",\"path\":")?;
+        writer.push_escaped(&hit.path)?;
+        writer.push_str(",\"field\":")?;
+        writer.push_escaped(hit.field)?;
+        writer.push_str("}")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        writer.rollback_item(mark);
+    }
+    result
+}
+
+fn write_history_snapshot(
+    writer: &mut super::json::BoundedJsonWriter,
+    db: &KeePassDatabase,
+    parent: &Group,
+    snapshot: &Entry,
+    ancestors: &[&str],
+    title: &str,
+) -> Result<(), KeePassError> {
+    // History snapshots keep the live entry's path, not the snapshot title.
+    write_live_entry(writer, db, parent, snapshot, ancestors, Some(title))
+}
+
+fn search_group<'a, F>(
+    db: &KeePassDatabase,
+    group: &'a Group,
+    ancestors: &mut Vec<&'a str>,
+    is_root: bool,
+    needle: &str,
+    ordinal: bool,
+    on_hit: &mut F,
+) -> Result<(), KeePassError>
+where
+    F: FnMut(SearchHit) -> Result<(), KeePassError>,
+{
+    if !is_root {
+        ancestors.push(group.name.as_str());
+    }
+    let result = (|| {
+        if !is_root && field_matches(&group.name, needle, ordinal) {
+            on_hit(SearchHit {
+                kind: "group",
+                uuid: uuid::format(&group.id),
+                path: join_path(ancestors, None),
+                field: "name",
+            })?;
+        }
+        for entry in &group.entries {
+            let protect_title = db.meta.protect_title || title_field_protected(entry);
+            let display_title = if protect_title {
+                PROTECTED_TITLE.to_owned()
+            } else {
+                snapshot_standard_text(entry, "Title").unwrap_or_default()
+            };
+            let entry_path = join_path(ancestors, Some(display_title.as_str()));
+            if !protect_title && field_matches(&display_title, needle, ordinal) {
+                on_hit(SearchHit {
+                    kind: "entry",
+                    uuid: uuid::format(&entry.id),
+                    path: entry_path.clone(),
+                    field: "title",
+                })?;
+            }
+            if let Some(username) =
+                exposed_standard_text(entry, "UserName", db.meta.protect_username)
+                && field_matches(&username, needle, ordinal)
+            {
+                on_hit(SearchHit {
+                    kind: "entry",
+                    uuid: uuid::format(&entry.id),
+                    path: entry_path.clone(),
+                    field: "username",
+                })?;
+            }
+            if let Some(url) = exposed_standard_text(entry, "URL", db.meta.protect_url)
+                && field_matches(&url, needle, ordinal)
+            {
+                on_hit(SearchHit {
+                    kind: "entry",
+                    uuid: uuid::format(&entry.id),
+                    path: entry_path.clone(),
+                    field: "url",
+                })?;
+            }
+            if let Some(notes) = exposed_standard_text(entry, "Notes", db.meta.protect_notes)
+                && field_matches(&notes, needle, ordinal)
+            {
+                on_hit(SearchHit {
+                    kind: "entry",
+                    uuid: uuid::format(&entry.id),
+                    path: entry_path.clone(),
+                    field: "notes",
+                })?;
+            }
+            if entry
+                .tags
+                .iter()
+                .any(|tag| field_matches(tag, needle, ordinal))
+            {
+                on_hit(SearchHit {
+                    kind: "entry",
+                    uuid: uuid::format(&entry.id),
+                    path: entry_path,
+                    field: "tag",
+                })?;
+            }
+        }
+        for child in &group.groups {
+            search_group(db, child, ancestors, false, needle, ordinal, on_hit)?;
+        }
+        Ok(())
+    })();
+    if !is_root {
+        ancestors.pop();
+    }
+    result
+}
+
+#[cfg(test)]
+mod version_header_tests {
+    use super::loaded_version_from_header;
+
+    fn header(major: u16, minor: u16) -> [u8; 12] {
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&0x9aa2_d903u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0xb54b_fb67u32.to_le_bytes());
+        bytes[8..10].copy_from_slice(&minor.to_le_bytes());
+        bytes[10..12].copy_from_slice(&major.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn distinguishes_4_0_from_4_1_and_3_1() {
+        assert_eq!(loaded_version_from_header(&header(4, 0)), Some("4.0"));
+        assert_eq!(loaded_version_from_header(&header(4, 1)), Some("4.1"));
+        assert_eq!(loaded_version_from_header(&header(3, 1)), Some("3.1"));
+        assert_eq!(loaded_version_from_header(&[0; 12]), None);
     }
 }

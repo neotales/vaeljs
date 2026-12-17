@@ -260,6 +260,78 @@ where
     Ok(std::mem::take(&mut *buffer))
 }
 
+fn gcm_seal_in_place(
+    algorithm: SymmetricAlgorithm,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    buffer: &mut [u8],
+) -> Result<[u8; TAG_LEN], CipherError> {
+    match algorithm {
+        SymmetricAlgorithm::Aes128Gcm => gcm_seal_with::<Aes128Gcm>(key, iv, aad, buffer),
+        SymmetricAlgorithm::Aes192Gcm => gcm_seal_with::<Aes192Gcm>(key, iv, aad, buffer),
+        SymmetricAlgorithm::Aes256Gcm => gcm_seal_with::<Aes256Gcm>(key, iv, aad, buffer),
+        _ => Err(CipherError::new(CipherErrorCode::Unsupported)),
+    }
+}
+
+fn gcm_seal_with<A>(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    buffer: &mut [u8],
+) -> Result<[u8; TAG_LEN], CipherError>
+where
+    A: AeadInOut + AeadKeyInit,
+{
+    let nonce = AeadNonce::<A>::try_from(iv).map_err(|_| CipherError::new(CipherErrorCode::Iv))?;
+    let key_copy = Zeroizing::new(key.to_vec());
+    let cipher =
+        A::new_from_slice(&key_copy).map_err(|_| CipherError::new(CipherErrorCode::Key))?;
+    let tag = cipher
+        .encrypt_inout_detached(&nonce, aad, buffer.into())
+        .map_err(|_| CipherError::new(CipherErrorCode::Limit))?;
+    let mut tag_bytes = [0u8; TAG_LEN];
+    tag_bytes.copy_from_slice(tag.as_slice());
+    Ok(tag_bytes)
+}
+
+fn gcm_open_in_place(
+    algorithm: SymmetricAlgorithm,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    tag: &[u8],
+    buffer: &mut [u8],
+) -> Result<(), CipherError> {
+    match algorithm {
+        SymmetricAlgorithm::Aes128Gcm => gcm_open_with::<Aes128Gcm>(key, iv, aad, tag, buffer),
+        SymmetricAlgorithm::Aes192Gcm => gcm_open_with::<Aes192Gcm>(key, iv, aad, tag, buffer),
+        SymmetricAlgorithm::Aes256Gcm => gcm_open_with::<Aes256Gcm>(key, iv, aad, tag, buffer),
+        _ => Err(CipherError::new(CipherErrorCode::Unsupported)),
+    }
+}
+
+fn gcm_open_with<A>(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    tag: &[u8],
+    buffer: &mut [u8],
+) -> Result<(), CipherError>
+where
+    A: AeadInOut + AeadKeyInit,
+{
+    let nonce = AeadNonce::<A>::try_from(iv).map_err(|_| CipherError::new(CipherErrorCode::Iv))?;
+    let tag = AeadTag::<A>::try_from(tag).map_err(|_| CipherError::new(CipherErrorCode::Tag))?;
+    let key_copy = Zeroizing::new(key.to_vec());
+    let cipher =
+        A::new_from_slice(&key_copy).map_err(|_| CipherError::new(CipherErrorCode::Key))?;
+    cipher
+        .decrypt_inout_detached(&nonce, aad, buffer.into(), &tag)
+        .map_err(|_| CipherError::new(CipherErrorCode::Authentication))
+}
+
 /// One-shot bounded symmetric encryption for AES-128/192/256 GCM and CBC.
 ///
 /// Validates exact `key` and `iv` lengths, enforces [`MAX_CIPHER_INPUT_BYTES`]
@@ -715,11 +787,8 @@ impl Buffered {
         &self.bytes
     }
 
-    fn into_bytes(mut self) -> Zeroizing<Vec<u8>> {
-        let bytes = std::mem::take(&mut self.bytes);
-        self.budget.release(self.charged);
-        self.charged = 0;
-        bytes
+    fn bytes_mut(&mut self) -> &mut Zeroizing<Vec<u8>> {
+        &mut self.bytes
     }
 }
 
@@ -940,21 +1009,35 @@ impl CipherState {
             .algorithm
             .is_gcm()
             .then(|| aad.as_ref().map(Buffered::as_slice).unwrap_or(&[]));
-        let input_bytes = input.into_bytes();
+        // Hold `input`'s budget charge until the cipher returns so a concurrent
+        // object cannot reuse the reservation while this buffer is still live.
         match self.direction {
             CipherDirection::Encrypt => {
-                let result = cipher_encrypt(
-                    self.algorithm,
-                    &self.key,
-                    &self.iv,
-                    aad_opt,
-                    self.padding,
-                    &input_bytes,
-                )?;
                 if self.algorithm.is_gcm() {
-                    self.tag = result.tag;
+                    let mut input = input;
+                    let tag = gcm_seal_in_place(
+                        self.algorithm,
+                        &self.key,
+                        &self.iv,
+                        aad_opt.unwrap_or(&[]),
+                        input.bytes_mut(),
+                    )?;
+                    self.tag = Some(tag);
+                    let mut ciphertext = std::mem::take(input.bytes_mut());
+                    drop(input);
+                    Ok(std::mem::take(&mut *ciphertext))
+                } else {
+                    let encrypted = cipher_encrypt(
+                        self.algorithm,
+                        &self.key,
+                        &self.iv,
+                        aad_opt,
+                        self.padding,
+                        input.as_slice(),
+                    )?;
+                    drop(input);
+                    Ok(encrypted.ciphertext)
                 }
-                Ok(result.ciphertext)
             }
             CipherDirection::Decrypt => {
                 let tag_bytes = if self.algorithm.is_gcm() {
@@ -966,15 +1049,34 @@ impl CipherState {
                 } else {
                     None
                 };
-                cipher_decrypt(
-                    self.algorithm,
-                    &self.key,
-                    &self.iv,
-                    aad_opt,
-                    tag_bytes.as_ref().map(|tag| &tag[..]),
-                    self.padding,
-                    &input_bytes,
-                )
+                if self.algorithm.is_gcm() {
+                    let mut input = input;
+                    gcm_open_in_place(
+                        self.algorithm,
+                        &self.key,
+                        &self.iv,
+                        aad_opt.unwrap_or(&[]),
+                        tag_bytes
+                            .as_ref()
+                            .ok_or_else(|| CipherError::new(CipherErrorCode::MissingTag))?,
+                        input.bytes_mut(),
+                    )?;
+                    let mut plaintext = std::mem::take(input.bytes_mut());
+                    drop(input);
+                    Ok(std::mem::take(&mut *plaintext))
+                } else {
+                    let decrypted = cipher_decrypt(
+                        self.algorithm,
+                        &self.key,
+                        &self.iv,
+                        aad_opt,
+                        tag_bytes.as_ref().map(|tag| &tag[..]),
+                        self.padding,
+                        input.as_slice(),
+                    )?;
+                    drop(input);
+                    Ok(decrypted)
+                }
             }
         }
     }

@@ -1947,6 +1947,9 @@ const CRYPTO_EXPORTS: ModuleExports = ModuleExports {
     exports: &[
         "generateEnvelopeKey",
         "randomBytes",
+        "randomInt",
+        "scrypt",
+        "scryptAsync",
         "encrypt",
         "decrypt",
         "createEncryptor",
@@ -1955,6 +1958,8 @@ const CRYPTO_EXPORTS: ModuleExports = ModuleExports {
         "createHmac",
         "hashAsync",
         "hmacAsync",
+        "hmacVerify",
+        "hmacVerifyAsync",
         "pbkdf2",
         "pbkdf2Async",
         "bcryptHash",
@@ -1970,6 +1975,7 @@ const CRYPTO_EXPORTS: ModuleExports = ModuleExports {
         "blake3DeriveKey",
         "blake2b",
         "blake2s",
+        "timingSafeEqual",
     ],
     has_default: false,
 };

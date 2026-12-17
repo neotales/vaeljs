@@ -209,7 +209,7 @@ fn run_with_manifest() -> Result<(), Box<dyn std::error::Error>> {
 | `vael-chars` | Yes | `vael:chars` Unicode character predicates (`vaeljs-builtins/chars`). |
 | `vael-concurrency` | Yes | `vael:concurrency` structured concurrency, cancellation, and sync primitives (implies `vael-error`, `vael-results`). |
 | `vael-console` | Yes | `vael:console` formatted console (`vaeljs-builtins/console`). |
-| `vael-crypto` | Yes | `vael:crypto` 18 sync + 7 `*Async` ops including BLAKE2b/2s/3 (`vaeljs-std/crypto`). |
+| `vael-crypto` | Yes | `vael:crypto` 22 sync + 9 `*Async` ops including BLAKE2b/2s/3 (`vaeljs-std/crypto`). |
 | `vael-darwin-plist` | Yes | Pure-Rust XML and binary `bplist00` codec (`vael:darwin/plist`; Wasm-compatible). |
 | `vael-darwin` | Yes | All 3 `vael:darwin/*` modules (`keychain`, `launchd`, `plist`; host bindings native-only). |
 | `vael-dotenv` | Yes | `vael:dotenv` zero-I/O dotenv parser, document builder, and expansion (Wasm-compatible). |

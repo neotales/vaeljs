@@ -293,15 +293,16 @@ fn crypto_accepts_shared_and_resizable_backing_buffers() {
 import { decrypt, encrypt } from "vael:crypto";
 const key = new Uint8Array(32).fill(0x2a);
 
-// A view over a SharedArrayBuffer, with an offset and an explicit length.
+// A view over a SharedArrayBuffer is rejected: the copy is not one coherent snapshot.
 const shared = new SharedArrayBuffer(8);
 const sharedView = new Uint8Array(shared, 2, 3);
 sharedView.set([7, 8, 9]);
-const sharedOut = decrypt(key, encrypt(key, sharedView));
-if (sharedOut.length !== 3 || sharedOut[0] !== 7 || sharedOut[2] !== 9) {
-    throw Error("shared view roundtrip");
+try {
+    encrypt(key, sharedView);
+    throw Error("shared view was accepted");
+} catch (error) {
+    if (error.code !== "VAEL_CRYPTO_SHARED") throw Error("shared code " + error.code);
 }
-if (shared.byteLength !== 8) throw Error("shared buffer changed");
 
 // A view over a resizable ArrayBuffer.
 const resizable = new ArrayBuffer(4, { maxByteLength: 16 });
@@ -321,13 +322,15 @@ const trackingOut = decrypt(key, encrypt(key, tracking));
 if (trackingOut.length !== 12) throw Error("tracking view length");
 
 // Shrinking a resizable buffer until a fixed-length view is out of bounds is
-// exposed by V8 as a zero-length view. The module encrypts exactly that view:
-// it does not read stale bytes and does not fail. Encrypting the view before
-// and after the shrink must therefore differ in length.
+// rejected, matching QuickJS, instead of treated as an empty view.
 resizable.resize(1);
 if (resizableView.length !== 0) throw Error("out-of-bounds view is not empty");
-const afterShrink = encrypt(key, resizableView);
-if (afterShrink.length !== 34) throw Error("out-of-bounds view was not empty");
+try {
+    encrypt(key, resizableView);
+    throw Error("out-of-bounds view was accepted");
+} catch (error) {
+    if (error.code !== "VAEL_CRYPTO_DETACHED") throw Error("oob code " + error.code);
+}
 "#,
     );
 }

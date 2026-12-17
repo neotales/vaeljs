@@ -735,6 +735,49 @@ try {
 }
 
 #[test]
+fn age_generate_identity_ignores_replaced_object() {
+    run_js(
+        r#"
+import { generateIdentity } from "vael:age";
+let traps = 0;
+const RealObject = Object;
+globalThis.Object = new Proxy(RealObject, {
+    get(target, prop, receiver) {
+        traps += 1;
+        return Reflect.get(target, prop, receiver);
+    },
+});
+const pair = generateIdentity({});
+if (traps !== 0) throw Error("Object proxy traps: " + traps);
+if (!pair.identity.startsWith("AGE-SECRET-KEY-PQ-1")) throw Error("identity");
+"#,
+    );
+    run_js(
+        r#"
+import { identityToRecipient } from "vael:age";
+let failed = false;
+try {
+    identityToRecipient("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+} catch (error) {
+    if (error.code !== "VAEL_AGE_UNSUPPORTED") throw error;
+    failed = true;
+}
+if (!failed) throw Error("PEM identity was accepted");
+"#,
+    );
+    let bad = run_js_error(
+        r#"
+import { generateIdentity } from "vael:age";
+generateIdentity({ algorithm: "X25519" });
+"#,
+    );
+    assert!(
+        bad.contains("algorithm must be \"mlkem768x25519\" or \"x25519\""),
+        "{bad}"
+    );
+}
+
+#[test]
 fn age_errors_do_not_echo_inputs() {
     run_js(
         r#"

@@ -386,7 +386,11 @@ fn sshd_key_auth_exec_and_host_key_pin_verification() {
         conn.exec(over_limit.as_bytes()).unwrap_err().code(),
         SshErrorCode::Limit
     );
-    assert!(conn.is_closed());
+    assert!(
+        conn.is_closed(),
+        "output overflow must close the connection"
+    );
+    conn.close();
 }
 
 #[test]
@@ -582,18 +586,18 @@ fn sshd_sftp_full_roundtrip_limits_atomicity_and_error_recovery() {
         0o600
     );
     assert_eq!(
-        conn.sftp_read_file(memory_path, payload.len() as u64)
+        conn.sftp_read_file(memory_path, payload.len() as u64, false)
             .unwrap(),
         payload
     );
     assert_eq!(
-        conn.sftp_read_file(memory_path, payload.len() as u64 - 1)
+        conn.sftp_read_file(memory_path, payload.len() as u64 - 1, false)
             .unwrap_err()
             .code(),
         SshErrorCode::Limit
     );
     assert_eq!(
-        conn.sftp_read_text_file(memory_path, payload.len() as u64)
+        conn.sftp_read_text_file(memory_path, payload.len() as u64, false)
             .unwrap_err()
             .code(),
         SshErrorCode::InvalidUtf8
@@ -607,7 +611,7 @@ fn sshd_sftp_full_roundtrip_limits_atomicity_and_error_recovery() {
     conn.sftp_write_file(memory_path, "café 🌍".as_bytes(), &Default::default())
         .unwrap();
     assert_eq!(
-        conn.sftp_read_text_file(memory_path, 10).unwrap(),
+        conn.sftp_read_text_file(memory_path, 10, false).unwrap(),
         "café 🌍"
     );
     conn.sftp_remove(memory_path).unwrap();
@@ -822,7 +826,7 @@ fn sshd_sftp_full_roundtrip_limits_atomicity_and_error_recovery() {
     conn.close();
 
     // Verify SshState keeps handle open on non-fatal VAEL_SSH_SFTP and verifies default constants.
-    assert_eq!(DEFAULT_SFTP_MAX_BYTES, 64 * 1024 * 1024);
+    assert_eq!(DEFAULT_SFTP_MAX_BYTES, 512 * 1024 * 1024);
     assert_eq!(HARD_MAX_SFTP_BYTES, 512 * 1024 * 1024);
     assert_eq!(MAX_SFTP_DIR_ENTRIES, 100_000);
     assert_eq!(DEFAULT_SFTP_TIMEOUT_MS, 60_000);

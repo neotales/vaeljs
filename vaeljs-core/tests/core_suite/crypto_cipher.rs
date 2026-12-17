@@ -64,8 +64,8 @@ const cbcCiphertext = "5226084e220371598b38cb20eaa1b85c2ff1b252517261b6f00542322
 
 const cbcEncryptor = createEncryptor("aes-256-cbc", cbcKey, cbcIv);
 const cbcUpdate = cbcEncryptor.update(cbcPlaintext);
-if (!(cbcUpdate instanceof Uint8Array) || cbcUpdate.length !== 0) {
-    throw Error("CBC update must return an empty Uint8Array");
+if (cbcUpdate !== cbcEncryptor) {
+    throw Error("CBC update must return the cipher");
 }
 if (hex(cbcEncryptor.final()) !== cbcCiphertext) throw Error("CBC fixture");
 const cbcDecryptor = createDecryptor("AES-256-CBC", cbcKey, cbcIv);
@@ -116,7 +116,7 @@ if (hex(gcmDecryptor.final()) !== hex(gcmPlaintext)) throw Error("GCM roundtrip"
 // Empty GCM plaintext with AAD still produces a tag and roundtrips.
 const emptyEncryptor = createEncryptor("aes-256-gcm", new Uint8Array(32), new Uint8Array(12));
 emptyEncryptor.setAAD(fromHex("616164"));
-if (emptyEncryptor.update(new Uint8Array(0)).length !== 0) throw Error("empty update");
+if (emptyEncryptor.update(new Uint8Array(0)) !== emptyEncryptor) throw Error("empty update");
 if (emptyEncryptor.final().length !== 0) throw Error("empty GCM ciphertext");
 if (hex(emptyEncryptor.getAuthTag()) !== "1434c31bb6913e5f754c2f7337dcb444") {
     throw Error("empty GCM tag");
@@ -147,14 +147,14 @@ const expected = "5226084e220371598b38cb20eaa1b85c2ff1b252517261b6f0054232236daa
 
 const encryptor = createEncryptor("aes-256-cbc", cbcKey, cbcIv);
 for (const chunk of [plaintext.slice(0, 1), plaintext.slice(1, 7), plaintext.slice(7)]) {
-    if (encryptor.update(chunk).length !== 0) throw Error("update returned bytes");
+    if (encryptor.update(chunk) !== encryptor) throw Error("update returned bytes");
 }
 if (hex(encryptor.final()) !== expected) throw Error("incremental CBC output");
 
 const decryptor = createDecryptor("aes-256-cbc", cbcKey, cbcIv);
 const ciphertext = fromHex(expected);
 for (const chunk of [ciphertext.slice(0, 1), ciphertext.subarray(1)]) {
-    if (decryptor.update(chunk).length !== 0) throw Error("update returned plaintext");
+    if (decryptor.update(chunk) !== decryptor) throw Error("update returned plaintext");
 }
 if (hex(decryptor.final()) !== hex(plaintext)) throw Error("incremental CBC plaintext");
 
@@ -177,7 +177,7 @@ const gcmDecryptor = createDecryptor("aes-256-gcm", gcmKey, gcmIv);
 gcmDecryptor.setAAD(gcmAad);
 gcmDecryptor.setAuthTag(gcmTag);
 for (const chunk of [gcmCiphertext.slice(0, 3), gcmCiphertext.slice(3)]) {
-    if (gcmDecryptor.update(chunk).length !== 0) throw Error("GCM released plaintext");
+    if (gcmDecryptor.update(chunk) !== gcmDecryptor) throw Error("GCM released plaintext");
 }
 if (hex(gcmDecryptor.final()) !== hex(gcmPlaintext)) throw Error("incremental GCM plaintext");
 "#,
@@ -201,7 +201,7 @@ const decryptor = createDecryptor("aes-256-gcm", key, iv);
 decryptor.setAAD(aad);
 decryptor.setAuthTag(tag);
 const update = decryptor.update(fromHex(ciphertext));
-if (update.length !== 0) throw Error("GCM update returned plaintext before final");
+if (update !== decryptor) throw Error("GCM update returned plaintext before final");
 if (hex(decryptor.final()) !== hex(plaintext)) throw Error("GCM plaintext");
 
 for (const mutate of [
@@ -448,7 +448,7 @@ const expected = fromHex(
     "4772c3bcc39f652c20e4b896e7958c2c20f09fa680",
 );
 const encryptor = createEncryptor("aes-256-cbc", key, iv);
-if (encryptor.update("Grüße, 世界, 🦀", "utf-8").length !== 0) throw Error("update length");
+if (encryptor.update("Grüße, 世界, 🦀", "utf-8") !== encryptor) throw Error("update length");
 const ciphertext = encryptor.final();
 const decryptor = createDecryptor("aes-256-cbc", key, iv);
 decryptor.update(ciphertext);

@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use deno_core::{ExternalOpsTracker, JsRuntime, OpState, V8CrossThreadTaskSpawner, op2, v8};
@@ -22,8 +23,9 @@ use vaeljs_std::keepass::json;
 use vaeljs_std::keepass::{
     self, CredentialInput, DeleteMode, DeleteOptions, EntryInput, EntryPatch, FieldInput,
     GroupInput, KeePassError, KeePassErrorCode, KeePassLimits, KeePassLimitsProfile, Limits,
-    ListOptions, MergeStrategyOption, OtpAlgorithmOption, OtpDigitsOption, OtpEncoderOption,
-    PathComparison, SaveOptions, SavePreset, SecretInput, TotpParams, Vault,
+    ListOptions, MAX_KEY_FILE_BYTES, MAX_SECRET_BYTES, MergeStrategyOption, OtpAlgorithmOption,
+    OtpDigitsOption, OtpEncoderOption, PathComparison, SaveOptions, SavePreset, SecretInput,
+    TotpParams, Vault,
 };
 
 use vaeljs_std::keepass::{HotpParams, build_credentials};
@@ -32,6 +34,8 @@ const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 /// Maximum live decrypted vault handles retained per isolate.
 const MAX_OPEN_DATABASES: usize = 256;
+/// Maximum async saves in flight for one database handle.
+const MAX_INFLIGHT_SAVES: usize = 2;
 
 #[derive(Clone, Debug)]
 enum BindingError {
@@ -62,14 +66,32 @@ fn encode_error(error: &BindingError) -> String {
     }
 }
 
+const MAX_PENDING_KEEPASS_JOBS: usize = 64;
+const MAX_PENDING_KEEPASS_BYTES: usize = 80 * 1024 * 1024;
+
 #[derive(Default)]
 struct KeepassState {
     next: u64,
     handles: BTreeMap<u64, Arc<Mutex<Option<Vault>>>>,
+    inflight_saves: BTreeMap<u64, Arc<AtomicUsize>>,
+    pending_jobs: usize,
+    pending_bytes: usize,
+    reserved_opens: usize,
 }
 
 impl KeepassState {
     fn insert(&mut self, vault: Vault) -> Result<u64, BindingError> {
+        if self.handles.len() + self.reserved_opens >= MAX_OPEN_DATABASES {
+            return Err(BindingError::Keepass(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "too many open KDBX databases",
+            )));
+        }
+        self.insert_reserved(vault)
+    }
+
+    /// Insert a vault whose slot was already counted in `reserved_opens`.
+    fn insert_reserved(&mut self, vault: Vault) -> Result<u64, BindingError> {
         if self.handles.len() >= MAX_OPEN_DATABASES {
             return Err(BindingError::Keepass(KeePassError::new(
                 KeePassErrorCode::Limit,
@@ -79,7 +101,43 @@ impl KeepassState {
         let id = self.next.checked_add(1).ok_or(BindingError::Internal)?;
         self.next = id;
         self.handles.insert(id, Arc::new(Mutex::new(Some(vault))));
+        self.inflight_saves
+            .insert(id, Arc::new(AtomicUsize::new(0)));
         Ok(id)
+    }
+
+    fn reserve_open(&mut self) -> Result<(), BindingError> {
+        if self.handles.len() + self.reserved_opens >= MAX_OPEN_DATABASES {
+            return Err(BindingError::Keepass(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "too many open KDBX databases",
+            )));
+        }
+        self.reserved_opens += 1;
+        Ok(())
+    }
+
+    fn release_open_reservation(&mut self) {
+        self.reserved_opens = self.reserved_opens.saturating_sub(1);
+    }
+
+    fn reserve_job(&mut self, bytes: usize) -> Result<(), BindingError> {
+        if self.pending_jobs >= MAX_PENDING_KEEPASS_JOBS
+            || self.pending_bytes.saturating_add(bytes) > MAX_PENDING_KEEPASS_BYTES
+        {
+            return Err(BindingError::Keepass(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "too many pending KDBX jobs",
+            )));
+        }
+        self.pending_jobs += 1;
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn release_job(&mut self, bytes: usize) {
+        self.pending_jobs = self.pending_jobs.saturating_sub(1);
+        self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
     }
 
     fn get(&self, id: u64) -> Option<Arc<Mutex<Option<Vault>>>> {
@@ -87,8 +145,120 @@ impl KeepassState {
     }
 
     fn remove(&mut self, id: u64) -> Option<Arc<Mutex<Option<Vault>>>> {
+        self.inflight_saves.remove(&id);
         self.handles.remove(&id)
     }
+
+    fn inflight_saves(&self, id: u64) -> Option<Arc<AtomicUsize>> {
+        self.inflight_saves.get(&id).cloned()
+    }
+}
+
+/// Decrements the per-handle async-save counter when the worker finishes.
+struct SaveInflightGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl SaveInflightGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Result<Self, BindingError> {
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_INFLIGHT_SAVES).then_some(current + 1)
+            })
+            .map_err(|_| {
+                BindingError::Keepass(KeePassError::new(
+                    KeePassErrorCode::Limit,
+                    "too many concurrent save operations",
+                ))
+            })?;
+        Ok(Self {
+            counter: Arc::clone(counter),
+        })
+    }
+}
+
+impl Drop for SaveInflightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// RAII hold on `KeepassState::reserved_opens`.
+///
+/// Dropped on every byte-conversion, credential, and spawn failure path.
+/// [`OpenSlotReservation::commit`] inserts the vault and clears the reservation
+/// under the same lock, so `Drop` does not decrement twice.
+struct OpenSlotReservation {
+    handles: Arc<Mutex<KeepassState>>,
+    committed: bool,
+}
+
+impl OpenSlotReservation {
+    fn try_reserve(handles: Arc<Mutex<KeepassState>>) -> Result<Self, BindingError> {
+        handles.lock().map_err(internal)?.reserve_open()?;
+        Ok(Self {
+            handles,
+            committed: false,
+        })
+    }
+
+    fn commit(&mut self, vault: Vault) -> Result<u64, BindingError> {
+        let mut table = self.handles.lock().map_err(internal)?;
+        let id = table.insert_reserved(vault)?;
+        table.release_open_reservation();
+        self.committed = true;
+        Ok(id)
+    }
+}
+
+impl Drop for OpenSlotReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Ok(mut table) = self.handles.lock() {
+            table.release_open_reservation();
+        }
+    }
+}
+
+/// Holds one async KeePass job slot until the worker finishes or setup fails.
+///
+/// Acquired before a vault snapshot is cloned so a rejected admission never
+/// copies the document.
+struct PendingJobGuard {
+    handles: Option<Arc<Mutex<KeepassState>>>,
+    bytes: usize,
+}
+
+impl PendingJobGuard {
+    fn try_reserve(handles: Arc<Mutex<KeepassState>>, bytes: usize) -> Result<Self, BindingError> {
+        handles.lock().map_err(internal)?.reserve_job(bytes)?;
+        Ok(Self {
+            handles: Some(handles),
+            bytes,
+        })
+    }
+}
+
+impl Drop for PendingJobGuard {
+    fn drop(&mut self) {
+        let Some(handles) = self.handles.take() else {
+            return;
+        };
+        if let Ok(mut table) = handles.lock() {
+            table.release_job(self.bytes);
+        }
+    }
+}
+
+fn credential_reserved_bytes(input: &CredentialInput) -> usize {
+    input
+        .password
+        .as_ref()
+        .map(String::len)
+        .unwrap_or(0)
+        .saturating_add(input.key_file.as_ref().map(Vec::len).unwrap_or(0))
 }
 
 #[derive(Clone)]
@@ -171,10 +341,67 @@ fn string_value<'s>(
     value: v8::Local<'s, v8::Value>,
     message: &'static str,
 ) -> Result<String, BindingError> {
+    string_value_limited(
+        scope,
+        value,
+        message,
+        1024 * 1024,
+        "string exceeds the configured limit",
+    )
+}
+
+fn string_value_limited<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+    limit: usize,
+    limit_message: &'static str,
+) -> Result<String, BindingError> {
     let Ok(text) = v8::Local::<v8::String>::try_from(value) else {
         return Err(type_error(message));
     };
-    let text = text.to_rust_string_lossy(scope);
+    if text.utf8_length(scope) > limit {
+        return Err(BindingError::Keepass(KeePassError::new(
+            KeePassErrorCode::Limit,
+            limit_message,
+        )));
+    }
+    // Wrap before NUL and length checks so a rejected secret string is wiped.
+    let mut text = zeroize::Zeroizing::new(text.to_rust_string_lossy(scope));
+    if text.len() > limit {
+        return Err(BindingError::Keepass(KeePassError::new(
+            KeePassErrorCode::Limit,
+            limit_message,
+        )));
+    }
+    if text.contains('\0') {
+        return Err(type_error(message));
+    }
+    Ok(std::mem::take(&mut *text))
+}
+
+/// Copies an OTP URI into a zeroizing buffer before NUL or syntax checks.
+fn otp_uri_value<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+) -> Result<zeroize::Zeroizing<String>, BindingError> {
+    let Ok(text) = v8::Local::<v8::String>::try_from(value) else {
+        return Err(type_error(message));
+    };
+    if text.utf8_length(scope) > MAX_SECRET_BYTES {
+        return Err(BindingError::Keepass(KeePassError::new(
+            KeePassErrorCode::Limit,
+            "string exceeds the configured limit",
+        )));
+    }
+    let text = zeroize::Zeroizing::new(text.to_rust_string_lossy(scope));
+    if text.len() > MAX_SECRET_BYTES {
+        return Err(BindingError::Keepass(KeePassError::new(
+            KeePassErrorCode::Limit,
+            "string exceeds the configured limit",
+        )));
+    }
     if text.contains('\0') {
         return Err(type_error(message));
     }
@@ -247,6 +474,15 @@ fn bytes_value<'s>(
     value: v8::Local<'s, v8::Value>,
     message: &'static str,
 ) -> Result<Vec<u8>, BindingError> {
+    bytes_value_limited(scope, value, message, MAX_PENDING_KEEPASS_BYTES)
+}
+
+fn bytes_value_limited<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+    limit: usize,
+) -> Result<Vec<u8>, BindingError> {
     let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(value) else {
         return Err(type_error(message));
     };
@@ -268,6 +504,12 @@ fn bytes_value<'s>(
         ));
     }
     let length = view.byte_length();
+    if length > limit {
+        return Err(BindingError::Keepass(KeePassError::new(
+            KeePassErrorCode::Limit,
+            "KDBX input exceeds the configured limit",
+        )));
+    }
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(length)
@@ -496,17 +738,20 @@ fn parse_credentials<'s>(
         |scope, key, field| {
             match key {
                 "password" => {
-                    input.password = Some(string_value(
+                    input.password = Some(string_value_limited(
                         scope,
                         field,
                         "credentials.password must be a string",
+                        MAX_SECRET_BYTES,
+                        "master password exceeds the configured limit",
                     )?);
                 }
                 "keyFile" => {
-                    input.key_file = Some(bytes_value(
+                    input.key_file = Some(bytes_value_limited(
                         scope,
                         field,
                         "credentials.keyFile must be a Uint8Array",
+                        MAX_KEY_FILE_BYTES,
                     )?);
                 }
                 "keyFilePath" if allow_key_path => {
@@ -532,7 +777,7 @@ fn parse_credentials<'s>(
         ));
     }
     if let Some(path) = key_path {
-        input.key_file = Some(keepass::file::read_key_file(&path)?);
+        input.key_file_path = Some(path);
     }
     Ok(input)
 }
@@ -872,9 +1117,10 @@ fn parse_save_options<'s>(
                         "preserve" => SavePreset::Preserve,
                         "recommended" => SavePreset::Recommended,
                         "compatible" => SavePreset::Compatible,
+                        "kdbx3" => SavePreset::Kdbx3,
                         _ => {
                             return Err(type_error(
-                                "options.preset must be preserve, recommended, or compatible",
+                                "options.preset must be preserve, recommended, compatible, or kdbx3",
                             ));
                         }
                     };
@@ -1158,8 +1404,8 @@ fn handle_arg<'s>(
 
 fn encode_find(value: Option<keepass::FindResult>) -> String {
     match value {
-        Some(keepass::FindResult::Entry(entry)) => json::ok(&json::entry_info(&entry)),
-        Some(keepass::FindResult::Group(group)) => json::ok(&json::group_info(&group)),
+        Some(keepass::FindResult::Entry(entry)) => json::ok_entry_info(&entry),
+        Some(keepass::FindResult::Group(group)) => json::ok_group_info(&group),
         None => json::ok("null"),
     }
 }
@@ -1202,7 +1448,7 @@ fn method_result(
             Ok(json::ok(&json::database_meta(&vault.meta())))
         }),
         "rootGroup" => with_vault_ref(handles, handle, |vault| {
-            Ok(json::ok(&json::group_info(&vault.root_group())))
+            Ok(json::ok_group_info(&vault.root_group()))
         }),
         "findEntryByPath" => with_vault_ref(handles, handle, |vault| {
             if !(1..=2).contains(&length) {
@@ -1217,7 +1463,7 @@ fn method_result(
             let comparison = parse_comparison(scope, query)?;
             let entry = vault.find_entry_by_path(&path, comparison)?;
             Ok(match entry {
-                Some(entry) => json::ok(&json::entry_info(&entry)),
+                Some(entry) => json::ok_entry_info(&entry),
                 None => json::ok("null"),
             })
         }),
@@ -1234,7 +1480,7 @@ fn method_result(
             let comparison = parse_comparison(scope, query)?;
             let group = vault.find_group_by_path(&path, comparison)?;
             Ok(match group {
-                Some(group) => json::ok(&json::group_info(&group)),
+                Some(group) => json::ok_group_info(&group),
                 None => json::ok("null"),
             })
         }),
@@ -1254,14 +1500,14 @@ fn method_result(
                 scope,
                 arg(scope, array, 0).unwrap_or_else(|| undefined_value(scope)),
             )?;
-            Ok(json::ok(&json::entry_list(&vault.list_entries(options)?)))
+            Ok(vault.list_entries_json(options)?)
         }),
         "listGroups" => with_vault_ref(handles, handle, |vault| {
             let options = parse_list_options(
                 scope,
                 arg(scope, array, 0).unwrap_or_else(|| undefined_value(scope)),
             )?;
-            Ok(json::ok(&json::group_list(&vault.list_groups(options)?)))
+            Ok(vault.list_groups_json(options)?)
         }),
         "search" => with_vault_ref(handles, handle, |vault| {
             if !(1..=2).contains(&length) {
@@ -1272,18 +1518,13 @@ fn method_result(
                 arg(scope, array, 0).unwrap(),
                 "query must be a string",
             )?;
-            if let Some(options) = arg(scope, array, 1).filter(|value| !value.is_undefined()) {
-                visit_plain_object_own(
-                    scope,
-                    options,
-                    "query options must be a plain object",
-                    |_scope, key, _value| match key {
-                        "comparison" => Ok(()),
-                        _ => Err(type_error("unknown query option key")),
-                    },
-                )?;
-            }
-            Ok(json::ok(&json::search_hits(&vault.search(&query)?)))
+            let comparison =
+                if let Some(options) = arg(scope, array, 1).filter(|value| !value.is_undefined()) {
+                    parse_comparison(scope, options)?
+                } else {
+                    PathComparison::AsciiCaseInsensitive
+                };
+            Ok(vault.search_json(&query, comparison)?)
         }),
         "createGroup" => with_vault(handles, handle, |vault| {
             if length != 2 {
@@ -1295,9 +1536,7 @@ fn method_result(
                 "parentUuid must be a string",
             )?;
             let input = parse_group_input(scope, arg(scope, array, 1).unwrap())?;
-            Ok(json::ok(&json::group_info(
-                &vault.create_group(&parent, &input)?,
-            )))
+            Ok(json::ok_group_info(&vault.create_group(&parent, &input)?))
         }),
         "renameGroup" => with_vault(handles, handle, |vault| {
             if length != 2 {
@@ -1313,9 +1552,7 @@ fn method_result(
                 arg(scope, array, 1).unwrap(),
                 "name must be a string",
             )?;
-            Ok(json::ok(&json::group_info(
-                &vault.rename_group(&uuid, &name)?,
-            )))
+            Ok(json::ok_group_info(&vault.rename_group(&uuid, &name)?))
         }),
         "createEntry" => with_vault(handles, handle, |vault| {
             if length != 2 {
@@ -1327,9 +1564,7 @@ fn method_result(
                 "groupUuid must be a string",
             )?;
             let input = parse_entry_input(scope, arg(scope, array, 1).unwrap())?;
-            Ok(json::ok(&json::entry_info(
-                &vault.create_entry(&group, &input)?,
-            )))
+            Ok(json::ok_entry_info(&vault.create_entry(&group, &input)?))
         }),
         "updateEntry" => with_vault(handles, handle, |vault| {
             if length != 2 {
@@ -1341,9 +1576,7 @@ fn method_result(
                 "uuid must be a string",
             )?;
             let patch = parse_entry_patch(scope, arg(scope, array, 1).unwrap())?;
-            Ok(json::ok(&json::entry_info(
-                &vault.update_entry(&uuid, &patch)?,
-            )))
+            Ok(json::ok_entry_info(&vault.update_entry(&uuid, &patch)?))
         }),
         "setField" => with_vault(handles, handle, |vault| {
             if length != 2 {
@@ -1475,7 +1708,8 @@ fn method_result(
                 arg(scope, array, 0).unwrap(),
                 "uuid must be a string",
             )?;
-            Ok(json::ok_string(&vault.reveal_password(&uuid)?))
+            let revealed = zeroize::Zeroizing::new(vault.reveal_password(&uuid)?);
+            Ok(json::ok_string(&revealed))
         }),
         "revealField" => with_vault_ref(handles, handle, |vault| {
             if length != 2 {
@@ -1487,7 +1721,8 @@ fn method_result(
                 "uuid must be a string",
             )?;
             let key = string_value(scope, arg(scope, array, 1).unwrap(), "key must be a string")?;
-            Ok(json::ok_string(&vault.reveal_field(&uuid, &key)?))
+            let revealed = zeroize::Zeroizing::new(vault.reveal_field(&uuid, &key)?);
+            Ok(json::ok_string(&revealed))
         }),
         "history" => with_vault_ref(handles, handle, |vault| {
             if length != 1 {
@@ -1498,7 +1733,7 @@ fn method_result(
                 arg(scope, array, 0).unwrap(),
                 "uuid must be a string",
             )?;
-            Ok(json::ok(&json::entry_list(&vault.history(&uuid)?)))
+            Ok(vault.history_json(&uuid)?)
         }),
         "restoreHistory" => with_vault(handles, handle, |vault| {
             if length != 2 {
@@ -1515,9 +1750,7 @@ fn method_result(
                 "index must be a safe integer",
             )?)
             .map_err(|_| type_error("index must be a safe integer"))?;
-            Ok(json::ok(&json::entry_info(
-                &vault.restore_history(&uuid, index)?,
-            )))
+            Ok(json::ok_entry_info(&vault.restore_history(&uuid, index)?))
         }),
         "totp" => with_vault_ref(handles, handle, |vault| {
             if !(1..=2).contains(&length) {
@@ -1534,7 +1767,8 @@ fn method_result(
                 }
                 _ => now_seconds(),
             };
-            Ok(json::ok_string(&vault.totp(&uuid, timestamp)?))
+            let code = zeroize::Zeroizing::new(vault.totp(&uuid, timestamp)?);
+            Ok(json::ok_string(&code))
         }),
         "setOtp" => with_vault(handles, handle, |vault| {
             if length != 2 {
@@ -1545,8 +1779,9 @@ fn method_result(
                 arg(scope, array, 0).unwrap(),
                 "uuid must be a string",
             )?;
-            let uri = string_value(scope, arg(scope, array, 1).unwrap(), "uri must be a string")?;
-            vault.set_otp(&uuid, &uri)?;
+            let otp_uri =
+                otp_uri_value(scope, arg(scope, array, 1).unwrap(), "uri must be a string")?;
+            vault.set_otp(&uuid, otp_uri.as_str())?;
             Ok(json::ok_unit())
         }),
         "setOtpParams" => with_vault(handles, handle, |vault| {
@@ -1732,10 +1967,10 @@ fn set_otp_params(
     if !seen_secret {
         return Err(type_error("params.secret is required"));
     }
-    let secret = match &parsed.secret {
+    let secret = zeroize::Zeroizing::new(match &parsed.secret {
         SecretInput::Base32(text) => text.clone(),
         SecretInput::Bytes(bytes) => keepass::encode_base32(bytes),
-    };
+    });
     let kind = if counter.is_some() {
         keepass::CrateOtpKind::Hotp
     } else {
@@ -1841,16 +2076,18 @@ fn module_call(
             if !(2..=3).contains(&length) {
                 return Err(type_error("open takes two or three arguments"));
             }
-            let bytes = bytes_value(
-                scope,
-                arg(scope, array, 0).unwrap(),
-                "bytes must be a Uint8Array",
-            )?;
-            let input = parse_credentials(scope, arg(scope, array, 1).unwrap(), false)?;
             let limits = parse_limits(
                 scope,
                 arg(scope, array, 2).unwrap_or_else(|| undefined_value(scope)),
             )?;
+            let vault_limit = usize::try_from(limits.read.max_input_bytes).unwrap_or(usize::MAX);
+            let bytes = bytes_value_limited(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "bytes must be a Uint8Array",
+                vault_limit,
+            )?;
+            let input = parse_credentials(scope, arg(scope, array, 1).unwrap(), false)?;
             let mut credentials = build_credentials(&input)?;
             let vault = Vault::open(&bytes, &mut credentials, limits)?;
             let id = {
@@ -1886,8 +2123,11 @@ fn module_call(
             if length != 1 {
                 return Err(type_error("parseOtpUri takes one argument"));
             }
-            let uri = string_value(scope, arg(scope, array, 0).unwrap(), "uri must be a string")?;
-            Ok(json::ok(&json::otp_config(&keepass::parse_otp_uri(&uri)?)))
+            let otp_uri =
+                otp_uri_value(scope, arg(scope, array, 0).unwrap(), "uri must be a string")?;
+            Ok(json::ok(&json::otp_config(&keepass::parse_otp_uri(
+                otp_uri.as_str(),
+            )?)))
         }
         "totp" => {
             if !(1..=2).contains(&length) {
@@ -1900,10 +2140,8 @@ fn module_call(
                 }
                 _ => now_seconds(),
             };
-            Ok(json::ok_string(&keepass::totp(
-                &totp_params(&parsed),
-                timestamp,
-            )?))
+            let code = zeroize::Zeroizing::new(keepass::totp(&totp_params(&parsed), timestamp)?);
+            Ok(json::ok_string(&code))
         }
         "hotp" => {
             if length != 1 {
@@ -2001,10 +2239,10 @@ fn op_vael_keepass_call<'s, 'i>(
             method_result(scope, &handles, handle, &method, args)
         }
     })();
-    let text = match result {
+    let text = zeroize::Zeroizing::new(match result {
         Ok(text) => text,
         Err(error) => encode_error(&error),
-    };
+    });
     v8::String::new(scope, &text).map_or_else(|| undefined_value(scope), |value| value.into())
 }
 
@@ -2344,6 +2582,7 @@ where
 fn spawn_keepass_op<'s, 'i, T: Send + 'static>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &Rc<std::cell::RefCell<OpState>>,
+    job: PendingJobGuard,
     work: impl FnOnce() -> Result<T, BindingError> + Send + 'static,
     to_js: impl for<'a, 'b> FnOnce(
         &mut v8::PinScope<'a, 'b>,
@@ -2380,6 +2619,7 @@ fn spawn_keepass_op<'s, 'i, T: Send + 'static>(
             }
             _ => {
                 drop(st);
+                drop(job);
                 let resolver = v8::Local::new(scope, resolver_global);
                 let value = to_js(scope, Err(BindingError::Internal));
                 let _ = resolver.resolve(scope, value);
@@ -2390,6 +2630,7 @@ fn spawn_keepass_op<'s, 'i, T: Send + 'static>(
 
     let guard = CompletionGuard::new(op_id, spawner, tracker, to_js);
     rt_handle.spawn_blocking(move || {
+        let _release = job;
         let guard = guard;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
             .unwrap_or(Err(BindingError::Internal));
@@ -2410,26 +2651,33 @@ fn op_vael_keepass_open<'s, 'i>(
     let handles = state_handle(&state);
     let setup = (|| {
         let handles = handles?;
-        let bytes = bytes_value(scope, bytes, "bytes must be a Uint8Array")?;
-        let input = parse_credentials(scope, credentials, false)?;
         let limits = parse_limits(scope, limits)?;
-        Ok((handles, move || {
+        let reservation = OpenSlotReservation::try_reserve(Arc::clone(&handles))?;
+        let vault_limit = usize::try_from(limits.read.max_input_bytes).unwrap_or(usize::MAX);
+        let bytes = bytes_value_limited(scope, bytes, "bytes must be a Uint8Array", vault_limit)?;
+        let input = parse_credentials(scope, credentials, false)?;
+        let pending = bytes
+            .len()
+            .saturating_add(credential_reserved_bytes(&input));
+        let job = PendingJobGuard::try_reserve(Arc::clone(&handles), pending)?;
+        Ok((reservation, job, move || {
             let mut credentials = build_credentials(&input)?;
             Vault::open(&bytes, &mut credentials, limits).map_err(BindingError::from)
         }))
     })();
     match setup {
-        Ok((handles, work)) => spawn_keepass_op(scope, &state, work, move |scope, result| {
-            let text = match result.and_then(|vault| {
-                let mut table = handles.lock().map_err(internal)?;
-                let id = table.insert(vault)?;
-                Ok(json::ok(&id.to_string()))
-            }) {
-                Ok(text) => text,
-                Err(error) => encode_error(&error),
-            };
-            json_outcome(scope, Ok(text))
-        }),
+        Ok((mut reservation, job, work)) => {
+            spawn_keepass_op(scope, &state, job, work, move |scope, result| {
+                let text = match result.and_then(|vault| {
+                    let id = reservation.commit(vault)?;
+                    Ok(json::ok(&id.to_string()))
+                }) {
+                    Ok(text) => text,
+                    Err(error) => encode_error(&error),
+                };
+                json_outcome(scope, Ok(text))
+            })
+        }
         Err(error) => {
             let value = json_outcome(scope, Ok(encode_error(&error)));
             resolved_promise_value(scope, value)
@@ -2448,27 +2696,30 @@ fn op_vael_keepass_open_file<'s, 'i>(
     let handles = state_handle(&state);
     let setup = (|| {
         let handles = handles?;
+        let reservation = OpenSlotReservation::try_reserve(Arc::clone(&handles))?;
         let path = string_value(scope, path, "path must be a string")?;
         let input = parse_credentials(scope, credentials, true)?;
         let limits = parse_limits(scope, limits)?;
-        Ok((handles, move || {
+        let job = PendingJobGuard::try_reserve(Arc::clone(&handles), path.len())?;
+        Ok((reservation, job, move || {
             let bytes = keepass::file::read_vault(&path, limits.read.max_input_bytes)?;
             let mut credentials = build_credentials(&input)?;
             Vault::open(&bytes, &mut credentials, limits).map_err(BindingError::from)
         }))
     })();
     match setup {
-        Ok((handles, work)) => spawn_keepass_op(scope, &state, work, move |scope, result| {
-            let text = match result.and_then(|vault| {
-                let mut table = handles.lock().map_err(internal)?;
-                let id = table.insert(vault)?;
-                Ok(json::ok(&id.to_string()))
-            }) {
-                Ok(text) => text,
-                Err(error) => encode_error(&error),
-            };
-            json_outcome(scope, Ok(text))
-        }),
+        Ok((mut reservation, job, work)) => {
+            spawn_keepass_op(scope, &state, job, work, move |scope, result| {
+                let text = match result.and_then(|vault| {
+                    let id = reservation.commit(vault)?;
+                    Ok(json::ok(&id.to_string()))
+                }) {
+                    Ok(text) => text,
+                    Err(error) => encode_error(&error),
+                };
+                json_outcome(scope, Ok(text))
+            })
+        }
         Err(error) => {
             let value = json_outcome(scope, Ok(encode_error(&error)));
             resolved_promise_value(scope, value)
@@ -2490,32 +2741,46 @@ fn op_vael_keepass_save<'s, 'i>(
         let handle = handle_arg(scope, handle)?;
         let input = parse_credentials(scope, credentials, false)?;
         let options = parse_save_options(scope, options)?;
-        // Compact the live pool under the lock, then clone. The worker must not
-        // write the stale snapshot back over concurrent edits.
+        let inflight = {
+            let table = handles.lock().map_err(internal)?;
+            table
+                .inflight_saves(handle)
+                .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
+        };
+        let permit = SaveInflightGuard::try_acquire(&inflight)?;
+        // Charge the live document before cloning. A rejected admission must
+        // not snapshot the vault.
+        let pending = with_vault(&handles, handle, |vault| {
+            vault.prepare_snapshot()?;
+            Ok(vault.estimated_job_bytes())
+        })?;
+        let job = PendingJobGuard::try_reserve(Arc::clone(&handles), pending)?;
         let snapshot = with_vault(&handles, handle, |vault| {
             vault.prepare_snapshot()?;
             Ok(vault.snapshot())
         })?;
-        Ok((handles, handle, move || {
+        Ok((handles, handle, job, move || {
+            let _permit = permit;
             let mut snapshot = snapshot;
             let mut credentials = build_credentials(&input)?;
             let outcome = snapshot.save_with_result(&mut credentials, &options)?;
-            Ok(outcome.into_parts())
+            Ok(outcome.into_saved())
         }))
     })();
     match setup {
-        Ok((handles, handle, work)) => {
-            spawn_keepass_op(scope, &state, work, move |scope, result| {
-                let bytes_res = result.map(|(bytes, write_options)| {
-                    if let Some(write_options) = write_options {
-                        // Best effort: a concurrent close leaves the promise's bytes valid.
+        Ok((handles, handle, job, work)) => {
+            spawn_keepass_op(scope, &state, job, work, move |scope, result| {
+                let bytes_res =
+                    result.map(|(bytes, write_options, version, rounds, compression)| {
                         let _ = with_vault(&handles, handle, |vault| {
-                            vault.store_write_options(write_options);
+                            if let Some(write_options) = write_options {
+                                vault.store_write_options(write_options);
+                            }
+                            vault.store_saved_format(version, rounds, compression);
                             Ok(())
                         });
-                    }
-                    bytes
-                });
+                        bytes
+                    });
                 bytes_outcome(scope, bytes_res)
             })
         }
@@ -2542,28 +2807,43 @@ fn op_vael_keepass_save_file<'s, 'i>(
         let path = string_value(scope, path, "path must be a string")?;
         let input = parse_credentials(scope, credentials, true)?;
         let options = parse_save_options(scope, options)?;
+        let inflight = {
+            let table = handles.lock().map_err(internal)?;
+            table
+                .inflight_saves(handle)
+                .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
+        };
+        let permit = SaveInflightGuard::try_acquire(&inflight)?;
+        let pending = with_vault(&handles, handle, |vault| {
+            vault.prepare_snapshot()?;
+            Ok(vault.estimated_job_bytes())
+        })?;
+        let job = PendingJobGuard::try_reserve(Arc::clone(&handles), pending)?;
         let snapshot = with_vault(&handles, handle, |vault| {
             vault.prepare_snapshot()?;
             Ok(vault.snapshot())
         })?;
-        Ok((handles, handle, move || {
+        Ok((handles, handle, job, move || {
+            let _permit = permit;
             let mut snapshot = snapshot;
             let mut credentials = build_credentials(&input)?;
             let outcome = snapshot.save_with_result(&mut credentials, &options)?;
-            keepass::file::write_vault(&path, outcome.bytes())?;
-            Ok(outcome.into_parts().1)
+            let saved = outcome.into_saved();
+            keepass::file::write_vault(&path, &saved.0)?;
+            Ok((saved.1, saved.2, saved.3, saved.4))
         }))
     })();
     match setup {
-        Ok((handles, handle, work)) => {
-            spawn_keepass_op(scope, &state, work, move |scope, result| {
-                let text = match result.map(|write_options| {
-                    if let Some(write_options) = write_options {
-                        let _ = with_vault(&handles, handle, |vault| {
+        Ok((handles, handle, job, work)) => {
+            spawn_keepass_op(scope, &state, job, work, move |scope, result| {
+                let text = match result.map(|(write_options, version, rounds, compression)| {
+                    let _ = with_vault(&handles, handle, |vault| {
+                        if let Some(write_options) = write_options {
                             vault.store_write_options(write_options);
-                            Ok(())
-                        });
-                    }
+                        }
+                        vault.store_saved_format(version, rounds, compression);
+                        Ok(())
+                    });
                     json::ok_unit()
                 }) {
                     Ok(text) => text,

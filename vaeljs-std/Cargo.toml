@@ -101,9 +101,9 @@ s3 = [
     "dep:zeroize",
 ]
 # Synchronous SSH command execution and SFTP core for `vael:ssh`.
-ssh = ["dep:neotales-ssh", "dep:thiserror", "dep:zeroize"]
+ssh = ["dep:neotales-ssh", "dep:thiserror", "dep:zeroize", "dep:rustix"]
 # Synchronous KeePass KDBX document core for `vael:keepass`.
-keepass = ["dep:getrandom", "dep:libc", "dep:neotales-keepass", "dep:thiserror", "dep:zeroize"]
+keepass = ["dep:getrandom", "dep:libc", "dep:neotales-keepass", "dep:thiserror", "dep:zeroize", "dep:rustix"]
 # Layered configuration core for `vael:config` (in-memory map + custom JS
 # providers + snapshot/explain/SecretValue). Provider features below are
 # forwarded individually so embedders can toggle e.g. `config-toml` /
@@ -141,7 +141,7 @@ base64 = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
-sha1 = { version = "0.11.0", default-features = false, optional = true }
+sha1 = { version = "0.11.0", default-features = false, features = ["zeroize"], optional = true }
 indexmap = { workspace = true, optional = true }
 neotales-dotenv = { workspace = true, optional = true }
 neotales-env = { workspace = true, optional = true }
@@ -164,7 +164,7 @@ zstd = { workspace = true, optional = true }
 # KeePass vault support is native-only: the KDBX codec stack is not built
 # for wasm32 (where `vael:config/keepass` is not registered at all).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-neotales-keepass = { workspace = true, optional = true, features = ["otp"] }
+neotales-keepass = { workspace = true, optional = true, features = ["otp", "legacy-kdbx3-write"] }
 neotales-config-keepass = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
