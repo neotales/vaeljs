@@ -1,13 +1,59 @@
 function createVaelPath(host) {
     "use strict";
 
-    const NativeTypeError = TypeError;
+    // Intrinsics come from the bootstrap-captured host bag when the runtime
+    // supplies one, so code running before the first `vael:path` import cannot
+    // poison the lazy factory. The fallback keeps direct factory evaluation
+    // (tests and embedding) working.
+    const hostIntrinsics =
+        host !== null &&
+        host !== undefined &&
+        host.intrinsics &&
+        typeof host.intrinsics === "object"
+            ? host.intrinsics
+            : null;
+    function bindCall(fn) {
+      return Function.prototype.call.bind(fn);
+    }
+    function pickIntrinsic(name, fallback) {
+      if (hostIntrinsics !== null) {
+        const candidate = hostIntrinsics[name];
+        if (typeof candidate === "function") return candidate;
+      }
+      return fallback();
+    }
+    const NativeError = pickIntrinsic("NativeError", () => Error);
+    const NativeTypeError = pickIntrinsic("NativeTypeError", () => TypeError);
+    const NativeRangeError = pickIntrinsic("RangeError", () => RangeError);
+    const NativeRegExp = pickIntrinsic("NativeRegExp", () => RegExp);
+    const defineProperty = pickIntrinsic("defineProperty", () => Object.defineProperty);
+    const freeze = pickIntrinsic("freeze", () => Object.freeze);
+    const objectCreate = pickIntrinsic("objectCreate", () => Object.create);
+    const getOwnPropertyDescriptor = pickIntrinsic(
+      "getOwnPropertyDescriptor",
+      () => Object.getOwnPropertyDescriptor,
+    );
+    const isArray = pickIntrinsic("isArray", () => Array.isArray);
+    const isSafeInteger = pickIntrinsic("isSafeInteger", () => Number.isSafeInteger);
+    const hasOwn = pickIntrinsic("hasOwn", () => bindCall(Object.prototype.hasOwnProperty));
+    const fnCall = pickIntrinsic("fnCall", () => bindCall(Function.prototype.call));
+    const charCodeAt = pickIntrinsic("charCodeAt", () => bindCall(String.prototype.charCodeAt));
+    const slice = pickIntrinsic("slice", () => bindCall(String.prototype.slice));
+    const split = pickIntrinsic("split", () => bindCall(String.prototype.split));
+    const lower = pickIntrinsic("lower", () => bindCall(String.prototype.toLowerCase));
+    const indexOf = pickIntrinsic("indexOf", () => bindCall(String.prototype.indexOf));
+    const lastIndexOf = pickIntrinsic(
+      "lastIndexOf",
+      () => bindCall(String.prototype.lastIndexOf),
+    );
+    const joinArray = pickIntrinsic("joinArray", () => bindCall(Array.prototype.join));
+    const sliceArray = pickIntrinsic("sliceArray", () => bindCall(Array.prototype.slice));
+
     if (!host || typeof host.isWindows !== "boolean" || typeof host.readCwd !== "function") {
         throw new NativeTypeError(
             "vael:path host requires an isWindows boolean and a readCwd function",
         );
     }
-
     const hostWindows = host.isWindows;
     const rawReadCwd = host.readCwd;
     function readCwd() {
@@ -15,20 +61,20 @@ function createVaelPath(host) {
         return directory === undefined ? null : directory;
     }
 
-    // The host builds this API in the fresh realm, before running user code.
-    const NativeError = Error;
-    const defineProperty = Object.defineProperty;
-    const freeze = Object.freeze;
-    const isArray = Array.isArray;
-    const isSafeInteger = Number.isSafeInteger;
-    const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
-    const slice = Function.prototype.call.bind(String.prototype.slice);
-    const split = Function.prototype.call.bind(String.prototype.split);
-    const lower = Function.prototype.call.bind(String.prototype.toLowerCase);
-    const indexOf = Function.prototype.call.bind(String.prototype.indexOf);
-    const lastIndexOf = Function.prototype.call.bind(String.prototype.lastIndexOf);
-    const joinArray = Function.prototype.call.bind(Array.prototype.join);
-    const sliceArray = Function.prototype.call.bind(Array.prototype.slice);
+
+    // Null-prototype integer-indexed lists avoid Array.prototype numeric
+    // setters while still working with captured generic Array.prototype.join.
+    function newList() {
+      const list = objectCreate(null);
+      list.length = 0;
+      return list;
+    }
+
+    function listPush(list, value) {
+      const index = list.length;
+      list[index] = value;
+      list.length = index + 1;
+    }
 
     const SLASH = 47;
     const BACKSLASH = 92;
@@ -127,68 +173,36 @@ function createVaelPath(host) {
     // Resolve `.` and `..` segments. `allowAboveRoot` decides whether a `..` with
     // no preceding segment is kept. A trailing separator is not handled here.
     function normalizeString(path, allowAboveRoot, separator, isSeparator) {
-      let result = '';
-      let lastSegmentLength = 0;
-      let lastSlash = -1;
-      let dots = 0;
-      let code;
-
-      for (let i = 0; i <= path.length; ++i) {
-        if (i < path.length) code = charCodeAt(path, i);
-        else if (isSeparator(code)) break;
-        else code = SLASH;
-
-        if (isSeparator(code)) {
-          if (lastSlash === i - 1 || dots === 1) {
-            // Empty segment or `.`: nothing to add.
-          } else if (lastSlash !== i - 1 && dots === 2) {
-            if (
-              result.length < 2 ||
-              lastSegmentLength !== 2 ||
-              charCodeAt(result, result.length - 1) !== DOT ||
-              charCodeAt(result, result.length - 2) !== DOT
-            ) {
-              if (result.length > 2) {
-                const lastSlashIndex = lastIndexOf(result, separator);
-                if (lastSlashIndex === -1) {
-                  result = '';
-                  lastSegmentLength = 0;
-                } else {
-                  result = slice(result, 0, lastSlashIndex);
-                  lastSegmentLength =
-                    result.length - 1 - lastIndexOf(result, separator);
-                }
-                lastSlash = i;
-                dots = 0;
-                continue;
-              }
-              if (result.length === 2 || result.length === 1) {
-                result = '';
-                lastSegmentLength = 0;
-                lastSlash = i;
-                dots = 0;
-                continue;
-              }
-            }
-            if (allowAboveRoot) {
-              result = result.length > 0 ? result + separator + '..' : '..';
-              lastSegmentLength = 2;
-            }
-          } else {
-            const segment = slice(path, lastSlash + 1, i);
-            result = result.length > 0 ? result + separator + segment : segment;
-            lastSegmentLength = i - lastSlash - 1;
+      const parts = newList();
+      function processSegment(segment) {
+        if (segment.length === 0) return;
+        if (segment.length === 1 && charCodeAt(segment, 0) === DOT) return;
+        if (
+          segment.length === 2 &&
+          charCodeAt(segment, 0) === DOT &&
+          charCodeAt(segment, 1) === DOT
+        ) {
+          if (parts.length > 0 && parts[parts.length - 1] !== '..') {
+            parts.length -= 1;
+            return;
           }
-          lastSlash = i;
-          dots = 0;
-        } else if (code === DOT && dots !== -1) {
-          ++dots;
-        } else {
-          dots = -1;
+          if (allowAboveRoot) listPush(parts, '..');
+          return;
+        }
+        listPush(parts, segment);
+      }
+      const length = path.length;
+      let segmentStart = 0;
+      for (let i = 0; i < length; ++i) {
+        if (isSeparator(charCodeAt(path, i))) {
+          processSegment(slice(path, segmentStart, i));
+          segmentStart = i + 1;
         }
       }
-
-      return result;
+      if (length > 0 && !isSeparator(charCodeAt(path, length - 1))) {
+        processSegment(slice(path, segmentStart, length));
+      }
+      return joinArray(parts, separator);
     }
 
     // Remove trailing separators without shortening the root. `minimum` is the
@@ -211,19 +225,9 @@ function createVaelPath(host) {
       return slice(name, 0, -suffix.length);
     }
 
-    function basenamePath(path, suffix, isSeparator, hasDrivePrefix) {
+    function basenamePath(path, suffix, isSeparator, start) {
       let end = path.length;
       while (end > 0 && isSeparator(charCodeAt(path, end - 1))) end--;
-
-      let start = 0;
-      if (
-        hasDrivePrefix &&
-        end >= 2 &&
-        isDeviceRoot(charCodeAt(path, 0)) &&
-        charCodeAt(path, 1) === COLON
-      ) {
-        start = 2;
-      }
 
       if (end <= start) return '';
 
@@ -282,11 +286,19 @@ function createVaelPath(host) {
         throw new NativeTypeError('pathObject must be an object');
       }
 
-      const root = readField(pathObject, 'root');
-      const dirValue = readField(pathObject, 'dir');
-      const baseValue = readField(pathObject, 'base');
-      const name = readField(pathObject, 'name');
-      const ext = readField(pathObject, 'ext');
+      // Snapshot every own descriptor before invoking any user getter so a
+      // reentrant getter cannot change the fields later reads observe.
+      const rootDescriptor = getOwnPropertyDescriptor(pathObject, 'root');
+      const dirDescriptor = getOwnPropertyDescriptor(pathObject, 'dir');
+      const baseDescriptor = getOwnPropertyDescriptor(pathObject, 'base');
+      const nameDescriptor = getOwnPropertyDescriptor(pathObject, 'name');
+      const extDescriptor = getOwnPropertyDescriptor(pathObject, 'ext');
+
+      const root = readField(pathObject, rootDescriptor, 'root');
+      const dirValue = readField(pathObject, dirDescriptor, 'dir');
+      const baseValue = readField(pathObject, baseDescriptor, 'base');
+      const name = readField(pathObject, nameDescriptor, 'name');
+      const ext = readField(pathObject, extDescriptor, 'ext');
 
       const dir = dirValue.length > 0 ? dirValue : root;
       const base = baseValue.length > 0 ? baseValue : name + ext;
@@ -296,8 +308,20 @@ function createVaelPath(host) {
       return dir + separator + base;
     }
 
-    function readField(pathObject, name) {
-      const value = pathObject[name];
+    // Only own properties are read. Existing `path.test.js` and the native path
+    // suite require an own getter's result (and thrown exception) to propagate,
+    // so an own accessor is invoked once with the object as receiver; a
+    // setter-only accessor is treated as absent. Inherited fields are ignored.
+    function readField(pathObject, descriptor, name) {
+      let value = undefined;
+      if (descriptor !== undefined) {
+        if (hasOwn(descriptor, 'get') || hasOwn(descriptor, 'set')) {
+          const getter = hasOwn(descriptor, 'get') ? descriptor.get : undefined;
+          if (typeof getter === 'function') value = fnCall(getter, pathObject);
+        } else if (hasOwn(descriptor, 'value')) {
+          value = descriptor.value;
+        }
+      }
       if (value === undefined) return '';
       return assertString(value, name);
     }
@@ -319,10 +343,10 @@ function createVaelPath(host) {
     }
 
     function joinPosix(...paths) {
-      const parts = [];
+      const parts = newList();
       for (let i = 0; i < paths.length; i++) {
         const part = assertPath(paths[i]);
-        if (part.length > 0) parts[parts.length] = part;
+        if (part.length > 0) listPush(parts, part);
       }
       if (parts.length === 0) return '.';
       return normalizePosix(joinArray(parts, '/'));
@@ -331,7 +355,7 @@ function createVaelPath(host) {
     function basenamePosix(path, suffix = '') {
       assertPath(path);
       assertSuffix(suffix);
-      return basenamePath(path, suffix, isPosixSeparator, false);
+      return basenamePath(path, suffix, isPosixSeparator, 0);
     }
 
     function dirnamePosix(path) {
@@ -450,58 +474,190 @@ function createVaelPath(host) {
       return normalizeWin32Text(assertPath(path));
     }
 
-    function normalizeWin32Text(path) {
+    // One Windows root parser shared by normalize, resolve, parse, dirname,
+    // basename, and extname. Namespaced UNC roots (`\\?\UNC\server\share` and
+    // `\\.\UNC\server\share`) consume the server and share as the device root
+    // so `..` cannot climb above them and the share name is never split as a
+    // file component.
+    function parseWin32Root(path) {
       const length = path.length;
-      let rootEnd = 0;
-      let device;
-      let absolute = false;
-      const code = charCodeAt(path, 0);
-
-      if (length > 1) {
-        if (isWin32Separator(code)) {
-          // A leading separator is rooted. Two separators are a UNC root only when
-          // a non-empty server and share follow; otherwise the run collapses.
-          absolute = true;
-
-          if (isWin32Separator(charCodeAt(path, 1))) {
-            let j = 2;
-            let last = j;
-            while (j < length && !isWin32Separator(charCodeAt(path, j))) ++j;
-            if (j < length && j !== last) {
-              const firstPart = slice(path, last, j);
-              last = j;
-              while (j < length && isWin32Separator(charCodeAt(path, j))) ++j;
-              if (j < length && j !== last) {
-                last = j;
-                while (j < length && !isWin32Separator(charCodeAt(path, j))) ++j;
-                if (j === length) {
-                  return '\\\\' + firstPart + '\\' + slice(path, last) + '\\';
-                }
-                if (j !== last) {
-                  device = '\\\\' + firstPart + '\\' + slice(path, last, j);
-                  rootEnd = j;
+      const info = {
+        kind: 'none',
+        rootEnd: 0,
+        parseRootEnd: 0,
+        root: '',
+        device: '',
+        deviceEnd: 0,
+        drive: '',
+        absolute: false,
+        sepAfterRoot: false,
+        rootOnly: false,
+        namespacedUncInvalid: false,
+      };
+      if (length === 0) return info;
+      const first = charCodeAt(path, 0);
+      if (isWin32Separator(first)) {
+        if (length > 1 && isWin32Separator(charCodeAt(path, 1))) {
+          const marker = length > 2 ? charCodeAt(path, 2) : -1;
+          if (
+            length > 3 &&
+            (marker === 63 || marker === DOT) &&
+            isWin32Separator(charCodeAt(path, 3))
+          ) {
+            const prefix = '\\\\' + slice(path, 2, 3) + '\\';
+            if (
+              length >= 6 &&
+              isDeviceRoot(charCodeAt(path, 4)) &&
+              charCodeAt(path, 5) === COLON
+            ) {
+              const drive = slice(path, 4, 6);
+              const sepAfter = length > 6 && isWin32Separator(charCodeAt(path, 6));
+              info.kind = 'namespacedDrive';
+              info.drive = drive;
+              info.device = prefix + drive;
+              info.deviceEnd = 6;
+              info.absolute = true;
+              info.sepAfterRoot = sepAfter;
+              info.rootEnd = 6;
+              info.parseRootEnd = sepAfter ? 7 : 6;
+              info.root = slice(path, 0, info.parseRootEnd);
+              return info;
+            }
+            const componentEnd = win32ComponentEnd(path, 4);
+            const component = slice(path, 4, componentEnd);
+            if (componentEnd > 4 && lower(component) === 'unc') {
+              let cursor = skipWin32Separators(path, componentEnd);
+              const hostStart = cursor;
+              const hostEnd = win32ComponentEnd(path, hostStart);
+              cursor = skipWin32Separators(path, hostEnd);
+              const volumeStart = cursor;
+              const volumeEnd = win32ComponentEnd(path, volumeStart);
+              if (hostStart === hostEnd || volumeStart === volumeEnd) {
+                info.kind = 'namespacedUncInvalid';
+                info.namespacedUncInvalid = true;
+                info.absolute = true;
+                return info;
+              }
+              const host = slice(path, hostStart, hostEnd);
+              const share = slice(path, volumeStart, volumeEnd);
+              const device = prefix + 'UNC\\' + host + '\\' + share;
+              let rootOnly = true;
+              for (let i = volumeEnd; i < length; i++) {
+                if (!isWin32Separator(charCodeAt(path, i))) {
+                  rootOnly = false;
+                  break;
                 }
               }
+              const sepAfter =
+                volumeEnd < length && isWin32Separator(charCodeAt(path, volumeEnd));
+              info.kind = 'namespacedUnc';
+              info.device = device;
+              info.deviceEnd = volumeEnd;
+              info.absolute = true;
+              info.rootEnd = volumeEnd;
+              info.parseRootEnd = sepAfter ? volumeEnd + 1 : volumeEnd;
+              info.root = sepAfter ? slice(path, 0, volumeEnd + 1) : device + '\\';
+              info.rootOnly = rootOnly;
+              info.sepAfterRoot = true;
+              return info;
             }
-          } else {
-            rootEnd = 1;
-          }
-        } else if (
-          isDeviceRoot(code) &&
-          charCodeAt(path, 1) === COLON
-        ) {
-          device = slice(path, 0, 2);
-          rootEnd = 2;
-          if (length > 2) {
-            if (isWin32Separator(charCodeAt(path, 2))) {
-              absolute = true;
-              rootEnd = 3;
+            if (componentEnd > 4) {
+              const device = prefix + component;
+              let rootOnly = true;
+              for (let i = componentEnd; i < length; i++) {
+                if (!isWin32Separator(charCodeAt(path, i))) {
+                  rootOnly = false;
+                  break;
+                }
+              }
+              const sepAfter =
+                componentEnd < length && isWin32Separator(charCodeAt(path, componentEnd));
+              info.kind = 'unc';
+              info.device = device;
+              info.deviceEnd = componentEnd;
+              info.absolute = true;
+              info.rootEnd = componentEnd;
+              info.parseRootEnd = sepAfter ? componentEnd + 1 : componentEnd;
+              info.root = slice(path, 0, info.parseRootEnd);
+              info.rootOnly = rootOnly;
+              info.sepAfterRoot = sepAfter;
+              return info;
             }
           }
+          if (length > 2 && !isWin32Separator(charCodeAt(path, 2))) {
+            const serverStart = 2;
+            const serverEnd = win32ComponentEnd(path, serverStart);
+            const cursor = skipWin32Separators(path, serverEnd);
+            const shareStart = cursor;
+            const shareEnd = win32ComponentEnd(path, shareStart);
+            if (serverEnd > serverStart && shareEnd > shareStart) {
+              const server = slice(path, serverStart, serverEnd);
+              const share = slice(path, shareStart, shareEnd);
+              const device = '\\\\' + server + '\\' + share;
+              let rootOnly = true;
+              for (let i = shareEnd; i < length; i++) {
+                if (!isWin32Separator(charCodeAt(path, i))) {
+                  rootOnly = false;
+                  break;
+                }
+              }
+              const sepAfter =
+                shareEnd < length && isWin32Separator(charCodeAt(path, shareEnd));
+              info.kind = 'unc';
+              info.device = device;
+              info.deviceEnd = shareEnd;
+              info.absolute = true;
+              info.rootEnd = shareEnd;
+              info.parseRootEnd = sepAfter ? shareEnd + 1 : shareEnd;
+              info.root = slice(path, 0, info.parseRootEnd);
+              info.rootOnly = rootOnly;
+              info.sepAfterRoot = sepAfter;
+              return info;
+            }
+          }
+          info.kind = 'rooted';
+          info.absolute = true;
+          info.rootEnd = 1;
+          info.parseRootEnd = 1;
+          info.root = slice(path, 0, 1);
+          return info;
         }
-      } else if (isWin32Separator(code)) {
-        return '\\';
+        info.kind = 'rooted';
+        info.absolute = true;
+        info.rootEnd = 1;
+        info.parseRootEnd = 1;
+        info.root = slice(path, 0, 1);
+        return info;
       }
+      if (length > 1 && isDeviceRoot(first) && charCodeAt(path, 1) === COLON) {
+        const drive = slice(path, 0, 2);
+        const sepAfter = length > 2 && isWin32Separator(charCodeAt(path, 2));
+        info.kind = 'drive';
+        info.drive = drive;
+        info.device = drive;
+        info.deviceEnd = 2;
+        info.absolute = sepAfter;
+        info.sepAfterRoot = sepAfter;
+        info.rootEnd = sepAfter ? 3 : 2;
+        info.parseRootEnd = info.rootEnd;
+        info.root = slice(path, 0, info.parseRootEnd);
+        return info;
+      }
+      return info;
+    }
+
+    function normalizeWin32Text(path) {
+      const length = path.length;
+      const rootInfo = parseWin32Root(path);
+      if (rootInfo.namespacedUncInvalid) {
+        throw pathError(
+          'PATH_WINDOWS_ROOT',
+          'provide a server and share for a namespaced UNC path',
+        );
+      }
+      const device = rootInfo.device === '' ? undefined : rootInfo.device;
+      const absolute = rootInfo.absolute;
+      const rootEnd = rootInfo.rootEnd;
 
       let tail;
       if (rootEnd < length) {
@@ -529,15 +685,22 @@ function createVaelPath(host) {
         }
         return tail;
       }
+      if (
+        rootInfo.kind === 'namespacedDrive' &&
+        !rootInfo.sepAfterRoot &&
+        tail.length === 0
+      ) {
+        return device;
+      }
       if (absolute) return tail.length > 0 ? device + '\\' + tail : device + '\\';
       return device + tail;
     }
 
     function joinWin32(...paths) {
-      const parts = [];
+      const parts = newList();
       for (let i = 0; i < paths.length; i++) {
         const part = assertPath(paths[i]);
-        if (part.length > 0) parts[parts.length] = part;
+        if (part.length > 0) listPush(parts, part);
       }
       return joinWin32Parts(parts);
     }
@@ -575,50 +738,38 @@ function createVaelPath(host) {
     function basenameWin32(path, suffix = '') {
       assertPath(path);
       assertSuffix(suffix);
-      // A complete UNC root is a directory, not a file, even when the share name
-      // contains a dot. `parse` reports an empty `base` for the same path.
-      if (isWin32UncRootOnly(path)) return '';
-      return basenamePath(path, suffix, isWin32Separator, true);
+      const rootInfo = parseWin32Root(path);
+      if (rootInfo.namespacedUncInvalid) {
+        throw pathError(
+          'PATH_WINDOWS_ROOT',
+          'provide a server and share for a namespaced UNC path',
+        );
+      }
+      if (rootInfo.rootEnd >= path.length) return '';
+      if (
+        (rootInfo.kind === 'unc' || rootInfo.kind === 'namespacedUnc') &&
+        rootInfo.rootOnly
+      ) {
+        return '';
+      }
+      return basenamePath(path, suffix, isWin32Separator, rootInfo.rootEnd);
     }
 
     function dirnameWin32(path) {
       assertPath(path);
-
+      const rootInfo = parseWin32Root(path);
+      if (rootInfo.namespacedUncInvalid) {
+        throw pathError(
+          'PATH_WINDOWS_ROOT',
+          'provide a server and share for a namespaced UNC path',
+        );
+      }
       const length = path.length;
-      let rootEnd = -1;
+      if (length === 0) return '.';
+      const offset =
+        rootInfo.kind === 'namespacedUnc' ? rootInfo.rootEnd : rootInfo.parseRootEnd;
       let end = -1;
       let matchedSlash = true;
-      let offset = 0;
-      const code = charCodeAt(path, 0);
-
-      if (length > 1) {
-        if (isWin32Separator(code)) {
-          rootEnd = offset = 1;
-
-          if (isWin32Separator(charCodeAt(path, 1))) {
-            let j = 2;
-            let last = j;
-            while (j < length && !isWin32Separator(charCodeAt(path, j))) ++j;
-            if (j < length && j !== last) {
-              last = j;
-              while (j < length && isWin32Separator(charCodeAt(path, j))) ++j;
-              if (j < length && j !== last) {
-                last = j;
-                while (j < length && !isWin32Separator(charCodeAt(path, j))) ++j;
-                if (j === length) return path;
-                if (j !== last) rootEnd = offset = j + 1;
-              }
-            }
-          }
-        } else if (isDeviceRoot(code) && charCodeAt(path, 1) === COLON) {
-          rootEnd = offset = 2;
-          if (length > 2 && isWin32Separator(charCodeAt(path, 2)))
-            rootEnd = offset = 3;
-        }
-      } else if (isWin32Separator(code)) {
-        return path;
-      }
-
       for (let i = length - 1; i >= offset; --i) {
         if (isWin32Separator(charCodeAt(path, i))) {
           if (!matchedSlash) {
@@ -631,26 +782,37 @@ function createVaelPath(host) {
       }
 
       if (end === -1) {
-        if (rootEnd === -1) return '.';
-        return slice(path, 0, rootEnd);
+        if (rootInfo.kind === 'none') return '.';
+        return slice(path, 0, offset);
       }
 
       return stripTrailingSeparators(
         slice(path, 0, end),
         isWin32Separator,
-        rootEnd === -1 ? 0 : rootEnd,
+        offset,
       );
     }
 
     function extnameWin32(path) {
       assertPath(path);
-      // The share name of a complete UNC root is not a file component, so a dot
-      // in it is not an extension. This matches `parse`, which reports an empty
-      // `base` for such a path.
-      if (isWin32UncRootOnly(path)) return '';
+      const rootInfo = parseWin32Root(path);
+      if (rootInfo.namespacedUncInvalid) {
+        throw pathError(
+          'PATH_WINDOWS_ROOT',
+          'provide a server and share for a namespaced UNC path',
+        );
+      }
+      if (
+        (rootInfo.kind === 'unc' || rootInfo.kind === 'namespacedUnc') &&
+        rootInfo.rootOnly
+      ) {
+        return '';
+      }
 
       let start = 0;
-      if (
+      if (rootInfo.kind === 'namespacedDrive') {
+        start = rootInfo.rootEnd;
+      } else if (
         path.length >= 2 &&
         charCodeAt(path, 1) === COLON &&
         isDeviceRoot(charCodeAt(path, 0))
@@ -685,53 +847,52 @@ function createVaelPath(host) {
       const result = { root: '', dir: '', base: '', ext: '', name: '' };
       const length = path.length;
       if (length === 0) return result;
+      const rootInfo = parseWin32Root(path);
+      if (rootInfo.namespacedUncInvalid) {
+        throw pathError(
+          'PATH_WINDOWS_ROOT',
+          'provide a server and share for a namespaced UNC path',
+        );
+      }
 
-      let rootEnd = 0;
-      let code = charCodeAt(path, 0);
-
-      if (length > 1) {
-        if (isWin32Separator(code)) {
-          rootEnd = 1;
-
-          if (isWin32Separator(charCodeAt(path, 1))) {
-            let j = 2;
-            let last = j;
-            while (j < length && !isWin32Separator(charCodeAt(path, j))) ++j;
-            if (j < length && j !== last) {
-              last = j;
-              while (j < length && isWin32Separator(charCodeAt(path, j))) ++j;
-              if (j < length && j !== last) {
-                last = j;
-                while (j < length && !isWin32Separator(charCodeAt(path, j))) ++j;
-                if (j === length) {
-                  rootEnd = j;
-                } else if (j !== last) {
-                  rootEnd = j + 1;
-                }
-              }
-            }
-          }
-        } else if (isDeviceRoot(code) && charCodeAt(path, 1) === COLON) {
-          rootEnd = 2;
-          if (length > 2) {
-            if (isWin32Separator(charCodeAt(path, 2))) {
-              if (length === 3) {
-                result.root = result.dir = path;
-                return result;
-              }
-              rootEnd = 3;
-            }
-          } else {
-            result.root = result.dir = path;
-            return result;
-          }
-        }
-      } else if (isWin32Separator(code)) {
+      if (rootInfo.kind === 'rooted' && length === 1) {
         result.root = result.dir = path;
         return result;
       }
+      if (
+        rootInfo.kind === 'drive' &&
+        length === rootInfo.parseRootEnd
+      ) {
+        result.root = result.dir = path;
+        return result;
+      }
+      if (
+        rootInfo.kind === 'namespacedDrive' &&
+        length === rootInfo.parseRootEnd
+      ) {
+        result.root = result.dir = path;
+        return result;
+      }
+      if (
+        rootInfo.kind === 'namespacedUnc' &&
+        rootInfo.rootOnly
+      ) {
+        result.root = rootInfo.root;
+        result.dir = rootInfo.device;
+        return result;
+      }
+      if (
+        rootInfo.kind === 'unc' &&
+        rootInfo.rootOnly &&
+        rootInfo.parseRootEnd === length
+      ) {
+        result.root = slice(path, 0, rootInfo.parseRootEnd);
+        result.dir = result.root;
+        return result;
+      }
 
-      if (rootEnd > 0) result.root = slice(path, 0, rootEnd);
+      const rootEnd = rootInfo.parseRootEnd;
+      if (rootEnd > 0) result.root = rootInfo.root;
 
       let startDot = -1;
       let startPart = rootEnd;
@@ -740,7 +901,7 @@ function createVaelPath(host) {
       let preDotState = 0;
 
       for (let i = length - 1; i >= rootEnd; --i) {
-        code = charCodeAt(path, i);
+        const code = charCodeAt(path, i);
         if (isWin32Separator(code)) {
           if (!matchedSlash) {
             startPart = i + 1;
@@ -777,10 +938,11 @@ function createVaelPath(host) {
         result.dir = stripTrailingSeparators(
           slice(path, 0, startPart - 1),
           isWin32Separator,
-          rootEnd,
+          rootInfo.kind === 'namespacedUnc' ? rootInfo.rootEnd : rootEnd,
         );
       } else {
-        result.dir = result.root;
+        result.dir =
+          rootInfo.kind === 'namespacedUnc' ? rootInfo.device : result.root;
       }
 
       return result;
@@ -790,16 +952,23 @@ function createVaelPath(host) {
       return formatPath('\\', pathObject);
     }
 
+    const MAX_COMMON_PATHS = 1 << 20;
+
     /** Read one length from a possibly proxied array, without coercion. */
     function arrayLength(value, name) {
       if (!isArray(value)) throw new NativeTypeError(name + ' must be an array');
       const length = value.length;
       if (!isSafeInteger(length) || length < 0 || length > 0xffffffff)
         throw new NativeTypeError(name + ' length must be a valid array length');
+      if (length > MAX_COMMON_PATHS)
+        throw new NativeRangeError(name + ' exceeds the maximum of ' + MAX_COMMON_PATHS + ' entries');
       return length;
     }
 
-    /** Find the shared spelling at component boundaries, without normalizing. */
+    /**
+     * Find the shared lexical prefix at component boundaries, without resolving
+     * `.` or `..`. This is not a containment check: resolve or normalize first.
+     */
     function commonPath(paths, separator) {
       const length = arrayLength(paths, 'paths');
       if (length === 0) return '';
@@ -881,11 +1050,11 @@ function createVaelPath(host) {
     }
 
     function resolvePosixInternal(paths, readCwdOnce) {
-      const tails = [];
+      const tails = newList();
       for (let i = paths.length - 1; i >= -1; --i) {
         const path = i === -1 ? readCwdOnce() : paths[i];
         if (path === '') continue;
-        tails[tails.length] = path;
+        listPush(tails, path);
         if (isPosixSeparator(charCodeAt(path, 0))) break;
       }
       return '/' + normalizedTail(tails, '/', isPosixSeparator);
@@ -920,42 +1089,44 @@ function createVaelPath(host) {
 
     /** Extract a device/share as a unit so `..` cannot climb above it. */
     function resolutionRootWin32(path) {
-      const first = charCodeAt(path, 0);
-      if (isDeviceRoot(first) && charCodeAt(path, 1) === COLON) {
-        const device = slice(path, 0, 2);
-        const absolute = isWin32Separator(charCodeAt(path, 2));
-        return { device, drive: device, absolute, end: absolute ? 3 : 2 };
+      const rootInfo = parseWin32Root(path);
+      if (rootInfo.namespacedUncInvalid) {
+        throw pathError(
+          'PATH_WINDOWS_ROOT',
+          'provide a server and share for a namespaced UNC path',
+        );
       }
-      if (!isWin32Separator(first)) return { device: '', drive: '', absolute: false, end: 0 };
-      if (isWin32Separator(charCodeAt(path, 1))) {
-        const serverEnd = win32ComponentEnd(path, 2);
-        const shareStart = skipWin32Separators(path, serverEnd);
-        let end = win32ComponentEnd(path, shareStart);
-        if (serverEnd > 2 && end > shareStart) {
-          const server = slice(path, 2, serverEnd);
-          const share = slice(path, shareStart, end);
-          let device = '\\\\' + server + '\\' + share;
-          let drive = '';
-          if (server === '?' && lower(share) === 'unc') {
-            const hostStart = skipWin32Separators(path, end);
-            const hostEnd = win32ComponentEnd(path, hostStart);
-            const volumeStart = skipWin32Separators(path, hostEnd);
-            end = win32ComponentEnd(path, volumeStart);
-            if (hostStart === hostEnd || volumeStart === end) {
-              throw pathError('PATH_WINDOWS_ROOT', 'provide a server and share for a namespaced UNC path');
-            }
-            device += '\\' + slice(path, hostStart, hostEnd) + '\\' + slice(path, volumeStart, end);
-          } else if (server === '?' && share.length === 2 &&
-            isDeviceRoot(charCodeAt(share, 0)) && charCodeAt(share, 1) === COLON) {
-            drive = share;
-          }
-          return { device, drive, absolute: true, end };
+      if (rootInfo.kind === 'drive') {
+        return {
+          device: rootInfo.device,
+          drive: rootInfo.drive,
+          absolute: rootInfo.absolute,
+          end: rootInfo.rootEnd,
+        };
+      }
+      if (rootInfo.kind === 'namespacedDrive') {
+        return {
+          device: rootInfo.device,
+          drive: rootInfo.drive,
+          absolute: true,
+          end: rootInfo.rootEnd,
+        };
+      }
+      if (rootInfo.kind === 'unc' || rootInfo.kind === 'namespacedUnc') {
+        return {
+          device: rootInfo.device,
+          drive: '',
+          absolute: true,
+          end: rootInfo.rootEnd,
+        };
+      }
+      if (rootInfo.kind === 'rooted') {
+        if (hasNamespacePrefix(path)) {
+          throw pathError('PATH_WINDOWS_ROOT', 'provide a complete Windows namespace root');
         }
+        return { device: '', drive: '', absolute: true, end: 1 };
       }
-      if (hasNamespacePrefix(path)) {
-        throw pathError('PATH_WINDOWS_ROOT', 'provide a complete Windows namespace root');
-      }
-      return { device: '', drive: '', absolute: true, end: 1 };
+      return { device: '', drive: '', absolute: false, end: 0 };
     }
 
     /** Resolve on one drive/share, without consulting any per-drive environment. */
@@ -968,7 +1139,7 @@ function createVaelPath(host) {
       let device = '';
       let driveRelative = false;
       let absolute = false;
-      const tails = [];
+      const tails = newList();
       for (let i = paths.length - 1; i >= -1; --i) {
         const path = i === -1 ? readCwdOnce() : paths[i];
         if (path === '') continue;
@@ -985,7 +1156,7 @@ function createVaelPath(host) {
           }
         }
         if (!absolute) {
-          tails[tails.length] = slice(path, root.end);
+          listPush(tails, slice(path, root.end));
           absolute = root.absolute;
         }
         if (absolute && device !== '') break;
@@ -1003,9 +1174,9 @@ function createVaelPath(host) {
       let i = 0;
       while (i < source.length && i < target.length &&
         (foldCase ? lower(source[i]) === lower(target[i]) : source[i] === target[i])) ++i;
-      const result = [];
-      for (let j = i; j < source.length; ++j) result[result.length] = '..';
-      for (; i < target.length; ++i) result[result.length] = target[i];
+      const result = newList();
+      for (let j = i; j < source.length; ++j) listPush(result, '..');
+      for (; i < target.length; ++i) listPush(result, target[i]);
       const path = joinArray(result, separator);
       // A destination component that starts with a drive letter and colon
       // must not turn this relative result into a drive-relative path.
@@ -1048,42 +1219,69 @@ function createVaelPath(host) {
       return '\\\\?\\' + resolved;
     }
 
-    const posix = freeze({
-      sep: '/',
-      delimiter: ':',
-      join: joinPosix,
-      normalize: normalizePosix,
-      basename: basenamePosix,
-      dirname: dirnamePosix,
-      extname: extnamePosix,
-      isAbsolute: isAbsolutePosix,
-      parse: parsePosix,
-      format: formatPosix,
-      common: (paths) => commonPath(paths, '/'),
-      resolve: resolvePosix,
-      relative: relativePosix,
-      toNamespacedPath: assertPath,
-    });
+    // A fresh genuine RegExp is created on every access. Every RegExp/String
+    // method works, while mutating or recompiling one returned instance cannot
+    // alter what a later access sees.
+    function defineSeparatorPattern(object, source) {
+      defineProperty(object, 'SEPARATOR_PATTERN', {
+        __proto__: null,
+        get: function separatorPattern() {
+          return new NativeRegExp(source);
+        },
+        enumerable: true,
+        configurable: false,
+      });
+      return object;
+    }
 
-    const win32 = freeze({
-      sep: '\\',
-      delimiter: ';',
-      join: joinWin32,
-      normalize: normalizeWin32,
-      basename: basenameWin32,
-      dirname: dirnameWin32,
-      extname: extnameWin32,
-      isAbsolute: isAbsoluteWin32,
-      parse: parseWin32,
-      format: formatWin32,
-      common: (paths) => commonPath(paths, '\\'),
-      resolve: resolveWin32,
-      relative: relativeWin32,
-      toNamespacedPath: toNamespacedPathWin32,
-    });
+    const posix = defineSeparatorPattern(
+      {
+        sep: '/',
+        delimiter: ':',
+        SEPARATOR: '/',
+        DELIMITER: ':',
+        join: joinPosix,
+        normalize: normalizePosix,
+        basename: basenamePosix,
+        dirname: dirnamePosix,
+        extname: extnamePosix,
+        isAbsolute: isAbsolutePosix,
+        parse: parsePosix,
+        format: formatPosix,
+        common: (paths) => commonPath(paths, '/'),
+        resolve: resolvePosix,
+        relative: relativePosix,
+        toNamespacedPath: assertPath,
+      },
+      '/+',
+    );
+    freeze(posix);
+
+    const win32 = defineSeparatorPattern(
+      {
+        sep: '\\',
+        delimiter: ';',
+        SEPARATOR: '\\',
+        DELIMITER: ';',
+        join: joinWin32,
+        normalize: normalizeWin32,
+        basename: basenameWin32,
+        dirname: dirnameWin32,
+        extname: extnameWin32,
+        isAbsolute: isAbsoluteWin32,
+        parse: parseWin32,
+        format: formatWin32,
+        common: (paths) => commonPath(paths, '\\'),
+        resolve: resolveWin32,
+        relative: relativeWin32,
+        toNamespacedPath: toNamespacedPathWin32,
+      },
+      '[\\\\/]+',
+    );
+    freeze(win32);
 
     const native = hostWindows ? win32 : posix;
-    return freeze({
+    const rootObject = {
       posix,
       win32,
       join: native.join,
@@ -1100,6 +1298,9 @@ function createVaelPath(host) {
       toNamespacedPath: native.toNamespacedPath,
       SEPARATOR: native.sep,
       DELIMITER: native.delimiter,
-      SEPARATOR_PATTERN: hostWindows ? /[\\/]+/ : /\/+/,
-    });
+      sep: native.sep,
+      delimiter: native.delimiter,
+    };
+    defineSeparatorPattern(rootObject, hostWindows ? '[\\\\/]+' : '/+');
+    return freeze(rootObject);
 }

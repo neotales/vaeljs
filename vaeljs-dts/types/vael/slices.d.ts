@@ -39,6 +39,7 @@ declare module "vael:slices" {
     | Uint32Array
     | Float32Array
     | Float64Array
+    | Float16Array
     | BigInt64Array
     | BigUint64Array;
 
@@ -47,7 +48,7 @@ declare module "vael:slices" {
    *
    * @since 0.0.0-alpha.0
    */
-  export type SliceTarget<E = unknown> = E[] | TypedArray;
+  export type SliceTarget<E = unknown> = E[] | readonly E[] | TypedArray;
 
   /**
    * Element type yielded by reading or iterating `Slice<T>` / `ReadOnlySlice<T>`.
@@ -62,19 +63,55 @@ declare module "vael:slices" {
         : number;
 
   /**
-   * Snapshot type returned by `copy()` (a new plain array for array targets, or
-   * a new intrinsic typed array of the same type).
+   * Snapshot type returned by `copy()`/`toArray()`: a new plain array for
+   * array/readonly-array targets, or a new intrinsic base typed array. Typed
+   * array subclasses are not preserved and `Symbol.species` is never consulted.
    *
    * @since 0.0.0-alpha.0
    */
-  export type SliceCopy<T extends SliceTarget> = T extends readonly (infer E)[] ? E[] : T;
+  export type SliceCopy<T extends SliceTarget> =
+    T extends readonly (infer E)[]
+      ? E[]
+      : T extends Int8Array
+        ? Int8Array
+        : T extends Uint8Array
+          ? Uint8Array
+          : T extends Uint8ClampedArray
+            ? Uint8ClampedArray
+            : T extends Int16Array
+              ? Int16Array
+              : T extends Uint16Array
+                ? Uint16Array
+                : T extends Int32Array
+                  ? Int32Array
+                  : T extends Uint32Array
+                    ? Uint32Array
+                    : T extends Float32Array
+                      ? Float32Array
+                      : T extends Float64Array
+                        ? Float64Array
+                        : T extends Float16Array
+                          ? Float16Array
+                          : T extends BigInt64Array
+                            ? BigInt64Array
+                            : T extends BigUint64Array
+                              ? BigUint64Array
+                              : TypedArray;
 
   /**
    * Mutable live view over a fixed `[start, end)` range of an `Array` or genuine
    * typed array.
    *
    * Construction, `slice`, `at`, `set`, `indexOf`, `includes`, and iteration do
-   * not copy; `copy()` is the explicit snapshot operation.
+   * not copy; `copy()`/`toArray()` are the explicit snapshot operations.
+   *
+   * Differences from `Array`/`%TypedArray%`: there are no index properties
+   * (`view[0]` is `undefined`; use `at(index)`); `length` is a getter, not an
+   * own data property; negative indices and out-of-range bounds throw
+   * `RangeError` instead of clamping or counting from the end; `set(index,
+   * value)` writes one element and returns `this` (not `%TypedArray%.prototype.set`);
+   * holes read as `undefined` and `indexOf` does not skip them; views keep
+   * fixed index bounds across target `splice`/`unshift`/length changes.
    *
    * @since 0.0.0-alpha.0
    */
@@ -108,10 +145,10 @@ declare module "vael:slices" {
     /**
      * Read the element at view index `index`.
      *
-     * @param index Zero-based view element index in `0..length`.
+     * @param index Zero-based view element index, `0 <= index < length`.
      * @returns Element at `index`.
      * @throws {TypeError} when `index` is not a number.
-     * @throws {RangeError} when `index` is not an integer in `0..length`.
+     * @throws {RangeError} when `index` is not an integer with `0 <= index < length`.
      * @example
      * ```ts
      * import { slice } from "vael:slices";
@@ -126,11 +163,11 @@ declare module "vael:slices" {
     /**
      * Write `value` through to the underlying target at view index `index`.
      *
-     * @param index Zero-based view element index in `0..length`.
+     * @param index Zero-based view element index, `0 <= index < length`.
      * @param value New element value to write to the underlying target.
      * @returns `this` for chaining.
      * @throws {TypeError} when `index` is not a number or target rejects write.
-     * @throws {RangeError} when `index` is not an integer in `0..length`.
+     * @throws {RangeError} when `index` is not an integer with `0 <= index < length`.
      * @example
      * ```ts
      * import { slice } from "vael:slices";
@@ -167,7 +204,10 @@ declare module "vael:slices" {
      * Copy the current view range into a new `Array` or typed array of the same kind.
      *
      * @returns Fresh snapshot copy of this slice's elements.
-     * @throws {RangeError} when a typed-array target was detached or shrunk below the fixed range.
+     * Bulk snapshot and scan operations on an `Array` view refuse spans longer
+     * than `1 << 24` elements with a `RangeError`; view creation and `at` stay
+     * O(1). A typed-array target detached or shrunk below the fixed range also
+     * throws `RangeError`.
      * @example
      * ```ts
      * import { slice } from "vael:slices";
@@ -180,10 +220,28 @@ declare module "vael:slices" {
     copy(): SliceCopy<T>;
 
     /**
+     * Alias of `copy()` matching the character-view snapshot method.
+     *
+     * @returns New snapshot array or intrinsic typed array.
+     * @throws {RangeError} when the target no longer covers the fixed range, or
+     * when an Array view exceeds the bounded bulk span.
+     * @example
+     * ```ts
+     * import { slice } from "vael:slices";
+     *
+     * const view = slice([1, 2, 3]);
+     * console.log(view.toArray()); // [1, 2, 3]
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    toArray(): SliceCopy<T>;
+
+    /**
      * Return the first view index strictly equal (`===`) to `value`, or `-1`.
+     * Array views longer than `1 << 24` elements throw `RangeError`.
      *
      * @param value Element value to search for.
-     * @returns First matching index in `0..length`, or `-1`.
+     * @returns First matching index in `0 <= index < length`, or `-1`.
      * @example
      * ```ts
      * import { slice } from "vael:slices";
@@ -197,6 +255,7 @@ declare module "vael:slices" {
 
     /**
      * Return `true` if any view element matches `value` under SameValueZero (`NaN` matches).
+     * Array views longer than `1 << 24` elements throw `RangeError`.
      *
      * @param value Element value to search for.
      * @returns `true` if present in this view.
@@ -265,7 +324,7 @@ declare module "vael:slices" {
     /**
      * Read the element at view index `index`.
      *
-     * @param index Zero-based view element index in `0..length`.
+     * @param index Zero-based view element index, `0 <= index < length`.
      * @returns Element at `index`.
      * @throws {TypeError} when `index` is not a number.
      * @throws {RangeError} when `index` is out of range.
@@ -303,7 +362,10 @@ declare module "vael:slices" {
      * Copy the current view range into a new `Array` or typed array of the same kind.
      *
      * @returns Fresh snapshot copy of this slice's elements.
-     * @throws {RangeError} when a typed-array target was detached or shrunk below the fixed range.
+     * Bulk snapshot and scan operations on an `Array` view refuse spans longer
+     * than `1 << 24` elements with a `RangeError`; view creation and `at` stay
+     * O(1). A typed-array target detached or shrunk below the fixed range also
+     * throws `RangeError`.
      * @example
      * ```ts
      * import { readonlySlice } from "vael:slices";
@@ -316,10 +378,28 @@ declare module "vael:slices" {
     copy(): SliceCopy<T>;
 
     /**
+     * Alias of `copy()` matching the character-view snapshot method.
+     *
+     * @returns New snapshot array or intrinsic typed array.
+     * @throws {RangeError} when the target no longer covers the fixed range, or
+     * when an Array view exceeds the bounded bulk span.
+     * @example
+     * ```ts
+     * import { slice } from "vael:slices";
+     *
+     * const view = slice([1, 2, 3]);
+     * console.log(view.toArray()); // [1, 2, 3]
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    toArray(): SliceCopy<T>;
+
+    /**
      * Return the first view index strictly equal (`===`) to `value`, or `-1`.
+     * Array views longer than `1 << 24` elements throw `RangeError`.
      *
      * @param value Element value to search for.
-     * @returns First matching index in `0..length`, or `-1`.
+     * @returns First matching index in `0 <= index < length`, or `-1`.
      * @example
      * ```ts
      * import { readonlySlice } from "vael:slices";
@@ -333,6 +413,7 @@ declare module "vael:slices" {
 
     /**
      * Return `true` if any view element matches `value` under SameValueZero (`NaN` matches).
+     * Array views longer than `1 << 24` elements throw `RangeError`.
      *
      * @param value Element value to search for.
      * @returns `true` if present in this view.
@@ -365,6 +446,13 @@ declare module "vael:slices" {
 
   /**
    * Mutable live view over Unicode code points in a caller-owned `Uint32Array`.
+   *
+   * `toUpper()`/`toLower()` apply Unicode 16.0 simple, non-expanding mappings:
+   * `"straße"` becomes `"STRAßE"`, Greek final sigma and Turkish dotted-I are
+   * not contextually remapped, and `İ` is left unchanged. Use
+   * `toString().toUpperCase()` for full `String` mappings. There are no index
+   * properties (use `at(index)`), and `length` is a getter. Snapshot with
+   * `toArray()` or `copy()`.
    *
    * @since 0.0.0-alpha.0
    */
@@ -416,7 +504,7 @@ declare module "vael:slices" {
     /**
      * Read the code point at view index `index`.
      *
-     * @param index Zero-based code-point index in `0..length`.
+     * @param index Zero-based code-point index in `0 <= index < length`.
      * @returns Numeric Unicode code point at `index`.
      * @throws {TypeError} when `index` is not a number.
      * @throws {RangeError} when `index` is out of range.
@@ -432,13 +520,16 @@ declare module "vael:slices" {
     at(index: number): number;
 
     /**
-     * Write Unicode code point `value` (`0..=0x10FFFF`) at view index `index`.
+     * Write a Unicode code point (or lone surrogate code unit) `value`
+     * (`0..=0x10FFFF`) at view index `index`.
      *
-     * @param index Zero-based code-point index in `0..length`.
-     * @param value Unicode code point integer in `0..=0x10FFFF`.
+     * @param index Zero-based code-point index, `0 <= index < length`.
+     * @param value Integer in `0..=0x10FFFF`; surrogates are stored so lone
+     * surrogates round-trip through `toString()`.
      * @returns `this` for chaining.
      * @throws {TypeError} when `index` or `value` is not a number.
-     * @throws {RangeError} when `index` or `value` is out of range.
+     * @throws {RangeError} when `index` or `value` is out of range, or the
+     * underlying buffer was detached/shrunk past the view.
      * @example
      * ```ts
      * import { CharSlice } from "vael:slices";
@@ -476,6 +567,7 @@ declare module "vael:slices" {
      * Expanding mappings and surrogates are left unchanged.
      *
      * @returns `this` for chaining.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
      * @example
      * ```ts
      * import { CharSlice } from "vael:slices";
@@ -488,10 +580,27 @@ declare module "vael:slices" {
     toUpper(): this;
 
     /**
+     * Alias of `toUpper()` naming the simple-mapping semantics.
+     *
+     * @returns `this` for chaining.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
+     * @example
+     * ```ts
+     * import { CharSlice } from "vael:slices";
+     *
+     * const cs = CharSlice.fromString("abc");
+     * console.log(cs.applySimpleUpper().toString()); // "ABC"
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    applySimpleUpper(): this;
+
+    /**
      * Map every Unicode scalar value in place using `vael:chars` `toLower`.
      * Expanding mappings and surrogates are left unchanged.
      *
      * @returns `this` for chaining.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
      * @example
      * ```ts
      * import { CharSlice } from "vael:slices";
@@ -504,9 +613,26 @@ declare module "vael:slices" {
     toLower(): this;
 
     /**
+     * Alias of `toLower()` naming the simple-mapping semantics.
+     *
+     * @returns `this` for chaining.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
+     * @example
+     * ```ts
+     * import { CharSlice } from "vael:slices";
+     *
+     * const cs = CharSlice.fromString("ABC");
+     * console.log(cs.applySimpleLower().toString()); // "abc"
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    applySimpleLower(): this;
+
+    /**
      * Build a new JavaScript string from the view's code points.
      *
      * @returns Decoded string representing the slice's code points.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view, or a value exceeds `0x10FFFF`.
      * @example
      * ```ts
      * import { CharSlice } from "vael:slices";
@@ -522,6 +648,7 @@ declare module "vael:slices" {
      * Copy the view's code points into a new `Uint32Array`.
      *
      * @returns New `Uint32Array` snapshot of code points.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
      * @example
      * ```ts
      * import { CharSlice } from "vael:slices";
@@ -532,6 +659,54 @@ declare module "vael:slices" {
      * @since 0.0.0-alpha.0
      */
     toArray(): Uint32Array;
+
+    /**
+     * Snapshot alias of `toArray()`.
+     *
+     * @returns New `Uint32Array` snapshot of code points.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
+     * @example
+     * ```ts
+     * import { CharSlice } from "vael:slices";
+     *
+     * const copy = CharSlice.fromString("ab").copy();
+     * console.log(copy); // Uint32Array(2) [ 97, 98 ]
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    copy(): Uint32Array;
+
+    /**
+     * Return the first view index whose code point is strictly equal to `value`, or `-1`.
+     *
+     * @param value Code point value to search for.
+     * @returns Zero-based index or `-1`.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
+     * @example
+     * ```ts
+     * import { CharSlice } from "vael:slices";
+     *
+     * console.log(CharSlice.fromString("abc").indexOf(98)); // 1
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    indexOf(value: number): number;
+
+    /**
+     * Return whether any code point equals `value` under SameValueZero.
+     *
+     * @param value Code point value to search for.
+     * @returns `true` when present.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
+     * @example
+     * ```ts
+     * import { CharSlice } from "vael:slices";
+     *
+     * console.log(CharSlice.fromString("abc").includes(99)); // true
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    includes(value: number): boolean;
 
     /**
      * Iterate code points in view order.
@@ -552,6 +727,9 @@ declare module "vael:slices" {
 
   /**
    * Read-only live view over Unicode code points in a caller-owned `Uint32Array`.
+   *
+   * No index properties (use `at(index)`); `length` is a getter. Snapshot with
+   * `toArray()` or `copy()`, identify with `Object.prototype.toString`/`isSlice`.
    *
    * @since 0.0.0-alpha.0
    */
@@ -602,7 +780,7 @@ declare module "vael:slices" {
     /**
      * Read the code point at view index `index`.
      *
-     * @param index Zero-based code-point index in `0..length`.
+     * @param index Zero-based code-point index in `0 <= index < length`.
      * @returns Numeric Unicode code point at `index`.
      * @throws {TypeError} when `index` is not a number.
      * @throws {RangeError} when `index` is out of range.
@@ -618,7 +796,7 @@ declare module "vael:slices" {
     at(index: number): number;
 
     /**
-     * Return a nested read-only `CharSlice` over `[start, end)` relative to this view.
+     * Return a nested `ReadOnlyCharSlice` over `[start, end)` relative to this view.
      *
      * @param start Inclusive start index relative to this view (default `0`).
      * @param end Exclusive end index relative to this view (default `this.length`).
@@ -640,6 +818,7 @@ declare module "vael:slices" {
      * Build a new JavaScript string from the view's code points.
      *
      * @returns Decoded string representing the slice's code points.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view, or a value exceeds `0x10FFFF`.
      * @example
      * ```ts
      * import { ReadOnlyCharSlice } from "vael:slices";
@@ -655,6 +834,7 @@ declare module "vael:slices" {
      * Copy the view's code points into a new `Uint32Array`.
      *
      * @returns New `Uint32Array` snapshot of code points.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
      * @example
      * ```ts
      * import { ReadOnlyCharSlice } from "vael:slices";
@@ -665,6 +845,54 @@ declare module "vael:slices" {
      * @since 0.0.0-alpha.0
      */
     toArray(): Uint32Array;
+
+    /**
+     * Snapshot alias of `toArray()`.
+     *
+     * @returns New `Uint32Array` snapshot of code points.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
+     * @example
+     * ```ts
+     * import { CharSlice } from "vael:slices";
+     *
+     * const copy = CharSlice.fromString("ab").copy();
+     * console.log(copy); // Uint32Array(2) [ 97, 98 ]
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    copy(): Uint32Array;
+
+    /**
+     * Return the first view index whose code point is strictly equal to `value`, or `-1`.
+     *
+     * @param value Code point value to search for.
+     * @returns Zero-based index or `-1`.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
+     * @example
+     * ```ts
+     * import { CharSlice } from "vael:slices";
+     *
+     * console.log(CharSlice.fromString("abc").indexOf(98)); // 1
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    indexOf(value: number): number;
+
+    /**
+     * Return whether any code point equals `value` under SameValueZero.
+     *
+     * @param value Code point value to search for.
+     * @returns `true` when present.
+     * @throws {RangeError} when the underlying buffer was detached or shrunk past the view.
+     * @example
+     * ```ts
+     * import { CharSlice } from "vael:slices";
+     *
+     * console.log(CharSlice.fromString("abc").includes(99)); // true
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    includes(value: number): boolean;
 
     /**
      * Iterate code points in view order.
@@ -750,6 +978,25 @@ declare module "vael:slices" {
   export function charSlice(buffer: Uint32Array, start?: number, end?: number): CharSlice;
 
   /**
+   * Create a mutable `CharSlice` by allocating a code-point buffer from `text`.
+   *
+   * @param text Source string.
+   * @param start Inclusive start code-point index (default `0`).
+   * @param end Exclusive end code-point index (default code-point length).
+   * @returns Mutable `CharSlice` view over the new buffer.
+   * @throws {TypeError} when `text` is not a string or a bound is not a number.
+   * @throws {RangeError} when bounds are invalid or out of range.
+   * @example
+   * ```ts
+   * import { charSlice } from "vael:slices";
+   *
+   * console.log(charSlice("abc").toString()); // "abc"
+   * ```
+   * @since 0.0.0-alpha.0
+   */
+  export function charSlice(text: string, start?: number, end?: number): CharSlice;
+
+  /**
    * Create a read-only `ReadOnlyCharSlice` over `buffer[start..end)`.
    *
    * @param buffer Genuine `Uint32Array` of Unicode code points.
@@ -772,4 +1019,43 @@ declare module "vael:slices" {
     start?: number,
     end?: number,
   ): ReadOnlyCharSlice;
+
+  /**
+   * Create a read-only `ReadOnlyCharSlice` from a string.
+   *
+   * @param text Source string.
+   * @param start Inclusive start code-point index (default `0`).
+   * @param end Exclusive end code-point index (default code-point length).
+   * @returns Read-only character view over a newly allocated buffer.
+   * @throws {TypeError} when `text` is not a string or a bound is not a number.
+   * @throws {RangeError} when bounds are invalid or out of range.
+   * @example
+   * ```ts
+   * import { readonlyCharSlice } from "vael:slices";
+   *
+   * console.log(readonlyCharSlice("abc").toString()); // "abc"
+   * ```
+   * @since 0.0.0-alpha.0
+   */
+  export function readonlyCharSlice(
+    text: string,
+    start?: number,
+    end?: number,
+  ): ReadOnlyCharSlice;
+
+  /**
+   * Return `true` when `value` is any `Slice`, `ReadOnlySlice`, `CharSlice`,
+   * or `ReadOnlyCharSlice` view.
+   *
+   * @param value Value to test.
+   * @returns Whether `value` is a slice view.
+   * @example
+   * ```ts
+   * import { isSlice, slice } from "vael:slices";
+   *
+   * console.log(isSlice(slice([1, 2]))); // true
+   * ```
+   * @since 0.0.0-alpha.0
+   */
+  export function isSlice(value: unknown): boolean;
 }

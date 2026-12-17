@@ -1,43 +1,71 @@
 function createVaelSlices(host) {
     "use strict";
 
-    const isInteger = Number.isInteger;
-    const makeTypeError = TypeError;
-    const makeRangeError = RangeError;
-    const arrayIsArray = Array.isArray;
-    const getPrototypeOf = Object.getPrototypeOf;
-    const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-    const objectCreate = Object.create;
-    const freeze = Object.freeze;
-    const makeMap = Map;
-    const mapGet = Function.prototype.call.bind(Map.prototype.get);
-    const mapSet = Function.prototype.call.bind(Map.prototype.set);
-    const makeUint8Array = Uint8Array;
-    const makeUint32Array = Uint32Array;
-    const fromCodePoint = String.fromCodePoint;
-    const codePointAt = Function.prototype.call.bind(String.prototype.codePointAt);
-    const mathMin = Math.min;
-    const reflectApply = Reflect.apply;
-    const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
-    const symbolIterator = Symbol.iterator;
-    const symbolToStringTag = Symbol.toStringTag;
+    const hostIntrinsics =
+        host !== null &&
+        typeof host === "object" &&
+        host.intrinsics !== null &&
+        typeof host.intrinsics === "object"
+            ? host.intrinsics
+            : null;
+    function pick(name, fallback) {
+        if (hostIntrinsics !== null) {
+            const value = hostIntrinsics[name];
+            if (value !== undefined) return value;
+        }
+        return fallback();
+    }
+    function callBind(fn) {
+        return Function.prototype.call.bind(fn);
+    }
+    const isInteger = pick("numberIsInteger", () => Number.isInteger);
+    const makeTypeError = pick("TypeError", () => TypeError);
+    const makeRangeError = pick("RangeError", () => RangeError);
+    const arrayIsArray = pick("arrayIsArray", () => Array.isArray);
+    const getPrototypeOf = pick("getPrototypeOf", () => Object.getPrototypeOf);
+    const getOwnPropertyDescriptor = pick(
+        "getOwnPropertyDescriptor",
+        () => Object.getOwnPropertyDescriptor,
+    );
+    const objectCreate = pick("objectCreate", () => Object.create);
+    const freeze = pick("freeze", () => Object.freeze);
+    const defineProperty = pick("defineProperty", () => Object.defineProperty);
+    const makeMap = pick("Map", () => Map);
+    const mapGet = pick("mapGet", () => callBind(Map.prototype.get));
+    const mapSet = pick("mapSet", () => callBind(Map.prototype.set));
+    const makeUint8Array = pick("Uint8Array", () => Uint8Array);
+    const makeUint32Array = pick("Uint32Array", () => Uint32Array);
+    const fromCodePoint = pick("fromCodePoint", () => String.fromCodePoint);
+    const codePointAt = pick("codePointAt", () => callBind(String.prototype.codePointAt));
+    const mathMin = pick("mathMin", () => Math.min);
+    const reflectApply = pick("reflectApply", () => Reflect.apply);
+    const arrayJoin = pick("arrayJoin", () => callBind(Array.prototype.join));
+    const SymbolCtor = pick("Symbol", () => Symbol);
+    const symbolIterator = pick("symbolIterator", () => SymbolCtor.iterator);
+    const symbolToStringTag = pick("symbolToStringTag", () => SymbolCtor.toStringTag);
 
     // The getters live on `%TypedArray%.prototype`. Reading them from the
     // intrinsic prototype avoids a replaced `Symbol.toStringTag` or a
     // shadowed `length` on the target. `typedArrayTag` returns `undefined`
     // for anything that is not a genuine typed array and for a Proxy of one.
-    const typedArrayPrototype = getPrototypeOf(makeUint8Array.prototype);
-    const typedArrayLength = getOwnPropertyDescriptor(typedArrayPrototype, "length").get;
-    const typedArrayBuffer = getOwnPropertyDescriptor(typedArrayPrototype, "buffer").get;
-    const typedArrayTag = getOwnPropertyDescriptor(typedArrayPrototype, symbolToStringTag).get;
-
-    // Bind the getters now. Calling `getter.call(value)` later would resolve
-    // `Function.prototype.call` dynamically; user code can replace it to
-    // receive the getter and the private typed-array argument. A bound
-    // wrapper invokes the captured getter without that lookup.
-    const typedArrayLengthOf = Function.prototype.call.bind(typedArrayLength);
-    const typedArrayBufferOf = Function.prototype.call.bind(typedArrayBuffer);
-    const typedArrayTagOf = Function.prototype.call.bind(typedArrayTag);
+    const typedArrayPrototype = pick(
+        "typedArrayPrototype",
+        () => getPrototypeOf(makeUint8Array.prototype),
+    );
+    const typedArrayLengthOf = pick("typedArrayLengthOf", () => {
+        const descriptor = getOwnPropertyDescriptor(typedArrayPrototype, "length");
+        return callBind(descriptor.get);
+    });
+    const typedArrayBufferOf = pick("typedArrayBufferOf", () => {
+        const descriptor = getOwnPropertyDescriptor(typedArrayPrototype, "buffer");
+        return callBind(descriptor.get);
+    });
+    const typedArrayTagOf = pick("typedArrayTagOf", () =>
+        pick("taTag", () => {
+            const descriptor = getOwnPropertyDescriptor(typedArrayPrototype, symbolToStringTag);
+            return callBind(descriptor.get);
+        }),
+    );
 
     /** The intrinsic typed-array name, or `undefined` for a non-typed-array. */
     function typedArrayName(value) {
@@ -55,19 +83,23 @@ function createVaelSlices(host) {
             mapSet(typedArrayConstructors, name, constructor);
         }
     }
-    rememberTypedArray("Int8Array", Int8Array);
-    rememberTypedArray("Uint8Array", Uint8Array);
-    rememberTypedArray("Uint8ClampedArray", Uint8ClampedArray);
-    rememberTypedArray("Int16Array", Int16Array);
-    rememberTypedArray("Uint16Array", Uint16Array);
-    rememberTypedArray("Int32Array", Int32Array);
-    rememberTypedArray("Uint32Array", Uint32Array);
-    rememberTypedArray("Float32Array", Float32Array);
-    rememberTypedArray("Float64Array", Float64Array);
-    rememberTypedArray("BigInt64Array", BigInt64Array);
-    rememberTypedArray("BigUint64Array", BigUint64Array);
-    if (typeof Float16Array === "function") {
-        rememberTypedArray("Float16Array", Float16Array);
+    function pickTypedArray(name) {
+        return pick(name, () => (typeof globalThis === "object" ? globalThis[name] : undefined));
+    }
+    rememberTypedArray("Int8Array", pickTypedArray("Int8Array"));
+    rememberTypedArray("Uint8Array", makeUint8Array);
+    rememberTypedArray("Uint8ClampedArray", pickTypedArray("Uint8ClampedArray"));
+    rememberTypedArray("Int16Array", pickTypedArray("Int16Array"));
+    rememberTypedArray("Uint16Array", pickTypedArray("Uint16Array"));
+    rememberTypedArray("Int32Array", pickTypedArray("Int32Array"));
+    rememberTypedArray("Uint32Array", pickTypedArray("Uint32Array"));
+    rememberTypedArray("Float32Array", pickTypedArray("Float32Array"));
+    rememberTypedArray("Float64Array", pickTypedArray("Float64Array"));
+    rememberTypedArray("BigInt64Array", pickTypedArray("BigInt64Array"));
+    rememberTypedArray("BigUint64Array", pickTypedArray("BigUint64Array"));
+    const float16 = pick("Float16Array", () => null);
+    if (typeof float16 === "function") {
+        rememberTypedArray("Float16Array", float16);
     }
 
     /** `"Array"` or the typed-array name, or throw `TypeError`. */
@@ -171,12 +203,46 @@ function createVaelSlices(host) {
         return state.target[state.start + index];
     }
 
+    const MAX_BULK_SLICE_LEN = 1 << 24;
+
+    function requireBulkArraySpan(state) {
+        if (state.kind === "Array" && state.length > MAX_BULK_SLICE_LEN) {
+            throw makeRangeError(
+                "slices bulk operation exceeds the maximum length of " +
+                    MAX_BULK_SLICE_LEN +
+                    " elements",
+            );
+        }
+    }
+
     function viewSet(state, index, value) {
         requireIndex(index, state.length);
+        if (state.kind !== "Array") {
+            const constructor = mapGet(typedArrayConstructors, state.kind);
+            if (constructor === undefined) {
+                throw makeTypeError(
+                    `slices cannot write an unsupported typed array: ${state.kind}`,
+                );
+            }
+            // Coerce through a one-element scratch typed array of the same kind
+            // so native ToNumber/ToBigInt semantics (including cross-kind
+            // TypeErrors and valueOf side effects) run before the live-length
+            // check. Writing the target directly would either skip coercion on
+            // a detached view or duplicate conversion rules incorrectly.
+            const scratch = new constructor(1);
+            scratch[0] = value;
+            const coerced = scratch[0];
+            if (state.start + index >= typedArrayLengthOf(state.target)) {
+                throw makeRangeError("slices view no longer fits its typed array");
+            }
+            state.target[state.start + index] = coerced;
+            return;
+        }
         state.target[state.start + index] = value;
     }
 
     function viewIndexOf(state, value) {
+        requireBulkArraySpan(state);
         for (let i = 0; i < state.length; i++) {
             if (state.target[state.start + i] === value) return i;
         }
@@ -184,6 +250,7 @@ function createVaelSlices(host) {
     }
 
     function viewIncludes(state, value) {
+        requireBulkArraySpan(state);
         for (let i = 0; i < state.length; i++) {
             const item = state.target[state.start + i];
             // SameValueZero, like Array.prototype.includes: NaN is found.
@@ -195,6 +262,9 @@ function createVaelSlices(host) {
     function viewIterator(state) {
         let index = 0;
         return {
+            [symbolIterator]() {
+                return this;
+            },
             next() {
                 if (index < state.length) {
                     const value = state.target[state.start + index];
@@ -207,9 +277,19 @@ function createVaelSlices(host) {
     }
 
     function arrayCopy(state) {
+        requireBulkArraySpan(state);
+        const targetLength = state.target.length;
+        if (state.start + state.length > targetLength) {
+            throw makeRangeError("slices view no longer fits its Array");
+        }
         const out = [];
         for (let i = 0; i < state.length; i++) {
-            out[i] = state.target[state.start + i];
+            const descriptor = objectCreate(null);
+            descriptor.value = state.target[state.start + i];
+            descriptor.writable = true;
+            descriptor.enumerable = true;
+            descriptor.configurable = true;
+            defineProperty(out, i, descriptor);
         }
         return out;
     }
@@ -240,7 +320,15 @@ function createVaelSlices(host) {
 
     // The token lets `slice` create an already-validated nested view. It is
     // private to this block and cannot be produced by user code.
-    const VIEW_STATE = Symbol("sliceViewState");
+    const VIEW_STATE = SymbolCtor("sliceViewState");
+
+    // Brand checks installed by each class's static block using the private
+    // `#state` field, so forged `Object.create(proto)` objects and custom
+    // `Symbol.hasInstance` overrides cannot pass `isSlice`.
+    let isSliceBrand;
+    let isReadOnlySliceBrand;
+    let isCharSliceBrand;
+    let isReadOnlyCharSliceBrand;
 
     /**
      * A mutable live view over an Array or typed array.
@@ -250,6 +338,20 @@ function createVaelSlices(host) {
      */
     class Slice {
         #state;
+
+        static {
+            isSliceBrand = (value) => #state in value;
+        }
+
+        /**
+         * No index properties: use `at(index)`; `length` is a getter, not an
+         * own data property. Method names mirror Array/TypedArray but negative
+         * indices, out-of-range bounds, holes, and `set(index, value)` throw or
+         * behave differently; see the class documentation.
+         */
+        get [symbolToStringTag]() {
+            return "Slice";
+        }
 
         /**
          * Create a mutable view of `target` over `[start, end)`.
@@ -336,6 +438,11 @@ function createVaelSlices(host) {
             return viewCopy(this.#state);
         }
 
+        /** Alias of `copy()` for snapshot parity with the character views. */
+        toArray() {
+            return viewCopy(this.#state);
+        }
+
         /** First view index whose element is strictly equal to `value`, or `-1`. */
         indexOf(value) {
             return viewIndexOf(this.#state, value);
@@ -359,6 +466,15 @@ function createVaelSlices(host) {
      */
     class ReadOnlySlice {
         #state;
+
+        static {
+            isReadOnlySliceBrand = (value) => #state in value;
+        }
+
+        /** No index properties: use `at(index)`. */
+        get [symbolToStringTag]() {
+            return "ReadOnlySlice";
+        }
 
         /**
          * Create a read-only view of `target` over `[start, end)`.
@@ -402,6 +518,11 @@ function createVaelSlices(host) {
 
         /** Copy the current range; see `Slice.prototype.copy`. */
         copy() {
+            return viewCopy(this.#state);
+        }
+
+        /** Alias of `copy()` for snapshot parity with the character views. */
+        toArray() {
             return viewCopy(this.#state);
         }
 
@@ -477,15 +598,20 @@ function createVaelSlices(host) {
         if (value < 0 || value > 0x10ffff) {
             throw makeRangeError("character slice value is outside the Unicode range");
         }
+        if (state.start + index >= typedArrayLengthOf(state.buffer)) {
+            throw makeRangeError("character slice no longer fits its buffer");
+        }
         state.buffer[state.start + index] = value;
     }
 
     function charToString(state) {
         charRequireBounds(state);
-        const pieces = [];
+        let result = "";
         for (let offset = 0; offset < state.length; offset += 4096) {
             const size = mathMin(4096, state.length - offset);
-            const chunk = [];
+            // A Uint32Array is an integer-indexed exotic object, so filling it
+            // cannot invoke an Array.prototype/Object.prototype accessor.
+            const chunk = new makeUint32Array(size);
             for (let i = 0; i < size; i++) {
                 const value = state.buffer[state.start + offset + i];
                 if (value > 0x10ffff) {
@@ -495,9 +621,9 @@ function createVaelSlices(host) {
                 }
                 chunk[i] = value;
             }
-            pieces[pieces.length] = reflectApply(fromCodePoint, null, chunk);
+            result += reflectApply(fromCodePoint, null, chunk);
         }
-        return arrayJoin(pieces, "");
+        return result;
     }
 
     function charToArray(state) {
@@ -524,6 +650,9 @@ function createVaelSlices(host) {
     function charIterator(state) {
         let index = 0;
         return {
+            [symbolIterator]() {
+                return this;
+            },
             next() {
                 if (index < state.length) {
                     const value = state.buffer[state.start + index];
@@ -550,16 +679,21 @@ function createVaelSlices(host) {
             i += value > 0xffff ? 2 : 1;
         }
         if (count === length) return buffer;
-        // A new view over the same allocation, not `subarray`: `subarray`
-        // consults `Symbol.species`. Read the backing buffer through the
-        // captured intrinsic getter, not `buffer.buffer`, whose prototype
-        // getter later code can replace to capture this private allocation.
-        const backing = typedArrayBufferOf(buffer);
-        return new makeUint32Array(backing, 0, count);
+        // Astral text needs fewer code points than UTF-16 code units. Copy
+        // into an exactly sized buffer so the discarded tail is collectable;
+        // avoid `subarray`/`.buffer` species and prototype getters.
+        const exact = new makeUint32Array(count);
+        for (let i = 0; i < count; i++) exact[i] = buffer[i];
+        return exact;
     }
 
-    const CHAR_STATE = Symbol("charSliceState");
-    if (!host || typeof host.toUpper !== "function" || typeof host.toLower !== "function") {
+    const CHAR_STATE = SymbolCtor("charSliceState");
+    if (
+        host === null ||
+        typeof host !== "object" ||
+        typeof host.toUpper !== "function" ||
+        typeof host.toLower !== "function"
+    ) {
         throw new makeTypeError(
             "vael:slices host requires chars toUpper and toLower functions",
         );
@@ -571,17 +705,24 @@ function createVaelSlices(host) {
      * A mutable live view over Unicode code points in a caller-owned
      * `Uint32Array`.
      *
-     * `fromString` allocates one code point buffer and a view (plus a
-     * shorter view over the same allocation for astral text). `toString`
-     * allocates the result string and bounded chunk temporaries, not a
-     * string per code point. `slice` allocates only a view/state object and
-     * no character buffer. `toUpper`/`toLower` allocate no new character
-     * buffer, but the simple case mapping may allocate a temporary string
-     * per mapped code point. JS strings are immutable, so no operation
-     * aliases string storage.
+     * `fromString` allocates one exactly sized code point buffer and a view.
+     * `toString` allocates the result string and bounded chunk temporaries,
+     * not a string per code point. `slice` allocates only a view/state object
+     * and no character buffer. `toUpper`/`toLower` allocate no new character
+     * buffer and pay one native `vael:chars` call per scalar code point. JS
+     * strings are immutable, so no operation aliases string storage.
      */
     class CharSlice {
         #state;
+
+        static {
+            isCharSliceBrand = (value) => #state in value;
+        }
+
+        /** No index properties: use `at(index)`. */
+        get [symbolToStringTag]() {
+            return "CharSlice";
+        }
 
         /**
          * Create a mutable character view over `buffer[start..end)`.
@@ -648,11 +789,11 @@ function createVaelSlices(host) {
         }
 
         /**
-         * Apply `chars.toUpper` in place to every scalar value. Expanding
-         * mappings such as `ß` to `SS` are left unchanged, as are lone
-         * surrogates and values outside the Unicode range. This allocates
-         * no new character buffer; the simple case mapping may allocate a
-         * temporary string per mapped code point.
+         * Apply the Unicode 16.0 simple uppercase mapping in place. Expanding
+         * mappings (`ß` -> `SS`), Greek final sigma context, Turkish dotted-I,
+         * and lone surrogates are left unchanged. Use
+         * `toString().toUpperCase()` for full string mappings. This is one
+         * native call per code point and allocates no new character buffer.
          *
          * @returns {this} the view, for chaining
          */
@@ -662,12 +803,29 @@ function createVaelSlices(host) {
         }
 
         /**
-         * Apply `chars.toLower` in place to every scalar value; see
+         * Alias of `toUpper` that states the simple-mapping semantics in the
+         * method name.
+         *
+         * @returns {this} the view, for chaining
+         */
+        applySimpleUpper() {
+            charApplyCase(this.#state, charToUpper);
+            return this;
+        }
+
+        /**
+         * Apply the Unicode 16.0 simple lowercase mapping in place; see
          * `toUpper`.
          *
          * @returns {this} the view, for chaining
          */
         toLower() {
+            charApplyCase(this.#state, charToLower);
+            return this;
+        }
+
+        /** Alias of `toLower` that states the simple-mapping semantics. */
+        applySimpleLower() {
             charApplyCase(this.#state, charToLower);
             return this;
         }
@@ -685,6 +843,30 @@ function createVaelSlices(host) {
             return charToArray(this.#state);
         }
 
+        /** Snapshot alias of `toArray()`. */
+        copy() {
+            return charToArray(this.#state);
+        }
+
+        /** First view index whose code point is strictly equal to `value`, or `-1`. */
+        indexOf(value) {
+            charRequireBounds(this.#state);
+            for (let i = 0; i < this.#state.length; i++) {
+                if (this.#state.buffer[this.#state.start + i] === value) return i;
+            }
+            return -1;
+        }
+
+        /** Whether any code point is `value` under SameValueZero. */
+        includes(value) {
+            charRequireBounds(this.#state);
+            for (let i = 0; i < this.#state.length; i++) {
+                const item = this.#state.buffer[this.#state.start + i];
+                if (item === value || (item !== item && value !== value)) return true;
+            }
+            return false;
+        }
+
         /** Iterate code points in view order. */
         [symbolIterator]() {
             return charIterator(this.#state);
@@ -698,6 +880,15 @@ function createVaelSlices(host) {
      */
     class ReadOnlyCharSlice {
         #state;
+
+        static {
+            isReadOnlyCharSliceBrand = (value) => #state in value;
+        }
+
+        /** No index properties: use `at(index)`. */
+        get [symbolToStringTag]() {
+            return "ReadOnlyCharSlice";
+        }
 
         /**
          * Create a read-only character view over `buffer[start..end)`.
@@ -760,6 +951,30 @@ function createVaelSlices(host) {
             return charToArray(this.#state);
         }
 
+        /** Snapshot alias of `toArray()`. */
+        copy() {
+            return charToArray(this.#state);
+        }
+
+        /** First view index whose code point is strictly equal to `value`, or `-1`. */
+        indexOf(value) {
+            charRequireBounds(this.#state);
+            for (let i = 0; i < this.#state.length; i++) {
+                if (this.#state.buffer[this.#state.start + i] === value) return i;
+            }
+            return -1;
+        }
+
+        /** Whether any code point is `value` under SameValueZero. */
+        includes(value) {
+            charRequireBounds(this.#state);
+            for (let i = 0; i < this.#state.length; i++) {
+                const item = this.#state.buffer[this.#state.start + i];
+                if (item === value || (item !== item && value !== value)) return true;
+            }
+            return false;
+        }
+
         /** Iterate code points in view order. */
         [symbolIterator]() {
             return charIterator(this.#state);
@@ -782,15 +997,46 @@ function createVaelSlices(host) {
         return new ReadOnlySlice(target, start, end);
     }
 
-    /** Create a mutable live view over a `Uint32Array` of code points. */
+    /**
+     * Create a mutable live view over a `Uint32Array` of code points, or from
+     * a string (allocating a code-point buffer, like `CharSlice.fromString`).
+     */
     function charSlice(buffer, start = 0, end = undefined) {
+        if (typeof buffer === "string") {
+            return new CharSlice(codePointsFromString(buffer), start, end);
+        }
         return new CharSlice(buffer, start, end);
     }
 
-    /** Create a read-only live view over a `Uint32Array` of code points. */
+    /**
+     * Create a read-only live view over a `Uint32Array` of code points, or
+     * from a string (allocating a code-point buffer).
+     */
     function readonlyCharSlice(buffer, start = 0, end = undefined) {
+        if (typeof buffer === "string") {
+            return new ReadOnlyCharSlice(codePointsFromString(buffer), start, end);
+        }
         return new ReadOnlyCharSlice(buffer, start, end);
     }
+
+    /** True when `value` is any of the four slice view classes. */
+    function isSlice(value) {
+        try {
+            return (
+                isSliceBrand(value) ||
+                isReadOnlySliceBrand(value) ||
+                isCharSliceBrand(value) ||
+                isReadOnlyCharSliceBrand(value)
+            );
+        } catch {
+            return false;
+        }
+    }
+
+    freeze(Slice.prototype);
+    freeze(ReadOnlySlice.prototype);
+    freeze(CharSlice.prototype);
+    freeze(ReadOnlyCharSlice.prototype);
 
     return freeze({
         CharSlice,
@@ -798,6 +1044,7 @@ function createVaelSlices(host) {
         ReadOnlySlice,
         Slice,
         charSlice,
+        isSlice,
         readonlyCharSlice,
         readonlySlice,
         slice,

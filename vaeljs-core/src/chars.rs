@@ -73,6 +73,7 @@ fn export_functions<'s>(scope: &mut v8::PinScope<'s, '_>, object: &v8::Local<'s,
         ($name:literal, $function:ident) => {{
             let function = v8::Function::new(scope, $function)
                 .expect("a native predicate function allocation failed");
+            set_function_metadata(scope, &function, $name, 1);
             set_export(scope, object, $name, function);
         }};
     }
@@ -85,17 +86,52 @@ fn export_functions<'s>(scope: &mut v8::PinScope<'s, '_>, object: &v8::Local<'s,
     predicate!("isLetterOrDigit", is_letter_or_digit);
     predicate!("isLower", is_lower);
     predicate!("isUpper", is_upper);
+
     predicate!("isPunc", is_punc);
+    // `isPunct` is the Go/Rust spelling of the same predicate.
+    predicate!("isPunct", is_punc);
+
     predicate!("isSpace", is_space);
     predicate!("isSymbol", is_symbol);
 
     let to_lower = v8::Function::new(scope, to_lower)
         .expect("a native case-mapping function allocation failed");
+    set_function_metadata(scope, &to_lower, "toLower", 1);
     set_export(scope, object, "toLower", to_lower);
 
     let to_upper = v8::Function::new(scope, to_upper)
         .expect("a native case-mapping function allocation failed");
+    set_function_metadata(scope, &to_upper, "toUpper", 1);
     set_export(scope, object, "toUpper", to_upper);
+}
+
+/// Restores the function `name` and `length` that `v8::Function::new` drops.
+fn set_function_metadata(
+    scope: &mut v8::PinScope<'_, '_>,
+    function: &v8::Local<'_, v8::Function>,
+    name: &str,
+    length: i32,
+) {
+    let name_value = v8::String::new(scope, name).expect("a function name fits a V8 string");
+    set_function_property(scope, function, "name", name_value.into());
+    let length_value = v8::Integer::new(scope, length);
+    set_function_property(scope, function, "length", length_value.into());
+}
+
+fn set_function_property(
+    scope: &mut v8::PinScope<'_, '_>,
+    function: &v8::Local<'_, v8::Function>,
+    key: &str,
+    value: v8::Local<'_, v8::Value>,
+) {
+    let key = v8::String::new(scope, key).expect("a function property key fits a V8 string");
+    let mut descriptor = v8::PropertyDescriptor::new_from_value_writable(value, false);
+    descriptor.set_configurable(true);
+    descriptor.set_enumerable(false);
+    assert!(
+        function.define_property(scope, key.into(), &descriptor) == Some(true),
+        "setting a native chars function property failed"
+    );
 }
 
 /// Sets one named export on the object.

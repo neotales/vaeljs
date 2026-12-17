@@ -26,7 +26,8 @@ declare module "vael:fmt/printf" {
    * `%%`), flags (`+`, `-`, `#`, `0`, space, `<`), width/precision (including
    * `*`), and Go 1-based positional indices (`%[2]s`). Unmatched verbs,
    * missing arguments, and unused extra arguments produce inline `%!(...)`
-   * diagnostic markers.
+   * diagnostic markers. `%v` uses JavaScript `String(value)`, `%T` uses
+   * `typeof`, and `%j` reports circular/BigInt failures as `%!j(...)` markers.
    *
    * @param format Format template string containing literal text and `%` directives.
    * @param args Values interpolated by directives in `format`.
@@ -62,7 +63,8 @@ declare module "vael:fmt/printf" {
 
   /**
    * Concatenate `args` with no separator and write them directly to stdout
-   * without a trailing newline.
+   * without a trailing newline. `print` never appends a newline; see
+   * `writeLine`/`echo` for line output.
    *
    * @param args Values converted via `String(...)`, concatenated, and written to stdout.
    * @example
@@ -140,4 +142,83 @@ declare module "vael:fmt/printf" {
    * @since 0.0.0-alpha.2
    */
   export function setNoColor(noColor: boolean): void;
+
+  /**
+   * Format `args` and write the result to stderr without appending a newline.
+   *
+   * @param format Format template string.
+   * @param args Values interpolated by directives in `format`.
+   * @throws {TypeError} when `format` is not a string.
+   * @throws {Error} with `code` when writing fails.
+   * @example
+   * ```ts
+   * import { eprintf } from "vael:fmt/printf";
+   *
+   * eprintf("warning: %d\n", 2);
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function eprintf(format: string, ...args: unknown[]): void;
+
+  /**
+   * Concatenate `args` with no separator and write them to stderr.
+   *
+   * @param args Values converted via `String(...)` and written to stderr.
+   * @throws {Error} with `code` when writing fails.
+   * @example
+   * ```ts
+   * import { eprint } from "vael:fmt/printf";
+   *
+   * eprint("diagnostic\n");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function eprint(...args: unknown[]): void;
+
+  /**
+   * Format `args` and return a new `Error` whose stack starts at the caller.
+   *
+   * @param format Format template string.
+   * @param args Values interpolated by directives in `format`.
+   * @returns New `Error` with formatted message.
+   * @throws {TypeError} when `format` is not a string.
+   * @example
+   * ```ts
+   * import { eerrorf } from "vael:fmt/printf";
+   *
+   * const error = eerrorf("bad: %s", "x");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function eerrorf(format: string, ...args: unknown[]): Error;
+
+  /**
+   * Concatenate `args` with no separator and write to stdout without a newline.
+   *
+   * @param args Values converted via `String(...)` and written to stdout.
+   * @throws {Error} with `code` when writing fails.
+   * @example
+   * ```ts
+   * import { write } from "vael:fmt/printf";
+   *
+   * write("chunk");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function write(...args: unknown[]): void;
+
+  /**
+   * Write space-separated `args` to stdout followed by a newline.
+   *
+   * @param args Values converted via `String(...)` and written to stdout.
+   * @throws {Error} with `code` when writing fails.
+   * @example
+   * ```ts
+   * import { writeLine } from "vael:fmt/printf";
+   *
+   * writeLine("done");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function writeLine(...args: unknown[]): void;
 }

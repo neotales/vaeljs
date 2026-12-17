@@ -1685,6 +1685,7 @@ const ANSI_EXPORTS: ModuleExports = ModuleExports {
         "RESET",
         "ST",
         "beep",
+        "bg",
         "bgBlack",
         "bgBlue",
         "bgBrightBlack",
@@ -1747,6 +1748,7 @@ const ANSI_EXPORTS: ModuleExports = ModuleExports {
         "eraseScreenToStart",
         "eraseScrollback",
         "exitAltScreen",
+        "fg",
         "gray",
         "green",
         "hex",
@@ -1759,10 +1761,12 @@ const ANSI_EXPORTS: ModuleExports = ModuleExports {
         "overline",
         "red",
         "reset",
+        "rgb",
         "rgb24",
         "rgb256",
         "scrollDown",
         "scrollUp",
+        "setColorLevel",
         "setTitle",
         "strikethrough",
         "stripAnsi",
@@ -1831,6 +1835,7 @@ const CHARS_EXPORTS: ModuleExports = ModuleExports {
         "isLower",
         "isUpper",
         "isPunc",
+        "isPunct",
         "isSpace",
         "isSymbol",
         "toLower",
@@ -2087,32 +2092,39 @@ const FMT_EXPORTS: ModuleExports = ModuleExports {
     exports: &[
         "echo",
         "echof",
+        "eerrorf",
+        "eprint",
+        "eprintf",
         "errorf",
+        "formatBytes",
+        "formatDuration",
         "inspect",
         "print",
         "printf",
         "setNoColor",
         "sprintf",
         "stripAnsiCode",
+        "write",
+        "writeLine",
     ],
     has_default: false,
 };
 
 const FMT_BYTES_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:fmt/bytes",
-    exports: &["format"],
+    exports: &["format", "formatBytes"],
     has_default: false,
 };
 
 const FMT_DURATION_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:fmt/duration",
-    exports: &["format"],
+    exports: &["format", "formatDuration"],
     has_default: false,
 };
 
 const FMT_INSPECT_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:fmt/inspect",
-    exports: &["inspect"],
+    exports: &["inspect", "setNoColor"],
     has_default: false,
 };
 
@@ -2121,11 +2133,16 @@ const FMT_PRINTF_EXPORTS: ModuleExports = ModuleExports {
     exports: &[
         "echo",
         "echof",
+        "eerrorf",
+        "eprint",
+        "eprintf",
         "errorf",
         "print",
         "printf",
         "setNoColor",
         "sprintf",
+        "write",
+        "writeLine",
     ],
     has_default: false,
 };
@@ -2494,6 +2511,8 @@ const PATH_EXPORTS: ModuleExports = ModuleExports {
         "SEPARATOR",
         "DELIMITER",
         "SEPARATOR_PATTERN",
+        "sep",
+        "delimiter",
     ],
     has_default: false,
 };
@@ -2569,6 +2588,7 @@ const SLICES_EXPORTS: ModuleExports = ModuleExports {
         "slice",
         "readonlySlice",
         "charSlice",
+        "isSlice",
         "readonlyCharSlice",
     ],
     has_default: false,

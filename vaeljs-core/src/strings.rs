@@ -178,6 +178,7 @@ fn string_argument<'s>(
     args: &v8::FunctionCallbackArguments<'s>,
     index: i32,
     message: &str,
+    budget: &logic::ScratchBudget,
 ) -> Option<Vec<u16>> {
     let value = args.get(index);
     if !value.is_string() {
@@ -185,9 +186,13 @@ fn string_argument<'s>(
         return None;
     }
     let text: v8::Local<v8::String> = value.cast();
-    let mut units = vec![0u16; text.length()];
-    text.write_v2(&*scope, 0, &mut units, v8::WriteFlags::default());
-    Some(units)
+    match copy_string_units(scope, text, budget) {
+        Some(units) => Some(units),
+        None => {
+            throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+            None
+        }
+    }
 }
 
 /// Returns a required string argument as a V8 string without copying it.
@@ -208,6 +213,29 @@ fn string_value<'s>(
     Some(value.cast())
 }
 
+/// Copies a V8 string into UTF-16 code units with a bounded, fallible
+/// reservation. Returns `None` instead of aborting when the scratch limit or
+/// allocator refuses the buffer.
+fn copy_string_units<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    text: v8::Local<'s, v8::String>,
+    budget: &logic::ScratchBudget,
+) -> Option<Vec<u16>> {
+    let length = text.length();
+    if length > logic::MAX_SCRATCH_UNITS {
+        return None;
+    }
+    let bytes = length.checked_mul(2)?;
+    if !budget.charge(bytes) {
+        return None;
+    }
+    let mut units = Vec::new();
+    units.try_reserve_exact(length).ok()?;
+    units.resize(length, 0);
+    text.write_v2(&*scope, 0, &mut units, v8::WriteFlags::default());
+    Some(units)
+}
+
 /// A forward-readable V8 string that copies bounded windows on demand.
 ///
 /// The buffer is allocated once with [`logic::WINDOW_UNITS`] capacity. A search
@@ -223,21 +251,37 @@ struct Utf16Text<'a, 's, 'i> {
 }
 
 impl<'a, 's, 'i> Utf16Text<'a, 's, 'i> {
-    fn new(scope: &'a mut v8::PinScope<'s, 'i>, text: v8::Local<'s, v8::String>) -> Self {
-        Self {
+    fn new(
+        scope: &'a mut v8::PinScope<'s, 'i>,
+        text: v8::Local<'s, v8::String>,
+        budget: &logic::ScratchBudget,
+    ) -> Option<Self> {
+        let window_bytes = logic::WINDOW_UNITS.checked_mul(2)?;
+        if !budget.charge(window_bytes) {
+            return None;
+        }
+        let mut window = Vec::new();
+        if window.try_reserve_exact(logic::WINDOW_UNITS).is_err() {
+            return None;
+        }
+        Some(Self {
             scope,
             text,
             length: text.length(),
             read_limit: usize::MAX,
             window_start: 0,
-            window: Vec::new(),
-        }
+            window,
+        })
     }
 
-    fn load(&mut self, start: usize) {
+    fn load(&mut self, requested: usize) {
+        // Align loads to fixed block boundaries so a backward scan
+        // (`endsWithFold`) reuses each window instead of reloading on every
+        // code unit.
+        let start = requested & !(logic::WINDOW_UNITS - 1);
         let end = (start + logic::WINDOW_UNITS)
             .min(self.length)
-            .min(self.read_limit.max(start + 1));
+            .min(self.read_limit.max(requested + 1));
         self.window.resize(end - start, 0);
         self.text.write_v2(
             &*self.scope,
@@ -281,11 +325,12 @@ fn optional_string<'s>(
     args: &v8::FunctionCallbackArguments<'s>,
     index: i32,
     message: &str,
+    budget: &logic::ScratchBudget,
 ) -> Result<Option<Vec<u16>>, ()> {
     if args.get(index).is_undefined() {
         return Ok(None);
     }
-    string_argument(scope, args, index, message)
+    string_argument(scope, args, index, message, budget)
         .map(Some)
         .ok_or(())
 }
@@ -308,6 +353,73 @@ fn optional_index<'s>(
         Some(number) => Ok(Some(number)),
         None => {
             throw_type(scope, logic::FROM_INDEX_NOT_NUMBER);
+            Err(())
+        }
+    }
+}
+
+/// Reads the optional `{ asciiOnly?: boolean }` comparison option.
+fn ascii_only_option<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    index: i32,
+) -> Result<bool, ()> {
+    let value = args.get(index);
+    if value.is_undefined() {
+        return Ok(false);
+    }
+    if !value.is_object() || value.is_proxy() || value.is_array() || value.is_function() {
+        throw_type(scope, "options must be a plain object");
+        return Err(());
+    }
+    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
+        throw_type(scope, "options must be a plain object");
+        return Err(());
+    };
+    let Some(key) = v8::String::new(scope, "asciiOnly") else {
+        throw_type(scope, "options must be a plain object");
+        return Err(());
+    };
+    let key: v8::Local<'s, v8::Name> = key.into();
+    match object.has_own_property(scope, key) {
+        Some(true) => {
+            // Probe inside a TryCatch so a throwing own getter can be rethrown
+            // unchanged, matching Lite; validation errors are thrown after the
+            // TryCatch scope closes so they are not swallowed.
+            let outcome = {
+                v8::tc_scope!(let tc, scope);
+                match object.get(tc, key.into()) {
+                    None => {
+                        if tc.has_caught() {
+                            tc.rethrow();
+                            Err(true)
+                        } else {
+                            Err(false)
+                        }
+                    }
+                    Some(field) => {
+                        if field.is_undefined() {
+                            Ok(false)
+                        } else if !field.is_boolean() {
+                            Err(false)
+                        } else {
+                            Ok(field.boolean_value(tc))
+                        }
+                    }
+                }
+            };
+            match outcome {
+                Ok(value) => Ok(value),
+                Err(true) => Err(()),
+                Err(false) => {
+                    throw_type(scope, "options.asciiOnly must be a boolean");
+                    Err(())
+                }
+            }
+        }
+        Some(false) => Ok(false),
+        None => {
+            throw_type(scope, "options must be a plain object");
             Err(())
         }
     }
@@ -337,13 +449,44 @@ fn equal_fold<'s>(
     args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue<'s, v8::Value>,
 ) {
-    let Some(text) = string_argument(scope, &args, 0, logic::TEXT_MESSAGE) else {
+    let Some(text) = string_value(scope, &args, 0, logic::TEXT_MESSAGE) else {
         return;
     };
-    let Some(other) = string_argument(scope, &args, 1, logic::OTHER_MESSAGE) else {
+    let Some(other) = string_value(scope, &args, 1, logic::OTHER_MESSAGE) else {
         return;
     };
-    rv.set_bool(logic::equal_fold(&text, &other));
+    let ascii_only = match ascii_only_option(scope, &args, 2) {
+        Ok(value) => value,
+        Err(()) => return,
+    };
+    // Compare the longer string through a bounded window and copy only the
+    // shorter one, so a huge haystack with a short needle is not copied whole.
+    let budget = logic::ScratchBudget::new();
+    let result = if text.length() >= other.length() {
+        let Some(other_units) = copy_string_units(scope, other, &budget) else {
+            throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+            return;
+        };
+        let Some(mut left) = Utf16Text::new(scope, text, &budget) else {
+            throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+            return;
+        };
+        logic::equal_fold_source_slice(&mut left, &other_units, ascii_only)
+    } else {
+        let Some(text_units) = copy_string_units(scope, text, &budget) else {
+            throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+            return;
+        };
+        let Some(mut right) = Utf16Text::new(scope, other, &budget) else {
+            throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+            return;
+        };
+        logic::equal_fold_source_slice(&mut right, &text_units, ascii_only)
+    };
+    match result {
+        Ok(value) => rv.set_bool(value),
+        Err(never) => match never {},
+    }
 }
 
 fn starts_with_fold<'s>(
@@ -351,13 +494,34 @@ fn starts_with_fold<'s>(
     args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue<'s, v8::Value>,
 ) {
-    let Some(text) = string_argument(scope, &args, 0, logic::TEXT_MESSAGE) else {
+    let Some(text) = string_value(scope, &args, 0, logic::TEXT_MESSAGE) else {
         return;
     };
-    let Some(prefix) = string_argument(scope, &args, 1, logic::PREFIX_MESSAGE) else {
+    let Some(prefix) = string_value(scope, &args, 1, logic::PREFIX_MESSAGE) else {
         return;
     };
-    rv.set_bool(logic::starts_with_fold(&text, &prefix));
+    // Validate options before copying the needle: a reentrant `asciiOnly`
+    // getter can then never overlap multiple independently budgeted copies.
+    let ascii_only = match ascii_only_option(scope, &args, 2) {
+        Ok(value) => value,
+        Err(()) => return,
+    };
+    let budget = logic::ScratchBudget::new();
+    let Some(prefix) = copy_string_units(scope, prefix, &budget) else {
+        throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+        return;
+    };
+    let result = {
+        let Some(mut source) = Utf16Text::new(scope, text, &budget) else {
+            throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+            return;
+        };
+        logic::starts_with_fold_source(&mut source, &prefix, ascii_only)
+    };
+    match result {
+        Ok(value) => rv.set_bool(value),
+        Err(never) => match never {},
+    }
 }
 
 fn ends_with_fold<'s>(
@@ -365,13 +529,34 @@ fn ends_with_fold<'s>(
     args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue<'s, v8::Value>,
 ) {
-    let Some(text) = string_argument(scope, &args, 0, logic::TEXT_MESSAGE) else {
+    let Some(text) = string_value(scope, &args, 0, logic::TEXT_MESSAGE) else {
         return;
     };
-    let Some(suffix) = string_argument(scope, &args, 1, logic::SUFFIX_MESSAGE) else {
+    let Some(suffix) = string_value(scope, &args, 1, logic::SUFFIX_MESSAGE) else {
         return;
     };
-    rv.set_bool(logic::ends_with_fold(&text, &suffix));
+    // Validate options before copying the needle: a reentrant `asciiOnly`
+    // getter can then never overlap multiple independently budgeted copies.
+    let ascii_only = match ascii_only_option(scope, &args, 2) {
+        Ok(value) => value,
+        Err(()) => return,
+    };
+    let budget = logic::ScratchBudget::new();
+    let Some(suffix) = copy_string_units(scope, suffix, &budget) else {
+        throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+        return;
+    };
+    let result = {
+        let Some(mut source) = Utf16Text::new(scope, text, &budget) else {
+            throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+            return;
+        };
+        logic::ends_with_fold_source(&mut source, &suffix, ascii_only)
+    };
+    match result {
+        Ok(value) => rv.set_bool(value),
+        Err(never) => match never {},
+    }
 }
 
 fn index_of_fold<'s>(
@@ -382,7 +567,8 @@ fn index_of_fold<'s>(
     let Some(text) = string_value(scope, &args, 0, logic::TEXT_MESSAGE) else {
         return;
     };
-    let Some(search) = string_argument(scope, &args, 1, logic::SEARCH_MESSAGE) else {
+    let budget = logic::ScratchBudget::new();
+    let Some(search) = string_argument(scope, &args, 1, logic::SEARCH_MESSAGE, &budget) else {
         return;
     };
     let from = match optional_index(scope, &args, 2) {
@@ -390,12 +576,16 @@ fn index_of_fold<'s>(
         Err(()) => return,
     };
     let result = {
-        let mut source = Utf16Text::new(scope, text);
-        logic::index_of_fold_source(&mut source, &search, from)
+        let Some(mut source) = Utf16Text::new(scope, text, &budget) else {
+            throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+            return;
+        };
+        logic::index_of_fold_source_with_budget(&mut source, &search, from, &budget)
     };
     match result {
         Ok(index) => set_index(&mut rv, index),
         Err(logic::SearchError::Index(error)) => throw_range(scope, error.message()),
+        Err(logic::SearchError::Limit) => throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE),
         Err(logic::SearchError::Source(never)) => match never {},
     }
 }
@@ -408,7 +598,8 @@ fn last_index_of_fold<'s>(
     let Some(text) = string_value(scope, &args, 0, logic::TEXT_MESSAGE) else {
         return;
     };
-    let Some(search) = string_argument(scope, &args, 1, logic::SEARCH_MESSAGE) else {
+    let budget = logic::ScratchBudget::new();
+    let Some(search) = string_argument(scope, &args, 1, logic::SEARCH_MESSAGE, &budget) else {
         return;
     };
     let from = match optional_index(scope, &args, 2) {
@@ -416,12 +607,16 @@ fn last_index_of_fold<'s>(
         Err(()) => return,
     };
     let result = {
-        let mut source = Utf16Text::new(scope, text);
-        logic::last_index_of_fold_source(&mut source, &search, from)
+        let Some(mut source) = Utf16Text::new(scope, text, &budget) else {
+            throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE);
+            return;
+        };
+        logic::last_index_of_fold_source_with_budget(&mut source, &search, from, &budget)
     };
     match result {
         Ok(index) => set_index(&mut rv, index),
         Err(logic::SearchError::Index(error)) => throw_range(scope, error.message()),
+        Err(logic::SearchError::Limit) => throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE),
         Err(logic::SearchError::Source(never)) => match never {},
     }
 }
@@ -431,15 +626,22 @@ fn trim<'s>(
     args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue<'s, v8::Value>,
 ) {
-    let Some(text) = string_argument(scope, &args, 0, logic::TEXT_MESSAGE) else {
+    let Some(original) = string_value(scope, &args, 0, logic::TEXT_MESSAGE) else {
         return;
     };
-    let chars = match optional_string(scope, &args, 1, logic::CHARS_MESSAGE) {
+    let budget = logic::ScratchBudget::new();
+    let Some(text) = string_argument(scope, &args, 0, logic::TEXT_MESSAGE, &budget) else {
+        return;
+    };
+    let chars = match optional_string(scope, &args, 1, logic::CHARS_MESSAGE, &budget) {
         Ok(chars) => chars,
         Err(()) => return,
     };
-    let result = logic::trim(&text, chars.as_deref());
-    set_string(scope, &mut rv, &result);
+    match logic::trim_opt_with_budget(&text, chars.as_deref(), &budget) {
+        Ok(Some(result)) => set_string(scope, &mut rv, &result),
+        Ok(None) => rv.set(original.into()),
+        Err(logic::ScratchLimit) => throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE),
+    }
 }
 
 fn trim_start<'s>(
@@ -447,15 +649,22 @@ fn trim_start<'s>(
     args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue<'s, v8::Value>,
 ) {
-    let Some(text) = string_argument(scope, &args, 0, logic::TEXT_MESSAGE) else {
+    let Some(original) = string_value(scope, &args, 0, logic::TEXT_MESSAGE) else {
         return;
     };
-    let chars = match optional_string(scope, &args, 1, logic::CHARS_MESSAGE) {
+    let budget = logic::ScratchBudget::new();
+    let Some(text) = string_argument(scope, &args, 0, logic::TEXT_MESSAGE, &budget) else {
+        return;
+    };
+    let chars = match optional_string(scope, &args, 1, logic::CHARS_MESSAGE, &budget) {
         Ok(chars) => chars,
         Err(()) => return,
     };
-    let result = logic::trim_start(&text, chars.as_deref());
-    set_string(scope, &mut rv, &result);
+    match logic::trim_start_opt_with_budget(&text, chars.as_deref(), &budget) {
+        Ok(Some(result)) => set_string(scope, &mut rv, &result),
+        Ok(None) => rv.set(original.into()),
+        Err(logic::ScratchLimit) => throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE),
+    }
 }
 
 fn trim_end<'s>(
@@ -463,15 +672,22 @@ fn trim_end<'s>(
     args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue<'s, v8::Value>,
 ) {
-    let Some(text) = string_argument(scope, &args, 0, logic::TEXT_MESSAGE) else {
+    let Some(original) = string_value(scope, &args, 0, logic::TEXT_MESSAGE) else {
         return;
     };
-    let chars = match optional_string(scope, &args, 1, logic::CHARS_MESSAGE) {
+    let budget = logic::ScratchBudget::new();
+    let Some(text) = string_argument(scope, &args, 0, logic::TEXT_MESSAGE, &budget) else {
+        return;
+    };
+    let chars = match optional_string(scope, &args, 1, logic::CHARS_MESSAGE, &budget) {
         Ok(chars) => chars,
         Err(()) => return,
     };
-    let result = logic::trim_end(&text, chars.as_deref());
-    set_string(scope, &mut rv, &result);
+    match logic::trim_end_opt_with_budget(&text, chars.as_deref(), &budget) {
+        Ok(Some(result)) => set_string(scope, &mut rv, &result),
+        Ok(None) => rv.set(original.into()),
+        Err(logic::ScratchLimit) => throw_range(scope, logic::SCRATCH_LIMIT_MESSAGE),
+    }
 }
 
 fn throw_type(scope: &mut v8::PinScope<'_, '_>, message: &str) {

@@ -21,6 +21,7 @@ pub const EXPORTS: &[&str] = &[
     "RESET",
     "ST",
     "beep",
+    "bg",
     "bgBlack",
     "bgBlue",
     "bgBrightBlack",
@@ -83,6 +84,7 @@ pub const EXPORTS: &[&str] = &[
     "eraseScreenToStart",
     "eraseScrollback",
     "exitAltScreen",
+    "fg",
     "gray",
     "green",
     "hex",
@@ -95,10 +97,12 @@ pub const EXPORTS: &[&str] = &[
     "overline",
     "red",
     "reset",
+    "rgb",
     "rgb24",
     "rgb256",
     "scrollDown",
     "scrollUp",
+    "setColorLevel",
     "setTitle",
     "strikethrough",
     "stripAnsi",
@@ -116,7 +120,13 @@ pub const EXPORTS: &[&str] = &[
 
 /// Factory expression `(function installVaelAnsi(host) { ... })` returning the
 /// frozen `vael:ansi` module object.
-pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("ansi.js"), "\n)");
+pub const INSTALLER_SOURCE: &str = concat!(
+    "(function () {\n",
+    include_str!("ansi_common.js"),
+    "\nreturn (\n",
+    include_str!("ansi.js"),
+    "\n);\n})()"
+);
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:ansi")`.
 pub const ESM_SOURCE: &str = include_str!("ansi.esm.js");
@@ -134,7 +144,7 @@ mod tests {
 
     #[test]
     fn exports_are_sorted_unique_and_match_sources() {
-        assert_eq!(EXPORTS.len(), 100);
+        assert_eq!(EXPORTS.len(), 104);
         for pair in EXPORTS.windows(2) {
             assert!(
                 pair[0] < pair[1],

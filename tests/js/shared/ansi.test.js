@@ -114,6 +114,7 @@ const EXPECTED_EXPORTS = [
     "RESET",
     "ST",
     "beep",
+    "bg",
     "bgBlack",
     "bgBlue",
     "bgBrightBlack",
@@ -176,6 +177,7 @@ const EXPECTED_EXPORTS = [
     "eraseScreenToStart",
     "eraseScrollback",
     "exitAltScreen",
+    "fg",
     "gray",
     "green",
     "hex",
@@ -188,10 +190,12 @@ const EXPECTED_EXPORTS = [
     "overline",
     "red",
     "reset",
+    "rgb",
     "rgb24",
     "rgb256",
     "scrollDown",
     "scrollUp",
+    "setColorLevel",
     "setTitle",
     "strikethrough",
     "stripAnsi",
@@ -591,7 +595,7 @@ test("security & edge-case regressions: TOCTOU getters, sparse arrays, wrap SGR,
 
     // 5. truncate does not flush ANSI escape placed right at truncation boundary onto ellipsis
     assert.strictEquals(truncate("a\x1b[31mbc", 2), "a…");
-    assert.strictEquals(truncate("\x1b[31mabc", 1), "…");
+    assert.strictEquals(stripAnsi(truncate("\x1b[31mabc", 1)), "a");
 
     // 6. wrap preserves closing SGR when overflowing leading/trailing whitespace is discarded
     const leadingWrapped = wrap("\x1b[31m   \x1b[39m", 2);
@@ -617,7 +621,8 @@ test("unterminated OSC and DCS sequences are scanned in linear time", () => {
         const cut = truncate(payload, 40);
         const wrapped = wrap(payload, 40);
         const elapsed = Date.now() - started;
-        assert.strictEquals(stripped.length, payload.length);
+        assert.strictEquals(stripped.includes("\x1b"), false);
+        assert.strictEquals(stripped.length, 0);
         assert.ok(width >= 0);
         assert.strictEquals(typeof cut, "string");
         assert.strictEquals(typeof wrapped, "string");

@@ -32,6 +32,8 @@ pub const EXPORTS: &[&str] = &[
     "SEPARATOR",
     "DELIMITER",
     "SEPARATOR_PATTERN",
+    "sep",
+    "delimiter",
 ];
 
 /// Factory expression `(function createVaelPath(host) { ... })` returning the

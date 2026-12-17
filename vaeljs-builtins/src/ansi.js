@@ -1,25 +1,72 @@
 function installVaelAnsi(host) {
     "use strict";
 
-    const NativeTypeError = TypeError;
-    const NativeRangeError = RangeError;
-    const freeze = Object.freeze;
-    const create = Object.create;
-    const getPrototypeOf = Object.getPrototypeOf;
-    const objectPrototype = Object.prototype;
-    const ownKeys = Reflect.ownKeys;
-    const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
-    const isArray = Array.isArray;
-    const isInteger = Number.isInteger;
-    const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
-    const codePointAt = Function.prototype.call.bind(String.prototype.codePointAt);
-    const strSlice = Function.prototype.call.bind(String.prototype.slice);
-    const strIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
-    const strIncludes = Function.prototype.call.bind(String.prototype.includes);
-    const strToLowerCase = Function.prototype.call.bind(String.prototype.toLowerCase);
-    const arrayPush = Function.prototype.call.bind(Array.prototype.push);
-    const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
-    const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
+    const hostObject = host !== null && typeof host === "object" ? host : null;
+    const hostIntrinsics =
+        hostObject !== null &&
+        hostObject.intrinsics !== null &&
+        typeof hostObject.intrinsics === "object"
+            ? hostObject.intrinsics
+            : null;
+    function bindCall(fn) {
+        return Function.prototype.call.bind(fn);
+    }
+    // The fallback is a thunk: it must never touch a mutable prototype unless
+    // the bootstrap-captured intrinsic bag is actually missing the entry.
+    function pick(name, fallback) {
+        if (hostIntrinsics !== null) {
+            const value = hostIntrinsics[name];
+            if (value !== undefined) return value;
+        }
+        return fallback();
+    }
+    const NativeTypeError = pick("NativeTypeError", () => TypeError);
+    const NativeRangeError = pick("NativeRangeError", () => RangeError);
+    const freeze = pick("freeze", () => Object.freeze);
+    const create = pick("create", () => Object.create);
+    const getPrototypeOf = pick("getPrototypeOf", () => Object.getPrototypeOf);
+    const getOwnPropertyDescriptor = pick("getOwnPropertyDescriptor", () => Object.getOwnPropertyDescriptor);
+    const objectPrototype = pick("objectPrototype", () => Object.prototype);
+    const ownKeys = pick("ownKeys", () => Reflect.ownKeys);
+    const hasOwn = pick("hasOwn", () => bindCall(Object.prototype.hasOwnProperty));
+    const isArray = pick("isArray", () => Array.isArray);
+    const isInteger = pick("isInteger", () => Number.isInteger);
+    const fnCall = pick("fnCall", () => bindCall(Function.prototype.call));
+    const charCodeAt = pick("charCodeAt", () => bindCall(String.prototype.charCodeAt));
+    const codePointAt = pick("codePointAt", () => bindCall(String.prototype.codePointAt));
+    const strSlice = pick("strSlice", () => bindCall(String.prototype.slice));
+    const strIndexOf = pick("strIndexOf", () => bindCall(String.prototype.indexOf));
+    const strIncludes = pick("strIncludes", () => bindCall(String.prototype.includes));
+    const strRepeat = pick("strRepeat", () => bindCall(String.prototype.repeat));
+    const strToLowerCase = pick("strToLowerCase", () => bindCall(String.prototype.toLowerCase));
+    // Null-prototype integer-indexed lists avoid Array.prototype numeric
+    // setters while keeping indexed reads and captured join calls generic.
+    function newList() {
+        const list = create(null);
+        list.length = 0;
+        return list;
+    }
+    function listPush(list, value) {
+        const index = list.length;
+        list[index] = value;
+        list.length = index + 1;
+    }
+
+    const common = createAnsiCommon(charCodeAt, codePointAt, strSlice);
+    const newAnsiScanState = common.newScanState;
+    const matchAnsiAt = common.matchAnsiAt;
+    const unterminatedDropLength = common.unterminatedDropLength;
+    const isAnsiOpenerCode = common.isAnsiOpenerCode;
+    const commonStrip = common.strip;
+    const codePointWidth = common.codePointWidth;
+    const nextCluster = common.nextCluster;
+    const isSgrSequence = common.isSgrSequence;
+    const newSgrState = common.newSgrState;
+    const updateSgrState = common.updateSgrState;
+    const hasActiveSgr = common.hasActiveSgr;
+    const sgrStateString = common.sgrStateString;
+    const newOsc8State = common.newOsc8State;
+    const updateOsc8State = common.updateOsc8State;
 
     if (host !== undefined && host !== null && typeof host !== "object") {
         throw new NativeTypeError("vael:ansi host must be an object when provided");
@@ -79,7 +126,26 @@ function installVaelAnsi(host) {
         return typeof value === "string" ? value : undefined;
     }
 
-    function detectColorLevel() {
+    let colorLevelOverride = undefined;
+    let detectedColorLevel = undefined;
+
+    function setColorLevel(level) {
+        if (level === undefined) {
+            colorLevelOverride = undefined;
+            detectedColorLevel = undefined;
+            return;
+        }
+        if (typeof level !== "number") {
+            throw new NativeTypeError("level must be a number or undefined");
+        }
+        if (!isInteger(level) || level < 0 || level > 3) {
+            throw new NativeRangeError("level must be an integer between 0 and 3");
+        }
+        colorLevelOverride = level;
+        detectedColorLevel = undefined;
+    }
+
+    function computeColorLevel() {
         const forceColor = readEnv("FORCE_COLOR");
         if (forceColor !== undefined && forceColor !== "") {
             const lower = strToLowerCase(forceColor);
@@ -90,14 +156,33 @@ function installVaelAnsi(host) {
             return ColorLevel.BASIC;
         }
 
+        const clicolorForce = readEnv("CLICOLOR_FORCE");
+        if (clicolorForce !== undefined && clicolorForce !== "" && clicolorForce !== "0") {
+            return ColorLevel.BASIC;
+        }
+
         const noColor = readEnv("NO_COLOR");
         if (noColor !== undefined && noColor !== "") {
             return ColorLevel.NONE;
         }
 
-        const term = readEnv("TERM");
-        if (term === "dumb") {
+        const clicolor = readEnv("CLICOLOR");
+        if (clicolor === "0") {
             return ColorLevel.NONE;
+        }
+
+        const term = readEnv("TERM");
+        if (term !== undefined && strToLowerCase(term) === "dumb") {
+            return ColorLevel.NONE;
+        }
+
+        const ansicon = readEnv("ANSICON");
+        if (ansicon !== undefined && ansicon !== "") {
+            return ColorLevel.BASIC;
+        }
+        const conEmu = readEnv("ConEmuANSI");
+        if (conEmu !== undefined && strToLowerCase(conEmu) === "on") {
+            return ColorLevel.BASIC;
         }
 
         if (!isStdoutTty()) {
@@ -122,6 +207,14 @@ function installVaelAnsi(host) {
         }
 
         return ColorLevel.BASIC;
+    }
+
+    function detectColorLevel() {
+        if (colorLevelOverride !== undefined) return colorLevelOverride;
+        if (detectedColorLevel === undefined) {
+            detectedColorLevel = computeColorLevel();
+        }
+        return detectedColorLevel;
     }
 
     function isColorEnabled() {
@@ -188,7 +281,7 @@ function installVaelAnsi(host) {
     function applySgr(open, close, text) {
         assertString(text, "text");
         if (text.length === 0) return "";
-        return open + replaceAllLiteral(text, close, open) + close;
+        return open + replaceAllLiteral(text, close, close + open) + close;
     }
 
     function makeSgr(openCode, closeCode) {
@@ -397,6 +490,25 @@ function installVaelAnsi(host) {
         }
     }
 
+    // Existing `ansi.test.js` TOCTOU tests require one own getter invocation to
+    // supply the value, so a present own accessor is called once with the
+    // receiver as `this`; a setter-only or non-callable accessor is treated as
+    // absent (undefined). Option descriptors are snapshotted by `style` before
+    // any getter runs so reentrant mutation cannot change later reads.
+    function descriptorValue(descriptor, receiver) {
+        if (descriptor === undefined) return undefined;
+        if (hasOwn(descriptor, "get") || hasOwn(descriptor, "set")) {
+            const getter = hasOwn(descriptor, "get") ? descriptor.get : undefined;
+            if (typeof getter !== "function") return undefined;
+            return fnCall(getter, receiver);
+        }
+        return hasOwn(descriptor, "value") ? descriptor.value : undefined;
+    }
+
+    function readOption(options, key) {
+        return descriptorValue(getOwnPropertyDescriptor(options, key), options);
+    }
+
     function resolveColorSpec(spec, isBg) {
         const label = isBg ? "bg" : "fg";
         if (typeof spec === "string") {
@@ -420,12 +532,15 @@ function installVaelAnsi(host) {
             if (spec.length !== 3) {
                 throw new NativeRangeError(label + " RGB tuple must have 3 elements");
             }
-            if (!hasOwn(spec, 0) || !hasOwn(spec, 1) || !hasOwn(spec, 2)) {
+            const d0 = getOwnPropertyDescriptor(spec, 0);
+            const d1 = getOwnPropertyDescriptor(spec, 1);
+            const d2 = getOwnPropertyDescriptor(spec, 2);
+            if (d0 === undefined || d1 === undefined || d2 === undefined) {
                 throw new NativeTypeError(label + " RGB tuple elements must be own properties");
             }
-            const r = spec[0];
-            const g = spec[1];
-            const b = spec[2];
+            const r = descriptorValue(d0, spec);
+            const g = descriptorValue(d1, spec);
+            const b = descriptorValue(d2, spec);
             assertByte(r, label + "[0]");
             assertByte(g, label + "[1]");
             assertByte(b, label + "[2]");
@@ -450,36 +565,42 @@ function installVaelAnsi(host) {
             }
         }
 
-        const activeModifiers = [];
+        // Snapshot every option descriptor before invoking any own getter so a
+        // reentrant getter cannot change the fields later reads observe.
+        const modifierDescriptors = newList();
+        for (let i = 0; i < STYLE_MODIFIERS.length; i++) {
+            listPush(
+                modifierDescriptors,
+                getOwnPropertyDescriptor(options, STYLE_MODIFIERS[i][0]),
+            );
+        }
+        const fgDescriptor = getOwnPropertyDescriptor(options, "fg");
+        const bgDescriptor = getOwnPropertyDescriptor(options, "bg");
+
+        const activeModifiers = newList();
         for (let i = 0; i < STYLE_MODIFIERS.length; i++) {
             const entry = STYLE_MODIFIERS[i];
             const name = entry[0];
-            if (hasOwn(options, name)) {
-                const value = options[name];
-                if (value !== undefined) {
-                    if (typeof value !== "boolean") {
-                        throw new NativeTypeError(name + " option must be a boolean");
-                    }
-                    if (value) {
-                        arrayPush(activeModifiers, entry[1]);
-                    }
+            const value = descriptorValue(modifierDescriptors[i], options);
+            if (value !== undefined) {
+                if (typeof value !== "boolean") {
+                    throw new NativeTypeError(name + " option must be a boolean");
+                }
+                if (value) {
+                    listPush(activeModifiers, entry[1]);
                 }
             }
         }
 
         let fgPair = null;
-        if (hasOwn(options, "fg")) {
-            const fg = options.fg;
-            if (fg !== undefined) {
-                fgPair = resolveColorSpec(fg, false);
-            }
+        const fg = descriptorValue(fgDescriptor, options);
+        if (fg !== undefined) {
+            fgPair = resolveColorSpec(fg, false);
         }
         let bgPair = null;
-        if (hasOwn(options, "bg")) {
-            const bg = options.bg;
-            if (bg !== undefined) {
-                bgPair = resolveColorSpec(bg, true);
-            }
+        const bg = descriptorValue(bgDescriptor, options);
+        if (bg !== undefined) {
+            bgPair = resolveColorSpec(bg, true);
         }
 
         if (text.length === 0) return "";
@@ -495,6 +616,31 @@ function installVaelAnsi(host) {
             result = activeModifiers[i](result);
         }
         return result;
+    }
+
+    function fg(color, text) {
+        const pair = resolveColorSpec(color, false);
+        return applySgr(pair[0], pair[1], text);
+    }
+
+    function bg(color, text) {
+        const pair = resolveColorSpec(color, true);
+        return applySgr(pair[0], pair[1], text);
+    }
+
+    function rgb(spec, text) {
+        if (spec === null || typeof spec !== "object" || isArray(spec)) {
+            throw new NativeTypeError("rgb spec must be an object with r, g, b");
+        }
+        const r = spec.r;
+        const g = spec.g;
+        const b = spec.b;
+        assertByte(r, "r");
+        assertByte(g, "g");
+        assertByte(b, "b");
+        assertString(text, "text");
+        if (text.length === 0) return "";
+        return applySgr(CSI + "38;2;" + r + ";" + g + ";" + b + "m", CSI + "39m", text);
     }
 
     function cursorUp(n) {
@@ -622,8 +768,8 @@ function installVaelAnsi(host) {
     }
 
     function eraseLines(count) {
-        assertInt(count, "count");
-        if (count <= 0) return "";
+        assertNonNegInt(count, "count");
+        if (count === 0) return "";
         let out = "";
         for (let i = 0; i < count; i++) {
             if (i > 0) out += CSI + "1A";
@@ -664,12 +810,19 @@ function installVaelAnsi(host) {
         const stripped = stripAnsi(str);
         let out = "";
         let start = 0;
-        for (let i = 0; i < stripped.length; i++) {
+        for (let i = 0; i < stripped.length; ) {
+            const codePoint = codePointAt(stripped, i);
+            const width = codePoint > 0xffff ? 2 : 1;
             const code = charCodeAt(stripped, i);
-            if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+            if (
+                code <= 0x1f ||
+                (code >= 0x7f && code <= 0x9f) ||
+                common.isFormatControl(codePoint)
+            ) {
                 if (i > start) out += strSlice(stripped, start, i);
-                start = i + 1;
+                start = i + width;
             }
+            i += width;
         }
         if (start === 0) return stripped;
         if (start < stripped.length) out += strSlice(stripped, start, stripped.length);
@@ -697,9 +850,20 @@ function installVaelAnsi(host) {
         return OSC + "0;" + sanitizeOscText(title) + BEL;
     }
 
-    function hyperlink(text, url, id) {
+    function hyperlink(text, url, id, options) {
         assertString(text, "text");
         assertString(url, "url");
+        let rawLabel = false;
+        if (options !== undefined) {
+            assertPlainOptions(options, "options");
+            const raw = readOption(options, "rawLabel");
+            if (raw !== undefined) {
+                if (typeof raw !== "boolean") {
+                    throw new NativeTypeError("options.rawLabel must be a boolean");
+                }
+                rawLabel = raw;
+            }
+        }
         let params = "";
         if (id !== undefined) {
             assertString(id, "id");
@@ -709,7 +873,8 @@ function installVaelAnsi(host) {
             }
         }
         const cleanUrl = sanitizeOscText(url);
-        return OSC + "8;" + params + ";" + cleanUrl + ST + text + OSC + "8;;" + ST;
+        const label = rawLabel ? text : sanitizeOscText(text);
+        return OSC + "8;" + params + ";" + cleanUrl + ST + label + OSC + "8;;" + ST;
     }
 
     function syncOutputStart() {
@@ -729,141 +894,69 @@ function installVaelAnsi(host) {
         return BEL;
     }
 
-    function newAnsiScanState() {
-        return { oscFrom: -1, dcsFrom: -1 };
-    }
-
-    function matchAnsiAt(str, idx, scanState) {
-        const len = str.length;
-        const first = charCodeAt(str, idx);
-        if (first === 0x9b) {
-            let j = idx + 1;
-            while (j < len && charCodeAt(str, j) >= 0x30 && charCodeAt(str, j) <= 0x3f) j++;
-            while (j < len && charCodeAt(str, j) >= 0x20 && charCodeAt(str, j) <= 0x2f) j++;
-            if (j < len && charCodeAt(str, j) >= 0x40 && charCodeAt(str, j) <= 0x7e) {
-                return j + 1 - idx;
-            }
-            return 0;
-        }
-        if (first !== 0x1b || idx + 1 >= len) return 0;
-
-        const next = charCodeAt(str, idx + 1);
-        if (next === 0x5b) {
-            // CSI
-            let j = idx + 2;
-            while (j < len && charCodeAt(str, j) >= 0x30 && charCodeAt(str, j) <= 0x3f) j++;
-            while (j < len && charCodeAt(str, j) >= 0x20 && charCodeAt(str, j) <= 0x2f) j++;
-            if (j < len && charCodeAt(str, j) >= 0x40 && charCodeAt(str, j) <= 0x7e) {
-                return j + 1 - idx;
-            }
-            return 0;
-        }
-        if (next === 0x5d) {
-            // OSC terminated by BEL, ST (ESC \), or 8-bit ST (0x9C)
-            if (scanState !== undefined && scanState.oscFrom !== -1 && idx >= scanState.oscFrom) {
-                return 0;
-            }
-            let j = idx + 2;
-            while (j < len) {
-                const c = charCodeAt(str, j);
-                if (c === 0x07 || c === 0x9c) return j + 1 - idx;
-                if (c === 0x1b && j + 1 < len && charCodeAt(str, j + 1) === 0x5c) return j + 2 - idx;
-                j++;
-            }
-            if (scanState !== undefined && scanState.oscFrom === -1) scanState.oscFrom = idx;
-            return 0;
-        }
-        if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
-            // DCS / SOS / PM / APC terminated by ST (ESC \) or 8-bit ST (0x9C)
-            if (scanState !== undefined && scanState.dcsFrom !== -1 && idx >= scanState.dcsFrom) {
-                return 0;
-            }
-            let j = idx + 2;
-            while (j < len) {
-                const c = charCodeAt(str, j);
-                if (c === 0x9c) return j + 1 - idx;
-                if (c === 0x1b && j + 1 < len && charCodeAt(str, j + 1) === 0x5c) return j + 2 - idx;
-                j++;
-            }
-            if (scanState !== undefined && scanState.dcsFrom === -1) scanState.dcsFrom = idx;
-            return 0;
-        }
-        if (next >= 0x20 && next <= 0x2f) {
-            // nF escape sequence (e.g. ESC ( B)
-            let j = idx + 2;
-            while (j < len && charCodeAt(str, j) >= 0x20 && charCodeAt(str, j) <= 0x2f) j++;
-            if (j < len && charCodeAt(str, j) >= 0x30 && charCodeAt(str, j) <= 0x7e) {
-                return j + 1 - idx;
-            }
-            return 0;
-        }
-        if (next >= 0x30 && next <= 0x7e) {
-            // 2-byte ESC sequence
-            return 2;
-        }
-        return 0;
-    }
-
     function stripAnsi(input) {
         assertString(input, "input");
-        let out = "";
-        let last = 0;
-        const scanState = newAnsiScanState();
-        for (let i = 0; i < input.length; ) {
-            const c = charCodeAt(input, i);
-            if (c === 0x1b || c === 0x9b) {
-                const seqLen = matchAnsiAt(input, i, scanState);
-                if (seqLen > 0) {
-                    if (i > last) out += strSlice(input, last, i);
-                    i += seqLen;
-                    last = i;
-                    continue;
-                }
-            }
-            i++;
-        }
-        if (last === 0) return input;
-        if (last < input.length) out += strSlice(input, last, input.length);
-        return out;
+        return commonStrip(input);
     }
 
-    function codePointWidth(cp) {
-        // C0, DEL, C1 control characters
-        if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return 0;
-        // Combining & zero-width ranges
-        if (
-            (cp >= 0x0300 && cp <= 0x036f) ||
-            (cp >= 0x1ab0 && cp <= 0x1aff) ||
-            (cp >= 0x1dc0 && cp <= 0x1dff) ||
-            (cp >= 0x200b && cp <= 0x200f) ||
-            (cp >= 0x2060 && cp <= 0x206f) ||
-            (cp >= 0x20d0 && cp <= 0x20ff) ||
-            (cp >= 0xfe00 && cp <= 0xfe0f) ||
-            (cp >= 0xfe20 && cp <= 0xfe2f) ||
-            cp === 0xfeff ||
-            (cp >= 0xe0100 && cp <= 0xe01ef)
-        ) {
-            return 0;
+    // A positive match can still be an incomplete CSI/intermediate sequence
+    // when the scanner yields to a following ESC without a final byte.
+    function isYieldedAnsiMatch(input, i, matched, c) {
+        const end = i + matched;
+        if (end >= input.length) return false;
+        const last = charCodeAt(input, end - 1);
+        if (last === 0x18 || last === 0x1a) return false;
+        if (c === 0x9b || (c === 0x1b && charCodeAt(input, i + 1) === 0x5b)) {
+            if (c === 0x1b && matched === 2) return true;
+            return last < 0x40 || last > 0x7e;
         }
-        // East Asian Wide / Fullwidth and Emoji presentation blocks
         if (
-            (cp >= 0x1100 && cp <= 0x115f) ||
-            cp === 0x2329 ||
-            cp === 0x232a ||
-            (cp >= 0x2e80 && cp <= 0x303e) ||
-            (cp >= 0x3040 && cp <= 0xa4cf) ||
-            (cp >= 0xac00 && cp <= 0xd7a3) ||
-            (cp >= 0xf900 && cp <= 0xfaff) ||
-            (cp >= 0xfe10 && cp <= 0xfe19) ||
-            (cp >= 0xfe30 && cp <= 0xfe6f) ||
-            (cp >= 0xff00 && cp <= 0xff60) ||
-            (cp >= 0xffe0 && cp <= 0xffe6) ||
-            (cp >= 0x1f300 && cp <= 0x1faff) ||
-            (cp >= 0x20000 && cp <= 0x3fffd)
+            c === 0x1b &&
+            charCodeAt(input, i + 1) >= 0x20 &&
+            charCodeAt(input, i + 1) <= 0x2f
         ) {
-            return 2;
+            return last < 0x30 || last > 0x7e;
         }
-        return 1;
+        return false;
+    }
+
+    // Removes aborted control-string prefixes (negative-length scanOsc/scanDcs
+    // results) and unmatched/incomplete escape introducers in a single O(N)
+    // forward pass. Complete sequences stay in the retained chunks; dropping
+    // an aborted prefix can therefore never splice a preceding unmatched ESC
+    // into a newly formed control sequence. Returns the original string
+    // unchanged when nothing was dropped so callers keep a true fast path.
+    function dropAbortedControlStrings(input) {
+        const scanState = newAnsiScanState();
+        let out = "";
+        let chunkStart = 0;
+        let changed = false;
+        for (let i = 0; i < input.length; ) {
+            const c = charCodeAt(input, i);
+            if (!isAnsiOpenerCode(c)) {
+                i++;
+                continue;
+            }
+            const matched = matchAnsiAt(input, i, scanState);
+            if (matched > 0 && !isYieldedAnsiMatch(input, i, matched, c)) {
+                i += matched;
+                continue;
+            }
+            if (i > chunkStart) out += strSlice(input, chunkStart, i);
+            changed = true;
+            if (matched < 0) {
+                i += -matched;
+            } else {
+                // Bare/unmatched ESC, incomplete introducer, or a CSI cut off
+                // by a following ESC: drop only the introducer and keep any
+                // following bytes as literal text.
+                i += unterminatedDropLength(input, i, c);
+            }
+            chunkStart = i;
+        }
+        if (!changed) return input;
+        if (chunkStart < input.length) out += strSlice(input, chunkStart, input.length);
+        return out;
     }
 
     function visibleWidth(input) {
@@ -871,199 +964,82 @@ function installVaelAnsi(host) {
         const plain = stripAnsi(input);
         let width = 0;
         for (let i = 0; i < plain.length; ) {
-            const cp = codePointAt(plain, i);
-            width += codePointWidth(cp);
-            i += cp > 0xffff ? 2 : 1;
+            const cluster = nextCluster(plain, i);
+            width += cluster.width;
+            i = cluster.end;
         }
         return width;
     }
 
-    function isSgrSequence(seq) {
-        return seq.length >= 3 &&
-            charCodeAt(seq, 0) === 0x1b &&
-            charCodeAt(seq, 1) === 0x5b &&
-            charCodeAt(seq, seq.length - 1) === 0x6d;
-    }
-
-    function parseSgrCodes(seq) {
-        const inner = strSlice(seq, 2, seq.length - 1);
-        if (inner.length === 0) return [0];
-        const parts = [];
-        let start = 0;
-        for (let i = 0; i <= inner.length; i++) {
-            if (i === inner.length || charCodeAt(inner, i) === 59) {
-                const token = strSlice(inner, start, i);
-                if (token.length === 0) {
-                    arrayPush(parts, 0);
-                } else {
-                    let val = 0;
-                    let valid = true;
-                    for (let k = 0; k < token.length; k++) {
-                        const d = charCodeAt(token, k) - 48;
-                        if (d < 0 || d > 9) {
-                            valid = false;
-                            break;
-                        }
-                        val = val * 10 + d;
-                    }
-                    if (!valid) return null;
-                    arrayPush(parts, val);
-                }
-                start = i + 1;
-            }
-        }
-        return parts;
-    }
-
-    function updateSgrState(active, seq) {
-        if (!isSgrSequence(seq)) return;
-        const codes = parseSgrCodes(seq);
-        if (codes === null) {
-            arrayPush(active, seq);
-            return;
-        }
-        for (let i = 0; i < codes.length; i++) {
-            const c = codes[i];
-            if (c === 0) {
-                active.length = 0;
-            } else if (c === 22) {
-                removeSgrByCode(active, 1);
-                removeSgrByCode(active, 2);
-            } else if (c === 23) {
-                removeSgrByCode(active, 3);
-            } else if (c === 24) {
-                removeSgrByCode(active, 4);
-            } else if (c === 25) {
-                removeSgrByCode(active, 5);
-            } else if (c === 27) {
-                removeSgrByCode(active, 7);
-            } else if (c === 28) {
-                removeSgrByCode(active, 8);
-            } else if (c === 29) {
-                removeSgrByCode(active, 9);
-            } else if (c === 55) {
-                removeSgrByCode(active, 53);
-            } else if (c === 39) {
-                removeSgrForeground(active);
-            } else if (c === 49) {
-                removeSgrBackground(active);
-            } else if (c === 38) {
-                removeSgrForeground(active);
-                if (i + 2 < codes.length && codes[i + 1] === 5) {
-                    arrayPush(active, CSI + "38;5;" + codes[i + 2] + "m");
-                    i += 2;
-                } else if (i + 4 < codes.length && codes[i + 1] === 2) {
-                    arrayPush(
-                        active,
-                        CSI + "38;2;" + codes[i + 2] + ";" + codes[i + 3] + ";" + codes[i + 4] + "m",
-                    );
-                    i += 4;
-                }
-            } else if (c === 48) {
-                removeSgrBackground(active);
-                if (i + 2 < codes.length && codes[i + 1] === 5) {
-                    arrayPush(active, CSI + "48;5;" + codes[i + 2] + "m");
-                    i += 2;
-                } else if (i + 4 < codes.length && codes[i + 1] === 2) {
-                    arrayPush(
-                        active,
-                        CSI + "48;2;" + codes[i + 2] + ";" + codes[i + 3] + ";" + codes[i + 4] + "m",
-                    );
-                    i += 4;
-                }
-            } else if ((c >= 30 && c <= 37) || (c >= 90 && c <= 97)) {
-                removeSgrForeground(active);
-                arrayPush(active, CSI + c + "m");
-            } else if ((c >= 40 && c <= 47) || (c >= 100 && c <= 107)) {
-                removeSgrBackground(active);
-                arrayPush(active, CSI + c + "m");
-            } else {
-                arrayPush(active, CSI + c + "m");
-            }
-        }
-    }
-
-    function removeSgrByCode(active, code) {
-        const target = CSI + code + "m";
-        let write = 0;
-        for (let i = 0; i < active.length; i++) {
-            if (active[i] !== target) {
-                active[write++] = active[i];
-            }
-        }
-        active.length = write;
-    }
-
-    function removeSgrForeground(active) {
-        let write = 0;
-        for (let i = 0; i < active.length; i++) {
-            const seq = active[i];
-            const codes = parseSgrCodes(seq);
-            const c = codes !== null && codes.length > 0 ? codes[0] : -1;
-            const isFg = c === 38 || (c >= 30 && c <= 37) || (c >= 90 && c <= 97);
-            if (!isFg) {
-                active[write++] = seq;
-            }
-        }
-        active.length = write;
-    }
-
-    function removeSgrBackground(active) {
-        let write = 0;
-        for (let i = 0; i < active.length; i++) {
-            const seq = active[i];
-            const codes = parseSgrCodes(seq);
-            const c = codes !== null && codes.length > 0 ? codes[0] : -1;
-            const isBg = c === 48 || (c >= 40 && c <= 47) || (c >= 100 && c <= 107);
-            if (!isBg) {
-                active[write++] = seq;
-            }
-        }
-        active.length = write;
-    }
+    const OSC8_CLOSE = OSC + "8;;" + ST;
+    const MAX_WRAP_OUTPUT_CHARS = 4 * 1024 * 1024;
 
     function sliceByVisibleWidth(str, maxWidth) {
         let out = "";
         let width = 0;
         let sawSgr = false;
-        const active = [];
+        const active = newSgrState();
         const scanState = newAnsiScanState();
+        const pendingScanState = newAnsiScanState();
         let pendingAnsi = "";
-        const pendingSeqs = [];
+        const osc8 = newOsc8State();
         for (let i = 0; i < str.length; ) {
             const c = charCodeAt(str, i);
-            if (c === 0x1b || c === 0x9b) {
-                const seqLen = matchAnsiAt(str, i, scanState);
-                if (seqLen > 0) {
+            if (isAnsiOpenerCode(c)) {
+                const matched = matchAnsiAt(str, i, scanState);
+                if (matched !== 0) {
+                    if (matched < 0) {
+                        // Drop an aborted control-string prefix so a later
+                        // terminator can never complete it in the output.
+                        i += -matched;
+                        continue;
+                    }
+                    const seqLen = matched;
                     const seq = strSlice(str, i, i + seqLen);
                     pendingAnsi += seq;
-                    arrayPush(pendingSeqs, seq);
                     i += seqLen;
                     continue;
                 }
+                i += unterminatedDropLength(str, i, c);
+                continue;
             }
-            const cp = codePointAt(str, i);
-            const charLen = cp > 0xffff ? 2 : 1;
-            const w = codePointWidth(cp);
-            if (maxWidth === 0 || width + w > maxWidth) {
+            const cluster = nextCluster(str, i);
+            if (maxWidth === 0 || width + cluster.width > maxWidth) {
                 break;
             }
             if (pendingAnsi.length > 0) {
                 out += pendingAnsi;
-                for (let p = 0; p < pendingSeqs.length; p++) {
-                    if (isSgrSequence(pendingSeqs[p])) {
-                        sawSgr = true;
-                        updateSgrState(active, pendingSeqs[p]);
+                for (let p = 0; p < pendingAnsi.length; ) {
+                    const pc = charCodeAt(pendingAnsi, p);
+                    if (isAnsiOpenerCode(pc)) {
+                        const pm = matchAnsiAt(pendingAnsi, p, pendingScanState);
+                        if (pm > 0) {
+                            const pseq = strSlice(pendingAnsi, p, p + pm);
+                            if (isSgrSequence(pseq)) {
+                                sawSgr = true;
+                                updateSgrState(active, pseq);
+                            }
+                            updateOsc8State(osc8, pseq);
+                            p += pm;
+                            continue;
+                        }
+                        p += unterminatedDropLength(pendingAnsi, p, pc);
+                        continue;
                     }
+                    p++;
                 }
                 pendingAnsi = "";
-                pendingSeqs.length = 0;
             }
-            out += strSlice(str, i, i + charLen);
-            width += w;
-            i += charLen;
+            out += strSlice(str, i, cluster.end);
+            width += cluster.width;
+            i = cluster.end;
         }
-        return { text: out, activeCount: active.length, sawSgr };
+        return {
+            text: out,
+            activeCount: hasActiveSgr(active) ? 1 : 0,
+            sawSgr,
+            osc8Open: osc8.open,
+        };
     }
 
     function truncate(input, maxWidth, options) {
@@ -1073,249 +1049,434 @@ function installVaelAnsi(host) {
         let ellipsis = "…";
         if (options !== undefined) {
             assertPlainOptions(options, "options");
-            if (hasOwn(options, "ellipsis")) {
-                const rawEllipsis = options.ellipsis;
-                if (rawEllipsis !== undefined) {
-                    assertString(rawEllipsis, "options.ellipsis");
-                    ellipsis = rawEllipsis;
-                }
+            const rawEllipsis = readOption(options, "ellipsis");
+            if (rawEllipsis !== undefined) {
+                assertString(rawEllipsis, "options.ellipsis");
+                ellipsis = rawEllipsis;
             }
         }
 
         if (visibleWidth(input) <= maxWidth) {
-            return input;
+            return dropAbortedControlStrings(input);
         }
 
         const ellipsisWidth = visibleWidth(ellipsis);
         if (maxWidth <= ellipsisWidth) {
-            const sliced = sliceByVisibleWidth(ellipsis, maxWidth);
-            return sliced.activeCount > 0 ? sliced.text + RESET : sliced.text;
+            // Degenerate slot: clip the input instead of discarding it for an
+            // ellipsis that cannot fit.
+            const sliced = sliceByVisibleWidth(input, maxWidth);
+            let result = sliced.text;
+            if (sliced.osc8Open) result += OSC8_CLOSE;
+            if (sliced.activeCount > 0) result += RESET;
+            return result;
         }
 
         const targetWidth = maxWidth - ellipsisWidth;
         const prefix = sliceByVisibleWidth(input, targetWidth);
-        let result = prefix.text + ellipsis;
+        let result = prefix.text;
+        if (prefix.osc8Open) result += OSC8_CLOSE;
+        result += ellipsis;
         if (prefix.activeCount > 0) {
             result += RESET;
         }
         return result;
     }
 
-    function tokenizeLine(line) {
-        const tokens = [];
-        const scanState = newAnsiScanState();
-        let i = 0;
-        while (i < line.length) {
-            const c = charCodeAt(line, i);
-            if (c === 0x1b || c === 0x9b) {
-                const seqLen = matchAnsiAt(line, i, scanState);
-                if (seqLen > 0) {
-                    arrayPush(tokens, { type: "ansi", value: strSlice(line, i, i + seqLen), width: 0 });
-                    i += seqLen;
-                    continue;
-                }
-            }
-            if (c === 0x20 || c === 0x09) {
-                arrayPush(tokens, {
-                    type: "space",
-                    value: strSlice(line, i, i + 1),
-                    width: codePointWidth(c),
-                });
-                i += 1;
-                continue;
-            }
-            const cp = codePointAt(line, i);
-            const charLen = cp > 0xffff ? 2 : 1;
-            arrayPush(tokens, {
-                type: "char",
-                value: strSlice(line, i, i + charLen),
-                width: codePointWidth(cp),
-            });
-            i += charLen;
-        }
-        return tokens;
-    }
-
-    function splitLines(str) {
-        const lines = [];
-        let start = 0;
-        let idx = strIndexOf(str, "\n");
-        while (idx !== -1) {
-            arrayPush(lines, strSlice(str, start, idx));
-            start = idx + 1;
-            idx = strIndexOf(str, "\n", start);
-        }
-        arrayPush(lines, strSlice(str, start, str.length));
-        return lines;
-    }
+    const WRAP_OUTPUT_CHUNK_CHARS = 64 * 1024;
 
     function wrap(input, maxWidth, options) {
         assertString(input, "input");
         assertPosInt(maxWidth, "maxWidth");
 
-        let hard = false;
+        let hard = true;
         if (options !== undefined) {
             assertPlainOptions(options, "options");
-            if (hasOwn(options, "hard")) {
-                const rawHard = options.hard;
-                if (rawHard !== undefined) {
-                    if (typeof rawHard !== "boolean") {
-                        throw new NativeTypeError("options.hard must be a boolean");
-                    }
-                    hard = rawHard;
+            const rawHard = readOption(options, "hard");
+            if (rawHard !== undefined) {
+                if (typeof rawHard !== "boolean") {
+                    throw new NativeTypeError("options.hard must be a boolean");
                 }
+                hard = rawHard;
             }
         }
 
-        const paragraphs = splitLines(input);
-        const outLines = [];
-        const activeSgr = [];
+        // Reject inputs that can never fit the output budget before parsing
+        // tokens or control strings.
+        if (input.length > MAX_WRAP_OUTPUT_CHARS) {
+            throw new NativeRangeError("wrapped output exceeds the maximum length");
+        }
 
-        for (let p = 0; p < paragraphs.length; p++) {
-            const tokens = tokenizeLine(paragraphs[p]);
-            let curLine = arrayJoin(activeSgr, "");
-            let curWidth = 0;
+        const activeSgr = newSgrState();
+        const activeOsc8 = newOsc8State();
+        let totalChars = 0;
+        let lineCount = 0;
+        let output = "";
+        let outputChunk = "";
+        let curLine = "";
+        let curWidth = 0;
 
-            let idx = 0;
-            while (idx < tokens.length) {
-                const tok = tokens[idx];
-                if (tok.type === "ansi") {
-                    curLine += tok.value;
-                    updateSgrState(activeSgr, tok.value);
-                    idx++;
-                    continue;
-                }
+        function reserveChars(count) {
+            if (count <= 0) return;
+            if (totalChars > MAX_WRAP_OUTPUT_CHARS - count) {
+                throw new NativeRangeError("wrapped output exceeds the maximum length");
+            }
+            totalChars += count;
+        }
 
-                if (tok.type === "space") {
-                    // Collect contiguous spaces and any inline ANSI sequences inside them
-                    let spaceRaw = "";
-                    let spaceWidth = 0;
-                    const spaceAnsi = [];
-                    while (idx < tokens.length && (tokens[idx].type === "space" || tokens[idx].type === "ansi")) {
-                        if (tokens[idx].type === "space") {
-                            spaceRaw += tokens[idx].value;
-                            spaceWidth += tokens[idx].width;
-                        } else {
-                            spaceRaw += tokens[idx].value;
-                            arrayPush(spaceAnsi, tokens[idx].value);
-                        }
-                        idx++;
-                    }
+        function reopenText() {
+            return (
+                sgrStateString(activeSgr) +
+                (activeOsc8.opener !== null ? activeOsc8.opener : "")
+            );
+        }
 
-                    // Peek next word width
-                    let nextWordWidth = 0;
-                    let k = idx;
-                    while (k < tokens.length && tokens[k].type !== "space") {
-                        nextWordWidth += tokens[k].width;
-                        k++;
-                    }
+        function appendLine(piece) {
+            if (piece.length === 0) return;
+            reserveChars(piece.length);
+            curLine += piece;
+        }
 
-                    if (curWidth === 0) {
-                        // Leading spaces on a line
-                        if (spaceWidth <= maxWidth) {
-                            curLine += spaceRaw;
-                            curWidth += spaceWidth;
-                            for (let a = 0; a < spaceAnsi.length; a++) {
-                                updateSgrState(activeSgr, spaceAnsi[a]);
-                            }
-                        } else {
-                            // Drop overflowing spaces while keeping inline ANSI/SGR balanced
-                            for (let a = 0; a < spaceAnsi.length; a++) {
-                                curLine += spaceAnsi[a];
-                                updateSgrState(activeSgr, spaceAnsi[a]);
-                            }
-                        }
-                    } else if (idx < tokens.length && curWidth + spaceWidth + nextWordWidth <= maxWidth) {
-                        curLine += spaceRaw;
-                        curWidth += spaceWidth;
-                        for (let a = 0; a < spaceAnsi.length; a++) {
-                            updateSgrState(activeSgr, spaceAnsi[a]);
-                        }
-                    } else if (idx === tokens.length) {
-                        // Trailing spaces at end of paragraph: keep if they fit, otherwise keep ANSI balanced
-                        if (curWidth + spaceWidth <= maxWidth) {
-                            curLine += spaceRaw;
-                            curWidth += spaceWidth;
-                            for (let a = 0; a < spaceAnsi.length; a++) {
-                                updateSgrState(activeSgr, spaceAnsi[a]);
-                            }
-                        } else {
-                            for (let a = 0; a < spaceAnsi.length; a++) {
-                                curLine += spaceAnsi[a];
-                                updateSgrState(activeSgr, spaceAnsi[a]);
-                            }
-                        }
-                    } else {
-                        // Wrap at this whitespace boundary
-                        if (activeSgr.length > 0) {
-                            curLine += RESET;
-                        }
-                        arrayPush(outLines, curLine);
-                        for (let a = 0; a < spaceAnsi.length; a++) {
-                            updateSgrState(activeSgr, spaceAnsi[a]);
-                        }
-                        curLine = arrayJoin(activeSgr, "");
-                        curWidth = 0;
-                    }
-                    continue;
-                }
+        function sealLine() {
+            if (lineCount > 0) {
+                reserveChars(1);
+                outputChunk += "\n";
+            }
+            outputChunk += curLine;
+            if (outputChunk.length >= WRAP_OUTPUT_CHUNK_CHARS) {
+                output += outputChunk;
+                outputChunk = "";
+            }
+            lineCount++;
+            curWidth = 0;
+        }
 
-                // Collect word (char + ansi tokens up to next space)
-                const wordStart = idx;
-                let wordWidth = 0;
-                while (idx < tokens.length && tokens[idx].type !== "space") {
-                    wordWidth += tokens[idx].width;
-                    idx++;
-                }
-                const wordTokens = arraySlice(tokens, wordStart, idx);
+        function endLine() {
+            if (activeOsc8.open) {
+                appendLine(OSC8_CLOSE);
+                // An opener too long to replay is closed once at the break
+                // and not carried onto later lines.
+                if (activeOsc8.opener === null) activeOsc8.open = false;
+            }
+            if (hasActiveSgr(activeSgr)) appendLine(RESET);
+            sealLine();
+            curLine = "";
+            curWidth = 0;
+        }
 
-                if (curWidth > 0 && curWidth + wordWidth > maxWidth) {
-                    if (activeSgr.length > 0) {
-                        curLine += RESET;
-                    }
-                    arrayPush(outLines, curLine);
-                    curLine = arrayJoin(activeSgr, "");
-                    curWidth = 0;
-                }
+        function closeLine() {
+            endLine();
+            appendLine(reopenText());
+        }
 
-                if (!hard || wordWidth <= maxWidth) {
-                    for (let w = 0; w < wordTokens.length; w++) {
-                        const wt = wordTokens[w];
-                        curLine += wt.value;
-                        curWidth += wt.width;
-                        if (wt.type === "ansi") {
-                            updateSgrState(activeSgr, wt.value);
-                        }
-                    }
+        // Streaming paragraph processor: only the current whitespace run and
+        // the current word's pieces are retained, so separator-heavy
+        // paragraphs need O(1) working set beyond the chunked output string.
+        let mode = 0; // 0 idle, 1 space run, 2 word
+        let paragraphStarted = false;
+        let paragraphTokenCount = 0;
+        let pendingSpace = false;
+        let spaceRaw = "";
+        let spaceWidth = 0;
+        let spaceAnsi = newList();
+        let wordKinds = newList();
+        let wordValues = newList();
+        let wordWidths = newList();
+        let wordPieceCount = 0;
+        let wordWidth = 0;
+
+        function ensureParagraph() {
+            if (!paragraphStarted) {
+                appendLine(reopenText());
+                paragraphStarted = true;
+            }
+        }
+
+        function addWordPiece(kind, pieceValue, pieceWidth) {
+            const index = wordPieceCount;
+            wordKinds[index] = kind;
+            wordValues[index] = pieceValue;
+            wordWidths[index] = pieceWidth;
+            wordPieceCount = index + 1;
+            wordWidth += pieceWidth;
+        }
+
+        function startWord(pieceValue, pieceWidth) {
+            wordPieceCount = 0;
+            wordWidth = 0;
+            addWordPiece(0, pieceValue, pieceWidth);
+        }
+
+        function applySpaceAnsi() {
+            for (let a = 0; a < spaceAnsi.length; a++) {
+                updateSgrState(activeSgr, spaceAnsi[a]);
+                updateOsc8State(activeOsc8, spaceAnsi[a]);
+            }
+        }
+
+        function processSpaceRun(raw, runWidth, hasNext, nextWordWidth) {
+            if (curWidth === 0) {
+                if (runWidth <= maxWidth) {
+                    appendLine(raw);
+                    curWidth += runWidth;
+                    applySpaceAnsi();
                 } else {
-                    for (let w = 0; w < wordTokens.length; w++) {
-                        const wt = wordTokens[w];
-                        if (wt.type === "ansi") {
-                            curLine += wt.value;
-                            updateSgrState(activeSgr, wt.value);
-                            continue;
-                        }
-                        if (curWidth > 0 && curWidth + wt.width > maxWidth) {
-                            if (activeSgr.length > 0) {
-                                curLine += RESET;
-                            }
-                            arrayPush(outLines, curLine);
-                            curLine = arrayJoin(activeSgr, "");
-                            curWidth = 0;
-                        }
-                        curLine += wt.value;
-                        curWidth += wt.width;
+                    for (let a = 0; a < spaceAnsi.length; a++) {
+                        appendLine(spaceAnsi[a]);
+                        updateSgrState(activeSgr, spaceAnsi[a]);
+                        updateOsc8State(activeOsc8, spaceAnsi[a]);
                     }
                 }
+            } else if (
+                hasNext &&
+                curWidth + runWidth + nextWordWidth <= maxWidth
+            ) {
+                appendLine(raw);
+                curWidth += runWidth;
+                applySpaceAnsi();
+            } else if (!hasNext) {
+                if (curWidth + runWidth <= maxWidth) {
+                    appendLine(raw);
+                    curWidth += runWidth;
+                    applySpaceAnsi();
+                } else {
+                    for (let a = 0; a < spaceAnsi.length; a++) {
+                        appendLine(spaceAnsi[a]);
+                        updateSgrState(activeSgr, spaceAnsi[a]);
+                        updateOsc8State(activeOsc8, spaceAnsi[a]);
+                    }
+                }
+            } else {
+                endLine();
+                applySpaceAnsi();
+                appendLine(reopenText());
             }
-
-            if (activeSgr.length > 0) {
-                curLine += RESET;
-            }
-            arrayPush(outLines, curLine);
         }
 
-        return arrayJoin(outLines, "\n");
+        function processWordRun() {
+            if (curWidth > 0 && curWidth + wordWidth > maxWidth) {
+                closeLine();
+            }
+            if (!hard || wordWidth <= maxWidth) {
+                for (let w = 0; w < wordPieceCount; w++) {
+                    const value = wordValues[w];
+                    appendLine(value);
+                    curWidth += wordWidths[w];
+                    if (wordKinds[w] === 1) {
+                        updateSgrState(activeSgr, value);
+                        updateOsc8State(activeOsc8, value);
+                    }
+                }
+                return;
+            }
+            for (let w = 0; w < wordPieceCount; w++) {
+                const value = wordValues[w];
+                if (wordKinds[w] === 1) {
+                    appendLine(value);
+                    updateSgrState(activeSgr, value);
+                    updateOsc8State(activeOsc8, value);
+                    continue;
+                }
+                const text = value;
+                let offset = 0;
+                while (offset < text.length) {
+                    const cluster = nextCluster(text, offset);
+                    if (curWidth > 0 && curWidth + cluster.width > maxWidth) {
+                        closeLine();
+                    }
+                    appendLine(strSlice(text, offset, cluster.end));
+                    curWidth += cluster.width;
+                    offset = cluster.end;
+                }
+            }
+        }
+
+        function finishWord() {
+            if (pendingSpace) {
+                processSpaceRun(spaceRaw, spaceWidth, true, wordWidth);
+                pendingSpace = false;
+                spaceRaw = "";
+                spaceWidth = 0;
+                spaceAnsi = newList();
+            }
+            processWordRun();
+            wordKinds = newList();
+            wordValues = newList();
+            wordWidths = newList();
+            wordPieceCount = 0;
+            wordWidth = 0;
+            mode = 0;
+        }
+
+        function startSpaceRun(pieceValue, pieceWidth) {
+            spaceRaw = pieceValue;
+            spaceWidth = pieceWidth;
+            spaceAnsi = newList();
+            mode = 1;
+        }
+
+        function finishTrailingSpace() {
+            processSpaceRun(spaceRaw, spaceWidth, false, 0);
+            spaceRaw = "";
+            spaceWidth = 0;
+            spaceAnsi = newList();
+            mode = 0;
+        }
+
+        function feedAnsi(value) {
+            paragraphTokenCount++;
+            ensureParagraph();
+            if (mode === 0) {
+                appendLine(value);
+                updateSgrState(activeSgr, value);
+                updateOsc8State(activeOsc8, value);
+            } else if (mode === 1) {
+                spaceRaw += value;
+                listPush(spaceAnsi, value);
+            } else {
+                addWordPiece(1, value, 0);
+            }
+        }
+
+        function feedSpace(value, width) {
+            paragraphTokenCount++;
+            ensureParagraph();
+            if (mode === 2) {
+                finishWord();
+                startSpaceRun(value, width);
+            } else if (mode === 1) {
+                spaceRaw += value;
+                spaceWidth += width;
+            } else {
+                startSpaceRun(value, width);
+            }
+        }
+
+        function feedText(value, width) {
+            paragraphTokenCount++;
+            ensureParagraph();
+            if (mode === 2) {
+                addWordPiece(0, value, width);
+            } else if (mode === 1) {
+                pendingSpace = true;
+                mode = 2;
+                startWord(value, width);
+            } else {
+                pendingSpace = false;
+                mode = 2;
+                startWord(value, width);
+            }
+        }
+
+        function flushParagraph() {
+            ensureParagraph();
+            if (mode === 2) {
+                finishWord();
+            } else if (mode === 1) {
+                finishTrailingSpace();
+            }
+            endLine();
+            paragraphStarted = false;
+            paragraphTokenCount = 0;
+            pendingSpace = false;
+            mode = 0;
+            wordKinds = newList();
+            wordValues = newList();
+            wordWidths = newList();
+            wordPieceCount = 0;
+            wordWidth = 0;
+            spaceRaw = "";
+            spaceWidth = 0;
+            spaceAnsi = newList();
+        }
+
+        const scanState = newAnsiScanState();
+        const length = input.length;
+        let i = 0;
+        while (i < length) {
+            const c = charCodeAt(input, i);
+            if (isAnsiOpenerCode(c)) {
+                const matched = matchAnsiAt(input, i, scanState);
+                if (matched !== 0) {
+                    if (matched < 0) {
+                        // Drop aborted control-string prefixes entirely.
+                        i += -matched;
+                        continue;
+                    }
+                    const seqLen = matched;
+                    feedAnsi(strSlice(input, i, i + seqLen));
+                    i += seqLen;
+                    continue;
+                }
+                i += unterminatedDropLength(input, i, c);
+                continue;
+            }
+            if (c === 0x0a) {
+                if (
+                    paragraphTokenCount === 0 &&
+                    !hasActiveSgr(activeSgr) &&
+                    !activeOsc8.open &&
+                    curLine.length === 0
+                ) {
+                    let run = 0;
+                    while (i < length && charCodeAt(input, i) === 0x0a) {
+                        i++;
+                        run++;
+                    }
+                    const newlines = lineCount === 0 ? run - 1 : run;
+                    lineCount += run;
+                    if (newlines > 0) {
+                        reserveChars(newlines);
+                        let remainingNewlines = newlines;
+                        while (remainingNewlines > 0) {
+                            const take =
+                                remainingNewlines > WRAP_OUTPUT_CHUNK_CHARS
+                                    ? WRAP_OUTPUT_CHUNK_CHARS
+                                    : remainingNewlines;
+                            outputChunk += strRepeat("\n", take);
+                            remainingNewlines -= take;
+                            if (outputChunk.length >= WRAP_OUTPUT_CHUNK_CHARS) {
+                                output += outputChunk;
+                                outputChunk = "";
+                            }
+                        }
+                    }
+                    continue;
+                }
+                i++;
+                flushParagraph();
+                continue;
+            }
+            if (c === 0x20 || c === 0x09) {
+                const start = i;
+                let width = 0;
+                while (i < length) {
+                    const sc = charCodeAt(input, i);
+                    if (sc !== 0x20 && sc !== 0x09) break;
+                    width += codePointWidth(sc);
+                    i++;
+                }
+                feedSpace(strSlice(input, start, i), width);
+                continue;
+            }
+            const start = i;
+            let width = 0;
+            while (i < length) {
+                const tc = charCodeAt(input, i);
+                if (tc === 0x0a || tc === 0x20 || tc === 0x09 || isAnsiOpenerCode(tc)) break;
+                const cluster = nextCluster(input, i);
+                width += cluster.width;
+                i = cluster.end;
+            }
+            if (i === start) {
+                // Unterminated introducer byte not handled above (defensive).
+                i++;
+                continue;
+            }
+            feedText(strSlice(input, start, i), width);
+        }
+        flushParagraph();
+        output += outputChunk;
+        return output;
     }
 
     const mod = create(null);
@@ -1377,6 +1538,7 @@ function installVaelAnsi(host) {
     mod.cursorUp = freeze(cursorUp);
     mod.cyan = freeze(cyan);
     mod.detectColorLevel = freeze(detectColorLevel);
+    mod.setColorLevel = freeze(setColorLevel);
     mod.dim = freeze(dim);
     mod.disableLineWrap = freeze(disableLineWrap);
     mod.enableLineWrap = freeze(enableLineWrap);
@@ -1408,6 +1570,9 @@ function installVaelAnsi(host) {
     mod.scrollUp = freeze(scrollUp);
     mod.setTitle = freeze(setTitle);
     mod.strikethrough = freeze(strikethrough);
+    mod.fg = freeze(fg);
+    mod.bg = freeze(bg);
+    mod.rgb = freeze(rgb);
     mod.stripAnsi = freeze(stripAnsi);
     mod.style = freeze(style);
     mod.syncOutput = freeze(syncOutput);

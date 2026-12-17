@@ -69,14 +69,8 @@ declare module "vael:fmt/inspect" {
     iterableLimit?: number;
 
     /**
-     * Inspect `Proxy` target and handler details when supported.
-     *
-     * @since 0.0.0-alpha.2
-     */
-    showProxy?: boolean;
-
-    /**
-     * Sort object property keys lexicographically. Defaults to `false`.
+     * Sort object property keys by UTF-16 code unit (locale-independent), with
+     * symbol keys after string keys. Defaults to `false`.
      *
      * @since 0.0.0-alpha.2
      */
@@ -118,10 +112,20 @@ declare module "vael:fmt/inspect" {
    * Handles circular references safely (`[Circular]`), respects `depth` and
    * `iterableLimit`, and avoids invoking getters unless `options.getters` is `true`.
    *
+   * Rendered output, recursion depth, and rendered node/entry counts are
+   * bounded, and arrays/typed arrays use bounded index scans. Discovering the
+   * own keys of a plain object necessarily uses the only non-prototype-walking
+   * key primitives JS provides (`Object.keys`/`Reflect.ownKeys`), so
+   * plain-object own-key discovery is O(number of own keys) even though only a
+   * bounded prefix is rendered.
+   *
    * @param value Any value to inspect.
    * @param options Optional formatting configuration.
    * @returns Formatted string representation of `value`.
-   * @throws {TypeError} when `options` is provided and not an object.
+   * @throws {TypeError} when `options` is not a plain object or an option has
+   * the wrong type.
+   * @throws {RangeError} when a numeric option is negative, non-integer, or
+   * `NaN`.
    * @example
    * ```ts
    * import { inspect } from "vael:fmt/inspect";
@@ -132,4 +136,20 @@ declare module "vael:fmt/inspect" {
    * @since 0.0.0-alpha.2
    */
   export function inspect(value: unknown, options?: InspectOptions): string;
+  /**
+   * Enable or disable ANSI colors in `%i`/`%I` formatting for this realm.
+   *
+   * @param noColor `true` disables colors; `false` forces them on.
+   * @throws {TypeError} when `noColor` is not a boolean.
+   * @example
+   * ```ts
+   * import { inspect, setNoColor } from "vael:fmt/inspect";
+   *
+   * setNoColor(true);
+   * console.log(inspect({ ok: true }));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function setNoColor(noColor: boolean): void;
+
 }

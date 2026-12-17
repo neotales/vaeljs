@@ -37,4 +37,30 @@ export const relative = path.relative;
 export const toNamespacedPath = path.toNamespacedPath;
 export const SEPARATOR = path.SEPARATOR;
 export const DELIMITER = path.DELIMITER;
-export const SEPARATOR_PATTERN = path.SEPARATOR_PATTERN;
+// The registry object returns a fresh genuine RegExp on every property access.
+// An ES module binding is a snapshot, so this namespace export wraps one
+// instance and isolates mutation of `lastIndex`/`compile` from later reads.
+const separatorPatternTarget = path.SEPARATOR_PATTERN;
+export const SEPARATOR_PATTERN = new Proxy(separatorPatternTarget, {
+    get(target, key) {
+        if (key === "compile") {
+            return function compile() {
+                return undefined;
+            };
+        }
+        if (key === "lastIndex") return target.lastIndex;
+        const value = Reflect.get(target, key, target);
+        if (typeof value === "function") {
+            return function boundRegExpMethod(...args) {
+                return Reflect.apply(value, target, args);
+            };
+        }
+        return value;
+    },
+    set(target, key, value) {
+        if (key === "lastIndex") return true;
+        return Reflect.set(target, key, value, target);
+    },
+});
+export const sep = path.sep;
+export const delimiter = path.delimiter;

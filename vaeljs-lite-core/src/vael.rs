@@ -67,16 +67,17 @@ pub(super) struct VaelState {
         feature = "vael-trace"
     ))]
     pub(super) stdout: Option<crate::runtime::StdoutSink>,
-    /// Optional stderr sink for lazy `vael:test` and the telemetry console providers.
+    /// Optional stderr sink for lazy `vael:test`, `vael:fmt`, and the telemetry console providers.
     #[cfg(any(
+        feature = "vael-fmt",
         feature = "vael-log",
         feature = "vael-metrics",
         feature = "vael-test",
         feature = "vael-trace"
     ))]
     pub(super) stderr: Option<crate::runtime::StdoutSink>,
-    /// Optional TTY override for lazy `vael:ansi`.
-    #[cfg(feature = "vael-ansi")]
+    /// Optional TTY override for lazy `vael:ansi` and `vael:fmt`.
+    #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
     pub(super) force_tty: Option<bool>,
     /// Shared rejection queue for lazy `vael:test`.
     #[cfg(feature = "vael-test")]
@@ -595,13 +596,14 @@ pub(super) fn install<'js>(
     )))]
     let _ = stdout;
     #[cfg(not(any(
+        feature = "vael-fmt",
         feature = "vael-log",
         feature = "vael-metrics",
         feature = "vael-test",
         feature = "vael-trace"
     )))]
     let _ = stderr;
-    #[cfg(not(feature = "vael-ansi"))]
+    #[cfg(not(any(feature = "vael-ansi", feature = "vael-fmt")))]
     let _ = force_tty;
     #[cfg(not(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace")))]
     let _ = (telemetry_provider_lock, telemetry_sink);
@@ -640,6 +642,35 @@ pub(super) fn install<'js>(
                 const bind = c.bind.bind(c);
                 const tp = Object.getPrototypeOf(Uint8Array.prototype);
                 const wm = WeakMap.prototype;
+                const reflectApply = Reflect.apply;
+                const fnCall = (fn, receiver, ...args) => reflectApply(fn, receiver, args);
+                const mapSizeGet = bind(Object.getOwnPropertyDescriptor(Map.prototype, "size").get);
+                const setSizeGet = bind(Object.getOwnPropertyDescriptor(Set.prototype, "size").get);
+                const mapIteratorNext = bind(Object.getPrototypeOf(new Map().entries()).next);
+                const setIteratorNext = bind(Object.getPrototypeOf(new Set().values()).next);
+                const symbolDescriptionGet = (() => {
+                    const desc = Object.getOwnPropertyDescriptor(Symbol.prototype, "description");
+                    return desc && typeof desc.get === "function" ? bind(desc.get) : undefined;
+                })();
+                const bigintValueOf =
+                    typeof BigInt === "function" ? bind(BigInt.prototype.valueOf) : undefined;
+                const bigintToString =
+                    typeof BigInt === "function" ? bind(BigInt.prototype.toString) : undefined;
+                const regexpGetter = (name) => {
+                    const desc = Object.getOwnPropertyDescriptor(RegExp.prototype, name);
+                    return desc && typeof desc.get === "function" ? bind(desc.get) : undefined;
+                };
+                const regexpSourceGet = regexpGetter("source");
+                const regexpHasIndicesGet = regexpGetter("hasIndices");
+                const regexpGlobalGet = regexpGetter("global");
+                const regexpIgnoreCaseGet = regexpGetter("ignoreCase");
+                const regexpMultilineGet = regexpGetter("multiline");
+                const regexpDotAllGet = regexpGetter("dotAll");
+                const regexpUnicodeGet = regexpGetter("unicode");
+                const regexpUnicodeSetsGet = regexpGetter("unicodeSets");
+                const regexpStickyGet = regexpGetter("sticky");
+                const errorIsError =
+                    typeof Error.isError === "function" ? Error.isError.bind(Error) : null;
                 return Object.freeze({
                     __proto__: null,
                     objectCreate: Object.create,
@@ -733,10 +764,115 @@ pub(super) fn install<'js>(
                     setDelete: bind(Set.prototype.delete),
                     setForEach: bind(Set.prototype.forEach),
                     uint8ArrayProto: Uint8Array.prototype,
+                    freeze: Object.freeze,
+                    create: Object.create,
+                    getPrototypeOf: Object.getPrototypeOf,
+                    objectPrototype: Object.prototype,
+                    ownKeys: Reflect.ownKeys,
+                    isArray: Array.isArray,
+                    isInteger: Number.isInteger,
+                    codePointAt: bind(String.prototype.codePointAt),
+                    slice: bind(String.prototype.slice),
+                    indexOf: bind(String.prototype.indexOf),
+                    includes: bind(String.prototype.includes),
+                    lower: bind(String.prototype.toLowerCase),
+                    NativeRegExp: RegExp,
+                    NativeError: Error,
+                    NativeTypeError: TypeError,
+                    fromCodePoint: String.fromCodePoint,
+                    symbolIterator: Symbol.iterator,
+                    Uint32Array: Uint32Array,
+                    Int8Array: Int8Array,
+                    Uint8ClampedArray: Uint8ClampedArray,
+                    Int16Array: Int16Array,
+                    Uint16Array: Uint16Array,
+                    Int32Array: Int32Array,
+                    Float32Array: Float32Array,
+                    Float64Array: Float64Array,
+                    BigInt64Array: BigInt64Array,
+                    BigUint64Array: BigUint64Array,
+                    Float16Array: typeof Float16Array === "function" ? Float16Array : undefined,
+                    typedArrayPrototype: tp,
+                    typedArrayLengthOf: bind(Object.getOwnPropertyDescriptor(tp, "length").get),
+                    typedArrayBufferOf: bind(Object.getOwnPropertyDescriptor(tp, "buffer").get),
+                    typedArrayTagOf: bind(Object.getOwnPropertyDescriptor(tp, Symbol.toStringTag).get),
+                    stringLastIndexOf: bind(String.prototype.lastIndexOf),
+                    charCodeAt: bind(String.prototype.charCodeAt),
+                    split: bind(String.prototype.split),
+                    lastIndexOf: bind(String.prototype.lastIndexOf),
+                    isSafeInteger: Number.isSafeInteger,
+                    defineProperty: Object.defineProperty,
+                    joinArray: bind(Array.prototype.join),
+                    sliceArray: bind(Array.prototype.slice),
                     String: String,
                     reflectApply: Reflect.apply,
                     symbolDispose: Symbol.dispose,
                     symbolAsyncDispose: Symbol.asyncDispose,
+                    NativeRangeError: RangeError,
+                    NativeDate: Date,
+                    NativeMap: Map,
+                    NativeSet: Set,
+                    NativeBigInt: typeof BigInt === "function" ? BigInt : undefined,
+                    getOwnPropertyDescriptor: Object.getOwnPropertyDescriptor,
+                    fnCall,
+                    objectIs: Object.is,
+                    toNativeBoolean: Boolean,
+                    toNativeNumber: Number,
+                    toNativeString: String,
+                    numberIsNaN: Number.isNaN,
+                    numberParseInt: Number.parseInt,
+                    numberToString: bind(Number.prototype.toString),
+                    numberToExponential: bind(Number.prototype.toExponential),
+                    numberToPrecision: bind(Number.prototype.toPrecision),
+                    numberToFixed: bind(Number.prototype.toFixed),
+                    numberToLocaleString: bind(Number.prototype.toLocaleString),
+                    numberValueOf: bind(Number.prototype.valueOf),
+                    stringValueOf: bind(String.prototype.valueOf),
+                    booleanValueOf: bind(Boolean.prototype.valueOf),
+                    bigintValueOf,
+                    bigintToString,
+                    mathAbs: Math.abs,
+                    mathRound: Math.round,
+                    mathTrunc: Math.trunc,
+                    mathPow: Math.pow,
+                    mathLog: Math.log,
+                    mathLog10: Math.log10,
+                    strSlice: bind(String.prototype.slice),
+                    strIndexOf: bind(String.prototype.indexOf),
+                    strIncludes: bind(String.prototype.includes),
+                    strToLowerCase: bind(String.prototype.toLowerCase),
+                    strStartsWith: bind(String.prototype.startsWith),
+                    strPadStart: bind(String.prototype.padStart),
+                    strPadEnd: bind(String.prototype.padEnd),
+                    strRepeat: bind(String.prototype.repeat),
+                    strToUpperCase: bind(String.prototype.toUpperCase),
+                    regexpExec: bind(RegExp.prototype.exec),
+                    regexpToString: bind(RegExp.prototype.toString),
+                    regexpSourceGet,
+                    regexpHasIndicesGet,
+                    regexpGlobalGet,
+                    regexpIgnoreCaseGet,
+                    regexpMultilineGet,
+                    regexpDotAllGet,
+                    regexpUnicodeGet,
+                    regexpUnicodeSetsGet,
+                    regexpStickyGet,
+                    errorIsError,
+                    symbolDescriptionGet,
+                    Symbol: Symbol,
+                    makeWeakSet: WeakSet,
+                    mapSizeGet,
+                    setSizeGet,
+                    mapEntries: bind(Map.prototype.entries),
+                    setValues: bind(Set.prototype.values),
+                    mapIteratorNext,
+                    setIteratorNext,
+                    dateValueOf: bind(Date.prototype.valueOf),
+                    dateToISOString: bind(Date.prototype.toISOString),
+                    arrayBufferIsView: ArrayBuffer.isView,
+                    typedArrayLengthGet: bind(Object.getOwnPropertyDescriptor(tp, "length").get),
+                    typedArrayTagGet: bind(Object.getOwnPropertyDescriptor(tp, Symbol.toStringTag).get),
+                    arrayPop: bind(Array.prototype.pop),
                 });
             })()"#,
         )?;
@@ -908,13 +1044,14 @@ pub(super) fn install<'js>(
         ))]
         stdout: stdout.cloned(),
         #[cfg(any(
+            feature = "vael-fmt",
             feature = "vael-log",
             feature = "vael-metrics",
             feature = "vael-test",
             feature = "vael-trace"
         ))]
         stderr: stderr.cloned(),
-        #[cfg(feature = "vael-ansi")]
+        #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
         force_tty,
         #[cfg(feature = "vael-test")]
         rejections: Rc::clone(rejections),
@@ -1635,13 +1772,46 @@ fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>>
     if name.is_empty() || name.contains('=') || name.contains('\0') {
         return Ok(Value::new_undefined(ctx));
     }
-    let found = ctx
+    let (found, in_virtual_fs) = ctx
         .userdata::<VaelState>()
-        .and_then(|s| s.env_store.borrow().get_vael(&name));
+        .map(|s| (s.env_store.borrow().get_vael(&name), s.in_virtual_fs))
+        .unwrap_or((None, false));
+    let found = match found {
+        Some(val) => Some(val),
+        // Color-capability variables remain visible in a virtual filesystem so
+        // Lite and V8 agree on FORCE_COLOR/NO_COLOR/TERM.
+        None if in_virtual_fs
+            && matches!(
+                name.as_str(),
+                "NO_COLOR"
+                    | "FORCE_COLOR"
+                    | "COLOR"
+                    | "TERM"
+                    | "COLORTERM"
+                    | "WT_SESSION"
+                    | "CLICOLOR"
+                    | "CLICOLOR_FORCE"
+            ) =>
+        {
+            std::env::var(&name).ok()
+        }
+        None => None,
+    };
     match found {
         Some(val) => Ok(JsString::from_str(ctx, &val)?.into_value()),
         None => Ok(Value::new_undefined(ctx)),
     }
+}
+
+#[cfg(any(
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-path",
+    feature = "vael-slices"
+))]
+fn attach_boot_intrinsics<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<()> {
+    let boot = captured_boot_intrinsics(ctx)?;
+    crate::native::define_own_prop(ctx, host, "intrinsics", boot)
 }
 
 #[cfg(feature = "vael-ansi")]
@@ -1668,6 +1838,7 @@ fn build_ansi<'js>(
             crate::runtime::is_stdout_tty(tty_sink.as_ref(), force_tty, in_virtual_fs)
         })?,
     )?;
+    attach_boot_intrinsics(ctx, &host)?;
     crate::native::freeze_native(ctx, &host)?;
     factory.call((host,))
 }
@@ -1686,6 +1857,9 @@ struct FmtObjects<'js> {
 fn build_fmt<'js>(
     ctx: &Ctx<'js>,
     stdout: Option<&crate::runtime::StdoutSink>,
+    stderr: Option<&crate::runtime::StdoutSink>,
+    force_tty: Option<bool>,
+    in_virtual_fs: bool,
 ) -> Result<FmtObjects<'js>> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::fmt::INSTALLER_SOURCE)?;
     let host = crate::native::new_null_proto_object(ctx)?;
@@ -1695,7 +1869,16 @@ fn build_fmt<'js>(
         &host,
         "writeStdout",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: Opt<Value<'js>>| {
-            crate::runtime::write_stdout_arg(&ctx, write_sink.as_ref(), text)
+            crate::runtime::write_stream_arg(&ctx, write_sink.as_ref(), text, false)
+        })?,
+    )?;
+    let error_sink = stderr.cloned();
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "writeStderr",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: Opt<Value<'js>>| {
+            crate::runtime::write_stream_arg(&ctx, error_sink.as_ref(), text, true)
         })?,
     )?;
     crate::native::define_own_prop(
@@ -1704,6 +1887,16 @@ fn build_fmt<'js>(
         "getEnv",
         Function::new(ctx.clone(), host_get_env)?,
     )?;
+    let tty_sink = stdout.cloned();
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "isStdoutTty",
+        Function::new(ctx.clone(), move || -> bool {
+            crate::runtime::is_stdout_tty(tty_sink.as_ref(), force_tty, in_virtual_fs)
+        })?,
+    )?;
+    attach_boot_intrinsics(ctx, &host)?;
     crate::native::freeze_native(ctx, &host)?;
     let bundle: Object<'js> = factory.call((host,))?;
     Ok(FmtObjects {
@@ -1747,6 +1940,7 @@ fn build_path<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         "readCwd",
         Function::new(ctx.clone(), path_read_cwd)?,
     )?;
+    attach_boot_intrinsics(ctx, &host)?;
     crate::native::freeze_native(ctx, &host)?;
     factory.call((host,))
 }
@@ -1982,6 +2176,7 @@ fn build_slices<'js>(ctx: &Ctx<'js>, chars: Option<&Object<'js>>) -> Result<Obje
     };
     crate::native::define_own_prop(ctx, &host, "toUpper", to_upper)?;
     crate::native::define_own_prop(ctx, &host, "toLower", to_lower)?;
+    attach_boot_intrinsics(ctx, &host)?;
     crate::native::freeze_native(ctx, &host)?;
     factory.call((host,))
 }
@@ -2668,7 +2863,7 @@ fn ensure_fmt<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<Object<'js>>> {
         };
         slot.borrow().as_ref().map(|obj| obj.clone().restore(ctx))
     };
-    let stdout = {
+    let (stdout, stderr, force_tty, in_virtual_fs) = {
         let state = ctx
             .userdata::<VaelState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -2686,9 +2881,20 @@ fn ensure_fmt<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<Object<'js>>> {
         ) {
             return Ok(None);
         }
-        state.stdout.clone()
+        (
+            state.stdout.clone(),
+            state.stderr.clone(),
+            state.force_tty,
+            state.in_virtual_fs,
+        )
     };
-    let fmt_objects = build_fmt(ctx, stdout.as_ref())?;
+    let fmt_objects = build_fmt(
+        ctx,
+        stdout.as_ref(),
+        stderr.as_ref(),
+        force_tty,
+        in_virtual_fs,
+    )?;
     let state = ctx
         .userdata::<VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;

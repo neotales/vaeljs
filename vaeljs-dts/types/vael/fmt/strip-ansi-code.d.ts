@@ -17,7 +17,11 @@
  */
 declare module "vael:fmt/strip-ansi-code" {
   /**
-   * Remove all ANSI escape sequences from `text`.
+   * Remove ANSI escape/control sequences and terminal control characters from
+   * `text`. Complete escape/control sequences, unterminated introducers, bare
+   * ESC, and bare C1 controls (`0x80..0x9F`) are removed. The text controls
+   * TAB (`\x09`), LF (`\x0A`), CR (`\x0D`), BS (`\x08`), and DEL (`\x7F`) are
+   * preserved; other C0 controls are removed.
    *
    * @param text Input string potentially containing ANSI escape sequences.
    * @returns Plain string with ANSI escape sequences removed.

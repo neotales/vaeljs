@@ -3,3 +3,4 @@
 const fmtBytes = Vael.getBuiltInModule("vael:fmt/bytes");
 
 export const format = fmtBytes.format;
+export const formatBytes = fmtBytes.formatBytes;

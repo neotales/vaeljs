@@ -3,3 +3,4 @@
 const fmtDuration = Vael.getBuiltInModule("vael:fmt/duration");
 
 export const format = fmtDuration.format;
+export const formatDuration = fmtDuration.formatDuration;

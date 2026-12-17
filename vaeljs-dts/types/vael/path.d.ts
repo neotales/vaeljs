@@ -58,7 +58,10 @@ declare module "vael:path" {
 
   /**
    * Error codes thrown by `vael:path` on `PathError.code` when resolving against
-   * the working directory or invalid Windows roots.
+   * the working directory or invalid Windows roots. On Windows, a drive-relative
+   * input such as `D:foo` whose drive differs from the current working directory throws
+   * `PATH_WINDOWS_ROOT` because there is no per-drive cwd lookup; pass an
+   * absolute base on that drive instead.
    *
    * @since 0.0.0-alpha.0
    */
@@ -78,6 +81,16 @@ declare module "vael:path" {
     readonly sep: string;
     /** Path list delimiter (`":"` for `posix`, `";"` for `win32`). @since 0.0.0-alpha.0 */
     readonly delimiter: string;
+    /** Alias of `sep` using the `@std/path` spelling. @since 0.0.0-alpha.0 */
+    readonly SEPARATOR: string;
+    /** Alias of `delimiter` using the `@std/path` spelling. @since 0.0.0-alpha.0 */
+    readonly DELIMITER: string;
+    /**
+     * Dialect separator pattern (`/\/+/` or `/[\\/]+/`). Each access returns a
+     * fresh genuine `RegExp`, so mutating or recompiling an instance cannot
+     * affect later reads. @since 0.0.0-alpha.0
+     */
+    readonly SEPARATOR_PATTERN: RegExp;
 
     /**
      * Join and normalize path segments using this dialect.
@@ -115,6 +128,10 @@ declare module "vael:path" {
     /**
      * Return the final path component, optionally stripping `suffix`.
      *
+     * For a Windows complete UNC root-only path (`\\server\share` or
+     * `\\server\share.txt`), returns `""` (the share is the root, not a file
+     * component), matching `parse`.
+     *
      * @param path Path string.
      * @param suffix Optional trailing suffix to strip when matched.
      * @returns Final path component.
@@ -147,6 +164,9 @@ declare module "vael:path" {
 
     /**
      * Return the extension (including leading `"."`) of the last component, or `""`.
+     *
+     * For a Windows complete UNC root-only path returns `""` even when the
+     * share name contains a dot.
      *
      * @param path Path string.
      * @returns Extension string or `""`.
@@ -211,16 +231,23 @@ declare module "vael:path" {
     format(pathObject: FormatInputPathObject): string;
 
     /**
-     * Return the shared prefix at component boundaries across `paths`.
+     * Return the shared lexical prefix at component boundaries across `paths`,
+     * without normalizing or folding case. This is not a containment check:
+     * `common(["/srv/app", "/srv/app/../secret"]) === "/srv/app"`, so resolve or
+     * normalize targets first. A trailing separator is included only when the
+     * comparison diverges inside a directory prefix; the `win32` dialect splits
+     * on `\` only (so `C:/a/b` and `C:/a/c` share only `""`). At most `1 << 20`
+     * path entries are accepted.
      *
      * @param paths Array of path strings to compare.
-     * @returns Common directory prefix string.
+     * @returns Common lexical prefix string.
      * @throws {TypeError} on invalid array or path strings.
+     * @throws {RangeError} when `paths.length` exceeds `1048576`.
      * @example
      * ```ts
      * import { posix } from "vael:path";
      *
-     * console.log(posix.common(["/srv/app/a.ts", "/srv/app/b/c.ts"])); // "/srv/app"
+     * console.log(posix.common(["/srv/app/a.ts", "/srv/app/b/c.ts"])); // "/srv/app/"
      * ```
      * @since 0.0.0-alpha.0
      */
@@ -228,6 +255,10 @@ declare module "vael:path" {
 
     /**
      * Resolve a sequence of paths into an absolute path in this dialect.
+     *
+     * On `win32`, a drive-relative path (for example `D:foo`) is resolved only
+     * when its drive matches the current working directory's drive; otherwise
+     * `PATH_WINDOWS_ROOT` is thrown because no per-drive cwd lookup exists.
      *
      * @param paths Sequence of path segments resolved right-to-left.
      * @returns Absolute resolved path string.
@@ -328,6 +359,8 @@ declare module "vael:path" {
   /**
    * Return the final path component, optionally stripping `suffix`.
    *
+   * On Windows a complete UNC root-only path returns `""`, matching `parse`.
+   *
    * @param path Path string.
    * @param suffix Optional trailing suffix to strip when matched.
    * @returns Final path component.
@@ -360,6 +393,8 @@ declare module "vael:path" {
 
   /**
    * Return the extension (including leading `"."`) of the last component, or `""`.
+   *
+   * On a Windows complete UNC root-only path returns `""`.
    *
    * @param path Path string.
    * @returns Extension string or `""`.
@@ -423,17 +458,21 @@ declare module "vael:path" {
   export function format(pathObject: FormatInputPathObject): string;
 
   /**
-   * Return the shared prefix at component boundaries across `paths` without
-   * normalizing or folding case.
+   * Return the shared lexical prefix at component boundaries across `paths`
+   * without normalizing or resolving `..`. This is not a containment check;
+   * resolve or normalize targets first. A trailing separator is included only
+   * when the comparison diverges inside a directory prefix; the `win32` dialect
+   * splits on `\` only. At most `1 << 20` path entries are accepted.
    *
    * @param paths Array of path strings to compare.
    * @returns Shared component-boundary prefix string.
    * @throws {TypeError} on invalid array or path strings.
+   * @throws {RangeError} when `paths.length` exceeds `1048576`.
    * @example
    * ```ts
    * import { common } from "vael:path";
    *
-   * console.log(common(["/srv/app/a.ts", "/srv/app/b.ts"]));
+   * console.log(common(["/srv/app/a.ts", "/srv/app/b.ts"])); // "/srv/app/"
    * ```
    * @since 0.0.0-alpha.0
    */
@@ -443,6 +482,8 @@ declare module "vael:path" {
    * Resolve a sequence of paths into an absolute path using the host dialect.
    *
    * Reads the working directory at most once if inputs lack an absolute base.
+   * On Windows a drive-relative input on a different drive throws
+   * `PATH_WINDOWS_ROOT`.
    *
    * @param paths Path segments resolved right-to-left.
    * @returns Absolute resolved path string.
@@ -509,8 +550,25 @@ declare module "vael:path" {
 
   /**
    * Host path separator pattern (`/\/+/` on POSIX, `/[\\/]+/` on Windows).
+   * Each property access returns a fresh genuine `RegExp`, so every `RegExp`
+   * and string method works and mutating or `compile`-ing one instance cannot
+   * change what a later access sees.
    *
    * @since 0.0.0-alpha.0
    */
   export const SEPARATOR_PATTERN: RegExp;
+
+  /**
+   * Alias of `SEPARATOR` using the `node:path` spelling.
+   *
+   * @since 0.0.0-alpha.0
+   */
+  export const sep: "/" | "\\";
+
+  /**
+   * Alias of `DELIMITER` using the `node:path` spelling.
+   *
+   * @since 0.0.0-alpha.0
+   */
+  export const delimiter: ":" | ";";
 }

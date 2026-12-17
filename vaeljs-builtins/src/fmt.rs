@@ -32,43 +32,61 @@ pub const DURATION_SPECIFIER: &str = "vael:fmt/duration";
 pub const EXPORTS: &[&str] = &[
     "echo",
     "echof",
+    "eerrorf",
+    "eprint",
+    "eprintf",
     "errorf",
+    "formatBytes",
+    "formatDuration",
     "inspect",
     "print",
     "printf",
     "setNoColor",
     "sprintf",
     "stripAnsiCode",
+    "write",
+    "writeLine",
 ];
 
 /// The sorted named exports of `vael:fmt/printf`, matching `fmt_printf.esm.js`.
 pub const PRINTF_EXPORTS: &[&str] = &[
     "echo",
     "echof",
+    "eerrorf",
+    "eprint",
+    "eprintf",
     "errorf",
     "print",
     "printf",
     "setNoColor",
     "sprintf",
+    "write",
+    "writeLine",
 ];
 
 /// The sorted named exports of `vael:fmt/inspect`, matching `fmt_inspect.esm.js`.
-pub const INSPECT_EXPORTS: &[&str] = &["inspect"];
+pub const INSPECT_EXPORTS: &[&str] = &["inspect", "setNoColor"];
 
 /// The sorted named exports of `vael:fmt/strip-ansi-code`, matching
 /// `fmt_strip_ansi_code.esm.js`.
 pub const STRIP_ANSI_CODE_EXPORTS: &[&str] = &["stripAnsiCode"];
 
 /// The sorted named exports of `vael:fmt/bytes`, matching `fmt_bytes.esm.js`.
-pub const BYTES_EXPORTS: &[&str] = &["format"];
+pub const BYTES_EXPORTS: &[&str] = &["format", "formatBytes"];
 
 /// The sorted named exports of `vael:fmt/duration`, matching
 /// `fmt_duration.esm.js`.
-pub const DURATION_EXPORTS: &[&str] = &["format"];
+pub const DURATION_EXPORTS: &[&str] = &["format", "formatDuration"];
 
 /// Factory expression `(function installVaelFmt(host) { ... })` returning a
 /// frozen map from each `vael:fmt*` specifier to its frozen module object.
-pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("fmt.js"), "\n)");
+pub const INSTALLER_SOURCE: &str = concat!(
+    "(function () {\n",
+    include_str!("ansi_common.js"),
+    "\nreturn (\n",
+    include_str!("fmt.js"),
+    "\n);\n})()"
+);
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:fmt")`.
 pub const ESM_SOURCE: &str = include_str!("fmt.esm.js");

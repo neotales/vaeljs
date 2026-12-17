@@ -11,9 +11,11 @@
 //! (`Simple_Uppercase_Mapping` field 12 and `Simple_Lowercase_Mapping` field 13)
 //! and `SpecialCasing.txt` (unconditional rules), so both classification and
 //! case mapping follow Unicode 16.0 independently of the Rust compiler's
-//! standard library. A mapping that expands to more than one code point (such as
-//! `U+0130` lowercase -> `0069 0307` or `U+00DF` uppercase -> `0053 0053`)
-//! leaves the input unchanged, because the API returns one code point.
+//! standard library. A code point whose unconditional `SpecialCasing.txt` mapping
+//! expands to more than one code point (such as `U+0130` lowercase -> `0069 0307`
+//! or `U+00DF` uppercase -> `0053 0053`) is returned unchanged, because the API
+//! returns one code point. This also leaves 28 code points that have a simple
+//! `UnicodeData.txt` mapping unchanged; see [`to_lower`] and [`to_upper`].
 //!
 //! Every predicate is total: a non-number, a non-integer, a surrogate, an
 //! out-of-range value, or `NaN` is not a Unicode scalar value and returns
@@ -44,6 +46,7 @@ pub const EXPORTS: &[&str] = &[
     "isLower",
     "isUpper",
     "isPunc",
+    "isPunct",
     "isSpace",
     "isSymbol",
     "toLower",
@@ -230,17 +233,25 @@ pub fn is_symbol(value: f64) -> bool {
     })
 }
 
-/// Returns the Unicode 16.0 one-code-point lowercase mapping for `value`, or
-/// the input when the mapping expands to more than one code point or none is
-/// defined.
+/// Returns the Unicode 16.0 simple lowercase mapping for `value`, or the input
+/// when no mapping is defined or when the code point's unconditional
+/// `SpecialCasing.txt` mapping expands to more than one code point.
+///
+/// Because of that expansion rule, 28 code points with a one-code-point simple
+/// mapping are returned unchanged, including `U+0130` (LATIN CAPITAL LETTER I
+/// WITH DOT ABOVE) and the Greek polytonic letters `U+1F80..=U+1F87`,
+/// `U+1F90..=U+1F97`, `U+1FA0..=U+1FA7`, `U+1FB3`, `U+1FC3`, and `U+1FF3`.
 #[must_use]
 pub fn to_lower(value: Scalar) -> u32 {
     case_map::simple_lower(value.get())
 }
 
-/// Returns the Unicode 16.0 one-code-point uppercase mapping for `value`, or
-/// the input when the mapping expands to more than one code point or none is
-/// defined.
+/// Returns the Unicode 16.0 simple uppercase mapping for `value`, or the input
+/// when no mapping is defined or when the code point's unconditional
+/// `SpecialCasing.txt` mapping expands to more than one code point.
+///
+/// This follows the same expansion rule as [`to_lower`]; see it for the 28
+/// affected code points.
 #[must_use]
 pub fn to_upper(value: Scalar) -> u32 {
     case_map::simple_upper(value.get())
@@ -438,6 +449,46 @@ mod tests {
         // Expanding mappings with no simple mapping in UnicodeData.txt still
         // return the input unchanged.
         assert_eq!(to_upper(scalar(0x00DF)), 0x00DF);
+    }
+
+    #[test]
+    fn exports_match_declaration_and_type_inventory() {
+        const DTS: &str = include_str!("../../vaeljs-dts/types/vael/chars.d.ts");
+        const LIB: &str = include_str!("../../vaeljs-dts/src/lib.rs");
+        let start = LIB
+            .find("const CHARS_EXPORTS")
+            .expect("CHARS_EXPORTS inventory present");
+        let tail = &LIB[start..];
+        let end = tail.find("};").expect("CHARS_EXPORTS block ends");
+        let block = &tail[..end];
+        assert_eq!(
+            DTS.matches("export function ").count(),
+            EXPORTS.len(),
+            "chars.d.ts function count differs from EXPORTS"
+        );
+        for name in EXPORTS {
+            assert!(
+                DTS.contains(&format!("export function {name}(")),
+                "chars.d.ts is missing {name}"
+            );
+            assert!(
+                block.contains(&format!("\"{name}\"")),
+                "vaeljs-dts CHARS_EXPORTS is missing {name}"
+            );
+        }
+        assert!(EXPORTS.contains(&"isPunct"));
+        assert!(EXPORTS.contains(&"isPunc"));
+    }
+
+    #[test]
+    fn simple_mapping_exclusions_are_documented_and_pinned() {
+        // U+0130 and U+1F80 have one-code-point UnicodeData simple mappings,
+        // but their unconditional SpecialCasing mappings expand, so the API
+        // leaves them unchanged by documented design.
+        assert_eq!(to_lower(scalar(0x0130)), 0x0130);
+        assert_eq!(to_upper(scalar(0x1F80)), 0x1F80);
+        assert_eq!(to_upper(scalar(0x1F90)), 0x1F90);
+        assert_eq!(to_upper(scalar(0x1FB3)), 0x1FB3);
     }
 
     #[test]
