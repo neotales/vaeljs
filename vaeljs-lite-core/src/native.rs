@@ -100,6 +100,41 @@ pub(super) fn new_null_proto_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> 
     val.into_object().ok_or(rquickjs::Error::Unknown)
 }
 
+/// Defines an own indexed data property via `JS_DefinePropertyValueUint32`.
+///
+/// Indexed `Array.prototype` setters are not invoked. QuickJS updates array
+/// `length` when `index` is at or past the current length.
+#[allow(dead_code)]
+pub(super) fn define_own_index<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+    index: u32,
+    value: impl rquickjs::IntoJs<'js>,
+) -> Result<()> {
+    let js_val = value.into_js(ctx)?;
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: `raw` is the live context for `ctx`; `object` and `js_val` are
+    // values of that context. `JS_DefinePropertyValueUint32` takes ownership of
+    // the duplicated reference and defines an own element without prototype traps.
+    let rc = unsafe {
+        qjs::JS_DefinePropertyValueUint32(
+            raw,
+            object.as_raw(),
+            index,
+            qjs::JS_DupValue(raw, js_val.as_raw()),
+            qjs::JS_PROP_C_W_E as i32,
+        )
+    };
+    if rc < 0 {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    Ok(())
+}
+
 /// Defines an own enumerable, writable, configurable data property on `object`
 /// via `JS_DefinePropertyValueStr`, never invoking prototype setters.
 #[allow(dead_code)]

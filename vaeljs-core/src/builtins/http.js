@@ -52,6 +52,12 @@ function createVaelHttp(deps) {
     const stringEndsWith = Function.prototype.call.bind(String.prototype.endsWith);
     const stringCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
     const numberToString = Function.prototype.call.bind(Number.prototype.toString);
+    const httpConsole =
+        deps.console && typeof deps.console.info === "function"
+            ? deps.console.info
+            : typeof console === "object" && console !== null && typeof console.info === "function"
+              ? console.info
+              : function () {};
 
     const typedArrayProto = getPrototypeOf(Uint8Array.prototype);
     const typedArraySet = Function.prototype.call.bind(Uint8Array.prototype.set);
@@ -983,7 +989,7 @@ function createVaelHttp(deps) {
                         sink(entry);
                     } else {
                         const ridPart = entry.requestId ? ` requestId=${sanitizeLogText(entry.requestId)}` : "";
-                        console.info(
+                        httpConsole(
                             `${sanitizeLogText(entry.method)} ${sanitizeLogText(entry.path)} ${entry.status} ${entry.durationMs}ms${ridPart}`,
                         );
                     }

@@ -1037,6 +1037,25 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>, in_virtual_fs: bool) -> Result<Object<
         "jsonStringify",
         super::vael::captured_json_stringify(ctx)?,
     )?;
+    let intrinsics = super::vael::captured_boot_intrinsics(ctx)?;
+    for name in [
+        "Error",
+        "TypeError",
+        "RangeError",
+        "objectDefineProperty",
+        "objectCreate",
+        "objectKeys",
+        "hasOwn",
+        "arrayIsArray",
+        "numberIsSafeInteger",
+        "stringCharCodeAt",
+    ] {
+        let value: Value<'_> = intrinsics.get(name)?;
+        define_own_prop(ctx, &host, name, value)?;
+    }
+    let brand = super::vael::captured_expand_limit_brand(ctx)?;
+    let mark: Value<'_> = brand.get("markExpandLimitError")?;
+    define_own_prop(ctx, &host, "markExpandLimitError", mark)?;
     freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;

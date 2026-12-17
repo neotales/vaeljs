@@ -21,75 +21,25 @@
 
 /**
  * Standard console output methods installed on `globalThis.console` in the
- * `vjs` (`vaeljs`, V8) runtime.
+ * `vjs` / `vjs-lite` runtime with exactly five methods.
  *
  * `log`, `debug`, and `info` write to stdout; `warn` and `error` write to
- * stderr. Strings print unchanged, typed arrays print their type and up to
- * ten elements, and objects are formatted as indented JSON when serializable.
+ * stderr. Formatting is bounded, accessor-safe, and does not interpret
+ * format specifiers; strings print unchanged (including raw terminal escape
+ * sequences). Writes are synchronous and ignore closed pipes.
+ *
+ * @example
+ * ```ts
+ * console.log("hello", { ok: true });
+ * console.debug("debug");
+ * console.info("info");
+ * console.warn("warn");
+ * console.error("error");
+ * ```
  *
  * @since 0.0.0-alpha.0
  */
-interface VaelConsole {
-  /**
-   * Write formatted arguments separated by spaces to stdout, followed by a newline.
-   *
-   * @param args Values to format and write to stdout.
-   * @example
-   * ```ts
-   * console.log("hello", { ok: true });
-   * ```
-   * @since 0.0.0-alpha.0
-   */
-  log(...args: unknown[]): void;
-
-  /**
-   * Write formatted debug arguments separated by spaces to stdout, followed by a newline.
-   *
-   * @param args Values to format and write to stdout.
-   * @example
-   * ```ts
-   * console.debug("cache hit:", "user:1");
-   * ```
-   * @since 0.0.0-alpha.0
-   */
-  debug(...args: unknown[]): void;
-
-  /**
-   * Write formatted informational arguments separated by spaces to stdout, followed by a newline.
-   *
-   * @param args Values to format and write to stdout.
-   * @example
-   * ```ts
-   * console.info("server listening on", 8080);
-   * ```
-   * @since 0.0.0-alpha.0
-   */
-  info(...args: unknown[]): void;
-
-  /**
-   * Write formatted warning arguments separated by spaces to stderr, followed by a newline.
-   *
-   * @param args Values to format and write to stderr.
-   * @example
-   * ```ts
-   * console.warn("slow query:", 420);
-   * ```
-   * @since 0.0.0-alpha.0
-   */
-  warn(...args: unknown[]): void;
-
-  /**
-   * Write formatted error arguments separated by spaces to stderr, followed by a newline.
-   *
-   * @param args Values to format and write to stderr.
-   * @example
-   * ```ts
-   * console.error("operation failed:", new Error("timeout"));
-   * ```
-   * @since 0.0.0-alpha.0
-   */
-  error(...args: unknown[]): void;
-}
+interface VaelConsole extends import("vael:console").VaelConsole {}
 
 /**
  * Mapping from canonical `vael:*` and `node:*` built-in module specifiers available in the

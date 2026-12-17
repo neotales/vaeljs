@@ -1,21 +1,21 @@
 function createVaelEnv(host) {
     "use strict";
 
-    const makeError = Error;
-    const makeTypeError = TypeError;
-    const makeRangeError = RangeError;
+    const makeError = host.Error;
+    const makeTypeError = host.TypeError;
+    const makeRangeError = host.RangeError;
     const makeProxy = Proxy;
     const makeRegExp = RegExp;
-    const freeze = typeof host.objectFreeze === "function" ? host.objectFreeze : Object.freeze;
-    const defineProperty = Object.defineProperty;
-    const objectCreate = Object.create;
-    const objectKeys = Object.keys;
-    const hasOwn = Object.hasOwn;
-    const arrayIsArray = Array.isArray;
-    const numberIsSafeInteger = Number.isSafeInteger;
-    const jsonParse = typeof host.jsonParse === "function" ? host.jsonParse : JSON.parse;
-    const jsonStringify =
-        typeof host.jsonStringify === "function" ? host.jsonStringify : JSON.stringify;
+    const freeze = host.objectFreeze;
+    const defineProperty = host.objectDefineProperty;
+    const objectCreate = host.objectCreate;
+    const objectKeys = host.objectKeys;
+    const hasOwn = host.hasOwn;
+    const arrayIsArray = host.arrayIsArray;
+    const numberIsSafeInteger = host.numberIsSafeInteger;
+    const jsonParse = host.jsonParse;
+    const jsonStringify = host.jsonStringify;
+    const markExpandLimitError = host.markExpandLimitError;
     const MAX_COMMAND_TIMEOUT_MS = 86400000;
     const MAX_COMMAND_MAX_SIZE = 67108864;
     const URL_LIKE_RE = makeRegExp("^[a-zA-Z][a-zA-Z0-9+.-]*://");
@@ -65,6 +65,117 @@ function createVaelEnv(host) {
     function neutralizeToJson(arr) {
         defineOwn(arr, "toJSON", undefined, false, true);
         return arr;
+    }
+
+    const stringCharCodeAt = host.stringCharCodeAt;
+
+    function utf8ByteLength(text) {
+        let bytes = 0;
+        for (let index = 0; index < text.length; index += 1) {
+            const code = stringCharCodeAt(text, index);
+            if (code < 0x80) bytes += 1;
+            else if (code < 0x800) bytes += 2;
+            else if (code >= 0xd800 && code <= 0xdbff) {
+                const next = index + 1 < text.length ? stringCharCodeAt(text, index + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    bytes += 4;
+                    index += 1;
+                } else bytes += 3;
+            } else bytes += 3;
+        }
+        return bytes;
+    }
+
+    function expandLimitError() {
+        const err = new makeRangeError("dotenv expansion output exceeds the maximum size");
+        defineOwn(err, "code", "VAEL_ENV_EXPAND_LIMIT", true, true);
+        if (typeof markExpandLimitError === "function") markExpandLimitError(err);
+        return err;
+    }
+
+    function isHighSurrogate(code) {
+        return code >= 0xd800 && code <= 0xdbff;
+    }
+
+    function isLowSurrogate(code) {
+        return code >= 0xdc00 && code <= 0xdfff;
+    }
+
+    function utf8ByteLengthFrom(text, start) {
+        let bytes = 0;
+        for (let index = start; index < text.length; index += 1) {
+            const code = stringCharCodeAt(text, index);
+            if (code < 0x80) bytes += 1;
+            else if (code < 0x800) bytes += 2;
+            else if (code >= 0xd800 && code <= 0xdbff) {
+                const next = index + 1 < text.length ? stringCharCodeAt(text, index + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    bytes += 4;
+                    index += 1;
+                } else bytes += 3;
+            } else bytes += 3;
+        }
+        return bytes;
+    }
+
+    function chargeAppend(ctx, bytes) {
+        const next = ctx.usedUtf8Bytes + bytes;
+        if (
+            ctx.byteBudget !== null &&
+            ctx.byteBudget !== undefined &&
+            next > ctx.byteBudget
+        ) {
+            throw expandLimitError();
+        }
+        ctx.usedUtf8Bytes = next < 0 ? 0 : next;
+    }
+
+    function appendFresh(acc, ctx, chunk) {
+        const text = typeof chunk === "string" ? chunk : "";
+        if (text.length === 0) return;
+        const bytes =
+            acc.lastWasHighSurrogate && isLowSurrogate(stringCharCodeAt(text, 0))
+                ? utf8ByteLengthFrom(text, 1) + 1
+                : utf8ByteLength(text);
+        chargeAppend(ctx, bytes);
+        acc.text += text;
+        acc.lastWasHighSurrogate = isHighSurrogate(stringCharCodeAt(text, text.length - 1));
+    }
+
+    function defineOwnIndex(arr, idx, val) {
+        defineProperty(arr, idx, {
+            __proto__: null,
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        });
+        defineProperty(arr, "length", {
+            __proto__: null,
+            value: idx + 1,
+            writable: true,
+            enumerable: false,
+            configurable: false,
+        });
+    }
+
+    function adoptNested(acc, nested) {
+        acc.text += nested.text;
+        acc.lastWasHighSurrogate = nested.lastWasHighSurrogate;
+    }
+
+    function nestedUtf8Charge(inheritHigh, text) {
+        if (text.length === 0) return 0;
+        const bytes = utf8ByteLength(text);
+        if (inheritHigh && isLowSurrogate(stringCharCodeAt(text, 0))) {
+            return bytes >= 2 ? bytes - 2 : 0;
+        }
+        return bytes;
+    }
+
+    function unchargeNested(ctx, inheritHigh, text) {
+        ctx.usedUtf8Bytes -= nestedUtf8Charge(inheritHigh, text);
+        if (ctx.usedUtf8Bytes < 0) ctx.usedUtf8Bytes = 0;
     }
 
     class UnpermittedCommandError extends makeError {
@@ -134,22 +245,27 @@ function createVaelEnv(host) {
             throw new makeTypeError("commands.allowed must be an array");
         }
         const out = neutralizeToJson([]);
+        let count = 0;
         for (let i = 0; i < rawAllowed.length; i += 1) {
             if (!hasOwn(rawAllowed, i)) {
                 throw new makeTypeError("commands.allowed entries must be strings or string arrays");
             }
             const entry = rawAllowed[i];
             if (typeof entry === "string") {
-                out.push(entry);
+                defineOwnIndex(out, count, entry);
+                count += 1;
             } else if (arrayIsArray(entry)) {
                 const prefix = neutralizeToJson([]);
+                let prefixCount = 0;
                 for (let j = 0; j < entry.length; j += 1) {
                     if (!hasOwn(entry, j) || typeof entry[j] !== "string") {
                         throw new makeTypeError("commands.allowed entries must be strings or string arrays");
                     }
-                    prefix.push(entry[j]);
+                    defineOwnIndex(prefix, prefixCount, entry[j]);
+                    prefixCount += 1;
                 }
-                out.push(prefix);
+                defineOwnIndex(out, count, prefix);
+                count += 1;
             } else {
                 throw new makeTypeError("commands.allowed entries must be strings or string arrays");
             }
@@ -245,6 +361,7 @@ function createVaelEnv(host) {
         let unixAssignment = true;
         let protocolHandler = null;
         let rawCommands;
+        let byteBudget = null;
 
         if (options !== undefined) {
             requireObject(options, "options must be an object");
@@ -275,6 +392,15 @@ function createVaelEnv(host) {
             if (hasOwn(options, "commands")) {
                 rawCommands = options.commands;
             }
+            if (hasOwn(options, "byteBudget") && options.byteBudget !== undefined) {
+                const budget = options.byteBudget;
+                if (typeof budget !== "number" || !numberIsSafeInteger(budget) || budget < 0) {
+                    throw new makeRangeError(
+                        "options.byteBudget must be a non-negative safe integer",
+                    );
+                }
+                byteBudget = budget;
+            }
             if (allowProtocolHandler && hasOwn(options, "protocolHandler") && options.protocolHandler !== undefined) {
                 if (typeof options.protocolHandler !== "function") {
                     throw new makeTypeError("options.protocolHandler must be a function");
@@ -297,62 +423,66 @@ function createVaelEnv(host) {
             unixAssignment,
             commands,
             protocolHandler,
+            byteBudget,
         };
     }
 
-    function evalNodesSync(nodes, ctx) {
-        let out = "";
+    // Nested operands inherit the parent's trailing high surrogate so a split
+    // pair is credited before the shared budget check. The nested flag is
+    // adopted afterwards; that boundary is not credited again.
+    function evalNodesSync(nodes, ctx, trailingHighSurrogate) {
+        const acc = { text: "", lastWasHighSurrogate: trailingHighSurrogate === true };
         for (let i = 0; i < nodes.length; i += 1) {
             const node = nodes[i];
             if (node.kind === "literal") {
-                out += node.text;
+                appendFresh(acc, ctx, node.text);
             } else if (node.kind === "winVar") {
                 const v = ctx.readVar(node.name);
-                if (v !== undefined) out += v;
+                if (v !== undefined) appendFresh(acc, ctx, v);
             } else if (node.kind === "var") {
                 const val = ctx.readVar(node.name);
                 const op = node.op;
                 if (op === "plain") {
-                    if (val !== undefined) out += val;
+                    if (val !== undefined) appendFresh(acc, ctx, val);
                 } else if (op === "defaultIfEmpty") {
                     if (val !== undefined && val !== "") {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        out += evalNodesSync(node.operand, ctx);
+                        adoptNested(acc, evalNodesSync(node.operand, ctx, acc.lastWasHighSurrogate));
                     }
                 } else if (op === "defaultIfUnset") {
                     if (val !== undefined) {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        out += evalNodesSync(node.operand, ctx);
+                        adoptNested(acc, evalNodesSync(node.operand, ctx, acc.lastWasHighSurrogate));
                     }
                 } else if (op === "assignIfEmpty") {
                     if (val !== undefined && val !== "") {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        const resolved = evalNodesSync(node.operand, ctx);
+                        const nested = evalNodesSync(node.operand, ctx, acc.lastWasHighSurrogate);
                         if (ctx.unixAssignment) {
-                            ctx.writeVar(node.name, resolved);
-                            ctx.extraEnv[node.name] = resolved;
+                            ctx.writeVar(node.name, nested.text);
+                            ctx.extraEnv[node.name] = nested.text;
                         }
-                        out += resolved;
+                        adoptNested(acc, nested);
                     }
                 } else if (op === "assignIfUnset") {
                     if (val !== undefined) {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        const resolved = evalNodesSync(node.operand, ctx);
+                        const nested = evalNodesSync(node.operand, ctx, acc.lastWasHighSurrogate);
                         if (ctx.unixAssignment) {
-                            ctx.writeVar(node.name, resolved);
-                            ctx.extraEnv[node.name] = resolved;
+                            ctx.writeVar(node.name, nested.text);
+                            ctx.extraEnv[node.name] = nested.text;
                         }
-                        out += resolved;
+                        adoptNested(acc, nested);
                     }
                 } else if (op === "errorIfEmpty") {
                     if (val !== undefined && val !== "") {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        const msg = evalNodesSync(node.operand, ctx);
+                        const msg = evalNodesSync(node.operand, ctx, false).text;
                         const err = new makeError(
                             msg === "" ? `${node.name}: parameter null or not set` : msg,
                         );
@@ -361,9 +491,9 @@ function createVaelEnv(host) {
                     }
                 } else if (op === "errorIfUnset") {
                     if (val !== undefined) {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        const msg = evalNodesSync(node.operand, ctx);
+                        const msg = evalNodesSync(node.operand, ctx, false).text;
                         const err = new makeError(
                             msg === "" ? `${node.name}: parameter not set` : msg,
                         );
@@ -372,11 +502,11 @@ function createVaelEnv(host) {
                     }
                 } else if (op === "altIfNonEmpty") {
                     if (val !== undefined && val !== "") {
-                        out += evalNodesSync(node.operand, ctx);
+                        adoptNested(acc, evalNodesSync(node.operand, ctx, acc.lastWasHighSurrogate));
                     }
                 } else if (op === "altIfSet") {
                     if (val !== undefined) {
-                        out += evalNodesSync(node.operand, ctx);
+                        adoptNested(acc, evalNodesSync(node.operand, ctx, acc.lastWasHighSurrogate));
                     }
                 }
             } else if (node.kind === "command") {
@@ -390,7 +520,7 @@ function createVaelEnv(host) {
                             if (seg.kind === "literal") {
                                 text += seg.text;
                             } else {
-                                text += evalNodesSync(seg.nodes, ctx);
+                                text += evalNodesSync(seg.nodes, ctx, false).text;
                             }
                         }
                         argv.push(text);
@@ -407,10 +537,10 @@ function createVaelEnv(host) {
                     maxSize: ctx.commands.maxSize,
                     extraEnv: ctx.extraEnv,
                 });
-                out += unwrapValue(hostExecCommandSync(payload));
+                appendFresh(acc, ctx, unwrapValue(hostExecCommandSync(payload)));
             }
         }
-        return out;
+        return acc;
     }
 
     async function maybeResolveProtocol(val, key, protocolHandler) {
@@ -424,73 +554,72 @@ function createVaelEnv(host) {
         return val;
     }
 
-    async function evalNodesAsync(nodes, ctx) {
-        let out = "";
+    async function appendNestedAsync(acc, ctx, nodes, key) {
+        const inheritHigh = acc.lastWasHighSurrogate;
+        const nested = await evalNodesAsync(nodes, ctx, inheritHigh);
+        const resolved = await maybeResolveProtocol(nested.text, key, ctx.protocolHandler);
+        if (resolved !== nested.text) {
+            unchargeNested(ctx, inheritHigh, nested.text);
+            appendFresh(acc, ctx, resolved);
+        } else {
+            adoptNested(acc, nested);
+        }
+        return resolved;
+    }
+
+    async function evalNodesAsync(nodes, ctx, trailingHighSurrogate) {
+        const acc = { text: "", lastWasHighSurrogate: trailingHighSurrogate === true };
         for (let i = 0; i < nodes.length; i += 1) {
             const node = nodes[i];
             if (node.kind === "literal") {
-                out += node.text;
+                appendFresh(acc, ctx, node.text);
             } else if (node.kind === "winVar") {
                 const rawVal = await ctx.readVar(node.name);
                 const v = await maybeResolveProtocol(rawVal, node.name, ctx.protocolHandler);
-                if (v !== undefined) out += v;
+                if (v !== undefined) appendFresh(acc, ctx, v);
             } else if (node.kind === "var") {
                 const rawVal = await ctx.readVar(node.name);
                 const val = await maybeResolveProtocol(rawVal, node.name, ctx.protocolHandler);
                 const op = node.op;
                 if (op === "plain") {
-                    if (val !== undefined) out += val;
+                    if (val !== undefined) appendFresh(acc, ctx, val);
                 } else if (op === "defaultIfEmpty") {
                     if (val !== undefined && val !== "") {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        const rawFb = await evalNodesAsync(node.operand, ctx);
-                        out += await maybeResolveProtocol(rawFb, node.name, ctx.protocolHandler);
+                        await appendNestedAsync(acc, ctx, node.operand, node.name);
                     }
                 } else if (op === "defaultIfUnset") {
                     if (val !== undefined) {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        const rawFb = await evalNodesAsync(node.operand, ctx);
-                        out += await maybeResolveProtocol(rawFb, node.name, ctx.protocolHandler);
+                        await appendNestedAsync(acc, ctx, node.operand, node.name);
                     }
                 } else if (op === "assignIfEmpty") {
                     if (val !== undefined && val !== "") {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        const rawFb = await evalNodesAsync(node.operand, ctx);
-                        const resolved = await maybeResolveProtocol(
-                            rawFb,
-                            node.name,
-                            ctx.protocolHandler,
-                        );
+                        const resolved = await appendNestedAsync(acc, ctx, node.operand, node.name);
                         if (ctx.unixAssignment) {
                             await ctx.writeVar(node.name, resolved);
                             ctx.extraEnv[node.name] = resolved;
                         }
-                        out += resolved;
                     }
                 } else if (op === "assignIfUnset") {
                     if (val !== undefined) {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        const rawFb = await evalNodesAsync(node.operand, ctx);
-                        const resolved = await maybeResolveProtocol(
-                            rawFb,
-                            node.name,
-                            ctx.protocolHandler,
-                        );
+                        const resolved = await appendNestedAsync(acc, ctx, node.operand, node.name);
                         if (ctx.unixAssignment) {
                             await ctx.writeVar(node.name, resolved);
                             ctx.extraEnv[node.name] = resolved;
                         }
-                        out += resolved;
                     }
                 } else if (op === "errorIfEmpty") {
                     if (val !== undefined && val !== "") {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        const msg = await evalNodesAsync(node.operand, ctx);
+                        const msg = (await evalNodesAsync(node.operand, ctx, false)).text;
                         const err = new makeError(
                             msg === "" ? `${node.name}: parameter null or not set` : msg,
                         );
@@ -499,9 +628,9 @@ function createVaelEnv(host) {
                     }
                 } else if (op === "errorIfUnset") {
                     if (val !== undefined) {
-                        out += val;
+                        appendFresh(acc, ctx, val);
                     } else {
-                        const msg = await evalNodesAsync(node.operand, ctx);
+                        const msg = (await evalNodesAsync(node.operand, ctx, false)).text;
                         const err = new makeError(
                             msg === "" ? `${node.name}: parameter not set` : msg,
                         );
@@ -510,13 +639,11 @@ function createVaelEnv(host) {
                     }
                 } else if (op === "altIfNonEmpty") {
                     if (val !== undefined && val !== "") {
-                        const rawAlt = await evalNodesAsync(node.operand, ctx);
-                        out += await maybeResolveProtocol(rawAlt, node.name, ctx.protocolHandler);
+                        await appendNestedAsync(acc, ctx, node.operand, node.name);
                     }
                 } else if (op === "altIfSet") {
                     if (val !== undefined) {
-                        const rawAlt = await evalNodesAsync(node.operand, ctx);
-                        out += await maybeResolveProtocol(rawAlt, node.name, ctx.protocolHandler);
+                        await appendNestedAsync(acc, ctx, node.operand, node.name);
                     }
                 }
             } else if (node.kind === "command") {
@@ -530,7 +657,7 @@ function createVaelEnv(host) {
                             if (seg.kind === "literal") {
                                 text += seg.text;
                             } else {
-                                text += await evalNodesAsync(seg.nodes, ctx);
+                                text += (await evalNodesAsync(seg.nodes, ctx, false)).text;
                             }
                         }
                         argv.push(text);
@@ -548,10 +675,10 @@ function createVaelEnv(host) {
                     extraEnv: ctx.extraEnv,
                 });
                 const outcome = jsonParse(await hostExecCommandAsync(payload));
-                out += unwrapValue(outcome);
+                appendFresh(acc, ctx, unwrapValue(outcome));
             }
         }
-        return out;
+        return acc;
     }
 
     function get(key) {
@@ -718,7 +845,10 @@ function createVaelEnv(host) {
             unixAssignment: opts.unixAssignment,
             commands: opts.commands,
             extraEnv,
-        });
+            byteBudget: opts.byteBudget,
+            usedUtf8Bytes: 0,
+            produced: 0,
+        }, false).text;
     }
 
     async function expandAsync(template, options) {
@@ -748,7 +878,7 @@ function createVaelEnv(host) {
             }
             set(name, value);
         };
-        return evalNodesAsync(ast, {
+        return (await evalNodesAsync(ast, {
             __proto__: null,
             readVar,
             writeVar,
@@ -756,7 +886,9 @@ function createVaelEnv(host) {
             commands: opts.commands,
             protocolHandler: opts.protocolHandler,
             extraEnv,
-        });
+            byteBudget: opts.byteBudget,
+            usedUtf8Bytes: 0,
+        }, false)).text;
     }
 
     class EnvDiff {

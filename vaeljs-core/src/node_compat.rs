@@ -7614,7 +7614,19 @@ pub(crate) fn facade_source(specifier: &str) -> Option<&'static str> {
         for &(spec, export_names) in MODULE_SPECS {
             let names: Vec<&str> = export_names.iter().map(|s| s.as_str()).collect();
             let get_expr = format!("_get({})", crate::builtins::js_string(spec));
-            let body = crate::runtime::build_esm_facade(&get_expr, &names, true);
+            let mut body = crate::runtime::build_esm_facade(&get_expr, &names, true);
+            if spec == "node:console" {
+                let console_attach = concat!(
+                    "const _vaelConsole = globalThis.console;\n",
+                    "try {\n",
+                    "  if (_vaelConsole !== null && (typeof _vaelConsole === \"object\" || typeof _vaelConsole === \"function\") && __vael_get_own(_vaelConsole, \"Console\") === undefined) {\n",
+                    "    Object.defineProperty(_vaelConsole, \"Console\", { value: __vael_get_own(m, \"Console\"), enumerable: false, configurable: true, writable: true });\n",
+                    "  }\n",
+                    "} catch {}\n",
+                    "export {\n  _vaelConsole as default,"
+                );
+                body = body.replace("export {\n  m as default,", console_attach);
+            }
             let full =
                 format!("import {{ _get, _getOwn as __vael_get_own }} from \"{NODE_INTERNAL_REGISTRY_SPECIFIER}\";\n{body}");
             out.insert(spec, Box::leak(full.into_boxed_str()) as &'static str);

@@ -1933,7 +1933,7 @@ const TRACE_EXPORTS: ModuleExports = ModuleExports {
 
 const CRON_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:cron",
-    exports: &["cron", "next", "CronError"],
+    exports: &["cron", "next", "activeJobs", "CronError"],
     has_default: false,
 };
 
@@ -2593,6 +2593,7 @@ const STDIO_EXPORTS: ModuleExports = ModuleExports {
         "MAX_BYTES",
         "Readable",
         "Writable",
+        "StdioError",
         "stdin",
         "stdout",
         "stderr",

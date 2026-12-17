@@ -1983,6 +1983,9 @@ pub(crate) struct WorkerPolicy {
     blocked_builtins: Vec<String>,
     /// Native FFI capability inherited by this worker's runtime.
     ffi_allowed: bool,
+    /// Parent runtime stdout/stderr sinks so worker output stays captured.
+    stdout: Option<crate::runtime::StdoutSink>,
+    stderr: Option<crate::runtime::StdoutSink>,
 }
 
 impl WorkerPolicy {
@@ -2008,6 +2011,8 @@ impl WorkerPolicy {
             entry_policy,
             blocked_builtins,
             ffi_allowed: true,
+            stdout: None,
+            stderr: None,
         }
     }
 
@@ -2015,6 +2020,18 @@ impl WorkerPolicy {
     #[must_use]
     pub(crate) fn with_ffi_allowed(mut self, allowed: bool) -> Self {
         self.ffi_allowed = allowed;
+        self
+    }
+
+    /// Sets the inherited parent output sinks.
+    #[must_use]
+    pub(crate) fn with_output_sinks(
+        mut self,
+        stdout: Option<crate::runtime::StdoutSink>,
+        stderr: Option<crate::runtime::StdoutSink>,
+    ) -> Self {
+        self.stdout = stdout;
+        self.stderr = stderr;
         self
     }
 
@@ -2038,6 +2055,8 @@ impl WorkerPolicy {
             entry_policy: self.entry_policy,
             blocked_builtins: self.blocked_builtins.clone(),
             ffi_allowed: self.ffi_allowed,
+            stdout: self.stdout.clone(),
+            stderr: self.stderr.clone(),
         }
     }
 }
@@ -3642,6 +3661,7 @@ fn run_worker_thread(record: &Arc<WorkerRecord>, role: Arc<WorkerRuntimeRole>, e
         .with_blocked_builtins(policy.blocked_builtins.clone())
         .with_worker_role(Arc::clone(&role))
         .with_worker_termination(Arc::clone(&record.terminate))
+        .with_output_sinks(policy.stdout.clone(), policy.stderr.clone())
         .with_allow_ffi(policy.ffi_allowed);
     if let Some(bytes) = policy.max_stack_size {
         options = options.with_max_stack_size(bytes);

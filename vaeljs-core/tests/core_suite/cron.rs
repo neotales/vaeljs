@@ -61,7 +61,7 @@ const registered = Object.keys(registry).sort();
 if (JSON.stringify(exported) !== JSON.stringify(registered)) {
     throw new Error(`export list ${exported} does not match ${registered}`);
 }
-const expected = ["CronError", "cron", "next"];
+const expected = ["CronError", "activeJobs", "cron", "next"];
 if (JSON.stringify(registered) !== JSON.stringify(expected)) {
     throw new Error(`unexpected exports: ${registered}`);
 }
@@ -171,7 +171,7 @@ expectCode("VAEL_CRON_EXPRESSION", () => next("60 * * * *"));
 expectCode("VAEL_CRON_EXPRESSION", () => next("5-1 * * * *"));
 expectCode("VAEL_CRON_EXPRESSION", () => next("0 0 L * *"));
 expectCode("VAEL_CRON_EXPRESSION", () => next("0 0 ? * *"));
-expectCode("VAEL_CRON_LIMIT", () => next("1".repeat(513)));
+expectCode("VAEL_CRON_EXPRESSION_LENGTH", () => next("1".repeat(513)));
 expectCode("VAEL_CRON_NO_OCCURRENCE", () => cron("0 0 31 2 *", () => {}));
 
 const typeError = (callback) => {

@@ -46,23 +46,19 @@ mod repl;
 pub use repl::ReplSession;
 
 const JOB_BUDGET: usize = 100_000;
+/// Larger job budget for the `vael:test` runner, whose per-test observation and
+/// settle machinery uses several microtasks per registered test.
+const TEST_JOB_BUDGET: usize = 1_000_000;
 
-/// Minimal fallback `console` shim used only when `vael-console` is disabled.
-///
-/// With `vael-console` enabled, [`Runtime::build`] installs the shared
-/// `vaeljs-builtins` console formatter (`log`, `debug`, `info`, `warn`, `error`)
-/// onto a mutable `globalThis.console` object. When `vael-console` is opted out
-/// (`--no-default-features`), only basic `log`/`error` remain without pulling in
-/// `vaeljs-builtins`.
+/// Shared console installer source compiled into the fallback build too, so a
+/// build without the optional `vael-console` module still gets the same
+/// bounded, descriptor-only, five-method console formatter.
 #[cfg(not(feature = "vael-console"))]
-const FALLBACK_CONSOLE_SHIM: &str = r#"
-(function (print) {
-    globalThis.console = Object.freeze({
-        log: (...args) => print(`${args.map((value) => String(value)).join(" ")}\n`, false),
-        error: (...args) => print(`${args.map((value) => String(value)).join(" ")}\n`, true),
-    });
-})
-"#;
+const FALLBACK_CONSOLE_INSTALLER: &str = concat!(
+    "(\n",
+    include_str!("../../vaeljs-builtins/src/console.js"),
+    "\n)"
+);
 
 /// Shared writer handle for capturing or redirecting `Runtime` stdout.
 #[derive(Clone)]
@@ -75,10 +71,35 @@ impl StdoutSink {
     ))]
     pub(super) fn write_bytes(&self, bytes: &[u8]) -> io::Result<usize> {
         let mut writer = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        writer.write_all(bytes)?;
+        write_all_retrying(&mut *writer, bytes)?;
         writer.flush()?;
         Ok(bytes.len())
     }
+}
+
+/// Writes every byte, retrying `WouldBlock` and `Interrupted`, and then
+/// flushes. Shared by the console/test printer and the stdio no-sink path so
+/// both have identical write semantics.
+pub(super) fn write_all_retrying(
+    writer: &mut (impl io::Write + ?Sized),
+    bytes: &[u8],
+) -> io::Result<()> {
+    let mut pending = bytes;
+    while !pending.is_empty() {
+        match writer.write(pending) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "the stream accepted no bytes",
+                ));
+            }
+            Ok(written) => pending = &pending[written..],
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for StdoutSink {
@@ -88,18 +109,29 @@ impl std::fmt::Debug for StdoutSink {
 }
 
 /// Writes raw UTF-8 text to the configured stdout sink (or process stdout)
-/// without appending a newline, and flushes.
+/// without appending a newline, and flushes. Write failures are ignored: a
+/// closed pipe or full descriptor must never panic a JS logging call.
 pub(super) fn write_stdout_text(sink: Option<&StdoutSink>, text: &str) {
     use std::io::Write;
 
     if let Some(sink) = sink {
         let mut writer = sink.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        let _ = writer.write_all(text.as_bytes());
+        let _ = write_all_retrying(&mut *writer, text.as_bytes());
         let _ = writer.flush();
     } else {
-        print!("{text}");
-        let _ = std::io::stdout().flush();
+        let mut writer = std::io::stdout().lock();
+        let _ = write_all_retrying(&mut writer, text.as_bytes());
+        let _ = writer.flush();
     }
+}
+
+/// Writes raw UTF-8 text to process stderr, ignoring write failures.
+fn write_stderr_text(text: &str) {
+    use std::io::Write;
+
+    let mut writer = std::io::stderr().lock();
+    let _ = write_all_retrying(&mut writer, text.as_bytes());
+    let _ = writer.flush();
 }
 
 /// Returns whether stdout is an interactive terminal (`false` when redirected
@@ -139,12 +171,16 @@ pub(super) fn is_stderr_tty(sink: Option<&StdoutSink>, force_tty: Option<bool>) 
     sink.is_none() && std::io::stderr().is_terminal()
 }
 
+/// Maximum bytes materialized for one console/test print call.
+const MAX_HOST_PRINT_BYTES: usize = 1024 * 1024;
+
 /// Writes text to stdout or stderr without an added newline and flushes.
 ///
-/// Decodes QuickJS string primitives lossily via `JS_ToCStringLen2` +
-/// `String::from_utf8_lossy` so lone surrogates match V8's `Deno.core.print`
-/// instead of failing UTF-8 conversion. Used by `vael:console`, `vael:test`, and
-/// the `--no-default-features` fallback console.
+/// Decodes QuickJS strings through their UTF-16 code units with
+/// `char::decode_utf16`, so one unpaired surrogate becomes exactly one U+FFFD
+/// matching V8's `Deno.core.print`. Write failures are ignored so a closed pipe
+/// or full descriptor never panics a logging call. Used by `vael:console`,
+/// `vael:test`, and the `--no-default-features` fallback console.
 pub(super) fn host_print(
     ctx: &Ctx<'_>,
     stdout_sink: Option<&StdoutSink>,
@@ -152,15 +188,13 @@ pub(super) fn host_print(
     text: Opt<Value<'_>>,
     is_error: Opt<Value<'_>>,
 ) -> rquickjs::Result<()> {
-    use std::io::Write;
-
     let Some(value) = text.0 else {
         return Ok(());
     };
     if !value.is_string() {
         return Ok(());
     }
-    let Some(text) = string_primitive(ctx, value.as_raw()) else {
+    let Some(text) = string_primitive_bounded(ctx, value.as_raw(), MAX_HOST_PRINT_BYTES) else {
         return Ok(());
     };
     let is_error = is_error
@@ -171,8 +205,7 @@ pub(super) fn host_print(
         if let Some(err_sink) = stderr_sink {
             write_stdout_text(Some(err_sink), &text);
         } else {
-            eprint!("{text}");
-            let _ = std::io::stderr().flush();
+            write_stderr_text(&text);
         }
     } else {
         write_stdout_text(stdout_sink, &text);
@@ -204,18 +237,22 @@ pub(super) fn write_stdout_arg(
 /// Unhandled promise rejections recorded by QuickJS's host rejection tracker.
 #[derive(Default)]
 pub(super) struct RejectionState {
-    /// Rejections not yet marked handled. The promise and reason are rooted, so
-    /// a handled notification cannot be confused with a later promise that
-    /// reuses a freed address.
-    unhandled: Vec<RetainedRejection>,
+    /// Rejections not yet marked handled, keyed by promise identity for O(1)
+    /// insert and removal. The promise and reason are rooted, so a handled
+    /// notification cannot be confused with a later promise that reuses a
+    /// freed address. The map never grows past [`MAX_RETAINED_REJECTIONS`].
+    unhandled: HashMap<usize, RetainedRejection>,
+    /// Set when a rejection arrived after the retained map was full. Extra
+    /// promises are not rooted, and the exact unhandled count is not increased.
+    unhandled_overflow: bool,
+    /// How many rejections were refused because the retained map was full.
+    overflow_events: usize,
 }
 
-/// A rejection whose promise and reason stay alive until it is handled or
-/// reported.
+/// Maximum unhandled rejections whose promise and reason are rooted at once.
+const MAX_RETAINED_REJECTIONS: usize = 512;
+
 struct RetainedRejection {
-    /// The rooted promise's object address. It is stable while the promise is
-    /// retained and is used only as an identity token.
-    key: usize,
     /// Keeps the promise alive and gives it a stable address.
     #[cfg_attr(not(feature = "vael-test"), allow(dead_code))]
     promise: Persistent<Value<'static>>,
@@ -241,23 +278,34 @@ impl RejectionState {
     ) {
         let key = promise_identity(&promise);
         if handled {
-            self.unhandled.retain(|entry| entry.key != key);
-        } else if !self.unhandled.iter().any(|entry| entry.key == key) {
-            self.unhandled.push(RetainedRejection {
+            self.unhandled.remove(&key);
+        } else if self.unhandled.contains_key(&key) {
+        } else if self.unhandled.len() < MAX_RETAINED_REJECTIONS {
+            self.unhandled.insert(
                 key,
-                promise: Persistent::save(ctx, promise),
-                reason: Persistent::save(ctx, reason),
-            });
+                RetainedRejection {
+                    promise: Persistent::save(ctx, promise),
+                    reason: Persistent::save(ctx, reason),
+                },
+            );
+        } else {
+            self.unhandled_overflow = true;
+            self.overflow_events = self.overflow_events.saturating_add(1);
         }
     }
 
-    fn take(&mut self) -> Vec<RetainedRejection> {
-        std::mem::take(&mut self.unhandled)
+    fn take(&mut self) -> (Vec<RetainedRejection>, bool, usize) {
+        let pending = std::mem::take(&mut self.unhandled).into_values().collect();
+        let overflow = std::mem::take(&mut self.unhandled_overflow);
+        let events = std::mem::take(&mut self.overflow_events);
+        (pending, overflow, events)
     }
 
     /// Drops every root while the context is still alive.
     fn clear(&mut self) {
         self.unhandled.clear();
+        self.unhandled_overflow = false;
+        self.overflow_events = 0;
     }
 }
 
@@ -331,20 +379,29 @@ fn own_string_property(
 }
 
 /// Converts a string primitive to Rust without invoking conversion hooks.
+///
+/// Reads UTF-16 code units so lone surrogates become one U+FFFD each, matching
+/// V8 instead of `String::from_utf8_lossy` turning each surrogate byte into a
+/// separate replacement character.
+#[cfg(any(feature = "vael-test", feature = "vael-fmt"))]
 fn string_primitive(ctx: &Ctx<'_>, value: qjs::JSValue) -> Option<String> {
-    let mut len = 0;
+    let mut len: qjs::size_t = 0;
     let raw = ctx.as_raw().as_ptr();
-    let ptr = unsafe { qjs::JS_ToCStringLen2(raw, &mut len, value, false) };
+    let ptr = unsafe { qjs::JS_ToCStringLenUTF16(raw, &mut len, value) };
     if ptr.is_null() {
         clear_pending_exception(ctx);
         return None;
     }
-    // SAFETY: QuickJS returns a NUL-terminated buffer of `len` bytes, valid
-    // until JS_FreeCString. The bytes may contain arbitrary UTF-8 input.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    unsafe { qjs::JS_FreeCString(raw, ptr) };
-    Some(text)
+    let unit_len = usize::try_from(len).ok()?;
+    // SAFETY: QuickJS returns `len` initialized UTF-16 code units valid until
+    // JS_FreeCStringUTF16.
+    let units = unsafe { std::slice::from_raw_parts(ptr, unit_len) };
+    let mut out = String::with_capacity(unit_len.saturating_mul(3));
+    for decoded in std::char::decode_utf16(units.iter().copied()) {
+        out.push(decoded.unwrap_or('\u{FFFD}'));
+    }
+    unsafe { qjs::JS_FreeCStringUTF16(raw, ptr) };
+    Some(out)
 }
 
 /// Converts a string primitive to Rust with an explicit UTF-8 byte cap before
@@ -652,6 +709,9 @@ pub struct TestReport {
     pub skipped: u32,
     /// Unhandled Promise rejections observed while the test module was active.
     pub unhandled: u32,
+    /// 1 when unhandled-rejection tracking overflowed and the exact count is
+    /// unavailable. This is a failure and is not added to [`Self::unhandled`].
+    pub unhandled_overflow: u32,
     /// 1 when the job queue still reported pending work after the bounded
     /// settle rounds, otherwise 0. An unsettled verdict is a failure.
     pub unsettled: u32,
@@ -663,7 +723,11 @@ impl TestReport {
     /// True when no test failed, none is pending, no rejection was unhandled,
     /// and no job-queue work was left unsettled.
     pub fn all_passed(&self) -> bool {
-        self.failed == 0 && self.pending == 0 && self.unhandled == 0 && self.unsettled == 0
+        self.failed == 0
+            && self.pending == 0
+            && self.unhandled == 0
+            && self.unhandled_overflow == 0
+            && self.unsettled == 0
     }
 }
 
@@ -776,6 +840,7 @@ pub struct RuntimeOptions {
     marshal_limits: HostMarshalLimits,
     #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
     tokio_handle: Option<tokio::runtime::Handle>,
+    test_filter: Option<String>,
 }
 
 impl Default for RuntimeOptions {
@@ -861,7 +926,15 @@ impl RuntimeOptions {
             marshal_limits: HostMarshalLimits::default(),
             #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
             tokio_handle: None,
+            test_filter: None,
         }
+    }
+
+    /// Restricts `run_tests` to tests whose name contains `filter`.
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_test_filter(mut self, filter: impl Into<String>) -> Self {
+        self.test_filter = Some(filter.into());
+        self
     }
 
     /// Redirects stdout writes from `console`, `vael:test`, `vael:fmt`,
@@ -891,6 +964,26 @@ impl RuntimeOptions {
         writer: std::sync::Arc<std::sync::Mutex<W>>,
     ) -> Self {
         self.stderr = Some(StdoutSink(writer));
+        self
+    }
+
+    /// Installs already-cloned host output sinks (used to propagate a parent
+    /// runtime's `vael:stdio`/console sinks into a worker runtime).
+    #[cfg_attr(
+        not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_output_sinks(
+        mut self,
+        stdout: Option<StdoutSink>,
+        stderr: Option<StdoutSink>,
+    ) -> Self {
+        if stdout.is_some() {
+            self.stdout = stdout;
+        }
+        if stderr.is_some() {
+            self.stderr = stderr;
+        }
         self
     }
 
@@ -1487,6 +1580,8 @@ pub struct Runtime {
     #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
     repl_interrupt: Arc<AtomicBool>,
     lifecycle: LifecycleState,
+    #[cfg_attr(not(feature = "vael-test"), allow(dead_code))]
+    test_filter: Option<String>,
 }
 
 #[cfg(any(
@@ -1660,6 +1755,7 @@ impl Runtime {
             options.blocked_builtins,
             options.telemetry_provider_lock,
             options.telemetry_sink,
+            options.test_filter,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination,
         )
@@ -1830,6 +1926,7 @@ impl Runtime {
             options.blocked_builtins,
             options.telemetry_provider_lock,
             options.telemetry_sink,
+            options.test_filter,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination,
         )
@@ -1895,6 +1992,7 @@ impl Runtime {
         blocked_builtins: Vec<String>,
         telemetry_provider_lock: bool,
         telemetry_sink: Option<TelemetrySink>,
+        #[cfg_attr(not(feature = "vael-test"), allow(dead_code))] test_filter: Option<String>,
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] worker_termination: Rc<
             std::cell::RefCell<Option<Arc<crate::worker_threads::WorkerWakeSignal>>>,
         >,
@@ -2028,7 +2126,8 @@ impl Runtime {
                         worker_entry_policy,
                         worker_blocked_builtins.clone(),
                     )
-                    .with_ffi_allowed(ffi_allowed),
+                    .with_ffi_allowed(ffi_allowed)
+                    .with_output_sinks(stdout.clone(), stderr.clone()),
                 ),
             )))
         } else {
@@ -2364,17 +2463,48 @@ impl Runtime {
                         })?,
                     )?;
                     host.set("target", console_obj)?;
+                    if let Ok(is_proxy) = crate::vael::console_is_proxy_fn(&ctx) {
+                        host.set("isProxy", is_proxy)?;
+                    }
+                    if let Ok(is_error) = crate::vael::console_is_error_fn(&ctx) {
+                        host.set("isError", is_error)?;
+                    }
+                    if let Ok(parts) = crate::vael::console_regexp_parts_fn(&ctx) {
+                        host.set("getRegExpParts", parts)?;
+                    }
+                    if let Ok(own_keys) = crate::vael::console_own_keys_fn(&ctx) {
+                        host.set("ownKeysBounded", own_keys)?;
+                    }
+                    let call: Function<'_> =
+                        ctx.eval("(function (fn) { return Function.prototype.call.bind(fn); })")?;
+                    let bind_method = |name: &str, path: &str| -> rquickjs::Result<()> {
+                        let method: Function<'_> = ctx.eval(path)?;
+                        let bound: Function<'_> = call.call((method,))?;
+                        host.set(name, bound)
+                    };
+                    bind_method("stringCharCodeAt", "String.prototype.charCodeAt")?;
+                    bind_method("stringSlice", "String.prototype.slice")?;
+                    bind_method("stringIndexOf", "String.prototype.indexOf")?;
+                    bind_method("stringToUpperCase", "String.prototype.toUpperCase")?;
+                    bind_method("arrayJoin", "Array.prototype.join")?;
                     let _: Value<'_> = installer.call((host,))?;
                 }
                 #[cfg(not(feature = "vael-console"))]
                 {
+                    let console_obj = Object::new(ctx.clone())?;
+                    ctx.globals().set("console", console_obj.clone())?;
+                    let installer: Function<'_> = ctx.eval(FALLBACK_CONSOLE_INSTALLER)?;
+                    let host = crate::native::new_null_proto_object(&ctx)?;
                     let print_sink = stdout.clone();
                     let err_sink = stderr.clone();
-                    let print = Function::new(ctx.clone(), move |ctx, text, is_error| {
-                        host_print(&ctx, print_sink.as_ref(), err_sink.as_ref(), text, is_error)
-                    })?;
-                    let installer: Function<'_> = ctx.eval(FALLBACK_CONSOLE_SHIM)?;
-                    let _: Value<'_> = installer.call((print,))?;
+                    host.set(
+                        "print",
+                        Function::new(ctx.clone(), move |ctx, text, is_error| {
+                            host_print(&ctx, print_sink.as_ref(), err_sink.as_ref(), text, is_error)
+                        })?,
+                    )?;
+                    host.set("target", console_obj)?;
+                    let _: Value<'_> = installer.call((host,))?;
                 }
                 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                 let worker_env = match worker_install.as_ref() {
@@ -2634,6 +2764,7 @@ impl Runtime {
             #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
             repl_interrupt,
             lifecycle: LifecycleState::Fresh,
+            test_filter,
         };
         built.install_vael_host_modules(&host_table)?;
         if !blocked_builtins.is_empty() {
@@ -3935,6 +4066,9 @@ impl Runtime {
                 Ok(val_root) => self.finish_test_runner(val_root),
                 Err(error) => Err(match error {
                     Error::Module { message, .. } => Error::TestRunner(message),
+                    Error::NonConvergingJobs { jobs, .. } => Error::TestRunner(format!(
+                        "test runner did not settle after {jobs} queued jobs (budget {TEST_JOB_BUDGET}); a test may be queuing work without settling"
+                    )),
                     other => other,
                 }),
             };
@@ -3969,6 +4103,9 @@ impl Runtime {
                 Ok(val_root) => self.finish_test_runner(val_root),
                 Err(error) => Err(match error {
                     Error::Module { message, .. } => Error::TestRunner(message),
+                    Error::NonConvergingJobs { jobs, .. } => Error::TestRunner(format!(
+                        "test runner did not settle after {jobs} queued jobs (budget {TEST_JOB_BUDGET}); a test may be queuing work without settling"
+                    )),
                     other => other,
                 }),
             };
@@ -3982,10 +4119,20 @@ impl Runtime {
     fn start_test_runner(&self) -> Result<Persistent<Promise<'static>>, Error> {
         const TEST_RUN_SCRIPT: &str =
             r#"Vael.getBuiltInModule("vael:test").run({ throwOnFailure: false, settle: true })"#;
+        let filtered = self
+            .test_filter
+            .as_deref()
+            .map(|filter| {
+                format!(
+                    r#"Vael.getBuiltInModule("vael:test").run({{ throwOnFailure: false, settle: true, filter: {} }})"#,
+                    js_string_literal(filter)
+                )
+            });
+        let script = filtered.as_deref().unwrap_or(TEST_RUN_SCRIPT);
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         self.ctx().with(|ctx| {
-            let value: Value<'_> = ctx.eval(TEST_RUN_SCRIPT).map_err(|error| {
+            let value: Value<'_> = ctx.eval(script).map_err(|error| {
                 Error::TestRunner(caught_message(
                     &ctx,
                     error,
@@ -4203,10 +4350,11 @@ impl Runtime {
 
     /// Turns rejections still unhandled after the drain into one error.
     fn report_unhandled_rejections(&self, module: String) -> Result<(), Error> {
-        let unhandled = self.rejections.borrow_mut().take();
-        if unhandled.is_empty() {
+        let (unhandled, overflow, _events) = self.rejections.borrow_mut().take();
+        if unhandled.is_empty() && !overflow {
             return Ok(());
         }
+        // Overflow is a structured failure, not an extra exact rejection.
         let count = unhandled.len();
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
@@ -4230,6 +4378,14 @@ impl Runtime {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            let mut details = details;
+            if overflow {
+                if !details.is_empty() {
+                    details.push('\n');
+                }
+                details
+                    .push_str("unhandled rejection tracking overflowed; exact count unavailable");
+            }
             // Drop the roots while the context and runtime are alive.
             drop(unhandled);
             details
@@ -4329,6 +4485,28 @@ enum JobStep {
     Threw(String),
 }
 
+/// Quotes `value` as a JavaScript string literal for host-generated scripts.
+#[cfg(feature = "vael-test")]
+fn js_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' || c == '\u{2028}' || c == '\u{2029}' => {
+                out.push_str(&format!("\\u{:04X}", u32::from(c)));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Returns the runtime pointer for operations that need the raw C API.
 fn runtime_ptr(ctx: &Ctx<'_>) -> *mut qjs::JSRuntime {
     // SAFETY: `ctx` is valid for the duration of the call.
@@ -4355,11 +4533,20 @@ pub(super) fn flush_unhandled_rejections<'js>(
         return Ok(());
     };
     let handler = handler.restore(ctx)?;
-    let pending = rejections.borrow_mut().take();
+    let (pending, overflow, _events) = rejections.borrow_mut().take();
     for rejection in pending {
         let promise = rejection.promise.clone().restore(ctx)?;
         let reason = rejection.reason.clone().restore(ctx)?;
-        let _ = handler.call::<_, Value<'js>>((promise, reason));
+        let _ = handler.call::<_, Value<'js>>((promise, reason, 1, false));
+        clear_pending_exception(ctx);
+    }
+    if overflow {
+        let reason = rquickjs::String::from_str(
+            ctx.clone(),
+            "unhandled rejection tracking overflowed; exact count unavailable",
+        )?
+        .into_value();
+        let _ = handler.call::<_, Value<'js>>((Value::new_undefined(ctx.clone()), reason, 0, true));
         clear_pending_exception(ctx);
     }
     Ok(())
@@ -4401,6 +4588,23 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
     let pending = read_u32("pending")?;
     let skipped = read_u32("skipped")?;
     let unhandled = read_u32("unhandled")?;
+    let unhandled_overflow = object
+        .get::<_, Value<'_>>("unhandledOverflow")
+        .ok()
+        .map(|field| {
+            if let Some(int) = field.as_int() {
+                u32::try_from(int).unwrap_or(2)
+            } else if let Some(float) = field.as_float()
+                && float.is_finite()
+                && float >= 0.0
+                && float.fract() == 0.0
+            {
+                float as u32
+            } else {
+                2
+            }
+        })
+        .unwrap_or(0);
     let unsettled = read_u32("unsettled")?;
     if passed
         .checked_add(failed)
@@ -4415,6 +4619,11 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
     if unsettled > 1 {
         return Err(Error::TestRunner(
             "the `unsettled` field must be 0 or 1".to_string(),
+        ));
+    }
+    if unhandled_overflow > 1 {
+        return Err(Error::TestRunner(
+            "the `unhandledOverflow` field must be 0 or 1".to_string(),
         ));
     }
 
@@ -4445,9 +4654,10 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
     let expected_failures = failed
         .checked_add(pending)
         .and_then(|count| count.checked_add(unhandled))
+        .and_then(|count| count.checked_add(unhandled_overflow))
         .and_then(|count| count.checked_add(unsettled))
         .ok_or_else(|| Error::TestRunner("the test failure count overflowed".to_string()))?;
-    if lines.len() as u64 != u64::from(expected_failures) {
+    if lines.len() as u64 > u64::from(expected_failures) {
         return Err(Error::TestRunner(format!(
             "the test report has {} failure line(s) for {} failed, pending, unhandled, or unsettled result(s)",
             lines.len(),
@@ -4462,6 +4672,7 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
         pending,
         skipped,
         unhandled,
+        unhandled_overflow,
         unsettled,
         failures: lines,
     })
@@ -4843,7 +5054,12 @@ fn step_job(
     oom_flag: &AtomicBool,
     #[cfg(feature = "remote")] redactions: Option<&Redactions>,
 ) -> Result<(), Error> {
-    if *jobs >= JOB_BUDGET {
+    let budget = if module == "<vaeljs:test>" {
+        TEST_JOB_BUDGET
+    } else {
+        JOB_BUDGET
+    };
+    if *jobs >= budget {
         return Err(Error::NonConvergingJobs {
             module: module.to_owned(),
             jobs: *jobs,

@@ -89,6 +89,12 @@ pub(crate) enum CompletionKind {
 pub(crate) struct CompletionEvent {
     pub(crate) op_id: OpId,
     pub(crate) kind: CompletionKind,
+    /// Monotonic id assigned when the event is enqueued.
+    ///
+    /// Distinct from `op_id` so several queued events for one stream have
+    /// distinct `c:<event_id>` work identities. Read by the test harness.
+    #[cfg_attr(not(feature = "vael-test"), allow(dead_code))]
+    pub(crate) event_id: u64,
     bytes: usize,
 }
 
@@ -196,9 +202,19 @@ struct CompletionQueueInner {
     termination: Option<Arc<AtomicBool>>,
     next_cancel_hook_id: u64,
     cancel_hooks: HashMap<u64, CancelHook>,
+    next_event_id: u64,
     next_deadline_id: u64,
     deadline_callbacks: HashMap<u64, (Instant, DeadlineCallback)>,
     deadline_heap: BinaryHeap<Reverse<DeadlineCallbackEntry>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CompletionQueueInner {
+    /// Assigns the next non-zero monotonic completion event id.
+    fn alloc_event_id(&mut self) -> u64 {
+        self.next_event_id = self.next_event_id.wrapping_add(1).max(1);
+        self.next_event_id
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -707,9 +723,11 @@ impl CompletionQueue {
             return;
         }
         guard.queued_bytes = guard.queued_bytes.saturating_add(bytes);
+        let event_id = guard.alloc_event_id();
         guard.events.push_back(CompletionEvent {
             op_id,
             kind: CompletionKind::Resolve(converter),
+            event_id,
             bytes,
         });
         drop(guard);
@@ -755,9 +773,11 @@ impl CompletionQueue {
             return false;
         }
         guard.queued_bytes = guard.queued_bytes.saturating_add(bytes);
+        let event_id = guard.alloc_event_id();
         guard.events.push_back(CompletionEvent {
             op_id,
             kind: CompletionKind::Resolve(converter),
+            event_id,
             bytes,
         });
         drop(guard);
@@ -777,9 +797,11 @@ impl CompletionQueue {
             drop(handler);
             return false;
         }
+        let event_id = guard.alloc_event_id();
         guard.events.push_back(CompletionEvent {
             op_id,
             kind: CompletionKind::Stream(handler),
+            event_id,
             bytes: 0,
         });
         drop(guard);
@@ -804,6 +826,13 @@ impl CompletionQueue {
     pub(crate) fn is_empty(&self) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.events.is_empty()
+    }
+
+    /// Monotonic ids of currently queued completion events, in queue order.
+    #[cfg(feature = "vael-test")]
+    pub(crate) fn queued_event_ids(&self) -> Vec<u64> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.events.iter().map(|event| event.event_id).collect()
     }
 
     /// Parks the JS thread until at least one completion event arrives,
@@ -1476,6 +1505,37 @@ impl HostReactor {
         for (_, handle) in self.in_flight_cancels.drain() {
             handle.trigger();
         }
+    }
+
+    /// Identities of ref'd timers, immediates, in-flight ops, and queued completions.
+    ///
+    /// Timer ids are `t:<id>` from [`crate::timers::TimerQueue`]. Reactor handles
+    /// are `o:<id>` (pending promises and stream-only ops) or `c:<id>` (queued
+    /// completions). Replacing one handle with another changes the set even
+    /// when the net count does not.
+    #[cfg(all(feature = "vael-test", not(target_arch = "wasm32")))]
+    pub(crate) fn active_refed_work_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for (op_id, pending) in &self.pending_promises {
+            if !pending.unref {
+                ids.push(format!("o:{op_id}"));
+            }
+        }
+        for (op_id, stream) in &self.streams {
+            if !stream.unref && !stream.has_pending_promise {
+                ids.push(format!("o:{op_id}"));
+            }
+        }
+        for event_id in self.completions.queued_event_ids() {
+            ids.push(format!("c:{event_id}"));
+        }
+        #[cfg(feature = "timers")]
+        {
+            for id in self.timers.refed_ids() {
+                ids.push(format!("t:{id}"));
+            }
+        }
+        ids
     }
 
     /// Returns `true` if any refed timer, immediate, or in-flight async

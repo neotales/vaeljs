@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use deno_core::error::CoreError;
 use deno_core::{FromV8, OpDecl, OpState, ToV8, op2, v8};
-use deno_error::{JsErrorClass, PropertyValue};
+use deno_error::{JsErrorBox, JsErrorClass, PropertyValue};
 use vaeljs_module_policy::host::{
     HostAsyncFn, HostBigInt, HostCallContext, HostError, HostMarshalLimits, HostModule, HostSyncFn,
     HostValue, JsFunctionHandle,
@@ -109,7 +109,7 @@ impl HostIoSinks {
 }
 
 /// Writes all `bytes` and flushes, retrying `WouldBlock` and `Interrupted`.
-fn write_all_retrying(mut writer: impl io::Write, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_all_retrying(mut writer: impl io::Write, bytes: &[u8]) -> io::Result<()> {
     let mut pending = bytes;
     while !pending.is_empty() {
         match writer.write(pending) {
@@ -128,15 +128,80 @@ fn write_all_retrying(mut writer: impl io::Write, bytes: &[u8]) -> io::Result<()
     writer.flush()
 }
 
+/// Error thrown when a console write fails for a reason other than a closed
+/// pipe or unavailable descriptor. The message never includes host paths or
+/// the logged bytes.
+#[derive(Debug)]
+struct ConsoleWriteError {
+    is_err: bool,
+}
+
+impl fmt::Display for ConsoleWriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.is_err {
+            "cannot write to standard error"
+        } else {
+            "cannot write to standard output"
+        })
+    }
+}
+
+impl std::error::Error for ConsoleWriteError {}
+
+impl JsErrorClass for ConsoleWriteError {
+    fn get_class(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Error")
+    }
+
+    fn get_message(&self) -> Cow<'static, str> {
+        Cow::Owned(self.to_string())
+    }
+
+    fn get_additional_properties(
+        &self,
+    ) -> Box<dyn Iterator<Item = (Cow<'static, str>, PropertyValue)>> {
+        Box::new(std::iter::once((
+            Cow::Borrowed("code"),
+            PropertyValue::String(Cow::Borrowed("VAEL_CONSOLE_WRITE")),
+        )))
+    }
+
+    fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+}
+
+/// Returns whether a console output error is an ordinary closed-pipe/full-fd
+/// condition that must not turn logging into a thrown exception. Node's console
+/// ignores these as well.
+fn console_write_is_benign(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected | io::ErrorKind::ConnectionReset
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(9 | 28 | 32)) {
+        // EBADF, ENOSPC, EPIPE
+        return true;
+    }
+    false
+}
+
 /// Replaces `deno_core`'s built-in `op_print` via `middleware_fn` so
 /// `Deno.core.print`, `vael:console`, and `vael:test` respect `HostIoSinks`.
+///
+/// Closed-pipe/full-descriptor failures are ignored like Node's console; any
+/// other write failure throws a real `Error` with `code = "VAEL_CONSOLE_WRITE"`
+/// instead of a bare undefined value.
 #[op2(fast)]
 fn op_vael_host_print(
     state: &mut OpState,
     #[string] msg: &str,
     is_err: bool,
-) -> Result<(), io::Error> {
-    if let Some(sinks) = state.try_borrow::<HostIoSinks>() {
+) -> Result<(), JsErrorBox> {
+    let result = if let Some(sinks) = state.try_borrow::<HostIoSinks>() {
         if is_err {
             sinks.write_stderr(msg.as_bytes())
         } else {
@@ -146,6 +211,11 @@ fn op_vael_host_print(
         write_all_retrying(io::stderr().lock(), msg.as_bytes())
     } else {
         write_all_retrying(io::stdout().lock(), msg.as_bytes())
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if console_write_is_benign(&error) => Ok(()),
+        Err(_) => Err(JsErrorBox::from_err(ConsoleWriteError { is_err })),
     }
 }
 

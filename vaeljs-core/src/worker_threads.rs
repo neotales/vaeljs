@@ -269,6 +269,10 @@ struct WorkerRuntimeRole {
     /// Native FFI policy inherited from the spawning runtime. Workers must
     /// never widen it back to the default-allow value.
     ffi_allowed: bool,
+    /// Parent runtime stdout/stderr sinks so worker console/stdio output stays
+    /// inside embedder capture.
+    stdout: Option<crate::host_bridge::OutputSink>,
+    stderr: Option<crate::host_bridge::OutputSink>,
 }
 
 /// One worker's lifecycle/message event queue.
@@ -645,6 +649,8 @@ pub fn spawn_worker(
         Vec::new(),
         crate::node_compat::WebFetchTreeBudget::new(crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES),
         true,
+        None,
+        None,
     )
 }
 
@@ -676,6 +682,8 @@ pub fn spawn_worker_with_policy(
         Vec::new(),
         crate::node_compat::WebFetchTreeBudget::new(crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES),
         true,
+        None,
+        None,
     )
 }
 
@@ -690,6 +698,8 @@ fn spawn_worker_inner(
     blocked_builtins: Vec<String>,
     web_fetch_tree_budget: Arc<crate::node_compat::WebFetchTreeBudget>,
     ffi_allowed: bool,
+    stdout: Option<crate::host_bridge::OutputSink>,
+    stderr: Option<crate::host_bridge::OutputSink>,
 ) -> Result<V8Worker, WorkerSpawnError> {
     if options.depth == 0 || options.depth > MAX_WORKER_DEPTH {
         return Err(WorkerSpawnError::DepthExceeded);
@@ -731,6 +741,8 @@ fn spawn_worker_inner(
                 entry_policy,
                 blocked_builtins,
                 ffi_allowed,
+                stdout,
+                stderr,
             });
             run_worker_thread(role, options);
         }
@@ -905,6 +917,7 @@ fn run_worker_inner(role: &WorkerRuntimeRole, options: &V8WorkerSpawn) -> Result
     if let Some(limit) = role.memory_limit {
         runtime_options = runtime_options.with_memory_limit(limit);
     }
+    runtime_options = runtime_options.with_output_sinks(role.stdout.clone(), role.stderr.clone());
     runtime_options = runtime_options.with_worker_termination(role.shared.termination.clone());
     let mut runtime = Runtime::with_options(runtime_options).map_err(RunFailure::from)?;
     *role
@@ -1606,6 +1619,10 @@ fn op_vael_worker_spawn<'s, 'i>(
         return bridge_clone_error(scope, err);
     }
 
+    let (parent_stdout, parent_stderr) = state
+        .try_borrow::<crate::host_bridge::HostIoSinks>()
+        .map(|sinks| (sinks.stdout.clone(), sinks.stderr.clone()))
+        .unwrap_or((None, None));
     let (
         budget,
         group,
@@ -1702,6 +1719,8 @@ fn op_vael_worker_spawn<'s, 'i>(
         blocked_builtins,
         web_fetch_tree_budget,
         ffi_allowed,
+        parent_stdout,
+        parent_stderr,
     ) {
         Ok(mut worker) => {
             let thread_id = worker.thread_id();

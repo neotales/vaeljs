@@ -2,14 +2,12 @@
 //! The adapter validates typed-array views natively before copying or reading.
 //! See the module declarations for the public stream and error contracts.
 
-use std::io::Write;
-
 use deno_core::OpState;
 use deno_core::op2;
 use deno_core::v8;
 use vaeljs_builtins::stdio::{MAX_BYTES, ReadError, Stdin};
 
-use crate::host_bridge::HostIoSinks;
+use crate::host_bridge::{HostIoSinks, write_all_retrying};
 
 /// The stream selector passed by the JavaScript wrapper for standard output.
 const STDOUT: usize = 1;
@@ -105,7 +103,9 @@ impl Stream {
         }
     }
 
-    /// Writes every byte and flushes without exposing host error text.
+    /// Writes every byte and flushes without exposing host error text. A
+    /// closed pipe or disconnected reader is treated as benign, matching the
+    /// CLI's own broken-pipe convention and Node's console.
     fn write_with_sinks(
         self,
         sinks: Option<&HostIoSinks>,
@@ -114,19 +114,24 @@ impl Stream {
         let result = match (self, sinks) {
             (Self::Stdout, Some(sinks)) if sinks.stdout.is_some() => sinks.write_stdout(bytes),
             (Self::Stderr, Some(sinks)) if sinks.stderr.is_some() => sinks.write_stderr(bytes),
-            (Self::Stdout, _) => write_all(std::io::stdout().lock(), bytes),
-            (Self::Stderr, _) => write_all(std::io::stderr().lock(), bytes),
+            (Self::Stdout, _) => write_all_retrying(std::io::stdout().lock(), bytes),
+            (Self::Stderr, _) => write_all_retrying(std::io::stderr().lock(), bytes),
         };
-        result.map_err(|_| StdioError::new(ErrorCode::Write))?;
-        Ok(bytes.len())
+        match result {
+            Ok(()) => Ok(bytes.len()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                Ok(bytes.len())
+            }
+            Err(_) => Err(StdioError::new(ErrorCode::Write)),
+        }
     }
-}
-
-/// Writes `bytes` completely and flushes the writer.
-///
-fn write_all(mut writer: impl Write, bytes: &[u8]) -> std::io::Result<()> {
-    writer.write_all(bytes)?;
-    writer.flush()
 }
 
 /// A validated `Uint8Array` and its byte length.
@@ -482,6 +487,28 @@ fn op_vael_stdio_write<'s, 'i>(
     number_outcome(scope, result)
 }
 
+/// Writes an attached `Uint8Array` directly without first copying it into a
+/// Rust `Vec`. The JavaScript wrapper validates the view and length through
+/// `op_vael_stdio_view_length` immediately before calling this op, and no
+/// JavaScript runs in between, so the borrowed bytes stay valid for the write.
+#[op2]
+fn op_vael_stdio_write_bytes<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    stream: v8::Local<'s, v8::Value>,
+    #[buffer] bytes: &[u8],
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let stream = Stream::from_value(scope, stream)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(StdioError::new(ErrorCode::Limit));
+        }
+        let sinks = state.try_borrow::<HostIoSinks>();
+        stream.write_with_sinks(sinks, bytes)
+    })();
+    number_outcome(scope, result)
+}
+
 /// Validates the full view before checking for or consuming host input.
 #[op2]
 fn op_vael_stdio_read<'s, 'i>(
@@ -523,6 +550,7 @@ deno_core::extension!(
         op_vael_stdio_view_length,
         op_vael_stdio_slice,
         op_vael_stdio_write,
+        op_vael_stdio_write_bytes,
         op_vael_stdio_read
     ],
     docs = "Synchronous byte-copy, range-copy, and process-standard-stream ops behind `Vael.getBuiltInModule(\"vael:stdio\")`."
@@ -531,7 +559,7 @@ deno_core::extension!(
 #[cfg(test)]
 mod tests {
     use super::MAX_BYTES;
-    use super::write_all;
+    use crate::host_bridge::write_all_retrying;
 
     /// A writer that accepts nothing must fail instead of spinning forever.
     #[test]
@@ -546,7 +574,7 @@ mod tests {
             }
         }
 
-        let error = write_all(Refusing, b"bytes").expect_err("zero must fail");
+        let error = write_all_retrying(Refusing, b"bytes").expect_err("zero must fail");
         assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
     }
 

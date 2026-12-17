@@ -11,6 +11,7 @@ pub const EXPORTS: &[&str] = &[
     "MAX_BYTES",
     "Readable",
     "Writable",
+    "StdioError",
     "stdin",
     "stdout",
     "stderr",
@@ -20,10 +21,13 @@ pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Factory expression accepting private host functions and the byte limit.
 pub const FACTORY_SOURCE: &str = concat!("(\n", include_str!("stdio.js"), "\n)");
 
-/// An explicit runtime input capability. Cloning shares the reader, not a JS
-/// wrapper's closed state.
+/// An explicit runtime input capability. Cloning shares the reader and the
+/// reusable read scratch buffer, not a JS wrapper's closed state.
 #[derive(Clone)]
-pub struct Stdin(Arc<Mutex<dyn Read + Send>>);
+pub struct Stdin {
+    reader: Arc<Mutex<dyn Read + Send>>,
+    scratch: Arc<Mutex<Vec<u8>>>,
+}
 
 impl fmt::Debug for Stdin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -45,11 +49,18 @@ pub enum ReadError {
 impl Stdin {
     /// Wraps a host reader without reading it.
     pub fn new<R: Read + Send + 'static>(reader: Arc<Mutex<R>>) -> Self {
-        Self(reader)
+        Self {
+            reader,
+            scratch: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     /// Performs one bounded read, retrying only interrupted calls. No engine
     /// code runs under the lock; only the initialized prefix is returned.
+    ///
+    /// The scratch buffer is reused across calls, so repeated 1-byte records or
+    /// EOF probes into a large target do not re-zero-fill the full target on
+    /// every call.
     pub fn read(&self, length: usize) -> Result<Vec<u8>, ReadError> {
         if length == 0 {
             return Err(ReadError::Empty);
@@ -57,18 +68,18 @@ impl Stdin {
         if length > MAX_BYTES {
             return Err(ReadError::Limit);
         }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| ReadError::Limit)?;
-        bytes.resize(length, 0);
-        let mut reader = self.0.lock().map_err(|_| ReadError::Read)?;
+        let mut scratch = self.scratch.lock().map_err(|_| ReadError::Read)?;
+        if scratch.len() < length {
+            let extra = length - scratch.len();
+            scratch
+                .try_reserve_exact(extra)
+                .map_err(|_| ReadError::Limit)?;
+            scratch.resize(length, 0);
+        }
+        let mut reader = self.reader.lock().map_err(|_| ReadError::Read)?;
         loop {
-            match reader.read(&mut bytes) {
-                Ok(count) if count <= length => {
-                    bytes.truncate(count);
-                    return Ok(bytes);
-                }
+            match reader.read(&mut scratch[..length]) {
+                Ok(count) if count <= length => return Ok(scratch[..count].to_vec()),
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 _ => return Err(ReadError::Read),
             }

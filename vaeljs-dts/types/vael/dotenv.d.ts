@@ -104,11 +104,48 @@ declare module "vael:dotenv" {
 
     /**
      * Expand interpolated values before loading (default: `true`), or pass
-     * explicit `ExpandOptions`.
+     * explicit `ExpandOptions`. When `expand.commands` is enabled from
+     * `load()`, an explicit `allowed` array is required; bare `commands: true`
+     * is rejected with `VAEL_DOTENV_COMMANDS_REQUIRE_ALLOWLIST`.
      *
      * @since 0.0.0-alpha.8
      */
     expand?: boolean | import("vael:env").ExpandOptions;
+
+    /**
+     * Optional allowlist of keys to load. When set, keys outside the list are
+     * refused. A key listed here also overrides the default loader-sensitive
+     * denylist.
+     *
+     * @since 0.0.0-alpha.8
+     */
+    allow?: readonly string[];
+
+    /**
+     * Keys to refuse even when they appear in `allow`. Loader-sensitive names
+     * such as `LD_PRELOAD`, `PATH`, `NODE_OPTIONS`, `BASH_ENV`, and `LD_*`/
+     * `DYLD_*`/`BASH_FUNC_*` prefixes are refused by default unless explicitly
+     * allowed. Refused keys throw `VAEL_DOTENV_KEY_REFUSED` before any write.
+     *
+     * @since 0.0.0-alpha.8
+     */
+    deny?: readonly string[];
+
+    /**
+     * Throw `VAEL_DOTENV_SYNTAX` when the source contains any invalid line
+     * (default: `false`, malformed lines are ignored).
+     *
+     * @since 0.0.0-alpha.8
+     */
+    strict?: boolean;
+
+    /**
+     * Optional callback invoked once for every malformed line with its
+     * diagnostic and source span before loading continues.
+     *
+     * @since 0.0.0-alpha.8
+     */
+    onInvalid?: (invalid: DotenvInvalid) => void;
   }
 
   /**
@@ -140,12 +177,16 @@ declare module "vael:dotenv" {
     /** Original source string this `DotenvDocument` was parsed from. @since 0.0.0-alpha.8 */
     readonly source: string;
 
+    /** Whether `close()` has been called. @since 0.0.0-alpha.8 */
+    readonly closed: boolean;
+
     /**
-     * Return the node at zero-based `index`, or `undefined` when out of bounds.
+     * Return the node at zero-based `index`, or `undefined` when out of bounds
+     * (including negative indices).
      *
-     * @param index Zero-based node index.
-     * @returns Node at `index` or `undefined`.
-     * @throws {TypeError} when `index` is not a non-negative integer.
+     * @param index Zero-based node index (an integer).
+     * @returns Node at `index` or `undefined` (including for negative indices).
+     * @throws {TypeError} when `index` is not an integer.
      * @example
      * ```ts
      * import { parseDocument } from "vael:dotenv";
@@ -424,9 +465,11 @@ declare module "vael:dotenv" {
     toObject(): Record<string, string>;
 
     /**
-     * Render this `DotenvDocument` back into dotenv text preserving comments and quotes.
+     * Render this `DotenvDocument` back into dotenv text preserving comments and
+     * quotes. Line endings are normalized to LF (`\n`); `source` still returns
+     * the original text including any CRLF.
      *
-     * @returns Serialized dotenv string.
+     * @returns Serialized dotenv string with LF line endings.
      * @example
      * ```ts
      * import { parseDocument } from "vael:dotenv";
@@ -439,9 +482,10 @@ declare module "vael:dotenv" {
     toString(): string;
 
     /**
-     * Render this `DotenvDocument` with `export ` prefixed on every assignment line.
+     * Render this `DotenvDocument` with `export ` prefixed on every assignment
+     * line. Line endings are normalized to LF (`\n`).
      *
-     * @returns Serialized dotenv string with `export` prefixes.
+     * @returns Serialized dotenv string with `export` prefixes and LF line endings.
      * @example
      * ```ts
      * import { parseDocument } from "vael:dotenv";
@@ -452,15 +496,50 @@ declare module "vael:dotenv" {
      * @since 0.0.0-alpha.8
      */
     toExports(): string;
+
+    /**
+     * Release this handle's native state deterministically. Idempotent. Subsequent
+     * operations throw `TypeError` because the object is closed.
+     *
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("A=1\n");
+     * doc.close();
+     * console.log(doc.closed); // true
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    close(): void;
+
+    /**
+     * Alias for `close()` with `using` / `Symbol.dispose`.
+     *
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("A=1\n");
+     * doc[Symbol.dispose]();
+     * console.log(doc.closed); // true
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    [Symbol.dispose](): void;
   }
 
   /**
    * Parse dotenv `content` into a plain key-value record without interpolation
-   * or I/O.
+   * or I/O. A leading UTF-8 BOM is ignored, and an unquoted `#` starts an
+   * inline comment only at the start of a value or after whitespace (`p#ss` and
+   * `http://x/#f` stay literal). Malformed lines are skipped; use
+   * `parseDocument().firstInvalid()` to inspect them.
    *
-   * @param content Raw dotenv text.
+   * @param content Raw dotenv text (at most 16 MiB).
    * @returns Parsed key-value record.
    * @throws {TypeError} when `content` is not a string.
+   * @throws {RangeError} when `content` exceeds the maximum size.
    * @example
    * ```ts
    * import { parse } from "vael:dotenv";
@@ -474,10 +553,10 @@ declare module "vael:dotenv" {
   /**
    * Parse dotenv `content` into a source-preserving `DotenvDocument`.
    *
-   * @param content Raw dotenv text.
+   * @param content Raw dotenv text (at most 16 MiB).
    * @returns Parsed `DotenvDocument`.
    * @throws {TypeError} when `content` is not a string.
-   * @throws {RangeError} if the per-runtime `DotenvDocument` handle limit is exceeded.
+   * @throws {RangeError} when `content` is too large or the per-runtime handle/byte budget is exceeded.
    * @example
    * ```ts
    * import { parseDocument } from "vael:dotenv";
@@ -492,9 +571,13 @@ declare module "vael:dotenv" {
   /**
    * Serialize a key-value record or `DotenvDocument` into dotenv text.
    *
+   * Keys must be valid environment variable names; invalid keys (including
+   * newline-injection attempts) throw `TypeError` instead of being emitted.
+   * Only plain objects (`Object.prototype` or null prototype) are accepted.
+   *
    * @param data Key-value record (skipping `undefined` values) or `DotenvDocument`.
    * @returns Serialized dotenv text.
-   * @throws {TypeError} when `data` is neither a plain object of string/`undefined` values nor a `DotenvDocument`.
+   * @throws {TypeError} when `data` is not a plain object of string/`undefined` values or a `DotenvDocument`, or a key is invalid.
    * @example
    * ```ts
    * import { stringify } from "vael:dotenv";
@@ -525,13 +608,15 @@ declare module "vael:dotenv" {
   /**
    * Expand interpolated variables in `data` against `data` and `vael:env`
    * without mutating the host environment unless `:=` / `=` explicitly stores.
+   * References resolve transitively independent of key order, with cycle and
+   * depth guards and bounded output.
    *
    * @param data Input key-value record.
    * @param options Optional expansion options.
    * @returns New expanded key-value record.
-   * @throws {TypeError} on invalid `data` or `options`, or combining `commands.allowed` with `commands.shell: true`.
+   * @throws {TypeError} on invalid `data` or `options`, invalid keys, or combining `commands.allowed` with `commands.shell: true`.
    * @throws {RangeError} when `commands.timeout` or `commands.maxSize` is out of range.
-   * @throws {Error} (`"VAEL_ENV_SYNTAX"`, `"VAEL_ENV_REQUIRED"`, `"VAEL_ENV_UNPERMITTED_COMMAND"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_UNSUPPORTED_PLATFORM"`) on expansion failure or disabled `vael:env`.
+   * @throws {Error} (`"VAEL_DOTENV_EXPAND_CYCLE"`, `"VAEL_DOTENV_EXPAND_DEPTH"`, `"VAEL_DOTENV_LIMIT"`, `"VAEL_ENV_SYNTAX"`, `"VAEL_ENV_REQUIRED"`, `"VAEL_ENV_UNPERMITTED_COMMAND"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_UNSUPPORTED_PLATFORM"`) on expansion failure or disabled `vael:env`.
    * @example
    * ```ts
    * import { expand } from "vael:dotenv";
@@ -548,14 +633,21 @@ declare module "vael:dotenv" {
 
   /**
    * Parse (if string), expand (unless `expand: false`), and load variables into
-   * `vael:env`, respecting `override` (default `false`).
+   * `vael:env`, respecting `override` (default `false`). Single- and backtick-
+   * quoted values stay literal; unquoted and double-quoted values expand.
+   * Validation and key filtering happen before any environment write so a
+   * refused key, invalid key, NUL value, or malformed strict line leaves the
+   * environment unchanged.
+   *
+   * The returned record is the parsed/expanded input, not necessarily the exact
+   * subset written (with `override: false`, existing keys are skipped).
    *
    * @param source Raw dotenv text, plain record, or `DotenvDocument`.
    * @param options Optional load and expansion options.
-   * @returns Loaded (and expanded) key-value record.
-   * @throws {TypeError} on invalid `source` or `options`.
+   * @returns Parsed and expanded key-value record.
+   * @throws {TypeError} on invalid `source`, `options`, or option types.
    * @throws {RangeError} when `commands.timeout` or `commands.maxSize` is out of range.
-   * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`, `"VAEL_ENV_SYNTAX"`, `"VAEL_ENV_REQUIRED"`, `"VAEL_ENV_UNPERMITTED_COMMAND"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_UNSUPPORTED_PLATFORM"`) on expansion/set failure or disabled `vael:env`.
+   * @throws {Error} (`"VAEL_DOTENV_KEY_REFUSED"`, `"VAEL_DOTENV_COMMANDS_REQUIRE_ALLOWLIST"`, `"VAEL_DOTENV_SYNTAX"`, `"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`, `"VAEL_ENV_SYNTAX"`, `"VAEL_ENV_REQUIRED"`, `"VAEL_ENV_UNPERMITTED_COMMAND"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_UNSUPPORTED_PLATFORM"`) on refusal, expansion, or set failure, or disabled `vael:env`.
    * @example
    * ```ts
    * import { load } from "vael:dotenv";
