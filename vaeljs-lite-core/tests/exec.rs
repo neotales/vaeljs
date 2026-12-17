@@ -35,6 +35,83 @@ if (imported) {
     );
 }
 
+#[cfg(all(feature = "vael-exec", unix))]
+#[test]
+fn dropping_js_output_releases_process_output_budget() {
+    use vaeljs_std::exec::output_budget_in_use;
+
+    let before = output_budget_in_use();
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .load_source(
+            "hold-budget.js",
+            r#"
+import { execSync } from "vael:exec";
+globalThis.held = execSync("/bin/sh", ["-c", "printf hello"]);
+if (globalThis.held.stdout.byteLength !== 5) {
+    throw new Error("expected 5 captured stdout bytes");
+}
+"#,
+        )
+        .expect("hold captured output");
+    let during = output_budget_in_use();
+    assert!(
+        during >= before + 5,
+        "JS output must retain the process output budget: before={before} during={during}"
+    );
+    runtime
+        .load_source("drop-budget.js", "globalThis.held = undefined;")
+        .expect("drop captured output");
+    let released = output_budget_in_use();
+    assert!(
+        released + 5 <= during,
+        "dropping JS output must restore the budget: during={during} released={released}"
+    );
+}
+
+#[cfg(all(feature = "vael-exec", unix))]
+#[test]
+fn output_stdout_buffer_keeps_budget_after_output_dropped() {
+    use vaeljs_std::exec::output_budget_in_use;
+
+    let before = output_budget_in_use();
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .load_source(
+            "hold-buffer.js",
+            r#"
+import { execSync } from "vael:exec";
+globalThis.output = execSync("/bin/sh", ["-c", "printf hello"]);
+globalThis.buf = globalThis.output.stdout.buffer;
+if (!(globalThis.buf instanceof ArrayBuffer) || globalThis.buf.byteLength !== 5) {
+    throw new Error("stdout.buffer must be the captured ArrayBuffer");
+}
+"#,
+        )
+        .expect("hold output and buffer");
+    let during = output_budget_in_use();
+    assert!(
+        during >= before + 5,
+        "captured buffer must charge the output budget: before={before} during={during}"
+    );
+    runtime
+        .load_source("drop-output.js", "globalThis.output = undefined;")
+        .expect("drop output");
+    let held = output_budget_in_use();
+    assert!(
+        held >= before + 5,
+        "stdout.buffer must keep the budget after output is dropped: during={during} held={held}"
+    );
+    runtime
+        .load_source("drop-buffer.js", "globalThis.buf = undefined;")
+        .expect("drop buffer");
+    let released = output_budget_in_use();
+    assert!(
+        released + 5 <= held,
+        "dropping the extracted buffer must release the budget: held={held} released={released}"
+    );
+}
+
 #[cfg(feature = "vael-exec")]
 mod enabled {
     use std::fs::{self, File};
@@ -194,12 +271,14 @@ if (meta.text().trim() !== "hello; echo INJECTED && $(uname) | cat") {{
 if (!(meta.stdout instanceof Uint8Array) || !(meta.stderr instanceof Uint8Array)) {{
     throw new Error("stdout/stderr must be Uint8Array");
 }}
-// Defensive copy check on stdout
-const copy = meta.stdout;
-copy[0] = 0;
-if (meta.stdout[0] === 0) {{
-    throw new Error("mutating Output.stdout mutated internal state");
-}}
+// Cached view: repeated reads share one copy instead of re-copying.
+const first = meta.stdout;
+const second = meta.stdout;
+if (first !== second) throw new Error("stdout should be cached on first access");
+const saved = first[0];
+first[0] = 0;
+if (second[0] !== 0) throw new Error("cached stdout view should be stable");
+first[0] = saved;
 
 // 2. Fluent builder returning this + cwd + env + envs + envRemove + envClear + stdin
 const c = cmd("sh");
@@ -211,7 +290,7 @@ if (
     c.env("PATH", "/usr/bin:/bin") !== c ||
     c.envs({{ VAEL_A: "alpha", VAEL_B: "dropme" }}) !== c ||
     c.envRemove("VAEL_B") !== c ||
-    c.stdin("stdin-data\n") !== c ||
+    c.stdin({{ data: "stdin-data" }}) !== c ||
     c.stdout("piped") !== c ||
     c.stderr("piped") !== c ||
     c.timeout(5000) !== c ||

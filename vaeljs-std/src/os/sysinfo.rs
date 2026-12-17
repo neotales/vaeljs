@@ -1119,6 +1119,7 @@ mod platform {
         ComputerNameDnsHostname, GetComputerNameExW, GetSystemInfo, GetTickCount64,
         GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
     };
+    use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
 
     use super::{
         CpuInfo, DiskUsage, IpFamily, MAX_CPU_COUNT, MAX_NET_INTERFACES, MAX_UNICAST_PER_ADAPTER,
@@ -1279,7 +1280,13 @@ mod platform {
         let mut sys_info = SYSTEM_INFO::default();
         // SAFETY: `sys_info` is a valid `SYSTEM_INFO`.
         unsafe { GetSystemInfo(&raw mut sys_info) };
-        let count = (sys_info.dwNumberOfProcessors as usize).clamp(1, MAX_CPU_COUNT);
+        // `GetSystemInfo.dwNumberOfProcessors` is the current processor group
+        // (at most 64). `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)` counts
+        // every logical CPU.
+        // SAFETY: `ALL_PROCESSOR_GROUPS` is the documented group sentinel.
+        let active = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
+        let fallback = sys_info.dwNumberOfProcessors as usize;
+        let count = if active == 0 { fallback } else { active }.clamp(1, MAX_CPU_COUNT);
         let (fallback_model, fallback_mhz) = read_cpu_reg(0);
         let mut out = Vec::with_capacity(count);
         for i in 0..count {

@@ -383,7 +383,7 @@ fn op_vael_env_has<'s, 'i>(
         let key = read_strict_string(scope, key, "key must be a string")?;
         let found = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
             Some(store) => store.vael_has(&key),
-            None => process::has(&key),
+            None => process::get(&key).is_some(),
         };
         Ok(v8::Boolean::new(scope, found).into())
     })();
@@ -418,7 +418,8 @@ fn op_vael_env_to_object<'s, 'i>(
             Some(store) => store.vael_to_object(),
             None => process::to_object().into_iter().collect(),
         };
-        let obj = v8::Object::new(scope);
+        let prototype = v8::null(scope);
+        let obj = v8::Object::with_prototype_and_properties(scope, prototype.into(), &[], &[]);
         for (k, v) in &vars {
             let Some(k_v8) = v8::String::new(scope, k) else {
                 return Err(EnvBindingError::Range("key exceeds V8 maximum length"));
@@ -560,7 +561,7 @@ fn op_vael_env_set_path<'s, 'i>(
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
-        store.vael_with_memory_mut(|m| m.set_path(&value))?;
+        store.vael_update_path(|m| m.set_path(&value))?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -632,7 +633,7 @@ fn op_vael_env_prepend_path<'s, 'i>(
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
-        store.vael_with_memory_mut(|m| m.prepend_path(&entry))?;
+        store.vael_update_path(|m| m.prepend_path(&entry))?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -649,7 +650,7 @@ fn op_vael_env_append_path<'s, 'i>(
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
-        store.vael_with_memory_mut(|m| m.append_path(&entry))?;
+        store.vael_update_path(|m| m.append_path(&entry))?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -683,7 +684,7 @@ fn op_vael_env_remove_path<'s, 'i>(
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
-        store.vael_with_memory_mut(|m| m.remove_path(&entry))?;
+        store.vael_update_path(|m| m.remove_path(&entry))?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -702,7 +703,7 @@ fn op_vael_env_replace_path<'s, 'i>(
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
-        store.vael_with_memory_mut(|m| m.replace_path(&old_entry, &new_entry))?;
+        store.vael_update_path(|m| m.replace_path(&old_entry, &new_entry))?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -716,7 +717,15 @@ fn op_vael_env_parse_template<'s, 'i>(
     commands_enabled: bool,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let template = read_strict_string(scope, template, "template must be a string")?;
+        let template_val = v8::Local::<v8::String>::try_from(template)
+            .map_err(|_| EnvBindingError::Type("template must be a string"))?;
+        const MAX_TEMPLATE_UNITS: usize = 1024 * 1024;
+        if template_val.length() > MAX_TEMPLATE_UNITS
+            || template_val.utf8_length(scope) > MAX_TEMPLATE_UNITS
+        {
+            return Err(EnvBindingError::Range("template exceeds maximum length"));
+        }
+        let template = template_val.to_rust_string_lossy(scope);
         let ast = parse_template(&template, windows_variables, commands_enabled)?;
         let json_str = template_nodes_to_json(&ast).to_string();
         v8_string(scope, &json_str)

@@ -259,6 +259,9 @@ pub(super) struct VaelState {
     /// reaped when the QuickJS context drops.
     #[cfg(feature = "vael-exec")]
     pub(super) exec_children: Rc<RefCell<crate::exec::ExecChildTable>>,
+    /// Per-runtime budgeted output buffers, cleared after `JSRuntime` drops.
+    #[cfg(feature = "vael-exec")]
+    pub(super) exec_buffers: crate::exec::ExecBudgetMap,
     /// The frozen public `vael:fetch` object, when the feature is selected.
     #[cfg(feature = "vael-fetch")]
     pub(super) fetch: RefCell<Option<Persistent<Object<'static>>>>,
@@ -760,6 +763,9 @@ pub(super) fn install<'js>(
                     arrayShift: bind(Array.prototype.shift),
                     arrayReverse: bind(Array.prototype.reverse),
                     arrayIsArray: Array.isArray,
+                    Proxy: Proxy,
+                    RegExp: RegExp,
+                    FinalizationRegistry: typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined,
                     numberIsFinite: Number.isFinite,
                     numberIsInteger: Number.isInteger,
                     numberIsSafeInteger: Number.isSafeInteger,
@@ -1028,6 +1034,9 @@ pub(super) fn install<'js>(
     let exec_locks = Rc::new(RefCell::new(crate::exec::ExecLockTable::new()));
     #[cfg(feature = "vael-exec")]
     let exec_children = Rc::new(RefCell::new(crate::exec::ExecChildTable::new()));
+    #[cfg(feature = "vael-exec")]
+    let exec_buffers: crate::exec::ExecBudgetMap =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let typed_array_byte_length: Persistent<Function<'static>> = {
         let uint8_ctor: Object<'js> = ctx.globals().get("Uint8Array")?;
         let uint8_proto: Object<'js> = uint8_ctor.get("prototype")?;
@@ -1235,6 +1244,8 @@ pub(super) fn install<'js>(
         exec_locks,
         #[cfg(feature = "vael-exec")]
         exec_children,
+        #[cfg(feature = "vael-exec")]
+        exec_buffers,
         #[cfg(feature = "vael-fetch")]
         fetch: RefCell::new(None),
         #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
@@ -2076,7 +2087,7 @@ impl SharedEnvStore {
     pub(super) fn to_object_vael(&self) -> Vec<(String, String)> {
         let mut out = self.memory.to_object();
         for (k, v) in &self.extra {
-            if !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.is_empty() {
+            if !k.is_empty() && !k.contains('=') && !k.contains('\0') {
                 out.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
@@ -2104,13 +2115,13 @@ impl SharedEnvStore {
     ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
         for (key, val) in entries {
             if let Some(v) = val {
-                vaeljs_std::env::validate_key(key)?;
+                vaeljs_std::env::validate_store_key(key)?;
                 vaeljs_std::env::validate_value(v)?;
                 if !self.memory.has(key) && process_env_map_get(&self.extra, key).is_none() {
                     self.set_vael(key, v)?;
                 }
             } else {
-                vaeljs_std::env::validate_key(key)?;
+                vaeljs_std::env::validate_store_key(key)?;
             }
         }
         Ok(())

@@ -25,6 +25,8 @@ use crate::native::{catch_to_rejected_promise, freeze_native, parse_options, thr
 pub(crate) const KEYRING_SPECIFIER: &str = "vael:os/keyring";
 pub(crate) const KEYRING_EXPORTS: &[&str] = &[
     "isAvailable",
+    "isAvailableAsync",
+    "wipeSecret",
     "getSecret",
     "getSecretSync",
     "getSecretString",
@@ -252,6 +254,42 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
     define_method(&obj, "isAvailable", is_avail, 0)?;
 
+    let is_avail_async = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
+            catch_to_rejected_promise(&ctx, |ctx| {
+                if !args.0.is_empty() {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "isAvailableAsync takes no arguments",
+                    ));
+                }
+                run_async(
+                    ctx,
+                    KeyringErrorCode::System.as_str(),
+                    || Ok::<bool, KeyringError>(keyring::is_available()),
+                    |ctx, available| Ok(Value::new_bool(ctx.clone(), available)),
+                )
+            })
+        },
+    )?;
+    define_method(&obj, "isAvailableAsync", is_avail_async, 0)?;
+
+    let wipe_secret = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
+            if args.0.len() != 1 {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    "wipeSecret takes exactly one argument",
+                ));
+            }
+            crate::native::wipe_uint8_array_secret(&ctx, &args.0[0])?;
+            Ok(Value::new_undefined(ctx))
+        },
+    )?;
+    define_method(&obj, "wipeSecret", wipe_secret, 1)?;
+
     let get_secret = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
@@ -274,7 +312,7 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             })
         },
     )?;
-    define_method(&obj, "getSecret", get_secret, 2)?;
+    define_method(&obj, "getSecret", get_secret, 3)?;
 
     let get_secret_sync = Function::new(
         ctx.clone(),
@@ -362,7 +400,7 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             })
         },
     )?;
-    define_method(&obj, "saveSecret", save_secret, 3)?;
+    define_method(&obj, "saveSecret", save_secret, 4)?;
 
     let save_secret_sync = Function::new(
         ctx.clone(),
@@ -454,7 +492,7 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             })
         },
     )?;
-    define_method(&obj, "listSecrets", list_secrets, 0)?;
+    define_method(&obj, "listSecrets", list_secrets, 2)?;
 
     let list_secrets_sync = Function::new(
         ctx.clone(),
@@ -559,7 +597,7 @@ pub(crate) fn service_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             })
         },
     )?;
-    define_method(&obj, "list", list, 0)?;
+    define_method(&obj, "list", list, 1)?;
 
     let list_sync = Function::new(
         ctx.clone(),
@@ -571,7 +609,8 @@ pub(crate) fn service_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 ));
             }
             let sc = parse_opt_service_scope(&ctx, args.0.first())?;
-            let items = service::list(sc).map_err(|e| throw_service_err(&ctx, &e))?;
+            let items = service::run_sync(move || service::list(sc))
+                .map_err(|e| throw_service_err(&ctx, &e))?;
             services_to_js(&ctx, items)
         },
     )?;
@@ -605,7 +644,8 @@ pub(crate) fn service_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             }
             let sc = parse_service_scope(&ctx, &args.0[0])?;
             let name = read_service_str(&ctx, &args.0[1], "name must be a string")?;
-            let info = service::status(sc, &name).map_err(|e| throw_service_err(&ctx, &e))?;
+            let info = service::run_sync(move || service::status(sc, &name))
+                .map_err(|e| throw_service_err(&ctx, &e))?;
             service_info_to_js(&ctx, &info)
         },
     )?;
@@ -647,7 +687,8 @@ pub(crate) fn service_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     }
                     let sc = parse_service_scope(&ctx, &args.0[0])?;
                     let name = read_service_str(&ctx, &args.0[1], "name must be a string")?;
-                    $rust_fn(sc, &name).map_err(|e| throw_service_err(&ctx, &e))
+                    service::run_sync(move || $rust_fn(sc, &name))
+                        .map_err(|e| throw_service_err(&ctx, &e))
                 },
             )?;
             define_method(&obj, $sync_name, fs, 2)?;
@@ -690,7 +731,8 @@ pub(crate) fn service_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     }
                     let sc = parse_service_scope(&ctx, &args.0[0])?;
                     let name = read_service_str(&ctx, &args.0[1], "name must be a string")?;
-                    $rust_fn(sc, &name).map_err(|e| throw_service_err(&ctx, &e))?;
+                    service::run_sync(move || $rust_fn(sc, &name))
+                        .map_err(|e| throw_service_err(&ctx, &e))?;
                     Ok(Value::new_undefined(ctx))
                 },
             )?;

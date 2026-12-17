@@ -50,7 +50,7 @@ declare module "vael:os/env" {
      *
      * @since 0.0.0-alpha.8
      */
-    enabled: boolean;
+    enabled?: boolean;
 
     /**
      * Optional allowlist of permitted executables (string matching `argv[0]`)
@@ -129,6 +129,8 @@ declare module "vael:os/env" {
      * @since 0.0.0-alpha.8
      */
     commands?: boolean | CommandSubstitutionOptions;
+    /** Expansion output cap in bytes. Default 16 MiB, hard ceiling 64 MiB. */
+    maxOutputSize?: number;
   }
 
   /**
@@ -427,6 +429,7 @@ declare module "vael:os/env" {
   export const proxy: Record<string, string | undefined>;
 
   /**
+   * Untrusted environment-variable read for the home directory. Prefer `vael:os/user`.
    * Return the current user's home directory from environment variables
    * (`HOME` on Unix, `USERPROFILE` / `HOMEDRIVE`+`HOMEPATH` on Windows).
    *
@@ -678,7 +681,8 @@ declare module "vael:os/env" {
    * @throws {TypeError} on invalid arguments/options, non-string `options.get` return values, or combining `allowed` with `shell: true`.
    * @throws {RangeError} when `commands.timeout` (`1..=86_400_000`) or `commands.maxSize` (`1..=67_108_864`) is outside the valid safe integer range.
    * @throws {UnpermittedCommandError} (`code: "VAEL_ENV_UNPERMITTED_COMMAND"`) when a command violates `commands.allowed`.
-   * @throws {Error} with `.code` `"VAEL_ENV_SYNTAX"` (malformed template), `"VAEL_ENV_REQUIRED"` (`${VAR:?}` / `${VAR?}`), `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, or `"VAEL_UNSUPPORTED_PLATFORM"`.
+   * Synchronous command substitution blocks the event loop, defaults to 1000 ms, and is capped at 5000 ms. `expandAsync` keeps the full timeout. Also throws `VAEL_ENV_SET_FAILED` and `VAEL_ENV_LIMIT_EXCEEDED`.
+   * @throws {Error} with `.code` `"VAEL_ENV_SYNTAX"` (malformed template), `"VAEL_ENV_REQUIRED"` (`${VAR:?}` / `${VAR?}`), `"VAEL_ENV_SET_FAILED"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_ENV_LIMIT_EXCEEDED"`, or `"VAEL_UNSUPPORTED_PLATFORM"`.
    * @example
    * ```ts
    * import { expand } from "vael:os/env";

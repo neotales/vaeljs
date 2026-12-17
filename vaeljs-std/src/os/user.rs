@@ -988,7 +988,9 @@ mod win_impl {
         // Direct `==` (not `matches!` patterns): the `SID_TYPE_*` values are
         // Win32 SDK constants (`SID_NAME_USE`), and pattern use trips
         // `non_upper_case_globals` on some toolchains.
-        let is_user = account.kind == SID_TYPE_USER || account.kind == SID_TYPE_WELL_KNOWN_GROUP;
+        // Well-known groups are groups only. Classifying them as users made
+        // `lookup` and `lookupGroup` both succeed for the same SID.
+        let is_user = account.kind == SID_TYPE_USER;
         if !is_user {
             return Ok(None);
         }

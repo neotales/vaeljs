@@ -5,8 +5,13 @@ use std::path::{Path, PathBuf};
 
 use crate::exec::error::ExecError;
 
+/// Default Windows `PATHEXT` used by `vael:exec`.
+///
+/// `.BAT` and `.CMD` are excluded so a bare name never resolves to a batch
+/// file that Windows can only start through `cmd.exe`. Callers that need a
+/// batch target must invoke `cmd.exe` explicitly.
 #[cfg(any(windows, test))]
-const DEFAULT_WINDOWS_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+const DEFAULT_WINDOWS_PATHEXT: &str = ".COM;.EXE";
 
 /// Finds the first executable matching `name` on `PATH` (optionally prepended by `prepend_path`).
 ///
@@ -195,6 +200,7 @@ fn which_impl(
             prepend_path,
             path_var.as_deref(),
             stop_at_first,
+            None,
         ))
     }
 }
@@ -241,6 +247,7 @@ fn collect_unix_matches(
     prepend_path: Option<&OsStr>,
     path_var: Option<&OsStr>,
     stop_at_first: bool,
+    cwd: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut results = Vec::new();
     for raw_source in [prepend_path, path_var].into_iter().flatten() {
@@ -250,7 +257,7 @@ fn collect_unix_matches(
                 if dir.as_os_str().is_empty() {
                     continue;
                 }
-                let candidate = dir.join(name);
+                let candidate = probe_unix_candidate(&dir, name, cwd);
                 if is_unix_executable_file(&candidate) && !results.contains(&candidate) {
                     results.push(candidate);
                     if stop_at_first {
@@ -264,7 +271,7 @@ fn collect_unix_matches(
             if dir_str.is_empty() {
                 continue;
             }
-            let candidate = Path::new(dir_str).join(name);
+            let candidate = probe_unix_candidate(Path::new(dir_str), name, cwd);
             if is_unix_executable_file(&candidate) && !results.contains(&candidate) {
                 results.push(candidate);
                 if stop_at_first {
@@ -276,6 +283,47 @@ fn collect_unix_matches(
     results
 }
 
+/// Absolutizes `cwd` once. Callers must not prepend a relative cwd again.
+#[cfg(not(windows))]
+fn absolutize_probe_cwd(cwd: &Path) -> PathBuf {
+    if cwd.is_absolute() {
+        return cwd.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(base) => base.join(cwd),
+        Err(_) => cwd.to_path_buf(),
+    }
+}
+
+/// Probes `dir/name`. Relative `PATH` entries are resolved against the child
+/// `cwd` when one is configured, never the host process cwd.
+#[cfg(not(windows))]
+fn probe_unix_candidate(dir: &Path, name: &str, cwd: Option<&Path>) -> PathBuf {
+    let effective_cwd = cwd.map(absolutize_probe_cwd);
+    let cwd = effective_cwd.as_deref();
+    let joined = if dir.is_absolute() {
+        dir.join(name)
+    } else if let Some(cwd) = cwd.filter(|path| path.is_absolute()) {
+        cwd.join(dir).join(name)
+    } else if let Some(cwd) = cwd {
+        // `current_dir` failed; join the relative cwd exactly once.
+        cwd.join(dir).join(name)
+    } else {
+        dir.join(name)
+    };
+    // Absolute, but not canonical: spawn keeps this path as argv0 so shims
+    // such as `python3` -> `mise` still dispatch on the requested name.
+    if joined.is_absolute() {
+        joined
+    } else if let Some(cwd) = cwd.filter(|path| path.is_absolute()) {
+        cwd.join(&joined)
+    } else {
+        std::env::current_dir()
+            .map(|base| base.join(&joined))
+            .unwrap_or(joined)
+    }
+}
+
 #[cfg(any(windows, test))]
 fn parse_pathext(pathext_var: Option<&OsStr>) -> Vec<String> {
     let raw = pathext_var
@@ -284,6 +332,7 @@ fn parse_pathext(pathext_var: Option<&OsStr>) -> Vec<String> {
     let parsed: Vec<String> = raw
         .split(';')
         .filter(|s| !s.is_empty())
+        .filter(|s| !is_batch_pathext(s))
         .map(str::to_owned)
         .collect();
     if parsed.is_empty() {
@@ -294,6 +343,19 @@ fn parse_pathext(pathext_var: Option<&OsStr>) -> Vec<String> {
     } else {
         parsed
     }
+}
+
+#[cfg(any(windows, test))]
+fn is_batch_pathext(ext: &str) -> bool {
+    let trimmed = ext.strip_prefix('.').unwrap_or(ext);
+    trimmed.eq_ignore_ascii_case("bat") || trimmed.eq_ignore_ascii_case("cmd")
+}
+
+#[cfg(any(windows, test))]
+fn is_batch_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(is_batch_pathext)
 }
 
 #[cfg(any(windows, test))]
@@ -317,7 +379,10 @@ fn collect_win_candidates_in_dir(
     });
 
     if program_ext.is_some() {
-        if direct_path.is_file() && !results.contains(&direct_path.to_path_buf()) {
+        if direct_path.is_file()
+            && !is_batch_path(direct_path)
+            && !results.contains(&direct_path.to_path_buf())
+        {
             results.push(direct_path.to_path_buf());
             if stop_at_first {
                 return;
@@ -330,7 +395,7 @@ fn collect_win_candidates_in_dir(
 
     for ext in pathext_list {
         let candidate = dir.join(format!("{program_name}{ext}"));
-        if candidate.is_file() && !results.contains(&candidate) {
+        if candidate.is_file() && !is_batch_path(&candidate) && !results.contains(&candidate) {
             results.push(candidate);
             if stop_at_first {
                 return;
@@ -383,6 +448,38 @@ pub(crate) fn collect_win_matches(
     }
 
     results
+}
+
+/// Resolves a bare Unix program name against the configured child `PATH`.
+///
+/// Explicit paths (containing `/`) are returned unchanged. Bare names are
+/// searched only in `path_var` — never the parent process `PATH` — so
+/// `clearEnv` / `envRemove("PATH")` cannot fall back to the host environment.
+#[cfg(not(windows))]
+pub(crate) fn resolve_unix_program(
+    program: &str,
+    path_var: Option<&OsStr>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    if program.contains('/') {
+        let path = PathBuf::from(program);
+        return Some(absolutize_child_path(path, cwd));
+    }
+    collect_unix_matches(program, None, path_var, true, cwd)
+        .into_iter()
+        .next()
+}
+
+#[cfg(not(windows))]
+fn absolutize_child_path(path: PathBuf, cwd: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    let base = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join(path)
 }
 
 #[cfg(any(windows, test))]

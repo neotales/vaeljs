@@ -330,7 +330,7 @@ test("envClear, env, cwd, stdin piping, and timeout work deterministically", () 
 
         const stdinTarget = platform === "windows" ? ["findstr.exe", "^"] : ["cat"];
         const stdinInput = platform === "windows" ? "vael-stdin-line\r\n" : "vael-stdin-line";
-        const stdinOut = execSync(stdinTarget, { stdin: stdinInput }).validate();
+        const stdinOut = execSync(stdinTarget, { stdin: { data: stdinInput } }).validate();
         assert.ok(stdinOut.text().includes("vael-stdin-line"));
 
         const slowScript = join(dir, "slow.js");
@@ -506,4 +506,27 @@ test("async exec, which, lockFile, and spawn APIs", async () => {
     } finally {
         rmSync(dir, { recursive: true });
     }
+});
+
+test("aborting one child stream does not cancel a sibling read", async () => {
+    if (platform === "windows") return;
+    const child = spawn(["/bin/sh", "-c", "printf 'err\\n' >&2; sleep 2; printf 'out\\n'"]);
+    const ac = new AbortController();
+    const stdoutPromise = child.readStdout(64, { signal: ac.signal });
+    const stderrPromise = child.readStderr(64);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    ac.abort();
+    const stderr = await stderrPromise;
+    assert.strictEquals(stderr.length, 4);
+    assert.strictEquals(stderr[0], 101);
+    assert.strictEquals(stderr[3], 10);
+    let aborted = false;
+    try {
+        await stdoutPromise;
+    } catch (error) {
+        aborted = error instanceof CommandError && error.code === "VAEL_EXEC_ABORTED";
+    }
+    child.kill("SIGKILL");
+    await child.wait().catch(() => {});
+    assert.strictEquals(aborted, true);
 });

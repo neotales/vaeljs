@@ -39,25 +39,30 @@ function createVaelEnv(deps) {
     const makeError = Error;
     const makeTypeError = TypeError;
     const makeRangeError = RangeError;
-    const makeProxy = Proxy;
-    const makeRegExp = RegExp;
+    const makeProxy = deps.Proxy;
+    const makeRegExp = deps.RegExp;
     const freeze = Object.freeze;
     const defineProperty = Object.defineProperty;
     const objectCreate = Object.create;
     const objectKeys = Object.keys;
     const hasOwn = Object.hasOwn;
-    const arrayIsArray = Array.isArray;
-    const numberIsSafeInteger = Number.isSafeInteger;
+    const arrayIsArray = deps.arrayIsArray;
+    const numberIsSafeInteger = deps.numberIsSafeInteger;
     const jsonParse = JSON.parse;
     const jsonStringify = JSON.stringify;
+    const FinalizationRegistryCtor = deps.FinalizationRegistry;
     const finalizationRegister = Function.prototype.call.bind(
-        FinalizationRegistry.prototype.register,
+        FinalizationRegistryCtor.prototype.register,
     );
-    const diffRegistry = new FinalizationRegistry((id) => {
+    const diffRegistry = new FinalizationRegistryCtor((id) => {
         opDiffRelease(id);
     });
     const MAX_COMMAND_TIMEOUT_MS = 86400000;
     const MAX_COMMAND_MAX_SIZE = 67108864;
+    const DEFAULT_EXPAND_MAX_OUTPUT = 16 * 1024 * 1024;
+    const MAX_EXPAND_MAX_OUTPUT = 64 * 1024 * 1024;
+    const SYNC_COMMAND_TIMEOUT_MS = 1000;
+    const MAX_SYNC_COMMAND_TIMEOUT_MS = 5000;
     const URL_LIKE_RE = makeRegExp("^[a-zA-Z][a-zA-Z0-9+.-]*://");
 
     function defineOwn(target, key, value, enumerable, writable) {
@@ -135,7 +140,7 @@ function createVaelEnv(deps) {
             ctx.byteBudget !== undefined &&
             next > ctx.byteBudget
         ) {
-            throw expandLimitError();
+            throw ctx.outputCapCode === "VAEL_ENV_EXPAND_LIMIT" ? expandLimitError() : outputTooLarge();
         }
         ctx.usedUtf8Bytes = next < 0 ? 0 : next;
     }
@@ -246,9 +251,9 @@ function createVaelEnv(deps) {
             const k = keys[i];
             const v = values[k];
             if (v === undefined) {
-                out.push(neutralizeToJson([k, null]));
+                defineOwn(out, out.length, neutralizeToJson([k, null]), true, true);
             } else if (typeof v === "string") {
-                out.push(neutralizeToJson([k, v]));
+                defineOwn(out, out.length, neutralizeToJson([k, v]), true, true);
             } else {
                 throw new makeTypeError(`${fnName} values must be string or undefined`);
             }
@@ -297,6 +302,7 @@ function createVaelEnv(deps) {
                 allowed: null,
                 shell: false,
                 timeoutMs: 30000,
+                timeoutExplicit: false,
                 maxSize: 1048576,
             };
         }
@@ -307,6 +313,7 @@ function createVaelEnv(deps) {
                 allowed: null,
                 shell: false,
                 timeoutMs: 30000,
+                timeoutExplicit: false,
                 maxSize: 1048576,
             };
         }
@@ -335,6 +342,7 @@ function createVaelEnv(deps) {
             throw new makeTypeError("command substitution cannot combine allowed with shell: true");
         }
         let timeoutMs = 30000;
+        let timeoutExplicit = false;
         if (hasOwn(rawCommands, "timeout") && rawCommands.timeout !== undefined) {
             if (
                 !numberIsSafeInteger(rawCommands.timeout) ||
@@ -346,6 +354,7 @@ function createVaelEnv(deps) {
                 );
             }
             timeoutMs = rawCommands.timeout;
+            timeoutExplicit = true;
         }
         let maxSize = 1048576;
         if (hasOwn(rawCommands, "maxSize") && rawCommands.maxSize !== undefined) {
@@ -366,8 +375,22 @@ function createVaelEnv(deps) {
             allowed,
             shell,
             timeoutMs,
+            timeoutExplicit,
             maxSize,
         };
+    }
+
+    function syncCommandTimeout(commands) {
+        if (!commands.timeoutExplicit) return SYNC_COMMAND_TIMEOUT_MS;
+        return commands.timeoutMs > MAX_SYNC_COMMAND_TIMEOUT_MS
+            ? MAX_SYNC_COMMAND_TIMEOUT_MS
+            : commands.timeoutMs;
+    }
+
+    function outputTooLarge() {
+        const err = new makeRangeError("expansion output exceeded maximum size");
+        defineOwn(err, "code", "VAEL_ENV_OUTPUT_TOO_LARGE", true, true);
+        return err;
     }
 
     function parseExpandOptions(options, allowProtocolHandler) {
@@ -377,7 +400,9 @@ function createVaelEnv(deps) {
         let unixAssignment = true;
         let protocolHandler = null;
         let rawCommands;
-        let byteBudget = null;
+        let byteBudget = DEFAULT_EXPAND_MAX_OUTPUT;
+        let outputCapCode = "VAEL_ENV_OUTPUT_TOO_LARGE";
+        let timeoutExplicit = false;
 
         if (options !== undefined) {
             requireObject(options, "options must be an object");
@@ -408,14 +433,34 @@ function createVaelEnv(deps) {
             if (hasOwn(options, "commands")) {
                 rawCommands = options.commands;
             }
-            if (hasOwn(options, "byteBudget") && options.byteBudget !== undefined) {
-                const budget = options.byteBudget;
-                if (typeof budget !== "number" || !numberIsSafeInteger(budget) || budget < 0) {
+            if (hasOwn(options, "maxOutputSize") && options.maxOutputSize !== undefined) {
+                const budget = options.maxOutputSize;
+                if (
+                    typeof budget !== "number" ||
+                    !numberIsSafeInteger(budget) ||
+                    budget < 1 ||
+                    budget > MAX_EXPAND_MAX_OUTPUT
+                ) {
                     throw new makeRangeError(
-                        "options.byteBudget must be a non-negative safe integer",
+                        "options.maxOutputSize must be a safe integer from 1 to 67108864",
                     );
                 }
                 byteBudget = budget;
+                outputCapCode = "VAEL_ENV_OUTPUT_TOO_LARGE";
+            } else if (hasOwn(options, "byteBudget") && options.byteBudget !== undefined) {
+                const budget = options.byteBudget;
+                if (
+                    typeof budget !== "number" ||
+                    !numberIsSafeInteger(budget) ||
+                    budget < 1 ||
+                    budget > MAX_EXPAND_MAX_OUTPUT
+                ) {
+                    throw new makeRangeError(
+                        "options.byteBudget must be a safe integer from 1 to 67108864",
+                    );
+                }
+                byteBudget = budget;
+                outputCapCode = "VAEL_ENV_EXPAND_LIMIT";
             }
             if (allowProtocolHandler && hasOwn(options, "protocolHandler") && options.protocolHandler !== undefined) {
                 if (typeof options.protocolHandler !== "function") {
@@ -435,6 +480,8 @@ function createVaelEnv(deps) {
             commands,
             protocolHandler,
             byteBudget,
+            outputCapCode,
+            timeoutExplicit,
         };
     }
 
@@ -529,12 +576,13 @@ function createVaelEnv(deps) {
                         for (let s = 0; s < segs.length; s += 1) {
                             const seg = segs[s];
                             if (seg.kind === "literal") {
+                                chargeAppend(ctx, utf8ByteLength(seg.text));
                                 text += seg.text;
                             } else {
                                 text += evalNodesSync(seg.nodes, ctx, false).text;
                             }
                         }
-                        argv.push(text);
+                        defineOwnIndex(argv, argv.length, text);
                     }
                 }
                 const payload = jsonStringify({
@@ -544,7 +592,7 @@ function createVaelEnv(deps) {
                     enabled: ctx.commands.enabled,
                     allowed: ctx.commands.allowed,
                     shell: ctx.commands.shell,
-                    timeoutMs: ctx.commands.timeoutMs,
+                    timeoutMs: syncCommandTimeout(ctx.commands),
                     maxSize: ctx.commands.maxSize,
                     extraEnv: ctx.extraEnv,
                 });
@@ -666,12 +714,13 @@ function createVaelEnv(deps) {
                         for (let s = 0; s < segs.length; s += 1) {
                             const seg = segs[s];
                             if (seg.kind === "literal") {
+                                chargeAppend(ctx, utf8ByteLength(seg.text));
                                 text += seg.text;
                             } else {
                                 text += (await evalNodesAsync(seg.nodes, ctx, false)).text;
                             }
                         }
-                        argv.push(text);
+                        defineOwnIndex(argv, argv.length, text);
                     }
                 }
                 const payload = jsonStringify({
@@ -832,6 +881,7 @@ function createVaelEnv(deps) {
         );
         const ast = jsonParse(astJson);
         const extraEnv = objectCreate(null);
+        const memo = objectCreate(null);
         const readVar = (name) => {
             if (opts.userGet !== null) {
                 const v = opts.userGet(name);
@@ -840,7 +890,10 @@ function createVaelEnv(deps) {
                 }
                 return v;
             }
-            return get(name);
+            if (hasOwn(memo, name)) return memo[name];
+            const value = get(name);
+            memo[name] = value;
+            return value;
         };
         const writeVar = (name, value) => {
             if (opts.userSet !== null) {
@@ -848,6 +901,7 @@ function createVaelEnv(deps) {
                 return;
             }
             set(name, value);
+            memo[name] = value;
         };
         return evalNodesSync(ast, {
             __proto__: null,
@@ -857,6 +911,7 @@ function createVaelEnv(deps) {
             commands: opts.commands,
             extraEnv,
             byteBudget: opts.byteBudget,
+            outputCapCode: opts.outputCapCode,
             usedUtf8Bytes: 0,
             produced: 0,
         }, false).text;
@@ -872,6 +927,7 @@ function createVaelEnv(deps) {
         );
         const ast = jsonParse(astJson);
         const extraEnv = objectCreate(null);
+        const memo = objectCreate(null);
         const readVar = async (name) => {
             if (opts.userGet !== null) {
                 const v = await opts.userGet(name);
@@ -880,7 +936,10 @@ function createVaelEnv(deps) {
                 }
                 return v;
             }
-            return get(name);
+            if (hasOwn(memo, name)) return memo[name];
+            const value = get(name);
+            memo[name] = value;
+            return value;
         };
         const writeVar = async (name, value) => {
             if (opts.userSet !== null) {
@@ -888,6 +947,7 @@ function createVaelEnv(deps) {
                 return;
             }
             set(name, value);
+            memo[name] = value;
         };
         return (await evalNodesAsync(ast, {
             __proto__: null,
@@ -898,6 +958,7 @@ function createVaelEnv(deps) {
             protocolHandler: opts.protocolHandler,
             extraEnv,
             byteBudget: opts.byteBudget,
+            outputCapCode: opts.outputCapCode,
             usedUtf8Bytes: 0,
         }, false)).text;
     }

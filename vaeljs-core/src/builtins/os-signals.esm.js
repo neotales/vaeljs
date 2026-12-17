@@ -11,3 +11,4 @@ export const once = osSignals.once;
 export const off = osSignals.off;
 export const waitFor = osSignals.waitFor;
 export const send = osSignals.send;
+export const raise = osSignals.raise;

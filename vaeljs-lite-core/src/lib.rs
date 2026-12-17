@@ -121,6 +121,18 @@ mod web_platform;
 mod archive;
 #[cfg(feature = "vael-chars")]
 mod chars;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        feature = "vael-os",
+        feature = "vael-unix",
+        feature = "vael-linux",
+        feature = "vael-darwin",
+        feature = "vael-freebsd",
+        feature = "vael-os-facades"
+    )
+))]
+mod coded_job;
 #[cfg(feature = "vael-config")]
 mod config;
 #[cfg(feature = "vael-crypto")]
@@ -171,6 +183,11 @@ mod node_vm;
 mod npm_cjs;
 #[cfg(feature = "npm")]
 mod npm_loader;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "vael-os", feature = "vael-unix")
+))]
+mod nss_limit;
 #[cfg(feature = "vael-os")]
 mod os;
 #[cfg(any(

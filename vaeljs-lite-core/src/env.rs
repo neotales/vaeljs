@@ -151,6 +151,19 @@ fn read_strict_string(value: &Value<'_>) -> Option<String> {
     value.as_string().and_then(|s| s.to_string().ok())
 }
 
+fn read_lossy_string(value: &Value<'_>) -> Option<String> {
+    let string = value.as_string()?;
+    if let Ok(text) = string.to_string() {
+        return Some(text);
+    }
+    string
+        .clone()
+        .to_cstring()
+        .ok()
+        .map(|c| String::from_utf8_lossy(c.as_bytes()).into_owned())
+        .or_else(|| Some("\u{FFFD}".to_owned()))
+}
+
 fn command_substitution_unsupported(ctx: &Ctx<'_>) -> bool {
     cfg!(target_arch = "wasm32")
         || ctx
@@ -197,7 +210,7 @@ fn host_set<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let Some(key) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "key must be a string");
     };
-    let Some(val) = args.0.get(1).and_then(read_strict_string) else {
+    let Some(val) = args.0.get(1).and_then(read_lossy_string) else {
         return err_type(&ctx, "value must be a string");
     };
     let res = with_env_store(&ctx, |s| s.set_vael(&key, &val))?;
@@ -228,7 +241,7 @@ fn host_remove<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>
 
 fn host_to_object<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     let map: Vec<(String, String)> = with_env_store(&ctx, |s| s.to_object_vael())?;
-    let obj = Object::new(ctx.clone())?;
+    let obj = new_null_proto_object(&ctx)?;
     for (k, v) in &map {
         define_prop(&obj, k, v.as_str())?;
     }
@@ -441,9 +454,24 @@ fn template_node_to_json(node: &TemplateNode) -> JsonValue {
 }
 
 fn host_parse_template<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
-    let Some(template) = args.0.first().and_then(read_strict_string) else {
+    let Some(raw) = args.0.first() else {
         return err_type(&ctx, "template must be a string");
     };
+    let Some(js_string) = raw.as_string() else {
+        return err_type(&ctx, "template must be a string");
+    };
+    const MAX_TEMPLATE_UNITS: usize = 1024 * 1024;
+    if crate::native::js_string_utf16_len(&ctx, raw).unwrap_or(usize::MAX) > MAX_TEMPLATE_UNITS {
+        return err_type(&ctx, "template exceeds maximum length");
+    }
+    let cstring = match js_string.clone().to_cstring() {
+        Ok(c) => c,
+        Err(_) => return err_type(&ctx, "template must be a string"),
+    };
+    if cstring.as_bytes().len() > MAX_TEMPLATE_UNITS {
+        return err_type(&ctx, "template exceeds maximum length");
+    }
+    let template = String::from_utf8_lossy(cstring.as_bytes()).into_owned();
     let windows_vars = args.0.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
     let cmds_enabled = args.0.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
     match parse_template(&template, windows_vars, cmds_enabled) {
@@ -1049,6 +1077,9 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>, in_virtual_fs: bool) -> Result<Object<
         "arrayIsArray",
         "numberIsSafeInteger",
         "stringCharCodeAt",
+        "Proxy",
+        "RegExp",
+        "FinalizationRegistry",
     ] {
         let value: Value<'_> = intrinsics.get(name)?;
         define_own_prop(ctx, &host, name, value)?;

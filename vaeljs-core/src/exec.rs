@@ -12,18 +12,15 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsString;
-#[cfg(unix)]
-use std::io::Read as _;
 use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -142,6 +139,34 @@ struct ChildInner {
     stderr: AsyncMutex<Option<ChildStderr>>,
     stdin_closed: AtomicBool,
     disposed: AtomicBool,
+    /// Set only by dispose. Stream abort must not latch this.
+    aborted: AtomicBool,
+    /// Active per-operation cancel tokens. Removed when the op's guard drops.
+    io_slots: StdMutex<HashMap<u64, Arc<AtomicBool>>>,
+    next_io: AtomicU64,
+    /// Stdin write tokens. `closeStdin` cancels these and does not signal waiters.
+    stdin_tokens: StdMutex<Vec<Arc<AtomicBool>>>,
+}
+
+struct IoTokenGuard {
+    inner: Arc<ChildInner>,
+    id: u64,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for IoTokenGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.io_slots.lock()
+            && guard
+                .get(&self.id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.token))
+        {
+            guard.remove(&self.id);
+        }
+        if let Ok(mut guard) = self.inner.stdin_tokens.lock() {
+            guard.retain(|existing| !Arc::ptr_eq(existing, &self.token));
+        }
+    }
 }
 
 struct ChildProcessResource {
@@ -153,11 +178,12 @@ impl Drop for ChildProcessResource {
     fn drop(&mut self) {
         self.inner.disposed.store(true, Ordering::Release);
         self.inner.stdin_closed.store(true, Ordering::Release);
+        self.inner.aborted.store(true, Ordering::Release);
+        cancel_all_slots(&self.inner);
         if let Ok(mut guard) = self.inner.child.lock()
             && let Some(mut child) = guard.take()
         {
-            let _ = child.kill(Signal::SigKill);
-            let _ = child.wait();
+            escalate_dispose(&mut child, self.inner.kill_signal, self.inner.kill_grace);
         }
         if let Ok(mut stdin_guard) = self.inner.stdin.try_lock() {
             drop(stdin_guard.take());
@@ -310,25 +336,82 @@ fn set_failure<'s>(
             if let Some(name) = file_name {
                 set_string(scope, object, "fileName", name);
             }
+            if let ExecError::OutputTooLarge {
+                stdout,
+                stderr,
+                stdout_hold,
+                stderr_hold,
+                ..
+            } = err
+            {
+                // Always a real `Uint8Array`. A missing prefix is empty, never
+                // `undefined`, so `error.output.text()` cannot throw.
+                let stdout_val = output_prefix_to_v8(scope, stdout, stdout_hold);
+                set(scope, object, "stdout", stdout_val);
+                let stderr_val = output_prefix_to_v8(scope, stderr, stderr_hold);
+                set(scope, object, "stderr", stderr_val);
+            }
         }
     }
+}
+
+#[op2]
+fn op_vael_exec_clone_budgeted_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    #[buffer] bytes: &[u8],
+) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
+    let owned = bytes.to_vec();
+    let hold = vaeljs_std::exec::OutputBudgetHold::charge(owned.len())
+        .map_err(|err| JsErrorBox::generic(err.to_string()))?;
+    crate::exec_budget::uint8_array_retaining_budget(scope, owned, vec![Arc::new(hold)])
+        .ok_or_else(|| JsErrorBox::generic("failed to allocate Uint8Array"))
+}
+
+fn empty_uint8_array<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+    let buffer = v8::ArrayBuffer::new(scope, 0);
+    v8::Uint8Array::new(scope, buffer, 0, 0)
+        .map(Into::into)
+        .unwrap_or_else(|| {
+            let fallback = v8::ArrayBuffer::new(scope, 0);
+            v8::Uint8Array::new(scope, fallback, 0, 0)
+                .map(Into::into)
+                .unwrap_or_else(|| v8::ArrayBuffer::new(scope, 0).into())
+        })
+}
+
+fn output_prefix_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+    hold: &Option<Arc<vaeljs_std::exec::OutputBudgetHold>>,
+) -> v8::Local<'s, v8::Value> {
+    if bytes.is_empty() {
+        return empty_uint8_array(scope);
+    }
+    let holds = if let Some(existing) = hold {
+        vec![Arc::clone(existing)]
+    } else {
+        match vaeljs_std::exec::OutputBudgetHold::charge(bytes.len()) {
+            Ok(fresh) => vec![Arc::new(fresh)],
+            Err(_) => return empty_uint8_array(scope),
+        }
+    };
+    bytes_to_v8_with_budget(scope, bytes.to_vec(), holds)
+        .unwrap_or_else(|_| empty_uint8_array(scope))
 }
 
 fn bytes_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     bytes: Vec<u8>,
 ) -> Result<v8::Local<'s, v8::Value>, ExecBindingError> {
-    let length = bytes.len();
-    let array = if length == 0 {
-        let buffer = v8::ArrayBuffer::new(scope, 0);
-        v8::Uint8Array::new(scope, buffer, 0, 0)
-    } else {
-        let store = v8::ArrayBuffer::new_backing_store_from_bytes(bytes.into_boxed_slice());
-        let store = store.make_shared();
-        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
-        v8::Uint8Array::new(scope, buffer, 0, length)
-    };
-    array.map(Into::into).ok_or_else(|| {
+    bytes_to_v8_with_budget(scope, bytes, Vec::new())
+}
+
+fn bytes_to_v8_with_budget<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+    holds: Vec<Arc<vaeljs_std::exec::OutputBudgetHold>>,
+) -> Result<v8::Local<'s, v8::Value>, ExecBindingError> {
+    crate::exec_budget::uint8_array_retaining_budget(scope, bytes, holds).ok_or_else(|| {
         ExecBindingError::from(ExecError::Io {
             context: "allocate Uint8Array",
             source: io::Error::other("failed to allocate Uint8Array"),
@@ -340,8 +423,11 @@ fn command_output_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     out: CommandOutput,
 ) -> Result<v8::Local<'s, v8::Object>, ExecBindingError> {
-    let stdout = bytes_to_v8(scope, out.stdout)?;
-    let stderr = bytes_to_v8(scope, out.stderr)?;
+    // Each non-empty buffer retains every stream hold. `Arc` clones do not
+    // double-charge; the cap is released when the last buffer is collected.
+    let holds = out.budget;
+    let stdout = bytes_to_v8_with_budget(scope, out.stdout, holds.clone())?;
+    let stderr = bytes_to_v8_with_budget(scope, out.stderr, holds)?;
     let obj = response_obj(scope);
     set_number(scope, obj, "code", f64::from(out.code));
     match &out.signal {
@@ -616,22 +702,44 @@ fn parse_stdio_mode(
             "inherit" => Ok(StdioMode::Inherit),
             "piped" => Ok(StdioMode::Piped),
             "null" => Ok(StdioMode::Null),
-            _ if allow_bytes => Ok(StdioMode::Bytes(s.into_bytes())),
             _ => Err(ExecBindingError::invalid_arg(
-                "stdio mode must be 'inherit', 'piped', or 'null'",
+                "stdio mode must be 'inherit', 'piped', or 'null'; pass literal bytes as { data }",
             )),
         };
     }
     if allow_bytes && value.is_uint8_array() {
-        let bytes = read_uint8_array(
-            scope,
-            value,
-            "stdin must be a mode string, string, or Uint8Array",
-        )?;
+        let bytes = read_uint8_array(scope, value, "stdin data must be a Uint8Array")?;
         return Ok(StdioMode::Bytes(bytes));
     }
+    if allow_bytes && value.is_object() && !value.is_array() && !value.is_proxy() {
+        let obj = v8::Local::<v8::Object>::try_from(value)
+            .map_err(|_| ExecBindingError::Type("stdin data must be { data }"))?;
+        let key = v8::String::new(scope, "data")
+            .ok_or(ExecBindingError::Type("stdin data must be { data }"))?;
+        let Some(desc) = obj.get_own_property_descriptor(scope, key.into()) else {
+            return Err(ExecBindingError::Type("stdin data must be { data }"));
+        };
+        let desc = v8::Local::<v8::Object>::try_from(desc)
+            .map_err(|_| ExecBindingError::invalid_arg("stdin must be a mode or { data }"))?;
+        let Some(data) = own_descriptor_field(scope, desc, "value")? else {
+            return Err(ExecBindingError::invalid_arg(
+                "stdin must be a mode or { data }",
+            ));
+        };
+        if data.is_string() {
+            let s = copy_strict_string(scope, data, "stdin data must be a string or Uint8Array")?;
+            return Ok(StdioMode::Bytes(s.into_bytes()));
+        }
+        if data.is_uint8_array() {
+            let bytes = read_uint8_array(scope, data, "stdin data must be a string or Uint8Array")?;
+            return Ok(StdioMode::Bytes(bytes));
+        }
+        return Err(ExecBindingError::Type(
+            "stdin data must be a string or Uint8Array",
+        ));
+    }
     Err(ExecBindingError::Type(if allow_bytes {
-        "stdin must be 'inherit', 'piped', 'null', a string, or a Uint8Array"
+        "stdin must be 'inherit', 'piped', 'null', a Uint8Array, or { data }"
     } else {
         "stdio mode must be 'inherit', 'piped', or 'null'"
     }))
@@ -703,7 +811,7 @@ fn parse_max_output_bytes(
 fn parse_env_object<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
-) -> Result<Vec<(String, String)>, ExecBindingError> {
+) -> Result<Vec<(String, Option<String>)>, ExecBindingError> {
     let mut pairs = Vec::new();
     visit_plain_object_own(
         scope,
@@ -714,10 +822,11 @@ fn parse_env_object<'s>(
                 return Err(ExecBindingError::invalid_arg("too many env entries"));
             }
             if val.is_undefined() {
+                pairs.push((key.to_owned(), None));
                 return Ok(());
             }
             let v = copy_strict_string(scope, val, "env values must be strings")?;
-            pairs.push((key.to_owned(), v));
+            pairs.push((key.to_owned(), Some(v)));
             Ok(())
         },
     )?;
@@ -1345,11 +1454,14 @@ fn op_vael_exec_validate_envs<'s>(
     value: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let obj = response_obj(scope);
-    let res = (|| -> Result<Vec<(String, String)>, ExecBindingError> {
+    let res = (|| -> Result<Vec<(String, Option<String>)>, ExecBindingError> {
         let pairs = parse_env_object(scope, value)?;
         let mut spec = CommandSpec::new("p")?;
         for (k, v) in &pairs {
-            spec = spec.env(k, v)?;
+            spec = match v {
+                Some(v) => spec.env(k, v)?,
+                None => spec.env_remove(k)?,
+            };
         }
         Ok(pairs)
     })();
@@ -1362,9 +1474,12 @@ fn op_vael_exec_validate_envs<'s>(
                     let ks = v8::String::new(scope, k)
                         .map(Into::into)
                         .unwrap_or_else(|| v8::String::empty(scope).into());
-                    let vs = v8::String::new(scope, v)
-                        .map(Into::into)
-                        .unwrap_or_else(|| v8::String::empty(scope).into());
+                    let vs = match v.as_deref() {
+                        Some(v) => v8::String::new(scope, v)
+                            .map(Into::into)
+                            .unwrap_or_else(|| v8::String::empty(scope).into()),
+                        None => v8::null(scope).into(),
+                    };
                     v8::Array::new_with_elements(scope, &[ks, vs]).into()
                 })
                 .collect();
@@ -1613,7 +1728,10 @@ fn op_vael_exec_parse_command_options<'s>(
                     let pairs = parse_env_object(scope, val)?;
                     let mut spec = CommandSpec::new("p")?;
                     for (k, v) in &pairs {
-                        spec = spec.env(k, v)?;
+                        spec = match v {
+                            Some(v) => spec.env(k, v)?,
+                            None => spec.env_remove(k)?,
+                        };
                     }
                     let items: Vec<v8::Local<'s, v8::Value>> = pairs
                         .iter()
@@ -1621,9 +1739,12 @@ fn op_vael_exec_parse_command_options<'s>(
                             let ks = v8::String::new(scope, k)
                                 .map(Into::into)
                                 .unwrap_or_else(|| v8::String::empty(scope).into());
-                            let vs = v8::String::new(scope, v)
-                                .map(Into::into)
-                                .unwrap_or_else(|| v8::String::empty(scope).into());
+                            let vs = match v {
+                                Some(v) => v8::String::new(scope, v)
+                                    .map(Into::into)
+                                    .unwrap_or_else(|| v8::String::empty(scope).into()),
+                                None => v8::null(scope).into(),
+                            };
                             v8::Array::new_with_elements(scope, &[ks, vs]).into()
                         })
                         .collect();
@@ -1773,6 +1894,7 @@ fn op_vael_exec_parse_command_options<'s>(
                 }
                 Ok(())
             }
+            "signal" => Ok(()),
             "log" => {
                 if !val.is_undefined() {
                     if !val.is_function() {
@@ -2176,6 +2298,10 @@ fn op_vael_exec_spawn<'s>(
         stderr: AsyncMutex::new(stderr),
         stdin_closed: AtomicBool::new(false),
         disposed: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
+        io_slots: StdMutex::new(HashMap::new()),
+        next_io: AtomicU64::new(1),
+        stdin_tokens: StdMutex::new(Vec::new()),
     });
 
     let rid = state
@@ -2186,6 +2312,101 @@ fn op_vael_exec_spawn<'s>(
     set_number(scope, obj, "id", f64::from(rid));
     set_number(scope, obj, "pid", f64::from(pid));
     obj.into()
+}
+
+fn cancel_registered(tokens: &StdMutex<Vec<Arc<AtomicBool>>>) {
+    if let Ok(guard) = tokens.lock() {
+        for token in guard.iter() {
+            token.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn cancel_all_slots(inner: &ChildInner) {
+    if let Ok(guard) = inner.io_slots.lock() {
+        for token in guard.values() {
+            token.store(true, Ordering::Release);
+        }
+    }
+    cancel_registered(&inner.stdin_tokens);
+}
+
+/// Registers a per-operation token. The guard removes it on drop so completed
+/// tokens never accumulate and never cancel a later sibling op.
+fn begin_io_token(
+    inner: &Arc<ChildInner>,
+    stdin: bool,
+    op_id: u64,
+) -> (Arc<AtomicBool>, IoTokenGuard) {
+    let token = if op_id == 0 {
+        Arc::new(AtomicBool::new(inner.disposed.load(Ordering::Acquire)))
+    } else if let Ok(guard) = inner.io_slots.lock()
+        && let Some(existing) = guard.get(&op_id)
+    {
+        Arc::clone(existing)
+    } else {
+        Arc::new(AtomicBool::new(inner.disposed.load(Ordering::Acquire)))
+    };
+    let id = if op_id == 0 {
+        inner.next_io.fetch_add(1, Ordering::Relaxed)
+    } else {
+        op_id
+    };
+    if let Ok(mut guard) = inner.io_slots.lock() {
+        guard.insert(id, Arc::clone(&token));
+    }
+    if stdin && let Ok(mut guard) = inner.stdin_tokens.lock() {
+        guard.push(Arc::clone(&token));
+    }
+    let kept = Arc::clone(&token);
+    (
+        token,
+        IoTokenGuard {
+            inner: Arc::clone(inner),
+            id,
+            token: kept,
+        },
+    )
+}
+
+fn register_cancel_slot(inner: &ChildInner) -> u64 {
+    let id = inner.next_io.fetch_add(1, Ordering::Relaxed);
+    let token = Arc::new(AtomicBool::new(inner.disposed.load(Ordering::Acquire)));
+    if let Ok(mut guard) = inner.io_slots.lock() {
+        guard.insert(id, token);
+    }
+    id
+}
+
+fn cancel_slot(inner: &ChildInner, id: u64) {
+    if let Ok(guard) = inner.io_slots.lock()
+        && let Some(token) = guard.get(&id)
+    {
+        token.store(true, Ordering::Release);
+    }
+}
+
+/// Drops a pre-registered cancel slot that the operation never adopted.
+fn release_cancel_slot(inner: &ChildInner, id: u64) {
+    if id == 0 {
+        return;
+    }
+    if let Ok(mut guard) = inner.io_slots.lock() {
+        guard.remove(&id);
+    }
+}
+
+fn escalate_dispose(child: &mut vaeljs_std::exec::SpawnedChild, signal: Signal, grace: Duration) {
+    let mut guard = child.begin_termination();
+    let child = guard.child();
+    if signal != Signal::SigKill && !grace.is_zero() {
+        let _ = child.kill(signal);
+        // Do not reap during grace: an exited leader still owns the process group.
+        std::thread::sleep(grace);
+    }
+    let _ = child.kill(Signal::SigKill);
+    let _ = child.wait();
+    child.end_termination();
 }
 
 fn get_child_inner(
@@ -2205,11 +2426,91 @@ fn get_child_inner(
     Ok(Arc::clone(&res.inner))
 }
 
+fn timeout_from_ms(timeout_ms: u32) -> Option<Instant> {
+    if timeout_ms == 0 {
+        return None;
+    }
+    Instant::now().checked_add(Duration::from_millis(u64::from(timeout_ms)))
+}
+
+fn spawn_deadline_of(inner: &ChildInner) -> Option<Instant> {
+    let guard = inner
+        .child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.as_ref().and_then(|child| {
+        child
+            .configured_timeout()
+            .and_then(|dur| child.spawned_at().checked_add(dur))
+    })
+}
+
+fn combined_deadline(inner: &ChildInner, op_deadline: Option<Instant>) -> Option<Instant> {
+    match (spawn_deadline_of(inner), op_deadline) {
+        (Some(spawn), Some(op)) => Some(spawn.min(op)),
+        (Some(spawn), None) => Some(spawn),
+        (None, op) => op,
+    }
+}
+
+#[op2]
+fn op_vael_exec_child_begin_cancel<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[smi] rid: ResourceId,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    let Ok(res) = state.resource_table.get::<ChildProcessResource>(rid) else {
+        set_failure(
+            scope,
+            obj,
+            &ExecBindingError::invalid_arg("child process handle is disposed"),
+        );
+        return obj.into();
+    };
+    let id = register_cancel_slot(&res.inner);
+    set_bool(scope, obj, "ok", true);
+    set_number(scope, obj, "id", id as f64);
+    obj.into()
+}
+
+#[op2]
+fn op_vael_exec_child_cancel_op<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[smi] rid: ResourceId,
+    #[smi] op_id: u32,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    if let Ok(res) = state.resource_table.get::<ChildProcessResource>(rid) {
+        cancel_slot(&res.inner, u64::from(op_id));
+    }
+    set_bool(scope, obj, "ok", true);
+    obj.into()
+}
+
+#[op2]
+fn op_vael_exec_child_end_cancel<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[smi] rid: ResourceId,
+    #[smi] op_id: u32,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    if let Ok(res) = state.resource_table.get::<ChildProcessResource>(rid) {
+        release_cancel_slot(&res.inner, u64::from(op_id));
+    }
+    set_bool(scope, obj, "ok", true);
+    obj.into()
+}
+
 #[op2]
 async fn op_vael_exec_child_write_stdin(
     state: Rc<RefCell<OpState>>,
     #[smi] rid: ResourceId,
     #[scoped] data: StdinDataArg,
+    #[smi] timeout_ms: u32,
+    #[smi] op_id: u32,
 ) -> ExecOpOutcome {
     let bytes = match data.0 {
         Ok(b) => b,
@@ -2220,27 +2521,34 @@ async fn op_vael_exec_child_write_stdin(
         Err(err) => return ExecOpOutcome::Err(err),
     };
 
-    let mut stdin_guard = inner.stdin.lock().await;
-    if inner.stdin_closed.load(Ordering::Acquire) || inner.disposed.load(Ordering::Acquire) {
-        drop(stdin_guard.take());
-        return ExecOpOutcome::Err(ExecBindingError::invalid_arg(
-            "child stdin is not piped or already closed",
-        ));
-    }
-    let Some(mut pipe) = stdin_guard.take() else {
-        return ExecOpOutcome::Err(ExecBindingError::invalid_arg(
-            "child stdin is not piped or already closed",
-        ));
+    let pipe = {
+        let mut stdin_guard = inner.stdin.lock().await;
+        if inner.stdin_closed.load(Ordering::Acquire) || inner.disposed.load(Ordering::Acquire) {
+            drop(stdin_guard.take());
+            return ExecOpOutcome::Err(ExecBindingError::invalid_arg(
+                "child stdin is not piped or already closed",
+            ));
+        }
+        let Some(pipe) = stdin_guard.take() else {
+            return ExecOpOutcome::Err(ExecBindingError::invalid_arg(
+                "child stdin is not piped or already closed",
+            ));
+        };
+        pipe
     };
-
+    let (cancel, _guard) = begin_io_token(&inner, true, u64::from(op_id));
+    let cancel_for_worker = Arc::clone(&cancel);
+    let deadline = combined_deadline(&inner, timeout_from_ms(timeout_ms));
     let join = match spawn_blocking_work(&state, move || {
-        let res = pipe
-            .write_all(&bytes)
-            .and_then(|()| pipe.flush())
-            .map_err(|err| ExecError::Io {
-                context: "write child stdin",
+        let mut pipe = pipe;
+        let res = vaeljs_std::exec::interruptible_io(&cancel_for_worker, deadline, || {
+            vaeljs_std::exec::write_cancellable(&mut pipe, &bytes, &cancel_for_worker, deadline)?;
+            pipe.flush().map_err(|err| ExecError::Io {
+                context: "flush child stdin",
                 source: err,
-            });
+            })?;
+            Ok(())
+        });
         (pipe, res)
     }) {
         Ok(h) => h,
@@ -2251,8 +2559,9 @@ async fn op_vael_exec_child_write_stdin(
         Ok((pipe, res)) => {
             if !inner.stdin_closed.load(Ordering::Acquire)
                 && !inner.disposed.load(Ordering::Acquire)
+                && !cancel.load(Ordering::Acquire)
             {
-                *stdin_guard = Some(pipe);
+                *inner.stdin.lock().await = Some(pipe);
             }
             match res {
                 Ok(()) => ExecOpOutcome::Unit,
@@ -2275,6 +2584,7 @@ fn op_vael_exec_child_close_stdin<'s>(
     let obj = response_obj(scope);
     if let Ok(res) = state.resource_table.get::<ChildProcessResource>(rid) {
         res.inner.stdin_closed.store(true, Ordering::Release);
+        cancel_registered(&res.inner.stdin_tokens);
         if let Ok(mut guard) = res.inner.stdin.try_lock() {
             drop(guard.take());
         }
@@ -2283,30 +2593,50 @@ fn op_vael_exec_child_close_stdin<'s>(
     obj.into()
 }
 
+fn map_stream_err(err: ExecError, context: &'static str) -> ExecError {
+    match err {
+        ExecError::Aborted | ExecError::Timeout { .. } | ExecError::InvalidArgument { .. } => err,
+        other => ExecError::Io {
+            context,
+            source: io::Error::other(other.to_string()),
+        },
+    }
+}
+
+#[cfg(unix)]
 fn read_pipe_chunk(
-    pipe: &mut impl io::Read,
+    pipe: &mut impl std::os::fd::AsRawFd,
     max_bytes: usize,
+    cancel: &Arc<AtomicBool>,
+    deadline: Option<Instant>,
     context: &'static str,
 ) -> Result<Vec<u8>, ExecError> {
     if max_bytes == 0 {
         return Ok(Vec::new());
     }
     let mut buf = vec![0u8; max_bytes.min(DEFAULT_READ_CHUNK_BYTES)];
-    loop {
-        match pipe.read(&mut buf) {
-            Ok(n) => {
-                buf.truncate(n);
-                return Ok(buf);
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(ExecError::Io {
-                    context,
-                    source: err,
-                });
-            }
-        }
+    let n = vaeljs_std::exec::read_cancellable(pipe, &mut buf, cancel, deadline)
+        .map_err(|err| map_stream_err(err, context))?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+fn read_pipe_chunk(
+    pipe: &mut impl io::Read,
+    max_bytes: usize,
+    cancel: &Arc<AtomicBool>,
+    deadline: Option<Instant>,
+    context: &'static str,
+) -> Result<Vec<u8>, ExecError> {
+    if max_bytes == 0 {
+        return Ok(Vec::new());
     }
+    let mut buf = vec![0u8; max_bytes.min(DEFAULT_READ_CHUNK_BYTES)];
+    let n = vaeljs_std::exec::read_cancellable(pipe, &mut buf, cancel, deadline)
+        .map_err(|err| map_stream_err(err, context))?;
+    buf.truncate(n);
+    Ok(buf)
 }
 
 #[op2]
@@ -2314,6 +2644,8 @@ async fn op_vael_exec_child_read_stdout(
     state: Rc<RefCell<OpState>>,
     #[smi] rid: ResourceId,
     #[scoped] max_bytes: ReadMaxBytesArg,
+    #[smi] timeout_ms: u32,
+    #[smi] op_id: u32,
 ) -> ExecOpOutcome {
     let max_bytes = match max_bytes.0 {
         Ok(n) => n,
@@ -2329,15 +2661,29 @@ async fn op_vael_exec_child_read_stdout(
         Err(err) => return ExecOpOutcome::Err(err),
     };
 
-    let mut guard = inner.stdout.lock().await;
-    let Some(mut pipe) = guard.take() else {
-        return ExecOpOutcome::Err(ExecBindingError::invalid_arg(
-            "child stdout is not piped or already taken",
-        ));
+    let pipe = {
+        let mut guard = inner.stdout.lock().await;
+        let Some(pipe) = guard.take() else {
+            return ExecOpOutcome::Err(ExecBindingError::invalid_arg(
+                "child stdout is not piped or already taken",
+            ));
+        };
+        pipe
     };
-
+    let (cancel, _guard) = begin_io_token(&inner, false, u64::from(op_id));
+    let cancel_for_worker = Arc::clone(&cancel);
+    let deadline = combined_deadline(&inner, timeout_from_ms(timeout_ms));
     let join = match spawn_blocking_work(&state, move || {
-        let res = read_pipe_chunk(&mut pipe, max_bytes, "read child stdout");
+        let mut pipe = pipe;
+        let res = vaeljs_std::exec::interruptible_io(&cancel_for_worker, deadline, || {
+            read_pipe_chunk(
+                &mut pipe,
+                max_bytes,
+                &cancel_for_worker,
+                deadline,
+                "read child stdout",
+            )
+        });
         (pipe, res)
     }) {
         Ok(h) => h,
@@ -2346,8 +2692,8 @@ async fn op_vael_exec_child_read_stdout(
 
     match join.await {
         Ok((pipe, res)) => {
-            if !inner.disposed.load(Ordering::Acquire) {
-                *guard = Some(pipe);
+            if !inner.disposed.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+                *inner.stdout.lock().await = Some(pipe);
             }
             match res {
                 Ok(bytes) => ExecOpOutcome::Bytes(bytes),
@@ -2366,6 +2712,8 @@ async fn op_vael_exec_child_read_stderr(
     state: Rc<RefCell<OpState>>,
     #[smi] rid: ResourceId,
     #[scoped] max_bytes: ReadMaxBytesArg,
+    #[smi] timeout_ms: u32,
+    #[smi] op_id: u32,
 ) -> ExecOpOutcome {
     let max_bytes = match max_bytes.0 {
         Ok(n) => n,
@@ -2381,15 +2729,29 @@ async fn op_vael_exec_child_read_stderr(
         Err(err) => return ExecOpOutcome::Err(err),
     };
 
-    let mut guard = inner.stderr.lock().await;
-    let Some(mut pipe) = guard.take() else {
-        return ExecOpOutcome::Err(ExecBindingError::invalid_arg(
-            "child stderr is not piped or already taken",
-        ));
+    let pipe = {
+        let mut guard = inner.stderr.lock().await;
+        let Some(pipe) = guard.take() else {
+            return ExecOpOutcome::Err(ExecBindingError::invalid_arg(
+                "child stderr is not piped or already taken",
+            ));
+        };
+        pipe
     };
-
+    let (cancel, _guard) = begin_io_token(&inner, false, u64::from(op_id));
+    let cancel_for_worker = Arc::clone(&cancel);
+    let deadline = combined_deadline(&inner, timeout_from_ms(timeout_ms));
     let join = match spawn_blocking_work(&state, move || {
-        let res = read_pipe_chunk(&mut pipe, max_bytes, "read child stderr");
+        let mut pipe = pipe;
+        let res = vaeljs_std::exec::interruptible_io(&cancel_for_worker, deadline, || {
+            read_pipe_chunk(
+                &mut pipe,
+                max_bytes,
+                &cancel_for_worker,
+                deadline,
+                "read child stderr",
+            )
+        });
         (pipe, res)
     }) {
         Ok(h) => h,
@@ -2398,8 +2760,8 @@ async fn op_vael_exec_child_read_stderr(
 
     match join.await {
         Ok((pipe, res)) => {
-            if !inner.disposed.load(Ordering::Acquire) {
-                *guard = Some(pipe);
+            if !inner.disposed.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+                *inner.stderr.lock().await = Some(pipe);
             }
             match res {
                 Ok(bytes) => ExecOpOutcome::Bytes(bytes),
@@ -2411,6 +2773,20 @@ async fn op_vael_exec_child_read_stderr(
             source: io::Error::other("stderr reader task panicked or was cancelled"),
         })),
     }
+}
+
+#[op2]
+fn op_vael_exec_child_cancel<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[smi] rid: ResourceId,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    if let Ok(res) = state.resource_table.get::<ChildProcessResource>(rid) {
+        cancel_all_slots(&res.inner);
+    }
+    set_bool(scope, obj, "ok", true);
+    obj.into()
 }
 
 #[op2]
@@ -2462,8 +2838,12 @@ fn op_vael_exec_child_kill<'s>(
     obj.into()
 }
 
-fn wait_child_inner_blocking(inner: &ChildInner) -> Result<CommandStatus, ExecError> {
-    let (status, _) = wait_with_optional_timeout(inner, None, None)?;
+fn wait_child_inner_blocking(
+    inner: &ChildInner,
+    timeout_override: Option<Duration>,
+    cancel: &AtomicBool,
+) -> Result<CommandStatus, ExecError> {
+    let (status, _) = wait_with_optional_timeout(inner, timeout_override, None, None, cancel)?;
     Ok(status)
 }
 
@@ -2506,7 +2886,14 @@ fn op_vael_exec_child_try_wait<'s>(
         );
         return obj.into();
     };
+    if child.is_terminating() {
+        set_bool(scope, obj, "ok", true);
+        let null_val: v8::Local<'s, v8::Value> = v8::null(scope).into();
+        set(scope, obj, "value", null_val);
+        return obj.into();
+    }
     match child.try_wait() {
+        // `try_wait` refuses to reap while the termination latch is set.
         Ok(Some(status)) => {
             set_bool(scope, obj, "ok", true);
             let val = command_status_to_v8(scope, &status);
@@ -2526,12 +2913,22 @@ fn op_vael_exec_child_try_wait<'s>(
 async fn op_vael_exec_child_wait(
     state: Rc<RefCell<OpState>>,
     #[smi] rid: ResourceId,
+    #[smi] timeout_ms: u32,
+    #[smi] op_id: u32,
 ) -> ExecOpOutcome {
     let inner = match get_child_inner(&state, rid) {
         Ok(i) => i,
         Err(err) => return ExecOpOutcome::Err(err),
     };
-    let join = match spawn_blocking_work(&state, move || wait_child_inner_blocking(&inner)) {
+    let (cancel, _guard) = begin_io_token(&inner, false, u64::from(op_id));
+    let timeout_override = if timeout_ms == 0 {
+        None
+    } else {
+        Some(Duration::from_millis(u64::from(timeout_ms)))
+    };
+    let join = match spawn_blocking_work(&state, move || {
+        wait_child_inner_blocking(&inner, timeout_override, &cancel)
+    }) {
         Ok(h) => h,
         Err(err) => return ExecOpOutcome::Err(err),
     };
@@ -2550,16 +2947,34 @@ struct PipeDrainState {
     buf: Vec<u8>,
     done: bool,
     err: Option<io::Error>,
+    budget: Option<vaeljs_std::exec::OutputBudgetHold>,
+}
+
+fn park_drain_budget(
+    state: &mut PipeDrainState,
+    hold: &mut Option<vaeljs_std::exec::OutputBudgetHold>,
+) {
+    if state.budget.is_none() {
+        state.budget = hold.take();
+    }
 }
 
 struct PipeDrainHandle {
     signal: Arc<(StdMutex<PipeDrainState>, Condvar)>,
     cancel: Arc<AtomicBool>,
+    thread_id: Arc<AtomicU32>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PipeDrainHandle {
-    fn collect(&self, deadline: Option<Instant>) -> (Vec<u8>, Option<io::Error>) {
+    fn collect(
+        &self,
+        deadline: Option<Instant>,
+    ) -> (
+        Vec<u8>,
+        Option<io::Error>,
+        Option<vaeljs_std::exec::OutputBudgetHold>,
+    ) {
         let (lock, cvar) = &*self.signal;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = match deadline {
@@ -2577,22 +2992,28 @@ impl PipeDrainHandle {
                 }
             }
         };
-        (std::mem::take(&mut state.buf), state.err.take())
+        (
+            std::mem::take(&mut state.buf),
+            state.err.take(),
+            state.budget.take(),
+        )
     }
 
     fn finish(self, force_stop: bool) {
-        if force_stop {
-            self.cancel.store(true, Ordering::Release);
-        }
         if let Some(join) = self.join {
-            #[cfg(unix)]
-            {
-                let _ = join.join();
+            if force_stop {
+                self.cancel.store(true, Ordering::Release);
+                let thread_id = self.thread_id.load(Ordering::Acquire);
+                loop {
+                    vaeljs_std::exec::cancel_thread_io(thread_id);
+                    if join.is_finished() {
+                        let _ = join.join();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
-            #[cfg(not(unix))]
-            if !force_stop {
-                let _ = join.join();
-            }
+            let _ = join.join();
         }
     }
 }
@@ -2602,27 +3023,36 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
     pipe: P,
     max_bytes: usize,
     exceeded: Arc<AtomicBool>,
+    budget_exceeded: Arc<AtomicBool>,
+    sibling_cancel: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
 ) -> PipeDrainHandle {
-    let mut stream = UnixStream::from(pipe.into());
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+    let mut stream = std::fs::File::from(pipe.into());
     let signal = Arc::new((StdMutex::new(PipeDrainState::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
     let worker_cancel = Arc::clone(&cancel);
     let join = std::thread::spawn(move || {
         let mut scratch = [0u8; 64 * 1024];
+        let mut hold = vaeljs_std::exec::OutputBudgetHold::charge(0).ok();
         loop {
-            if worker_cancel.load(Ordering::Acquire) {
+            if worker_cancel.load(Ordering::Acquire) || sibling_cancel.load(Ordering::Acquire) {
                 let (lock, cvar) = &*worker_signal;
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                park_drain_budget(&mut state, &mut hold);
                 state.done = true;
                 cvar.notify_all();
                 break;
             }
-            match stream.read(&mut scratch) {
+            match vaeljs_std::exec::read_cancellable(
+                &mut stream,
+                &mut scratch,
+                &worker_cancel,
+                None,
+            ) {
                 Ok(0) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    park_drain_budget(&mut state, &mut hold);
                     state.done = true;
                     cvar.notify_all();
                     break;
@@ -2630,10 +3060,34 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
                 Ok(n) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if hold.is_none() {
+                        hold = state.budget.take();
+                    }
+                    if hold.is_none() {
+                        state.done = true;
+                        cvar.notify_all();
+                        break;
+                    }
                     let remaining = max_bytes.saturating_sub(state.buf.len());
+                    let take = n.min(remaining);
+                    if !vaeljs_std::exec::charge_captured_chunk(
+                        &mut hold,
+                        take,
+                        &budget_exceeded,
+                        &sibling_cancel,
+                    ) {
+                        vaeljs_std::exec::discard_uncharged_capture(&mut state.buf);
+                        state.budget = None;
+                        state.done = true;
+                        cvar.notify_all();
+                        drop(state);
+                        drop(stream);
+                        break;
+                    }
                     if n > remaining {
                         state.buf.extend_from_slice(&scratch[..remaining]);
                         exceeded.store(true, Ordering::Release);
+                        park_drain_budget(&mut state, &mut hold);
                         state.done = true;
                         cvar.notify_all();
                         drop(state);
@@ -2642,21 +3096,15 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
                         break;
                     }
                     state.buf.extend_from_slice(&scratch[..n]);
+                    park_drain_budget(&mut state, &mut hold);
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
+                Err(vaeljs_std::exec::ExecError::Aborted)
+                | Err(vaeljs_std::exec::ExecError::Timeout { .. }) => continue,
                 Err(err) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    state.err = Some(err);
+                    state.err = Some(io::Error::other(err.to_string()));
+                    park_drain_budget(&mut state, &mut hold);
                     state.done = true;
                     cvar.notify_all();
                     drop(state);
@@ -2669,6 +3117,7 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
     PipeDrainHandle {
         signal,
         cancel,
+        thread_id: Arc::new(AtomicU32::new(0)),
         join: Some(join),
     }
 }
@@ -2678,25 +3127,38 @@ fn spawn_generic_pipe_drain(
     mut pipe: impl io::Read + Send + 'static,
     max_bytes: usize,
     exceeded: Arc<AtomicBool>,
+    budget_exceeded: Arc<AtomicBool>,
+    sibling_cancel: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
 ) -> PipeDrainHandle {
     let signal = Arc::new((StdMutex::new(PipeDrainState::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
     let worker_cancel = Arc::clone(&cancel);
+    let thread_id = Arc::new(AtomicU32::new(0));
+    let worker_tid = Arc::clone(&thread_id);
     let join = std::thread::spawn(move || {
+        worker_tid.store(
+            vaeljs_std::exec::current_exec_thread_id(),
+            Ordering::Release,
+        );
         let mut scratch = [0u8; 64 * 1024];
+        let mut hold = vaeljs_std::exec::OutputBudgetHold::charge(0).ok();
         loop {
-            if worker_cancel.load(Ordering::Acquire) {
+            if worker_cancel.load(Ordering::Acquire) || sibling_cancel.load(Ordering::Acquire) {
                 let (lock, cvar) = &*worker_signal;
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                park_drain_budget(&mut state, &mut hold);
                 state.done = true;
                 cvar.notify_all();
                 break;
             }
-            match pipe.read(&mut scratch) {
+            match vaeljs_std::exec::interruptible_io(&worker_cancel, None, || {
+                vaeljs_std::exec::read_cancellable(&mut pipe, &mut scratch, &worker_cancel, None)
+            }) {
                 Ok(0) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    park_drain_budget(&mut state, &mut hold);
                     state.done = true;
                     cvar.notify_all();
                     break;
@@ -2704,10 +3166,34 @@ fn spawn_generic_pipe_drain(
                 Ok(n) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if hold.is_none() {
+                        hold = state.budget.take();
+                    }
+                    if hold.is_none() {
+                        state.done = true;
+                        cvar.notify_all();
+                        break;
+                    }
                     let remaining = max_bytes.saturating_sub(state.buf.len());
+                    let take = n.min(remaining);
+                    if !vaeljs_std::exec::charge_captured_chunk(
+                        &mut hold,
+                        take,
+                        &budget_exceeded,
+                        &sibling_cancel,
+                    ) {
+                        vaeljs_std::exec::discard_uncharged_capture(&mut state.buf);
+                        state.budget = None;
+                        state.done = true;
+                        cvar.notify_all();
+                        drop(state);
+                        drop(pipe);
+                        break;
+                    }
                     if n > remaining {
                         state.buf.extend_from_slice(&scratch[..remaining]);
                         exceeded.store(true, Ordering::Release);
+                        park_drain_budget(&mut state, &mut hold);
                         state.done = true;
                         cvar.notify_all();
                         drop(state);
@@ -2715,12 +3201,15 @@ fn spawn_generic_pipe_drain(
                         break;
                     }
                     state.buf.extend_from_slice(&scratch[..n]);
+                    park_drain_budget(&mut state, &mut hold);
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(vaeljs_std::exec::ExecError::Aborted)
+                | Err(vaeljs_std::exec::ExecError::Timeout { .. }) => continue,
                 Err(err) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    state.err = Some(err);
+                    state.err = Some(io::Error::other(err.to_string()));
+                    park_drain_budget(&mut state, &mut hold);
                     state.done = true;
                     cvar.notify_all();
                     break;
@@ -2731,7 +3220,25 @@ fn spawn_generic_pipe_drain(
     PipeDrainHandle {
         signal,
         cancel,
+        thread_id,
         join: Some(join),
+    }
+}
+
+/// Clears the child's termination latch whenever the wait loop exits.
+struct TerminationLatchGuard<'a> {
+    child: &'a StdMutex<Option<SpawnedChild>>,
+}
+
+impl Drop for TerminationLatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(child) = guard.as_mut() {
+            child.end_termination();
+        }
     }
 }
 
@@ -2739,16 +3246,58 @@ fn wait_with_optional_timeout(
     inner: &ChildInner,
     timeout_override: Option<Duration>,
     output_exceeded: Option<(&Arc<AtomicBool>, &Arc<AtomicBool>)>,
+    budget_exceeded: Option<&AtomicBool>,
+    cancel: &AtomicBool,
 ) -> Result<(CommandStatus, bool), ExecError> {
-    let deadline = timeout_override
-        .or(inner.timeout)
-        .and_then(|d| Instant::now().checked_add(d));
+    // The grace-period latch spans lock releases; clear it on every exit path.
+    let _termination_guard = TerminationLatchGuard {
+        child: &inner.child,
+    };
+    let spawned_at = {
+        let guard = inner
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .map(vaeljs_std::exec::SpawnedChild::spawned_at)
+    };
+    let spawn_deadline =
+        spawned_at.and_then(|start| inner.timeout.and_then(|d| start.checked_add(d)));
+    let op_deadline = timeout_override.and_then(|d| Instant::now().checked_add(d));
+    let deadline = match (spawn_deadline, op_deadline) {
+        (Some(spawn), Some(op)) => Some(spawn.min(op)),
+        (Some(spawn), None) => Some(spawn),
+        (None, op) => op,
+    };
     let mut sleep_dur = Duration::from_millis(1);
     let mut timed_out = false;
     let mut escalated = false;
     let mut escalate_at: Option<Instant> = None;
 
     loop {
+        if budget_exceeded.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            let mut guard = inner
+                .child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref mut child) = *guard {
+                let _ = child.kill(Signal::SigKill);
+                let _ = child.wait();
+                child.end_termination();
+            }
+            return Err(ExecError::OutputBudgetExceeded);
+        }
+        if cancel.load(Ordering::Acquire) {
+            let mut guard = inner
+                .child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref mut child) = *guard {
+                escalate_dispose(child, inner.kill_signal, inner.kill_grace);
+            }
+            return Err(ExecError::Aborted);
+        }
         if inner.disposed.load(Ordering::Acquire) {
             return Err(ExecError::InvalidArgument {
                 reason: "child process handle is disposed",
@@ -2764,9 +3313,56 @@ fn wait_with_optional_timeout(
                     reason: "child process handle is disposed",
                 });
             };
-            if child.try_wait()?.is_some() {
-                let mut status = child.wait()?;
-                if timed_out {
+            let now = Instant::now();
+            if !timed_out && deadline.is_some_and(|dl| now >= dl) {
+                timed_out = true;
+                if let Some(mut status) = child.cached_status() {
+                    child.mark_timed_out();
+                    status.timed_out = true;
+                    status.success = false;
+                    return Ok((status, true));
+                }
+                let _ = child.kill(inner.kill_signal);
+                if inner.kill_signal == Signal::SigKill || inner.kill_grace.is_zero() {
+                    if inner.kill_signal != Signal::SigKill {
+                        let _ = child.kill(Signal::SigKill);
+                    }
+                    escalated = true;
+                } else {
+                    child.latch_termination();
+                    escalate_at = now.checked_add(inner.kill_grace);
+                }
+            }
+            // During grace, do not reap. An exited leader still owns the group,
+            // so the final SIGKILL must be sent to `-pgid` before `wait`.
+            // `terminating` stays set across lock releases so a concurrent
+            // `tryWait` cannot reap the leader first.
+            if timed_out && !escalated {
+                if child.leader_exited_unreaped() {
+                    let _ = child.kill(Signal::SigKill);
+                    let status = child.wait();
+                    child.end_termination();
+                    let mut status = status?;
+                    child.mark_timed_out();
+                    status.timed_out = true;
+                    status.success = false;
+                    return Ok((status, true));
+                }
+                if let Some(ea) = escalate_at
+                    && now >= ea
+                {
+                    let _ = child.kill(Signal::SigKill);
+                    child.end_termination();
+                    escalated = true;
+                }
+            } else if child.poll_reap()?.is_some() {
+                let status = child.wait();
+                child.end_termination();
+                let mut status = status?;
+                if status.timed_out || timed_out || deadline.is_some_and(|dl| Instant::now() >= dl)
+                {
+                    timed_out = true;
+                    child.mark_timed_out();
                     status.timed_out = true;
                     status.success = false;
                 }
@@ -2776,36 +3372,15 @@ fn wait_with_optional_timeout(
                 && (out_ex.load(Ordering::Acquire) || err_ex.load(Ordering::Acquire))
             {
                 let _ = child.kill(Signal::SigKill);
-                let mut status = child.wait()?;
+                let status = child.wait();
+                child.end_termination();
+                let mut status = status?;
                 if timed_out {
+                    child.mark_timed_out();
                     status.timed_out = true;
                     status.success = false;
                 }
                 return Ok((status, timed_out));
-            }
-            let now = Instant::now();
-            if !timed_out
-                && let Some(dl) = deadline
-                && now >= dl
-            {
-                timed_out = true;
-                let _ = child.kill(inner.kill_signal);
-                if inner.kill_signal == Signal::SigKill || inner.kill_grace.is_zero() {
-                    if inner.kill_signal != Signal::SigKill {
-                        let _ = child.kill(Signal::SigKill);
-                    }
-                    escalated = true;
-                } else {
-                    escalate_at = now.checked_add(inner.kill_grace);
-                }
-            }
-            if timed_out
-                && !escalated
-                && let Some(ea) = escalate_at
-                && now >= ea
-            {
-                let _ = child.kill(Signal::SigKill);
-                escalated = true;
             }
         }
         std::thread::sleep(sleep_dur);
@@ -2858,6 +3433,7 @@ impl<'a> FromV8<'a> for ChildOutputOptionsArg {
                     }
                     Ok(())
                 }
+                "signal" => Ok(()),
                 _ => Err(ExecBindingError::Type("unknown waitWithOutput option")),
             },
         );
@@ -2870,6 +3446,7 @@ async fn op_vael_exec_child_output(
     state: Rc<RefCell<OpState>>,
     #[smi] rid: ResourceId,
     #[scoped] opts: ChildOutputOptionsArg,
+    #[smi] op_id: u32,
 ) -> ExecOpOutcome {
     let opts = match opts.0 {
         Ok(o) => o,
@@ -2905,46 +3482,78 @@ async fn op_vael_exec_child_output(
         .or(inner.timeout)
         .and_then(|d| Instant::now().checked_add(d));
 
+    let (cancel, _guard) = begin_io_token(&inner, false, u64::from(op_id));
     let join = match spawn_blocking_work(&state, move || {
         let max_bytes = opts.max_output_bytes.unwrap_or(inner.max_output_bytes);
         let out_exceeded = Arc::new(AtomicBool::new(false));
         let err_exceeded = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::new(AtomicBool::new(false));
+        let budget_exceeded = Arc::new(AtomicBool::new(false));
+        let sibling_cancel = Arc::new(AtomicBool::new(false));
 
         #[cfg(unix)]
         let out_handle = stdout_pipe.map(|p| {
-            spawn_unix_pipe_drain(p, max_bytes, Arc::clone(&out_exceeded), Arc::clone(&cancel))
+            spawn_unix_pipe_drain(
+                p,
+                max_bytes,
+                Arc::clone(&out_exceeded),
+                Arc::clone(&budget_exceeded),
+                Arc::clone(&sibling_cancel),
+                Arc::clone(&cancel),
+            )
         });
         #[cfg(not(unix))]
         let out_handle = stdout_pipe.map(|p| {
-            spawn_generic_pipe_drain(p, max_bytes, Arc::clone(&out_exceeded), Arc::clone(&cancel))
+            spawn_generic_pipe_drain(
+                p,
+                max_bytes,
+                Arc::clone(&out_exceeded),
+                Arc::clone(&budget_exceeded),
+                Arc::clone(&sibling_cancel),
+                Arc::clone(&cancel),
+            )
         });
 
         #[cfg(unix)]
         let err_handle = stderr_pipe.map(|p| {
-            spawn_unix_pipe_drain(p, max_bytes, Arc::clone(&err_exceeded), Arc::clone(&cancel))
+            spawn_unix_pipe_drain(
+                p,
+                max_bytes,
+                Arc::clone(&err_exceeded),
+                Arc::clone(&budget_exceeded),
+                Arc::clone(&sibling_cancel),
+                Arc::clone(&cancel),
+            )
         });
         #[cfg(not(unix))]
         let err_handle = stderr_pipe.map(|p| {
-            spawn_generic_pipe_drain(p, max_bytes, Arc::clone(&err_exceeded), Arc::clone(&cancel))
+            spawn_generic_pipe_drain(
+                p,
+                max_bytes,
+                Arc::clone(&err_exceeded),
+                Arc::clone(&budget_exceeded),
+                Arc::clone(&sibling_cancel),
+                Arc::clone(&cancel),
+            )
         });
 
-        let wait_res =
-            wait_with_optional_timeout(&inner, opts.timeout, Some((&out_exceeded, &err_exceeded)));
+        let wait_res = wait_with_optional_timeout(
+            &inner,
+            opts.timeout,
+            Some((&out_exceeded, &err_exceeded)),
+            Some(&budget_exceeded),
+            &cancel,
+        );
         let timed_out = wait_res.as_ref().is_ok_and(|(_, t)| *t);
         let exceeded = out_exceeded.load(Ordering::Acquire) || err_exceeded.load(Ordering::Acquire);
-        let drain_deadline = if timed_out || wait_res.is_err() || exceeded {
-            Instant::now().checked_add(Duration::from_millis(75))
-        } else {
-            overall_deadline
-        };
+        let _ = (timed_out, exceeded, overall_deadline);
+        let drain_deadline = Instant::now().checked_add(Duration::from_millis(250));
 
-        let (stdout, out_err) = out_handle
+        let (stdout, out_err, stdout_hold) = out_handle
             .as_ref()
-            .map_or((Vec::new(), None), |h| h.collect(drain_deadline));
-        let (stderr, err_err) = err_handle
+            .map_or((Vec::new(), None, None), |h| h.collect(drain_deadline));
+        let (stderr, err_err, stderr_hold) = err_handle
             .as_ref()
-            .map_or((Vec::new(), None), |h| h.collect(drain_deadline));
+            .map_or((Vec::new(), None, None), |h| h.collect(drain_deadline));
 
         if drain_deadline.is_some() {
             cancel.store(true, Ordering::Release);
@@ -2956,18 +3565,32 @@ async fn op_vael_exec_child_output(
             h.finish(drain_deadline.is_some());
         }
 
+        if budget_exceeded.load(Ordering::Acquire) {
+            return Err(ExecError::OutputBudgetExceeded);
+        }
         let (status, timed_out) = wait_res?;
+        if budget_exceeded.load(Ordering::Acquire) {
+            return Err(ExecError::OutputBudgetExceeded);
+        }
 
         if out_exceeded.load(Ordering::Acquire) {
             return Err(ExecError::OutputTooLarge {
                 limit: max_bytes,
                 stream: "stdout",
+                stdout,
+                stderr,
+                stdout_hold: stdout_hold.map(Arc::new),
+                stderr_hold: stderr_hold.map(Arc::new),
             });
         }
         if err_exceeded.load(Ordering::Acquire) {
             return Err(ExecError::OutputTooLarge {
                 limit: max_bytes,
                 stream: "stderr",
+                stdout,
+                stderr,
+                stdout_hold: stdout_hold.map(Arc::new),
+                stderr_hold: stderr_hold.map(Arc::new),
             });
         }
         if let Some(e) = out_err.or(err_err)
@@ -2979,6 +3602,13 @@ async fn op_vael_exec_child_output(
             });
         }
 
+        let mut budget = Vec::new();
+        if let Some(hold) = stdout_hold {
+            budget.push(Arc::new(hold));
+        }
+        if let Some(hold) = stderr_hold {
+            budget.push(Arc::new(hold));
+        }
         Ok(CommandOutput {
             code: status.code,
             signal: status.signal,
@@ -2987,6 +3617,7 @@ async fn op_vael_exec_child_output(
             stderr,
             timed_out,
             truncated: false,
+            budget,
         })
     }) {
         Ok(h) => h,
@@ -3024,8 +3655,7 @@ async fn op_vael_exec_child_dispose(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(mut child) = guard.take() {
-            let _ = child.kill(Signal::SigKill);
-            let _ = child.wait();
+            escalate_dispose(&mut child, inner.kill_signal, inner.kill_grace);
         }
     }) {
         let _ = join.await;
@@ -3340,6 +3970,10 @@ deno_core::extension!(
         op_vael_exec_spawn,
         op_vael_exec_child_write_stdin,
         op_vael_exec_child_close_stdin,
+        op_vael_exec_child_cancel,
+        op_vael_exec_child_begin_cancel,
+        op_vael_exec_child_end_cancel,
+        op_vael_exec_child_cancel_op,
         op_vael_exec_child_read_stdout,
         op_vael_exec_child_read_stderr,
         op_vael_exec_child_kill,
@@ -3347,6 +3981,7 @@ deno_core::extension!(
         op_vael_exec_child_wait,
         op_vael_exec_child_output,
         op_vael_exec_child_dispose,
+        op_vael_exec_clone_budgeted_bytes,
         op_vael_exec_which_sync,
         op_vael_exec_which_async,
         op_vael_exec_which_all_sync,

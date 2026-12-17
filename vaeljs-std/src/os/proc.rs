@@ -14,6 +14,97 @@
 /// Maximum number of processes returned by [`list`].
 pub const MAX_PROCESS_COUNT: usize = 65_536;
 
+/// Aggregate string-byte budget for one [`list`] or [`find_by_name`] call (`32 MiB`).
+///
+/// Enumeration stops when the next record would exceed this budget so a host
+/// with huge command lines cannot materialize gigabytes of transient strings.
+pub const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+/// Options for [`list_with`], [`get_with`], and [`find_by_name_with`].
+///
+/// `include_cmdline` defaults to `true` so existing callers keep receiving
+/// argument vectors. Command lines are world-readable on a default Linux
+/// procfs and routinely contain secrets; pass `include_cmdline: false` to skip
+/// that read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcQuery {
+    /// Maximum records to return, clamped to [`MAX_PROCESS_COUNT`].
+    pub max_processes: usize,
+    /// When `false`, `cmdline` is left empty and the platform argv file is not read.
+    pub include_cmdline: bool,
+}
+
+impl Default for ProcQuery {
+    fn default() -> Self {
+        Self {
+            max_processes: MAX_PROCESS_COUNT,
+            include_cmdline: true,
+        }
+    }
+}
+
+impl ProcQuery {
+    fn clamped(self) -> Self {
+        Self {
+            max_processes: self.max_processes.min(MAX_PROCESS_COUNT),
+            include_cmdline: self.include_cmdline,
+        }
+    }
+}
+
+pub(crate) struct ByteBudget {
+    remaining: usize,
+    count: usize,
+    max_count: usize,
+}
+
+impl ByteBudget {
+    pub(crate) fn new(query: &ProcQuery) -> Self {
+        Self {
+            remaining: MAX_TOTAL_BYTES,
+            count: 0,
+            max_count: query.max_processes.min(MAX_PROCESS_COUNT),
+        }
+    }
+
+    /// Pushes `info` when it fits the count and byte budget.
+    ///
+    /// Returns `false` when enumeration must stop (the record is not stored).
+    pub(crate) fn try_push(&mut self, out: &mut Vec<ProcessInfo>, info: ProcessInfo) -> bool {
+        if self.count >= self.max_count {
+            return false;
+        }
+        // Fixed per-record and per-argument overhead is charged even when the
+        // strings are empty, so a host with many blank argv slots cannot slip
+        // past the 32 MiB ceiling.
+        const PER_PROCESS_OVERHEAD: usize = 256;
+        const PER_ARG_OVERHEAD: usize = 32;
+        let bytes = PER_PROCESS_OVERHEAD
+            + info.name.len()
+            + info.exe.as_ref().map(String::len).unwrap_or(0)
+            + info
+                .cmdline
+                .iter()
+                .map(|arg| PER_ARG_OVERHEAD.saturating_add(arg.len()))
+                .sum::<usize>();
+        if bytes > self.remaining {
+            return false;
+        }
+        self.remaining -= bytes;
+        self.count += 1;
+        out.push(info);
+        true
+    }
+}
+
+pub(crate) fn names_match(candidate: &str, needle: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        candidate == needle
+    } else {
+        candidate.to_lowercase() == needle.to_lowercase()
+    }
+}
+
 /// Maximum bytes read from a single `/proc/<pid>/stat` or `status` file (`64 KiB`).
 #[cfg(target_os = "linux")]
 const MAX_PROC_FILE_BYTES: usize = 64 * 1024;
@@ -71,14 +162,27 @@ pub fn current() -> Result<ProcessInfo, ProcError> {
 }
 
 /// Returns metadata for all visible running processes, bounded at
-/// [`MAX_PROCESS_COUNT`] (`65_536`).
+/// [`MAX_PROCESS_COUNT`] (`65_536`) and [`MAX_TOTAL_BYTES`] (`32 MiB`).
 ///
 /// # Errors
 ///
 /// Returns [`ProcError`] if process enumeration fails or the platform is
 /// unsupported.
 pub fn list() -> Result<Vec<ProcessInfo>, ProcError> {
-    platform::list()
+    list_with(ProcQuery::default())
+}
+
+/// Returns process metadata using `query`.
+///
+/// Enumeration stops when `query.max_processes` or [`MAX_TOTAL_BYTES`] is
+/// reached. `cmdline` is omitted when `query.include_cmdline` is `false`.
+///
+/// # Errors
+///
+/// Returns [`ProcError`] if process enumeration fails or the platform is
+/// unsupported.
+pub fn list_with(query: ProcQuery) -> Result<Vec<ProcessInfo>, ProcError> {
+    platform::list(&query.clamped())
 }
 
 /// Looks up metadata for process `pid`, returning `Ok(None)` if no such process
@@ -89,10 +193,20 @@ pub fn list() -> Result<Vec<ProcessInfo>, ProcError> {
 /// Returns [`ProcError::OutOfRange`] if `pid == 0` or exceeds the platform PID
 /// limit, or [`ProcError::System`] on unexpected OS failure.
 pub fn get(pid: u32) -> Result<Option<ProcessInfo>, ProcError> {
+    get_with(pid, ProcQuery::default())
+}
+
+/// Looks up metadata for process `pid` using `query`.
+///
+/// # Errors
+///
+/// Returns [`ProcError::OutOfRange`] if `pid == 0` or exceeds the platform PID
+/// limit, or [`ProcError::System`] on unexpected OS failure.
+pub fn get_with(pid: u32, query: ProcQuery) -> Result<Option<ProcessInfo>, ProcError> {
     if pid == 0 {
         return Err(ProcError::OutOfRange("pid must be a positive integer"));
     }
-    platform::get(pid)
+    platform::get(pid, &query.clamped())
 }
 
 /// Returns all visible processes whose `name` matches `name`.
@@ -102,24 +216,34 @@ pub fn get(pid: u32) -> Result<Option<ProcessInfo>, ProcError> {
 /// Returns [`ProcError::InvalidInput`] if `name` contains an interior NUL byte,
 /// or [`ProcError::System`] if enumeration fails.
 pub fn find_by_name(name: &str, case_sensitive: bool) -> Result<Vec<ProcessInfo>, ProcError> {
+    find_by_name_with(name, case_sensitive, ProcQuery::default())
+}
+
+/// Returns processes whose short name matches `name`, hydrating `cmdline` and
+/// `exe` only for matches.
+///
+/// The name probe reads `/proc/<pid>/stat` `comm` on Linux,
+/// `PROC_PIDTBSDINFO` on macOS, and `PROCESSENTRY32W` on Windows. Full
+/// `cmdline` / `exe` records are built only for PIDs that match.
+///
+/// # Errors
+///
+/// Returns [`ProcError::InvalidInput`] if `name` contains an interior NUL byte,
+/// or [`ProcError::System`] if enumeration fails.
+pub fn find_by_name_with(
+    name: &str,
+    case_sensitive: bool,
+    query: ProcQuery,
+) -> Result<Vec<ProcessInfo>, ProcError> {
     if name.as_bytes().contains(&0) {
         return Err(ProcError::InvalidInput(
             "process name must not contain NUL bytes",
         ));
     }
-    if name.is_empty() {
+    if name.is_empty() || query.max_processes == 0 {
         return Ok(Vec::new());
     }
-    let all = list()?;
-    if case_sensitive {
-        Ok(all.into_iter().filter(|p| p.name == name).collect())
-    } else {
-        let needle = name.to_lowercase();
-        Ok(all
-            .into_iter()
-            .filter(|p| p.name.to_lowercase() == needle)
-            .collect())
-    }
+    platform::find_by_name(name, case_sensitive, &query.clamped())
 }
 
 /// Returns `true` if process `pid` is currently running.
@@ -250,8 +374,8 @@ mod platform {
     use std::io::Read as _;
 
     use super::{
-        MAX_CMDLINE_BYTES, MAX_PROC_FILE_BYTES, MAX_PROCESS_COUNT, ProcError, ProcessInfo,
-        last_os_error_or, parse_proc_cmdline, parse_proc_stat, parse_proc_status_uid,
+        ByteBudget, MAX_CMDLINE_BYTES, MAX_PROC_FILE_BYTES, ProcError, ProcQuery, ProcessInfo,
+        last_os_error_or, names_match, parse_proc_cmdline, parse_proc_stat, parse_proc_status_uid,
         unix_is_running,
     };
 
@@ -262,7 +386,13 @@ mod platform {
         Some(buf)
     }
 
-    fn read_pid_info(pid: u32) -> Option<ProcessInfo> {
+    fn read_pid_name(pid: u32) -> Option<String> {
+        let stat_bytes = read_bounded_bytes(&format!("/proc/{pid}/stat"), MAX_PROC_FILE_BYTES)?;
+        let stat_text = String::from_utf8_lossy(&stat_bytes);
+        parse_proc_stat(&stat_text).map(|(name, _)| name)
+    }
+
+    fn read_pid_info(pid: u32, include_cmdline: bool) -> Option<ProcessInfo> {
         let stat_bytes = read_bounded_bytes(&format!("/proc/{pid}/stat"), MAX_PROC_FILE_BYTES)?;
         let stat_text = String::from_utf8_lossy(&stat_bytes);
         let (name, ppid) = parse_proc_stat(&stat_text)?;
@@ -274,9 +404,13 @@ mod platform {
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
 
-        let cmdline = read_bounded_bytes(&format!("/proc/{pid}/cmdline"), MAX_CMDLINE_BYTES)
-            .map(|b| parse_proc_cmdline(&b))
-            .unwrap_or_default();
+        let cmdline = if include_cmdline {
+            read_bounded_bytes(&format!("/proc/{pid}/cmdline"), MAX_CMDLINE_BYTES)
+                .map(|b| parse_proc_cmdline(&b))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         Some(ProcessInfo {
             pid,
@@ -289,17 +423,18 @@ mod platform {
     }
 
     pub(super) fn current(pid: u32) -> Result<ProcessInfo, ProcError> {
-        read_pid_info(pid)
+        read_pid_info(pid, true)
             .ok_or_else(|| ProcError::System(last_os_error_or("failed to read current process")))
     }
 
-    pub(super) fn list() -> Result<Vec<ProcessInfo>, ProcError> {
+    pub(super) fn list(query: &ProcQuery) -> Result<Vec<ProcessInfo>, ProcError> {
+        if query.max_processes == 0 {
+            return Ok(Vec::new());
+        }
         let entries = std::fs::read_dir("/proc")?;
         let mut out = Vec::new();
+        let mut budget = ByteBudget::new(query);
         for entry in entries {
-            if out.len() >= MAX_PROCESS_COUNT {
-                break;
-            }
             let Ok(entry) = entry else {
                 continue;
             };
@@ -313,17 +448,56 @@ mod platform {
             if pid == 0 {
                 continue;
             }
-            if let Some(info) = read_pid_info(pid) {
-                out.push(info);
+            if let Some(info) = read_pid_info(pid, query.include_cmdline)
+                && !budget.try_push(&mut out, info)
+            {
+                break;
             }
         }
         Ok(out)
     }
 
-    pub(super) fn get(pid: u32) -> Result<Option<ProcessInfo>, ProcError> {
+    pub(super) fn get(pid: u32, query: &ProcQuery) -> Result<Option<ProcessInfo>, ProcError> {
         let _ = libc::pid_t::try_from(pid)
             .map_err(|_| ProcError::OutOfRange("pid exceeds platform pid_t range"))?;
-        Ok(read_pid_info(pid))
+        Ok(read_pid_info(pid, query.include_cmdline))
+    }
+
+    pub(super) fn find_by_name(
+        name: &str,
+        case_sensitive: bool,
+        query: &ProcQuery,
+    ) -> Result<Vec<ProcessInfo>, ProcError> {
+        let entries = std::fs::read_dir("/proc")?;
+        let mut out = Vec::new();
+        let mut budget = ByteBudget::new(query);
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = name_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 {
+                continue;
+            }
+            let Some(comm) = read_pid_name(pid) else {
+                continue;
+            };
+            if !names_match(&comm, name, case_sensitive) {
+                continue;
+            }
+            if let Some(info) = read_pid_info(pid, query.include_cmdline)
+                && !budget.try_push(&mut out, info)
+            {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub(super) fn is_running(pid: u32) -> Result<bool, ProcError> {
@@ -338,8 +512,8 @@ mod platform {
     use std::ptr;
 
     use super::{
-        MAX_CMDLINE_BYTES, MAX_PROCESS_COUNT, ProcError, ProcessInfo, last_os_error_or,
-        parse_macos_procargs2, unix_is_running,
+        ByteBudget, MAX_CMDLINE_BYTES, MAX_PROCESS_COUNT, ProcError, ProcQuery, ProcessInfo,
+        last_os_error_or, names_match, parse_macos_procargs2, unix_is_running,
     };
 
     fn c_char_array_to_string(buf: &[libc::c_char]) -> String {
@@ -390,7 +564,16 @@ mod platform {
         parse_macos_procargs2(&buf)
     }
 
-    fn read_pid_info(pid: libc::pid_t) -> Option<ProcessInfo> {
+    fn bsd_name(bsd: &libc::proc_bsdinfo) -> String {
+        let long_name = c_char_array_to_string(&bsd.pbi_name);
+        if !long_name.is_empty() {
+            long_name
+        } else {
+            c_char_array_to_string(&bsd.pbi_comm)
+        }
+    }
+
+    fn read_bsdinfo(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
         let mut bsd: libc::proc_bsdinfo = unsafe { MaybeUninit::zeroed().assume_init() };
         let expected_size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
         // SAFETY: `bsd` is valid `proc_bsdinfo`.
@@ -404,16 +587,15 @@ mod platform {
             )
         };
         if got != expected_size {
-            return None;
+            None
+        } else {
+            Some(bsd)
         }
-        let name = {
-            let long_name = c_char_array_to_string(&bsd.pbi_name);
-            if !long_name.is_empty() {
-                long_name
-            } else {
-                c_char_array_to_string(&bsd.pbi_comm)
-            }
-        };
+    }
+
+    fn read_pid_info(pid: libc::pid_t, include_cmdline: bool) -> Option<ProcessInfo> {
+        let bsd = read_bsdinfo(pid)?;
+        let name = bsd_name(&bsd);
         let mut path_buf = [0u8; 4096];
         // SAFETY: `path_buf` has capacity `4096`.
         let path_len =
@@ -424,7 +606,11 @@ mod platform {
         } else {
             None
         };
-        let cmdline = read_macos_cmdline(pid);
+        let cmdline = if include_cmdline {
+            read_macos_cmdline(pid)
+        } else {
+            Vec::new()
+        };
         let ppid = if bsd.pbi_ppid == 0 {
             None
         } else {
@@ -440,14 +626,7 @@ mod platform {
         })
     }
 
-    pub(super) fn current(pid: u32) -> Result<ProcessInfo, ProcError> {
-        let raw_pid = libc::pid_t::try_from(pid)
-            .map_err(|_| ProcError::OutOfRange("pid exceeds platform pid_t range"))?;
-        read_pid_info(raw_pid)
-            .ok_or_else(|| ProcError::System(last_os_error_or("failed to read current process")))
-    }
-
-    pub(super) fn list() -> Result<Vec<ProcessInfo>, ProcError> {
+    fn list_pids(max_count: usize) -> Result<Vec<libc::pid_t>, ProcError> {
         // SAFETY: probe process count.
         let est = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
         if est <= 0 {
@@ -461,26 +640,62 @@ mod platform {
         if count < 0 {
             return Err(ProcError::System(std::io::Error::last_os_error()));
         }
-        let n = (count as usize).min(pids.len());
-        let mut out = Vec::with_capacity(n);
-        for &pid in &pids[..n] {
-            if out.len() >= MAX_PROCESS_COUNT {
+        let n = (count as usize).min(pids.len()).min(max_count.max(1));
+        Ok(pids.into_iter().take(n).filter(|pid| *pid > 0).collect())
+    }
+
+    pub(super) fn current(pid: u32) -> Result<ProcessInfo, ProcError> {
+        let raw_pid = libc::pid_t::try_from(pid)
+            .map_err(|_| ProcError::OutOfRange("pid exceeds platform pid_t range"))?;
+        read_pid_info(raw_pid, true)
+            .ok_or_else(|| ProcError::System(last_os_error_or("failed to read current process")))
+    }
+
+    pub(super) fn list(query: &ProcQuery) -> Result<Vec<ProcessInfo>, ProcError> {
+        if query.max_processes == 0 {
+            return Ok(Vec::new());
+        }
+        let pids = list_pids(query.max_processes.saturating_add(64))?;
+        let mut out = Vec::new();
+        let mut budget = ByteBudget::new(query);
+        for pid in pids {
+            if let Some(info) = read_pid_info(pid, query.include_cmdline)
+                && !budget.try_push(&mut out, info)
+            {
                 break;
-            }
-            if pid <= 0 {
-                continue;
-            }
-            if let Some(info) = read_pid_info(pid) {
-                out.push(info);
             }
         }
         Ok(out)
     }
 
-    pub(super) fn get(pid: u32) -> Result<Option<ProcessInfo>, ProcError> {
+    pub(super) fn get(pid: u32, query: &ProcQuery) -> Result<Option<ProcessInfo>, ProcError> {
         let raw_pid = libc::pid_t::try_from(pid)
             .map_err(|_| ProcError::OutOfRange("pid exceeds platform pid_t range"))?;
-        Ok(read_pid_info(raw_pid))
+        Ok(read_pid_info(raw_pid, query.include_cmdline))
+    }
+
+    pub(super) fn find_by_name(
+        name: &str,
+        case_sensitive: bool,
+        query: &ProcQuery,
+    ) -> Result<Vec<ProcessInfo>, ProcError> {
+        let pids = list_pids(MAX_PROCESS_COUNT)?;
+        let mut out = Vec::new();
+        let mut budget = ByteBudget::new(query);
+        for pid in pids {
+            let Some(bsd) = read_bsdinfo(pid) else {
+                continue;
+            };
+            if !names_match(&bsd_name(&bsd), name, case_sensitive) {
+                continue;
+            }
+            if let Some(info) = read_pid_info(pid, query.include_cmdline)
+                && !budget.try_push(&mut out, info)
+            {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub(super) fn is_running(pid: u32) -> Result<bool, ProcError> {
@@ -495,8 +710,8 @@ mod platform {
     use std::ptr;
 
     use super::{
-        MAX_CMDLINE_BYTES, MAX_PROCESS_COUNT, ProcError, ProcessInfo, last_os_error_or,
-        parse_proc_cmdline, unix_is_running,
+        ByteBudget, MAX_CMDLINE_BYTES, MAX_PROCESS_COUNT, ProcError, ProcQuery, ProcessInfo,
+        last_os_error_or, names_match, parse_proc_cmdline, unix_is_running,
     };
 
     fn c_char_array_to_string(buf: &[libc::c_char]) -> String {
@@ -576,7 +791,11 @@ mod platform {
         parse_proc_cmdline(&buf[..actual.min(buf.len())])
     }
 
-    fn kinfo_to_process_info(kp: &libc::kinfo_proc) -> Option<ProcessInfo> {
+    fn kinfo_name(kp: &libc::kinfo_proc) -> String {
+        c_char_array_to_string(&kp.ki_comm)
+    }
+
+    fn kinfo_to_process_info(kp: &libc::kinfo_proc, include_cmdline: bool) -> Option<ProcessInfo> {
         if kp.ki_pid <= 0 {
             return None;
         }
@@ -586,9 +805,13 @@ mod platform {
         } else {
             Some(kp.ki_ppid as u32)
         };
-        let name = c_char_array_to_string(&kp.ki_comm);
+        let name = kinfo_name(kp);
         let exe = read_freebsd_exe(kp.ki_pid);
-        let cmdline = read_freebsd_cmdline(kp.ki_pid);
+        let cmdline = if include_cmdline {
+            read_freebsd_cmdline(kp.ki_pid)
+        } else {
+            Vec::new()
+        };
         Some(ProcessInfo {
             pid,
             ppid,
@@ -599,7 +822,7 @@ mod platform {
         })
     }
 
-    fn sysctl_kinfo_procs(mib: &mut [libc::c_int]) -> Result<Vec<ProcessInfo>, ProcError> {
+    fn sysctl_kinfo_bytes(mib: &mut [libc::c_int]) -> Result<(Vec<u8>, usize), ProcError> {
         let mut byte_len: usize = 0;
         // SAFETY: probe `sysctl` byte length.
         if unsafe {
@@ -616,7 +839,7 @@ mod platform {
             return Err(ProcError::System(std::io::Error::last_os_error()));
         }
         if byte_len == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let struct_size = size_of::<libc::kinfo_proc>();
         let max_bytes = MAX_PROCESS_COUNT.saturating_mul(struct_size);
@@ -638,32 +861,53 @@ mod platform {
             return Err(ProcError::System(std::io::Error::last_os_error()));
         }
         let count = (actual.min(buf.len()) / struct_size).min(MAX_PROCESS_COUNT);
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let offset = i * struct_size;
-            // SAFETY: `offset + struct_size <= actual <= buf.len()`.
-            let kp =
-                unsafe { ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::kinfo_proc>()) };
-            if kp.ki_structsize != struct_size as libc::c_int {
+        buf.truncate(count.saturating_mul(struct_size));
+        Ok((buf, count))
+    }
+
+    fn read_kinfo(buf: &[u8], index: usize) -> Option<libc::kinfo_proc> {
+        let struct_size = size_of::<libc::kinfo_proc>();
+        let offset = index.saturating_mul(struct_size);
+        if offset.saturating_add(struct_size) > buf.len() {
+            return None;
+        }
+        // SAFETY: `offset + struct_size <= buf.len()`. One record is copied to
+        // the stack; the raw sysctl buffer is not duplicated.
+        let kp =
+            unsafe { ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::kinfo_proc>()) };
+        if kp.ki_structsize != struct_size as libc::c_int {
+            return None;
+        }
+        Some(kp)
+    }
+
+    pub(super) fn current(pid: u32) -> Result<ProcessInfo, ProcError> {
+        get(pid, &ProcQuery::default())?
+            .ok_or_else(|| ProcError::System(last_os_error_or("current process not found")))
+    }
+
+    pub(super) fn list(query: &ProcQuery) -> Result<Vec<ProcessInfo>, ProcError> {
+        if query.max_processes == 0 {
+            return Ok(Vec::new());
+        }
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PROC];
+        let (buf, count) = sysctl_kinfo_bytes(&mut mib)?;
+        let mut out = Vec::new();
+        let mut budget = ByteBudget::new(query);
+        for index in 0..count {
+            let Some(kp) = read_kinfo(&buf, index) else {
                 continue;
-            }
-            if let Some(info) = kinfo_to_process_info(&kp) {
-                out.push(info);
+            };
+            if let Some(info) = kinfo_to_process_info(&kp, query.include_cmdline)
+                && !budget.try_push(&mut out, info)
+            {
+                break;
             }
         }
         Ok(out)
     }
 
-    pub(super) fn current(pid: u32) -> Result<ProcessInfo, ProcError> {
-        get(pid)?.ok_or_else(|| ProcError::System(last_os_error_or("current process not found")))
-    }
-
-    pub(super) fn list() -> Result<Vec<ProcessInfo>, ProcError> {
-        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PROC];
-        sysctl_kinfo_procs(&mut mib)
-    }
-
-    pub(super) fn get(pid: u32) -> Result<Option<ProcessInfo>, ProcError> {
+    pub(super) fn get(pid: u32, query: &ProcQuery) -> Result<Option<ProcessInfo>, ProcError> {
         let raw_pid = libc::pid_t::try_from(pid)
             .map_err(|_| ProcError::OutOfRange("pid exceeds platform pid_t range"))?;
         let mut mib = [
@@ -672,14 +916,46 @@ mod platform {
             libc::KERN_PROC_PID,
             raw_pid,
         ];
-        let list = match sysctl_kinfo_procs(&mut mib) {
+        let (buf, count) = match sysctl_kinfo_bytes(&mut mib) {
             Ok(v) => v,
             Err(ProcError::System(err)) if err.raw_os_error() == Some(libc::ESRCH) => {
                 return Ok(None);
             }
             Err(e) => return Err(e),
         };
-        Ok(list.into_iter().next())
+        for index in 0..count {
+            if let Some(kp) = read_kinfo(&buf, index)
+                && let Some(info) = kinfo_to_process_info(&kp, query.include_cmdline)
+            {
+                return Ok(Some(info));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn find_by_name(
+        name: &str,
+        case_sensitive: bool,
+        query: &ProcQuery,
+    ) -> Result<Vec<ProcessInfo>, ProcError> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PROC];
+        let (buf, count) = sysctl_kinfo_bytes(&mut mib)?;
+        let mut out = Vec::new();
+        let mut budget = ByteBudget::new(query);
+        for index in 0..count {
+            let Some(kp) = read_kinfo(&buf, index) else {
+                continue;
+            };
+            if kp.ki_pid <= 0 || !names_match(&kinfo_name(&kp), name, case_sensitive) {
+                continue;
+            }
+            if let Some(info) = kinfo_to_process_info(&kp, query.include_cmdline)
+                && !budget.try_push(&mut out, info)
+            {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub(super) fn is_running(pid: u32) -> Result<bool, ProcError> {
@@ -700,11 +976,11 @@ mod platform {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
 
-    use super::{MAX_PROCESS_COUNT, ProcError, ProcessInfo};
+    use super::{ByteBudget, MAX_PROCESS_COUNT, ProcError, ProcQuery, ProcessInfo, names_match};
 
     struct HandleGuard(HANDLE);
 
@@ -722,6 +998,79 @@ mod platform {
     fn utf16_nul_to_string(buf: &[u16]) -> String {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end])
+    }
+
+    #[allow(unsafe_code)]
+    fn query_parent_pid(pid: u32) -> Option<u32> {
+        #[repr(C)]
+        struct ProcessBasicInformation {
+            exit_status: isize,
+            peb_base_address: *mut std::ffi::c_void,
+            affinity_mask: usize,
+            base_priority: isize,
+            unique_process_id: usize,
+            inherited_from_unique_process_id: usize,
+        }
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQueryInformationProcess(
+                process: HANDLE,
+                class: u32,
+                info: *mut std::ffi::c_void,
+                len: u32,
+                ret_len: *mut u32,
+            ) -> i32;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let _guard = HandleGuard(handle);
+        let mut info = ProcessBasicInformation {
+            exit_status: 0,
+            peb_base_address: std::ptr::null_mut(),
+            affinity_mask: 0,
+            base_priority: 0,
+            unique_process_id: 0,
+            inherited_from_unique_process_id: 0,
+        };
+        let mut ret = 0u32;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                0,
+                (&raw mut info).cast(),
+                std::mem::size_of::<ProcessBasicInformation>() as u32,
+                &raw mut ret,
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        let ppid = info.inherited_from_unique_process_id as u32;
+        if ppid == 0 { None } else { Some(ppid) }
+    }
+
+    fn fallback_toolhelp(pid: u32) -> Option<(String, u32)> {
+        let mut found = None;
+        let _ = for_each_process(|entry| {
+            if entry.th32ProcessID == pid {
+                found = Some((
+                    utf16_nul_to_string(&entry.szExeFile),
+                    entry.th32ParentProcessID,
+                ));
+                return false;
+            }
+            true
+        });
+        found
+    }
+
+    fn fallback_exe_name(pid: u32) -> String {
+        match fallback_toolhelp(pid) {
+            Some((name, _)) if !name.is_empty() => name,
+            _ => "unknown".to_owned(),
+        }
     }
 
     fn query_exe_path(pid: u32) -> Option<String> {
@@ -742,78 +1091,176 @@ mod platform {
         ))
     }
 
-    pub(super) fn list() -> Result<Vec<ProcessInfo>, ProcError> {
+    fn entry_to_info(entry: &PROCESSENTRY32W, query: &ProcQuery) -> ProcessInfo {
+        let pid = entry.th32ProcessID;
+        let ppid = if entry.th32ParentProcessID == 0 {
+            None
+        } else {
+            Some(entry.th32ParentProcessID)
+        };
+        let name = utf16_nul_to_string(&entry.szExeFile);
+        let exe = query_exe_path(pid);
+        let cmdline = if query.include_cmdline && pid == std::process::id() {
+            std::env::args().collect()
+        } else {
+            Vec::new()
+        };
+        ProcessInfo {
+            pid,
+            ppid,
+            name,
+            exe,
+            cmdline,
+            uid: None,
+        }
+    }
+
+    fn for_each_process<F>(mut visit: F) -> Result<(), ProcError>
+    where
+        F: FnMut(&PROCESSENTRY32W) -> bool,
+    {
         // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` takes a snapshot.
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
             return Err(ProcError::System(std::io::Error::last_os_error()));
         }
         let _guard = HandleGuard(snap);
-
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
         // SAFETY: `entry.dwSize` is initialized.
         if unsafe { Process32FirstW(snap, &raw mut entry) } == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
-
-        let current_pid = std::process::id();
-        let mut out = Vec::new();
         loop {
-            if out.len() >= MAX_PROCESS_COUNT {
+            if entry.th32ProcessID != 0 && !visit(&entry) {
                 break;
-            }
-            let pid = entry.th32ProcessID;
-            if pid != 0 {
-                let ppid = if entry.th32ParentProcessID == 0 {
-                    None
-                } else {
-                    Some(entry.th32ParentProcessID)
-                };
-                let name = utf16_nul_to_string(&entry.szExeFile);
-                let exe = query_exe_path(pid);
-                let cmdline = if pid == current_pid {
-                    std::env::args().collect()
-                } else {
-                    Vec::new()
-                };
-                out.push(ProcessInfo {
-                    pid,
-                    ppid,
-                    name,
-                    exe,
-                    cmdline,
-                    uid: None,
-                });
             }
             // SAFETY: continue iterating snapshot.
             if unsafe { Process32NextW(snap, &raw mut entry) } == 0 {
                 break;
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn list(query: &ProcQuery) -> Result<Vec<ProcessInfo>, ProcError> {
+        if query.max_processes == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut budget = ByteBudget::new(query);
+        for_each_process(|entry| {
+            if out.len() >= query.max_processes.min(MAX_PROCESS_COUNT) {
+                return false;
+            }
+            budget.try_push(&mut out, entry_to_info(entry, query))
+        })?;
         Ok(out)
     }
 
-    pub(super) fn get(pid: u32) -> Result<Option<ProcessInfo>, ProcError> {
-        Ok(list()?.into_iter().find(|p| p.pid == pid))
+    pub(super) fn get(pid: u32, query: &ProcQuery) -> Result<Option<ProcessInfo>, ProcError> {
+        // Direct lookup: no Toolhelp snapshot. Image name comes from
+        // `QueryFullProcessImageNameW`. Parent PID is unavailable on this path.
+        // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION`.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                let (name, ppid) = match fallback_toolhelp(pid) {
+                    Some((name, parent)) => {
+                        let name = if name.is_empty() {
+                            "unknown".to_owned()
+                        } else {
+                            name
+                        };
+                        let ppid = if parent == 0 { None } else { Some(parent) };
+                        (name, ppid)
+                    }
+                    None => ("unknown".to_owned(), None),
+                };
+                return Ok(Some(ProcessInfo {
+                    pid,
+                    ppid,
+                    name,
+                    exe: None,
+                    cmdline: Vec::new(),
+                    uid: None,
+                }));
+            }
+            return Ok(None);
+        }
+        let _guard = HandleGuard(handle);
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` has capacity `len` u16 units and `handle` is open.
+        let exe = if unsafe {
+            QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len)
+        } == 0
+        {
+            None
+        } else {
+            Some(String::from_utf16_lossy(
+                &buf[..(len as usize).min(buf.len())],
+            ))
+        };
+        let name = exe
+            .as_deref()
+            .and_then(|path| {
+                std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| fallback_exe_name(pid));
+        let cmdline = if query.include_cmdline && pid == std::process::id() {
+            std::env::args().collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Some(ProcessInfo {
+            pid,
+            ppid: query_parent_pid(pid),
+            name,
+            exe,
+            cmdline,
+            uid: None,
+        }))
     }
 
-    pub(super) fn current(pid: u32) -> Result<ProcessInfo, ProcError> {
-        if let Some(info) = get(pid)? {
-            return Ok(info);
-        }
-        let exe = std::env::current_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
-        let name = std::env::current_exe()
-            .ok()
+    pub(super) fn find_by_name(
+        name: &str,
+        case_sensitive: bool,
+        query: &ProcQuery,
+    ) -> Result<Vec<ProcessInfo>, ProcError> {
+        let mut out = Vec::new();
+        let mut budget = ByteBudget::new(query);
+        for_each_process(|entry| {
+            if out.len() >= query.max_processes.min(MAX_PROCESS_COUNT) {
+                return false;
+            }
+            let comm = utf16_nul_to_string(&entry.szExeFile);
+            if !names_match(&comm, name, case_sensitive) {
+                return true;
+            }
+            budget.try_push(&mut out, entry_to_info(entry, query))
+        })?;
+        Ok(out)
+    }
+
+    pub(super) fn current(_pid: u32) -> Result<ProcessInfo, ProcError> {
+        // SAFETY: `GetCurrentProcessId` has no preconditions.
+        let pid = unsafe { GetCurrentProcessId() };
+        let exe_path = std::env::current_exe().ok();
+        let name = exe_path
+            .as_ref()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "current".to_owned());
+        let exe = exe_path.map(|p| p.to_string_lossy().into_owned());
         Ok(ProcessInfo {
             pid,
-            ppid: None,
+            ppid: query_parent_pid(pid),
             name,
             exe,
             cmdline: std::env::args().collect(),
@@ -848,17 +1295,25 @@ mod platform {
     target_os = "windows"
 )))]
 mod platform {
-    use super::{ProcError, ProcessInfo};
+    use super::{ProcError, ProcQuery, ProcessInfo};
 
     pub(super) fn current(_pid: u32) -> Result<ProcessInfo, ProcError> {
         Err(ProcError::Unsupported)
     }
 
-    pub(super) fn list() -> Result<Vec<ProcessInfo>, ProcError> {
+    pub(super) fn list(_query: &ProcQuery) -> Result<Vec<ProcessInfo>, ProcError> {
         Err(ProcError::Unsupported)
     }
 
-    pub(super) fn get(_pid: u32) -> Result<Option<ProcessInfo>, ProcError> {
+    pub(super) fn get(_pid: u32, _query: &ProcQuery) -> Result<Option<ProcessInfo>, ProcError> {
+        Err(ProcError::Unsupported)
+    }
+
+    pub(super) fn find_by_name(
+        _name: &str,
+        _case_sensitive: bool,
+        _query: &ProcQuery,
+    ) -> Result<Vec<ProcessInfo>, ProcError> {
         Err(ProcError::Unsupported)
     }
 

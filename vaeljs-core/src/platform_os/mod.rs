@@ -24,7 +24,7 @@ pub(crate) mod freebsd;
 pub(crate) mod linux;
 #[cfg(feature = "vael-os-facades")]
 pub(crate) mod os_facades;
-#[cfg(feature = "vael-unix")]
+#[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
 pub(crate) mod unix;
 
 #[cfg(any(
@@ -308,7 +308,7 @@ impl ToV8Payload for String {
     }
 }
 
-#[cfg(feature = "vael-freebsd")]
+#[cfg(any(feature = "vael-freebsd", feature = "vael-unix"))]
 impl ToV8Payload for Option<String> {
     fn to_v8_payload<'a>(
         self,
@@ -344,7 +344,10 @@ impl ToV8Payload for Option<zeroize::Zeroizing<Vec<u8>>> {
     ) -> Result<v8::Local<'a, v8::Value>, BindingError> {
         match self {
             None => Ok(v8::null(scope).into()),
-            Some(bytes) => bytes_to_v8(scope, bytes.to_vec()),
+            Some(mut bytes) => {
+                let raw = std::mem::take(&mut *bytes);
+                bytes_to_v8(scope, raw)
+            }
         }
     }
 }
@@ -394,6 +397,7 @@ impl<'a, T: ParseV8Input> FromV8<'a> for JsInput<T> {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) struct StrArg(pub(crate) String);
 impl ParseV8Input for StrArg {
     fn parse_v8<'s>(

@@ -44,6 +44,8 @@ declare module "vael:exec" {
     | "VAEL_EXEC_INVALID_ARGUMENT"
     | "VAEL_EXEC_TIMEOUT"
     | "VAEL_EXEC_OUTPUT_TOO_LARGE"
+    | "VAEL_EXEC_ABORTED"
+    | "VAEL_EXEC_OUTPUT_BUDGET_EXCEEDED"
     | "VAEL_EXEC_UNSUPPORTED_SIGNAL"
     | "VAEL_EXEC_LOCK_WOULD_BLOCK"
     | "VAEL_EXEC_LOCK_TIMEOUT"
@@ -109,8 +111,9 @@ declare module "vael:exec" {
     cwd?: string;
 
     /**
-     * Environment variables set on the subprocess (`undefined` entries are
-     * omitted or removed).
+     * Environment variables set on the subprocess. An explicit `undefined`
+     * value removes that key from the inherited environment. Keys that are
+     * absent are left unchanged.
      *
      * @since 0.0.0-alpha.2
      */
@@ -132,12 +135,15 @@ declare module "vael:exec" {
     clearEnv?: boolean;
 
     /**
-     * Standard input configuration: `"inherit"`, `"piped"`, `"null"`, or
-     * fixed bytes (`string` or `Uint8Array`) written to stdin and closed at EOF.
+     * Standard input configuration: `"inherit"`, `"piped"`, or `"null"`.
+     * Literal bytes use a `Uint8Array` or `{ data: string | Uint8Array }`.
+     * Unknown strings such as `"pipe"` are rejected. `exec` / `execSync` reject
+     * `stdin: "piped"`; use `spawn()`. On Unix, `"piped"` is a real FIFO
+     * (`S_ISFIFO`), not a socketpair.
      *
      * @since 0.0.0-alpha.2
      */
-    stdin?: StdioMode | string | Uint8Array;
+    stdin?: StdioMode | Uint8Array | { data: string | Uint8Array };
 
     /**
      * Standard output wiring mode (`"inherit"`, `"piped"`, or `"null"`).
@@ -162,7 +168,10 @@ declare module "vael:exec" {
     timeout?: number;
 
     /**
-     * Alias for `timeout` (mutually exclusive with `timeout`).
+     * Alias of canonical `timeout`. Prefer `timeout`. Mutually exclusive with `timeout`.
+     * `exec` / `run` report expiry as `timedOut: true` and do not throw
+     * `VAEL_EXEC_TIMEOUT`. `Output.validate()` and `readStdout` / `readStderr` /
+     * `writeStdin` timeouts throw `VAEL_EXEC_TIMEOUT`.
      *
      * @since 0.0.0-alpha.2
      */
@@ -205,6 +214,15 @@ declare module "vael:exec" {
      * @since 0.0.0-alpha.2
      */
     log?: CommandLogHandler;
+
+    /**
+     * Aborts the command. An already-aborted signal fails before spawn. Aborting
+     * while `exec`, `run`, or a spawned child is in flight cancels that command
+     * and terminates the child.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    signal?: AbortSignal;
   }
 
   /**
@@ -1082,7 +1100,7 @@ declare module "vael:exec" {
     /**
      * Execute this command asynchronously, capturing `stdout` and `stderr`.
      *
-     * Available in `vjs` (`vaeljs`) only.
+     * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`).
      *
      * @returns Promise resolving to captured `Output`.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
@@ -1108,11 +1126,11 @@ declare module "vael:exec" {
     /**
      * Alias for `output()`.
      *
-     * Available in `vjs` (`vaeljs`) only.
+     * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`).
      *
      * @returns Promise resolving to captured `Output`.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
-     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) on spawn, timeout, or output-limit failure.
+     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) on spawn or output-limit failure. Timeout is reported as `timedOut: true` and does not throw.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1146,7 +1164,7 @@ declare module "vael:exec" {
      *
      * @returns Captured `Output`.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
-     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) on spawn, timeout, or output-limit failure.
+     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) on spawn or output-limit failure. Timeout is reported as `timedOut: true` and does not throw.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1161,7 +1179,7 @@ declare module "vael:exec" {
     /**
      * Execute this command asynchronously with inherited standard streams by default.
      *
-     * Available in `vjs` (`vaeljs`) only.
+     * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`).
      *
      * @returns Promise resolving to `CommandStatus`.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
@@ -1180,11 +1198,11 @@ declare module "vael:exec" {
     /**
      * Alias for `status()`.
      *
-     * Available in `vjs` (`vaeljs`) only.
+     * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`).
      *
      * @returns Promise resolving to `CommandStatus`.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
-     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_IO"`) on spawn or timeout failure.
+     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_IO"`) on spawn failure. Timeout is reported as `timedOut: true` and does not throw.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1218,7 +1236,7 @@ declare module "vael:exec" {
      *
      * @returns `CommandStatus`.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
-     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_IO"`) on spawn or timeout failure.
+     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_IO"`) on spawn failure. Timeout is reported as `timedOut: true` and does not throw.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1338,7 +1356,7 @@ declare module "vael:exec" {
     /**
      * Spawn this command as a managed `ChildProcess` handle with piped streams.
      *
-     * Available in `vjs` (`vaeljs`) only.
+     * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`).
      *
      * @returns Spawned `ChildProcess` handle.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
@@ -1409,7 +1427,7 @@ declare module "vael:exec" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    writeStdin(data: string | Uint8Array): Promise<void>;
+    writeStdin(data: string | Uint8Array, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<void>;
 
     /**
      * Close the parent's handle to `stdin` (sending EOF to the subprocess).
@@ -1429,7 +1447,11 @@ declare module "vael:exec" {
     closeStdin(): void;
 
     /**
-     * Read up to `maxBytes` currently available bytes from piped `stdout`.
+     * Waits for at least one byte (or EOF) from piped `stdout`, then returns up
+     * to `maxBytes`. This is not a non-blocking "currently available" probe.
+     * Pass `{ timeoutMs, signal }` to unblock on timeout (`VAEL_EXEC_TIMEOUT`)
+     * or abort (`VAEL_EXEC_ABORTED`). A child that fills the other stream can
+     * stall a single-stream read; drain both or use `waitWithOutput()`.
      * Returns an empty `Uint8Array` on EOF.
      *
      * @param maxBytes Maximum bytes to read (capped at 64 MiB).
@@ -1458,7 +1480,7 @@ declare module "vael:exec" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    readStdout(maxBytes?: number): Promise<Uint8Array>;
+    readStdout(maxBytes?: number, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Uint8Array>;
 
     /**
      * Read up to `maxBytes` currently available bytes from piped `stderr`.
@@ -1478,7 +1500,7 @@ declare module "vael:exec" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    readStderr(maxBytes?: number): Promise<Uint8Array>;
+    readStderr(maxBytes?: number, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Uint8Array>;
 
     /**
      * Send a termination/control signal to the subprocess (defaults to `"SIGTERM"`).
@@ -1540,7 +1562,7 @@ declare module "vael:exec" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    wait(): Promise<CommandStatus>;
+    wait(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<CommandStatus>;
 
     /**
      * Close any remaining `stdin`, concurrently drain `stdout` and `stderr`,
@@ -1576,6 +1598,8 @@ declare module "vael:exec" {
       timeout?: number;
       /** Alias for `timeout` in milliseconds. @since 0.0.0-alpha.2 */
       timeoutMs?: number;
+      /** Aborts the wait and escalates termination. @since 0.0.0-alpha.2 */
+      signal?: AbortSignal;
     }): Promise<Output>;
 
     /**

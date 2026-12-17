@@ -15,14 +15,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Read as _;
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+use std::io::Read;
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
@@ -72,6 +70,8 @@ pub enum EnvErrorCode {
     InvalidShell,
     /// Invalid option value.
     InvalidOption,
+    /// Runtime environment store exceeded its key or byte cap.
+    LimitExceeded,
 }
 
 impl EnvErrorCode {
@@ -91,9 +91,28 @@ impl EnvErrorCode {
             Self::UnsupportedPlatform => "VAEL_UNSUPPORTED_PLATFORM",
             Self::InvalidShell => "VAEL_ENV_INVALID_SHELL",
             Self::InvalidOption => "VAEL_ENV_INVALID_OPTION",
+            Self::LimitExceeded => "VAEL_ENV_LIMIT_EXCEEDED",
         }
     }
 }
+
+/// Maximum keys in a runtime environment store.
+pub const MAX_ENV_KEYS: usize = 8_192;
+
+/// Maximum total key+value bytes in a runtime environment store.
+pub const MAX_ENV_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default expansion output cap.
+pub const DEFAULT_EXPAND_MAX_OUTPUT: usize = 16 * 1024 * 1024;
+
+/// Hard ceiling for expansion output.
+pub const MAX_EXPAND_MAX_OUTPUT: usize = 64 * 1024 * 1024;
+
+/// Default command-substitution timeout for synchronous `expand`.
+pub const SYNC_COMMAND_TIMEOUT_MS: u64 = 1_000;
+
+/// Maximum command-substitution timeout for synchronous `expand`.
+pub const MAX_SYNC_COMMAND_TIMEOUT_MS: u64 = 5_000;
 
 /// Errors produced by `vaeljs_std::env`.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -178,6 +197,15 @@ pub enum StdEnvError {
         /// Option validation detail.
         message: String,
     },
+    /// The runtime environment store would exceed its key or byte cap.
+    #[error("environment store limit exceeded")]
+    LimitExceeded,
+    /// Expansion output would exceed `maxOutputSize`.
+    #[error("expansion output exceeded maximum size of {max_size} bytes")]
+    ExpandOutputTooLarge {
+        /// Configured byte cap.
+        max_size: usize,
+    },
 }
 
 fn format_command_exit(code: Option<i32>) -> String {
@@ -204,6 +232,8 @@ impl StdEnvError {
             Self::UnsupportedPlatform { .. } => EnvErrorCode::UnsupportedPlatform,
             Self::InvalidShell { .. } => EnvErrorCode::InvalidShell,
             Self::InvalidOption { .. } => EnvErrorCode::InvalidOption,
+            Self::LimitExceeded => EnvErrorCode::LimitExceeded,
+            Self::ExpandOutputTooLarge { .. } => EnvErrorCode::OutputTooLarge,
         }
     }
 }
@@ -228,8 +258,10 @@ impl From<EnvError> for StdEnvError {
     }
 }
 
-/// Validates that `key` is a valid shell/environment variable name
-/// (`[A-Za-z_][A-Za-z0-9_]*`).
+/// Validates that `key` is a shell-renderable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+///
+/// Store writes use [`validate_store_key`], which accepts any OS-legal name.
+/// This stricter check is for `EnvDiff` shell rendering and expansion names.
 pub fn validate_key(key: &str) -> Result<(), StdEnvError> {
     let mut bytes = key.bytes();
     let valid = matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
@@ -251,6 +283,21 @@ pub fn validate_value(value: &str) -> Result<(), StdEnvError> {
     Ok(())
 }
 
+/// Accepts any non-empty OS-legal environment key (no `=` or NUL).
+///
+/// POSIX names such as `DOTTED.KEY` are legal in the process environment even
+/// though they are not shell identifiers. [`validate_key`] remains the rule for
+/// `EnvDiff` shell rendering.
+pub fn validate_store_key(key: &str) -> Result<(), StdEnvError> {
+    if queryable(key) {
+        Ok(())
+    } else {
+        Err(StdEnvError::InvalidKey {
+            key: key.to_owned(),
+        })
+    }
+}
+
 fn queryable(key: &str) -> bool {
     !key.is_empty() && !key.contains('=') && !key.contains('\0')
 }
@@ -263,13 +310,25 @@ pub fn parse_shell(name: &str) -> Result<Shell, StdEnvError> {
     })
 }
 
-/// Splits a `PATH`-style string for `platform`, omitting empty segments.
+/// Splits a `PATH`-style string for `platform`, preserving empty segments.
+///
+/// On POSIX an empty entry means the current directory. These helpers are
+/// string operations, not executable lookup. Windows quoted entries are
+/// unwrapped before comparison.
 #[must_use]
 pub fn split_path_platform(value: &str, platform: Platform) -> Vec<String> {
+    if value.is_empty() {
+        return Vec::new();
+    }
     value
         .split(platform.path_separator())
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_owned)
+        .map(|entry| {
+            let trimmed = entry
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(entry);
+            trimmed.to_owned()
+        })
         .collect()
 }
 
@@ -403,10 +462,11 @@ impl MemoryEnvStore {
         self.get(key).is_some()
     }
 
-    /// Sets `key` to `value` after validating key name and NUL absence.
+    /// Sets `key` to `value` after validating key name, NUL absence, and store caps.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), StdEnvError> {
-        validate_key(key)?;
+        validate_store_key(key)?;
         validate_value(value)?;
+        self.ensure_room(key, value)?;
         if matches!(self.platform, Platform::Windows) {
             if let Some((_, existing_val)) = self
                 .vars
@@ -425,7 +485,7 @@ impl MemoryEnvStore {
 
     /// Removes `key` from this store after validating key name.
     pub fn remove(&mut self, key: &str) -> Result<(), StdEnvError> {
-        validate_key(key)?;
+        validate_store_key(key)?;
         if matches!(self.platform, Platform::Windows) {
             if let Some(actual) = self
                 .vars
@@ -441,12 +501,34 @@ impl MemoryEnvStore {
         Ok(())
     }
 
+    fn ensure_room(&self, key: &str, value: &str) -> Result<(), StdEnvError> {
+        let replacing = self.vars.keys().any(|k| keys_equal(self.platform, k, key));
+        let next_keys = if replacing {
+            self.vars.len()
+        } else {
+            self.vars.len().saturating_add(1)
+        };
+        if next_keys > MAX_ENV_KEYS {
+            return Err(StdEnvError::LimitExceeded);
+        }
+        let mut bytes = key.len().saturating_add(value.len());
+        for (k, v) in &self.vars {
+            if keys_equal(self.platform, k, key) {
+                continue;
+            }
+            bytes = bytes.saturating_add(k.len()).saturating_add(v.len());
+        }
+        if bytes > MAX_ENV_BYTES {
+            return Err(StdEnvError::LimitExceeded);
+        }
+        Ok(())
+    }
+
     /// Returns a snapshot of non-empty variables in insertion order.
     #[must_use]
     pub fn to_object(&self) -> IndexMap<String, String> {
         self.vars
             .iter()
-            .filter(|(_, v)| !v.is_empty())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
@@ -460,6 +542,12 @@ impl MemoryEnvStore {
     /// Merges `values` into this store (`None` removes the key).
     pub fn merge(&mut self, values: &[(String, Option<String>)]) -> Result<(), StdEnvError> {
         for (key, val) in values {
+            validate_store_key(key)?;
+            if let Some(v) = val {
+                validate_value(v)?;
+            }
+        }
+        for (key, val) in values {
             match val {
                 Some(v) => self.set(key, v)?,
                 None => self.remove(key)?,
@@ -472,13 +560,13 @@ impl MemoryEnvStore {
     pub fn union(&mut self, values: &[(String, Option<String>)]) -> Result<(), StdEnvError> {
         for (key, val) in values {
             if let Some(v) = val {
-                validate_key(key)?;
+                validate_store_key(key)?;
                 validate_value(v)?;
                 if !self.has(key) {
                     self.set(key, v)?;
                 }
             } else {
-                validate_key(key)?;
+                validate_store_key(key)?;
             }
         }
         Ok(())
@@ -739,7 +827,7 @@ pub mod process {
     /// environment access. Key and value content are validated before the
     /// underlying call.
     pub unsafe fn set(key: &str, value: &str) -> Result<(), StdEnvError> {
-        validate_key(key)?;
+        validate_store_key(key)?;
         validate_value(value)?;
         // SAFETY: the caller upholds the `# Safety` contract above; key and
         // value content were validated (no `=` or NUL in the key, no NUL in
@@ -756,7 +844,7 @@ pub mod process {
     /// guarantee that no other thread concurrently accesses the process
     /// environment for the duration of the call.
     pub unsafe fn remove(key: &str) -> Result<(), StdEnvError> {
-        validate_key(key)?;
+        validate_store_key(key)?;
         // SAFETY: the caller upholds the `# Safety` contract above; the key
         // was validated (no `=` or NUL).
         unsafe { std::env::remove_var(key) };
@@ -771,7 +859,6 @@ pub mod process {
         // empty-value filter the JS surface has always exposed.
         neotales_env::process::vars_lossy()
             .iter()
-            .filter(|(_, value)| !value.is_empty())
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect()
     }
@@ -782,6 +869,12 @@ pub mod process {
     ///
     /// Same host-environment concurrency contract as [`set`].
     pub unsafe fn merge(values: &[(String, Option<String>)]) -> Result<(), StdEnvError> {
+        for (key, val) in values {
+            validate_store_key(key)?;
+            if let Some(v) = val {
+                validate_value(v)?;
+            }
+        }
         for (key, val) in values {
             match val {
                 Some(v) => {
@@ -807,7 +900,7 @@ pub mod process {
     pub unsafe fn union(values: &[(String, Option<String>)]) -> Result<(), StdEnvError> {
         for (key, val) in values {
             if let Some(v) = val {
-                validate_key(key)?;
+                validate_store_key(key)?;
                 validate_value(v)?;
                 if !has(key) {
                     // SAFETY: the caller upholds this function's `# Safety`
@@ -815,7 +908,7 @@ pub mod process {
                     unsafe { set(key, v)? };
                 }
             } else {
-                validate_key(key)?;
+                validate_store_key(key)?;
             }
         }
         Ok(())
@@ -1147,6 +1240,7 @@ pub enum TemplateNode {
 /// substitutions within a template. Bounds the recursive-descent parser so
 /// attacker-supplied input cannot overflow the native stack.
 const MAX_TEMPLATE_DEPTH: usize = 32;
+const MAX_TEMPLATE_NODES: usize = 100_000;
 
 /// Parses `template` into an AST of [`TemplateNode`]s.
 pub fn parse_template(
@@ -1154,15 +1248,52 @@ pub fn parse_template(
     windows_variables: bool,
     commands_enabled: bool,
 ) -> Result<Vec<TemplateNode>, StdEnvError> {
+    const MAX_TEMPLATE_BYTES: usize = 1024 * 1024;
+    if template.len() > MAX_TEMPLATE_BYTES {
+        return Err(StdEnvError::Syntax {
+            message: "environment template exceeds 1 MiB".to_owned(),
+        });
+    }
+    let char_count = template.chars().take(MAX_TEMPLATE_NODES + 1).count();
+    if char_count > MAX_TEMPLATE_NODES {
+        return Err(StdEnvError::Syntax {
+            message: "environment template exceeds node budget".to_owned(),
+        });
+    }
     let chars: Vec<char> = template.chars().collect();
-    parse_chars(&chars, windows_variables, commands_enabled, 0)
+    let mut nodes_used = 0usize;
+    parse_chars(
+        &chars,
+        windows_variables,
+        commands_enabled,
+        0,
+        &mut nodes_used,
+    )
 }
 
-fn push_literal_node(nodes: &mut Vec<TemplateNode>, ch: char) {
+fn charge_template_node(used: &mut usize) -> Result<(), StdEnvError> {
+    if *used >= MAX_TEMPLATE_NODES {
+        return Err(StdEnvError::Syntax {
+            message: "environment template exceeds node budget".to_owned(),
+        });
+    }
+    *used += 1;
+    Ok(())
+}
+
+fn push_literal_node(
+    nodes: &mut Vec<TemplateNode>,
+    ch: char,
+    used: &mut usize,
+) -> Result<(), StdEnvError> {
+    if !matches!(nodes.last(), Some(TemplateNode::Literal(_))) {
+        charge_template_node(used)?;
+    }
     match nodes.last_mut() {
         Some(TemplateNode::Literal(s)) => s.push(ch),
         _ => nodes.push(TemplateNode::Literal(ch.to_string())),
     }
+    Ok(())
 }
 
 fn parse_chars(
@@ -1170,6 +1301,7 @@ fn parse_chars(
     windows_variables: bool,
     commands_enabled: bool,
     depth: usize,
+    nodes_used: &mut usize,
 ) -> Result<Vec<TemplateNode>, StdEnvError> {
     if depth > MAX_TEMPLATE_DEPTH {
         return Err(StdEnvError::Syntax {
@@ -1186,14 +1318,14 @@ fn parse_chars(
         let next = chars.get(i + 1).copied();
 
         if ch == '\\' && next == Some('$') {
-            push_literal_node(&mut nodes, '$');
+            push_literal_node(&mut nodes, '$', nodes_used)?;
             i += 2;
             continue;
         }
 
         if ch == '$' {
             if next == Some('$') {
-                push_literal_node(&mut nodes, '$');
+                push_literal_node(&mut nodes, '$', nodes_used)?;
                 i += 2;
                 continue;
             }
@@ -1217,12 +1349,19 @@ fn parse_chars(
                         match seg {
                             RawSegment::Literal(s) => segs.push(CommandSegment::Literal(s)),
                             RawSegment::Expandable(s) => {
+                                if *nodes_used >= MAX_TEMPLATE_NODES {
+                                    return Err(StdEnvError::Syntax {
+                                        message: "environment template exceeds node budget"
+                                            .to_owned(),
+                                    });
+                                }
                                 let inner_chars: Vec<char> = s.chars().collect();
                                 let inner_nodes = parse_chars(
                                     &inner_chars,
                                     windows_variables,
                                     commands_enabled,
                                     depth + 1,
+                                    nodes_used,
                                 )?;
                                 segs.push(CommandSegment::Expandable(inner_nodes));
                             }
@@ -1230,6 +1369,7 @@ fn parse_chars(
                     }
                     words.push(segs);
                 }
+                charge_template_node(nodes_used)?;
                 nodes.push(TemplateNode::Command { raw: expr, words });
                 i = after;
                 continue;
@@ -1241,6 +1381,7 @@ fn parse_chars(
                     windows_variables,
                     commands_enabled,
                     depth,
+                    nodes_used,
                 )?);
                 i = after;
                 continue;
@@ -1257,6 +1398,7 @@ fn parse_chars(
                         message: "invalid bash variable syntax: invalid variable name".to_owned(),
                     });
                 }
+                charge_template_node(nodes_used)?;
                 nodes.push(TemplateNode::Var {
                     name,
                     op: VarOp::Plain,
@@ -1265,35 +1407,35 @@ fn parse_chars(
                 i = end;
                 continue;
             }
-            push_literal_node(&mut nodes, '$');
+            push_literal_node(&mut nodes, '$', nodes_used)?;
             i += 1;
             continue;
         }
 
         if ch == '%' && windows_variables {
+            if chars.get(i + 1) == Some(&'%') {
+                push_literal_node(&mut nodes, '%', nodes_used)?;
+                i += 2;
+                continue;
+            }
             let start = i + 1;
             let mut end = start;
             while end < chars.len() && chars[end] != '%' {
                 end += 1;
             }
-            if end == chars.len() {
-                return Err(StdEnvError::Syntax {
-                    message: "invalid windows variable syntax: missing closing percent sign"
-                        .to_owned(),
-                });
-            }
-            if end == start {
-                return Err(StdEnvError::Syntax {
-                    message: "invalid windows variable syntax: empty variable name".to_owned(),
-                });
+            if end == chars.len() || end == start {
+                push_literal_node(&mut nodes, '%', nodes_used)?;
+                i += 1;
+                continue;
             }
             let name: String = chars[start..end].iter().collect();
+            charge_template_node(nodes_used)?;
             nodes.push(TemplateNode::WinVar(name));
             i = end + 1;
             continue;
         }
 
-        push_literal_node(&mut nodes, ch);
+        push_literal_node(&mut nodes, ch, nodes_used)?;
         i += 1;
     }
 
@@ -1389,8 +1531,9 @@ fn parse_braced_token(
     windows_variables: bool,
     commands_enabled: bool,
     depth: usize,
+    nodes_used: &mut usize,
 ) -> Result<TemplateNode, StdEnvError> {
-    let (name, op, raw_operand) = split_braced_token(token);
+    let (name, op, raw_operand) = split_braced_token(token)?;
     if name.is_empty() {
         return Err(StdEnvError::Syntax {
             message: "invalid bash variable syntax: empty variable name".to_owned(),
@@ -1405,8 +1548,15 @@ fn parse_braced_token(
         Vec::new()
     } else {
         let chars: Vec<char> = raw_operand.chars().collect();
-        parse_chars(&chars, windows_variables, commands_enabled, depth + 1)?
+        parse_chars(
+            &chars,
+            windows_variables,
+            commands_enabled,
+            depth + 1,
+            nodes_used,
+        )?
     };
+    charge_template_node(nodes_used)?;
     Ok(TemplateNode::Var {
         name: name.to_owned(),
         op,
@@ -1414,9 +1564,9 @@ fn parse_braced_token(
     })
 }
 
-fn split_braced_token(token: &str) -> (&str, VarOp, &str) {
+fn split_braced_token(token: &str) -> Result<(&str, VarOp, &str), StdEnvError> {
     let Some(idx) = token.find([':', '-', '=', '?', '+']) else {
-        return (token, VarOp::Plain, "");
+        return Ok((token, VarOp::Plain, ""));
     };
     let name = &token[..idx];
     let ch = token[idx..].chars().next().unwrap_or(':');
@@ -1424,22 +1574,24 @@ fn split_braced_token(token: &str) -> (&str, VarOp, &str) {
     match ch {
         ':' => {
             if let Some(op_rest) = rest.strip_prefix('-') {
-                (name, VarOp::DefaultIfEmpty, op_rest)
+                Ok((name, VarOp::DefaultIfEmpty, op_rest))
             } else if let Some(op_rest) = rest.strip_prefix('=') {
-                (name, VarOp::AssignIfEmpty, op_rest)
+                Ok((name, VarOp::AssignIfEmpty, op_rest))
             } else if let Some(op_rest) = rest.strip_prefix('?') {
-                (name, VarOp::ErrorIfEmpty, op_rest)
+                Ok((name, VarOp::ErrorIfEmpty, op_rest))
             } else if let Some(op_rest) = rest.strip_prefix('+') {
-                (name, VarOp::AltIfNonEmpty, op_rest)
+                Ok((name, VarOp::AltIfNonEmpty, op_rest))
             } else {
-                (name, VarOp::DefaultIfEmpty, rest)
+                Err(StdEnvError::Syntax {
+                    message: "unsupported parameter-expansion operator".to_owned(),
+                })
             }
         }
-        '-' => (name, VarOp::DefaultIfUnset, rest),
-        '=' => (name, VarOp::AssignIfUnset, rest),
-        '?' => (name, VarOp::ErrorIfUnset, rest),
-        '+' => (name, VarOp::AltIfSet, rest),
-        _ => (token, VarOp::Plain, ""),
+        '-' => Ok((name, VarOp::DefaultIfUnset, rest)),
+        '=' => Ok((name, VarOp::AssignIfUnset, rest)),
+        '?' => Ok((name, VarOp::ErrorIfUnset, rest)),
+        '+' => Ok((name, VarOp::AltIfSet, rest)),
+        _ => Ok((token, VarOp::Plain, "")),
     }
 }
 
@@ -1532,6 +1684,612 @@ fn push_raw_expandable(word: &mut Vec<RawSegment>, ch: char) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CONCURRENT_SUBSTITUTIONS: usize = 16;
+
+#[cfg(not(target_arch = "wasm32"))]
+static SUBSTITUTION_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SubstitutionPermit;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SubstitutionPermit {
+    fn acquire() -> Result<Self, StdEnvError> {
+        let mut current = SUBSTITUTION_IN_FLIGHT.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_SUBSTITUTIONS {
+                return Err(StdEnvError::InvalidOption {
+                    message: "too many concurrent command substitutions".to_owned(),
+                });
+            }
+            match SUBSTITUTION_IN_FLIGHT.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SubstitutionPermit {
+    fn drop(&mut self) {
+        SUBSTITUTION_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)]
+fn prepare_substitution_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: closure runs after fork and only calls async-signal-safe setpgid.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_bounded_substitution(
+    command: &mut Command,
+    max_size: usize,
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>), StdEnvError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0000_0004);
+    }
+    #[cfg(feature = "exec")]
+    let _spawn_guard = crate::exec::lock_process_spawn();
+    let mut child = command.spawn().map_err(|err| StdEnvError::CommandSpawn {
+        reason: format!("{:?}", err.kind()),
+    })?;
+    #[cfg(feature = "exec")]
+    drop(_spawn_guard);
+    #[cfg(windows)]
+    let mut job = Some(assign_suspended_substitution_job(&mut child)?);
+    #[cfg(not(windows))]
+    let mut job = Some(SubstitutionJob::assign(&child));
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(StdEnvError::CommandSpawn {
+            reason: "missing stdout pipe".to_owned(),
+        });
+    };
+    let deadline =
+        Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| StdEnvError::InvalidOption {
+                message: "command substitution timeout exceeds platform clock range".to_owned(),
+            })?;
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    let mut reaped = false;
+    loop {
+        if Instant::now() >= deadline {
+            kill_substitution_tree(&mut child, &mut reaped, &mut job);
+            return Err(StdEnvError::CommandTimeout);
+        }
+        match read_substitution_chunk(&mut stdout, &mut chunk, deadline) {
+            Ok(None) => continue,
+            Ok(Some(0)) => break,
+            Ok(Some(n)) => {
+                if buf.len().saturating_add(n) > max_size {
+                    kill_substitution_tree(&mut child, &mut reaped, &mut job);
+                    return Err(StdEnvError::CommandOutputTooLarge { max_size });
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(StdEnvError::CommandTimeout) => {
+                kill_substitution_tree(&mut child, &mut reaped, &mut job);
+                return Err(StdEnvError::CommandTimeout);
+            }
+            Err(err) => {
+                kill_substitution_tree(&mut child, &mut reaped, &mut job);
+                return Err(err);
+            }
+        }
+    }
+    let status = loop {
+        if Instant::now() >= deadline {
+            kill_substitution_tree(&mut child, &mut reaped, &mut job);
+            return Err(StdEnvError::CommandTimeout);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                reaped = true;
+                break status;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(err) => {
+                return Err(StdEnvError::CommandSpawn {
+                    reason: format!("{:?}", err.kind()),
+                });
+            }
+        }
+    };
+    let _ = reaped;
+    Ok((status, buf))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[allow(unsafe_code)]
+fn read_substitution_chunk(
+    stdout: &mut impl std::os::fd::AsRawFd,
+    chunk: &mut [u8],
+    deadline: Instant,
+) -> Result<Option<usize>, StdEnvError> {
+    let fd = stdout.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 {
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let wait = deadline.saturating_duration_since(Instant::now());
+    let ms = i32::try_from(wait.as_millis().min(50)).unwrap_or(50);
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(None);
+        }
+        return Err(StdEnvError::CommandSpawn {
+            reason: format!("{:?}", err.kind()),
+        });
+    }
+    if rc == 0 {
+        if Instant::now() >= deadline {
+            return Err(StdEnvError::CommandTimeout);
+        }
+        return Ok(None);
+    }
+    let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+    if n > 0 {
+        return Ok(Some(n as usize));
+    }
+    if n == 0 {
+        return Ok(Some(0));
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+    ) {
+        return Ok(None);
+    }
+    Err(StdEnvError::CommandSpawn {
+        reason: format!("{:?}", err.kind()),
+    })
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+fn read_substitution_chunk(
+    stdout: &mut (impl Read + std::os::windows::io::AsRawHandle),
+    chunk: &mut [u8],
+    deadline: Instant,
+) -> Result<Option<usize>, StdEnvError> {
+    if Instant::now() >= deadline {
+        return Err(StdEnvError::CommandTimeout);
+    }
+    #[cfg(windows)]
+    {
+        return read_substitution_chunk_windows(stdout, chunk, deadline);
+    }
+    #[cfg(not(windows))]
+    {
+        match stdout.read(chunk) {
+            Ok(n) => Ok(Some(n)),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+            Err(err) => Err(StdEnvError::CommandSpawn {
+                reason: format!("{:?}", err.kind()),
+            }),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn read_substitution_chunk_windows(
+    stdout: &mut impl std::os::windows::io::AsRawHandle,
+    chunk: &mut [u8],
+    deadline: Instant,
+) -> Result<Option<usize>, StdEnvError> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            handle: isize,
+            buffer: *mut u8,
+            buffer_size: u32,
+            bytes_read: *mut u32,
+            total_avail: *mut u32,
+            bytes_left: *mut u32,
+        ) -> i32;
+        fn ReadFile(
+            handle: isize,
+            buffer: *mut u8,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+            overlapped: *mut u8,
+        ) -> i32;
+    }
+    let handle = stdout.as_raw_handle() as isize;
+    let wait = deadline.saturating_duration_since(Instant::now());
+    let slice = wait.min(Duration::from_millis(50));
+    if slice.is_zero() && Instant::now() >= deadline {
+        return Err(StdEnvError::CommandTimeout);
+    }
+    let mut avail = 0u32;
+    let peeked = unsafe {
+        PeekNamedPipe(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut avail,
+            std::ptr::null_mut(),
+        )
+    };
+    if peeked == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(109) || err.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(Some(0));
+        }
+        return Err(StdEnvError::CommandSpawn {
+            reason: format!("{:?}", err.kind()),
+        });
+    }
+    if avail == 0 {
+        std::thread::sleep(
+            slice
+                .min(Duration::from_millis(10))
+                .max(Duration::from_millis(1)),
+        );
+        if Instant::now() >= deadline {
+            return Err(StdEnvError::CommandTimeout);
+        }
+        return Ok(None);
+    }
+    let to_read = (avail as usize).min(chunk.len()).min(u32::MAX as usize) as u32;
+    let mut read = 0u32;
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            chunk.as_mut_ptr(),
+            to_read,
+            &mut read,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(109) || err.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(Some(0));
+        }
+        return Err(StdEnvError::CommandSpawn {
+            reason: format!("{:?}", err.kind()),
+        });
+    }
+    Ok(Some(read as usize))
+}
+
+struct SubstitutionJob {
+    #[cfg(windows)]
+    handle: isize,
+}
+
+impl SubstitutionJob {
+    #[cfg_attr(windows, allow(dead_code))]
+    fn assign(child: &std::process::Child) -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                handle: assign_substitution_job(child),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+}
+
+impl Drop for SubstitutionJob {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        release_substitution_job(self);
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn release_substitution_job(job: &mut SubstitutionJob) {
+    if job.handle != 0 {
+        unsafe {
+            let _ = terminate_substitution_job(job.handle);
+            let _ = close_substitution_job(job.handle);
+        }
+        job.handle = 0;
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn assign_suspended_substitution_job(
+    child: &mut std::process::Child,
+) -> Result<SubstitutionJob, StdEnvError> {
+    let handle = assign_substitution_job(child);
+    if handle == 0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(StdEnvError::CommandSpawn {
+            reason: "failed to assign substitution job".to_owned(),
+        });
+    }
+    if let Err(err) = resume_substitution_thread(child.id()) {
+        unsafe {
+            let _ = terminate_substitution_job(handle);
+            let _ = close_substitution_job(handle);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+    Ok(SubstitutionJob { handle })
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn assign_substitution_job(child: &std::process::Child) -> isize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *const u8, name: *const u16) -> isize;
+        fn SetInformationJobObject(job: isize, class: i32, info: *const u8, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    use std::os::windows::io::AsRawHandle as _;
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job == 0 {
+        return 0;
+    }
+    let mut info = [0u8; 256];
+    info[16..20].copy_from_slice(&0x2000u32.to_le_bytes());
+    let configured = unsafe { SetInformationJobObject(job, 9, info.as_ptr(), info.len() as u32) };
+    if configured == 0 {
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+        return 0;
+    }
+    let process = child.as_raw_handle() as isize;
+    let assigned = unsafe { AssignProcessToJobObject(job, process) };
+    if assigned == 0 {
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+        return 0;
+    }
+    job
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn resume_substitution_thread(pid: u32) -> Result<(), StdEnvError> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Thread32First(snap: isize, entry: *mut ThreadEntry) -> i32;
+        fn Thread32Next(snap: isize, entry: *mut ThreadEntry) -> i32;
+        fn OpenThread(access: u32, inherit: i32, tid: u32) -> isize;
+        fn ResumeThread(thread: isize) -> u32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    #[repr(C)]
+    struct ThreadEntry {
+        size: u32,
+        cnt_usage: u32,
+        thread_id: u32,
+        owner_process_id: u32,
+        base_pri: i32,
+        delta_pri: i32,
+        flags: u32,
+    }
+    const TH32CS_SNAPTHREAD: u32 = 0x4;
+    const THREAD_SUSPEND_RESUME: u32 = 0x2;
+    let fail = || StdEnvError::CommandSpawn {
+        reason: "failed to resume suspended substitution".to_owned(),
+    };
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == 0 || snap == -1 {
+            return Err(fail());
+        }
+        let mut entry = ThreadEntry {
+            size: std::mem::size_of::<ThreadEntry>() as u32,
+            cnt_usage: 0,
+            thread_id: 0,
+            owner_process_id: 0,
+            base_pri: 0,
+            delta_pri: 0,
+            flags: 0,
+        };
+        let mut found = 0u32;
+        if Thread32First(snap, &mut entry) != 0 {
+            loop {
+                if entry.owner_process_id == pid {
+                    found = entry.thread_id;
+                    break;
+                }
+                entry.size = std::mem::size_of::<ThreadEntry>() as u32;
+                if Thread32Next(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        if found == 0 {
+            return Err(fail());
+        }
+        let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, found);
+        if thread == 0 {
+            return Err(fail());
+        }
+        let rc = ResumeThread(thread);
+        let _ = CloseHandle(thread);
+        if rc == u32::MAX {
+            return Err(fail());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+unsafe fn terminate_substitution_job(job: isize) -> i32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn TerminateJobObject(job: isize, exit_code: u32) -> i32;
+    }
+    unsafe { TerminateJobObject(job, 1) }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+unsafe fn close_substitution_job(job: isize) -> i32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    unsafe { CloseHandle(job) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)]
+fn kill_substitution_tree(
+    child: &mut std::process::Child,
+    reaped: &mut bool,
+    job: &mut Option<SubstitutionJob>,
+) {
+    job.take();
+    if *reaped {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if let Ok(raw) = libc::pid_t::try_from(pid)
+            && raw > 1
+        {
+            unsafe {
+                libc::kill(-raw, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    *reaped = true;
+}
+
+fn is_dangerous_loader_var(key: &str) -> bool {
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "LD_PROFILE"
+            | "LD_DEBUG"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "DYLD_FRAMEWORK_PATH"
+            | "DYLD_FALLBACK_LIBRARY_PATH"
+            | "ENV"
+            | "BASH_ENV"
+            | "IFS"
+            | "SHELLOPTS"
+            | "PS4"
+            | "GLOBIGNORE"
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_sanitized_command_env(command: &mut Command) {
+    command.env_clear();
+    #[cfg(windows)]
+    command.env("PATH", r"C:\Windows\System32");
+    #[cfg(not(windows))]
+    command.env("PATH", "/usr/bin:/bin");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_allowlisted_program(
+    program: &std::ffi::OsStr,
+) -> Result<std::path::PathBuf, StdEnvError> {
+    let text = program.to_string_lossy();
+    if text.is_empty() || text.contains('\0') || text.contains("..") {
+        return Err(StdEnvError::UnpermittedCommand {
+            command: "command substitution".to_owned(),
+        });
+    }
+    let path = std::path::PathBuf::from(program);
+    if path.is_absolute() {
+        return if path.is_file() {
+            Ok(std::fs::canonicalize(&path).unwrap_or(path))
+        } else {
+            Err(StdEnvError::UnpermittedCommand {
+                command: "command substitution".to_owned(),
+            })
+        };
+    }
+    let dirs: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\System32"]
+    } else {
+        &["/usr/bin", "/bin"]
+    };
+    for dir in dirs {
+        let candidate = std::path::Path::new(dir).join(&path);
+        if candidate.is_file() {
+            return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+    }
+    Err(StdEnvError::UnpermittedCommand {
+        command: "command substitution".to_owned(),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rebuild_allowlisted_command(original: &Command, resolved: &std::path::Path) -> Command {
+    let mut cmd = Command::new(resolved);
+    for arg in original.get_args() {
+        cmd.arg(arg);
+    }
+    cmd
+}
+
 /// Executes a command substitution (either argv-only or `shell: true`) with
 /// allowlist verification, bounded stdout reading, and timeout enforcement.
 pub fn execute_command_substitution(
@@ -1583,7 +2341,7 @@ fn execute_command_substitution_impl(
             && !is_command_allowed(argv, allowed)
         {
             return Err(StdEnvError::UnpermittedCommand {
-                command: argv.join(" "),
+                command: raw_expression.to_owned(),
             });
         }
 
@@ -1612,128 +2370,33 @@ fn execute_command_substitution_impl(
             cmd
         };
 
-        if let Some(base) = base_env {
+        // Template-derived assignments are never forwarded into command
+        // resolution or the child environment. Allowlisted substitutions run
+        // against a fixed sanitized environment and an absolute executable.
+        let _ = extra_env;
+        if options.allowed.is_some() && !options.shell {
+            let program = command.get_program().to_owned();
+            let resolved = resolve_allowlisted_program(&program)?;
+            command = rebuild_allowlisted_command(&command, &resolved);
+            apply_sanitized_command_env(&mut command);
+        } else if let Some(base) = base_env {
             command.env_clear();
             for (k, v) in base {
-                command.env(k, v);
+                if !is_dangerous_loader_var(k) {
+                    command.env(k, v);
+                }
             }
-        }
-        for (k, v) in extra_env {
-            command.env(k, v);
         }
 
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        prepare_substitution_group(&mut command);
 
-        let mut child = command.spawn().map_err(|err| StdEnvError::CommandSpawn {
-            reason: format!("{:?}", err.kind()),
-        })?;
-
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(StdEnvError::CommandSpawn {
-                reason: "missing stdout pipe".to_owned(),
-            });
-        };
-
-        let max_size = options.max_size;
-        let oversized = Arc::new(AtomicBool::new(false));
-        let oversized_flag = Arc::clone(&oversized);
-        let reader_state = Arc::new((Mutex::new(None), Condvar::new()));
-        let reader_state_clone = Arc::clone(&reader_state);
-
-        let _reader_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut chunk = [0_u8; 8192];
-            let res: Result<Vec<u8>, std::io::Error> = loop {
-                match stdout.read(&mut chunk) {
-                    Ok(0) => break Ok(buf),
-                    Ok(n) => {
-                        if buf.len().saturating_add(n) > max_size {
-                            oversized_flag.store(true, Ordering::Release);
-                            break Ok(Vec::new());
-                        }
-                        buf.extend_from_slice(&chunk[..n]);
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(err) => break Err(err),
-                }
-            };
-            let (lock, cvar) = &*reader_state_clone;
-            let mut guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = Some(res);
-            cvar.notify_all();
-        });
-
+        let _permit = SubstitutionPermit::acquire()?;
         let timeout = Duration::from_millis(options.timeout_ms.min(MAX_COMMAND_TIMEOUT_MS));
-        let deadline =
-            Instant::now()
-                .checked_add(timeout)
-                .ok_or_else(|| StdEnvError::InvalidOption {
-                    message: "command substitution timeout exceeds platform clock range".to_owned(),
-                })?;
-        let status = loop {
-            if oversized.load(Ordering::Acquire) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(StdEnvError::CommandOutputTooLarge { max_size });
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(StdEnvError::CommandTimeout);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(StdEnvError::CommandSpawn {
-                        reason: format!("{:?}", err.kind()),
-                    });
-                }
-            }
-        };
-
-        let (lock, cvar) = &*reader_state;
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while guard.is_none() {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(StdEnvError::CommandTimeout);
-            }
-            let (next_guard, wait_res) = cvar
-                .wait_timeout(guard, deadline.saturating_duration_since(now))
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = next_guard;
-            if wait_res.timed_out() && guard.is_none() {
-                return Err(StdEnvError::CommandTimeout);
-            }
-        }
-
-        if oversized.load(Ordering::Acquire) {
-            return Err(StdEnvError::CommandOutputTooLarge { max_size });
-        }
-
-        let bytes = match guard.take() {
-            Some(Ok(bytes)) => bytes,
-            Some(Err(err)) => {
-                return Err(StdEnvError::CommandSpawn {
-                    reason: format!("{:?}", err.kind()),
-                });
-            }
-            None => Vec::new(),
-        };
+        let (status, bytes) = run_bounded_substitution(&mut command, options.max_size, timeout)?;
 
         if !status.success() {
             return Err(StdEnvError::CommandExit {
@@ -1763,6 +2426,8 @@ pub struct ExpandOptions<'a> {
     pub unix_assignment: bool,
     /// Command substitution options.
     pub commands: CommandSubstitutionOptions,
+    /// Maximum expanded output in bytes (default 16 MiB, hard ceiling 64 MiB).
+    pub max_output_size: usize,
 }
 
 impl fmt::Debug for ExpandOptions<'_> {
@@ -1785,6 +2450,7 @@ impl<'a> ExpandOptions<'a> {
             windows_variables: false,
             unix_assignment: true,
             commands: CommandSubstitutionOptions::default(),
+            max_output_size: DEFAULT_EXPAND_MAX_OUTPUT,
         }
     }
 
@@ -1805,20 +2471,34 @@ impl<'a> ExpandOptions<'a> {
             windows_variables: false,
             unix_assignment: false,
             commands: CommandSubstitutionOptions::default(),
+            max_output_size: DEFAULT_EXPAND_MAX_OUTPUT,
         }
     }
 }
 
 /// Expands `template` synchronously using `options`.
 pub fn expand(template: &str, options: &mut ExpandOptions<'_>) -> Result<String, StdEnvError> {
+    if options.max_output_size == 0 || options.max_output_size > MAX_EXPAND_MAX_OUTPUT {
+        return Err(StdEnvError::InvalidOption {
+            message: "maxOutputSize must be between 1 and 64 MiB".to_owned(),
+        });
+    }
     options.commands.validate()?;
+    let saved_timeout = options.commands.timeout_ms;
+    options.commands.timeout_ms = if saved_timeout == DEFAULT_COMMAND_TIMEOUT_MS {
+        SYNC_COMMAND_TIMEOUT_MS
+    } else {
+        saved_timeout.min(MAX_SYNC_COMMAND_TIMEOUT_MS)
+    };
     let nodes = parse_template(
         template,
         options.windows_variables,
         options.commands.enabled,
     )?;
     let mut extra_env = BTreeMap::new();
-    eval_nodes(&nodes, options, &mut extra_env, 0)
+    let result = eval_nodes(&nodes, options, &mut extra_env, 0);
+    options.commands.timeout_ms = saved_timeout;
+    result
 }
 
 fn eval_nodes(
@@ -1933,29 +2613,52 @@ fn eval_nodes(
                     Vec::new()
                 } else {
                     let mut argv = Vec::with_capacity(words.len());
+                    let mut argv_bytes = 0usize;
+                    let argv_budget = options.commands.max_size.min(options.max_output_size);
                     for word in words {
                         let mut text = String::new();
                         for seg in word {
-                            match seg {
-                                CommandSegment::Literal(s) => text.push_str(s),
+                            let piece = match seg {
+                                CommandSegment::Literal(s) => s.clone(),
                                 CommandSegment::Expandable(inner) => {
-                                    text.push_str(&eval_nodes(
-                                        inner,
-                                        options,
-                                        extra_env,
-                                        depth + 1,
-                                    )?);
+                                    eval_nodes(inner, options, extra_env, depth + 1)?
                                 }
+                            };
+                            let next = argv_bytes
+                                .saturating_add(text.len())
+                                .saturating_add(piece.len());
+                            if next > argv_budget {
+                                return Err(StdEnvError::ExpandOutputTooLarge {
+                                    max_size: argv_budget,
+                                });
                             }
+                            text.push_str(&piece);
                         }
+                        let next = argv_bytes.saturating_add(text.len());
+                        if next > argv_budget {
+                            return Err(StdEnvError::ExpandOutputTooLarge {
+                                max_size: argv_budget,
+                            });
+                        }
+                        argv_bytes = next;
                         argv.push(text);
                     }
                     argv
                 };
                 let result =
                     execute_command_substitution(&argv, raw, &options.commands, extra_env)?;
+                if out.len().saturating_add(result.len()) > options.max_output_size {
+                    return Err(StdEnvError::ExpandOutputTooLarge {
+                        max_size: options.max_output_size,
+                    });
+                }
                 out.push_str(&result);
             }
+        }
+        if out.len() > options.max_output_size {
+            return Err(StdEnvError::ExpandOutputTooLarge {
+                max_size: options.max_output_size,
+            });
         }
     }
     Ok(out)

@@ -4,8 +4,8 @@ function createVaelEnv(host) {
     const makeError = host.Error;
     const makeTypeError = host.TypeError;
     const makeRangeError = host.RangeError;
-    const makeProxy = Proxy;
-    const makeRegExp = RegExp;
+    const makeProxy = host.Proxy;
+    const makeRegExp = host.RegExp;
     const freeze = host.objectFreeze;
     const defineProperty = host.objectDefineProperty;
     const objectCreate = host.objectCreate;
@@ -18,6 +18,10 @@ function createVaelEnv(host) {
     const markExpandLimitError = host.markExpandLimitError;
     const MAX_COMMAND_TIMEOUT_MS = 86400000;
     const MAX_COMMAND_MAX_SIZE = 67108864;
+    const DEFAULT_EXPAND_MAX_OUTPUT = 16 * 1024 * 1024;
+    const MAX_EXPAND_MAX_OUTPUT = 64 * 1024 * 1024;
+    const SYNC_COMMAND_TIMEOUT_MS = 1000;
+    const MAX_SYNC_COMMAND_TIMEOUT_MS = 5000;
     const URL_LIKE_RE = makeRegExp("^[a-zA-Z][a-zA-Z0-9+.-]*://");
 
     const hostGet = host.get;
@@ -118,6 +122,12 @@ function createVaelEnv(host) {
         return bytes;
     }
 
+    function outputTooLarge() {
+        const err = new makeRangeError("expansion output exceeded maximum size");
+        defineOwn(err, "code", "VAEL_ENV_OUTPUT_TOO_LARGE", true, true);
+        return err;
+    }
+
     function chargeAppend(ctx, bytes) {
         const next = ctx.usedUtf8Bytes + bytes;
         if (
@@ -125,7 +135,7 @@ function createVaelEnv(host) {
             ctx.byteBudget !== undefined &&
             next > ctx.byteBudget
         ) {
-            throw expandLimitError();
+            throw ctx.outputCapCode === "VAEL_ENV_EXPAND_LIMIT" ? expandLimitError() : outputTooLarge();
         }
         ctx.usedUtf8Bytes = next < 0 ? 0 : next;
     }
@@ -230,9 +240,9 @@ function createVaelEnv(host) {
             const k = keys[i];
             const v = values[k];
             if (v === undefined) {
-                out.push(neutralizeToJson([k, null]));
+                defineOwn(out, out.length, neutralizeToJson([k, null]), true, true);
             } else if (typeof v === "string") {
-                out.push(neutralizeToJson([k, v]));
+                defineOwn(out, out.length, neutralizeToJson([k, v]), true, true);
             } else {
                 throw new makeTypeError(`${fnName} values must be string or undefined`);
             }
@@ -319,6 +329,7 @@ function createVaelEnv(host) {
             throw new makeTypeError("command substitution cannot combine allowed with shell: true");
         }
         let timeoutMs = 30000;
+        let timeoutExplicit = false;
         if (hasOwn(rawCommands, "timeout") && rawCommands.timeout !== undefined) {
             if (
                 !numberIsSafeInteger(rawCommands.timeout) ||
@@ -330,6 +341,7 @@ function createVaelEnv(host) {
                 );
             }
             timeoutMs = rawCommands.timeout;
+            timeoutExplicit = true;
         }
         let maxSize = 1048576;
         if (hasOwn(rawCommands, "maxSize") && rawCommands.maxSize !== undefined) {
@@ -350,6 +362,7 @@ function createVaelEnv(host) {
             allowed,
             shell,
             timeoutMs,
+            timeoutExplicit,
             maxSize,
         };
     }
@@ -361,7 +374,8 @@ function createVaelEnv(host) {
         let unixAssignment = true;
         let protocolHandler = null;
         let rawCommands;
-        let byteBudget = null;
+        let byteBudget = DEFAULT_EXPAND_MAX_OUTPUT;
+        let outputCapCode = "VAEL_ENV_OUTPUT_TOO_LARGE";
 
         if (options !== undefined) {
             requireObject(options, "options must be an object");
@@ -392,14 +406,34 @@ function createVaelEnv(host) {
             if (hasOwn(options, "commands")) {
                 rawCommands = options.commands;
             }
-            if (hasOwn(options, "byteBudget") && options.byteBudget !== undefined) {
-                const budget = options.byteBudget;
-                if (typeof budget !== "number" || !numberIsSafeInteger(budget) || budget < 0) {
+            if (hasOwn(options, "maxOutputSize") && options.maxOutputSize !== undefined) {
+                const budget = options.maxOutputSize;
+                if (
+                    typeof budget !== "number" ||
+                    !numberIsSafeInteger(budget) ||
+                    budget < 1 ||
+                    budget > MAX_EXPAND_MAX_OUTPUT
+                ) {
                     throw new makeRangeError(
-                        "options.byteBudget must be a non-negative safe integer",
+                        "options.maxOutputSize must be a safe integer from 1 to 67108864",
                     );
                 }
                 byteBudget = budget;
+                outputCapCode = "VAEL_ENV_OUTPUT_TOO_LARGE";
+            } else if (hasOwn(options, "byteBudget") && options.byteBudget !== undefined) {
+                const budget = options.byteBudget;
+                if (
+                    typeof budget !== "number" ||
+                    !numberIsSafeInteger(budget) ||
+                    budget < 1 ||
+                    budget > 64 * 1024 * 1024
+                ) {
+                    throw new makeRangeError(
+                        "options.byteBudget must be a safe integer from 1 to 67108864",
+                    );
+                }
+                byteBudget = budget;
+                outputCapCode = "VAEL_ENV_EXPAND_LIMIT";
             }
             if (allowProtocolHandler && hasOwn(options, "protocolHandler") && options.protocolHandler !== undefined) {
                 if (typeof options.protocolHandler !== "function") {
@@ -424,6 +458,7 @@ function createVaelEnv(host) {
             commands,
             protocolHandler,
             byteBudget,
+            outputCapCode,
         };
     }
 
@@ -518,12 +553,13 @@ function createVaelEnv(host) {
                         for (let s = 0; s < segs.length; s += 1) {
                             const seg = segs[s];
                             if (seg.kind === "literal") {
+                                chargeAppend(ctx, utf8ByteLength(seg.text));
                                 text += seg.text;
                             } else {
                                 text += evalNodesSync(seg.nodes, ctx, false).text;
                             }
                         }
-                        argv.push(text);
+                        defineOwn(argv, argv.length, text, true, true);
                     }
                 }
                 const payload = jsonStringify({
@@ -533,7 +569,11 @@ function createVaelEnv(host) {
                     enabled: ctx.commands.enabled,
                     allowed: ctx.commands.allowed,
                     shell: ctx.commands.shell,
-                    timeoutMs: ctx.commands.timeoutMs,
+                    timeoutMs: ctx.commands.timeoutExplicit
+                        ? (ctx.commands.timeoutMs > MAX_SYNC_COMMAND_TIMEOUT_MS
+                            ? MAX_SYNC_COMMAND_TIMEOUT_MS
+                            : ctx.commands.timeoutMs)
+                        : SYNC_COMMAND_TIMEOUT_MS,
                     maxSize: ctx.commands.maxSize,
                     extraEnv: ctx.extraEnv,
                 });
@@ -655,12 +695,13 @@ function createVaelEnv(host) {
                         for (let s = 0; s < segs.length; s += 1) {
                             const seg = segs[s];
                             if (seg.kind === "literal") {
+                                chargeAppend(ctx, utf8ByteLength(seg.text));
                                 text += seg.text;
                             } else {
                                 text += (await evalNodesAsync(seg.nodes, ctx, false)).text;
                             }
                         }
-                        argv.push(text);
+                        defineOwn(argv, argv.length, text, true, true);
                     }
                 }
                 const payload = jsonStringify({
@@ -821,6 +862,7 @@ function createVaelEnv(host) {
         );
         const ast = jsonParse(astJson);
         const extraEnv = objectCreate(null);
+        const memo = objectCreate(null);
         const readVar = (name) => {
             if (opts.userGet !== null) {
                 const v = opts.userGet(name);
@@ -829,7 +871,10 @@ function createVaelEnv(host) {
                 }
                 return v;
             }
-            return get(name);
+            if (hasOwn(memo, name)) return memo[name];
+            const value = get(name);
+            memo[name] = value;
+            return value;
         };
         const writeVar = (name, value) => {
             if (opts.userSet !== null) {
@@ -837,6 +882,7 @@ function createVaelEnv(host) {
                 return;
             }
             set(name, value);
+            memo[name] = value;
         };
         return evalNodesSync(ast, {
             __proto__: null,
@@ -846,6 +892,7 @@ function createVaelEnv(host) {
             commands: opts.commands,
             extraEnv,
             byteBudget: opts.byteBudget,
+            outputCapCode: opts.outputCapCode,
             usedUtf8Bytes: 0,
             produced: 0,
         }, false).text;
@@ -861,6 +908,7 @@ function createVaelEnv(host) {
         );
         const ast = jsonParse(astJson);
         const extraEnv = objectCreate(null);
+        const memo = objectCreate(null);
         const readVar = async (name) => {
             if (opts.userGet !== null) {
                 const v = await opts.userGet(name);
@@ -869,7 +917,10 @@ function createVaelEnv(host) {
                 }
                 return v;
             }
-            return get(name);
+            if (hasOwn(memo, name)) return memo[name];
+            const value = get(name);
+            memo[name] = value;
+            return value;
         };
         const writeVar = async (name, value) => {
             if (opts.userSet !== null) {
@@ -877,6 +928,7 @@ function createVaelEnv(host) {
                 return;
             }
             set(name, value);
+            memo[name] = value;
         };
         return (await evalNodesAsync(ast, {
             __proto__: null,
@@ -887,6 +939,7 @@ function createVaelEnv(host) {
             protocolHandler: opts.protocolHandler,
             extraEnv,
             byteBudget: opts.byteBudget,
+            outputCapCode: opts.outputCapCode,
             usedUtf8Bytes: 0,
         }, false)).text;
     }

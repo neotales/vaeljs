@@ -3,9 +3,17 @@ use std::fs::{self, File};
 use std::time::Duration;
 
 use vaeljs_std::exec::{
-    CommandOutput, CommandSpec, ExecError, ExecErrorCode, FileLock, LockMode, LockOptions,
+    CommandOutput, CommandSpec, EXPORTS, ExecError, ExecErrorCode, FileLock, LockMode, LockOptions,
     MAX_OUTPUT_BYTES, Signal, StdioMode, which, which_all,
 };
+
+#[test]
+fn exports_match_the_javascript_module() {
+    assert_eq!(EXPORTS.len(), 22);
+    let mut sorted = EXPORTS.to_vec();
+    sorted.sort_unstable();
+    assert_eq!(sorted, EXPORTS);
+}
 
 #[test]
 fn command_spec_validates_inputs() {
@@ -121,6 +129,7 @@ fn command_output_text_and_lines_helpers() {
         stderr: b"err1\nerr2".to_vec(),
         timed_out: false,
         truncated: false,
+        budget: Vec::new(),
     };
     assert_eq!(out.text(), "alpha\nbeta\r\ngamma\n");
     assert_eq!(out.lines(), vec!["alpha", "beta", "gamma"]);
@@ -368,6 +377,44 @@ fn grandchild_holding_stdout_does_not_hang_past_timeout() {
         "wait_with_output hung waiting for grandchild pipe: {elapsed2:?}"
     );
     assert!(out2.text().contains("spawned-done"));
+}
+
+#[test]
+fn output_budget_rejects_past_the_process_cap() {
+    use vaeljs_std::exec::{OutputBudgetHold, PROCESS_OUTPUT_BUDGET, output_budget_in_use};
+    let before = output_budget_in_use();
+    let hold = OutputBudgetHold::charge(1024).unwrap();
+    assert!(output_budget_in_use() >= before + 1024);
+    let err = OutputBudgetHold::charge(PROCESS_OUTPUT_BUDGET).unwrap_err();
+    assert_eq!(err.code(), ExecErrorCode::OutputBudgetExceeded);
+    drop(hold);
+    assert_eq!(output_budget_in_use(), before);
+}
+
+#[test]
+fn charge_captured_chunk_stops_the_sibling_when_the_budget_is_full() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use vaeljs_std::exec::{
+        OutputBudgetHold, PROCESS_OUTPUT_BUDGET, charge_captured_chunk, output_budget_in_use,
+    };
+
+    let before = output_budget_in_use();
+    let held = OutputBudgetHold::charge(PROCESS_OUTPUT_BUDGET).unwrap();
+    let mut partial = Some(OutputBudgetHold::charge(0).unwrap());
+    let budget_exceeded = AtomicBool::new(false);
+    let stop_sibling = AtomicBool::new(false);
+    assert!(!charge_captured_chunk(
+        &mut partial,
+        1,
+        &budget_exceeded,
+        &stop_sibling,
+    ));
+    assert!(partial.is_none(), "rejected capture must not keep a hold");
+    assert!(budget_exceeded.load(Ordering::Acquire));
+    assert!(stop_sibling.load(Ordering::Acquire));
+    drop(held);
+    assert_eq!(output_budget_in_use(), before);
 }
 
 #[test]

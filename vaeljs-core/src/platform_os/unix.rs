@@ -12,9 +12,9 @@ use vaeljs_std::unix::user::{self, GroupEntry, LookupKey, PasswdEntry};
 use vaeljs_std::unix::{UnixError, UnixErrorCode};
 
 use super::{
-    BindingError, JsInput, JsOutcome, MAX_SAFE_INTEGER_F64, MAX_STRING_ARG_BYTES, ParseV8Input,
-    PlatformOsState, StrArg, ToV8Payload, freeze_str_array, freeze_val, null_obj, parse_options_v8,
-    read_bool, read_int_range, read_str, run_blocking, set_opt_str, set_str, set_u64_num,
+    BindingError, JsInput, JsOutcome, MAX_SAFE_INTEGER_F64, ParseV8Input, PlatformOsState,
+    ToV8Payload, freeze_str_array, freeze_val, null_obj, parse_options_v8, read_bool,
+    read_int_range, read_str, read_str_with_code, run_blocking, set_opt_str, set_str, set_u64_num,
 };
 
 enum OwnedLookupKey {
@@ -47,12 +47,10 @@ impl ParseV8Input for OwnedLookupKey {
             )?;
             Ok(Self::Id(n as u32))
         } else if val.is_string() {
-            let s = read_str(
-                scope,
-                val,
-                "idOrName must be a number or string",
-                MAX_STRING_ARG_BYTES,
-            )?;
+            let s = read_str(scope, val, "idOrName must be a number or string", 64)?;
+            if s.len() > 64 {
+                return Err(BindingError::Type("name exceeds 64 bytes"));
+            }
             Ok(Self::Name(s))
         } else {
             Err(BindingError::Type("idOrName must be a number or string"))
@@ -120,6 +118,14 @@ impl ParseV8Input for KillOptionsArg {
                     "allowBroadcast" => {
                         opts.allow_broadcast =
                             read_bool(scope, v, "allowBroadcast must be a boolean")?;
+                    }
+                    "allowProcessGroup" => {
+                        opts.allow_process_group =
+                            read_bool(scope, v, "allowProcessGroup must be a boolean")?;
+                    }
+                    "allowSelfUncatchable" => {
+                        opts.allow_self_uncatchable =
+                            read_bool(scope, v, "allowSelfUncatchable must be a boolean")?;
                     }
                     _ => return Err(BindingError::Type("unknown property in KillOptions")),
                 }
@@ -220,7 +226,16 @@ impl ToV8Payload for RLimit {
 }
 
 fn parse_signal(name: &str) -> Result<Signal, UnixError> {
-    Signal::from_name(name).ok_or(UnixError::InvalidInput("unrecognized POSIX signal name"))
+    if name.len() > signals::MAX_SIGNAL_NAME_BYTES {
+        return Err(UnixError::InvalidInput(signals::SIGNAL_NAME_TOO_LONG));
+    }
+    Signal::from_name(name).ok_or(UnixError::InvalidInput(signals::UNRECOGNIZED_SIGNAL))
+}
+
+async fn acquire_nss_permit() -> Result<tokio::sync::OwnedSemaphorePermit, BindingError> {
+    crate::nss_limit::acquire_nss_permit()
+        .await
+        .map_err(|message| BindingError::coded(UnixErrorCode::System.as_str(), message))
 }
 
 // ---------- vael:unix/user ----------
@@ -257,7 +272,15 @@ fn op_vael_unix_user_groups_sync() -> JsOutcome<Vec<u32>> {
 
 #[op2]
 async fn op_vael_unix_user_groups(state: Rc<RefCell<OpState>>) -> JsOutcome<Vec<u32>> {
-    run_blocking(state, UnixErrorCode::System.as_str(), user::groups).await
+    let permit = match acquire_nss_permit().await {
+        Ok(permit) => permit,
+        Err(err) => return JsOutcome(Err(err)),
+    };
+    run_blocking(state, UnixErrorCode::NoRuntime.as_str(), move || {
+        let _permit = permit;
+        user::groups()
+    })
+    .await
 }
 
 #[op2]
@@ -278,7 +301,12 @@ async fn op_vael_unix_user_get_passwd(
     match key.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(k) => {
-            run_blocking(state, UnixErrorCode::System.as_str(), move || {
+            let permit = match acquire_nss_permit().await {
+                Ok(permit) => permit,
+                Err(err) => return JsOutcome(Err(err)),
+            };
+            run_blocking(state, UnixErrorCode::NoRuntime.as_str(), move || {
+                let _permit = permit;
                 user::get_passwd(k.as_ref())
             })
             .await
@@ -304,7 +332,12 @@ async fn op_vael_unix_user_get_group(
     match key.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(k) => {
-            run_blocking(state, UnixErrorCode::System.as_str(), move || {
+            let permit = match acquire_nss_permit().await {
+                Ok(permit) => permit,
+                Err(err) => return JsOutcome(Err(err)),
+            };
+            run_blocking(state, UnixErrorCode::NoRuntime.as_str(), move || {
+                let _permit = permit;
                 user::get_group(k.as_ref())
             })
             .await
@@ -316,7 +349,9 @@ async fn op_vael_unix_user_get_group(
 fn op_vael_unix_user_umask(#[scoped] mask: JsInput<OptU32Arg>) -> JsOutcome<u32> {
     match mask.into_result() {
         Err(e) => JsOutcome(Err(e)),
-        Ok(OptU32Arg(m)) => JsOutcome::from_res(user::umask_for_role(crate::fs::is_worker(), m)),
+        Ok(OptU32Arg(m)) => {
+            JsOutcome::from_res(user::umask_for_role(crate::runtime::is_worker(), m))
+        }
     }
 }
 
@@ -327,52 +362,142 @@ fn op_vael_unix_signals_is_available() -> bool {
     signals::is_available()
 }
 
-#[op2]
-fn op_vael_unix_signals_list() -> JsOutcome<Vec<String>> {
-    let names = Signal::all()
-        .iter()
-        .map(|s| s.as_str().to_owned())
-        .collect();
-    JsOutcome(Ok(names))
+fn cached_signal_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        Signal::all()
+            .iter()
+            .map(|s| s.as_str().to_owned())
+            .collect()
+    })
 }
 
 #[op2]
-fn op_vael_unix_signals_number(#[scoped] signal: JsInput<StrArg>) -> JsOutcome<i32> {
-    match signal.into_result() {
-        Err(e) => JsOutcome(Err(e)),
-        Ok(StrArg(name)) => JsOutcome::from_res(parse_signal(&name).and_then(Signal::number)),
+fn op_vael_unix_signals_list() -> JsOutcome<Vec<String>> {
+    JsOutcome(Ok(cached_signal_names().to_vec()))
+}
+
+#[op2]
+fn op_vael_unix_signals_number(
+    scope: &mut v8::PinScope<'_, '_>,
+    signal: v8::Local<'_, v8::Value>,
+) -> JsOutcome<i32> {
+    let name = match read_str_with_code(
+        scope,
+        signal,
+        "signal must be a string",
+        signals::MAX_SIGNAL_NAME_BYTES,
+        UnixErrorCode::InvalidInput.as_str(),
+        UnixErrorCode::InvalidInput.as_str(),
+    ) {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(name) => name,
+    };
+    JsOutcome::from_res(parse_signal(&name).and_then(Signal::number))
+}
+
+fn parse_signal_value(
+    scope: &mut v8::PinScope<'_, '_>,
+    signal: v8::Local<'_, v8::Value>,
+) -> Result<Result<signals::Signal, i32>, BindingError> {
+    if signal.is_number() {
+        let num = signal
+            .number_value(scope)
+            .ok_or(BindingError::Type("signal must be a string or number"))?;
+        if !num.is_finite() || num.fract() != 0.0 || !(0.0..=64.0).contains(&num) {
+            return Err(BindingError::Range(
+                "signal number must be an integer in 0..=64",
+            ));
+        }
+        return Ok(Err(num as i32));
     }
+    let name = read_str_with_code(
+        scope,
+        signal,
+        "signal must be a string or number",
+        signals::MAX_SIGNAL_NAME_BYTES,
+        UnixErrorCode::InvalidInput.as_str(),
+        UnixErrorCode::InvalidInput.as_str(),
+    )?;
+    if name.len() > signals::MAX_SIGNAL_NAME_BYTES {
+        return Err(BindingError::coded(
+            UnixErrorCode::InvalidInput.as_str(),
+            signals::SIGNAL_NAME_TOO_LONG,
+        ));
+    }
+    Ok(Ok(parse_signal(&name)?))
+}
+
+#[op2]
+fn op_vael_unix_signals_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    signal: v8::Local<'_, v8::Value>,
+) -> JsOutcome<Option<String>> {
+    if !signal.is_number() {
+        return JsOutcome(Err(BindingError::Type("signal must be a number")));
+    }
+    let Some(num) = signal.number_value(scope) else {
+        return JsOutcome(Err(BindingError::Type("signal must be a number")));
+    };
+    if !num.is_finite() || num.fract() != 0.0 {
+        return JsOutcome(Err(BindingError::Range("signal number must be an integer")));
+    }
+    let name = Signal::from_number(num as i32).map(|sig| sig.as_str().to_owned());
+    JsOutcome(Ok(name))
 }
 
 #[op2]
 fn op_vael_unix_signals_kill(
+    scope: &mut v8::PinScope<'_, '_>,
     #[scoped] pid_or_pgid: JsInput<I32Arg>,
-    #[scoped] signal: JsInput<StrArg>,
+    signal: v8::Local<'_, v8::Value>,
     #[scoped] options: JsInput<KillOptionsArg>,
 ) -> JsOutcome<()> {
+    if crate::runtime::is_worker() {
+        return JsOutcome(Err(BindingError::coded(
+            "VAEL_UNIX_PERMISSION_DENIED",
+            "VAEL_UNIX_PERMISSION_DENIED: workers cannot signal other processes",
+        )));
+    }
     let pid = match pid_or_pgid.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(I32Arg(p)) => p,
     };
-    let name = match signal.into_result() {
+    let parsed = match parse_signal_value(scope, signal) {
         Err(e) => return JsOutcome(Err(e)),
-        Ok(StrArg(s)) => s,
+        Ok(v) => v,
     };
     let opts = match options.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(KillOptionsArg(o)) => o,
     };
-    JsOutcome::from_res(
-        parse_signal(&name).and_then(|sig| signals::kill_with_options(pid, sig, opts)),
-    )
+    let res = match parsed {
+        Ok(sig) => signals::kill_with_options(pid, sig, opts),
+        Err(num) => signals::kill_number(pid, num, opts),
+    };
+    JsOutcome::from_res(res)
 }
 
 #[op2]
-fn op_vael_unix_signals_raise(#[scoped] signal: JsInput<StrArg>) -> JsOutcome<()> {
-    match signal.into_result() {
-        Err(e) => JsOutcome(Err(e)),
-        Ok(StrArg(name)) => JsOutcome::from_res(parse_signal(&name).and_then(signals::raise)),
+fn op_vael_unix_signals_raise(
+    scope: &mut v8::PinScope<'_, '_>,
+    signal: v8::Local<'_, v8::Value>,
+) -> JsOutcome<()> {
+    if crate::runtime::is_worker() {
+        return JsOutcome(Err(BindingError::coded(
+            "VAEL_UNIX_PERMISSION_DENIED",
+            "VAEL_UNIX_PERMISSION_DENIED: workers cannot raise process signals",
+        )));
     }
+    let parsed = match parse_signal_value(scope, signal) {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(v) => v,
+    };
+    let res = match parsed {
+        Ok(sig) => signals::raise(sig),
+        Err(num) => signals::raise_number(num),
+    };
+    JsOutcome::from_res(res)
 }
 
 // ---------- vael:unix/rlimit ----------
@@ -408,7 +533,15 @@ fn op_vael_unix_rlimit_set(
         Err(e) => return JsOutcome(Err(e)),
         Ok(OptLimitArg(v)) => v,
     };
-    JsOutcome::from_res(res.and_then(|r| rlimit::set(r, soft_val, hard_val)))
+    JsOutcome::from_res(res.and_then(|r| {
+        rlimit::set_for_role(
+            crate::runtime::is_worker(),
+            r,
+            soft_val,
+            hard_val,
+            rlimit::RLimitSetOptions::default(),
+        )
+    }))
 }
 
 deno_core::extension!(
@@ -429,6 +562,7 @@ deno_core::extension!(
         op_vael_unix_signals_is_available,
         op_vael_unix_signals_list,
         op_vael_unix_signals_number,
+        op_vael_unix_signals_name,
         op_vael_unix_signals_kill,
         op_vael_unix_signals_raise,
         op_vael_unix_rlimit_is_available,

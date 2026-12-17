@@ -13,6 +13,12 @@
  * console.log(get(me.pid)?.exe, findByName(me.name).length, list().length);
  * ```
  *
+ * Command lines are world-readable on a default Linux procfs and often contain
+ * secrets (`--token`, `--password`). `list`, `get`, and `findByName` include
+ * `cmdline` by default for compatibility. Pass `{ includeCmdline: false }` to
+ * skip that read. Enumeration stops at 65,536 processes or 32 MiB of record
+ * text, whichever comes first.
+ *
  * @since 0.0.0-alpha.8
  */
 declare module "vael:os/proc" {
@@ -78,6 +84,25 @@ declare module "vael:os/proc" {
      * @since 0.0.0-alpha.8
      */
     readonly caseSensitive?: boolean;
+
+    /**
+     * Maximum records to return (`1..=65536`).
+     */
+    readonly maxProcesses?: number;
+
+    /**
+     * When `false`, `cmdline` is empty and argv is not read. Defaults to `true`.
+     * Leaving this `true` discloses other processes' arguments on Linux.
+     */
+    readonly includeCmdline?: boolean;
+  }
+
+  /**
+   * Options for {@link list} and {@link get}.
+   */
+  export interface ProcQueryOptions {
+    readonly maxProcesses?: number;
+    readonly includeCmdline?: boolean;
   }
 
   /**
@@ -117,7 +142,7 @@ declare module "vael:os/proc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function list(): readonly ProcessInfo[];
+  export function list(options?: ProcQueryOptions): readonly ProcessInfo[];
 
   /**
    * Look up metadata for `pid`, returning `null` if no matching task exists.
@@ -136,7 +161,7 @@ declare module "vael:os/proc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function get(pid: number): ProcessInfo | null;
+  export function get(pid: number, options?: ProcQueryOptions): ProcessInfo | null;
 
   /**
    * Return a frozen array of visible processes whose `name` matches `name`.

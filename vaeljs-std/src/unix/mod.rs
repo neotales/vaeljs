@@ -30,6 +30,8 @@ pub enum UnixErrorCode {
     LimitExceeded,
     /// Underlying POSIX / libc failure.
     System,
+    /// An async OS operation was invoked without a Tokio runtime driver.
+    NoRuntime,
 }
 
 impl UnixErrorCode {
@@ -43,6 +45,7 @@ impl UnixErrorCode {
             Self::PermissionDenied => "VAEL_UNIX_PERMISSION_DENIED",
             Self::LimitExceeded => "VAEL_UNIX_LIMIT_EXCEEDED",
             Self::System => "VAEL_UNIX_SYSTEM",
+            Self::NoRuntime => "VAEL_UNIX_NO_RUNTIME",
         }
     }
 }
@@ -69,6 +72,9 @@ pub enum UnixError {
     /// Underlying operating system error.
     #[error("unix system error: {0}")]
     System(#[from] io::Error),
+    /// Async NSS / OS work was requested without a Tokio runtime driver.
+    #[error("async OS operation requires a Tokio runtime")]
+    NoRuntime,
 }
 
 impl UnixError {
@@ -82,6 +88,7 @@ impl UnixError {
             Self::PermissionDenied(_) => UnixErrorCode::PermissionDenied,
             Self::LimitExceeded => UnixErrorCode::LimitExceeded,
             Self::System(_) => UnixErrorCode::System,
+            Self::NoRuntime => UnixErrorCode::NoRuntime,
         }
     }
 }

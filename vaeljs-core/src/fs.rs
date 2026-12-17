@@ -16,10 +16,7 @@ mod intrinsics;
 pub(crate) use intrinsics::{HOST_JS, configure_js};
 
 pub(crate) fn is_worker() -> bool {
-    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-    return crate::worker_threads::is_worker();
-    #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
-    false
+    crate::runtime::is_worker()
 }
 
 #[derive(Debug, thiserror::Error, deno_error::JsError)]

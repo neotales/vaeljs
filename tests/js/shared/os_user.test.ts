@@ -52,10 +52,14 @@ test("vael:os/user registry, list, and module namespace share frozen identity", 
 
     assert.equals(Object.keys(osUser).sort(), [
         "current",
+        "currentAsync",
         "groups",
+        "groupsAsync",
         "isElevated",
         "lookup",
+        "lookupAsync",
         "lookupGroup",
+        "lookupGroupAsync",
     ]);
     assert.strictEquals(current, registry.current);
     assert.strictEquals(lookup, registry.lookup);

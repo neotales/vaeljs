@@ -4621,6 +4621,16 @@ impl Drop for Runtime {
         #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
         let _tokio_guard = _tokio_handle.as_ref().map(|handle| handle.enter());
 
+        // Keep the per-runtime budget table alive until QuickJS has finished
+        // finalizing all ArrayBuffers, then release any orphaned entries.
+        #[cfg(feature = "vael-exec")]
+        let exec_buffers = self.context.as_ref().and_then(|context| {
+            context.with(|ctx| {
+                ctx.userdata::<crate::vael::VaelState>()
+                    .map(|state| Arc::clone(&state.exec_buffers))
+            })
+        });
+
         if let Some(ctx) = &self.context {
             ctx.with(|ctx| {
                 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -4652,6 +4662,14 @@ impl Drop for Runtime {
         drop(self.vm.take());
         drop(self.context.take());
         drop(self._runtime.take());
+
+        #[cfg(feature = "vael-exec")]
+        if let Some(table) = exec_buffers {
+            table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
 
         #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
         if let Some(rt) = self.reactor.borrow_mut().take_lazy_tokio() {

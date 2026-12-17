@@ -5,9 +5,12 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use thiserror::Error;
+
+use crate::exec::contain::OutputBudgetHold;
 
 /// Stable machine-readable error codes for [`ExecError`].
 ///
@@ -26,6 +29,10 @@ pub enum ExecErrorCode {
     Timeout,
     /// Captured child output exceeded the configured byte limit.
     OutputTooLarge,
+    /// Caller cancelled the operation (`AbortSignal` or dispose).
+    Aborted,
+    /// Process-wide captured-output budget was exceeded.
+    OutputBudgetExceeded,
     /// Requested signal cannot be delivered on the current platform.
     UnsupportedSignal,
     /// Non-blocking file lock acquisition failed because a conflicting lock is held.
@@ -46,6 +53,8 @@ impl ExecErrorCode {
             Self::InvalidArgument => "VAEL_EXEC_INVALID_ARGUMENT",
             Self::Timeout => "VAEL_EXEC_TIMEOUT",
             Self::OutputTooLarge => "VAEL_EXEC_OUTPUT_TOO_LARGE",
+            Self::Aborted => "VAEL_EXEC_ABORTED",
+            Self::OutputBudgetExceeded => "VAEL_EXEC_OUTPUT_BUDGET_EXCEEDED",
             Self::UnsupportedSignal => "VAEL_EXEC_UNSUPPORTED_SIGNAL",
             Self::LockWouldBlock => "VAEL_EXEC_LOCK_WOULD_BLOCK",
             Self::LockTimeout => "VAEL_EXEC_LOCK_TIMEOUT",
@@ -94,13 +103,32 @@ pub enum ExecError {
         elapsed: Duration,
     },
     /// Child output exceeded the configured byte limit.
+    ///
+    /// `stdout` and `stderr` hold the captured prefix (up to the limit) so
+    /// callers can inspect what the process produced before the cap tripped.
     #[error("{stream} output exceeded limit of {limit} bytes")]
     OutputTooLarge {
         /// Configured byte limit.
         limit: usize,
         /// Stream name (`"stdout"` or `"stderr"`).
         stream: &'static str,
+        /// Captured stdout prefix.
+        stdout: Vec<u8>,
+        /// Captured stderr prefix.
+        stderr: Vec<u8>,
+        /// Charge for `stdout`. Kept with the prefix so those bytes stay inside
+        /// the process output budget until JavaScript takes the buffer.
+        stdout_hold: Option<Arc<OutputBudgetHold>>,
+        /// Charge for `stderr`. Kept with the prefix so those bytes stay inside
+        /// the process output budget until JavaScript takes the buffer.
+        stderr_hold: Option<Arc<OutputBudgetHold>>,
     },
+    /// The operation was aborted by the caller.
+    #[error("exec operation aborted")]
+    Aborted,
+    /// Process-wide captured-output budget was exceeded.
+    #[error("process output budget exceeded")]
+    OutputBudgetExceeded,
     /// Signal is unsupported on the current platform.
     #[error("unsupported signal on this platform: {signal}")]
     UnsupportedSignal {
@@ -134,6 +162,8 @@ impl ExecError {
             Self::InvalidArgument { .. } => ExecErrorCode::InvalidArgument,
             Self::Timeout { .. } => ExecErrorCode::Timeout,
             Self::OutputTooLarge { .. } => ExecErrorCode::OutputTooLarge,
+            Self::Aborted => ExecErrorCode::Aborted,
+            Self::OutputBudgetExceeded => ExecErrorCode::OutputBudgetExceeded,
             Self::UnsupportedSignal { .. } => ExecErrorCode::UnsupportedSignal,
             Self::LockWouldBlock => ExecErrorCode::LockWouldBlock,
             Self::LockTimeout => ExecErrorCode::LockTimeout,

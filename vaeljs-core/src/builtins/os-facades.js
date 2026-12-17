@@ -172,6 +172,18 @@ function createVaelOsFacades(deps) {
 
     const keyringMod = freezeNullMod([
         ["isAvailable", avail(ops.op_vael_os_keyring_is_available)],
+        ["isAvailableAsync", async function isAvailableAsync() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("isAvailableAsync takes no arguments");
+            }
+            return unwrap(await ops.op_vael_os_keyring_is_available_async());
+        }],
+        ["wipeSecret", function wipeSecret(bytes) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("wipeSecret takes exactly one argument");
+            }
+            unwrap(ops.op_vael_os_keyring_wipe_secret(bytes));
+        }],
         ["getSecret", asyncOpt3(ops.op_vael_os_keyring_get_secret, "getSecret")],
         ["getSecretSync", syncOpt3(ops.op_vael_os_keyring_get_secret_sync, "getSecretSync")],
         ["getSecretString", asyncOpt3(ops.op_vael_os_keyring_get_secret_string, "getSecretString")],

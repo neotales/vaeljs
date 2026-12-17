@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use deno_core::v8;
-use deno_core::{OpState, ResourceId, op2};
+use deno_core::{FromV8, OpState, ResourceId, op2};
+use deno_error::JsErrorBox;
 
 const MAX_PARSER_INPUT_BYTES: usize = 1024 * 1024;
 
@@ -265,6 +266,19 @@ fn read_uint8_array_bounded(
     if buffer.was_detached() {
         return Err(("TypeError", "Uint8Array buffer is detached"));
     }
+    let store = buffer.get_backing_store();
+    if store.is_shared() {
+        return Err((
+            "TypeError",
+            "SharedArrayBuffer-backed Uint8Array is not supported",
+        ));
+    }
+    if store.is_resizable_by_user_javascript() {
+        return Err((
+            "TypeError",
+            "ResizableArrayBuffer-backed Uint8Array is not supported",
+        ));
+    }
     let length = view.byte_length();
     if length > max_bytes {
         return Err(("RangeError", "input exceeds maximum byte length"));
@@ -351,6 +365,260 @@ fn op_vael_os_parse_system_version_plist<'s, 'i>(
     }
 }
 
+async fn spawn_user<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, vaeljs_std::os::UserError> + Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err("async OS operation requires a Tokio runtime".to_owned());
+    }
+    let permit = crate::nss_limit::acquire_nss_permit()
+        .await
+        .map_err(str::to_owned)?;
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(err) => Err(format!("worker panicked: {err}")),
+    }
+}
+
+const MAX_USER_NAME_BYTES: usize = 64;
+
+/// Copies an OS user or group name only after its UTF-8 length is known.
+///
+/// `utf8_length` is V8's `Utf8Length` (this binding has no `utf8_length_v2`).
+/// Oversized names are rejected before `to_rust_string_lossy` allocates.
+fn bounded_os_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Result<String, JsErrorBox> {
+    let Ok(v8_str) = v8::Local::<v8::String>::try_from(value) else {
+        return Err(JsErrorBox::type_error("name must be a string"));
+    };
+    if v8_str.utf8_length(scope) > MAX_USER_NAME_BYTES {
+        return Err(JsErrorBox::range_error("name exceeds 64 bytes"));
+    }
+    Ok(v8_str.to_rust_string_lossy(scope))
+}
+
+struct BoundedOsNameArg(String);
+
+impl<'a> FromV8<'a> for BoundedOsNameArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(bounded_os_name(scope, value)?))
+    }
+}
+
+struct OptionalBoundedOsNameArg(Option<String>);
+
+impl<'a> FromV8<'a> for OptionalBoundedOsNameArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        if value.is_undefined() || value.is_null() {
+            return Ok(Self(None));
+        }
+        Ok(Self(Some(bounded_os_name(scope, value)?)))
+    }
+}
+
+fn validate_user_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("name must be a non-empty string".to_owned());
+    }
+    if name.len() > MAX_USER_NAME_BYTES {
+        return Err("name exceeds 64 bytes".to_owned());
+    }
+    if name.contains('\0') {
+        return Err("name must not contain NUL".to_owned());
+    }
+    Ok(())
+}
+
+fn json_str(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn group_json(group: &vaeljs_std::os::OsGroup) -> String {
+    format!(
+        "{{\"name\":{},\"gid\":{},\"sid\":{},\"domain\":{}}}",
+        json_str(&group.name),
+        group
+            .gid
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".to_owned()),
+        group
+            .sid
+            .as_deref()
+            .map(json_str)
+            .unwrap_or_else(|| "null".to_owned()),
+        group
+            .domain
+            .as_deref()
+            .map(json_str)
+            .unwrap_or_else(|| "null".to_owned()),
+    )
+}
+
+fn user_json(user: &vaeljs_std::os::OsUser) -> String {
+    format!(
+        "{{\"username\":{},\"uid\":{},\"gid\":{},\"sid\":{},\"domain\":{},\"fullName\":{},\"homeDir\":{},\"shell\":{},\"primaryGroup\":{}}}",
+        json_str(&user.username),
+        user.uid
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".to_owned()),
+        user.gid
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".to_owned()),
+        user.sid
+            .as_deref()
+            .map(json_str)
+            .unwrap_or_else(|| "null".to_owned()),
+        user.domain
+            .as_deref()
+            .map(json_str)
+            .unwrap_or_else(|| "null".to_owned()),
+        user.full_name
+            .as_deref()
+            .map(json_str)
+            .unwrap_or_else(|| "null".to_owned()),
+        user.home_dir
+            .as_deref()
+            .map(json_str)
+            .unwrap_or_else(|| "null".to_owned()),
+        user.shell
+            .as_deref()
+            .map(json_str)
+            .unwrap_or_else(|| "null".to_owned()),
+        user.primary_group
+            .as_ref()
+            .map(group_json)
+            .unwrap_or_else(|| "null".to_owned()),
+    )
+}
+
+#[op2]
+#[string]
+async fn op_vael_os_user_current_async() -> String {
+    match spawn_user(vaeljs_std::os::current_user).await {
+        Ok(user) => format!("ok:{}", user_json(&user)),
+        Err(msg) => format!("err:{msg}"),
+    }
+}
+
+#[op2]
+#[string]
+async fn op_vael_os_user_lookup_async(
+    is_id: bool,
+    id: u32,
+    #[scoped] name: BoundedOsNameArg,
+) -> String {
+    let name = name.0;
+    if is_id {
+        match spawn_user(move || vaeljs_std::os::lookup_user(vaeljs_std::os::LookupKey::Id(id)))
+            .await
+        {
+            Ok(Some(user)) => format!("ok:{}", user_json(&user)),
+            Ok(None) => "null".to_owned(),
+            Err(msg) => format!("err:{msg}"),
+        }
+    } else {
+        if let Err(msg) = validate_user_name(&name) {
+            return format!("err:{msg}");
+        }
+        match spawn_user(move || {
+            vaeljs_std::os::lookup_user(vaeljs_std::os::LookupKey::Name(&name))
+        })
+        .await
+        {
+            Ok(Some(user)) => format!("ok:{}", user_json(&user)),
+            Ok(None) => "null".to_owned(),
+            Err(msg) => format!("err:{msg}"),
+        }
+    }
+}
+
+#[op2]
+#[string]
+async fn op_vael_os_user_lookup_group_async(
+    is_id: bool,
+    id: u32,
+    #[scoped] name: BoundedOsNameArg,
+) -> String {
+    let name = name.0;
+    if is_id {
+        return match spawn_user(move || {
+            vaeljs_std::os::lookup_group(vaeljs_std::os::LookupKey::Id(id))
+        })
+        .await
+        {
+            Ok(Some(group)) => format!("ok:{}", group_json(&group)),
+            Ok(None) => "null".to_owned(),
+            Err(msg) => format!("err:{msg}"),
+        };
+    }
+    if let Err(msg) = validate_user_name(&name) {
+        return format!("err:{msg}");
+    }
+    match spawn_user(move || vaeljs_std::os::lookup_group(vaeljs_std::os::LookupKey::Name(&name)))
+        .await
+    {
+        Ok(Some(group)) => format!("ok:{}", group_json(&group)),
+        Ok(None) => "null".to_owned(),
+        Err(msg) => format!("err:{msg}"),
+    }
+}
+
+#[op2]
+#[string]
+async fn op_vael_os_user_groups_async(
+    has_name: bool,
+    #[scoped] username: OptionalBoundedOsNameArg,
+) -> String {
+    let name = if has_name {
+        let Some(username) = username.0 else {
+            return "err:name must be a non-empty string".to_owned();
+        };
+        if let Err(msg) = validate_user_name(&username) {
+            return format!("err:{msg}");
+        }
+        Some(username)
+    } else {
+        None
+    };
+    match spawn_user(move || vaeljs_std::os::user_groups(name.as_deref())).await {
+        Ok(groups) => {
+            let body = groups.iter().map(group_json).collect::<Vec<_>>().join(",");
+            format!("ok:[{body}]")
+        }
+        Err(msg) => format!("err:{msg}"),
+    }
+}
+
 #[op2]
 fn op_vael_os_user_current<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
     match vaeljs_std::os::current_user() {
@@ -367,7 +635,10 @@ fn parse_lookup_key_v8(
     value: v8::Local<'_, v8::Value>,
 ) -> Result<Result<String, u32>, (&'static str, &'static str)> {
     if value.is_string() {
-        let s = read_strict_string(scope, value, "nameOrId must be a string or number", 4096)?;
+        let s = read_strict_string(scope, value, "nameOrId must be a string or number", 64)?;
+        if s.len() > 64 {
+            return Err(("TypeError", "name exceeds 64 bytes"));
+        }
         Ok(Ok(s))
     } else if value.is_number() {
         let num = value
@@ -447,7 +718,7 @@ fn op_vael_os_user_groups<'s, 'i>(
     let name = if username.is_undefined() {
         None
     } else {
-        match read_strict_string(scope, username, "username must be a string", 4096) {
+        match read_strict_string(scope, username, "username must be a string", 64) {
             Ok(s) => Some(s),
             Err((name, msg)) => return err_outcome(scope, name, msg),
         }
@@ -850,6 +1121,12 @@ fn signal_error_outcome<'s>(
         vaeljs_std::os::SignalError::Timeout(_) => {
             err_outcome_with_code(scope, "Error", "VAEL_OS_SIGNAL_TIMEOUT", &err.to_string())
         }
+        vaeljs_std::os::SignalError::ListenerCap => err_outcome_with_code(
+            scope,
+            "Error",
+            "VAEL_OS_SIGNAL_LISTENER_CAP",
+            "signal listener cap exceeded",
+        ),
         vaeljs_std::os::SignalError::System(_) | vaeljs_std::os::SignalError::Unsupported => {
             err_outcome(scope, "Error", &err.to_string())
         }
@@ -873,6 +1150,14 @@ fn op_vael_os_signals_subscribe<'s, 'i>(
     state: &mut OpState,
     signal_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    if crate::runtime::is_worker() {
+        return err_outcome_with_code(
+            scope,
+            "Error",
+            "VAEL_OS_PERMISSION_DENIED",
+            "VAEL_OS_PERMISSION_DENIED: workers cannot subscribe to process signals",
+        );
+    }
     let sig = match read_catchable_signal_v8(scope, signal_val) {
         Ok(s) => s,
         Err((name, msg)) => return err_outcome(scope, name, &msg),
@@ -950,6 +1235,14 @@ fn op_vael_os_signals_wait_start<'s, 'i>(
     signal_val: v8::Local<'s, v8::Value>,
     options_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    if crate::runtime::is_worker() {
+        return err_outcome_with_code(
+            scope,
+            "Error",
+            "VAEL_OS_PERMISSION_DENIED",
+            "VAEL_OS_PERMISSION_DENIED: workers cannot wait for process signals",
+        );
+    }
     let sig = match read_catchable_signal_v8(scope, signal_val) {
         Ok(s) => s,
         Err((name, msg)) => return err_outcome(scope, name, &msg),
@@ -1032,6 +1325,14 @@ fn op_vael_os_signals_send<'s, 'i>(
     pid_val: v8::Local<'s, v8::Value>,
     signal_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    if crate::runtime::is_worker() {
+        return err_outcome_with_code(
+            scope,
+            "Error",
+            "VAEL_OS_PERMISSION_DENIED",
+            "VAEL_OS_PERMISSION_DENIED: workers cannot signal other processes",
+        );
+    }
     let pid = match read_strict_pid_v8(scope, pid_val) {
         Ok(p) => p,
         Err((name, msg)) => return err_outcome(scope, name, msg),
@@ -1064,6 +1365,56 @@ fn op_vael_os_signals_send<'s, 'i>(
         return err_outcome(scope, "TypeError", "signal must be a string or number");
     };
     match vaeljs_std::os::send_signal(pid, target) {
+        Ok(()) => ok_outcome(scope, v8::undefined(scope).into()),
+        Err(err) => signal_error_outcome(scope, &err),
+    }
+}
+
+#[op2]
+fn op_vael_os_signals_raise<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    signal_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    if crate::runtime::is_worker() {
+        return err_outcome_with_code(
+            scope,
+            "Error",
+            "VAEL_OS_PERMISSION_DENIED",
+            "VAEL_OS_PERMISSION_DENIED: workers cannot raise process signals",
+        );
+    }
+    if signal_val.is_undefined() {
+        return err_outcome(scope, "TypeError", "signal must be a string or number");
+    }
+    let target = if signal_val.is_string() {
+        let text =
+            match read_strict_string(scope, signal_val, "signal must be a string or number", 64) {
+                Ok(s) => s,
+                Err((name, msg)) => return err_outcome(scope, name, msg),
+            };
+        let Some(sig) = vaeljs_std::os::Signal::from_name(&text) else {
+            return err_outcome(scope, "TypeError", &format!("unsupported signal: {text}"));
+        };
+        return match vaeljs_std::os::raise_signal(sig) {
+            Ok(()) => ok_outcome(scope, v8::undefined(scope).into()),
+            Err(err) => signal_error_outcome(scope, &err),
+        };
+    } else if signal_val.is_number() {
+        let Some(num) = signal_val.number_value(scope) else {
+            return err_outcome(scope, "TypeError", "signal must be a string or number");
+        };
+        if !num.is_finite() || num.fract() != 0.0 || num < 0.0 || num > 64.0 {
+            return err_outcome(
+                scope,
+                "RangeError",
+                "signal number must be an integer in 0..=64",
+            );
+        }
+        vaeljs_std::os::SignalSendTarget::Number(num as i32)
+    } else {
+        return err_outcome(scope, "TypeError", "signal must be a string or number");
+    };
+    match vaeljs_std::os::send_signal(std::process::id(), target) {
         Ok(()) => ok_outcome(scope, v8::undefined(scope).into()),
         Err(err) => signal_error_outcome(scope, &err),
     }
@@ -1333,18 +1684,86 @@ fn op_vael_os_proc_current<'s, 'i>(
     }
 }
 
-#[op2]
-fn op_vael_os_proc_list<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    match vaeljs_std::os::list_processes() {
-        Ok(list) => {
-            let mut elements = Vec::with_capacity(list.len());
-            for info in &list {
-                elements.push(process_info_to_v8(scope, info));
+fn read_proc_query<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    options_val: v8::Local<'s, v8::Value>,
+    allow_case: bool,
+) -> Result<(vaeljs_std::os::ProcQuery, bool), (&'static str, &'static str)> {
+    let mut query = vaeljs_std::os::ProcQuery::default();
+    let mut case_sensitive = !cfg!(target_os = "windows");
+    parse_options_v8(scope, options_val, |scope, key, val| {
+        if key == "maxProcesses" && !val.is_undefined() {
+            if !val.is_number() {
+                return Err(("TypeError", "options.maxProcesses must be a number"));
             }
-            let arr = v8::Array::new_with_elements(scope, &elements);
-            let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
-            ok_outcome(scope, arr.into())
+            let num = val.number_value(scope).unwrap_or(f64::NAN);
+            if !num.is_finite()
+                || num.fract() != 0.0
+                || num < 1.0
+                || num > (vaeljs_std::os::MAX_PROCESS_COUNT as f64)
+            {
+                return Err((
+                    "RangeError",
+                    "options.maxProcesses must be a safe integer between 1 and 65536",
+                ));
+            }
+            query.max_processes = num as usize;
+        } else if key == "includeCmdline" && !val.is_undefined() {
+            if !val.is_boolean() {
+                return Err(("TypeError", "options.includeCmdline must be a boolean"));
+            }
+            query.include_cmdline = val.boolean_value(scope);
+        } else if allow_case && key == "caseSensitive" && !val.is_undefined() {
+            if !val.is_boolean() {
+                return Err(("TypeError", "options.caseSensitive must be a boolean"));
+            }
+            case_sensitive = val.boolean_value(scope);
         }
+        Ok(())
+    })?;
+    Ok((query, case_sensitive))
+}
+
+fn proc_list_outcome<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    list: Vec<vaeljs_std::os::ProcessInfo>,
+) -> v8::Local<'s, v8::Value> {
+    let mut elements = Vec::with_capacity(list.len());
+    for info in &list {
+        elements.push(process_info_to_v8(scope, info));
+    }
+    let arr = v8::Array::new_with_elements(scope, &elements);
+    let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+    ok_outcome(scope, arr.into())
+}
+
+fn deny_worker_proc<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Value>> {
+    if crate::runtime::is_worker() {
+        Some(err_outcome_with_code(
+            scope,
+            "Error",
+            "VAEL_OS_PERMISSION_DENIED",
+            "VAEL_OS_PERMISSION_DENIED: workers cannot inspect other processes",
+        ))
+    } else {
+        None
+    }
+}
+
+#[op2]
+fn op_vael_os_proc_list<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    options_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    if let Some(denied) = deny_worker_proc(scope) {
+        return denied;
+    }
+    let query = match read_proc_query(scope, options_val, false) {
+        Ok((query, _)) => query,
+        Err((name, msg)) => return err_outcome(scope, name, msg),
+    };
+    match vaeljs_std::os::list_processes_with(query) {
+        Ok(list) => proc_list_outcome(scope, list),
         Err(err) => proc_error_outcome(scope, &err),
     }
 }
@@ -1353,12 +1772,20 @@ fn op_vael_os_proc_list<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'
 fn op_vael_os_proc_get<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     pid_val: v8::Local<'s, v8::Value>,
+    options_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    if let Some(denied) = deny_worker_proc(scope) {
+        return denied;
+    }
     let pid = match read_strict_pid_v8(scope, pid_val) {
         Ok(p) => p,
         Err((name, msg)) => return err_outcome(scope, name, msg),
     };
-    match vaeljs_std::os::get_process(pid) {
+    let query = match read_proc_query(scope, options_val, false) {
+        Ok((query, _)) => query,
+        Err((name, msg)) => return err_outcome(scope, name, msg),
+    };
+    match vaeljs_std::os::get_process_with(pid, query) {
         Ok(Some(info)) => {
             let val = process_info_to_v8(scope, &info);
             ok_outcome(scope, val)
@@ -1374,34 +1801,20 @@ fn op_vael_os_proc_find_by_name<'s, 'i>(
     name_val: v8::Local<'s, v8::Value>,
     options_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    if let Some(denied) = deny_worker_proc(scope) {
+        return denied;
+    }
     let name = match read_strict_string(scope, name_val, "name must be a string", 4096) {
         Ok(s) => s,
         Err((err_name, msg)) => return err_outcome(scope, err_name, msg),
     };
-    let default_cs = !cfg!(target_os = "windows");
-    let mut case_sensitive = default_cs;
-    if let Err((err_name, msg)) = parse_options_v8(scope, options_val, |scope, key, val| {
-        if key == "caseSensitive" && !val.is_undefined() {
-            if !val.is_boolean() {
-                return Err(("TypeError", "options.caseSensitive must be a boolean"));
-            }
-            case_sensitive = val.boolean_value(scope);
-        }
-        Ok(())
-    }) {
-        return err_outcome(scope, err_name, msg);
-    }
+    let (query, case_sensitive) = match read_proc_query(scope, options_val, true) {
+        Ok(parsed) => parsed,
+        Err((err_name, msg)) => return err_outcome(scope, err_name, msg),
+    };
 
-    match vaeljs_std::os::find_processes_by_name(&name, case_sensitive) {
-        Ok(list) => {
-            let mut elements = Vec::with_capacity(list.len());
-            for info in &list {
-                elements.push(process_info_to_v8(scope, info));
-            }
-            let arr = v8::Array::new_with_elements(scope, &elements);
-            let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
-            ok_outcome(scope, arr.into())
-        }
+    match vaeljs_std::os::find_processes_by_name_with(&name, case_sensitive, query) {
+        Ok(list) => proc_list_outcome(scope, list),
         Err(err) => proc_error_outcome(scope, &err),
     }
 }
@@ -1432,6 +1845,10 @@ deno_core::extension!(
         op_vael_os_user_lookup_group,
         op_vael_os_user_groups,
         op_vael_os_user_is_elevated,
+        op_vael_os_user_current_async,
+        op_vael_os_user_lookup_async,
+        op_vael_os_user_lookup_group_async,
+        op_vael_os_user_groups_async,
         op_vael_os_dirs_home,
         op_vael_os_dirs_config,
         op_vael_os_dirs_data,
@@ -1454,6 +1871,7 @@ deno_core::extension!(
         op_vael_os_signals_wait_join,
         op_vael_os_signals_wait_dispose,
         op_vael_os_signals_send,
+        op_vael_os_signals_raise,
         op_vael_os_sysinfo_hostname,
         op_vael_os_sysinfo_uptime,
         op_vael_os_sysinfo_cpus,

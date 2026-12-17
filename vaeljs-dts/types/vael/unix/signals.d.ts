@@ -73,6 +73,13 @@ declare module "vael:unix/signals" {
    *
    * @since 0.0.0-alpha.8
    */
+  /**
+   * Canonical signal-name strings, not numbers.
+   *
+   * `UnixSignal.SIGTERM === "SIGTERM"`. Use {@link signalNumber} for the
+   * platform number, and `vael:os/signals.SIGNALS` when you want a
+   * name-to-number map. This identity is intentional and kept for compatibility.
+   */
   export const UnixSignal: Readonly<Record<UnixSignalName, UnixSignalName>>;
 
   /**
@@ -128,6 +135,19 @@ declare module "vael:unix/signals" {
    * @since 0.0.0-alpha.8
    */
   export function signalNumber(signal: UnixSignalName | string): number;
+
+  /**
+   * Reverse of {@link signalNumber}. Returns `null` when `num` is not one of
+   * the named signals. `kill` and `raise` also accept a numeric signal in
+   * `0..=64`, including names outside this table such as `SIGSYS`.
+   *
+   * @example
+   * ```ts
+   * import { signalName, signalNumber } from "vael:unix/signals";
+   * console.log(signalName(signalNumber("SIGTERM")));
+   * ```
+   */
+  export function signalName(num: number): UnixSignalName | null;
 
   /**
    * Send `signal` to a target PID (`> 0`), caller's pgid (`0`), or negative

@@ -18,9 +18,14 @@
 //!   overflow and enforcing `timeout` via `kill_signal` -> `SIGKILL` escalation.
 //! * **Safe advisory file locking**: [`FileLock::acquire`] rejects symbolic-link
 //!   targets (`O_NOFOLLOW` on Unix) and uses safe `std::fs::File` advisory locks.
-//! * **Minimal audited `unsafe`**: Crate root uses `#![deny(unsafe_code)]` with
-//!   `unsafe` strictly confined to a single Unix `libc::kill(pid, signo)` wrapper
-//!   that rejects `pid <= 0`.
+//! * **Process-tree containment**: Unix children call `setpgid(0, 0)` and kills
+//!   signal the process group (`kill(-pgid)` with `pgid > 1`). Windows children
+//!   are assigned to a Job Object killed on timeout, dispose, and job-handle close.
+//! * **Real pipes**: captured stdio uses anonymous pipes (`pipe2` / `CreatePipe`),
+//!   not socketpairs, so children observe `S_ISFIFO` on stdout/stderr.
+//! * **Minimal audited `unsafe`**: Crate root uses `#![deny(unsafe_code)]`. `unsafe`
+//!   is confined to process-group signaling, `pipe2`/`poll`, and the Windows Job
+//!   Object FFI. Group signals reject `pgid <= 1` so `kill(-1)` is unreachable.
 //!
 //! # Example
 //!
@@ -35,15 +40,23 @@
 //! lock.unlock().unwrap();
 //! ```
 
+mod contain;
 mod error;
 mod lock;
 mod process;
 mod types;
 mod which;
 
+#[cfg(feature = "env")]
+pub(crate) use contain::lock_process_spawn;
+pub use contain::{
+    OutputBudgetHold, PROCESS_OUTPUT_BUDGET, cancel_thread_io, charge_captured_chunk,
+    current_exec_thread_id, discard_uncharged_capture, interruptible_io, output_budget_in_use,
+    read_cancellable, release_output_budget, write_cancellable,
+};
 pub use error::{ExecError, ExecErrorCode};
 pub use lock::{FileLock, LockMode, LockOptions};
-pub use process::{SpawnedChild, exec_sync, run_sync, spawn};
+pub use process::{SpawnedChild, TerminationGuard, exec_sync, run_sync, spawn};
 pub use types::{
     CommandOutput, CommandSpec, CommandStatus, DEFAULT_KILL_GRACE, DEFAULT_MAX_OUTPUT_BYTES,
     MAX_OUTPUT_BYTES, Signal, StdioMode,
@@ -54,4 +67,27 @@ pub use which::{env_var, expand_env_path, is_executable_file, which, which_all};
 pub const SPECIFIER: &str = "vael:exec";
 
 /// The named exports of the `vael:exec` JavaScript module, in property order.
-pub const EXPORTS: &[&str] = &["exec", "run", "spawn", "which", "whichAll", "lockFile"];
+pub const EXPORTS: &[&str] = &[
+    "ChildProcess",
+    "Command",
+    "CommandError",
+    "FileLock",
+    "NotFoundOnPathError",
+    "Output",
+    "PathFinder",
+    "addLogger",
+    "clearLoggers",
+    "cmd",
+    "exec",
+    "execSync",
+    "lockFile",
+    "lockFileSync",
+    "pathFinder",
+    "run",
+    "runSync",
+    "spawn",
+    "which",
+    "whichAll",
+    "whichAllSync",
+    "whichSync",
+];

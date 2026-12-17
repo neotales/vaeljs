@@ -17,6 +17,9 @@ use std::time::Duration;
 /// Maximum timeout accepted by [`wait_for`] (`86_400_000` ms = 24 hours).
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 86_400_000;
 
+/// Maximum listeners registered for one signal name.
+pub const MAX_SIGNAL_LISTENERS: usize = 1024;
+
 /// Supported operating system signal identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -45,11 +48,43 @@ pub enum Signal {
     SigBreak = 11,
     /// Uncatchable stop signal (`SIGSTOP`).
     SigStop = 12,
+    /// Illegal instruction (`SIGILL`).
+    SigIll = 13,
+    /// Trace/breakpoint trap (`SIGTRAP`).
+    SigTrap = 14,
+    /// Abort (`SIGABRT`).
+    SigAbrt = 15,
+    /// Bus error (`SIGBUS`).
+    SigBus = 16,
+    /// Floating-point exception (`SIGFPE`).
+    SigFpe = 17,
+    /// Invalid memory reference (`SIGSEGV`).
+    SigSegv = 18,
+    /// Continue if stopped (`SIGCONT`).
+    SigCont = 19,
+    /// Terminal stop (`SIGTSTP`).
+    SigTstp = 20,
+    /// Background read from tty (`SIGTTIN`).
+    SigTtin = 21,
+    /// Background write to tty (`SIGTTOU`).
+    SigTtou = 22,
+    /// Urgent socket condition (`SIGURG`).
+    SigUrg = 23,
+    /// CPU time limit (`SIGXCPU`).
+    SigXcpu = 24,
+    /// File size limit (`SIGXFSZ`).
+    SigXfsz = 25,
+    /// Virtual alarm (`SIGVTALRM`).
+    SigVtalrm = 26,
+    /// Profiling timer (`SIGPROF`).
+    SigProf = 27,
+    /// Window size change (`SIGWINCH`).
+    SigWinch = 28,
 }
 
 impl Signal {
     /// Total number of distinct [`Signal`] variants.
-    const COUNT: usize = 12;
+    const COUNT: usize = 28;
 
     /// Parses a canonical uppercase signal name such as `"SIGINT"`.
     #[must_use]
@@ -67,6 +102,22 @@ impl Signal {
             "SIGCHLD" => Some(Self::SigChld),
             "SIGALRM" => Some(Self::SigAlrm),
             "SIGBREAK" => Some(Self::SigBreak),
+            "SIGILL" => Some(Self::SigIll),
+            "SIGTRAP" => Some(Self::SigTrap),
+            "SIGABRT" => Some(Self::SigAbrt),
+            "SIGBUS" => Some(Self::SigBus),
+            "SIGFPE" => Some(Self::SigFpe),
+            "SIGSEGV" => Some(Self::SigSegv),
+            "SIGCONT" => Some(Self::SigCont),
+            "SIGTSTP" => Some(Self::SigTstp),
+            "SIGTTIN" => Some(Self::SigTtin),
+            "SIGTTOU" => Some(Self::SigTtou),
+            "SIGURG" => Some(Self::SigUrg),
+            "SIGXCPU" => Some(Self::SigXcpu),
+            "SIGXFSZ" => Some(Self::SigXfsz),
+            "SIGVTALRM" => Some(Self::SigVtalrm),
+            "SIGPROF" => Some(Self::SigProf),
+            "SIGWINCH" => Some(Self::SigWinch),
             _ => None,
         }
     }
@@ -87,6 +138,22 @@ impl Signal {
             Self::SigChld => "SIGCHLD",
             Self::SigAlrm => "SIGALRM",
             Self::SigBreak => "SIGBREAK",
+            Self::SigIll => "SIGILL",
+            Self::SigTrap => "SIGTRAP",
+            Self::SigAbrt => "SIGABRT",
+            Self::SigBus => "SIGBUS",
+            Self::SigFpe => "SIGFPE",
+            Self::SigSegv => "SIGSEGV",
+            Self::SigCont => "SIGCONT",
+            Self::SigTstp => "SIGTSTP",
+            Self::SigTtin => "SIGTTIN",
+            Self::SigTtou => "SIGTTOU",
+            Self::SigUrg => "SIGURG",
+            Self::SigXcpu => "SIGXCPU",
+            Self::SigXfsz => "SIGXFSZ",
+            Self::SigVtalrm => "SIGVTALRM",
+            Self::SigProf => "SIGPROF",
+            Self::SigWinch => "SIGWINCH",
         }
     }
 
@@ -118,6 +185,22 @@ impl Signal {
             10 => Some(Self::SigAlrm),
             11 => Some(Self::SigBreak),
             12 => Some(Self::SigStop),
+            13 => Some(Self::SigIll),
+            14 => Some(Self::SigTrap),
+            15 => Some(Self::SigAbrt),
+            16 => Some(Self::SigBus),
+            17 => Some(Self::SigFpe),
+            18 => Some(Self::SigSegv),
+            19 => Some(Self::SigCont),
+            20 => Some(Self::SigTstp),
+            21 => Some(Self::SigTtin),
+            22 => Some(Self::SigTtou),
+            23 => Some(Self::SigUrg),
+            24 => Some(Self::SigXcpu),
+            25 => Some(Self::SigXfsz),
+            26 => Some(Self::SigVtalrm),
+            27 => Some(Self::SigProf),
+            28 => Some(Self::SigWinch),
             _ => None,
         }
     }
@@ -140,6 +223,22 @@ impl Signal {
                 Self::SigChld => Some(libc::SIGCHLD),
                 Self::SigAlrm => Some(libc::SIGALRM),
                 Self::SigBreak => None,
+                Self::SigIll => Some(libc::SIGILL),
+                Self::SigTrap => Some(libc::SIGTRAP),
+                Self::SigAbrt => Some(libc::SIGABRT),
+                Self::SigBus => Some(libc::SIGBUS),
+                Self::SigFpe => Some(libc::SIGFPE),
+                Self::SigSegv => Some(libc::SIGSEGV),
+                Self::SigCont => Some(libc::SIGCONT),
+                Self::SigTstp => Some(libc::SIGTSTP),
+                Self::SigTtin => Some(libc::SIGTTIN),
+                Self::SigTtou => Some(libc::SIGTTOU),
+                Self::SigUrg => Some(libc::SIGURG),
+                Self::SigXcpu => Some(libc::SIGXCPU),
+                Self::SigXfsz => Some(libc::SIGXFSZ),
+                Self::SigVtalrm => Some(libc::SIGVTALRM),
+                Self::SigProf => Some(libc::SIGPROF),
+                Self::SigWinch => Some(libc::SIGWINCH),
             }
         }
         #[cfg(target_os = "windows")]
@@ -165,7 +264,18 @@ impl Signal {
     pub const fn is_catchable(self) -> bool {
         #[cfg(unix)]
         {
-            !matches!(self, Self::SigKill | Self::SigStop | Self::SigBreak)
+            !matches!(
+                self,
+                Self::SigKill
+                    | Self::SigStop
+                    | Self::SigBreak
+                    | Self::SigSegv
+                    | Self::SigBus
+                    | Self::SigFpe
+                    | Self::SigIll
+                    | Self::SigAbrt
+                    | Self::SigTrap
+            )
         }
         #[cfg(target_os = "windows")]
         {
@@ -193,6 +303,22 @@ const ALL_SIGNALS: [Signal; Signal::COUNT] = [
     Signal::SigChld,
     Signal::SigAlrm,
     Signal::SigBreak,
+    Signal::SigIll,
+    Signal::SigTrap,
+    Signal::SigAbrt,
+    Signal::SigBus,
+    Signal::SigFpe,
+    Signal::SigSegv,
+    Signal::SigCont,
+    Signal::SigTstp,
+    Signal::SigTtin,
+    Signal::SigTtou,
+    Signal::SigUrg,
+    Signal::SigXcpu,
+    Signal::SigXfsz,
+    Signal::SigVtalrm,
+    Signal::SigProf,
+    Signal::SigWinch,
 ];
 
 /// Returns all `(name, number)` pairs supported on the current host platform.
@@ -240,6 +366,9 @@ pub enum SignalError {
     /// Platform does not support OS signal operations.
     #[error("OS signals are not supported on this platform")]
     Unsupported,
+    /// Per-signal listener table is full.
+    #[error("signal listener cap exceeded")]
+    ListenerCap,
 }
 
 /// Callback invoked when a subscribed signal arrives.
@@ -373,6 +502,9 @@ pub fn wait_for(
 /// probe via `OpenProcess` + `GetExitCodeProcess`) and `SIGTERM`/`SIGKILL` via
 /// `OpenProcess` + `TerminateProcess`.
 ///
+/// This is not restricted to the caller or its children. A script can signal
+/// any process of the same UID. Prefer a narrower API when one exists.
+///
 /// # Errors
 ///
 /// Returns [`SignalError`] if `pid` is invalid, `target` is unsupported on this
@@ -384,6 +516,16 @@ pub fn send(pid: u32, target: SignalSendTarget) -> Result<(), SignalError> {
     platform::send(pid, target)
 }
 
+/// Raises `signal` in the current process.
+///
+/// # Errors
+///
+/// Returns [`SignalError`] when the signal is unsupported on this platform or
+/// the OS call fails. `SIGKILL` and `SIGSTOP` terminate or stop the caller.
+pub fn raise(signal: Signal) -> Result<(), SignalError> {
+    send(std::process::id(), SignalSendTarget::Signal(signal))
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 mod platform {
@@ -391,7 +533,7 @@ mod platform {
     use std::os::raw::c_int;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use super::{
@@ -480,7 +622,8 @@ mod platform {
         state: Mutex<DispatcherState>,
     }
 
-    static DISPATCHER: OnceLock<Result<Arc<Dispatcher>, String>> = OnceLock::new();
+    /// Successful dispatcher only. Transient init failures are not cached.
+    static DISPATCHER: Mutex<Option<Arc<Dispatcher>>> = Mutex::new(None);
 
     const fn sig_to_tag(sig: c_int) -> u8 {
         match sig {
@@ -495,6 +638,22 @@ mod platform {
             libc::SIGPIPE => Signal::SigPipe.tag(),
             libc::SIGCHLD => Signal::SigChld.tag(),
             libc::SIGALRM => Signal::SigAlrm.tag(),
+            libc::SIGILL => Signal::SigIll.tag(),
+            libc::SIGTRAP => Signal::SigTrap.tag(),
+            libc::SIGABRT => Signal::SigAbrt.tag(),
+            libc::SIGBUS => Signal::SigBus.tag(),
+            libc::SIGFPE => Signal::SigFpe.tag(),
+            libc::SIGSEGV => Signal::SigSegv.tag(),
+            libc::SIGCONT => Signal::SigCont.tag(),
+            libc::SIGTSTP => Signal::SigTstp.tag(),
+            libc::SIGTTIN => Signal::SigTtin.tag(),
+            libc::SIGTTOU => Signal::SigTtou.tag(),
+            libc::SIGURG => Signal::SigUrg.tag(),
+            libc::SIGXCPU => Signal::SigXcpu.tag(),
+            libc::SIGXFSZ => Signal::SigXfsz.tag(),
+            libc::SIGVTALRM => Signal::SigVtalrm.tag(),
+            libc::SIGPROF => Signal::SigProf.tag(),
+            libc::SIGWINCH => Signal::SigWinch.tag(),
             _ => 0,
         }
     }
@@ -602,50 +761,58 @@ mod platform {
         Ok(())
     }
 
-    fn get_dispatcher() -> Result<&'static Arc<Dispatcher>, SignalError> {
-        let init = DISPATCHER.get_or_init(|| {
-            let mut fds = [0 as c_int; 2];
-            // SAFETY: `fds` is a valid 2-element array for `pipe`.
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return Err(std::io::Error::last_os_error().to_string());
+    fn init_dispatcher() -> Result<Arc<Dispatcher>, SignalError> {
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(SignalError::System(std::io::Error::last_os_error()));
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        if let Err(err) =
+            set_cloexec_nonblock(read_fd).and_then(|()| set_cloexec_nonblock(write_fd))
+        {
+            unsafe {
+                let _ = libc::close(read_fd);
+                let _ = libc::close(write_fd);
             }
-            let read_fd = fds[0];
-            let write_fd = fds[1];
-            if let Err(err) =
-                set_cloexec_nonblock(read_fd).and_then(|()| set_cloexec_nonblock(write_fd))
-            {
-                unsafe {
-                    let _ = libc::close(read_fd);
-                    let _ = libc::close(write_fd);
-                }
-                return Err(err.to_string());
-            }
+            return Err(SignalError::System(err));
+        }
 
-            let dispatcher = Arc::new(Dispatcher {
-                read_fd,
-                write_fd,
-                state: Mutex::new(DispatcherState::new()),
-            });
-            SIG_WRITE_FD.store(write_fd, Ordering::Release);
-
-            let worker_disp = Arc::clone(&dispatcher);
-            if let Err(err) = std::thread::Builder::new()
-                .name("vael-os-signals".to_owned())
-                .spawn(move || dispatcher_loop(&worker_disp))
-            {
-                SIG_WRITE_FD.store(-1, Ordering::Release);
-                unsafe {
-                    let _ = libc::close(read_fd);
-                    let _ = libc::close(write_fd);
-                }
-                return Err(err.to_string());
-            }
-
-            Ok(dispatcher)
+        let dispatcher = Arc::new(Dispatcher {
+            read_fd,
+            write_fd,
+            state: Mutex::new(DispatcherState::new()),
         });
+        SIG_WRITE_FD.store(write_fd, Ordering::Release);
 
-        init.as_ref()
-            .map_err(|msg| SignalError::System(std::io::Error::other(msg.clone())))
+        let worker_disp = Arc::clone(&dispatcher);
+        if let Err(err) = std::thread::Builder::new()
+            .name("vael-os-signals".to_owned())
+            .spawn(move || dispatcher_loop(&worker_disp))
+        {
+            SIG_WRITE_FD.store(-1, Ordering::Release);
+            unsafe {
+                let _ = libc::close(read_fd);
+                let _ = libc::close(write_fd);
+            }
+            return Err(SignalError::System(err));
+        }
+        Ok(dispatcher)
+    }
+
+    fn get_dispatcher() -> Result<Arc<Dispatcher>, SignalError> {
+        let mut slot = DISPATCHER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        match init_dispatcher() {
+            Ok(dispatcher) => {
+                *slot = Some(Arc::clone(&dispatcher));
+                Ok(dispatcher)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn wake_dispatcher(dispatcher: &Dispatcher) {
@@ -653,6 +820,34 @@ mod platform {
         // SAFETY: writing a single `0u8` wake byte to the non-blocking self-pipe.
         unsafe {
             let _ = libc::write(dispatcher.write_fd, (&raw const wake_byte).cast(), 1);
+        }
+    }
+
+    fn expire_due_waiters(dispatcher: &Dispatcher) {
+        let mut to_complete = Vec::new();
+        {
+            let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let mut idx = 0;
+            while idx < guard.waiters.len() {
+                let expired = guard.waiters[idx]
+                    .deadline
+                    .is_some_and(|deadline| now >= deadline);
+                if expired {
+                    let mut waiter = guard.waiters.swap_remove(idx);
+                    guard.release_signal(waiter.signal);
+                    if let Some(cb) = waiter.on_done.take() {
+                        to_complete.push((Arc::clone(&waiter.cancelled), cb, waiter.signal));
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for (cancelled, cb, signal) in to_complete {
+            if !cancelled.swap(true, Ordering::AcqRel) {
+                cb(Err(SignalError::Timeout(signal.as_str())));
+            }
         }
     }
 
@@ -689,9 +884,17 @@ mod platform {
             let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+                expire_due_waiters(dispatcher);
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    // EBADF and other poll failures must not spin a core.
+                    std::thread::sleep(Duration::from_millis(50));
                 }
+                continue;
+            }
+            if pfd.revents & (libc::POLLNVAL | libc::POLLHUP | libc::POLLERR) != 0 {
+                expire_due_waiters(dispatcher);
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
             }
 
             let mut received_signals: Vec<Signal> = Vec::new();
@@ -809,6 +1012,14 @@ mod platform {
         let active = Arc::new(AtomicBool::new(true));
         let id = {
             let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
+            let active_count = guard
+                .listeners
+                .iter()
+                .filter(|entry| entry.signal == signal)
+                .count();
+            if active_count >= super::MAX_SIGNAL_LISTENERS {
+                return Err(SignalError::ListenerCap);
+            }
             guard.acquire_signal(signal)?;
             let id = guard.next_id;
             guard.next_id += 1;
@@ -862,7 +1073,7 @@ mod platform {
             id
         };
         if deadline.is_some() {
-            wake_dispatcher(dispatcher);
+            wake_dispatcher(&dispatcher);
         }
         Ok(WaitHandle {
             id,
@@ -908,7 +1119,7 @@ mod platform {
 #[allow(unsafe_code)]
 mod platform {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
@@ -1000,7 +1211,8 @@ mod platform {
         condvar: Condvar,
     }
 
-    static DISPATCHER: OnceLock<Result<Arc<Dispatcher>, String>> = OnceLock::new();
+    /// Successful dispatcher only. Transient thread-spawn failures are not cached.
+    static DISPATCHER: Mutex<Option<Arc<Dispatcher>>> = Mutex::new(None);
 
     unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
         let sig = match ctrl_type {
@@ -1029,25 +1241,25 @@ mod platform {
         1
     }
 
-    fn get_dispatcher() -> Result<&'static Arc<Dispatcher>, SignalError> {
-        let init = DISPATCHER.get_or_init(|| {
-            let dispatcher = Arc::new(Dispatcher {
-                state: Mutex::new(DispatcherState::new()),
-                handler_lock: Mutex::new(()),
-                condvar: Condvar::new(),
-            });
-            let worker_disp = Arc::clone(&dispatcher);
-            if let Err(err) = std::thread::Builder::new()
-                .name("vael-os-signals".to_owned())
-                .spawn(move || dispatcher_loop(&worker_disp))
-            {
-                return Err(err.to_string());
-            }
-            Ok(dispatcher)
+    fn get_dispatcher() -> Result<Arc<Dispatcher>, SignalError> {
+        let mut slot = DISPATCHER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let dispatcher = Arc::new(Dispatcher {
+            state: Mutex::new(DispatcherState::new()),
+            handler_lock: Mutex::new(()),
+            condvar: Condvar::new(),
         });
-
-        init.as_ref()
-            .map_err(|msg| SignalError::System(std::io::Error::other(msg.clone())))
+        let worker_disp = Arc::clone(&dispatcher);
+        if let Err(err) = std::thread::Builder::new()
+            .name("vael-os-signals".to_owned())
+            .spawn(move || dispatcher_loop(&worker_disp))
+        {
+            return Err(SignalError::System(err));
+        }
+        *slot = Some(Arc::clone(&dispatcher));
+        Ok(dispatcher)
     }
 
     fn dispatcher_loop(dispatcher: &Dispatcher) {
@@ -1184,6 +1396,14 @@ mod platform {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
+            let active_count = guard
+                .listeners
+                .iter()
+                .filter(|entry| entry.signal == signal)
+                .count();
+            if active_count >= super::MAX_SIGNAL_LISTENERS {
+                return Err(SignalError::ListenerCap);
+            }
             guard.ensure_handler()?;
             let id = guard.next_id;
             guard.next_id += 1;

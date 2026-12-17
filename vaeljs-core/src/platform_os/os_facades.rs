@@ -199,6 +199,30 @@ fn op_vael_os_keyring_is_available() -> bool {
     keyring::is_available()
 }
 
+/// Zeroes the exact byte range of a non-shared `Uint8Array` in the backing store.
+///
+/// Rejects non-`Uint8Array` values, `SharedArrayBuffer` views, detached buffers,
+/// and resizable buffers. The write does not call JavaScript and does not read
+/// `.constructor` or `.buffer`.
+#[op2]
+fn op_vael_os_keyring_wipe_secret(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+) -> JsOutcome<()> {
+    match crate::secret_wipe::wipe_uint8_array(scope, val) {
+        Ok(()) => JsOutcome(Ok(())),
+        Err(message) => JsOutcome(Err(BindingError::Type(message))),
+    }
+}
+
+#[op2]
+async fn op_vael_os_keyring_is_available_async(state: Rc<RefCell<OpState>>) -> JsOutcome<bool> {
+    run_blocking(state, KeyringErrorCode::System.as_str(), || {
+        Ok::<bool, vaeljs_std::os_facades::keyring::KeyringError>(keyring::is_available())
+    })
+    .await
+}
+
 #[op2]
 fn op_vael_os_keyring_get_secret_sync(
     #[scoped] service: JsInput<StrArg>,
@@ -515,7 +539,7 @@ fn op_vael_os_service_list_sync(
     match scope.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(OptServiceScopeArg(r)) => match r {
-            Ok(sc) => JsOutcome::from_res(service::list(sc)),
+            Ok(sc) => JsOutcome::from_res(service::run_sync(move || service::list(sc))),
             Err(e) => JsOutcome(Err(e.into())),
         },
     }
@@ -556,7 +580,7 @@ fn op_vael_os_service_status_sync(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    JsOutcome::from_res(service::status(sc, &n))
+    JsOutcome::from_res(service::run_sync(move || service::status(sc, &n)))
 }
 
 #[op2]
@@ -600,7 +624,7 @@ macro_rules! os_service_bool_op {
                 Err(e) => return JsOutcome(Err(e)),
                 Ok(StrArg(s)) => s,
             };
-            JsOutcome::from_res($func(sc, &n))
+            JsOutcome::from_res(service::run_sync(move || $func(sc, &n)))
         }
 
         #[op2]
@@ -646,7 +670,7 @@ macro_rules! os_service_void_op {
                 Err(e) => return JsOutcome(Err(e)),
                 Ok(StrArg(s)) => s,
             };
-            JsOutcome::from_res($func(sc, &n))
+            JsOutcome::from_res(service::run_sync(move || $func(sc, &n)))
         }
 
         #[op2]
@@ -719,6 +743,8 @@ deno_core::extension!(
     vaeljs_os_facades,
     ops = [
         op_vael_os_keyring_is_available,
+        op_vael_os_keyring_is_available_async,
+        op_vael_os_keyring_wipe_secret,
         op_vael_os_keyring_get_secret_sync,
         op_vael_os_keyring_get_secret,
         op_vael_os_keyring_get_secret_string_sync,

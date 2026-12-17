@@ -208,7 +208,7 @@ pub fn umask_for_role(is_worker: bool, mask: Option<u32>) -> Result<u32, UnixErr
 
     #[cfg(unix)]
     {
-        unix_impl::umask(mask)
+        unix_impl::umask(is_worker, mask)
     }
     #[cfg(not(unix))]
     {
@@ -225,12 +225,40 @@ mod unix_impl {
     use std::ptr;
     #[cfg(not(feature = "fs"))]
     use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex as NssMutex, OnceLock};
 
     use super::{GroupEntry, LookupKey, PasswdEntry, UnixError};
 
     const MAX_BUFFER_BYTES: usize = 1024 * 1024;
     const MAX_GROUP_COUNT: usize = 65_536;
     const MAX_GROUP_MEMBERS: usize = 65_536;
+    const NSS_PERMITS: usize = 16;
+
+    struct NssPermit;
+
+    impl Drop for NssPermit {
+        fn drop(&mut self) {
+            let (lock, cv) = nss_gate();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard += 1;
+            cv.notify_one();
+        }
+    }
+
+    fn nss_gate() -> &'static (NssMutex<usize>, Condvar) {
+        static GATE: OnceLock<(NssMutex<usize>, Condvar)> = OnceLock::new();
+        GATE.get_or_init(|| (NssMutex::new(NSS_PERMITS), Condvar::new()))
+    }
+
+    fn nss_permit() -> NssPermit {
+        let (lock, cv) = nss_gate();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard == 0 {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard -= 1;
+        NssPermit
+    }
 
     #[cfg(not(feature = "fs"))]
     static UMASK_LOCK: Mutex<()> = Mutex::new(());
@@ -256,6 +284,7 @@ mod unix_impl {
     }
 
     pub(super) fn groups() -> Result<Vec<u32>, UnixError> {
+        let _permit = nss_permit();
         for _attempt in 0..4 {
             // SAFETY: Querying group count with `size = 0` and NULL pointer is POSIX-defined.
             let count = unsafe { libc::getgroups(0, ptr::null_mut()) };
@@ -274,7 +303,8 @@ mod unix_impl {
             let actual = unsafe { libc::getgroups(count, buf.as_mut_ptr()) };
             if actual >= 0 {
                 let actual_usize = (actual as usize).min(buf.len());
-                return Ok(buf[..actual_usize].to_vec());
+                buf.truncate(actual_usize);
+                return Ok(buf);
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINVAL) {
@@ -357,6 +387,7 @@ mod unix_impl {
     }
 
     pub(super) fn get_passwd(key: LookupKey<'_>) -> Result<Option<PasswdEntry>, UnixError> {
+        let _permit = nss_permit();
         let c_name = match key {
             LookupKey::Name(name) => Some(to_cstring(name)?),
             LookupKey::Id(_) => None,
@@ -409,6 +440,7 @@ mod unix_impl {
     }
 
     pub(super) fn get_group(key: LookupKey<'_>) -> Result<Option<GroupEntry>, UnixError> {
+        let _permit = nss_permit();
         let c_name = match key {
             LookupKey::Name(name) => Some(to_cstring(name)?),
             LookupKey::Id(_) => None,
@@ -461,7 +493,7 @@ mod unix_impl {
     }
 
     #[allow(clippy::useless_conversion)]
-    pub(super) fn umask(mask: Option<u32>) -> Result<u32, UnixError> {
+    pub(super) fn umask(is_worker: bool, mask: Option<u32>) -> Result<u32, UnixError> {
         #[cfg(feature = "fs")]
         let _guard = crate::fs::creation_gate();
         #[cfg(not(feature = "fs"))]
@@ -477,7 +509,21 @@ mod unix_impl {
                 Ok(u32::from(prev))
             }
             None => {
-                // Mask all permission bits while reading the current mask.
+                if let Some(mask) = read_proc_umask() {
+                    return Ok(mask);
+                }
+                #[cfg(target_os = "freebsd")]
+                if let Some(mask) = read_sysctl_umask() {
+                    return Ok(mask);
+                }
+                // Workers must not mutate the host umask. Without a read-only
+                // probe, refuse rather than calling `umask(0777)`.
+                if is_worker {
+                    return Err(UnixError::PermissionDenied(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "workers cannot probe umask by mutating it",
+                    )));
+                }
                 // SAFETY: `umask` is always safe and serialized by the mask gate.
                 let prev = unsafe {
                     let cur = libc::umask(0o777);
@@ -486,6 +532,41 @@ mod unix_impl {
                 };
                 Ok(u32::from(prev))
             }
+        }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn read_sysctl_umask() -> Option<u32> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_UMASK, -1];
+        let mut value: u32 = 0;
+        let mut len = std::mem::size_of::<u32>();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                (&mut value as *mut u32).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 { Some(value) } else { None }
+    }
+
+    fn read_proc_umask() -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            let text = std::fs::read_to_string("/proc/self/status").ok()?;
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("Umask:") {
+                    return u32::from_str_radix(rest.trim(), 8).ok();
+                }
+            }
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
         }
     }
 }
