@@ -453,25 +453,57 @@ fn fetch_async_promise_all_progress_abort_signal_and_runtime_drop() {
         while stop_rx.try_recv().is_err() {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let mut buf = [0u8; 1024];
+                    // Read request headers up to the header terminator. Bounded
+                    // and short-timeout so a client that never finishes headers
+                    // cannot stall the mock, and so Windows does not RST a
+                    // half-read request while the response is still being written.
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut buf = [0u8; 1024];
+                    let mut filled = 0usize;
+                    let deadline = Instant::now() + Duration::from_millis(400);
+                    loop {
+                        if filled >= 4 && buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                        if filled == buf.len() || Instant::now() >= deadline {
+                            break;
+                        }
+                        match stream.read(&mut buf[filled..]) {
+                            Ok(0) => break,
+                            Ok(n) => filled += n,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    || error.kind() == std::io::ErrorKind::TimedOut
+                                    || error.kind() == std::io::ErrorKind::Interrupted =>
+                            {
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf[..filled]);
                     if req.contains("/stall") {
-                        // Send headers without body so download/fetch stays mid-flight.
-                        let _ =
-                            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\nhi");
+                        // Send headers without a full body so download/fetch stays mid-flight.
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\nhi",
+                        );
                         let _ = stream.flush();
                         held.push(stream);
                     } else {
                         let body = b"async-fetch-payload";
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
                             body.len()
                         );
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.write_all(body);
                         let _ = stream.flush();
+                        // Half-close the write side before drop so Windows does not
+                        // emit a TCP RST while the client is still reading or pooling.
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

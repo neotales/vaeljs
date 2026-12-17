@@ -1000,13 +1000,19 @@ const expected = [
     "generateEnvelopeKey",
     "hashAsync",
     "hmacAsync",
+    "hmacVerify",
+    "hmacVerifyAsync",
     "pbkdf2",
     "pbkdf2Async",
     "randomBytes",
+    "randomInt",
+    "scrypt",
+    "scryptAsync",
     "shamirCombine",
     "shamirCombineAsync",
     "shamirSplit",
     "shamirSplitAsync",
+    "timingSafeEqual",
 ];
 if (JSON.stringify(Object.keys(registry).sort()) !== JSON.stringify(expected)) {
     throw new Error(`unexpected registry keys: ${JSON.stringify(Object.keys(registry).sort())}`);
@@ -1024,7 +1030,9 @@ for (const asyncName of [
     "bcryptVerifyAsync",
     "hashAsync",
     "hmacAsync",
+    "hmacVerifyAsync",
     "pbkdf2Async",
+    "scryptAsync",
     "shamirCombineAsync",
     "shamirSplitAsync",
 ]) {

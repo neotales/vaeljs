@@ -18,8 +18,15 @@ function installWebGlobals(nodeModules) {
     const makeWeakMap = WeakMap;
     const makeMap = Map;
     const makeSet = Set;
-    const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
-    const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
+    // Captured before guest code can replace WeakMap.prototype. Later calls go
+    // through this bootstrap `Function.prototype.call`, so `controller.abort()`
+    // still records state and delivers the abort event after those methods are
+    // poisoned.
+    const fnCall = Function.prototype.call;
+    const weakMapGet = fnCall.bind(WeakMap.prototype.get);
+    const weakMapSet = fnCall.bind(WeakMap.prototype.set);
+    const weakMapHas = fnCall.bind(WeakMap.prototype.has);
+    const weakMapDelete = fnCall.bind(WeakMap.prototype.delete);
     const mapGet = Function.prototype.call.bind(Map.prototype.get);
     const mapSet = Function.prototype.call.bind(Map.prototype.set);
     const mapHas = Function.prototype.call.bind(Map.prototype.has);
@@ -321,10 +328,10 @@ function installWebGlobals(nodeModules) {
         return Boolean(value);
     }
 
-    const eventState = new WeakMap();
+    const eventState = new makeWeakMap();
 
     function eventRecord(event) {
-        let record = eventState.get(event);
+        let record = weakMapHas(eventState, event) === true ? weakMapGet(eventState, event) : undefined;
         if (record === undefined) {
             record = {
                 type: "",
@@ -340,7 +347,7 @@ function installWebGlobals(nodeModules) {
                 stopImmediatePropagationFlag: false,
                 dispatching: false,
             };
-            eventState.set(event, record);
+            weakMapSet(eventState, event, record);
         }
         return record;
     }

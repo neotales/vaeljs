@@ -341,7 +341,7 @@ const job = cron(
             observed += 1;
             // Record before throwing. The throw is the behaviour under test
             // and is discarded by the module, so assertions are outside.
-            observedTypes.push(event.type);
+            observedTypes.push(event.type === "stop" ? event.reason : event.type);
             throw new Error("observer failure");
         }},
     }},
@@ -351,8 +351,12 @@ await until("first tick and observer", () => ticks === 1 && observed === 1);
 move(60_000);
 await until("second tick", () => ticks === 2);
 await done;
-if (observed !== 1) throw new Error(`the observer ran ${{observed}} times`);
-if (observedTypes.length !== 1 || observedTypes[0] !== "error") {{
+if (observed !== 2) throw new Error(`the observer ran ${{observed}} times`);
+if (
+    observedTypes.length !== 2 ||
+    observedTypes[0] !== "error" ||
+    observedTypes[1] !== "disposed"
+) {{
     throw new Error(`unexpected observer events: ${{observedTypes}}`);
 }}
 "#

@@ -520,12 +520,27 @@ function installFs(host) {
             if (token.aborted) throw dataError(new NativeError("Filesystem operation aborted"), "AbortError", "VAEL_FS_ABORTED", cause, true);
         };
         // While native work is outstanding, update its token but wait for it
-        // to settle. While reading, wake only the current read, then detach.
+        // to settle. A native abort is rethrown with the signal reason. While
+        // reading, wake only the current read, then detach.
         async function dispatch(run) {
             if (signal === undefined) return run();
             const unsubscribe = host.subscribe(signal, observe);
-            try { check(); return await run(); }
-            finally { unsubscribe(); }
+            try {
+                check();
+                return await run();
+            } catch (error) {
+                // `safeCode` refuses proxies, so a Proxy rejection cannot run
+                // descriptor traps on the way to the abort rewrite.
+                if (safeCode(error) === "VAEL_FS_ABORTED") {
+                    observe();
+                    if (token.aborted) {
+                        throw dataError(new NativeError("Filesystem operation aborted"), "AbortError", "VAEL_FS_ABORTED", cause, true);
+                    }
+                }
+                throw error;
+            } finally {
+                unsubscribe();
+            }
         }
         async function read(reader) {
             if (signal === undefined) return reader.read();

@@ -170,15 +170,42 @@ pub fn read_file_cancellable(
 /// 500 ms startup grace on every Unix target, so it cannot occupy a worker
 /// forever. On Linux, a writer that already opened and closed is immediate
 /// EOF (`POLLHUP`), including a zero-byte close.
+///
+/// This does not take a caller permit. [`read_file_cancellable_with_fifo_guard`]
+/// is the same read with a guard acquired from the opened descriptor.
 pub fn read_file_cancellable_with_budget<F>(
     path: impl AsRef<Path>,
     options: ReadOptions,
     cancel: Option<&AtomicBool>,
     allow_fifo: bool,
-    mut on_bytes: F,
+    on_bytes: F,
 ) -> Result<Vec<u8>, FsError>
 where
     F: FnMut(usize) -> Result<(), FsError>,
+{
+    read_file_cancellable_with_fifo_guard(path, options, cancel, allow_fifo, || Ok(()), on_bytes)
+}
+
+/// Like [`read_file_cancellable_with_budget`], acquiring `on_fifo`'s guard only
+/// after the opened descriptor's own metadata confirms a FIFO.
+///
+/// `on_fifo` runs after `open` with `O_NONBLOCK` and `fstat`, and only when
+/// that descriptor is a FIFO and `allow_fifo` is true. The returned guard is
+/// held until the cancellable FIFO read returns, including cancellation and
+/// error. A path `stat` before `open` is not consulted, so a symlink swap
+/// cannot take a permit for a regular file or skip it for a FIFO. Directories,
+/// sockets, and device nodes are still rejected before `on_fifo`.
+pub fn read_file_cancellable_with_fifo_guard<G, F, B>(
+    path: impl AsRef<Path>,
+    options: ReadOptions,
+    cancel: Option<&AtomicBool>,
+    allow_fifo: bool,
+    on_fifo: F,
+    mut on_bytes: B,
+) -> Result<Vec<u8>, FsError>
+where
+    F: FnOnce() -> Result<G, FsError>,
+    B: FnMut(usize) -> Result<(), FsError>,
 {
     validate_path(path.as_ref())?;
     check_cancel(cancel)?;
@@ -228,10 +255,13 @@ where
     if fifo {
         #[cfg(unix)]
         {
+            // Permit follows this descriptor's fstat, not a path stat.
+            let _fifo_guard = on_fifo()?;
             return read_fifo_cancellable(&mut file, options, cancel, &mut on_bytes);
         }
         #[cfg(not(unix))]
         {
+            let _ = on_fifo;
             let _ = (file, options, cancel, on_bytes);
             return Err(FsError::InvalidArgument {
                 reason: "target path must be a regular file",

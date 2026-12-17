@@ -1803,6 +1803,7 @@ declare module "vael:fs" {
   export function openSync(path: string | URL, options?: OpenOptions): FsFile;
   /**
    * Read the whole file as bytes; maxBytes bounds incremental reading, including growth.
+   * On `vjs-lite` (QuickJS), async FIFO reads are capped at 4 MiB per read and 2 concurrent FIFO reads, and reject with `VAEL_FS_TOO_LARGE` if exceeded.
    * @param path File path or local file URL, following terminal links.
    * @param options Byte ceiling (unlimited by default within backend quotas) and async signal.
    * @returns Owned bytes; internal handles are closed before settlement.
@@ -1851,6 +1852,7 @@ declare module "vael:fs" {
   export function readFileSync(path: string | URL, options?: ReadFileOptions): Uint8Array;
   /**
    * Read and strictly decode UTF-8, preserving BOM contents and rejecting invalid bytes.
+   * On `vjs-lite` (QuickJS), async FIFO reads are capped at 4 MiB per read and 2 concurrent FIFO reads, and reject with `VAEL_FS_TOO_LARGE` if exceeded.
    * @param path File path or local file URL, following terminal links.
    * @param options Encoded-byte ceiling, unlimited by default within quotas; optional async signal.
    * @returns Decoded text after closing internal handles.

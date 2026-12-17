@@ -7,6 +7,7 @@ use rquickjs::{
     object::Accessor,
 };
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
@@ -18,6 +19,14 @@ use vaeljs_std::fs::*;
 
 const STAGING_LIMIT: usize = 32 * 1024 * 1024;
 const DISPATCH_LIMIT: usize = 256;
+/// Connected idle FIFO reads block a shared Lite worker until data, EOF, or
+/// cancellation. Two leaves the 4–16 thread pool free for unrelated filesystem
+/// work; a further FIFO read fails immediately instead of waiting.
+const MAX_CONCURRENT_FIFO_READS: usize = 2;
+/// Per-FIFO share of [`STAGING_LIMIT`]. With [`MAX_CONCURRENT_FIFO_READS`] at
+/// two, stalled FIFOs hold at most 8 MiB, so 24 MiB stays free for unrelated
+/// buffered reads and writes.
+const FIFO_STAGING_LIMIT: usize = 4 * 1024 * 1024;
 type NativeResult<T> = std::result::Result<T, FsError>;
 
 /// Runtime-owned native state, separate from both Node fd tables and VFS.
@@ -29,6 +38,8 @@ pub(super) struct FsState {
     next_cursor: AtomicUsize,
     next_walk: AtomicUsize,
     admission: Mutex<Admission>,
+    /// Async FIFO reads currently inside the cancellable wait.
+    fifo_reads: AtomicUsize,
 }
 struct DirectoryCursor {
     entries: VecDeque<DirEntry>,
@@ -49,6 +60,7 @@ impl FsState {
             next_cursor: AtomicUsize::new(1),
             next_walk: AtomicUsize::new(1),
             admission: Mutex::new(Admission::default()),
+            fifo_reads: AtomicUsize::new(0),
         }
     }
     pub(super) fn close_all(&self) {
@@ -106,6 +118,9 @@ struct Budget {
     bytes: usize,
     buffered: bool,
     exclusive: bool,
+    /// `maxBytes` was omitted on a whole-file read. Only this kind of read may
+    /// pass the staging cap, and only once it is the sole buffered job.
+    allow_unbounded: bool,
     charged: bool,
 }
 impl Budget {
@@ -125,32 +140,93 @@ impl Budget {
             bytes,
             buffered,
             exclusive: false,
+            allow_unbounded: false,
             charged: true,
         })
     }
 
-    // Only a whole-file read can grow beyond shared staging. The lane remains
-    // exclusive until delivery, including the time spent in the completion queue.
+    // Only an omitted-`maxBytes` whole-file read of a regular file can grow
+    // beyond shared staging. The lane remains exclusive until delivery,
+    // including time in the completion queue. A present `maxBytes`, even one
+    // larger than the cap, never enters it. A confirmed FIFO never does either.
     fn grow_read(&mut self, bytes: usize) -> NativeResult<()> {
+        self.charge(bytes, true)
+    }
+
+    /// Charge a FIFO read up to [`FIFO_STAGING_LIMIT`], not the full
+    /// [`STAGING_LIMIT`]. The exclusive lane stays closed even when `maxBytes`
+    /// was omitted, so one stalled FIFO cannot pin the shared staging budget.
+    fn grow_read_fifo(&mut self, bytes: usize) -> NativeResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let next = self.bytes.checked_add(bytes).ok_or_else(too_large)?;
+        if next > FIFO_STAGING_LIMIT {
+            return Err(FsError::TooLarge {
+                limit: FIFO_STAGING_LIMIT as u64,
+                actual: Some(next as u64),
+            });
+        }
+        self.charge(bytes, false)
+    }
+
+    fn charge(&mut self, bytes: usize, allow_exclusive: bool) -> NativeResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let mut admission = self
             .state
             .admission
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let total = admission.staged.checked_add(bytes).ok_or_else(too_large)?;
-        if self.bytes.saturating_add(bytes) > STAGING_LIMIT {
-            return Err(too_large());
-        }
-        if total > STAGING_LIMIT && !self.exclusive {
-            if admission.buffer_jobs != 1 {
+        let next = self.bytes.saturating_add(bytes);
+        // Grant the lane only after the sole unbounded read has actually passed
+        // the cap. Checking `self.bytes > STAGING_LIMIT` before that grant made
+        // the lane unreachable; a bounded read is still refused here even alone.
+        if next > STAGING_LIMIT || total > STAGING_LIMIT {
+            let sole_unbounded = allow_exclusive
+                && self.allow_unbounded
+                && self.buffered
+                && admission.buffer_jobs == 1;
+            if !sole_unbounded {
                 return Err(too_large());
             }
             admission.exclusive = true;
             self.exclusive = true;
         }
         admission.staged = total;
-        self.bytes += bytes;
+        self.bytes = next;
         Ok(())
+    }
+}
+/// RAII permit for one async FIFO read. Dropped when the wait returns, including
+/// on cancellation, so a rejected or finished read cannot pin the cap.
+struct FifoPermit {
+    state: Arc<FsState>,
+}
+impl FifoPermit {
+    fn try_acquire(state: &Arc<FsState>) -> NativeResult<Self> {
+        let acquired =
+            state
+                .fifo_reads
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    (current < MAX_CONCURRENT_FIFO_READS).then_some(current + 1)
+                });
+        match acquired {
+            Ok(_) => Ok(Self {
+                state: state.clone(),
+            }),
+            Err(_) => Err(FsError::TooLarge {
+                limit: MAX_CONCURRENT_FIFO_READS as u64,
+                actual: None,
+            }),
+        }
+    }
+}
+impl Drop for FifoPermit {
+    fn drop(&mut self) {
+        self.state.fifo_reads.fetch_sub(1, Ordering::AcqRel);
     }
 }
 impl Drop for Budget {
@@ -190,6 +266,14 @@ fn io_error(source: std::io::Error) -> FsError {
     }
 }
 fn throw(ctx: &Ctx<'_>, error: FsError) -> rquickjs::Error {
+    if matches!(error, FsError::Aborted) {
+        return crate::native::throw_coded_error(
+            ctx,
+            Some("AbortError"),
+            error.code().as_str(),
+            "Filesystem operation aborted",
+        );
+    }
     if matches!(error, FsError::SubdirectoryMove)
         && let Some(state) = ctx.userdata::<crate::vael::VaelState>()
         && let Some(module) = state.fs.borrow().as_ref()
@@ -266,7 +350,11 @@ fn snapshot<'js>(
 ) -> Result<(Request, Budget)> {
     let opts: Option<Object> = obj.get("options")?;
     let mut o = Options::default();
+    let mut max_bytes_specified = false;
     if let Some(opts) = opts {
+        // A present key, including a non-integer, is not an omitted limit.
+        // Parsing failure must not look like an unbounded whole-file read.
+        max_bytes_specified = opts.contains_key("maxBytes")?;
         o = Options {
             read: opts.get::<_, Option<bool>>("read")?.unwrap_or(true),
             write: opts.get::<_, Option<bool>>("write")?.unwrap_or(false),
@@ -343,6 +431,7 @@ fn snapshot<'js>(
             bytes: 0,
             buffered: false,
             exclusive: false,
+            allow_unbounded: false,
             charged: false,
         }
     } else if op == "read" || op == "readAt" {
@@ -364,7 +453,12 @@ fn snapshot<'js>(
         })?
         .map_err(|e| throw(ctx, e))?
     } else {
-        reserve(0, matches!(op, "readFile" | "readTextFile"))?
+        let whole = matches!(op, "readFile" | "readTextFile");
+        let mut budget = reserve(0, whole)?;
+        // Sync and async both snapshot here. V8's `Request::allow_unbounded`
+        // is the same omitted-`maxBytes` whole-file gate for both admits.
+        budget.allow_unbounded = whole && !max_bytes_specified;
+        budget
     };
     Ok((request, budget))
 }
@@ -459,6 +553,7 @@ fn execute(
     r: Request,
     cancel: &AtomicBool,
     budget: &mut Budget,
+    allow_fifo: bool,
 ) -> NativeResult<Output> {
     check(cancel)?;
     let o = r.options;
@@ -478,6 +573,41 @@ fn execute(
         .map(|_| state.table.reserve())
         .collect::<NativeResult<Vec<_>>>()?;
     let result = match op {
+        "readFile" | "readTextFile" if allow_fifo => {
+            // Worker-side whole-file reads may wait on a FIFO. Hold one table
+            // slot for the call so FD accounting matches `read_staged`, and
+            // charge buffer growth through the same staging budget. Sync
+            // callers pass `allow_fifo = false` and keep the regular-file gate.
+            // The permit is taken from the opened descriptor's own metadata,
+            // inside the read, so a path stat cannot race the open.
+            let _slot = state.table.reserve()?;
+            // `on_fifo` runs only after `fstat` on the opened fd confirms a FIFO.
+            // That read stays capped at `FIFO_STAGING_LIMIT` and never claims
+            // `admission.exclusive`. A regular file with omitted `maxBytes`
+            // still gets the sole exclusive lane. The flag is a `Cell` so the
+            // two closures do not both need `&mut Budget`.
+            let is_fifo = Cell::new(false);
+            let bytes = read_file_cancellable_with_fifo_guard(
+                p,
+                ReadOptions {
+                    max_bytes: o.max_bytes,
+                },
+                Some(cancel),
+                true,
+                || {
+                    is_fifo.set(true);
+                    FifoPermit::try_acquire(state)
+                },
+                |delta| {
+                    if is_fifo.get() {
+                        budget.grow_read_fifo(delta)
+                    } else {
+                        budget.grow_read(delta)
+                    }
+                },
+            )?;
+            Output::Bytes(bytes)
+        }
         "readFile" | "readTextFile" => read_staged(state, p, o.max_bytes, cancel, budget)?,
         "writeFile" | "writeTextFile" => {
             write_file_cancellable(
@@ -872,8 +1002,15 @@ fn output<'js>(ctx: &Ctx<'js>, state: &FsState, value: Output) -> Result<Value<'
 fn sync<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> Result<Value<'js>> {
     let state = state(&ctx)?;
     let (request, mut budget) = snapshot(&ctx, &state, &op, request)?;
-    let value = execute(&state, &op, request, &AtomicBool::new(false), &mut budget)
-        .map_err(|e| throw(&ctx, e))?;
+    let value = execute(
+        &state,
+        &op,
+        request,
+        &AtomicBool::new(false),
+        &mut budget,
+        false,
+    )
+    .map_err(|e| throw(&ctx, e))?;
     output(&ctx, &state, value)
 }
 
@@ -960,14 +1097,21 @@ fn asynchronous<'js>(
     // Close must not depend on a fallible worker admission. Drop the cursor
     // against the handle table on this thread.
     if op == "walkClose" || op == "directoryClose" {
-        return match execute(&state, &op, request, &AtomicBool::new(false), &mut budget) {
+        return match execute(
+            &state,
+            &op,
+            request,
+            &AtomicBool::new(false),
+            &mut budget,
+            false,
+        ) {
             Ok(value) => output(&ctx, &budget.state, value),
             Err(error) => Err(throw(&ctx, error)),
         };
     }
     let cancel = cancellation(&ctx, token)?;
     dispatch(&ctx, budget, cancel, move |cancel, budget| {
-        execute(&state, &op, request, cancel, budget)
+        execute(&state, &op, request, cancel, budget, true)
     })
 }
 fn resource_sync<'js>(
@@ -1087,7 +1231,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let run = |op, request| {
             let mut budget = Budget::reserve(&state, 0, false)?;
-            execute(&state, op, request, &cancel, &mut budget)
+            execute(&state, op, request, &cancel, &mut budget, false)
         };
         let request = || Request {
             path: dir.path().to_str().unwrap().into(),
@@ -1151,6 +1295,98 @@ mod tests {
         assert_eq!(admission.dispatches, 0);
         assert_eq!(admission.buffer_jobs, 0);
         assert_eq!(admission.staged, 0);
+        assert!(!admission.exclusive);
+    }
+
+    #[test]
+    fn bounded_read_cannot_take_the_exclusive_lane() {
+        let state = Arc::new(FsState::new(false));
+        let mut bounded = Budget::reserve(&state, 0, true).unwrap();
+        bounded.grow_read(STAGING_LIMIT).unwrap();
+        assert!(matches!(
+            bounded.grow_read(1),
+            Err(FsError::TooLarge { .. })
+        ));
+        assert!(!state.admission.lock().unwrap().exclusive);
+        drop(bounded);
+
+        let other = Budget::reserve(&state, 1, false).unwrap();
+        let mut crowded = Budget::reserve(&state, 0, true).unwrap();
+        crowded.allow_unbounded = true;
+        assert!(matches!(
+            crowded.grow_read(STAGING_LIMIT),
+            Err(FsError::TooLarge { .. })
+        ));
+        drop(other);
+        drop(crowded);
+
+        let mut unbounded = Budget::reserve(&state, 0, true).unwrap();
+        unbounded.allow_unbounded = true;
+        unbounded.grow_read(STAGING_LIMIT).unwrap();
+        unbounded.grow_read(1).unwrap();
+        assert!(state.admission.lock().unwrap().exclusive);
+    }
+
+    #[test]
+    fn fifo_read_never_takes_the_exclusive_lane() {
+        let state = Arc::new(FsState::new(false));
+        let mut fifo = Budget::reserve(&state, 0, true).unwrap();
+        fifo.allow_unbounded = true;
+        fifo.grow_read_fifo(FIFO_STAGING_LIMIT).unwrap();
+        let err = fifo.grow_read_fifo(1).unwrap_err();
+        assert!(matches!(
+            err,
+            FsError::TooLarge { limit, .. } if limit == FIFO_STAGING_LIMIT as u64
+        ));
+        assert!(!state.admission.lock().unwrap().exclusive);
+        drop(fifo);
+        assert!(!state.admission.lock().unwrap().exclusive);
+    }
+
+    #[test]
+    fn fifo_staging_is_capped_and_leaves_room_for_unrelated_io() {
+        let state = Arc::new(FsState::new(false));
+        let mut oversize = Budget::reserve(&state, 0, true).unwrap();
+        let err = oversize.grow_read_fifo(FIFO_STAGING_LIMIT + 1).unwrap_err();
+        assert!(matches!(
+            err,
+            FsError::TooLarge { limit, .. } if limit == FIFO_STAGING_LIMIT as u64
+        ));
+        drop(oversize);
+
+        let mut first = Budget::reserve(&state, 0, true).unwrap();
+        let mut second = Budget::reserve(&state, 0, true).unwrap();
+        first.grow_read_fifo(FIFO_STAGING_LIMIT).unwrap();
+        second.grow_read_fifo(FIFO_STAGING_LIMIT).unwrap();
+        let err = first.grow_read_fifo(1).unwrap_err();
+        assert!(matches!(
+            err,
+            FsError::TooLarge { limit, .. } if limit == FIFO_STAGING_LIMIT as u64
+        ));
+        let err = second.grow_read_fifo(1).unwrap_err();
+        assert!(matches!(
+            err,
+            FsError::TooLarge { limit, .. } if limit == FIFO_STAGING_LIMIT as u64
+        ));
+        let free = STAGING_LIMIT - 2 * FIFO_STAGING_LIMIT;
+        assert_eq!(free, 24 * 1024 * 1024);
+        assert_eq!(
+            state.admission.lock().unwrap().staged,
+            2 * FIFO_STAGING_LIMIT
+        );
+        assert!(matches!(
+            Budget::reserve(&state, free + 1, false),
+            Err(FsError::TooLarge { .. })
+        ));
+        let unrelated = Budget::reserve(&state, free, false).unwrap();
+        assert_eq!(state.admission.lock().unwrap().staged, STAGING_LIMIT);
+        assert!(!state.admission.lock().unwrap().exclusive);
+        drop(unrelated);
+        drop(first);
+        drop(second);
+        let admission = state.admission.lock().unwrap();
+        assert_eq!(admission.staged, 0);
+        assert_eq!(admission.dispatches, 0);
         assert!(!admission.exclusive);
     }
 
