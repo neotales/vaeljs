@@ -1681,7 +1681,12 @@ fn temp_dir_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
         return Err(Exception::throw_type(&ctx, "tempDir takes no arguments"));
     }
     if is_virtual_fs(&ctx) {
-        return Ok(Value::new_null(ctx));
+        // `tempDir()` is a pure path query declared `(): string` (unlike the
+        // nullable dirs): return synthetic `"/tmp"`, never the host temp
+        // directory. This matches `vael:fs` lazy `/tmp` creation on
+        // `mktemp`/`mkdtemp` (so `/tmp` never consumes a directory quota
+        // slot upfront), consistent with `std::env::temp_dir()`.
+        return Ok(JsString::from_str(ctx.clone(), "/tmp")?.into_value());
     }
     opt_path_to_js(&ctx, Some(os_core::temp_dir()))
 }

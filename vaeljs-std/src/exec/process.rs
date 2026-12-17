@@ -2142,7 +2142,12 @@ fn leader_exited_unreaped(child: &Child) -> bool {
     rc == 0 && unsafe { info.si_pid() } > 0
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn leader_exited_unreaped(child: &Child) -> bool {
+    contain::windows::child_exited_unreaped(child)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn leader_exited_unreaped(_child: &Child) -> bool {
     false
 }

@@ -928,22 +928,26 @@ try {
 
     // logger() must sanitize control characters and ANSI escapes before emitting log lines.
     const emitted = [];
-    const origInfo = console.info;
-    console.info = (msg) => {
-        emitted.push(String(msg));
-    };
-    try {
-        const logMux = createRouter().use(logger()).get("/hello", () => text("ok"));
-        await logMux.fetch("/hello\r\nFAKE 200\x1b[31m\x7f");
-        assert.strictEquals(emitted.length, 1);
-        const line = emitted[0];
-        assert.ok(!/[\x00-\x1f\x7f-\x9f]/.test(line), `control chars leaked: ${JSON.stringify(line)}`);
-        assert.ok(line.includes("\\x0d\\x0a"), line);
-        assert.ok(line.includes("\\x1b"), line);
-        assert.ok(line.includes("\\x7f"), line);
-    } finally {
-        console.info = origInfo;
-    }
+    const logMux = createRouter()
+        .use(
+            logger({
+                sink(_entry, line) {
+                    emitted.push(String(line));
+                },
+            }),
+        )
+        .get("/hello", () => text("ok"));
+    await logMux.fetch("/hello\r\nFAKE 200\x1b[31m\x7f\u2028\u2029");
+    assert.strictEquals(emitted.length, 1);
+    const line = emitted[0];
+    assert.ok(!/[\x00-\x1f\x7f-\x9f]/.test(line), `control chars leaked: ${JSON.stringify(line)}`);
+    assert.ok(!line.includes("\u2028"), `raw U+2028 leaked: ${JSON.stringify(line)}`);
+    assert.ok(!line.includes("\u2029"), `raw U+2029 leaked: ${JSON.stringify(line)}`);
+    assert.ok(line.includes("\\x0d\\x0a"), line);
+    assert.ok(line.includes("\\x1b"), line);
+    assert.ok(line.includes("\\x7f"), line);
+    assert.ok(line.includes("\\u2028"), line);
+    assert.ok(line.includes("\\u2029"), line);
 } finally {
     delete Object.prototype.code;
     delete Object.prototype.host;

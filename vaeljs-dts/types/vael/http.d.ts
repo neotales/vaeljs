@@ -1234,8 +1234,8 @@ declare module "vael:http" {
    * @since 0.0.0-alpha.0
    */
   export interface LoggerOptions {
-    /** Custom sink receiving each `LogEntry` (defaults to `console.log`). @since 0.0.0-alpha.0 */
-    sink?: (entry: LogEntry) => void;
+    /** Custom sink receiving each `LogEntry` and its sanitized log line (defaults to `console.log`). @since 0.0.0-alpha.0 */
+    sink?: (entry: LogEntry, line: string) => void;
   }
 
   /**

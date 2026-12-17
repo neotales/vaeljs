@@ -729,7 +729,7 @@ pub fn write_cancellable(
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-mod windows {
+pub(crate) mod windows {
     use std::io;
     use std::process::Child;
 
@@ -768,12 +768,14 @@ mod windows {
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
         fn Thread32First(snap: isize, entry: *mut ThreadEntry32) -> i32;
         fn Thread32Next(snap: isize, entry: *mut ThreadEntry32) -> i32;
+        fn WaitForSingleObject(handle: isize, dw_milliseconds: u32) -> u32;
     }
 
     const THREAD_TERMINATE: u32 = 0x0001;
     const THREAD_SUSPEND_RESUME: u32 = 0x0002;
     const TH32CS_SNAPTHREAD: u32 = 0x00000004;
     const INVALID_HANDLE: isize = -1;
+    const WAIT_OBJECT_0: u32 = 0;
 
     #[repr(C)]
     struct ThreadEntry32 {
@@ -844,6 +846,15 @@ mod windows {
 
     fn job_setup_error() -> ExecError {
         crate::exec::error::map_io_error("assign child to job object", io::Error::last_os_error())
+    }
+
+    pub(crate) fn child_exited_unreaped(child: &Child) -> bool {
+        let raw = child.as_raw_handle();
+        if raw.is_null() || raw as isize == INVALID_HANDLE {
+            return false;
+        }
+        // SAFETY: `raw` is the live child process handle owned by `child`.
+        unsafe { WaitForSingleObject(raw as isize, 0) == WAIT_OBJECT_0 }
     }
 
     pub(super) fn terminate_process(child: &Child) {

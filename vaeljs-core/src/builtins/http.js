@@ -932,12 +932,24 @@ function createVaelHttp(deps) {
         let lastClean = 0;
         for (let i = 0; i < text.length; i++) {
             const code = stringCharCodeAt(text, i);
-            if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+            if (
+                code <= 0x1f ||
+                code === 0x7f ||
+                (code >= 0x80 && code <= 0x9f) ||
+                code === 0x2028 ||
+                code === 0x2029
+            ) {
                 if (i > lastClean) {
                     out += stringSlice(text, lastClean, i);
                 }
-                const hex = numberToString(code, 16);
-                out += code < 0x10 ? `\\x0${hex}` : `\\x${hex}`;
+                if (code === 0x2028) {
+                    out += "\\u2028";
+                } else if (code === 0x2029) {
+                    out += "\\u2029";
+                } else {
+                    const hex = numberToString(code, 16);
+                    out += code < 0x10 ? `\\x0${hex}` : `\\x${hex}`;
+                }
                 lastClean = i + 1;
             }
         }
@@ -985,13 +997,12 @@ function createVaelHttp(deps) {
                                 ? ctx.state.requestId
                                 : undefined,
                     });
+                    const ridPart = entry.requestId ? ` requestId=${sanitizeLogText(entry.requestId)}` : "";
+                    const line = `${sanitizeLogText(entry.method)} ${sanitizeLogText(entry.path)} ${entry.status} ${entry.durationMs}ms${ridPart}`;
                     if (sink) {
-                        sink(entry);
+                        sink(entry, line);
                     } else {
-                        const ridPart = entry.requestId ? ` requestId=${sanitizeLogText(entry.requestId)}` : "";
-                        httpConsole(
-                            `${sanitizeLogText(entry.method)} ${sanitizeLogText(entry.path)} ${entry.status} ${entry.durationMs}ms${ridPart}`,
-                        );
+                        httpConsole(line);
                     }
                 }
             };

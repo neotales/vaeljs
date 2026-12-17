@@ -645,9 +645,9 @@ fn virtual_fs_isolates_path_os_and_template_from_host() {
     use std::collections::BTreeMap;
 
     let mut files = BTreeMap::new();
-    files.insert(
-        "/main.js".to_owned(),
-        br#"
+    let has_plist = cfg!(feature = "vael-darwin-plist");
+    let has_pe = cfg!(feature = "vael-win32-pe");
+    let js_prefix = br#"
 import * as path from "vael:path";
 import * as os from "vael:os";
 import { homeDir, tempDir, xdgDirs } from "vael:os/dirs";
@@ -688,10 +688,8 @@ for (const hostSpec of [
     assert(!Vael.getBuiltInModulesList().includes(hostSpec));
     assert(Vael.getBuiltInModule(hostSpec) === undefined);
 }
-assert(Vael.getBuiltInModulesList().includes("vael:darwin/plist"));
-assert(Vael.getBuiltInModule("vael:darwin/plist")?.isAvailable() === true);
-assert(Vael.getBuiltInModulesList().includes("vael:win32/pe"));
-assert(Vael.getBuiltInModule("vael:win32/pe")?.isAvailable() === false);
+"#;
+    let js_suffix = br#"
 assert(Vael.getBuiltInModule("vael:os/proc") === undefined);
 assert(Vael.getBuiltInModule("vael:os/release") === undefined);
 assert(Vael.getBuiltInModule("vael:os/signals") === undefined);
@@ -846,8 +844,33 @@ if (plistMod) {
         assert(code === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${code}`);
     }
 }
-"#
-        .to_vec(),
+"#;
+    files.insert(
+        "/main.js".to_owned(),
+        format!(
+            r#"{}const hasPlist = {has_plist}; const hasPe = {has_pe};
+// plist/pe are feature-gated (`vael-darwin-plist` / `vael-win32-pe`, in the
+// default set but not minimal feature sets); compile-time `cfg!` gates the
+// assertions below so a feature-enabled build missing them fails loudly.
+if (hasPlist) {{
+    assert(Vael.getBuiltInModulesList().includes("vael:darwin/plist"));
+    assert(Vael.getBuiltInModule("vael:darwin/plist")?.isAvailable() === true);
+}} else {{
+    assert(!Vael.getBuiltInModulesList().includes("vael:darwin/plist"));
+    assert(Vael.getBuiltInModule("vael:darwin/plist") === undefined);
+}}
+if (hasPe) {{
+    assert(Vael.getBuiltInModulesList().includes("vael:win32/pe"));
+    assert(Vael.getBuiltInModule("vael:win32/pe")?.isAvailable() === false);
+}} else {{
+    assert(!Vael.getBuiltInModulesList().includes("vael:win32/pe"));
+    assert(Vael.getBuiltInModule("vael:win32/pe") === undefined);
+}}
+{}"#,
+            std::str::from_utf8(js_prefix).expect("js prefix must be utf8"),
+            std::str::from_utf8(js_suffix).expect("js suffix must be utf8"),
+        )
+        .into_bytes(),
     );
 
     let mut runtime =

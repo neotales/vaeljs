@@ -1878,8 +1878,9 @@ fn parse_download_args<'js>(
         }
         Ok(())
     })?;
+    let mode = optional_mode(ctx, mode_val.as_ref())?;
     #[cfg(not(unix))]
-    if mode_val.is_some() {
+    if mode.is_some() {
         return Err(throw_ssh_error(
             ctx,
             SshError::argument("mode is not applied to downloads on this platform"),
@@ -1900,7 +1901,7 @@ fn parse_download_args<'js>(
             true,
             "overwrite must be a boolean",
         )?,
-        mode: optional_mode(ctx, mode_val.as_ref())?,
+        mode,
         follow_symlinks: optional_bool(
             ctx,
             follow_symlinks_val.as_ref(),

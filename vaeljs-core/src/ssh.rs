@@ -1315,8 +1315,12 @@ fn parse_download_options<'s>(
         }
         Ok(())
     })?;
+    let mode = match mode_val {
+        Some(v) => optional_integer_in_range(v, 0, 0o7777)?.map(|n| n as u32),
+        None => None,
+    };
     #[cfg(not(unix))]
-    if mode_val.is_some() {
+    if mode.is_some() {
         return Err(BindingError::Ssh(vaeljs_std::ssh::SshError::argument(
             "mode is not applied to downloads on this platform",
         )));
@@ -1332,10 +1336,7 @@ fn parse_download_options<'s>(
             None => None,
         }
         .unwrap_or(true),
-        mode: match mode_val {
-            Some(v) => optional_integer_in_range(v, 0, 0o7777)?.map(|n| n as u32),
-            None => None,
-        },
+        mode,
         follow_symlinks: match follow_symlinks_val {
             Some(v) => optional_bool(v)?,
             None => None,
