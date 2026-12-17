@@ -243,7 +243,7 @@ const bombPath = `${{root}}/bomb.zip`;
 writeFile(bombPath, bombZip);
 let bombErr = null;
 try {{
-    unpackBytesSync(bombZip);
+    unpackBytesSync(bombZip, {{ limits: {{ maxCompressionRatio: 100 }} }});
 }} catch (err) {{
     bombErr = err;
 }}

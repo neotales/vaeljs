@@ -1171,26 +1171,56 @@ await worker.terminate();
 #[cfg(all(unix, feature = "node-compat", feature = "vael-unix"))]
 #[test]
 fn fs_unix_user_worker_can_query_but_cannot_mutate_process_umask() {
-    fixture(
-        r#"
+    // Linux (`/proc/self/status`) and FreeBSD (`KERN_PROC_UMASK` sysctl) have
+    // non-mutating umask queries; on macOS there is no such probe, so a worker
+    // query is refused with `VAEL_UNIX_PERMISSION_DENIED` instead of mutating
+    // the host umask to probe it. On Linux the probe is only available when
+    // `/proc/self/status` exposes a `Umask:` line.
+    #[cfg(target_os = "linux")]
+    let query_supported = std::fs::read_to_string("/proc/self/status")
+        .is_ok_and(|s| s.lines().any(|l| l.starts_with("Umask:")));
+    #[cfg(target_os = "freebsd")]
+    let query_supported = true;
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let query_supported = false;
+    let source = format!("const querySupported = {query_supported};\n")
+        + r#"
 import { Worker } from "node:worker_threads";
 const worker = new Worker(`
     import { umask } from "vael:unix/user";
     import { parentPort } from "node:worker_threads";
-    const old = umask();
-    let code;
-    try { umask(0o027); umask(old); } catch (error) { code = error.code; }
-    parentPort.postMessage({old, code, after: umask()});
+    let old, oldCode, mutateCode, restoreCode, after, afterCode;
+    let mutated = false;
+    let previous;
+    try { old = umask(); } catch (error) { oldCode = error.code; }
+    try {
+        previous = umask(0o027);
+        mutated = true;
+        mutateCode = "UNEXPECTED_OK";
+    } catch (error) { mutateCode = error.code; }
+    if (mutated) {
+        try { umask(previous); } catch (e) { restoreCode = e.code; }
+    }
+    try { after = umask(); } catch (error) { afterCode = error.code; }
+    parentPort.postMessage({old, oldCode, mutateCode, restoreCode, after, afterCode, mutated});
     parentPort.close();
 `, {eval: true});
 const message = await new Promise((resolve, reject) => {
     worker.once("message", resolve); worker.once("error", reject);
 });
 await worker.terminate();
-check(Number.isInteger(message.old) && message.old === message.after);
-check(message.code === "VAEL_UNIX_PERMISSION_DENIED", "worker mask mutation was not refused");
-"#,
-    );
+if (querySupported) {
+    check(Number.isInteger(message.old) && message.old >= 0 && message.old <= 0o777);
+    check(message.old === message.after);
+} else {
+    check(message.oldCode === "VAEL_UNIX_PERMISSION_DENIED", "worker umask query was not refused");
+    check(message.afterCode === "VAEL_UNIX_PERMISSION_DENIED", "worker umask query was not refused");
+}
+check(!message.mutated, "worker mask mutation unexpectedly succeeded");
+check(message.mutateCode === "VAEL_UNIX_PERMISSION_DENIED", "worker mask mutation was not refused");
+check(message.restoreCode === undefined, "worker umask restore ran unexpectedly");
+"#;
+    fixture(&source);
 }
 
 fn run_js(source: &str) {

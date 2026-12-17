@@ -344,7 +344,8 @@ pub(super) fn parse_required_options<'js>(
         feature = "vael-linux",
         feature = "vael-darwin",
         feature = "vael-freebsd",
-        feature = "vael-os-facades"
+        feature = "vael-os-facades",
+        feature = "vael-darwin-plist"
     )
 ))]
 pub(crate) use crate::coded_job::{IntoCodedError, run_async};

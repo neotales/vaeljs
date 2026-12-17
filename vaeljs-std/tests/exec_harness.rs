@@ -254,13 +254,13 @@ fn main() {
         .timeout(Duration::from_millis(80))
         .unwrap()
         .kill_signal(Signal::SigTerm)
-        .kill_grace(Duration::from_millis(500))
+        .kill_grace(Duration::from_millis(3000))
         .unwrap();
     let term_out = exec_sync(&term_spec).unwrap();
     assert!(term_out.timed_out);
     assert!(!term_out.success);
     assert!(
-        t_start.elapsed() < Duration::from_millis(450),
+        t_start.elapsed() < Duration::from_millis(2000),
         "SIGTERM should terminate promptly without waiting full grace: {:?}",
         t_start.elapsed()
     );

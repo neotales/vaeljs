@@ -129,7 +129,8 @@ mod chars;
         feature = "vael-linux",
         feature = "vael-darwin",
         feature = "vael-freebsd",
-        feature = "vael-os-facades"
+        feature = "vael-os-facades",
+        feature = "vael-darwin-plist"
     )
 ))]
 mod coded_job;

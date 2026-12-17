@@ -101,7 +101,13 @@ s3 = [
     "dep:zeroize",
 ]
 # Synchronous SSH command execution and SFTP core for `vael:ssh`.
-ssh = ["dep:neotales-ssh", "dep:thiserror", "dep:zeroize", "dep:rustix"]
+ssh = [
+    "dep:neotales-ssh",
+    "dep:thiserror",
+    "dep:zeroize",
+    "dep:rustix",
+    "dep:windows-sys",
+]
 # Synchronous KeePass KDBX document core for `vael:keepass`.
 keepass = ["dep:getrandom", "dep:libc", "dep:neotales-keepass", "dep:thiserror", "dep:zeroize", "dep:rustix"]
 # Layered configuration core for `vael:config` (in-memory map + custom JS

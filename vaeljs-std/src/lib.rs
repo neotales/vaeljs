@@ -122,6 +122,9 @@ pub mod otel;
 #[forbid(unsafe_code)]
 pub mod s3;
 
+#[cfg(all(feature = "ssh", windows, not(target_arch = "wasm32")))]
+mod sftp_windows;
+
 #[cfg(feature = "ssh")]
 #[forbid(unsafe_code)]
 pub mod ssh;

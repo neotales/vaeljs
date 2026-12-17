@@ -232,7 +232,7 @@ pub struct SpawnedChild {
     terminating: bool,
 }
 
-/// Sets [`SpawnedChild::terminating`] and clears it on drop, after reap.
+/// Sets `SpawnedChild::terminating` and clears it on drop, after reap.
 ///
 /// The flag lives on the child, which callers store inside the child-state
 /// mutex. A concurrent `try_wait` that observes it returns `Ok(None)` instead

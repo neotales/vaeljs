@@ -1182,29 +1182,50 @@ fn worker_process_context_may_query_but_not_mutate_umask() {
 #[test]
 fn worker_unix_user_may_query_but_not_mutate_umask() {
     use vaeljs_lite_core::RuntimeOptions;
-    Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
-        .unwrap()
-        .run_source(
-            "unix-user-worker.js",
-            r#"
+    // Linux (`/proc/self/status`) and FreeBSD (`KERN_PROC_UMASK` sysctl) have
+    // non-mutating umask queries; on macOS there is no such probe, so a worker
+    // query is refused with `VAEL_UNIX_PERMISSION_DENIED` instead of mutating
+    // the host umask to probe it. On Linux the probe is only available when
+    // `/proc/self/status` exposes a `Umask:` line.
+    #[cfg(target_os = "linux")]
+    let query_supported = std::fs::read_to_string("/proc/self/status")
+        .is_ok_and(|s| s.lines().any(|l| l.starts_with("Umask:")));
+    #[cfg(target_os = "freebsd")]
+    let query_supported = true;
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let query_supported = false;
+    let source = format!("const querySupported = {query_supported};\n")
+        + r#"
             import {Worker} from "node:worker_threads";
             const worker = new Worker(`
                 import {parentPort} from "node:worker_threads";
                 import {umask} from "vael:unix/user";
-                const current = umask();
-                let refused = false;
+                let current, queryCode, mutateCode, restoreCode, after, afterCode, refused = false;
+                let mutated = false;
+                let previous;
+                try { current = umask(); } catch (e) { queryCode = e.code; }
                 try {
-                    const previous = umask(0o027);
-                    umask(previous);
-                } catch (e) { refused = e.code === "VAEL_UNIX_PERMISSION_DENIED"; }
-                parentPort.postMessage(Number.isInteger(current) && refused && umask() === current);
+                    previous = umask(0o027);
+                    mutated = true;
+                    mutateCode = "UNEXPECTED_OK";
+                } catch (e) { mutateCode = e.code; refused = e.code === "VAEL_UNIX_PERMISSION_DENIED"; }
+                if (mutated) {
+                    try { umask(previous); } catch (e) { restoreCode = e.code; }
+                }
+                try { after = umask(); } catch (e) { afterCode = e.code; }
+                parentPort.postMessage({current, queryCode, mutateCode, restoreCode, after, afterCode, refused, mutated});
             `, {eval: true});
             const result = await new Promise((resolve, reject) => {
                 worker.once("message", resolve); worker.once("error", reject);
             });
             await worker.terminate();
-            if (!result) throw Error("worker Unix user umask authority");
-        "#,
-        )
+            const queryOk = querySupported
+                ? Number.isInteger(result.current) && result.current >= 0 && result.current <= 0o777 && result.after === result.current
+                : result.queryCode === "VAEL_UNIX_PERMISSION_DENIED" && result.afterCode === "VAEL_UNIX_PERMISSION_DENIED";
+            if (!queryOk || result.mutated || result.mutateCode !== "VAEL_UNIX_PERMISSION_DENIED" || result.restoreCode !== undefined || !result.refused) throw Error("worker Unix user umask authority");
+        "#;
+    Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        .unwrap()
+        .run_source("unix-user-worker.js", &source)
         .unwrap();
 }

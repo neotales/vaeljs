@@ -1213,14 +1213,14 @@ fn validate_local_download_target(
 #[cfg(unix)]
 type ParentIdentity = (u64, u64);
 #[cfg(windows)]
-type ParentIdentity = (u32, u64, u64, u64);
+type ParentIdentity = (u64, [u8; 16]);
 #[cfg(not(any(unix, windows)))]
 type ParentIdentity = ();
 
 struct AnchoredParent {
     #[cfg_attr(not(unix), allow(dead_code))]
     dest_name: std::ffi::OsString,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     dir: File,
     #[cfg(not(unix))]
     path: PathBuf,
@@ -1268,9 +1268,10 @@ fn anchor_download_parent(
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
             return Err(SshError::io(parent_changed()));
         }
-        let identity = windows_parent_identity(&meta);
+        let identity = crate::sftp_windows::windows_file_identity(&dir).map_err(SshError::io)?;
         Ok(AnchoredParent {
             dest_name,
+            dir,
             path: parent.to_path_buf(),
             identity,
         })
@@ -1284,17 +1285,6 @@ fn anchor_download_parent(
             identity: (),
         })
     }
-}
-
-#[cfg(windows)]
-fn windows_parent_identity(meta: &std::fs::Metadata) -> ParentIdentity {
-    use std::os::windows::fs::MetadataExt as _;
-    (
-        meta.file_attributes(),
-        meta.creation_time(),
-        meta.last_write_time(),
-        meta.file_size(),
-    )
 }
 
 fn confirm_anchor(anchor: &AnchoredParent) -> Result<(), SshError> {
@@ -1316,6 +1306,18 @@ fn confirm_anchor(anchor: &AnchoredParent) -> Result<(), SshError> {
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        // The held handle's identity is stable across creation of our own
+        // sibling temp file inside the parent (unlike `last_write_time`),
+        // and re-opening `anchor.path` catches a genuine directory swap.
+        let held_meta = anchor.dir.metadata().map_err(SshError::io)?;
+        if held_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !held_meta.is_dir() {
+            return Err(SshError::io(parent_changed()));
+        }
+        if crate::sftp_windows::windows_file_identity(&anchor.dir).map_err(SshError::io)?
+            != anchor.identity
+        {
+            return Err(SshError::io(parent_changed()));
+        }
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -1325,7 +1327,9 @@ fn confirm_anchor(anchor: &AnchoredParent) -> Result<(), SshError> {
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
             return Err(SshError::io(parent_changed()));
         }
-        if windows_parent_identity(&meta) != anchor.identity {
+        if crate::sftp_windows::windows_file_identity(&dir).map_err(SshError::io)?
+            != anchor.identity
+        {
             return Err(SshError::io(parent_changed()));
         }
         return Ok(());
