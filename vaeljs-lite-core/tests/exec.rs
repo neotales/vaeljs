@@ -572,7 +572,7 @@ if (!globalThis.__held.locked) throw new Error("expected lock held");
     fn path_finder_and_command_log_hooks_lite() {
         let dir = tempfile::tempdir().expect("tempdir");
         #[cfg(windows)]
-        let tool_path = dir.path().join("custom-lite-tool.cmd");
+        let tool_path = dir.path().join("custom-lite-tool.exe");
         #[cfg(not(windows))]
         let tool_path = dir.path().join("custom-lite-tool");
         #[cfg(unix)]
@@ -582,11 +582,7 @@ if (!globalThis.__held.locked) throw new Error("expected lock held");
             fs::set_permissions(&tool_path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         #[cfg(windows)]
-        {
-            fs::write(&tool_path, "@echo off\r\necho lite-pf:%1\r\n").unwrap();
-        }
-        #[cfg(windows)]
-        let fail_tool_path = dir.path().join("fail-lite-tool.cmd");
+        let fail_tool_path = dir.path().join("fail-lite-tool.exe");
         #[cfg(not(windows))]
         let fail_tool_path = dir.path().join("fail-lite-tool");
         #[cfg(unix)]
@@ -597,13 +593,44 @@ if (!globalThis.__held.locked) throw new Error("expected lock held");
         }
         #[cfg(windows)]
         {
-            fs::write(&fail_tool_path, "@exit /b 5\r\n").unwrap();
+            let system_root = std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+            let cmd_exe = system_root.join("System32").join("cmd.exe");
+            fs::copy(&cmd_exe, &tool_path).expect("copy cmd.exe to custom-lite-tool.exe");
+            fs::copy(&cmd_exe, &fail_tool_path).expect("copy cmd.exe to fail-lite-tool.exe");
         }
         let veto_marker = dir.path().join("should-not-exist-lite.txt");
 
         let tool_js = js_str(&tool_path.to_string_lossy());
         let fail_tool_js = js_str(&fail_tool_path.to_string_lossy());
-        let veto_js = js_str(&veto_marker.to_string_lossy());
+        let dir_js = js_str(&dir.path().to_string_lossy());
+
+        #[cfg(windows)]
+        let (lite_ok_args_js, fail_extra_args_js, veto_cmd_js, veto_args_js): (
+            String,
+            String,
+            String,
+            String,
+        ) = (
+            r#"["/D", "/C", "echo lite-pf:ok"]"#.to_string(),
+            r#", ["/D", "/C", "exit /b 5"]"#.to_string(),
+            tool_js.clone(),
+            r#"["/D", "/C", "echo vetoed>should-not-exist-lite.txt"]"#.to_string(),
+        );
+        #[cfg(not(windows))]
+        let (lite_ok_args_js, fail_extra_args_js, veto_cmd_js, veto_args_js): (
+            String,
+            String,
+            String,
+            String,
+        ) = (
+            r#"["ok"]"#.to_string(),
+            String::new(),
+            r#""sh""#.to_string(),
+            r#"["-c", "touch should-not-exist-lite.txt"]"#.to_string(),
+        );
 
         run_js(&format!(
             r#"
@@ -651,7 +678,7 @@ const sub1 = addLogger((file, args, ev) => {{
 }});
 const sub2 = addLogger((_f, _a, ev) => seen.push(`g2:${{ev.mode}}`));
 
-const c = cmd("lite-alias", ["ok"], {{ log: (f) => seen.push(`opt:${{f}}`) }});
+const c = cmd("lite-alias", {lite_ok_args_js}, {{ log: (f) => seen.push(`opt:${{f}}`) }});
 const instSub = c.addLogger((f) => seen.push(`inst:${{f}}`));
 const out = c.outputSync();
 if (!out.text().includes("lite-pf:ok")) {{
@@ -681,7 +708,7 @@ if (
 }}
 
 // Check reviewer fix #2: CommandError.signal is null on normal non-zero exit
-const failOut = execSync({fail_tool_js});
+const failOut = execSync({fail_tool_js}{fail_extra_args_js});
 let err5 = null;
 try {{ failOut.validate(); }} catch (e) {{ err5 = e; }}
 if (!(err5 instanceof CommandError) || err5.signal !== null || err5.exitCode !== 5) {{
@@ -701,7 +728,8 @@ if (!nfCaught) throw new Error("expected NotFoundOnPathError");
 // Audit throw veto prevents spawn
 let vetoed = false;
 try {{
-    cmd({tool_js}, [{veto_js}])
+    cmd({veto_cmd_js}, {veto_args_js})
+        .cwd({dir_js})
         .log(() => {{ throw new Error("veto-lite"); }})
         .outputSync();
 }} catch (e) {{

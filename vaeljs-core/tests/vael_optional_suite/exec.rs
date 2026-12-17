@@ -641,7 +641,7 @@ if (st.success !== false) {
 fn path_finder_and_command_log_hooks_v8() {
     let dir = tempfile::tempdir().expect("tempdir");
     #[cfg(windows)]
-    let tool_path = dir.path().join("custom-v8-tool.cmd");
+    let tool_path = dir.path().join("custom-v8-tool.exe");
     #[cfg(not(windows))]
     let tool_path = dir.path().join("custom-v8-tool");
     #[cfg(unix)]
@@ -651,11 +651,7 @@ fn path_finder_and_command_log_hooks_v8() {
         fs::set_permissions(&tool_path, fs::Permissions::from_mode(0o755)).unwrap();
     }
     #[cfg(windows)]
-    {
-        fs::write(&tool_path, "@echo off\r\necho v8-pf:%1\r\n").unwrap();
-    }
-    #[cfg(windows)]
-    let unreg_tool_path = dir.path().join("unreg-v8-tool.cmd");
+    let unreg_tool_path = dir.path().join("unreg-v8-tool.exe");
     #[cfg(not(windows))]
     let unreg_tool_path = dir.path().join("unreg-v8-tool");
     #[cfg(unix)]
@@ -666,14 +662,67 @@ fn path_finder_and_command_log_hooks_v8() {
     }
     #[cfg(windows)]
     {
-        fs::write(&unreg_tool_path, "@echo off\r\nexit /b 0\r\n").unwrap();
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let cmd_exe = system_root.join("System32").join("cmd.exe");
+        fs::copy(&cmd_exe, &tool_path).expect("copy cmd.exe to custom-v8-tool.exe");
+        fs::copy(&cmd_exe, &unreg_tool_path).expect("copy cmd.exe to unreg-v8-tool.exe");
     }
     let veto_marker = dir.path().join("should-not-exist.txt");
 
     let tool_js = serde_json::to_string(&tool_path.to_string_lossy().into_owned()).unwrap();
     let unreg_tool_js =
         serde_json::to_string(&unreg_tool_path.to_string_lossy().into_owned()).unwrap();
-    let veto_js = serde_json::to_string(&veto_marker.to_string_lossy().into_owned()).unwrap();
+    let dir_js = serde_json::to_string(&dir.path().to_string_lossy().into_owned()).unwrap();
+
+    #[cfg(windows)]
+    let (
+        c1_args_js,
+        hi_args_js,
+        sync_args_js,
+        unreg_extra_args_js,
+        veto_cmd_js,
+        veto_args_js,
+    ): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = (
+        r#"["/D", "/C", "echo v8-pf:arg1"]"#.to_string(),
+        r#"["/D", "/C", "echo v8-pf:hi"]"#.to_string(),
+        r#"["/D", "/C", "echo v8-pf:sync-hi"]"#.to_string(),
+        r#", ["/D", "/C", "exit /b 0"]"#.to_string(),
+        tool_js.clone(),
+        r#"["/D", "/C", "echo vetoed>should-not-exist.txt"]"#.to_string(),
+    );
+    #[cfg(not(windows))]
+    let (
+        c1_args_js,
+        hi_args_js,
+        sync_args_js,
+        unreg_extra_args_js,
+        veto_cmd_js,
+        veto_args_js,
+    ): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = (
+        r#"["arg1"]"#.to_string(),
+        r#"["hi"]"#.to_string(),
+        r#"["sync-hi"]"#.to_string(),
+        String::new(),
+        r#""sh""#.to_string(),
+        r#"["-c", "touch should-not-exist.txt"]"#.to_string(),
+    );
 
     run_js(&format!(
         r#"
@@ -751,7 +800,7 @@ const sub1 = addLogger((file, args, event) => {{
         events.push(["g2", file, event.mode]);
     }});
     if (!sub1.active || !sub2.active) throw new Error("expected active subscriptions");
-    const c1 = new Command("v8-alias-tool", ["arg1"], {{
+    const c1 = new Command("v8-alias-tool", {c1_args_js}, {{
         log: (file) => events.push(["opt-log", file]),
     }});
     const instSub1 = c1.addLogger((file) => {{
@@ -771,7 +820,7 @@ const gA = addLogger((file, args, ev) => events.push(`gA:${{ev.mode}}:${{file}}`
 const gB = addLogger((file, args, ev) => events.push(`gB:${{ev.mode}}`));
 try {{
     using _scoped = addLogger((_f, _a, ev) => events.push(`gScoped:${{ev.mode}}`));
-    const c = cmd("v8-alias-tool", ["hi"], {{
+    const c = cmd("v8-alias-tool", {hi_args_js}, {{
         log: (f) => events.push(`logOpt:${{f}}`),
     }});
     const instSub = c.addLogger((f) => events.push(`inst:${{f}}`));
@@ -786,7 +835,7 @@ try {{
     if (e.message !== "force-exit-using") throw e;
 }}
 // Only gA and gB remain; instSub disposed, _scoped exited via throw!
-const syncOut = execSync("v8-alias-tool", ["sync-hi"]);
+const syncOut = execSync("v8-alias-tool", {sync_args_js});
 if (!syncOut.text().includes("v8-pf:sync-hi")) {{
     throw new Error("sync exec of registered tool failed");
 }}
@@ -829,7 +878,7 @@ if (!(nfErr instanceof NotFoundOnPathError)) {{
 if (pathFinder.find("echo") !== undefined) {{
     // only check something we haven't looked up
 }}
-execSync({unreg_tool_js});
+execSync({unreg_tool_js}{unreg_extra_args_js});
 if (pathFinder.find({unreg_tool_js}) !== undefined) {{
     throw new Error("execSync must not auto-register unregistered programs into pathFinder");
 }}
@@ -837,7 +886,8 @@ if (pathFinder.find({unreg_tool_js}) !== undefined) {{
 // 4. Audit handler veto prevents process spawn
 let vetoed = false;
 try {{
-    await cmd("sh", ["-c", `touch ${{{veto_js}}}`])
+    await cmd({veto_cmd_js}, {veto_args_js})
+        .cwd({dir_js})
         .log(() => {{
             throw new Error("audit-veto");
         }})

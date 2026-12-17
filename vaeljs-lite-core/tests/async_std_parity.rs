@@ -173,11 +173,18 @@ fn exec_async_commands_spawn_child_process_lock_file_and_runtime_drop() {
     fs::create_dir_all(&bin_dir).expect("bin dir");
 
     #[cfg(windows)]
-    let helper_bin = bin_dir.join("vael-test-helper.cmd");
+    let helper_bin = bin_dir.join("vael-test-helper.exe");
     #[cfg(not(windows))]
     let helper_bin = bin_dir.join("vael-test-helper");
     #[cfg(windows)]
-    fs::write(&helper_bin, "@echo helper-ok\r\n").expect("write helper");
+    {
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let cmd_exe = system_root.join("System32").join("cmd.exe");
+        fs::copy(&cmd_exe, &helper_bin).expect("copy cmd.exe to vael-test-helper.exe");
+    }
     #[cfg(not(windows))]
     {
         fs::write(&helper_bin, "#!/bin/sh\necho helper-ok\n").expect("write helper");
@@ -227,14 +234,14 @@ fn exec_async_commands_spawn_child_process_lock_file_and_runtime_drop() {
         serde_json::to_string(&["/C", "exit /b 0"]).unwrap(),
         serde_json::to_string(&["/C", "echo hello-text"]).unwrap(),
         serde_json::to_string(&["/C", "echo a& echo b"]).unwrap(),
-        serde_json::to_string(json_helper.to_str().unwrap()).unwrap(),
-        "[]",
-        serde_json::to_string(pipe_helper.to_str().unwrap()).unwrap(),
-        "[]",
+        serde_json::to_string("cmd").unwrap(),
+        serde_json::to_string(&["/D", "/C", ".\\vael-json-helper.cmd"]).unwrap(),
+        serde_json::to_string("cmd").unwrap(),
+        serde_json::to_string(&["/D", "/C", ".\\vael-pipe-helper.cmd"]).unwrap(),
         serde_json::to_string("ping").unwrap(),
         serde_json::to_string(&["-n", "31", "127.0.0.1"]).unwrap(),
         "sleeper.kill();",
-        serde_json::to_string("vael-test-helper.cmd").unwrap(),
+        serde_json::to_string("vael-test-helper.exe").unwrap(),
     );
 
     #[cfg(not(windows))]
@@ -297,7 +304,7 @@ const [out, status, foundOne, foundAll, textOut, linesOut, jsonOut] = await Prom
     whichAll("vael-test-helper", {{ prependPath: {bin_dir_js} }}),
     cmd({shell_js}, {text_args_js}).text(),
     cmd({shell_js}, {lines_args_js}).lines(),
-    cmd({json_cmd_js}, {json_args_js}).json(),
+    cmd({json_cmd_js}, {json_args_js}).cwd({bin_dir_js}).json(),
 ]);
 if (out.text().trim() !== "async-exec" || !out.success) throw new Error("exec() mismatch");
 if (!status.success || status.code !== 0) throw new Error("run() mismatch");
@@ -321,6 +328,7 @@ if (typeof foundShell !== "string" || foundShell.length === 0) throw new Error("
 
 // Spawn ChildProcess with piped stdio and verify read/write/waitWithOutput/kill/[Symbol.asyncDispose].
 const child = spawn({pipe_cmd_js}, {pipe_args_js}, {{
+    cwd: {bin_dir_js},
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
