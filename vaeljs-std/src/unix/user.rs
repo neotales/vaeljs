@@ -537,20 +537,32 @@ mod unix_impl {
 
     #[cfg(target_os = "freebsd")]
     fn read_sysctl_umask() -> Option<u32> {
-        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_UMASK, -1];
-        let mut value: u32 = 0;
-        let mut len = std::mem::size_of::<u32>();
+        // SAFETY: `getpid` is always safe. FreeBSD `sysctl_kern_proc_umask`
+        // (`kern.proc.umask`) expects the target pid in `mib[3]` (`pget(pid, ...)`);
+        // `0` denotes the current process, `-1` is rejected.
+        let mut mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_UMASK,
+            unsafe { libc::getpid() },
+        ];
+        let mut mask: u16 = 0;
+        let mut len = std::mem::size_of::<u16>();
         let rc = unsafe {
             libc::sysctl(
                 mib.as_mut_ptr(),
                 mib.len() as u32,
-                (&mut value as *mut u32).cast(),
+                (&mut mask as *mut u16).cast(),
                 &mut len,
                 std::ptr::null_mut(),
                 0,
             )
         };
-        if rc == 0 { Some(value) } else { None }
+        if rc == 0 && len == std::mem::size_of::<u16>() {
+            Some(u32::from(mask) & 0o777)
+        } else {
+            None
+        }
     }
 
     fn read_proc_umask() -> Option<u32> {

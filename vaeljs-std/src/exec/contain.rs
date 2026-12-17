@@ -786,6 +786,62 @@ mod windows {
         flags: u32,
     }
 
+    // Exact Win32 ABI layouts (`winnt.h`): `SetInformationJobObject` rejects
+    // any length other than `size_of::<JobObjectExtendedLimitInformation>()`
+    // with `ERROR_BAD_LENGTH`. Fields are consumed by the kernel, never read
+    // back in Rust, hence `dead_code` is allowed on the structs.
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const _: () = {
+        assert!(std::mem::size_of::<ThreadEntry32>() == 28);
+        assert!(std::mem::size_of::<IoCounters>() == 48);
+        assert!(std::mem::offset_of!(JobObjectBasicLimitInformation, limit_flags) == 16);
+    };
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<JobObjectBasicLimitInformation>() == 64);
+        assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 144);
+    };
+    #[cfg(target_pointer_width = "32")]
+    const _: () = {
+        assert!(std::mem::size_of::<JobObjectBasicLimitInformation>() == 48);
+        assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 112);
+    };
+
     fn job_setup_error() -> ExecError {
         crate::exec::error::map_io_error("assign child to job object", io::Error::last_os_error())
     }
@@ -816,14 +872,37 @@ mod windows {
             return Err(fail(child, job_setup_error()));
         }
         let handle = JobHandle(job);
-        let mut info = [0u8; 256];
-        info[16..20].copy_from_slice(&JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.to_le_bytes());
+        let info = JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation {
+                per_process_user_time_limit: 0,
+                per_job_user_time_limit: 0,
+                limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                minimum_working_set_size: 0,
+                maximum_working_set_size: 0,
+                active_process_limit: 0,
+                affinity: 0,
+                priority_class: 0,
+                scheduling_class: 0,
+            },
+            io_info: IoCounters {
+                read_operation_count: 0,
+                write_operation_count: 0,
+                other_operation_count: 0,
+                read_transfer_count: 0,
+                write_transfer_count: 0,
+                other_transfer_count: 0,
+            },
+            process_memory_limit: 0,
+            job_memory_limit: 0,
+            peak_process_memory_used: 0,
+            peak_job_memory_used: 0,
+        };
         let configured = unsafe {
             SetInformationJobObject(
                 job,
                 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                info.as_ptr(),
-                info.len() as u32,
+                &info as *const JobObjectExtendedLimitInformation as *const u8,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
             )
         };
         if configured == 0 {
