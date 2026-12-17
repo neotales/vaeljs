@@ -1942,6 +1942,18 @@ fn build_resilience<'js>(
         ),
     )?;
     crate::native::define_own_prop(ctx, &host, "getModule", Value::new_undefined(ctx.clone()))?;
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "isNativePromise",
+        Function::new(ctx.clone(), crate::promise::is_native_promise)?,
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "observePromise",
+        Function::new(ctx.clone(), crate::promise::observe_promise)?,
+    )?;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let origin = std::time::Instant::now();

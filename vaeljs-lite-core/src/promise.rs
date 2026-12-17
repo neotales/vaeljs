@@ -1,11 +1,15 @@
 //! Native QuickJS Promise inspection and observation helpers.
 //!
-//! Both `vael:assert` and `vael:test` must distinguish a genuine native Promise
-//! (by its internal QuickJS class id, not its prototype chain) and observe its
-//! settlement without reading a user-overridden `then` property or invoking
-//! `Symbol.species`.
+//! `vael:assert`, `vael:test`, and `vael:resilience` must distinguish a genuine
+//! native Promise (by its internal QuickJS class id, not its prototype chain)
+//! and observe its settlement without reading a user-overridden `then` property
+//! or invoking `Symbol.species`.
 
-#[cfg(any(feature = "vael-assert", feature = "vael-test"))]
+#[cfg(any(
+    feature = "vael-assert",
+    feature = "vael-test",
+    feature = "vael-resilience"
+))]
 use rquickjs::{Ctx, Exception, Result};
 use rquickjs::{Value, function::Opt, qjs};
 
@@ -26,7 +30,11 @@ pub(super) fn is_native_promise(value: Opt<Value<'_>>) -> bool {
 /// `constructor`, and `Symbol.species` getters. Marks the unused derived
 /// promise as handled before freeing it so callback errors cannot create a
 /// spurious unhandled rejection.
-#[cfg(any(feature = "vael-assert", feature = "vael-test"))]
+#[cfg(any(
+    feature = "vael-assert",
+    feature = "vael-test",
+    feature = "vael-resilience"
+))]
 pub(super) fn observe_promise<'js>(
     ctx: Ctx<'js>,
     promise: Opt<Value<'js>>,

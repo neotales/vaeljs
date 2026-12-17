@@ -26,6 +26,18 @@ function installVaelResilience(host) {
     const strIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
     const strSlice = Function.prototype.call.bind(String.prototype.slice);
     const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
+    const uncurry = Function.prototype.call.bind(Function.prototype.call);
+    const arrayIsArray = Array.isArray;
+    const toBoolean = Boolean;
+    const dateNow = NativeDate.now;
+    const dateUtc = NativeDate.UTC;
+    const dateGetUTCFullYear = NativeDate.prototype.getUTCFullYear;
+    const dateGetUTCMonth = NativeDate.prototype.getUTCMonth;
+    const dateGetUTCDate = NativeDate.prototype.getUTCDate;
+    const dateGetUTCHours = NativeDate.prototype.getUTCHours;
+    const dateGetUTCMinutes = NativeDate.prototype.getUTCMinutes;
+    const dateGetUTCSeconds = NativeDate.prototype.getUTCSeconds;
+    const dateGetUTCMilliseconds = NativeDate.prototype.getUTCMilliseconds;
     const makeWeakSet = WeakSet;
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
@@ -34,6 +46,7 @@ function installVaelResilience(host) {
     const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
     const toNativeString = String;
     const numberIsInteger = Number.isInteger;
+    const numberIsSafeInteger = Number.isSafeInteger;
     const numberIsFinite = Number.isFinite;
     const mathMin = Math.min;
     const mathMax = Math.max;
@@ -110,6 +123,7 @@ function installVaelResilience(host) {
     const TimeoutError = errMod.TimeoutError;
     const isCancelledError = CancelledError.is.bind(CancelledError);
     const isTimeoutError = TimeoutError.is.bind(TimeoutError);
+    const TaggedError = typeof errMod.TaggedError === "function" ? errMod.TaggedError : null;
     const isResult = resMod.isResult;
     const isOk = resMod.isOk;
     const ok = resMod.ok;
@@ -120,10 +134,16 @@ function installVaelResilience(host) {
     const hasTimers = concMod.hasTimers;
 
     const hostNowMs =
-        typeof host.nowMs === "function" ? host.nowMs : () => NativeDate.now();
+        typeof host.nowMs === "function" ? host.nowMs : () => uncurry(dateNow, NativeDate);
+    const hostIsNativePromise =
+        typeof host.isNativePromise === "function" ? host.isNativePromise : null;
+    const hostObservePromise =
+        typeof host.observePromise === "function" ? host.observePromise : null;
 
     const MAX_TIMER_MS = 2147483647;
     const MAX_BREAKER_WINDOW_SIZE = 100000;
+    const MAX_HEDGES = 32;
+    const DEFAULT_RETRY_AFTER_MAX_MS = MAX_TIMER_MS;
 
     const policySpecs = new makeWeakSet();
     const policyPayloads = new makeWeakMap();
@@ -155,33 +175,133 @@ function installVaelResilience(host) {
         return hasOwn(obj, key) ? obj[key] : undefined;
     }
 
+    function createWaiterRing() {
+        return { __proto__: null, head: null, tail: null, count: 0 };
+    }
+    function ringPush(list, waiter) {
+        waiter.prev = list.tail;
+        waiter.next = null;
+        waiter.linked = true;
+        if (list.tail !== null) list.tail.next = waiter;
+        else list.head = waiter;
+        list.tail = waiter;
+        list.count += 1;
+    }
+    function ringPeek(list) {
+        return list.head;
+    }
+    function ringUnlink(list, waiter) {
+        if (!waiter.linked) return false;
+        waiter.linked = false;
+        const prev = waiter.prev;
+        const next = waiter.next;
+        if (prev !== null) prev.next = next;
+        else list.head = next;
+        if (next !== null) next.prev = prev;
+        else list.tail = prev;
+        waiter.prev = null;
+        waiter.next = null;
+        list.count -= 1;
+        return true;
+    }
+    function ringShift(list) {
+        const waiter = list.head;
+        if (waiter === null) return null;
+        ringUnlink(list, waiter);
+        return waiter;
+    }
+    function ringRemove(list, waiter) {
+        return ringUnlink(list, waiter);
+    }
+
     function assertOptionalOptions(options, name) {
         if (options !== undefined && options !== null && typeof options !== "object") {
             throw new NativeTypeError(name + " options must be an object when provided");
         }
     }
 
-    function isPromiseLike(value) {
+    function readThenFunction(value) {
         if (
             value === null ||
             (typeof value !== "object" && typeof value !== "function") ||
             isResult(value)
         ) {
-            return false;
+            return null;
         }
         try {
-            return typeof value.then === "function";
+            const thenFn = value.then;
+            return typeof thenFn === "function" ? thenFn : null;
+        } catch {
+            return null;
+        }
+    }
+
+    function isRealNativePromiseValue(value) {
+        if (hostIsNativePromise === null) return false;
+        try {
+            return hostIsNativePromise(value) === true;
         } catch {
             return false;
         }
     }
 
-    function observeThenable(value) {
+    function asPromiseIfThenable(value) {
+        if (
+            value === null ||
+            (typeof value !== "object" && typeof value !== "function") ||
+            isResult(value)
+        ) {
+            return null;
+        }
+        // Brand check first: never read a user `then` on a genuine native
+        // Promise, even when that property throws or is not callable.
+        if (isRealNativePromiseValue(value)) return value;
+        const thenFn = readThenFunction(value);
+        if (thenFn === null) return null;
+        return new NativePromise((resolve, reject) => {
+            try {
+                uncurry(thenFn, value, resolve, reject);
+            } catch (err) {
+                reject(err);
+            }
+        });
+    }
+
+    function attachPromiseObservation(promise, onFulfilled, onRejected) {
+        if (hostObservePromise !== null) {
+            hostObservePromise(promise, onFulfilled, onRejected);
+            return;
+        }
+        promiseThen(promise, onFulfilled, onRejected);
+    }
+
+    function observePromiseSilently(promise) {
         try {
-            promiseThen(promiseResolve(value), noop, noop);
+            attachPromiseObservation(promise, noop, noop);
         } catch {
             // Ignore observation errors on pathological thenables.
         }
+    }
+
+    function retainOperationPromise(promise, retainers) {
+        let retained = false;
+        if (retainers === undefined) return false;
+        for (let i = 0; i < retainers.length; i++) {
+            const retainer = retainers[i];
+            if (retainer.released) continue;
+            retainer.pending += 1;
+            const settle = () => {
+                retainer.pending -= 1;
+                retainer.maybeRelease();
+            };
+            try {
+                attachPromiseObservation(promise, settle, settle);
+                retained = true;
+            } catch {
+                settle();
+            }
+        }
+        return retained;
     }
 
     function validateAbortSignal(signal) {
@@ -218,11 +338,28 @@ function installVaelResilience(host) {
         return clock;
     }
 
+    function readClockMs(clock, callerName) {
+        const now = clock.nowMs();
+        if (typeof now !== "number" || !numberIsFinite(now)) {
+            throw new ResilienceError(
+                "VAEL_RESILIENCE_INVALID_POLICY",
+                callerName + " clock.nowMs() must return a finite number",
+            );
+        }
+        return now;
+    }
+
     /**
      * Error raised by `vael:resilience` for invalid policy configuration or
      * rejected execution outcomes (`breaker_open`, `bulkhead_full`, etc.).
      */
-    class ResilienceError extends NativeError {
+    const ResilienceErrorBase =
+        TaggedError !== null
+            ? TaggedError("ResilienceError", {
+                  code: "VAEL_RESILIENCE_INVALID_POLICY",
+              })
+            : NativeError;
+    class ResilienceError extends ResilienceErrorBase {
         constructor(code, message, options) {
             if (typeof code !== "string" || code.length === 0) {
                 throw new NativeTypeError("ResilienceError code must be a non-empty string");
@@ -230,20 +367,24 @@ function installVaelResilience(host) {
             assertOptionalOptions(options, "ResilienceError");
             const msg = message === undefined ? code : toNativeString(message);
             const hasCause = options != null && hasOwn(options, "cause");
-            super(msg, hasCause ? { __proto__: null, cause: options.cause } : undefined);
-
-            defineOwnData(this, "name", "ResilienceError", false, false);
-            defineOwnData(this, "code", code, true, false, false);
-
             const reason = options != null ? readOwn(options, "reason") : undefined;
-            if (reason !== undefined) {
-                defineOwnData(this, "reason", reason, true, false);
+            if (TaggedError !== null) {
+                const props = { __proto__: null, message: msg, code };
+                if (hasCause) props.cause = options.cause;
+                if (reason !== undefined) props.reason = reason;
+                super(props);
+            } else {
+                super(msg, hasCause ? { __proto__: null, cause: options.cause } : undefined);
+                defineOwnData(this, "name", "ResilienceError", false, false, false);
+                defineOwnData(this, "code", code, true, false, false);
+                if (reason !== undefined) {
+                    defineOwnData(this, "reason", reason, true, false, false);
+                }
+                if (typeof captureStackTrace === "function" && new.target !== undefined) {
+                    captureStackTrace(this, new.target);
+                }
+                setPrototypeOf(this, new.target.prototype);
             }
-
-            if (typeof captureStackTrace === "function" && new.target !== undefined) {
-                captureStackTrace(this, new.target);
-            }
-            setPrototypeOf(this, new.target.prototype);
             weakSetAdd(resilienceErrors, this);
         }
     }
@@ -325,6 +466,16 @@ function installVaelResilience(host) {
         }
     }
 
+    function assertTimerRange(value, label) {
+        assertNonNegativeFinite(value, label);
+        if (value > MAX_TIMER_MS) {
+            throw new ResilienceError(
+                "VAEL_RESILIENCE_INVALID_POLICY",
+                label + " must be <= " + MAX_TIMER_MS,
+            );
+        }
+    }
+
     function validateDelayConfig(delay) {
         if (delay === null || typeof delay !== "object") {
             throw new ResilienceError(
@@ -334,20 +485,20 @@ function installVaelResilience(host) {
         }
         const kind = readOwn(delay, "kind");
         if (kind === "fixed") {
-            assertNonNegativeFinite(readOwn(delay, "ms"), "Delay.fixed ms");
+            assertTimerRange(readOwn(delay, "ms"), "Delay.fixed ms");
             return;
         }
         if (kind === "exponential") {
-            assertNonNegativeFinite(readOwn(delay, "baseMs"), "Delay.exponential baseMs");
-            assertNonNegativeFinite(readOwn(delay, "maxMs"), "Delay.exponential maxMs");
+            assertTimerRange(readOwn(delay, "baseMs"), "Delay.exponential baseMs");
+            assertTimerRange(readOwn(delay, "maxMs"), "Delay.exponential maxMs");
             return;
         }
         if (kind === "jittered_exponential") {
-            assertNonNegativeFinite(
+            assertTimerRange(
                 readOwn(delay, "baseMs"),
                 "Delay.jitteredExponential baseMs",
             );
-            assertNonNegativeFinite(
+            assertTimerRange(
                 readOwn(delay, "maxMs"),
                 "Delay.jitteredExponential maxMs",
             );
@@ -400,10 +551,32 @@ function installVaelResilience(host) {
         return mathMin(drawn, delay.maxMs);
     }
 
+    function effectiveRetryDelay(config, baseDelay, error, attempt) {
+        let delay = baseDelay;
+        if (config.retryAfterMs !== undefined) {
+            let hint;
+            try {
+                hint = config.retryAfterMs(error, attempt);
+            } catch {
+                hint = null;
+            }
+            if (typeof hint === "number" && numberIsFinite(hint) && hint > delay) {
+                delay = hint;
+            }
+        }
+        const max =
+            config.maxRetryAfterMs !== undefined
+                ? config.maxRetryAfterMs
+                : MAX_TIMER_MS;
+        if (delay > max) delay = max;
+        if (!numberIsFinite(delay) || delay < 0) delay = 0;
+        return delay;
+    }
+
     /** Retry backoff delay builders matching `neotales-retry`. */
     const Delay = freeze({
         fixed(ms) {
-            assertNonNegativeFinite(ms, "Delay.fixed ms");
+            assertTimerRange(ms, "Delay.fixed ms");
             return freeze({ kind: "fixed", ms });
         },
         exponential(options) {
@@ -415,8 +588,8 @@ function installVaelResilience(host) {
             }
             const baseMs = readOwn(options, "baseMs");
             const maxMs = readOwn(options, "maxMs");
-            assertNonNegativeFinite(baseMs, "Delay.exponential baseMs");
-            assertNonNegativeFinite(maxMs, "Delay.exponential maxMs");
+            assertTimerRange(baseMs, "Delay.exponential baseMs");
+            assertTimerRange(maxMs, "Delay.exponential maxMs");
             return freeze({ kind: "exponential", baseMs, maxMs });
         },
         jitteredExponential(options) {
@@ -429,8 +602,8 @@ function installVaelResilience(host) {
             const baseMs = readOwn(options, "baseMs");
             const maxMs = readOwn(options, "maxMs");
             const random = readOwn(options, "random");
-            assertNonNegativeFinite(baseMs, "Delay.jitteredExponential baseMs");
-            assertNonNegativeFinite(maxMs, "Delay.jitteredExponential maxMs");
+            assertTimerRange(baseMs, "Delay.jitteredExponential baseMs");
+            assertTimerRange(maxMs, "Delay.jitteredExponential maxMs");
             if (random !== undefined && typeof random !== "function") {
                 throw new ResilienceError(
                     "VAEL_RESILIENCE_INVALID_POLICY",
@@ -489,7 +662,14 @@ function installVaelResilience(host) {
         }
     }
 
-    function isHandledOutcome(classify, outcome) {
+    function callClassifier(classify, item, ctx) {
+        return classify(item, {
+            __proto__: null,
+            probe: ctx !== undefined && ctx !== null && ctx.probe === true,
+        });
+    }
+
+    function isHandledOutcome(classify, outcome, ctx) {
         if (outcome.kind === "success" || outcome.kind === "cancelled") {
             return false;
         }
@@ -497,17 +677,35 @@ function installVaelResilience(host) {
             return outcome.class === "handled";
         }
         if (outcome.kind === "timed_out") {
-            return classify({ kind: "timeout", timeoutMs: outcome.timeoutMs }) === "handled";
+            return (
+                callClassifier(
+                    classify,
+                    { kind: "timeout", timeoutMs: outcome.timeoutMs },
+                    ctx,
+                ) === "handled"
+            );
         }
-        return classify({ kind: "rejected", reason: outcome.reason }) === "handled";
+        return (
+            callClassifier(
+                classify,
+                { kind: "rejected", reason: outcome.reason },
+                ctx,
+            ) === "handled"
+        );
     }
 
-    function stopsHedge(classify, outcome) {
+    function stopsHedge(classify, outcome, ctx) {
         if (outcome.kind === "failure") {
             return outcome.class !== "handled";
         }
         if (outcome.kind === "timed_out") {
-            return classify({ kind: "timeout", timeoutMs: outcome.timeoutMs }) !== "handled";
+            return (
+                callClassifier(
+                    classify,
+                    { kind: "timeout", timeoutMs: outcome.timeoutMs },
+                    ctx,
+                ) !== "handled"
+            );
         }
         // Sibling-policy rejections and cancellations are not wins: keep
         // running healthy branches and fall back to lastNonWinOutcome only
@@ -575,10 +773,17 @@ function installVaelResilience(host) {
         #minimumCalls;
         #windowSize;
         #breakForMs;
+        #breakDelay;
+        #maxBreakForMs;
+        #currentBreakMs;
+        #previousBreakMs;
+        #pipeline;
         #clock;
         #consecutive;
         #openedAt;
         #probe;
+        #probeSeq;
+        #activeProbeId;
         #isolated;
         #window;
         #windowPos;
@@ -602,12 +807,84 @@ function installVaelResilience(host) {
                 );
             }
 
-            const breakForMs = readOwn(options, "breakForMs");
-            assertNonNegativeFinite(breakForMs, "CircuitBreaker breakForMs");
+            const rawBreakForMs = readOwn(options, "breakForMs");
+            let breakForMs;
+            let breakDelay = null;
+            if (
+                rawBreakForMs !== null &&
+                typeof rawBreakForMs === "object"
+            ) {
+                const kind = readOwn(rawBreakForMs, "kind");
+                if (kind === "fixed") {
+                    const ms = readOwn(rawBreakForMs, "ms");
+                    assertTimerRange(ms, "Delay.fixed ms");
+                    breakDelay = freeze({ __proto__: null, kind: "fixed", ms });
+                } else if (kind === "exponential") {
+                    const baseMs = readOwn(rawBreakForMs, "baseMs");
+                    const maxMs = readOwn(rawBreakForMs, "maxMs");
+                    assertTimerRange(baseMs, "Delay.exponential baseMs");
+                    assertTimerRange(maxMs, "Delay.exponential maxMs");
+                    breakDelay = freeze({
+                        __proto__: null,
+                        kind: "exponential",
+                        baseMs,
+                        maxMs,
+                    });
+                } else if (kind === "jittered_exponential") {
+                    const baseMs = readOwn(rawBreakForMs, "baseMs");
+                    const maxMs = readOwn(rawBreakForMs, "maxMs");
+                    const rand = readOwn(rawBreakForMs, "random");
+                    assertTimerRange(
+                        baseMs,
+                        "Delay.jitteredExponential baseMs",
+                    );
+                    assertTimerRange(
+                        maxMs,
+                        "Delay.jitteredExponential maxMs",
+                    );
+                    if (rand !== undefined && typeof rand !== "function") {
+                        throw new ResilienceError(
+                            "VAEL_RESILIENCE_INVALID_POLICY",
+                            "Delay.jitteredExponential random must be a function",
+                        );
+                    }
+                    const cfg = {
+                        __proto__: null,
+                        kind: "jittered_exponential",
+                        baseMs,
+                        maxMs,
+                    };
+                    if (rand !== undefined) cfg.random = rand;
+                    breakDelay = freeze(cfg);
+                } else {
+                    throw new ResilienceError(
+                        "VAEL_RESILIENCE_INVALID_POLICY",
+                        "Unknown Delay kind: " + toNativeString(kind),
+                    );
+                }
+                breakForMs = computeNextDelay(breakDelay, undefined);
+            } else {
+                assertTimerRange(rawBreakForMs, "CircuitBreaker breakForMs");
+                breakForMs = rawBreakForMs;
+            }
+            const rawMaxBreak = readOwn(options, "maxBreakForMs");
+            let maxBreakForMs;
+            if (rawMaxBreak !== undefined) {
+                assertTimerRange(rawMaxBreak, "CircuitBreaker maxBreakForMs");
+                maxBreakForMs = rawMaxBreak;
+            }
             const clock = validateClock(readOwn(options, "clock"), "CircuitBreaker");
 
             this.#mode = mode;
             this.#breakForMs = breakForMs;
+            this.#breakDelay = breakDelay;
+            this.#maxBreakForMs = maxBreakForMs;
+            this.#currentBreakMs =
+                maxBreakForMs !== undefined
+                    ? mathMin(breakForMs, maxBreakForMs)
+                    : breakForMs;
+            this.#previousBreakMs = undefined;
+            this.#pipeline = null;
             this.#clock = clock;
 
             if (mode === "consecutive") {
@@ -662,6 +939,8 @@ function installVaelResilience(host) {
             this.#consecutive = 0;
             this.#openedAt = null;
             this.#probe = false;
+            this.#probeSeq = 0;
+            this.#activeProbeId = 0;
             this.#isolated = false;
             this.#windowPos = 0;
             this.#windowCount = 0;
@@ -673,7 +952,13 @@ function installVaelResilience(host) {
                 admit: () => this.#admit(),
                 settle: (ticket, outcome, counts) => this.#settle(ticket, outcome, counts),
                 releaseUnsettled: (ticket) => {
-                    if (!ticket.settled && ticket.probe && ticket.epoch === this.#epoch) {
+                    if (
+                        !ticket.settled &&
+                        ticket.probe &&
+                        ticket.epoch === this.#epoch &&
+                        this.#activeProbeId === ticket.probeId
+                    ) {
+                        this.#activeProbeId = 0;
                         this.#probe = false;
                     }
                 },
@@ -690,17 +975,67 @@ function installVaelResilience(host) {
             this.#consecutive = 0;
             this.#openedAt = null;
             this.#probe = false;
+            this.#activeProbeId = 0;
             this.#isolated = false;
+            this.#previousBreakMs = undefined;
+            this.#currentBreakMs =
+                this.#maxBreakForMs !== undefined
+                    ? mathMin(this.#breakForMs, this.#maxBreakForMs)
+                    : this.#breakForMs;
             this.#clearWindow();
         }
 
+        #computeBreakDuration() {
+            if (this.#breakDelay === null) {
+                return {
+                    __proto__: null,
+                    changedPrevious: false,
+                    previous: this.#previousBreakMs,
+                    current:
+                        this.#maxBreakForMs !== undefined
+                            ? mathMin(this.#breakForMs, this.#maxBreakForMs)
+                            : this.#breakForMs,
+                };
+            }
+            const next = computeNextDelay(
+                this.#breakDelay,
+                this.#previousBreakMs,
+            );
+            const bounded =
+                this.#maxBreakForMs !== undefined
+                    ? mathMin(next, this.#maxBreakForMs)
+                    : next;
+            return {
+                __proto__: null,
+                changedPrevious: true,
+                previous: next,
+                current: mathMin(bounded, MAX_TIMER_MS),
+            };
+        }
+
+        #armBreakDuration() {
+            const armed = this.#computeBreakDuration();
+            if (armed.changedPrevious) this.#previousBreakMs = armed.previous;
+            this.#currentBreakMs = armed.current;
+        }
+
         isolate() {
+            const expectedEpoch = this.#epoch;
+            const expectedPhase = this.#phase;
+            const openedAt = readClockMs(this.#clock, "CircuitBreaker");
+            const armed = this.#computeBreakDuration();
+            if (this.#epoch !== expectedEpoch || this.#phase !== expectedPhase) {
+                return;
+            }
             this.#epoch += 1;
             this.#isolated = true;
             this.#phase = "open";
             this.#probe = false;
+            this.#activeProbeId = 0;
             this.#consecutive = 0;
-            this.#openedAt = this.#clock.nowMs();
+            this.#openedAt = openedAt;
+            if (armed.changedPrevious) this.#previousBreakMs = armed.previous;
+            this.#currentBreakMs = armed.current;
             this.#clearWindow();
         }
 
@@ -725,6 +1060,50 @@ function installVaelResilience(host) {
             this.#windowPos = (this.#windowPos + 1) % this.#windowSize;
         }
 
+        #stageWindow(failed) {
+            if (this.#window === null) return null;
+            const val = failed ? 1 : 0;
+            let count = this.#windowCount;
+            let failures = this.#windowFailures;
+            if (count < this.#windowSize) {
+                count += 1;
+                failures += val;
+            } else {
+                const evicted = this.#window[this.#windowPos];
+                failures = failures - evicted + val;
+            }
+            return {
+                __proto__: null,
+                index: this.#windowPos,
+                value: val,
+                pos: (this.#windowPos + 1) % this.#windowSize,
+                count,
+                failures,
+            };
+        }
+
+        #commitWindow(stage) {
+            if (stage === null) return;
+            this.#window[stage.index] = stage.value;
+            this.#windowPos = stage.pos;
+            this.#windowCount = stage.count;
+            this.#windowFailures = stage.failures;
+        }
+
+        #beginProbe() {
+            this.#probeSeq += 1;
+            this.#activeProbeId = this.#probeSeq;
+            this.#probe = true;
+            return this.#activeProbeId;
+        }
+
+        #releaseProbe(ticket) {
+            if (ticket.probe && this.#activeProbeId === ticket.probeId) {
+                this.#activeProbeId = 0;
+                this.#probe = false;
+            }
+        }
+
         #admit() {
             const epoch = this.#epoch;
             if (this.#isolated) {
@@ -734,31 +1113,93 @@ function installVaelResilience(host) {
                 return { kind: "allowed", probe: false, settled: false, epoch };
             }
             if (this.#phase === "open") {
-                const nowMs = this.#clock.nowMs();
+                const expectedEpoch = this.#epoch;
+                const expectedPhase = this.#phase;
+                const nowMs = readClockMs(this.#clock, "CircuitBreaker");
+                if (this.#epoch !== expectedEpoch || this.#phase !== expectedPhase) {
+                    return { kind: "rejected", probe: false, settled: true, epoch: this.#epoch };
+                }
                 const elapsed =
                     this.#openedAt !== null ? mathMax(0, nowMs - this.#openedAt) : 0;
-                if (elapsed >= this.#breakForMs && !this.#probe) {
+                if (elapsed >= this.#currentBreakMs && this.#activeProbeId === 0) {
                     this.#phase = "half_open";
-                    this.#probe = true;
-                    return { kind: "probe", probe: true, settled: false, epoch };
+                    const probeId = this.#beginProbe();
+                    return { kind: "probe", probe: true, probeId, settled: false, epoch };
                 }
                 return { kind: "rejected", probe: false, settled: true, epoch };
             }
             // half_open
-            if (this.#probe) {
+            if (this.#activeProbeId !== 0) {
                 return { kind: "rejected", probe: false, settled: true, epoch };
             }
-            this.#probe = true;
-            return { kind: "probe", probe: true, settled: false, epoch };
+            const probeId = this.#beginProbe();
+            return { kind: "probe", probe: true, probeId, settled: false, epoch };
         }
 
         #settle(ticket, outcome, countsAsHandled) {
             ticket.settled = true;
             if (ticket.epoch !== this.#epoch) {
+                this.#releaseProbe(ticket);
                 return;
             }
             if (ticket.probe) {
-                this.#probe = false;
+                if (outcome.kind === "cancelled") {
+                    this.#releaseProbe(ticket);
+                    return;
+                }
+                if (outcome.kind === "success") {
+                    const expectedEpoch = this.#epoch;
+                    const expectedPhase = this.#phase;
+                    try {
+                        if (
+                            this.#activeProbeId !== ticket.probeId ||
+                            this.#epoch !== expectedEpoch ||
+                            this.#phase !== expectedPhase ||
+                            expectedPhase !== "half_open"
+                        ) {
+                            return;
+                        }
+                        this.#clearWindow();
+                        this.#consecutive = 0;
+                        this.#phase = "closed";
+                        this.#openedAt = null;
+                        this.#previousBreakMs = undefined;
+                        this.#currentBreakMs =
+                            this.#maxBreakForMs !== undefined
+                                ? mathMin(this.#breakForMs, this.#maxBreakForMs)
+                                : this.#breakForMs;
+                        return "breaker_closed";
+                    } finally {
+                        this.#releaseProbe(ticket);
+                    }
+                }
+                if (!countsAsHandled) {
+                    this.#releaseProbe(ticket);
+                    return;
+                }
+                try {
+                    if (this.#isolated) return;
+                    const expectedEpoch = this.#epoch;
+                    const expectedPhase = this.#phase;
+                    const openedAt = readClockMs(this.#clock, "CircuitBreaker");
+                    const armed = this.#computeBreakDuration();
+                    if (
+                        this.#activeProbeId !== ticket.probeId ||
+                        this.#epoch !== expectedEpoch ||
+                        this.#phase !== expectedPhase
+                    ) {
+                        return;
+                    }
+                    this.#phase = "open";
+                    this.#openedAt = openedAt;
+                    if (armed.changedPrevious) this.#previousBreakMs = armed.previous;
+                    this.#currentBreakMs = armed.current;
+                    this.#consecutive = 0;
+                    this.#clearWindow();
+                    return "breaker_open";
+                } finally {
+                    this.#releaseProbe(ticket);
+                }
             }
             if (this.#isolated) {
                 return;
@@ -767,13 +1208,6 @@ function installVaelResilience(host) {
                 return;
             }
             if (outcome.kind === "success") {
-                if (ticket.probe) {
-                    this.#clearWindow();
-                    this.#consecutive = 0;
-                    this.#phase = "closed";
-                    this.#openedAt = null;
-                    return "breaker_closed";
-                }
                 if (this.#phase !== "closed") {
                     return;
                 }
@@ -786,44 +1220,69 @@ function installVaelResilience(host) {
             if (!countsAsHandled) {
                 return;
             }
-            if (ticket.probe) {
-                this.#phase = "open";
-                this.#openedAt = this.#clock.nowMs();
-                this.#consecutive = 0;
-                this.#clearWindow();
-                return "breaker_open";
-            }
             if (this.#phase !== "closed") {
                 return;
             }
             if (this.#mode === "consecutive") {
-                this.#consecutive += 1;
-                if (this.#consecutive >= this.#threshold) {
+                const nextConsecutive = this.#consecutive + 1;
+                if (nextConsecutive >= this.#threshold) {
+                    const expectedEpoch = this.#epoch;
+                    const expectedPhase = this.#phase;
+                    const openedAt = readClockMs(this.#clock, "CircuitBreaker");
+                    const armed = this.#computeBreakDuration();
+                    if (this.#epoch !== expectedEpoch || this.#phase !== expectedPhase) {
+                        return;
+                    }
                     this.#phase = "open";
-                    this.#openedAt = this.#clock.nowMs();
+                    this.#openedAt = openedAt;
+                    if (armed.changedPrevious) {
+                        this.#previousBreakMs = armed.previous;
+                    }
+                    this.#currentBreakMs = armed.current;
                     this.#consecutive = 0;
                     return "breaker_open";
                 }
+                this.#consecutive = nextConsecutive;
             } else {
-                this.#recordWindow(true);
+                const staged = this.#stageWindow(true);
                 if (
-                    this.#windowCount >= this.#minimumCalls &&
-                    this.#windowFailures / this.#windowCount >= this.#failureRateThreshold
+                    staged.count >= this.#minimumCalls &&
+                    staged.failures / staged.count >= this.#failureRateThreshold
                 ) {
+                    const expectedEpoch = this.#epoch;
+                    const expectedPhase = this.#phase;
+                    const openedAt = readClockMs(this.#clock, "CircuitBreaker");
+                    const armed = this.#computeBreakDuration();
+                    if (this.#epoch !== expectedEpoch || this.#phase !== expectedPhase) {
+                        return;
+                    }
+                    this.#commitWindow(staged);
                     this.#phase = "open";
-                    this.#openedAt = this.#clock.nowMs();
+                    this.#openedAt = openedAt;
+                    if (armed.changedPrevious) {
+                        this.#previousBreakMs = armed.previous;
+                    }
+                    this.#currentBreakMs = armed.current;
                     this.#clearWindow();
                     return "breaker_open";
                 }
+                this.#commitWindow(staged);
             }
         }
 
+        #getPipeline() {
+            if (this.#pipeline === null) {
+                this.#pipeline = new Pipeline([Policy.breaker(this)]);
+            }
+            return this.#pipeline;
+        }
+
         execute(operation, options) {
-            return new Pipeline([Policy.breaker(this)]).execute(operation, options);
+            return this.#getPipeline().execute(operation, options);
         }
 
         executeSync(operation, options) {
-            return new Pipeline([Policy.breaker(this)]).executeSync(operation, options);
+            return this.#getPipeline().executeSync(operation, options);
         }
     }
     freeze(CircuitBreaker.prototype);
@@ -868,13 +1327,51 @@ function installVaelResilience(host) {
     freeze(Permit.prototype);
 
     function subscribeAbortOnce(signal, onAbort) {
-        const handler = () => onAbort();
-        signal.addEventListener("abort", handler, { __proto__: null, once: true });
-        return () => {
-            if (typeof signal.removeEventListener === "function") {
-                signal.removeEventListener("abort", handler);
+        if (signal === undefined) return noop;
+        let registered = false;
+        let closed = false;
+        const detach = () => {
+            try {
+                const rm = signal.removeEventListener;
+                if (typeof rm === "function") {
+                    uncurry(rm, signal, "abort", handler);
+                }
+            } catch {
+                // Isolate listener removal errors from primary outcomes.
             }
         };
+        const remove = () => {
+            if (!registered) return;
+            registered = false;
+            detach();
+        };
+        const unsubscribe = () => {
+            if (closed) return;
+            closed = true;
+            remove();
+        };
+        const handler = () => {
+            if (closed) return;
+            closed = true;
+            onAbort();
+            remove();
+        };
+        try {
+            signal.addEventListener("abort", handler, {
+                __proto__: null,
+                once: true,
+            });
+            registered = true;
+        } catch (err) {
+            closed = true;
+            detach();
+            throw err;
+        }
+        if (closed) {
+            remove();
+            return noop;
+        }
+        return unsubscribe;
     }
 
     /**
@@ -886,6 +1383,7 @@ function installVaelResilience(host) {
         #maxQueue;
         #inFlight;
         #waiters;
+        #pipeline;
 
         constructor(options) {
             if (options === null || typeof options !== "object") {
@@ -921,7 +1419,8 @@ function installVaelResilience(host) {
             this.#maxInFlight = maxInFlight;
             this.#maxQueue = maxQueue;
             this.#inFlight = 0;
-            this.#waiters = [];
+            this.#waiters = createWaiterRing();
+            this.#pipeline = null;
             weakSetAdd(bulkheads, this);
         }
 
@@ -937,17 +1436,28 @@ function installVaelResilience(host) {
             return this.#inFlight;
         }
 
+        get available() {
+            return this.#maxInFlight - this.#inFlight;
+        }
+
         get queued() {
-            return this.#waiters.length;
+            return this.#waiters.count;
         }
 
         #releaseSlot() {
-            if (this.#waiters.length > 0) {
-                const waiter = this.#waiters[0];
-                arraySplice(this.#waiters, 0, 1);
-                waiter.unsub();
-                waiter.resolve(new Permit(() => this.#releaseSlot()));
-                return;
+            if (this.#waiters.count > 0) {
+                const waiter = ringPeek(this.#waiters);
+                if (waiter !== null) {
+                    ringShift(this.#waiters);
+                    waiter.done = true;
+                    try {
+                        waiter.unsub();
+                    } catch {
+                        // Ignore abort listener removal errors.
+                    }
+                    waiter.resolve(new Permit(() => this.#releaseSlot()));
+                    return;
+                }
             }
             if (this.#inFlight > 0) {
                 this.#inFlight -= 1;
@@ -955,7 +1465,7 @@ function installVaelResilience(host) {
         }
 
         tryAcquire() {
-            if (this.#inFlight < this.#maxInFlight) {
+            if (this.#waiters.count === 0 && this.#inFlight < this.#maxInFlight) {
                 this.#inFlight += 1;
                 return new Permit(() => this.#releaseSlot());
             }
@@ -977,11 +1487,11 @@ function installVaelResilience(host) {
             if (signal !== undefined && signal.aborted) {
                 return promiseReject(toCancelError(signal.reason));
             }
-            if (this.#inFlight < this.#maxInFlight) {
+            if (this.#waiters.count === 0 && this.#inFlight < this.#maxInFlight) {
                 this.#inFlight += 1;
                 return promiseResolve(new Permit(() => this.#releaseSlot()));
             }
-            if (this.#waiters.length >= this.#maxQueue) {
+            if (this.#waiters.count >= this.#maxQueue) {
                 return promiseReject(
                     new ResilienceError(
                         "VAEL_RESILIENCE_REJECTED",
@@ -992,29 +1502,65 @@ function installVaelResilience(host) {
             }
 
             return new NativePromise((resolve, reject) => {
-                const waiter = { resolve, reject, unsub: noop };
-                arrayPush(this.#waiters, waiter);
+                const waiter = {
+                    resolve,
+                    reject,
+                    unsub: noop,
+                    prev: null,
+                    next: null,
+                    linked: false,
+                    done: false,
+                };
+                ringPush(this.#waiters, waiter);
+                const failWaiter = (err) => {
+                    if (waiter.done) return;
+                    waiter.done = true;
+                    ringRemove(this.#waiters, waiter);
+                    try {
+                        waiter.unsub();
+                    } catch {
+                        // Ignore removal errors.
+                    }
+                    waiter.unsub = noop;
+                    reject(err);
+                };
                 if (signal !== undefined) {
-                    waiter.unsub = subscribeAbortOnce(signal, () => {
-                        for (let i = 0; i < this.#waiters.length; i++) {
-                            if (this.#waiters[i] === waiter) {
-                                arraySplice(this.#waiters, i, 1);
-                                break;
-                            }
-                        }
-                        waiter.unsub = noop;
-                        reject(toCancelError(signal.reason));
-                    });
+                    try {
+                        waiter.unsub = subscribeAbortOnce(signal, () => {
+                            failWaiter(toCancelError(signal.reason));
+                        });
+                    } catch (err) {
+                        failWaiter(err);
+                    }
                 }
             });
         }
 
+        async withPermit(fn, options) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Bulkhead.withPermit expected a function");
+            }
+            const permit = await this.acquire(options);
+            try {
+                return await fn();
+            } finally {
+                permit.release();
+            }
+        }
+
+        #getPipeline() {
+            if (this.#pipeline === null) {
+                this.#pipeline = new Pipeline([Policy.bulkhead(this)]);
+            }
+            return this.#pipeline;
+        }
+
         execute(operation, options) {
-            return new Pipeline([Policy.bulkhead(this)]).execute(operation, options);
+            return this.#getPipeline().execute(operation, options);
         }
 
         executeSync(operation, options) {
-            return new Pipeline([Policy.bulkhead(this)]).executeSync(operation, options);
+            return this.#getPipeline().executeSync(operation, options);
         }
     }
     freeze(Bulkhead.prototype);
@@ -1055,26 +1601,37 @@ function installVaelResilience(host) {
                 const capacity = readOwn(options, "capacity");
                 const refill = readOwn(options, "refill");
                 const intervalMs = readOwn(options, "intervalMs");
-                if (typeof capacity !== "number" || !numberIsInteger(capacity) || capacity < 1) {
+                if (
+                    typeof capacity !== "number" ||
+                    !numberIsSafeInteger(capacity) ||
+                    capacity < 1
+                ) {
                     throw new ResilienceError(
                         "VAEL_RESILIENCE_INVALID_POLICY",
-                        "RateLimiter capacity must be an integer >= 1",
+                        "RateLimiter capacity must be a safe integer >= 1",
                     );
                 }
-                if (typeof refill !== "number" || !numberIsInteger(refill) || refill < 0) {
+                if (
+                    typeof refill !== "number" ||
+                    !numberIsSafeInteger(refill) ||
+                    refill < 0
+                ) {
                     throw new ResilienceError(
                         "VAEL_RESILIENCE_INVALID_POLICY",
-                        "RateLimiter refill must be an integer >= 0",
+                        "RateLimiter refill must be a safe integer >= 0",
                     );
                 }
                 if (
                     typeof intervalMs !== "number" ||
                     !numberIsFinite(intervalMs) ||
-                    intervalMs <= 0
+                    intervalMs <= 0 ||
+                    intervalMs > MAX_TIMER_MS ||
+                    !numberIsFinite(MAX_TIMER_MS / intervalMs)
                 ) {
                     throw new ResilienceError(
                         "VAEL_RESILIENCE_INVALID_POLICY",
-                        "RateLimiter intervalMs must be a finite number > 0",
+                        "RateLimiter intervalMs must be a finite number between 0 and " +
+                            MAX_TIMER_MS,
                     );
                 }
                 this.#algorithm = "token_bucket";
@@ -1084,26 +1641,34 @@ function installVaelResilience(host) {
                 this.#limit = capacity;
                 this.#windowMs = 0;
                 this.#tokens = capacity;
-                this.#updatedMs = clock.nowMs();
+                const initialNow = readClockMs(clock, "RateLimiter");
+                this.#updatedMs = initialNow;
                 this.#count = 0;
                 this.#windowStartMs = 0;
             } else if (algorithm === "fixed_window") {
                 const limit = readOwn(options, "limit");
                 const windowMs = readOwn(options, "windowMs");
-                if (typeof limit !== "number" || !numberIsInteger(limit) || limit < 1) {
+                if (
+                    typeof limit !== "number" ||
+                    !numberIsSafeInteger(limit) ||
+                    limit < 1
+                ) {
                     throw new ResilienceError(
                         "VAEL_RESILIENCE_INVALID_POLICY",
-                        "RateLimiter limit must be an integer >= 1",
+                        "RateLimiter limit must be a safe integer >= 1",
                     );
                 }
                 if (
                     typeof windowMs !== "number" ||
                     !numberIsFinite(windowMs) ||
-                    windowMs <= 0
+                    windowMs <= 0 ||
+                    windowMs > MAX_TIMER_MS ||
+                    !numberIsFinite(MAX_TIMER_MS / windowMs)
                 ) {
                     throw new ResilienceError(
                         "VAEL_RESILIENCE_INVALID_POLICY",
-                        "RateLimiter windowMs must be a finite number > 0",
+                        "RateLimiter windowMs must be a finite number between 0 and " +
+                            MAX_TIMER_MS,
                     );
                 }
                 this.#algorithm = "fixed_window";
@@ -1115,7 +1680,8 @@ function installVaelResilience(host) {
                 this.#tokens = 0;
                 this.#updatedMs = 0;
                 this.#count = 0;
-                this.#windowStartMs = clock.nowMs();
+                const initialWindow = readClockMs(clock, "RateLimiter");
+                this.#windowStartMs = initialWindow;
             } else {
                 throw new ResilienceError(
                     "VAEL_RESILIENCE_INVALID_POLICY",
@@ -1162,10 +1728,16 @@ function installVaelResilience(host) {
             const c = cost === undefined ? 1 : cost;
             const maxCost =
                 this.#algorithm === "token_bucket" ? this.#capacity : this.#limit;
-            if (typeof c !== "number" || !numberIsInteger(c) || c < 1 || c > maxCost) {
+            if (
+                typeof c !== "number" ||
+                !numberIsSafeInteger(c) ||
+                c < 1 ||
+                c > maxCost
+            ) {
                 throw new ResilienceError(
                     "VAEL_RESILIENCE_INVALID_POLICY",
-                    "RateLimiter cost must be an integer between 1 and " + maxCost,
+                    "RateLimiter cost must be a safe integer between 1 and " +
+                        maxCost,
                 );
             }
             return c;
@@ -1173,12 +1745,45 @@ function installVaelResilience(host) {
 
         #refillAt(nowMs) {
             if (this.#algorithm === "token_bucket") {
+                if (this.#refill === 0) return;
                 const elapsed = mathMax(0, nowMs - this.#updatedMs);
+                if (
+                    !numberIsFinite(elapsed) ||
+                    elapsed <= 0 ||
+                    this.#intervalMs <= 0
+                ) {
+                    return;
+                }
                 const intervals = mathFloor(elapsed / this.#intervalMs);
+                const advanced = intervals * this.#intervalMs;
+                let nextUpdatedMs;
+                if (numberIsFinite(intervals) && numberIsFinite(advanced)) {
+                    nextUpdatedMs = this.#updatedMs + advanced;
+                    if (!numberIsFinite(nextUpdatedMs)) {
+                        nextUpdatedMs = nowMs - (elapsed % this.#intervalMs);
+                    }
+                } else {
+                    nextUpdatedMs = nowMs - (elapsed % this.#intervalMs);
+                }
+                if (!numberIsFinite(intervals)) {
+                    this.#tokens = this.#capacity;
+                    this.#updatedMs = nextUpdatedMs;
+                    return;
+                }
                 if (intervals > 0) {
                     const added = intervals * this.#refill;
-                    this.#tokens = mathMin(this.#capacity, this.#tokens + added);
-                    this.#updatedMs = this.#updatedMs + intervals * this.#intervalMs;
+                    if (
+                        !numberIsFinite(added) ||
+                        added >= this.#capacity - this.#tokens
+                    ) {
+                        this.#tokens = this.#capacity;
+                    } else {
+                        this.#tokens = mathMin(
+                            this.#capacity,
+                            this.#tokens + added,
+                        );
+                    }
+                    this.#updatedMs = nextUpdatedMs;
                 }
             } else {
                 const elapsed = mathMax(0, nowMs - this.#windowStartMs);
@@ -1191,7 +1796,7 @@ function installVaelResilience(host) {
 
         tryAcquire(cost) {
             const c = this.#validateCost(cost);
-            const nowMs = this.#clock.nowMs();
+            const nowMs = readClockMs(this.#clock, "RateLimiter");
             this.#refillAt(nowMs);
             if (this.#algorithm === "token_bucket") {
                 if (this.#tokens < c) return false;
@@ -1222,7 +1827,7 @@ function installVaelResilience(host) {
             }
 
             while (!this.tryAcquire(c)) {
-                const nowMs = this.#clock.nowMs();
+                const nowMs = readClockMs(this.#clock, "RateLimiter");
                 let waitMs;
                 if (this.#algorithm === "token_bucket") {
                     if (this.#refill === 0) {
@@ -1239,6 +1844,14 @@ function installVaelResilience(host) {
                     waitMs = mathMax(0, this.#windowStartMs + this.#windowMs - nowMs);
                 }
 
+                if (!numberIsFinite(waitMs) || waitMs > MAX_TIMER_MS) {
+                    throw new ResilienceError(
+                        "VAEL_RESILIENCE_INVALID_POLICY",
+                        "RateLimiter wait exceeds the maximum timer duration of " +
+                            MAX_TIMER_MS +
+                            "ms",
+                    );
+                }
                 await sleepWithFallback(waitMs, signal, sleeper);
                 if (signal !== undefined && signal.aborted) {
                     throw toCancelError(signal.reason);
@@ -1304,7 +1917,18 @@ function installVaelResilience(host) {
 
         const budgetMs = readOwn(config, "budgetMs");
         if (budgetMs !== undefined) {
-            assertNonNegativeFinite(budgetMs, "RetryConfig budgetMs");
+            assertTimerRange(budgetMs, "RetryConfig budgetMs");
+        }
+        const retryAfterMs = readOwn(config, "retryAfterMs");
+        if (retryAfterMs !== undefined && typeof retryAfterMs !== "function") {
+            throw new ResilienceError(
+                "VAEL_RESILIENCE_INVALID_POLICY",
+                "RetryConfig retryAfterMs must be a function",
+            );
+        }
+        const maxRetryAfterMs = readOwn(config, "maxRetryAfterMs");
+        if (maxRetryAfterMs !== undefined) {
+            assertTimerRange(maxRetryAfterMs, "RetryConfig maxRetryAfterMs");
         }
         const shouldRetry = readOwn(config, "shouldRetry");
         if (shouldRetry !== undefined && typeof shouldRetry !== "function") {
@@ -1333,6 +1957,8 @@ function installVaelResilience(host) {
             maxAttempts,
             delay,
             budgetMs,
+            retryAfterMs,
+            maxRetryAfterMs,
             shouldRetry,
             onRetry,
             clock,
@@ -1381,14 +2007,35 @@ function installVaelResilience(host) {
             }
             return makePolicySpec("bulkhead", { bulkhead });
         },
-        rateLimit(limiter) {
+        rateLimit(limiter, options) {
             if (!weakSetHas(rateLimiters, limiter)) {
                 throw new ResilienceError(
                     "VAEL_RESILIENCE_INVALID_POLICY",
                     "Policy.rateLimit expected a RateLimiter instance",
                 );
             }
-            return makePolicySpec("rate_limit", { limiter });
+            assertOptionalOptions(options, "Policy.rateLimit");
+            const rawCost = options != null ? readOwn(options, "cost") : undefined;
+            const cost = rawCost === undefined ? 1 : rawCost;
+            if (
+                typeof cost !== "number" ||
+                !numberIsSafeInteger(cost) ||
+                cost < 1
+            ) {
+                throw new ResilienceError(
+                    "VAEL_RESILIENCE_INVALID_POLICY",
+                    "Policy.rateLimit cost must be a safe integer >= 1",
+                );
+            }
+            const rawMode = options != null ? readOwn(options, "mode") : undefined;
+            const mode = rawMode === undefined ? "fail" : rawMode;
+            if (mode !== "fail" && mode !== "delay") {
+                throw new ResilienceError(
+                    "VAEL_RESILIENCE_INVALID_POLICY",
+                    "Policy.rateLimit mode must be 'fail' or 'delay'",
+                );
+            }
+            return makePolicySpec("rate_limit", { limiter, cost, mode });
         },
         hedge(options) {
             if (options === null || typeof options !== "object") {
@@ -1397,19 +2044,23 @@ function installVaelResilience(host) {
                     "Policy.hedge expected an options object",
                 );
             }
-            const maxHedges = readOwn(options, "maxHedges");
+            const rawHedges = readOwn(options, "maxHedges");
+            const maxHedges =
+                rawHedges !== undefined ? rawHedges : readOwn(options, "maxAttempts");
             if (
                 typeof maxHedges !== "number" ||
                 !numberIsInteger(maxHedges) ||
-                maxHedges < 1
+                maxHedges < 1 ||
+                maxHedges > MAX_HEDGES
             ) {
                 throw new ResilienceError(
                     "VAEL_RESILIENCE_INVALID_POLICY",
-                    "Policy.hedge maxHedges must be an integer >= 1",
+                    "Policy.hedge maxHedges must be an integer between 1 and " +
+                        MAX_HEDGES,
                 );
             }
             const delayMs = readOwn(options, "delayMs");
-            assertNonNegativeFinite(delayMs, "Policy.hedge delayMs");
+            assertTimerRange(delayMs, "Policy.hedge delayMs");
             return makePolicySpec("hedge", { maxHedges, delayMs });
         },
         fallback(createFn) {
@@ -1427,7 +2078,7 @@ function installVaelResilience(host) {
     // Pipeline execution (async & sync)
     // -------------------------------------------------------------------------
 
-    function mapFallbackProduced(classify, produced, attempt) {
+    function mapFallbackProduced(classify, produced, attempt, ctx) {
         if (isResult(produced)) {
             if (isOk(produced)) {
                 return { kind: "success", value: produced.value, attempt };
@@ -1436,7 +2087,7 @@ function installVaelResilience(host) {
             return {
                 kind: "failure",
                 error,
-                class: classify({ kind: "failure", error }),
+                class: callClassifier(classify, { kind: "failure", error }, ctx),
                 attempt,
             };
         }
@@ -1446,7 +2097,7 @@ function installVaelResilience(host) {
     function parseExecOptions(options, callerName, isSync) {
         assertOptionalOptions(options, callerName);
         const idempotent =
-            options != null ? Boolean(readOwn(options, "idempotent")) : false;
+            options != null ? !!readOwn(options, "idempotent") : false;
         const signal = options != null ? readOwn(options, "signal") : undefined;
         if (signal !== undefined) {
             validateAbortSignal(signal);
@@ -1506,6 +2157,26 @@ function installVaelResilience(host) {
             }
             return { source, unlink: noop };
         }
+        let registered = false;
+        let unlinked = false;
+        const detachParent = () => {
+            try {
+                const rm = parentSignal.removeEventListener;
+                if (typeof rm === "function") {
+                    uncurry(rm, parentSignal, "abort", onParentAbort);
+                }
+            } catch {
+                // Isolate listener removal errors from primary outcomes.
+            }
+        };
+        const unlink = () => {
+            if (unlinked) return;
+            unlinked = true;
+            if (registered) {
+                registered = false;
+                detachParent();
+            }
+        };
         const onParentAbort = () => {
             try {
                 source.cancel(
@@ -1516,19 +2187,28 @@ function installVaelResilience(host) {
             } catch {
                 // Ignore listener errors.
             }
+            unlink();
         };
-        parentSignal.addEventListener("abort", onParentAbort, {
-            __proto__: null,
-            once: true,
-        });
-        return {
-            source,
-            unlink: () => {
-                if (typeof parentSignal.removeEventListener === "function") {
-                    parentSignal.removeEventListener("abort", onParentAbort);
-                }
-            },
-        };
+        try {
+            parentSignal.addEventListener("abort", onParentAbort, {
+                __proto__: null,
+                once: true,
+            });
+            registered = true;
+        } catch (err) {
+            unlinked = true;
+            detachParent();
+            throw err;
+        }
+        if (source.signal.aborted) {
+            if (registered) {
+                registered = false;
+                detachParent();
+            }
+            unlinked = true;
+            return { source, unlink: noop };
+        }
+        return { source, unlink };
     }
 
     /**
@@ -1550,12 +2230,22 @@ function installVaelResilience(host) {
                 );
             }
             const list = [];
+            let hedgeCount = 0;
             for (const spec of policies) {
                 if (!weakSetHas(policySpecs, spec)) {
                     throw new ResilienceError(
                         "VAEL_RESILIENCE_INVALID_POLICY",
                         "Pipeline elements must be created with Policy.*",
                     );
+                }
+                if (spec.kind === "hedge") {
+                    hedgeCount += 1;
+                    if (hedgeCount > 1) {
+                        throw new ResilienceError(
+                            "VAEL_RESILIENCE_INVALID_POLICY",
+                            "Pipeline supports at most one Policy.hedge layer",
+                        );
+                    }
                 }
                 arrayPush(list, {
                     kind: spec.kind,
@@ -1595,7 +2285,48 @@ function installVaelResilience(host) {
 
             const policies = this.#policies;
 
-            async function leaf(attemptSource) {
+            function raceOperationWithSignal(value, signal, retainers) {
+                if (isResult(value)) {
+                    return promiseResolve({ aborted: false, value });
+                }
+                const operationPromise = asPromiseIfThenable(value);
+                if (operationPromise === null) {
+                    return promiseResolve({ aborted: false, value });
+                }
+                const retained = retainOperationPromise(operationPromise, retainers);
+                if (signal.aborted) {
+                    if (!retained) observePromiseSilently(operationPromise);
+                    return promiseResolve({ aborted: true, reason: signal.reason });
+                }
+                return new NativePromise((resolve, reject) => {
+                    let done = false;
+                    let unsub = noop;
+                    unsub = signal.onCancel((reason) => {
+                        if (done) return;
+                        done = true;
+                        unsub();
+                        resolve({ aborted: true, reason });
+                    });
+                    if (done) return;
+                    attachPromiseObservation(
+                        operationPromise,
+                        (val) => {
+                            if (done) return;
+                            done = true;
+                            unsub();
+                            resolve({ aborted: false, value: val });
+                        },
+                        (err) => {
+                            if (done) return;
+                            done = true;
+                            unsub();
+                            reject(err);
+                        },
+                    );
+                });
+            }
+
+            async function leaf(attemptSource, ctx, retainers) {
                 if (opts.signal !== undefined && opts.signal.aborted) {
                     return makeCancelOutcome(opts.signal, frame.attempts);
                 }
@@ -1606,7 +2337,22 @@ function installVaelResilience(host) {
                 const attempt = frame.attempts;
                 let res;
                 try {
-                    res = await operation(attemptSource.signal);
+                    const raced = await raceOperationWithSignal(
+                        operation(attemptSource.signal),
+                        attemptSource.signal,
+                        retainers,
+                    );
+                    if (raced.aborted) {
+                        if (opts.signal !== undefined && opts.signal.aborted) {
+                            return makeCancelOutcome(opts.signal, attempt);
+                        }
+                        const r = attemptSource.signal.reason;
+                        if (isTimeoutError(r)) {
+                            return { kind: "timed_out", timeoutMs: r.timeoutMs, attempt };
+                        }
+                        return makeCancelOutcome(attemptSource.signal, attempt);
+                    }
+                    res = raced.value;
                 } catch (err) {
                     if (opts.signal !== undefined && opts.signal.aborted) {
                         return makeCancelOutcome(opts.signal, attempt);
@@ -1632,13 +2378,13 @@ function installVaelResilience(host) {
                     return { kind: "success", value: res.value, attempt };
                 }
                 const error = res.error;
-                const cls = frame.classify({ kind: "failure", error });
+                const cls = callClassifier(frame.classify, { kind: "failure", error }, ctx);
                 return { kind: "failure", error, class: cls, attempt };
             }
 
-            async function dispatch(index, attemptSource, deadlines) {
+            async function dispatch(index, attemptSource, deadlines, ctx, retainers) {
                 if (index >= policies.length) {
-                    return leaf(attemptSource);
+                    return leaf(attemptSource, ctx, retainers);
                 }
                 const entry = policies[index];
                 const p = entry.payload;
@@ -1675,10 +2421,16 @@ function installVaelResilience(host) {
                                 };
                             }
 
-                            const outcome = await dispatch(index + 1, attemptSource, deadlines);
+                            const outcome = await dispatch(
+                                index + 1,
+                                attemptSource,
+                                deadlines,
+                                ctx,
+                                retainers,
+                            );
                             retryCount += 1;
 
-                            if (!isHandledOutcome(frame.classify, outcome)) {
+                            if (!isHandledOutcome(frame.classify, outcome, ctx)) {
                                 return outcome;
                             }
                             if (
@@ -1698,8 +2450,14 @@ function installVaelResilience(host) {
                                 return outcome;
                             }
 
-                            const delayMs = computeNextDelay(p.delay, previousDelay);
-                            previousDelay = delayMs;
+                            const baseDelay = computeNextDelay(p.delay, previousDelay);
+                            previousDelay = baseDelay;
+                            const delayMs = effectiveRetryDelay(
+                                p,
+                                baseDelay,
+                                outcome.kind === "failure" ? outcome.error : undefined,
+                                retryCount,
+                            );
 
                             // neotales-retry 0.1 fits gate: a wait that would
                             // end at or past the budget is never scheduled.
@@ -1766,7 +2524,13 @@ function installVaelResilience(host) {
                             );
                         }
 
-                        const innerPromise = dispatch(index + 1, innerSource, deadlines);
+                        const innerPromise = dispatch(
+                            index + 1,
+                            innerSource,
+                            deadlines,
+                            ctx,
+                            retainers,
+                        );
                         promiseThen(innerPromise, noop, noop);
 
                         const timerPromise = sleepWithFallback(
@@ -1859,11 +2623,26 @@ function installVaelResilience(host) {
                                 kind: "transition",
                                 attempt: frame.attempts,
                                 reason: "breaker_half_open",
+                                phase: "half_open",
                             });
                         }
+                        const breakerCtx = {
+                            __proto__: null,
+                            probe: ticket.kind === "probe",
+                        };
                         try {
-                            const outcome = await dispatch(index + 1, attemptSource, deadlines);
-                            const counts = isHandledOutcome(frame.classify, outcome);
+                            const outcome = await dispatch(
+                                index + 1,
+                                attemptSource,
+                                deadlines,
+                                breakerCtx,
+                                retainers,
+                            );
+                            const counts = isHandledOutcome(
+                                frame.classify,
+                                outcome,
+                                breakerCtx,
+                            );
                             const transitionReason = internal.settle(ticket, outcome, counts);
                             if (transitionReason) {
                                 safeEmit(frame.onEvent, {
@@ -1899,23 +2678,87 @@ function installVaelResilience(host) {
                             }
                             throw err;
                         }
+                        const retention = {
+                            __proto__: null,
+                            pending: 0,
+                            sealed: false,
+                            released: false,
+                            permit,
+                        };
+                        const releaseOnce = () => {
+                            if (retention.released) return;
+                            retention.released = true;
+                            retention.permit.release();
+                        };
+                        retention.maybeRelease = () => {
+                            if (retention.sealed && retention.pending === 0) {
+                                releaseOnce();
+                            }
+                        };
+                        const nextRetainers = arraySlice(retainers);
+                        arrayPush(nextRetainers, retention);
                         try {
-                            return await dispatch(index + 1, attemptSource, deadlines);
+                            return await dispatch(
+                                index + 1,
+                                attemptSource,
+                                deadlines,
+                                ctx,
+                                nextRetainers,
+                            );
                         } finally {
-                            permit.release();
+                            retention.sealed = true;
+                            retention.maybeRelease();
                         }
                     }
 
                     case "rate_limit": {
                         const limiter = p.limiter;
-                        if (!limiter.tryAcquire(1)) {
+                        const cost = p.cost === undefined ? 1 : p.cost;
+                        if (p.mode === "delay") {
+                            try {
+                                const acquireOpts = {
+                                    __proto__: null,
+                                    cost,
+                                    signal: attemptSource.signal,
+                                };
+                                if (frame.execSleeper !== undefined) {
+                                    acquireOpts.sleeper = frame.execSleeper;
+                                }
+                                await limiter.acquire(acquireOpts);
+                            } catch (err) {
+                                if (
+                                    attemptSource.signal.aborted ||
+                                    isCancelledError(err)
+                                ) {
+                                    return makeCancelOutcome(
+                                        attemptSource.signal,
+                                        frame.attempts,
+                                    );
+                                }
+                                throw err;
+                            }
+                            return dispatch(
+                                index + 1,
+                                attemptSource,
+                                deadlines,
+                                ctx,
+                                retainers,
+                            );
+                        }
+                        if (!limiter.tryAcquire(cost)) {
                             return {
                                 kind: "rejected",
                                 reason: "rate_limited",
                                 attempt: frame.attempts,
                             };
                         }
-                        return dispatch(index + 1, attemptSource, deadlines);
+                        return dispatch(
+                            index + 1,
+                            attemptSource,
+                            deadlines,
+                            ctx,
+                            retainers,
+                        );
                     }
 
                     case "hedge": {
@@ -2024,7 +2867,13 @@ function installVaelResilience(host) {
                                     arrayPush(hedgeUnlinks, hLinked.unlink);
 
                                     const branchDeadlines = arraySlice(deadlines);
-                                    const hp = dispatch(index + 1, hSource, branchDeadlines);
+                                    const hp = dispatch(
+                                        index + 1,
+                                        hSource,
+                                        branchDeadlines,
+                                        ctx,
+                                        retainers,
+                                    );
                                     promiseThen(hp, noop, noop);
                                     arrayPush(hedgePromises, hp);
                                     promiseThen(
@@ -2034,7 +2883,7 @@ function installVaelResilience(host) {
                                             if (settled || failedFatal) return;
                                             let stop = false;
                                             try {
-                                                stop = stopsHedge(frame.classify, outcome);
+                                                stop = stopsHedge(frame.classify, outcome, ctx);
                                             } catch {
                                                 // A throwing classifier on a losing or timed-out
                                                 // branch must not discard this continuation.
@@ -2135,15 +2984,44 @@ function installVaelResilience(host) {
                     }
 
                     case "fallback": {
-                        const outcome = await dispatch(index + 1, attemptSource, deadlines);
-                        if (!isHandledOutcome(frame.classify, outcome)) {
+                        const outcome = await dispatch(
+                            index + 1,
+                            attemptSource,
+                            deadlines,
+                            ctx,
+                            retainers,
+                        );
+                        if (!isHandledOutcome(frame.classify, outcome, ctx)) {
                             return outcome;
                         }
-                        const produced = await p.createFn(outcome);
+                        const raced = await raceOperationWithSignal(
+                            p.createFn(outcome),
+                            attemptSource.signal,
+                            retainers,
+                        );
+                        if (raced.aborted) {
+                            if (opts.signal !== undefined && opts.signal.aborted) {
+                                return makeCancelOutcome(opts.signal, outcome.attempt);
+                            }
+                            const reason = attemptSource.signal.reason;
+                            if (isTimeoutError(reason)) {
+                                return {
+                                    kind: "timed_out",
+                                    timeoutMs: reason.timeoutMs,
+                                    attempt: outcome.attempt,
+                                };
+                            }
+                            return makeCancelOutcome(
+                                attemptSource.signal,
+                                outcome.attempt,
+                            );
+                        }
+                        const produced = raced.value;
                         const nextOutcome = mapFallbackProduced(
                             frame.classify,
                             produced,
                             outcome.attempt,
+                            ctx,
                         );
                         safeEmit(frame.onEvent, {
                             kind: nextOutcome.kind,
@@ -2157,7 +3035,13 @@ function installVaelResilience(host) {
 
             let finalOutcome;
             try {
-                finalOutcome = await dispatch(0, rootSource, frame.deadlines);
+                finalOutcome = await dispatch(
+                    0,
+                    rootSource,
+                    frame.deadlines,
+                    { __proto__: null, probe: false },
+                    [],
+                );
             } finally {
                 rootLinked.unlink();
             }
@@ -2197,7 +3081,7 @@ function installVaelResilience(host) {
 
             const policies = this.#policies;
 
-            function leafSync() {
+            function leafSync(ctx, retainers) {
                 if (opts.signal !== undefined && opts.signal.aborted) {
                     return makeCancelOutcome(opts.signal, frame.attempts);
                 }
@@ -2205,8 +3089,10 @@ function installVaelResilience(host) {
                 const attempt = frame.attempts;
                 const res = operation(rootSource.signal);
                 if (!isResult(res)) {
-                    if (isPromiseLike(res)) {
-                        observeThenable(res);
+                    const opPromise = asPromiseIfThenable(res);
+                    if (opPromise !== null) {
+                        const retained = retainOperationPromise(opPromise, retainers);
+                        if (!retained) observePromiseSilently(opPromise);
                         return {
                             kind: "rejected",
                             reason: "async_only",
@@ -2224,13 +3110,13 @@ function installVaelResilience(host) {
                     return { kind: "success", value: res.value, attempt };
                 }
                 const error = res.error;
-                const cls = frame.classify({ kind: "failure", error });
+                const cls = callClassifier(frame.classify, { kind: "failure", error }, ctx);
                 return { kind: "failure", error, class: cls, attempt };
             }
 
-            function dispatchSync(index) {
+            function dispatchSync(index, ctx, retainers) {
                 if (index >= policies.length) {
-                    return leafSync();
+                    return leafSync(ctx, retainers);
                 }
                 const entry = policies[index];
                 const p = entry.payload;
@@ -2263,10 +3149,10 @@ function installVaelResilience(host) {
                                 };
                             }
 
-                            const outcome = dispatchSync(index + 1);
+                            const outcome = dispatchSync(index + 1, ctx, retainers);
                             retryCount += 1;
 
-                            if (!isHandledOutcome(frame.classify, outcome)) {
+                            if (!isHandledOutcome(frame.classify, outcome, ctx)) {
                                 return outcome;
                             }
                             if (
@@ -2286,8 +3172,14 @@ function installVaelResilience(host) {
                                 return outcome;
                             }
 
-                            const delayMs = computeNextDelay(p.delay, previousDelay);
-                            previousDelay = delayMs;
+                            const baseDelay = computeNextDelay(p.delay, previousDelay);
+                            previousDelay = baseDelay;
+                            const delayMs = effectiveRetryDelay(
+                                p,
+                                baseDelay,
+                                outcome.kind === "failure" ? outcome.error : undefined,
+                                retryCount,
+                            );
 
                             if (
                                 p.budgetMs !== undefined &&
@@ -2339,14 +3231,14 @@ function installVaelResilience(host) {
                         arrayPush(frame.deadlines, { deadlineMs, timeoutMs, clock });
                         let outcome;
                         try {
-                            outcome = dispatchSync(index + 1);
+                            outcome = dispatchSync(index + 1, ctx, retainers);
                         } finally {
                             arrayPop(frame.deadlines);
                         }
                         if (opts.signal !== undefined && opts.signal.aborted && isConvertibleOutcome(outcome)) {
                             return makeCancelOutcome(opts.signal, outcome.attempt);
                         }
-                        if (clock.nowMs() >= deadlineMs && isConvertibleOutcome(outcome)) {
+                        if (clock.nowMs() >= deadlineMs) {
                             return { kind: "timed_out", timeoutMs, attempt: outcome.attempt };
                         }
                         return outcome;
@@ -2368,11 +3260,20 @@ function installVaelResilience(host) {
                                 kind: "transition",
                                 attempt: frame.attempts,
                                 reason: "breaker_half_open",
+                                phase: "half_open",
                             });
                         }
+                        const breakerCtx = {
+                            __proto__: null,
+                            probe: ticket.kind === "probe",
+                        };
                         try {
-                            const outcome = dispatchSync(index + 1);
-                            const counts = isHandledOutcome(frame.classify, outcome);
+                            const outcome = dispatchSync(index + 1, breakerCtx, retainers);
+                            const counts = isHandledOutcome(
+                                frame.classify,
+                                outcome,
+                                breakerCtx,
+                            );
                             const transitionReason = internal.settle(ticket, outcome, counts);
                             if (transitionReason) {
                                 safeEmit(frame.onEvent, {
@@ -2396,22 +3297,50 @@ function installVaelResilience(host) {
                                 attempt: frame.attempts,
                             };
                         }
+                        const retention = {
+                            __proto__: null,
+                            pending: 0,
+                            sealed: false,
+                            released: false,
+                            permit,
+                        };
+                        const releaseOnce = () => {
+                            if (retention.released) return;
+                            retention.released = true;
+                            retention.permit.release();
+                        };
+                        retention.maybeRelease = () => {
+                            if (retention.sealed && retention.pending === 0) {
+                                releaseOnce();
+                            }
+                        };
+                        const nextRetainers = arraySlice(retainers);
+                        arrayPush(nextRetainers, retention);
                         try {
-                            return dispatchSync(index + 1);
+                            return dispatchSync(index + 1, ctx, nextRetainers);
                         } finally {
-                            permit.release();
+                            retention.sealed = true;
+                            retention.maybeRelease();
                         }
                     }
 
                     case "rate_limit": {
-                        if (!p.limiter.tryAcquire(1)) {
+                        const cost = p.cost === undefined ? 1 : p.cost;
+                        if (p.mode === "delay") {
+                            return {
+                                kind: "rejected",
+                                reason: "async_only",
+                                attempt: frame.attempts,
+                            };
+                        }
+                        if (!p.limiter.tryAcquire(cost)) {
                             return {
                                 kind: "rejected",
                                 reason: "rate_limited",
                                 attempt: frame.attempts,
                             };
                         }
-                        return dispatchSync(index + 1);
+                        return dispatchSync(index + 1, ctx, retainers);
                     }
 
                     case "hedge": {
@@ -2423,23 +3352,31 @@ function installVaelResilience(host) {
                     }
 
                     case "fallback": {
-                        const outcome = dispatchSync(index + 1);
-                        if (!isHandledOutcome(frame.classify, outcome)) {
+                        const outcome = dispatchSync(index + 1, ctx, retainers);
+                        if (!isHandledOutcome(frame.classify, outcome, ctx)) {
                             return outcome;
                         }
                         const produced = p.createFn(outcome);
-                        if (!isResult(produced) && isPromiseLike(produced)) {
-                            observeThenable(produced);
-                            return {
-                                kind: "rejected",
-                                reason: "async_only",
-                                attempt: outcome.attempt,
-                            };
+                        if (!isResult(produced)) {
+                            const producedPromise = asPromiseIfThenable(produced);
+                            if (producedPromise !== null) {
+                                const retained = retainOperationPromise(
+                                    producedPromise,
+                                    retainers,
+                                );
+                                if (!retained) observePromiseSilently(producedPromise);
+                                return {
+                                    kind: "rejected",
+                                    reason: "async_only",
+                                    attempt: outcome.attempt,
+                                };
+                            }
                         }
                         const nextOutcome = mapFallbackProduced(
                             frame.classify,
                             produced,
                             outcome.attempt,
+                            ctx,
                         );
                         safeEmit(frame.onEvent, {
                             kind: nextOutcome.kind,
@@ -2453,7 +3390,7 @@ function installVaelResilience(host) {
 
             let finalOutcome;
             try {
-                finalOutcome = dispatchSync(0);
+                finalOutcome = dispatchSync(0, { __proto__: null, probe: false }, []);
             } finally {
                 syncLinked.unlink();
             }
@@ -2515,8 +3452,9 @@ function installVaelResilience(host) {
                     return res;
                 }
 
-                const delayMs = computeNextDelay(cfg.delay, previousDelay);
-                previousDelay = delayMs;
+                const baseDelay = computeNextDelay(cfg.delay, previousDelay);
+                previousDelay = baseDelay;
+                const delayMs = effectiveRetryDelay(cfg, baseDelay, res.error, attempt);
 
                 if (
                     cfg.budgetMs !== undefined &&
@@ -2581,8 +3519,9 @@ function installVaelResilience(host) {
                 attempt += 1;
                 const res = operation({ attempt, signal: source.signal });
                 if (!isResult(res)) {
-                    if (isPromiseLike(res)) {
-                        observeThenable(res);
+                    const opPromise = asPromiseIfThenable(res);
+                    if (opPromise !== null) {
+                        observePromiseSilently(opPromise);
                         throw new ResilienceError(
                             "VAEL_RESILIENCE_INVALID_POLICY",
                             "retrySync operation returned a PromiseLike; use retry() instead",
@@ -2606,8 +3545,9 @@ function installVaelResilience(host) {
                     return res;
                 }
 
-                const delayMs = computeNextDelay(cfg.delay, previousDelay);
-                previousDelay = delayMs;
+                const baseDelay = computeNextDelay(cfg.delay, previousDelay);
+                previousDelay = baseDelay;
+                const delayMs = effectiveRetryDelay(cfg, baseDelay, res.error, attempt);
 
                 if (
                     cfg.budgetMs !== undefined &&
@@ -2717,20 +3657,71 @@ function installVaelResilience(host) {
 
     function buildUtcMs(year, monthIdx, day, h, m, s) {
         if (day < 1 || day > 31) return null;
-        const ms = NativeDate.UTC(year, monthIdx, day, h, m, s, 0);
+        const ms = uncurry(dateUtc, NativeDate, year, monthIdx, day, h, m, s, 0);
         if (!numberIsFinite(ms)) return null;
         const check = new NativeDate(ms);
         if (
-            check.getUTCFullYear() !== year ||
-            check.getUTCMonth() !== monthIdx ||
-            check.getUTCDate() !== day
+            uncurry(dateGetUTCFullYear, check) !== year ||
+            uncurry(dateGetUTCMonth, check) !== monthIdx ||
+            uncurry(dateGetUTCDate, check) !== day
         ) {
             return null;
         }
         return ms;
     }
 
-    function parseHttpDate(str) {
+    function resolveRfc850Year(yy, nowParts, monthIdx, day, h, m, s) {
+        if (nowParts === null) return yy >= 70 ? 1900 + yy : 2000 + yy;
+        const centuryStart = mathFloor(nowParts.year / 100) * 100;
+        let year = centuryStart + yy;
+        const upperCutoff = uncurry(
+            dateUtc,
+            NativeDate,
+            nowParts.year + 50,
+            nowParts.month,
+            nowParts.day,
+            nowParts.hour,
+            nowParts.minute,
+            nowParts.second,
+            nowParts.millisecond,
+        );
+        const lowerCutoff = uncurry(
+            dateUtc,
+            NativeDate,
+            nowParts.year - 50,
+            nowParts.month,
+            nowParts.day,
+            nowParts.hour,
+            nowParts.minute,
+            nowParts.second,
+            nowParts.millisecond,
+        );
+        const candidate = uncurry(
+            dateUtc,
+            NativeDate,
+            year,
+            monthIdx,
+            day,
+            h,
+            m,
+            s,
+            0,
+        );
+        if (
+            numberIsFinite(candidate) &&
+            numberIsFinite(upperCutoff) &&
+            numberIsFinite(lowerCutoff)
+        ) {
+            if (candidate > upperCutoff) year -= 100;
+            else if (candidate < lowerCutoff) year += 100;
+        } else {
+            if (year > nowParts.year + 50) year -= 100;
+            else if (year < nowParts.year - 50) year += 100;
+        }
+        return year;
+    }
+
+    function parseHttpDate(str, nowParts) {
         if (str.length > 64) return null;
         const commaIdx = strIndexOf(str, ",");
         if (commaIdx !== -1) {
@@ -2768,7 +3759,15 @@ function installVaelResilience(host) {
                 if (day === null || monthIdx === null || yy === null || hms === null) {
                     return null;
                 }
-                const year = yy >= 70 ? 1900 + yy : 2000 + yy;
+                const year = resolveRfc850Year(
+                    yy,
+                    nowParts,
+                    monthIdx,
+                    day,
+                    hms.h,
+                    hms.m,
+                    hms.s,
+                );
                 return buildUtcMs(year, monthIdx, day, hms.h, hms.m, hms.s);
             }
             return null;
@@ -2792,10 +3791,24 @@ function installVaelResilience(host) {
         return buildUtcMs(year, monthIdx, day, hms.h, hms.m, hms.s);
     }
 
-    /** Return whether HTTP `status` is retryable (`408`, `429`, `500..=599`). */
-    function retryStatus(status) {
+    /** Return whether HTTP `status` is retryable (`408`, `429`, `500..=599` by default). */
+    function retryStatus(status, options) {
         if (typeof status !== "number" || !numberIsInteger(status)) return false;
-        return status === 408 || status === 429 || (status >= 500 && status <= 599);
+        assertOptionalOptions(options, "retryStatus");
+        const rawMode =
+            options != null ? readOwn(options, "includeServerError") : undefined;
+        const mode = rawMode === undefined ? "all" : rawMode;
+        if (mode !== "all" && mode !== "transient") {
+            throw new NativeTypeError(
+                "retryStatus includeServerError must be 'all' or 'transient'",
+            );
+        }
+        if (status === 408 || status === 429) return true;
+        if (status < 500 || status > 599) return false;
+        if (mode === "transient") {
+            return status === 500 || status === 502 || status === 503 || status === 504;
+        }
+        return true;
     }
 
     /**
@@ -2821,11 +3834,50 @@ function installVaelResilience(host) {
             }
             nowMs = rawNowMs;
         } else {
-            nowMs = NativeDate.now();
+            nowMs = uncurry(dateNow, NativeDate);
+        }
+
+        let nowParts = null;
+        if (numberIsFinite(nowMs)) {
+            const nowDate = new NativeDate(nowMs);
+            const year = uncurry(dateGetUTCFullYear, nowDate);
+            const month = uncurry(dateGetUTCMonth, nowDate);
+            const day = uncurry(dateGetUTCDate, nowDate);
+            const hour = uncurry(dateGetUTCHours, nowDate);
+            const minute = uncurry(dateGetUTCMinutes, nowDate);
+            const second = uncurry(dateGetUTCSeconds, nowDate);
+            const millisecond = uncurry(dateGetUTCMilliseconds, nowDate);
+            if (
+                typeof year === "number" &&
+                numberIsFinite(year) &&
+                typeof month === "number" &&
+                numberIsFinite(month) &&
+                typeof day === "number" &&
+                numberIsFinite(day) &&
+                typeof hour === "number" &&
+                numberIsFinite(hour) &&
+                typeof minute === "number" &&
+                numberIsFinite(minute) &&
+                typeof second === "number" &&
+                numberIsFinite(second) &&
+                typeof millisecond === "number" &&
+                numberIsFinite(millisecond)
+            ) {
+                nowParts = {
+                    __proto__: null,
+                    year,
+                    month,
+                    day,
+                    hour,
+                    minute,
+                    second,
+                    millisecond,
+                };
+            }
         }
 
         const rawMaxMs = options != null ? readOwn(options, "maxMs") : undefined;
-        let maxMs = Infinity;
+        let maxMs = DEFAULT_RETRY_AFTER_MAX_MS;
         if (rawMaxMs !== undefined) {
             if (
                 typeof rawMaxMs !== "number" ||
@@ -2838,16 +3890,17 @@ function installVaelResilience(host) {
             maxMs = rawMaxMs;
         }
 
+        if (headerValue.length > 64) return null;
         const trimmed = strTrim(headerValue);
         if (trimmed.length === 0) return null;
 
-        // Check delta-seconds (digits only).
-        const secs = parseAsciiUint(trimmed, 1, 15);
+        // Check delta-seconds (digits only, capped at 10 digits).
+        const secs = parseAsciiUint(trimmed, 1, 10);
         if (secs !== null) {
             return mathMin(secs * 1000, maxMs);
         }
 
-        const targetMs = parseHttpDate(trimmed);
+        const targetMs = parseHttpDate(trimmed, nowParts);
         if (targetMs === null) return null;
         const delta = targetMs - nowMs;
         if (!numberIsFinite(delta)) {
@@ -2875,7 +3928,7 @@ function installVaelResilience(host) {
             return true;
         }
         if (upper === "PUT" || upper === "DELETE") {
-            return Boolean(bodyRewindable);
+            return !!bodyRewindable;
         }
         return false;
     }

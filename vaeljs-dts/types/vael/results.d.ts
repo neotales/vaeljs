@@ -4,8 +4,11 @@
  * and sync/async combinators (`all`, `allSettled`, `partition`).
  *
  * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes.
- * `Result` deliberately defines no `.then` property (`"then" in result === false`)
- * so `async`/`await` never unwraps or conflates a `Result` with a `Promise`.
+ * `Result` deliberately defines no `.then` property (`typeof result.then === "undefined"`
+ * and `"then" in result === false` because its prototypes are null-prototype)
+ * so `async`/`await` never unwraps or conflates a `Result` with a `Promise`,
+ * even if `Object.prototype.then` is poisoned. Prefer `isOk`/`isFail` (or
+ * `.ok`/`.failed`) for branching; `instanceof Ok`/`Fail` are also unforgeable.
  * Programmer defects (`Panic`) and unexpected throws inside mapping/generator
  * callbacks propagate rather than being captured as `Fail`.
  *
@@ -84,6 +87,14 @@ declare module "vael:results" {
      * @since 0.0.0-alpha.5
      */
     readonly code: "VAEL_RESULTS_FAILED";
+
+    /**
+     * Discriminant tag (`"ResultError"`), branded as a `TaggedError` so
+     * `isTaggedError`, `matchError`, `findCause`, and `formatError` accept it.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly _tag: "ResultError";
   }
 
   /**
@@ -712,7 +723,9 @@ declare module "vael:results" {
     toPromise(): Promise<never>;
 
     /**
-     * Serialize this `Fail` as `{ ok: false, error }`.
+     * Serialize this `Fail` as `{ ok: false, error }`. `Error` payloads are
+     * serialized through their `toJSON()` or `formatError()` so the message is
+     * preserved in structured logs.
      *
      * @returns Plain JSON representation.
      * @example
@@ -723,7 +736,7 @@ declare module "vael:results" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    toJSON(): { readonly ok: false; readonly error: E };
+    toJSON(): { readonly ok: false; readonly error: E | string | Record<string, unknown> };
   }
 
   /**
@@ -1036,9 +1049,14 @@ declare module "vael:results" {
    *
    * `Panic` defects are never caught and always reject through unchanged.
    *
-   * @param fn Sync or async operation to execute.
+   * The returned `Promise` rejects for invalid arguments (`TypeError`) rather
+   * than throwing synchronously. A `Result` returned by `fn` is wrapped as a
+   * value (`Ok<Result<...>>`), not flattened; use `flatMap`/`flatMapAsync` to
+   * chain `Result`-returning operations.
+   *
+   * @param fn Sync or async operation to execute. Receives the optional signal
+   * from `options.signal` when the options overload is used.
    * @returns Promise resolving to `Ok<Awaited<R>>` or `Fail<never, UnhandledError>`.
-   * @throws {TypeError} when `fn` is not a function.
    * @throws {Panic} when `fn` throws or rejects with a `Panic`.
    * @example
    * ```ts
@@ -1068,14 +1086,27 @@ declare module "vael:results" {
   ): Promise<Result<Awaited<R>, import("vael:error").UnhandledError>>;
 
   /**
+   * Async-first error boundary that passes `options.signal` to `fn`.
+   *
+   * @param fn Operation receiving the supplied `AbortSignalLike` (or `undefined`).
+   * @param options Optional cancellation signal forwarded to `fn`.
+   * @returns Promise resolving to `Ok<Awaited<R>>` or `Fail<never, UnhandledError>`.
+   * @throws {Panic} when `fn` throws or rejects with a `Panic`.
+   * @since 0.0.0-alpha.5
+   */
+  export function tryCatch<R>(
+    fn: (signal: import("vael:concurrency").AbortSignalLike | undefined) => R,
+    options?: { readonly signal?: import("vael:concurrency").AbortSignalLike },
+  ): Promise<Result<Awaited<R>, import("vael:error").UnhandledError>>;
+
+  /**
    * Async-first error boundary with custom `mapError` error mapping.
    *
    * `Panic` defects and throws inside `mapError` propagate as rejected `Panic`.
    *
    * @param fn Sync or async operation to execute.
    * @param mapError Mapper converting thrown/rejected values to non-nullish typed error `NonNullable<E>`.
-   * @returns Promise resolving to `Ok<Awaited<R>>` or `Fail<never, NonNullable<E>>`.
-   * @throws {TypeError} when `fn` or `mapError` is not a function, or `mapError` returns nullish.
+   * @returns Promise resolving to `Ok<Awaited<R>>` or `Fail<never, NonNullable<E>>`; rejects with `TypeError` for invalid arguments.
    * @throws {Panic} when `fn` throws a `Panic` or `mapError` throws.
    * @since 0.0.0-alpha.5
    */
@@ -1085,11 +1116,29 @@ declare module "vael:results" {
   ): Promise<Result<Awaited<R>, NonNullable<E>>>;
 
   /**
+   * Async-first error boundary with custom `mapError` and optional signal.
+   *
+   * @param fn Operation receiving the supplied `AbortSignalLike` (or `undefined`).
+   * @param mapError Mapper converting thrown/rejected values to `NonNullable<E>`.
+   * @param options Optional cancellation signal forwarded to `fn`.
+   * @returns Promise resolving to `Ok<Awaited<R>>` or `Fail<never, NonNullable<E>>`.
+   * @throws {Panic} when `fn` throws a `Panic`, `mapError` throws, or `mapError` returns nullish.
+   * @since 0.0.0-alpha.5
+   */
+  export function tryCatch<R, E>(
+    fn: (signal: import("vael:concurrency").AbortSignalLike | undefined) => R,
+    mapError: (thrown: unknown) => NonNullable<E>,
+    options?: { readonly signal?: import("vael:concurrency").AbortSignalLike },
+  ): Promise<Result<Awaited<R>, NonNullable<E>>>;
+
+  /**
    * Synchronous error boundary: execute `fn()` synchronously and convert thrown
    * values into `Fail<never, UnhandledError>`.
    *
    * Rejects `Promise`/`PromiseLike` return values at both compile time and
-   * runtime, and propagates `Panic` defects by throwing `Panic`.
+   * runtime, and propagates `Panic` defects by throwing `Panic`. Invalid
+   * arguments throw `TypeError` synchronously. A `Result` returned by `fn` is
+   * wrapped as a value (`Ok<Result<...>>`), not flattened.
    *
    * @param fn Synchronous operation to execute (must not return a `PromiseLike`).
    * @returns `Ok<T>` or `Fail<never, UnhandledError>`.
@@ -1140,6 +1189,19 @@ declare module "vael:results" {
   ): Result<T, NonNullable<E>>;
 
   const GEN_YIELD_BRAND: unique symbol;
+
+  /**
+   * Structural cancellation signal handed to lazy tasks in `all`,
+   * `allSettled`, and `partition`. It is not an `instanceof CancellationSignal`;
+   * use its `AbortSignalLike`, `onCancel`, and `throwIfAborted` members.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type ResultTaskSignal = import("vael:concurrency").AbortSignalLike & {
+    readonly reason: unknown;
+    onCancel(listener: (reason: unknown) => void): () => void;
+    throwIfAborted(): void;
+  };
 
   /**
    * Unforgeable short-circuit token yielded internally by `yield* $(result)`
@@ -1203,7 +1265,7 @@ declare module "vael:results" {
      */
     <Input extends Result<any, any> | import("vael:error").TaggedErrorInstance>(
       input: Input,
-    ): Generator<
+    ): Iterable<
       GenYield<
         | (Input extends Result<unknown, infer E> ? E : never)
         | (Input extends import("vael:error").TaggedErrorInstance ? Input : never)
@@ -1216,11 +1278,13 @@ declare module "vael:results" {
      * Await and unwrap a `PromiseLike<Result>`, short-circuiting on `Fail`.
      *
      * @param promise Promise resolving to a `Result`.
-     * @returns Async generator yielding `GenYield<E>` on failure or returning `T`.
-     * @throws {Panic} when the promise rejects or resolves to a non-`Result`.
+     * @returns Async iterable yielding `GenYield<E>` on failure or returning `T`.
+     * Single-use and forward-only; not a full `AsyncGenerator` with `return()`/`throw()`.
+     * @throws {Panic} when the promise rejects or resolves to a non-`Result`, or when
+     * stepped from a synchronous `gen(function* ...)` body.
      * @since 0.0.0-alpha.5
      */
-    <T, E>(promise: PromiseLike<Result<T, E>>): AsyncGenerator<GenYield<E>, T, unknown>;
+    <T, E>(promise: PromiseLike<Result<T, E>>): AsyncIterable<GenYield<E>, T, unknown>;
   }
 
   /**
@@ -1324,7 +1388,7 @@ declare module "vael:results" {
    * @since 0.0.0-alpha.5
    */
   export type AsyncResultTaskFn<T, E> = (
-    signal: import("vael:concurrency").CancellationSignal,
+    signal: ResultTaskSignal,
   ) => PromiseLike<Result<T, E>> | Result<T, E>;
 
   /**
@@ -1368,11 +1432,13 @@ declare module "vael:results" {
    * short-circuiting and cancelling siblings on the first `Fail`.
    *
    * @param tasks Tuple of lazy task functions returning `Result` or `PromiseLike<Result>`.
-   * @param options Optional `concurrency` cap and `signal`.
+   * @param options Optional `concurrency` cap and `signal`. The default
+   * `concurrency` is `Infinity` (every lazy task starts immediately); pass a
+   * positive integer to bound in-flight work.
    * @returns Promise resolving to `Ok` of tuple values or the first `Fail`.
-   * @throws {TypeError} when inputs mix tasks and promises or options are invalid.
-   * @throws {RangeError} when `concurrency` is not a positive integer or `Infinity`.
-   * @throws {Panic} when a task throws/rejects or resolves to a non-`Result`.
+   * @returns Rejects with `TypeError` when inputs mix tasks and promises or options are invalid.
+   * @returns Rejects with `RangeError` when `concurrency` is not a positive integer or `Infinity`.
+   * @throws {Panic} rejecting when a task throws/rejects or resolves to a non-`Result`.
    * @example
    * ```ts
    * import { all, ok } from "vael:results";
@@ -1409,7 +1475,8 @@ declare module "vael:results" {
    * results, short-circuiting and cancelling siblings on the first `Fail`.
    *
    * @param tasks Plain object mapping keys to lazy task functions.
-   * @param options Optional `concurrency` cap and `signal`.
+   * @param options Optional `concurrency` cap and `signal`. Default
+   * `concurrency` is `Infinity` (all tasks start immediately).
    * @returns Promise resolving to `Ok` of mapped record values or the first `Fail`.
    * @since 0.0.0-alpha.5
    */
@@ -1431,7 +1498,8 @@ declare module "vael:results" {
    * results, short-circuiting and cancelling siblings on the first `Fail`.
    *
    * @param tasks Iterable of lazy task functions.
-   * @param options Optional `concurrency` cap and `signal`.
+   * @param options Optional `concurrency` cap and `signal`. Default
+   * `concurrency` is `Infinity` (all tasks start immediately).
    * @returns Promise resolving to `Ok<T[]>` or the first `Fail<never, E>`.
    * @since 0.0.0-alpha.5
    */
@@ -1558,11 +1626,11 @@ declare module "vael:results" {
    * short-circuiting on `Fail`.
    *
    * @param tasks Iterable of lazy task functions.
-   * @param options Optional `concurrency` cap and `signal`.
+   * @param options Optional `concurrency` cap and `signal`. Default
+   * `concurrency` is `Infinity` (all tasks start immediately).
    * @returns Promise resolving to an array of `Result<T, E>` in input order.
-   * @throws {TypeError} when `tasks` is not iterable or `options` is invalid.
-   * @throws {ConcurrencyError} (`"VAEL_CONCURRENCY_INVALID_ARGUMENT"`) when `options.concurrency` is invalid.
-   * @throws {Panic} when a task throws or returns a non-`Result`.
+   * @returns Validation failures reject the returned Promise with `TypeError`/`RangeError`.
+   * @throws {Panic} rejecting when a task throws or returns a non-`Result`.
    * @example
    * ```ts
    * import { allSettled, fail, ok } from "vael:results";
@@ -1630,11 +1698,11 @@ declare module "vael:results" {
    * their settled outcomes into `{ ok, errors }`.
    *
    * @param tasks Iterable of lazy task functions.
-   * @param options Optional `concurrency` cap and `signal`.
+   * @param options Optional `concurrency` cap and `signal`. Default
+   * `concurrency` is `Infinity` (all tasks start immediately).
    * @returns Promise resolving to `{ readonly ok: T[]; readonly errors: E[] }`.
-   * @throws {TypeError} when `tasks` is not iterable or `options` is invalid.
-   * @throws {ConcurrencyError} (`"VAEL_CONCURRENCY_INVALID_ARGUMENT"`) when `options.concurrency` is invalid.
-   * @throws {Panic} when a task throws or returns a non-`Result`.
+   * @returns Validation failures reject the returned Promise with `TypeError`/`RangeError`.
+   * @throws {Panic} rejecting when a task throws or returns a non-`Result`.
    * @example
    * ```ts
    * import { fail, ok, partition } from "vael:results";

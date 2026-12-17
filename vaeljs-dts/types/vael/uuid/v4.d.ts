@@ -22,7 +22,7 @@ declare module "vael:uuid/v4" {
    *
    * @returns Canonical 36-character lowercase RFC 9562 UUIDv4 string.
    * @throws {TypeError} when any argument is supplied.
-   * @throws {Error} with `code = "VAEL_UUID_RANDOM"` when the OS CSPRNG fails.
+   * @throws {import("vael:uuid").UuidError} with `code = "VAEL_UUID_RANDOM"` when the OS CSPRNG fails.
    * @example
    * ```ts
    * import { v4 } from "vael:uuid/v4";
@@ -32,6 +32,11 @@ declare module "vael:uuid/v4" {
    * @since 0.0.0-alpha.0
    */
   export function v4(): string;
+
+  /** Re-export of `UuidErrorCode` from `"vael:uuid"`. @since 0.0.0-alpha.0 */
+  export type { UuidErrorCode } from "vael:uuid";
+  /** Re-export of `UuidError` from `"vael:uuid"`. @since 0.0.0-alpha.0 */
+  export type { UuidError } from "vael:uuid";
 
   /**
    * Default export: identical to `v4`.

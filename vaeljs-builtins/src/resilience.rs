@@ -3,10 +3,10 @@
 //!
 //! The runtime logic lives in `resilience.js` as a self-contained factory
 //! function `(function installVaelResilience(host) { ... })` parameterized by
-//! `vael:error`, `vael:results`, and `vael:concurrency` exports plus an
-//! optional monotonic `nowMs()` host hook, returning a frozen map from each
-//! canonical specifier to its frozen module object. Neither file depends on V8
-//! or QuickJS.
+//! `vael:error`, `vael:results`, and `vael:concurrency` exports plus optional
+//! monotonic `nowMs()`, `isNativePromise()`, and `observePromise()` host hooks,
+//! returning a frozen map from each canonical specifier to its frozen module
+//! object. Neither file depends on V8 or QuickJS.
 
 use crate::{Backend, BuiltinModule};
 

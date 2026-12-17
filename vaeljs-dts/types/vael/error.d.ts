@@ -79,6 +79,35 @@ declare module "vael:error" {
   }
 
   /**
+   * Options accepted by `VaelError.toJSON()` and `Panic.toJSON()`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface ErrorSerializeOptions {
+    /**
+     * Redact common credential keys by default, opt out with `false`, or add
+     * extra key names with an array (defaults to `true`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly redact?: boolean | readonly string[];
+
+    /**
+     * Maximum serialized string length before truncation (defaults to 4096).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly maxStringLength?: number;
+
+    /**
+     * Include serialized `cause`/`suppressed` payloads (defaults to `true`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly includeCauseData?: boolean;
+  }
+
+  /**
    * Base error class for Vael error types with non-enumerable `name`,
    * enumerable `code`, optional `helpUrl`, cause chaining, and cycle-safe
    * `toJSON()`.
@@ -141,7 +170,7 @@ declare module "vael:error" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    toJSON(): Record<string, unknown>;
+    toJSON(options?: ErrorSerializeOptions): Record<string, unknown>;
 
     /**
      * Format the error as `"Name [CODE]: message"` (omitting `[CODE]` when
@@ -160,7 +189,15 @@ declare module "vael:error" {
     toString(): string;
   }
 
-  const TAGGED_ERROR_BRAND: unique symbol;
+  /**
+   * Phantom type-level brand for branded `TaggedError` instances. The runtime
+   * brand is a private `WeakSet`, not an exported symbol property.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface TaggedErrorBrand<Tag extends string> {
+    readonly __taggedErrorBrand: Tag;
+  }
 
   /**
    * Unforgeable metadata shape carried by every branded `TaggedError`
@@ -171,12 +208,12 @@ declare module "vael:error" {
    */
   export interface TaggedErrorMeta<Tag extends string> {
     /**
-     * Unforgeable internal brand symbol distinguishing genuine `TaggedError`
-     * instances from plain objects spoofing `_tag`.
+     * Phantom type-level brand distinguishing genuine `TaggedError` instances
+     * from plain objects spoofing `_tag` (runtime brand is a private `WeakSet`).
      *
      * @since 0.0.0-alpha.5
      */
-    readonly [TAGGED_ERROR_BRAND]: true;
+    readonly __brand: TaggedErrorBrand<Tag>;
 
     /**
      * Non-writable, non-configurable discriminant tag identifying the error variant.
@@ -378,7 +415,7 @@ declare module "vael:error" {
    *
    * @since 0.0.0-alpha.5
    */
-  export class Panic extends Error {
+  export class Panic extends VaelError {
     /**
      * Construct a `Panic` defect with optional message and cause metadata.
      *
@@ -453,7 +490,7 @@ declare module "vael:error" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    toJSON(): Record<string, unknown>;
+    toJSON(options?: ErrorSerializeOptions): Record<string, unknown>;
 
     /**
      * Format the panic as `"Panic [VAEL_ERROR_PANIC]: message"`.
@@ -518,11 +555,11 @@ declare module "vael:error" {
    */
   export class UnhandledError extends VaelError {
     /**
-     * Unforgeable internal brand symbol marking `UnhandledError` as a `TaggedError`.
+     * Phantom type-level brand marking `UnhandledError` as a `TaggedError`.
      *
      * @since 0.0.0-alpha.5
      */
-    readonly [TAGGED_ERROR_BRAND]: true;
+    readonly __brand: TaggedErrorBrand<"UnhandledError">;
 
     /**
      * Discriminant tag string (`"UnhandledError"`).
@@ -630,11 +667,11 @@ declare module "vael:error" {
    */
   export class TimeoutError extends VaelError {
     /**
-     * Unforgeable internal brand symbol marking `TimeoutError` as a `TaggedError`.
+     * Phantom type-level brand marking `TimeoutError` as a `TaggedError`.
      *
      * @since 0.0.0-alpha.5
      */
-    readonly [TAGGED_ERROR_BRAND]: true;
+    readonly __brand: TaggedErrorBrand<"TimeoutError">;
 
     /**
      * Discriminant tag string (`"TimeoutError"`).
@@ -743,11 +780,11 @@ declare module "vael:error" {
    */
   export class CancelledError extends VaelError {
     /**
-     * Unforgeable internal brand symbol marking `CancelledError` as a `TaggedError`.
+     * Phantom type-level brand marking `CancelledError` as a `TaggedError`.
      *
      * @since 0.0.0-alpha.5
      */
-    readonly [TAGGED_ERROR_BRAND]: true;
+    readonly __brand: TaggedErrorBrand<"CancelledError">;
 
     /**
      * Discriminant tag string (`"CancelledError"`).
@@ -998,8 +1035,9 @@ declare module "vael:error" {
    * Collect the breadth-first, depth-bounded, cycle-safe cause chain starting
    * at `error`.
    *
-   * Traverses `.cause`, `SuppressedError` (`.error` and `.suppressed`), and
-   * `AggregateError.errors`, capped at 256 nodes.
+   * Traverses `.cause`, `CancelledError.reason`, `SuppressedError` (`.error`
+   * and `.suppressed`), `Panic.suppressed`, and `AggregateError.errors`, capped
+   * at 256 nodes. `null`/`undefined` return `[]` before validating `maxDepth`.
    *
    * @param error Root error or value (returns `[]` for `null` or `undefined`).
    * @param maxDepth Maximum traversal depth (non-negative integer, defaults to `32`).
@@ -1096,15 +1134,46 @@ declare module "vael:error" {
     readonly includeStack?: boolean;
 
     /**
+     * Strip internal runtime frames from included stacks (defaults to `false`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly cleanStack?: boolean;
+
+    /**
      * Maximum cause-chain depth to format (defaults to `32`).
      *
      * @since 0.0.0-alpha.5
      */
     readonly maxDepth?: number;
+
+    /**
+     * Redact common credential keys by default, opt out with `false`, or add
+     * extra key names with an array (defaults to `true`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly redact?: boolean | readonly string[];
+
+    /**
+     * Maximum string length to render before truncation (defaults to 4096).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly maxStringLength?: number;
+
+    /**
+     * Include serialized `cause` payload summaries (defaults to `true`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly includeCauseData?: boolean;
   }
 
   /**
-   * Format an error and its bounded cause chain into human-readable multi-line text.
+   * Format an error and its bounded cause chain into human-readable multi-line
+   * text with `Caused by`/`Suppressed`/`Parallel`/`Reason` edge labels and any
+   * `helpUrl` line.
    *
    * @param error Error or arbitrary value to format.
    * @param options Optional formatting configuration (`includeStack`, `maxDepth`).

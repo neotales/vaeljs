@@ -6,8 +6,7 @@
 //! private V8 host ops (`op_vael_uuid_v4` and `op_vael_uuid_v7`) and converts
 //! results into null-prototype response objects for [`crate::builtins`].
 
-use deno_core::op2;
-use deno_core::v8;
+use deno_core::{OpState, op2, v8};
 use vaeljs_builtins::uuid::{UuidError, UuidErrorCode};
 
 /// Test-only, deterministically consumed injection for the next UUID entropy
@@ -66,16 +65,55 @@ fn response<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
     v8::Object::with_prototype_and_properties(scope, prototype.into(), &[], &[])
 }
 
+/// Per-isolate interned `"ok"` / `"value"` key strings used by every
+/// successful response object, avoiding two key-string allocations per call.
+struct UuidKeyCache {
+    ok: v8::Global<v8::String>,
+    value: v8::Global<v8::String>,
+}
+
+fn cached_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+) -> Option<(v8::Local<'s, v8::String>, v8::Local<'s, v8::String>)> {
+    if state.try_borrow::<UuidKeyCache>().is_none() {
+        let ok = v8::String::new(scope, "ok")?;
+        let value = v8::String::new(scope, "value")?;
+        state.put(UuidKeyCache {
+            ok: v8::Global::new(scope, ok),
+            value: v8::Global::new(scope, value),
+        });
+    }
+    let cache = state.try_borrow::<UuidKeyCache>()?;
+    Some((
+        v8::Local::new(scope, &cache.ok),
+        v8::Local::new(scope, &cache.value),
+    ))
+}
+
+fn set_with_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    key: v8::Local<'s, v8::String>,
+    value: v8::Local<'s, v8::Value>,
+) -> bool {
+    object
+        .create_data_property(scope, key.into(), value)
+        .unwrap_or(false)
+}
+
 fn set<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
     name: &str,
     value: v8::Local<'s, v8::Value>,
-) {
+) -> bool {
     let Some(key) = v8::String::new(scope, name) else {
-        return;
+        return false;
     };
-    object.create_data_property(scope, key.into(), value);
+    object
+        .create_data_property(scope, key.into(), value)
+        .unwrap_or(false)
 }
 
 fn set_string<'s>(
@@ -83,56 +121,115 @@ fn set_string<'s>(
     object: v8::Local<'s, v8::Object>,
     name: &str,
     value: &str,
-) {
+) -> bool {
     let Some(value) = v8::String::new(scope, value) else {
-        return;
+        return false;
     };
-    set(scope, object, name, value.into());
+    set(scope, object, name, value.into())
 }
 
 fn set_failure<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
     error: UuidError,
-) {
-    set(scope, object, "ok", v8::Boolean::new(scope, false).into());
-    set_string(scope, object, "name", "Error");
-    set_string(scope, object, "code", error.code().as_str());
-    set_string(scope, object, "message", error.code().message());
+) -> bool {
+    let mut ok = set(scope, object, "ok", v8::Boolean::new(scope, false).into());
+    ok = set_string(scope, object, "name", "Error") && ok;
+    ok = set_string(scope, object, "code", error.code().as_str()) && ok;
+    ok = set_string(scope, object, "message", error.code().message()) && ok;
     // Only a fixed diagnostic is exposed. `diagnostic` never returns the
     // `getrandom` Display text, entropy bytes, or a clock value.
     if let Some(cause) = error.diagnostic() {
-        set_string(scope, object, "cause", &cause);
+        ok = set_string(scope, object, "cause", &cause) && ok;
     }
+    ok
+}
+
+/// Last-resort fallback when even building the coded response object fails.
+///
+/// If V8 itself cannot allocate the message or error object, an uncoded `Error`
+/// is thrown because no property can be attached; otherwise the fallback keeps
+/// the stable `VAEL_UUID_INTERNAL` code property.
+fn throw_internal<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+    let message = v8::String::new(scope, UuidErrorCode::Internal.message())
+        .unwrap_or_else(|| v8::String::empty(scope));
+    let exception = v8::Exception::error(scope, message);
+    if let (Ok(error), Some(key), Some(value)) = (
+        v8::Local::<v8::Object>::try_from(exception),
+        v8::String::new(scope, "code"),
+        v8::String::new(scope, UuidErrorCode::Internal.as_str()),
+    ) {
+        let _ =
+            error.define_own_property(scope, key.into(), value.into(), v8::PropertyAttribute::NONE);
+    }
+    scope.throw_exception(exception);
+    v8::undefined(scope).into()
 }
 
 /// Turns a Rust string result into `{ ok: true, value }` or `{ ok: false, ... }`.
+/// Any failed property creation falls back to a coded internal failure so the
+/// JavaScript wrapper never observes an uncoded `Error`.
 fn outcome<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
     result: Result<String, UuidError>,
 ) -> v8::Local<'s, v8::Value> {
-    let object = response(scope);
     match result {
-        Ok(value) => match v8::String::new(scope, &value) {
-            Some(value) => {
-                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, object, "value", value.into());
+        Ok(value) => {
+            let object = response(scope);
+            let Some(value_string) =
+                v8::String::new_from_one_byte(scope, value.as_bytes(), v8::NewStringType::Normal)
+            else {
+                let failure = response(scope);
+                if set_failure(scope, failure, UuidError::internal()) {
+                    return failure.into();
+                }
+                return throw_internal(scope);
+            };
+            let Some((ok_key, value_key)) = cached_keys(scope, state) else {
+                let failure = response(scope);
+                if set_failure(scope, failure, UuidError::internal()) {
+                    return failure.into();
+                }
+                return throw_internal(scope);
+            };
+            let ok = set_with_key(scope, object, ok_key, v8::Boolean::new(scope, true).into())
+                && set_with_key(scope, object, value_key, value_string.into());
+            if ok {
+                return object.into();
             }
-            None => set_failure(scope, object, UuidError::new(UuidErrorCode::Internal)),
-        },
-        Err(error) => set_failure(scope, object, error),
+            let failure = response(scope);
+            if set_failure(scope, failure, UuidError::internal()) {
+                failure.into()
+            } else {
+                throw_internal(scope)
+            }
+        }
+        Err(error) => {
+            let object = response(scope);
+            if set_failure(scope, object, error) {
+                object.into()
+            } else {
+                throw_internal(scope)
+            }
+        }
     }
-    object.into()
 }
 
 #[op2]
-fn op_vael_uuid_v4<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    outcome(scope, generate_v4())
+fn op_vael_uuid_v4<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    outcome(scope, state, generate_v4())
 }
 
 #[op2]
-fn op_vael_uuid_v7<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    outcome(scope, generate_v7())
+fn op_vael_uuid_v7<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    outcome(scope, state, generate_v7())
 }
 
 deno_core::extension!(

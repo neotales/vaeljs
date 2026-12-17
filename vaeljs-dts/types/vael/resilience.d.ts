@@ -161,6 +161,14 @@ declare module "vael:resilience" {
      * @since 0.0.0-alpha.5
      */
     readonly reason?: ResilienceReason;
+
+    /**
+     * Discriminant tag (`"ResilienceError"`), branded as a `TaggedError` so
+     * `isTaggedError`, `matchError`, `findCause`, and `formatError` accept it.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly _tag: "ResilienceError";
   }
 
   /**
@@ -378,12 +386,25 @@ declare module "vael:resilience" {
     | { readonly kind: "rejected"; readonly reason: ResilienceReason };
 
   /**
-   * Predicate classifying a failure, timeout, or rejection as `"handled"` or
-   * `"unhandled"`.
+   * Execution context passed as the optional second `classify` argument.
    *
    * @since 0.0.0-alpha.5
    */
-  export type Classifier<E> = (item: ClassifiedItem<E>) => FailureClass;
+  export interface ClassifierContext {
+    /** Whether the call is a `half_open` circuit-breaker probe. @since 0.0.0-alpha.5 */
+    readonly probe: boolean;
+  }
+
+  /**
+   * Predicate classifying a failure, timeout, or rejection as `"handled"` or
+   * `"unhandled"`; receives `{ probe }` as an optional second argument.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type Classifier<E> = (
+    item: ClassifiedItem<E>,
+    context?: ClassifierContext,
+  ) => FailureClass;
 
   /**
    * Structured outcome returned by `Pipeline.execute` / `Pipeline.executeSync`,
@@ -426,6 +447,8 @@ declare module "vael:resilience" {
   export interface ResilienceEvent {
     /** Outcome kind associated with the event, or `"transition"` for breaker/hedge transitions. @since 0.0.0-alpha.5 */
     readonly kind: Outcome<unknown, unknown>["kind"] | "transition";
+    /** Present as `"half_open"` on probe-admission transition events. @since 0.0.0-alpha.5 */
+    readonly phase?: "half_open";
     /** Attempt counter when the event occurred. @since 0.0.0-alpha.5 */
     readonly attempt: number;
     /** Specific lifecycle reason or transition tag. @since 0.0.0-alpha.5 */
@@ -488,6 +511,15 @@ declare module "vael:resilience" {
      * @since 0.0.0-alpha.5
      */
     readonly onEvent?: (event: ResilienceEvent) => void;
+
+    /** Optional idempotency flag forwarded to the underlying pipeline. @since 0.0.0-alpha.5 */
+    readonly idempotent?: boolean;
+
+    /** Optional clock forwarded to the underlying pipeline. @since 0.0.0-alpha.5 */
+    readonly clock?: Clock;
+
+    /** Optional async sleep hook forwarded to the underlying pipeline. @since 0.0.0-alpha.5 */
+    readonly sleeper?: AsyncSleeper;
   }
 
   /**
@@ -500,8 +532,10 @@ declare module "vael:resilience" {
     readonly mode?: "consecutive";
     /** Consecutive handled failures required to open the circuit (`>= 1`). @since 0.0.0-alpha.5 */
     readonly threshold: number;
-    /** Open duration in milliseconds before admitting a `half_open` probe (`>= 0`). @since 0.0.0-alpha.5 */
-    readonly breakForMs: number;
+    /** Open duration in milliseconds or a `DelayConfig` backoff before admitting a `half_open` probe. @since 0.0.0-alpha.5 */
+    readonly breakForMs: number | DelayConfig;
+    /** Optional cap in milliseconds on computed open durations (`<= 2147483647`). @since 0.0.0-alpha.5 */
+    readonly maxBreakForMs?: number;
     /** Optional clock (defaults to `SystemClock`). @since 0.0.0-alpha.5 */
     readonly clock?: Clock;
   }
@@ -520,8 +554,10 @@ declare module "vael:resilience" {
     readonly minimumCalls: number;
     /** Ring-buffer sample count (`>= minimumCalls`). @since 0.0.0-alpha.5 */
     readonly windowSize: number;
-    /** Open duration in milliseconds before admitting a `half_open` probe (`>= 0`). @since 0.0.0-alpha.5 */
-    readonly breakForMs: number;
+    /** Open duration in milliseconds or a `DelayConfig` backoff before admitting a `half_open` probe. @since 0.0.0-alpha.5 */
+    readonly breakForMs: number | DelayConfig;
+    /** Optional cap in milliseconds on computed open durations (`<= 2147483647`). @since 0.0.0-alpha.5 */
+    readonly maxBreakForMs?: number;
     /** Optional clock (defaults to `SystemClock`). @since 0.0.0-alpha.5 */
     readonly clock?: Clock;
   }
@@ -729,6 +765,9 @@ declare module "vael:resilience" {
     /** Current number of queued waiters. @since 0.0.0-alpha.5 */
     readonly queued: number;
 
+    /** Current number of free in-flight slots. @since 0.0.0-alpha.5 */
+    readonly available: number;
+
     /**
      * Attempt to acquire an execution slot immediately without queueing.
      *
@@ -765,6 +804,27 @@ declare module "vael:resilience" {
     acquire(options?: {
       readonly signal?: import("vael:concurrency").AbortSignalLike;
     }): Promise<import("vael:concurrency").Permit>;
+
+    /**
+     * Acquire an execution slot, run `fn()`, and release the slot in `finally`.
+     *
+     * @param fn Operation to execute while holding the slot.
+     * @param options Optional `{ signal }` cancellation.
+     * @returns Promise resolving to the operation result.
+     * @example
+     * ```ts
+     * import { Bulkhead } from "vael:resilience";
+     *
+     * const bulkhead = new Bulkhead({ maxInFlight: 2, maxQueue: 1 });
+     * const out = await bulkhead.withPermit(async () => "done");
+     * console.log(out); // "done"
+     * ```
+     * @since 0.0.0-alpha.5
+     */
+    withPermit<T>(
+      fn: () => PromiseLike<T> | T,
+      options?: { readonly signal?: import("vael:concurrency").AbortSignalLike },
+    ): Promise<T>;
 
     /**
      * Execute an async or sync `Result`-returning operation guarded by this bulkhead.
@@ -1001,8 +1061,17 @@ declare module "vael:resilience" {
     readonly maxAttempts: number;
     /** Backoff delay strategy built via `Delay`. @since 0.0.0-alpha.5 */
     readonly delay: DelayConfig;
-    /** Optional elapsed retry time budget in milliseconds (`>= 0`). @since 0.0.0-alpha.5 */
+    /** Optional elapsed retry time budget in milliseconds (`0..2147483647`). @since 0.0.0-alpha.5 */
     readonly budgetMs?: number;
+    /**
+     * Optional server-hint hook returning a minimum delay in milliseconds for
+     * the failed attempt, or `null`/`undefined` to ignore.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly retryAfterMs?: (error: E, attempt: number) => number | null | undefined;
+    /** Optional cap in milliseconds applied to `retryAfterMs` hints. @since 0.0.0-alpha.5 */
+    readonly maxRetryAfterMs?: number;
     /** Optional predicate deciding whether a failure should be retried. @since 0.0.0-alpha.5 */
     readonly shouldRetry?: (error: E, attempt: number) => boolean;
     /** Optional observer called before sleeping between retry attempts. @since 0.0.0-alpha.5 */
@@ -1019,9 +1088,11 @@ declare module "vael:resilience" {
    * @since 0.0.0-alpha.5
    */
   export interface HedgeOptions {
-    /** Total hedged attempts to launch (`>= 1`). @since 0.0.0-alpha.5 */
+    /** Total hedged attempts to launch including the first (`1..=32`; alias `maxAttempts`). @since 0.0.0-alpha.5 */
     readonly maxHedges: number;
-    /** Delay in milliseconds before launching each subsequent hedged attempt (`>= 0`). @since 0.0.0-alpha.5 */
+    /** Alias for `maxHedges`; total attempts including the first (`1..=32`). @since 0.0.0-alpha.5 */
+    readonly maxAttempts?: number;
+    /** Delay in milliseconds before launching each subsequent hedged attempt (`0..=2147483647`). @since 0.0.0-alpha.5 */
     readonly delayMs: number;
   }
 
@@ -1230,9 +1301,11 @@ declare module "vael:resilience" {
     bulkhead(bulkhead: Bulkhead): PolicySpec<unknown, unknown, never, never, "sync">;
 
     /**
-     * Create a rate-limit policy calling `limiter.tryAcquire(1)`.
+     * Create a rate-limit policy calling `limiter.tryAcquire(cost)` (mode
+     * `"fail"`) or awaiting `limiter.acquire({ cost, signal })` (mode `"delay"`).
      *
      * @param limiter Shared `RateLimiter` instance.
+     * @param options Optional `{ cost, mode }` (`cost` defaults to `1`, `mode` to `"fail"`).
      * @returns Frozen `PolicySpec`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `limiter` is not a `RateLimiter`.
      * @example
@@ -1247,7 +1320,13 @@ declare module "vael:resilience" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    rateLimit(limiter: RateLimiter): PolicySpec<unknown, unknown, never, never, "sync">;
+    rateLimit(
+      limiter: RateLimiter,
+      options?: {
+        readonly cost?: number;
+        readonly mode?: "fail" | "delay";
+      },
+    ): PolicySpec<unknown, unknown, never, never, "sync">;
 
     /**
      * Create a hedging policy (async `Pipeline.execute` only; requires `{ idempotent: true }`).
@@ -1286,7 +1365,8 @@ declare module "vael:resilience" {
      * @since 0.0.0-alpha.5
      */
     hedge(options: {
-      readonly maxHedges: number;
+      readonly maxHedges?: number;
+      readonly maxAttempts?: number;
       readonly delayMs: number;
     }): PolicySpec<unknown, unknown, never, never, "async">;
 

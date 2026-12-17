@@ -24,12 +24,25 @@ declare module "vael:uuid" {
   export type UuidErrorCode = "VAEL_UUID_RANDOM" | "VAEL_UUID_CLOCK" | "VAEL_UUID_INTERNAL";
 
   /**
+   * Error thrown by `vael:uuid` generators on entropy, clock-range, or
+   * allocation failure.
+   *
+   * @since 0.0.0-alpha.0
+   */
+  export interface UuidError extends Error {
+    /** Stable machine-readable code. @since 0.0.0-alpha.0 */
+    readonly code: UuidErrorCode;
+    /** Fixed non-secret diagnostic (OS error number or category) on random failures. @since 0.0.0-alpha.0 */
+    readonly cause?: string;
+  }
+
+  /**
    * Generate a canonical lowercase RFC 9562 version 4 (random) UUID string
    * (36 characters) using the OS CSPRNG.
    *
    * @returns Canonical 36-character lowercase RFC 9562 UUIDv4 string.
    * @throws {TypeError} when any argument is supplied.
-   * @throws {Error} with `code = "VAEL_UUID_RANDOM"` when the OS CSPRNG fails.
+   * @throws {UuidError} with `code = "VAEL_UUID_RANDOM"` when the OS CSPRNG fails.
    * @example
    * ```ts
    * import { v4 } from "vael:uuid";
@@ -51,7 +64,13 @@ declare module "vael:uuid" {
    *
    * @returns Canonical 36-character lowercase RFC 9562 UUIDv7 string.
    * @throws {TypeError} when any argument is supplied.
-   * @throws {Error} with `code` `"VAEL_UUID_CLOCK"` or `"VAEL_UUID_RANDOM"`.
+   * @throws {UuidError} with `code` `"VAEL_UUID_CLOCK"` or `"VAEL_UUID_RANDOM"`.
+   *
+   * The creation time is readable by anyone holding the ID; use `v4()` for
+   * identifiers exposed to untrusted parties. Within one millisecond, a
+   * monotonic 12-bit counter keeps generation order (RFC 9562 §6.2 Method 1);
+   * a backward clock step can still produce an earlier timestamp than an ID
+   * issued before the step.
    * @example
    * ```ts
    * import { v7 } from "vael:uuid";

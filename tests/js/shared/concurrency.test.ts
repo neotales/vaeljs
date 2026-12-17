@@ -394,7 +394,7 @@ test("Queue supports default capacity 64, overflow modes, undefined payloads, cl
   const rejectQ = new Queue<number>({ capacity: 1, overflow: "reject" });
   assert.strictEquals(await rejectQ.push(1), true);
   const fullErr = await assert.rejects(() => rejectQ.push(2), ConcurrencyError);
-  assert.strictEquals(fullErr.code, "VAEL_CONCURRENCY_INVALID_ARGUMENT");
+  assert.strictEquals(fullErr.code, "VAEL_CONCURRENCY_FULL");
 
   // Closed queue throws VAEL_CONCURRENCY_CLOSED on tryPush and drains buffered items on take.
   const closeQ = new Queue<number>({ capacity: 4 });
@@ -736,8 +736,10 @@ test("sleep and timeout use real host timers cleanly with cancellation and no un
   const elapsedMs = Date.now() - startMs;
   assert.ok(elapsedMs < 5000, `cancelled sleep took too long: ${elapsedMs}ms`);
 
-  await assert.rejects(() => sleep(-1), RangeError);
-  await assert.rejects(() => sleep(Number.NaN), RangeError);
+  const sleepErr = await assert.rejects(() => sleep(-1), ConcurrencyError);
+  assert.strictEquals(sleepErr.code, "VAEL_CONCURRENCY_INVALID_ARGUMENT");
+  const sleepNaNErr = await assert.rejects(() => sleep(Number.NaN), ConcurrencyError);
+  assert.strictEquals(sleepNaNErr.code, "VAEL_CONCURRENCY_INVALID_ARGUMENT");
 
   // timeout(fn, ms) resolves when fast.
   const fast = await timeout(async () => {

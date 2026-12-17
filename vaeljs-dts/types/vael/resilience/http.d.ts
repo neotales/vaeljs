@@ -35,7 +35,7 @@ declare module "vael:resilience/http" {
 
     /**
      * Maximum delay cap in milliseconds (`>= 0` or `Infinity`, defaults to
-     * `Infinity`).
+     * `2147483647` to stay within the timer contract).
      *
      * @since 0.0.0-alpha.5
      */
@@ -43,13 +43,30 @@ declare module "vael:resilience/http" {
   }
 
   /**
+   * Options accepted by `retryStatus(status, options)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface RetryStatusOptions {
+    /**
+     * Which 5xx range to retry: `"all"` (`500..=599`, default) or
+     * `"transient"` (`500`, `502`, `503`, `504` only).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly includeServerError?: "all" | "transient";
+  }
+
+  /**
    * Return whether an HTTP response `status` code is retryable (`408`, `429`,
-   * or `500..=599`).
+   * or `500..=599` by default; opt into the transient-only set with
+   * `{ includeServerError: "transient" }`).
    *
    * Non-integer or non-numeric values return `false`.
    *
    * @param status HTTP status code to classify.
-   * @returns `true` if `status` is `408`, `429`, or `500..=599`.
+   * @param options Optional `{ includeServerError }` mode.
+   * @returns `true` if `status` is retryable under the chosen mode.
    * @example
    * ```ts
    * import { retryStatus } from "vael:resilience/http";
@@ -59,7 +76,7 @@ declare module "vael:resilience/http" {
    * ```
    * @since 0.0.0-alpha.5
    */
-  export function retryStatus(status: number): boolean;
+  export function retryStatus(status: number, options?: RetryStatusOptions): boolean;
 
   /**
    * Parse an HTTP `Retry-After` header value (`delta-seconds` or IMF-fixdate /

@@ -30,6 +30,20 @@
  */
 declare module "vael:concurrency" {
   /**
+   * Event object delivered to `"abort"` listeners.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface AbortEventLike {
+    /** Event type (`"abort"`). @since 0.0.0-alpha.5 */
+    readonly type: "abort";
+    /** Signal that dispatched the event. @since 0.0.0-alpha.5 */
+    readonly target: unknown;
+    /** Current target while dispatching. @since 0.0.0-alpha.5 */
+    readonly currentTarget: unknown;
+  }
+
+  /**
    * Minimal abort-signal contract interoperable with `CancellationSignal` and
    * standard abort controllers.
    *
@@ -59,7 +73,11 @@ declare module "vael:concurrency" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    addEventListener(type: "abort", listener: () => void, options?: { readonly once?: boolean }): void;
+    addEventListener(
+      type: "abort",
+      listener: ((event: AbortEventLike) => void) | { handleEvent(event: AbortEventLike): void },
+      options?: { readonly once?: boolean },
+    ): void;
 
     /**
      * Unregister a previously registered `"abort"` listener.
@@ -78,7 +96,10 @@ declare module "vael:concurrency" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    removeEventListener?(type: "abort", listener: () => void): void;
+    removeEventListener?(
+      type: "abort",
+      listener: ((event: AbortEventLike) => void) | { handleEvent(event: AbortEventLike): void },
+    ): void;
   }
 
   /**
@@ -135,7 +156,10 @@ declare module "vael:concurrency" {
     | "VAEL_CONCURRENCY_INVALID_ARGUMENT"
     | "VAEL_CONCURRENCY_NO_TIMER"
     | "VAEL_CONCURRENCY_CLOSED"
-    | "VAEL_CONCURRENCY_SCOPE_CLOSED";
+    | "VAEL_CONCURRENCY_SCOPE_CLOSED"
+    | "VAEL_CONCURRENCY_DEADLOCK"
+    | "VAEL_CONCURRENCY_FULL"
+    | "VAEL_CONCURRENCY_TOO_MANY_WAITERS";
 
   /**
    * Error raised by `vael:concurrency` primitives for invalid arguments,
@@ -180,6 +204,14 @@ declare module "vael:concurrency" {
      * @since 0.0.0-alpha.5
      */
     readonly code: ConcurrencyErrorCode;
+
+    /**
+     * Discriminant tag (`"ConcurrencyError"`), branded as a `TaggedError` so
+     * `isTaggedError`, `matchError`, `findCause`, and `formatError` accept it.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly _tag: "ConcurrencyError";
   }
 
   /**
@@ -239,7 +271,11 @@ declare module "vael:concurrency" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    addEventListener(type: "abort", listener: () => void, options?: { readonly once?: boolean }): void;
+    addEventListener(
+      type: "abort",
+      listener: ((event: AbortEventLike) => void) | { handleEvent(event: AbortEventLike): void },
+      options?: { readonly once?: boolean },
+    ): void;
 
     /**
      * Unregister a previously registered `"abort"` listener.
@@ -257,7 +293,27 @@ declare module "vael:concurrency" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    removeEventListener(type: "abort", listener: () => void): void;
+    removeEventListener(
+      type: "abort",
+      listener: ((event: AbortEventLike) => void) | { handleEvent(event: AbortEventLike): void },
+    ): void;
+
+    /**
+     * Dispose helper attached to `CancellationSignal.any()` and
+     * `CancellationSignal.timeout()` signals; cancels the source and cleans up
+     * parent listeners / timers.
+     *
+     * @example
+     * ```ts
+     * import { CancellationSignal } from "vael:concurrency";
+     *
+     * const signal = CancellationSignal.timeout(60_000);
+     * signal.dispose?.();
+     * console.log(signal.aborted); // true
+     * ```
+     * @since 0.0.0-alpha.5
+     */
+    dispose?(): void;
 
     /**
      * Subscribe to cancellation and receive the cancellation `reason`,
@@ -317,7 +373,8 @@ declare module "vael:concurrency" {
 
     /**
      * Create a `CancellationSignal` that aborts when any signal in `signals`
-     * aborts.
+     * aborts. The returned signal exposes `dispose()` (and `[Symbol.dispose]`)
+     * to unlink all parent listeners when no longer needed.
      *
      * @param signals Iterable of parent `AbortSignalLike` instances.
      * @returns Composite `CancellationSignal`.
@@ -341,7 +398,8 @@ declare module "vael:concurrency" {
      * `ms` milliseconds.
      *
      * @param ms Delay in milliseconds (`0..=2_147_483_647`).
-     * @returns Timer-backed `CancellationSignal`.
+     * @returns Timer-backed `CancellationSignal` with `dispose()`/`[Symbol.dispose]`
+     * to cancel the pending host timer early.
      * @throws {ConcurrencyError} (`VAEL_CONCURRENCY_INVALID_ARGUMENT` or `VAEL_CONCURRENCY_NO_TIMER`).
      * @example
      * ```ts
@@ -503,7 +561,7 @@ declare module "vael:concurrency" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    resolve(value: T | PromiseLike<T>): boolean;
+    resolve(value?: T | PromiseLike<T>): boolean;
 
     /**
      * Reject `promise` if not already settled.
@@ -587,6 +645,38 @@ declare module "vael:concurrency" {
      * @since 0.0.0-alpha.5
      */
     readonly signal?: AbortSignalLike;
+
+    /**
+     * Optional short-hand deadline in milliseconds; rejects with `TimeoutError`
+     * when the wait is not satisfied in time.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly timeoutMs?: number;
+  }
+
+  /**
+   * Options accepted by `new Semaphore(...)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface SemaphoreOptions {
+    /** Positive integer capacity (`>= 1`). @since 0.0.0-alpha.5 */
+    readonly maxPermits: number;
+    /** Maximum concurrent waiters (positive integer, defaults to 65536). @since 0.0.0-alpha.5 */
+    readonly maxWaiters?: number;
+  }
+
+  /**
+   * Options accepted by `new Latch(...)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface LatchOptions {
+    /** Initial open state (defaults to `false`). @since 0.0.0-alpha.5 */
+    readonly initialOpen?: boolean;
+    /** Maximum concurrent waiters (positive integer, defaults to 65536). @since 0.0.0-alpha.5 */
+    readonly maxWaiters?: number;
   }
 
   /**
@@ -636,10 +726,14 @@ declare module "vael:concurrency" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    constructor(maxPermits: number);
+    constructor(maxPermits: number, options?: { readonly maxWaiters?: number });
+    constructor(options: SemaphoreOptions);
 
     /** Configured maximum permit count. @since 0.0.0-alpha.5 */
     readonly maxPermits: number;
+
+    /** Maximum concurrent waiters (defaults to 65536). @since 0.0.0-alpha.5 */
+    readonly maxWaiters: number;
 
     /** Number of currently available permits. @since 0.0.0-alpha.5 */
     readonly available: number;
@@ -825,7 +919,8 @@ declare module "vael:concurrency" {
      * ```
      * @since 0.0.0-alpha.5
      */
-    constructor(initialOpen?: boolean);
+    constructor(initialOpen?: boolean, options?: { readonly maxWaiters?: number });
+    constructor(options: LatchOptions);
 
     /** Whether the latch is currently open (subsequent `wait()` resolves immediately). @since 0.0.0-alpha.5 */
     readonly isOpen: boolean;
@@ -910,11 +1005,20 @@ declare module "vael:concurrency" {
    */
   export interface QueueOptions {
     /**
-     * Maximum buffered item count (positive integer or `Infinity`, defaults to `64`).
+     * Maximum buffered item count (positive integer or `Infinity`, defaults to
+     * `64`). This bounds buffered items only, not blocked waiters.
      *
      * @since 0.0.0-alpha.5
      */
     readonly capacity?: number;
+
+    /**
+     * Maximum concurrent blocked push+take waiters (positive integer, defaults
+     * to `65536`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly maxWaiters?: number;
 
     /**
      * Strategy when the buffer is full (defaults to `"block"`).
@@ -973,6 +1077,9 @@ declare module "vael:concurrency" {
     /** Maximum buffered item count. @since 0.0.0-alpha.5 */
     readonly capacity: number;
 
+    /** Maximum concurrent blocked waiters (defaults to 65536). @since 0.0.0-alpha.5 */
+    readonly maxWaiters: number;
+
     /** Current number of buffered items. @since 0.0.0-alpha.5 */
     readonly size: number;
 
@@ -1002,7 +1109,7 @@ declare module "vael:concurrency" {
      * @param value Item to enqueue.
      * @param options Optional `{ signal }` to abort blocked waiting.
      * @returns Promise resolving to `true` if enqueued/delivered or `false` under `"drop-newest"`.
-     * @throws {ConcurrencyError} (`VAEL_CONCURRENCY_CLOSED` or `VAEL_CONCURRENCY_INVALID_ARGUMENT` under `"reject"`).
+     * @throws {ConcurrencyError} (`VAEL_CONCURRENCY_CLOSED` or `VAEL_CONCURRENCY_FULL` under `"reject"`).
      * @example
      * ```ts
      * import { Queue } from "vael:concurrency";
@@ -1042,6 +1149,10 @@ declare module "vael:concurrency" {
     /**
      * Dequeue the next item, waiting until available or rejecting on close/fail/cancel.
      *
+     * Native Promise resolution is used, so a thenable payload is assimilated by
+     * the returned Promise. Use {@link Queue.takeEnvelope} to retrieve the raw
+     * payload without Promise assimilation.
+     *
      * @param options Optional `{ signal }` to abort waiting.
      * @returns Promise resolving to the next dequeued item.
      * @throws {ConcurrencyError} (`VAEL_CONCURRENCY_CLOSED`) when closed and empty.
@@ -1056,6 +1167,29 @@ declare module "vael:concurrency" {
      * @since 0.0.0-alpha.5
      */
     take(options?: WaitOptions): Promise<T>;
+
+    /**
+     * Dequeue the next item as a raw `{ value }` envelope, waiting until
+     * available or rejecting on close/fail/cancel.
+     *
+     * The returned Promise always resolves with a null-prototype envelope
+     * object, so arbitrary payloads remain retrievable without native Promise
+     * assimilation even when `Object.prototype.then` is poisoned.
+     *
+     * @param options Optional `{ signal }` to abort waiting.
+     * @returns Promise resolving to `{ value }` with the raw payload.
+     * @throws {ConcurrencyError} (`VAEL_CONCURRENCY_CLOSED`) when closed and empty.
+     * @example
+     * ```ts
+     * import { Queue } from "vael:concurrency";
+     *
+     * const q = new Queue<Promise<number> | { id: string }>();
+     * await q.push(payload);
+     * const { value } = await q.takeEnvelope();
+     * ```
+     * @since 0.0.0-alpha.5
+     */
+    takeEnvelope(options?: WaitOptions): Promise<{ readonly value: T }>;
 
     /**
      * Close the queue gracefully: pending/future pushes reject with
@@ -1077,7 +1211,9 @@ declare module "vael:concurrency" {
 
     /**
      * Fail the queue with `error`: pending pushes reject with
-     * `VAEL_CONCURRENCY_CLOSED` (`cause: error`), and empty reads reject/throw `error`.
+     * `VAEL_CONCURRENCY_CLOSED` (`cause: error`), empty reads reject/throw
+     * `error`, and buffered items remain readable until drained (a later
+     * `fail()` overrides `close()` so late failures are never discarded).
      *
      * @param error Failure value propagated to consumers.
      * @example
@@ -1437,6 +1573,15 @@ declare module "vael:concurrency" {
      * @since 0.0.0-alpha.5
      */
     readonly signal?: AbortSignalLike;
+
+    /**
+     * Whether combinators wait for cancelled/failed siblings to settle before
+     * returning (`true` for `all`/`map`/`allSettled`, `false` for
+     * `race`/`raceOk`). Ignored tasks still have rejection handlers.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly awaitLosers?: boolean;
   }
 
   /**
@@ -1594,7 +1739,7 @@ declare module "vael:concurrency" {
    */
   export function race<T>(
     tasks: Iterable<TaskFn<T>>,
-    options?: WaitOptions,
+    options?: ConcurrencyOptions,
   ): Promise<T>;
 
   /**
@@ -1622,7 +1767,7 @@ declare module "vael:concurrency" {
    */
   export function raceOk<T>(
     tasks: Iterable<TaskFn<T>>,
-    options?: WaitOptions,
+    options?: ConcurrencyOptions,
   ): Promise<T>;
 
   /**

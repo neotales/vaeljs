@@ -915,21 +915,19 @@ test("Wave 6 regressions: Policy.hedge abort/events/deadlines, CircuitBreaker ep
   monoClock.set(200);
   assert.throws(() => monoClock.set(150), RangeError);
 
-  // 9. Delay.jitteredExponential huge baseMs with random: () => 0 never returns NaN.
-  const hugeJitter = Delay.jitteredExponential({
-    baseMs: Number.MAX_VALUE / 2,
-    maxMs: Number.MAX_VALUE,
-    random: () => 0,
-  });
-  const hugeDelays: number[] = [];
-  retrySync(() => fail("e"), {
-    maxAttempts: 3,
-    delay: hugeJitter,
-    sleeper: () => {},
-    onRetry: (_a, ms) => hugeDelays.push(ms),
-  });
-  assert.strictEquals(Number.isNaN(hugeDelays[0]), false);
-  assert.strictEquals(hugeDelays[0], Number.MAX_VALUE / 2);
+  // 9. Delay values beyond the timer contract are rejected at construction.
+  const hugeDelay = assert.throws(
+    () =>
+      Delay.jitteredExponential({
+        baseMs: Number.MAX_VALUE / 2,
+        maxMs: Number.MAX_VALUE,
+        random: () => 0,
+      }),
+    ResilienceError,
+  );
+  assert.strictEquals(hugeDelay.code, "VAEL_RESILIENCE_INVALID_POLICY");
+  const overTimerDelay = assert.throws(() => Delay.fixed(3_000_000_000), ResilienceError);
+  assert.strictEquals(overTimerDelay.code, "VAEL_RESILIENCE_INVALID_POLICY");
 
   // 10. Forged Policy.breaker / bulkhead / rateLimit objects are rejected.
   const forgedBreaker = Object.create(CircuitBreaker.prototype) as CircuitBreaker;
