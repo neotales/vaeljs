@@ -564,7 +564,10 @@ pub(super) fn install<'js>(
         feature = "vael-trace"
     ))]
     let env_store = match worker_env {
-        Some(snapshot) => Rc::new(RefCell::new(SharedEnvStore::from_snapshot(snapshot))),
+        Some(snapshot) => Rc::new(RefCell::new(
+            SharedEnvStore::from_snapshot(snapshot)
+                .map_err(|error| Exception::throw_range(ctx, &error.to_string()))?,
+        )),
         None => match shared_env_store {
             Some(shared) => Rc::clone(shared),
             None => Rc::new(RefCell::new(if in_virtual_fs {
@@ -1223,6 +1226,63 @@ fn process_env_key_valid(key: &str) -> bool {
     !key.is_empty() && !key.contains('=') && !key.contains('\0')
 }
 
+/// JS-visible `process.env` keys (including inherited worker snapshots) may
+/// contain `=`; only empty keys and NUL bytes are refused.
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn process_env_snapshot_key_valid(key: &str) -> bool {
+    !key.is_empty() && !key.contains('\0')
+}
+
+/// Explicit bounds for JS-visible `process.env` entries and worker snapshots.
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+const MAX_PROCESS_ENV_KEY_BYTES: usize = 4 * 1024;
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+const MAX_PROCESS_ENV_VALUE_BYTES: usize = 1024 * 1024;
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+const MAX_PROCESS_ENV_ENTRIES: usize = 4_096;
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+const MAX_PROCESS_ENV_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
 #[cfg(any(
     feature = "vael-env",
     feature = "node-compat",
@@ -1234,6 +1294,197 @@ fn process_env_key_valid(key: &str) -> bool {
 ))]
 fn process_env_value_valid(value: &str) -> bool {
     !value.contains('\0')
+}
+
+#[cfg(feature = "vael-env")]
+fn process_env_store_error(error: vaeljs_std::env::StdEnvError) -> ProcessEnvError {
+    use vaeljs_std::env::StdEnvError;
+    match error {
+        StdEnvError::InvalidKey { .. } => ProcessEnvError::InvalidKey,
+        StdEnvError::NulValue => ProcessEnvError::InvalidValue,
+        _ => ProcessEnvError::StoreRejected,
+    }
+}
+
+/// Rejection reasons for bounded JS-visible `process.env` mutations and
+/// explicit worker environment snapshots.
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessEnvError {
+    /// The key is empty or contains a NUL byte.
+    InvalidKey,
+    /// The key exceeds [`MAX_PROCESS_ENV_KEY_BYTES`].
+    KeyTooLarge,
+    /// The value contains a NUL byte.
+    InvalidValue,
+    /// The value exceeds [`MAX_PROCESS_ENV_VALUE_BYTES`].
+    ValueTooLarge,
+    /// Adding the entry would exceed [`MAX_PROCESS_ENV_ENTRIES`].
+    TooManyEntries,
+    /// Adding or updating the entry would exceed [`MAX_PROCESS_ENV_TOTAL_BYTES`].
+    TotalBytesExceeded,
+    /// The backing environment store rejected the update for another reason.
+    StoreRejected,
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+impl ProcessEnvError {
+    /// Human-readable, non-secret description of the rejected environment write.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::InvalidKey => "process.env key must be non-empty and must not contain NUL",
+            Self::KeyTooLarge => "process.env key exceeds the supported byte limit",
+            Self::InvalidValue => "process.env value must not contain NUL",
+            Self::ValueTooLarge => "process.env value exceeds the supported byte limit",
+            Self::TooManyEntries => "process.env exceeds the supported entry limit",
+            Self::TotalBytesExceeded => "process.env exceeds the supported total byte limit",
+            Self::StoreRejected => "process.env backing store rejected the environment update",
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+impl std::fmt::Display for ProcessEnvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn validate_process_env_entry(key: &str, value: &str) -> std::result::Result<(), ProcessEnvError> {
+    if !process_env_snapshot_key_valid(key) {
+        return Err(ProcessEnvError::InvalidKey);
+    }
+    if key.len() > MAX_PROCESS_ENV_KEY_BYTES {
+        return Err(ProcessEnvError::KeyTooLarge);
+    }
+    if !process_env_value_valid(value) {
+        return Err(ProcessEnvError::InvalidValue);
+    }
+    if value.len() > MAX_PROCESS_ENV_VALUE_BYTES {
+        return Err(ProcessEnvError::ValueTooLarge);
+    }
+    Ok(())
+}
+
+/// Sorts snapshot entries by key and, on Windows, collapses case-equivalent
+/// aliases deterministically so materialization never depends on `HashMap`
+/// iteration order.
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn sorted_process_env_snapshot(
+    snapshot: &std::collections::HashMap<String, String>,
+) -> Vec<(&String, &String)> {
+    sorted_process_env_snapshot_with_alias_collapse(snapshot, cfg!(windows))
+}
+
+/// Sorts snapshot entries by key and optionally collapses case-equivalent
+/// aliases, keeping the lexicographically first spelling.
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn sorted_process_env_snapshot_with_alias_collapse(
+    snapshot: &std::collections::HashMap<String, String>,
+    collapse_aliases: bool,
+) -> Vec<(&String, &String)> {
+    let mut entries: Vec<(&String, &String)> = snapshot.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    if collapse_aliases {
+        let mut seen_aliases = HashSet::new();
+        entries.retain(|(key, _)| seen_aliases.insert(process_env_key_alias(key)));
+    }
+    entries
+}
+
+/// Rejects an explicit worker environment snapshot whose entries cannot all be
+/// admitted identically; `Ok(())` means the snapshot fits every process-env bound.
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+pub(crate) fn validate_process_env_snapshot(
+    snapshot: &std::collections::HashMap<String, String>,
+) -> std::result::Result<(), ProcessEnvError> {
+    let mut total_bytes = 0usize;
+    for (entries, (key, value)) in sorted_process_env_snapshot(snapshot)
+        .into_iter()
+        .enumerate()
+    {
+        validate_process_env_entry(key, value)?;
+        let entry_bytes = key.len().saturating_add(value.len());
+        let next_total = total_bytes.saturating_add(entry_bytes);
+        if entries >= MAX_PROCESS_ENV_ENTRIES {
+            return Err(ProcessEnvError::TooManyEntries);
+        }
+        if next_total > MAX_PROCESS_ENV_TOTAL_BYTES {
+            return Err(ProcessEnvError::TotalBytesExceeded);
+        }
+        total_bytes = next_total;
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn process_env_key_alias(key: &str) -> String {
+    key.to_uppercase()
 }
 
 #[cfg(any(
@@ -1248,7 +1499,7 @@ fn process_env_value_valid(value: &str) -> bool {
 fn process_env_keys_equal(candidate: &str, key: &str) -> bool {
     #[cfg(windows)]
     {
-        candidate.to_uppercase() == key.to_uppercase()
+        process_env_key_alias(candidate) == process_env_key_alias(key)
     }
     #[cfg(not(windows))]
     {
@@ -1269,7 +1520,7 @@ fn process_env_map_get(
     map: &std::collections::HashMap<String, String>,
     key: &str,
 ) -> Option<String> {
-    if !process_env_key_valid(key) {
+    if !process_env_snapshot_key_valid(key) {
         return None;
     }
     if cfg!(windows) {
@@ -1292,7 +1543,7 @@ fn process_env_map_get(
 ))]
 #[allow(dead_code)]
 fn process_env_map_remove(map: &mut std::collections::HashMap<String, String>, key: &str) {
-    if !process_env_key_valid(key) {
+    if !process_env_snapshot_key_valid(key) {
         return;
     }
     if cfg!(windows) {
@@ -1322,7 +1573,7 @@ fn process_env_map_insert(
     key: &str,
     value: &str,
 ) {
-    if !process_env_key_valid(key) || !process_env_value_valid(value) {
+    if !process_env_snapshot_key_valid(key) || !process_env_value_valid(value) {
         return;
     }
     if cfg!(windows)
@@ -1347,12 +1598,15 @@ fn process_env_map_insert(
     feature = "vael-trace"
 ))]
 impl SharedEnvStore {
-    pub(super) fn from_snapshot(snapshot: &std::collections::HashMap<String, String>) -> Self {
+    pub(super) fn from_snapshot(
+        snapshot: &std::collections::HashMap<String, String>,
+    ) -> std::result::Result<Self, ProcessEnvError> {
+        validate_process_env_snapshot(snapshot)?;
         let mut store = Self::default();
-        for (k, v) in snapshot {
-            store.insert_raw(k, v);
+        for (key, value) in sorted_process_env_snapshot(snapshot) {
+            store.insert_snapshot(key, value)?;
         }
-        store
+        Ok(store)
     }
 
     /// Creates the per-runtime overlay store seeded from the host process
@@ -1369,27 +1623,157 @@ impl SharedEnvStore {
             if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
                 continue;
             }
-            store.insert_raw(&key, &value);
+            store.insert_host(&key, &value);
         }
         store
     }
 
-    pub(super) fn insert_raw(&mut self, key: &str, value: &str) {
-        if !process_env_key_valid(key) || !process_env_value_valid(value) {
-            return;
-        }
+    fn current_usage(&self) -> (usize, usize) {
+        let mut entries = 0usize;
+        let mut total_bytes = 0usize;
         #[cfg(feature = "vael-env")]
         {
-            if self.memory.set(key, value).is_ok() {
-                process_env_map_remove(&mut self.extra, key);
-            } else {
-                let _ = self.memory.remove(key);
+            for (key, value) in self.memory.entries() {
+                entries += 1;
+                total_bytes = total_bytes.saturating_add(key.len().saturating_add(value.len()));
+            }
+            for (key, value) in &self.extra {
+                entries += 1;
+                total_bytes = total_bytes.saturating_add(key.len().saturating_add(value.len()));
+            }
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            for (key, value) in &self.vars {
+                entries += 1;
+                total_bytes = total_bytes.saturating_add(key.len().saturating_add(value.len()));
+            }
+        }
+        (entries, total_bytes)
+    }
+
+    fn existing_value_bytes(&self, key: &str) -> Option<usize> {
+        #[cfg(feature = "vael-env")]
+        {
+            self.memory
+                .entries()
+                .iter()
+                .find(|(candidate, _)| process_env_keys_equal(candidate, key))
+                .map(|(_, value)| value.len())
+                .or_else(|| {
+                    self.extra
+                        .iter()
+                        .find(|(candidate, _)| process_env_keys_equal(candidate, key))
+                        .map(|(_, value)| value.len())
+                })
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            self.vars
+                .iter()
+                .find(|(candidate, _)| process_env_keys_equal(candidate, key))
+                .map(|(_, value)| value.len())
+        }
+    }
+
+    fn check_entry(&self, key: &str, value: &str) -> std::result::Result<(), ProcessEnvError> {
+        validate_process_env_entry(key, value)?;
+        let (entries, total_bytes) = self.current_usage();
+        match self.existing_value_bytes(key) {
+            Some(old_value_bytes) => {
+                // Updating an existing key keeps its stored spelling (including
+                // case-insensitive matches on Windows), so only the value length
+                // changes in the total-byte budget.
+                let new_total = total_bytes
+                    .saturating_sub(old_value_bytes)
+                    .saturating_add(value.len());
+                if new_total > MAX_PROCESS_ENV_TOTAL_BYTES {
+                    return Err(ProcessEnvError::TotalBytesExceeded);
+                }
+            }
+            None => {
+                if entries >= MAX_PROCESS_ENV_ENTRIES {
+                    return Err(ProcessEnvError::TooManyEntries);
+                }
+                let new_total = total_bytes
+                    .saturating_add(key.len())
+                    .saturating_add(value.len());
+                if new_total > MAX_PROCESS_ENV_TOTAL_BYTES {
+                    return Err(ProcessEnvError::TotalBytesExceeded);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_checked(
+        &mut self,
+        key: &str,
+        value: &str,
+    ) -> std::result::Result<(), ProcessEnvError> {
+        self.check_entry(key, value)?;
+        self.insert_snapshot(key, value)
+    }
+
+    /// Loads a native host process-environment entry without applying the
+    /// worker `process.env` admission bounds. Host environments can legitimately
+    /// exceed the JS-visible limits, and startup must not silently truncate
+    /// them (especially in builds without `vael-env`).
+    fn insert_host(&mut self, key: &str, value: &str) {
+        #[cfg(feature = "vael-env")]
+        {
+            if key.contains('=') {
                 process_env_map_insert(&mut self.extra, key, value);
+                return;
+            }
+            match self.memory.set(key, value) {
+                Ok(()) => process_env_map_remove(&mut self.extra, key),
+                Err(_) => {
+                    let _ = self.memory.remove(key);
+                    process_env_map_insert(&mut self.extra, key, value);
+                }
             }
         }
         #[cfg(not(feature = "vael-env"))]
         {
             process_env_map_insert(&mut self.vars, key, value);
+        }
+    }
+
+    /// Seeds a worker `process.env` snapshot. Explicit worker environments may
+    /// include non-OS keys such as `odd=key`; those remain JS-visible only and
+    /// are filtered out of OS child-process environment snapshots. Keys
+    /// rejected by `MemoryEnvStore` for size/count/NUL reasons never fall back
+    /// into the overlay map.
+    pub(super) fn insert_snapshot(
+        &mut self,
+        key: &str,
+        value: &str,
+    ) -> std::result::Result<(), ProcessEnvError> {
+        validate_process_env_entry(key, value)?;
+        #[cfg(feature = "vael-env")]
+        {
+            if key.contains('=') {
+                process_env_map_insert(&mut self.extra, key, value);
+                return Ok(());
+            }
+            match self.memory.set(key, value) {
+                Ok(()) => {
+                    process_env_map_remove(&mut self.extra, key);
+                    Ok(())
+                }
+                Err(vaeljs_std::env::StdEnvError::InvalidKey { .. }) => {
+                    let _ = self.memory.remove(key);
+                    process_env_map_insert(&mut self.extra, key, value);
+                    Ok(())
+                }
+                Err(error) => Err(process_env_store_error(error)),
+            }
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            process_env_map_insert(&mut self.vars, key, value);
+            Ok(())
         }
     }
 
@@ -1508,13 +1892,14 @@ impl SharedEnvStore {
             .entries()
             .iter()
             .chain(self.extra.iter())
+            .filter(|(k, v)| process_env_key_valid(k) && process_env_value_valid(v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
 
     #[cfg(feature = "node-compat")]
     pub(super) fn process_get(&self, key: &str) -> Option<String> {
-        if !process_env_key_valid(key) {
+        if !process_env_snapshot_key_valid(key) {
             return None;
         }
         #[cfg(feature = "vael-env")]
@@ -1530,18 +1915,24 @@ impl SharedEnvStore {
     }
 
     #[cfg(feature = "node-compat")]
-    pub(super) fn process_set(&mut self, key: &str, value: &str) {
-        self.insert_raw(key, value);
+    pub(super) fn process_set(
+        &mut self,
+        key: &str,
+        value: &str,
+    ) -> std::result::Result<(), ProcessEnvError> {
+        self.insert_checked(key, value)
     }
 
     #[cfg(feature = "node-compat")]
     pub(super) fn process_delete(&mut self, key: &str) {
-        if !process_env_key_valid(key) {
+        if !process_env_snapshot_key_valid(key) {
             return;
         }
         #[cfg(feature = "vael-env")]
         {
-            let _ = self.memory.remove(key);
+            if !key.contains('=') {
+                let _ = self.memory.remove(key);
+            }
             process_env_map_remove(&mut self.extra, key);
         }
         #[cfg(not(feature = "vael-env"))]
@@ -1599,6 +1990,7 @@ impl SharedEnvStore {
                     .entries()
                     .iter()
                     .chain(self.extra.iter())
+                    .filter(|(k, v)| process_env_key_valid(k) && process_env_value_valid(v))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             }
@@ -1606,6 +1998,7 @@ impl SharedEnvStore {
             {
                 self.vars
                     .iter()
+                    .filter(|(k, v)| process_env_key_valid(k) && process_env_value_valid(v))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             }
@@ -3983,4 +4376,101 @@ pub(super) fn captured_boot_intrinsics<'js>(ctx: &Ctx<'js>) -> Result<Object<'js
         .userdata::<VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
     state.boot_intrinsics.clone().restore(ctx)
+}
+
+#[cfg(all(test, feature = "vael-env", feature = "node-compat"))]
+mod process_env_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn process_delete_removes_retained_oversized_host_key() {
+        let key = "L".repeat(MAX_PROCESS_ENV_KEY_BYTES + 1);
+        let mut store = SharedEnvStore::default();
+        store.insert_host(&key, "host-value");
+        assert_eq!(store.process_get(&key).as_deref(), Some("host-value"));
+        assert!(
+            store
+                .process_entries()
+                .iter()
+                .any(|(candidate, value)| candidate == &key && value == "host-value")
+        );
+        store.process_delete(&key);
+        assert_eq!(store.process_get(&key), None);
+        assert!(
+            !store
+                .process_entries()
+                .iter()
+                .any(|(candidate, _)| candidate == &key)
+        );
+    }
+
+    #[test]
+    fn insert_host_keeps_backing_store_rejections_in_overlay() {
+        let mut store = SharedEnvStore::default();
+        store.insert_host("HOST-DASHED", "kept");
+        assert!(store.memory.get("HOST-DASHED").is_none());
+        assert_eq!(
+            store.extra.get("HOST-DASHED").map(String::as_str),
+            Some("kept")
+        );
+        assert_eq!(store.process_get("HOST-DASHED").as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn insert_snapshot_preserves_errors_and_previous_entries() {
+        use vaeljs_std::env::StdEnvError;
+        let mut store = SharedEnvStore::default();
+        store.insert_snapshot("KEEP", "old").unwrap();
+        assert_eq!(
+            store.insert_snapshot("KEEP", "bad\0value"),
+            Err(ProcessEnvError::InvalidValue)
+        );
+        assert_eq!(store.process_get("KEEP").as_deref(), Some("old"));
+        assert_eq!(
+            process_env_store_error(StdEnvError::Syntax {
+                message: "backing store detail".to_owned(),
+            }),
+            ProcessEnvError::StoreRejected
+        );
+        assert_eq!(
+            process_env_store_error(StdEnvError::NulValue),
+            ProcessEnvError::InvalidValue
+        );
+        assert_eq!(
+            ProcessEnvError::StoreRejected.message(),
+            "process.env backing store rejected the environment update"
+        );
+        assert!(!ProcessEnvError::StoreRejected.message().contains("NUL"));
+    }
+
+    #[test]
+    fn windows_process_env_alias_collapse_is_deterministic() {
+        for _ in 0..32 {
+            let mut snapshot = HashMap::new();
+            snapshot.insert("pAtH".to_owned(), "weird".to_owned());
+            snapshot.insert("Path".to_owned(), "mixed".to_owned());
+            snapshot.insert("OTHER".to_owned(), "kept".to_owned());
+            snapshot.insert("PATH".to_owned(), "upper".to_owned());
+            let collapsed = sorted_process_env_snapshot_with_alias_collapse(&snapshot, true);
+            let keys: Vec<&str> = collapsed.iter().map(|(key, _)| key.as_str()).collect();
+            assert_eq!(keys, vec!["OTHER", "PATH"]);
+            assert_eq!(
+                collapsed
+                    .iter()
+                    .find(|(key, _)| key.as_str() == "PATH")
+                    .map(|(_, value)| value.as_str()),
+                Some("upper")
+            );
+        }
+        let mut snapshot = HashMap::new();
+        snapshot.insert("Path".to_owned(), "mixed".to_owned());
+        snapshot.insert("pAtH".to_owned(), "weird".to_owned());
+        snapshot.insert("PATH".to_owned(), "upper".to_owned());
+        let uncollapsed = sorted_process_env_snapshot_with_alias_collapse(&snapshot, false);
+        let keys: Vec<&str> = uncollapsed.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, vec!["PATH", "Path", "pAtH"]);
+        assert_eq!(process_env_key_alias("Path"), "PATH");
+        assert_eq!(process_env_key_alias("pAtH"), "PATH");
+    }
 }

@@ -165,9 +165,32 @@ fn allowed(policy: &PermissionPolicy, event: impl std::borrow::Borrow<Permission
     policy.evaluate(event.borrow()).is_ok()
 }
 
+/// Maps a Unix-shaped test path (for example `/work/inputs/a.txt`) to the
+/// host platform's absolute path syntax: unchanged on Unix, drive-qualified
+/// with forward slashes on Windows (`C:/work/inputs/a.txt`).
+fn host(unix: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{unix}")
+    } else {
+        unix.to_owned()
+    }
+}
+
+/// Host-platform absolute base path (`/work` on Unix, `C:/work` on Windows).
+fn host_base(unix: &'static str) -> &'static Path {
+    #[cfg(not(windows))]
+    {
+        Path::new(unix)
+    }
+    #[cfg(windows)]
+    {
+        Path::new(Box::leak(format!("C:{unix}").into_boxed_str()))
+    }
+}
+
 #[test]
 fn cli_grammar_accepts_every_documented_form() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     let rule = |flag: &str| {
         parse_cli_permission_flag(flag, base).unwrap_or_else(|e| panic!("{flag}: {e}"))
     };
@@ -249,14 +272,14 @@ fn cli_grammar_accepts_every_documented_form() {
             .selector()
             .unwrap()
             .to_string(),
-        "tree:/work/in"
+        format!("tree:{}", host("/work/in"))
     );
     assert_eq!(
         rule("--allow-fs=write@path:./out/a,b@c")
             .selector()
             .unwrap()
             .to_string(),
-        "path:/work/out/a,b@c"
+        format!("path:{}", host("/work/out/a,b@c"))
     );
     assert_eq!(
         rule("--allow-net=dns@name:api.example.org")
@@ -279,12 +302,10 @@ fn cli_grammar_accepts_every_documented_form() {
             .to_string(),
         "host:[::1]:8080"
     );
+    let report_rule = format!("--allow-run=spawn@bin:{}", host("/opt/tools/report"));
     assert_eq!(
-        rule("--allow-run=spawn@bin:/opt/tools/report")
-            .selector()
-            .unwrap()
-            .to_string(),
-        "bin:/opt/tools/report"
+        rule(&report_rule).selector().unwrap().to_string(),
+        format!("bin:{}", host("/opt/tools/report"))
     );
     assert_eq!(
         rule("--allow-sys=read@resource:cpu")
@@ -293,33 +314,29 @@ fn cli_grammar_accepts_every_documented_form() {
             .to_string(),
         "resource:cpu"
     );
+    let fs_lib_rule = format!("--allow-fs=read@path:{}", host("/opt/lib/a.so"));
     assert_eq!(
-        rule("--allow-fs=read@path:/opt/lib/a.so")
-            .selector()
-            .unwrap()
-            .to_string(),
-        "path:/opt/lib/a.so"
+        rule(&fs_lib_rule).selector().unwrap().to_string(),
+        format!("path:{}", host("/opt/lib/a.so"))
     );
+    let ffi_lib_rule = format!("--allow-ffi=open,symbol,call@lib:{}", host("/opt/lib/a.so"));
     assert_eq!(
-        rule("--allow-ffi=open,symbol,call@lib:/opt/lib/a.so")
-            .selector()
-            .unwrap()
-            .to_string(),
-        "lib:/opt/lib/a.so"
+        rule(&ffi_lib_rule).selector().unwrap().to_string(),
+        format!("lib:{}", host("/opt/lib/a.so"))
     );
     assert_eq!(
         rule("--allow-fs=read@path:./addon.node")
             .selector()
             .unwrap()
             .to_string(),
-        "path:/work/addon.node"
+        format!("path:{}", host("/work/addon.node"))
     );
     assert_eq!(
         rule("--allow-native=load@addon:./addon.node")
             .selector()
             .unwrap()
             .to_string(),
-        "addon:/work/addon.node"
+        format!("addon:{}", host("/work/addon.node"))
     );
     assert_eq!(rule("--deny-env=read@key:PRIVATE").effect(), Effect::Deny);
 
@@ -335,15 +352,15 @@ fn cli_grammar_accepts_every_documented_form() {
     );
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/x")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/x"))
     ));
     assert!(!allowed(&policy, env_ev(EnvVerb::Read, "PRIVATE")));
-    assert!(!allowed(&policy, native_ev("/work/addon.node")));
+    assert!(!allowed(&policy, native_ev(&host("/work/addon.node"))));
 }
 
 #[test]
 fn env_literal_read_write_remove_names_are_not_confused_with_verbs() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let rule = parse_cli_permission_flag("--allow-env=write@key:remove", base).unwrap();
     assert_eq!(
         rule.verbs().unwrap().iter().collect::<Vec<_>>(),
@@ -372,7 +389,7 @@ fn env_literal_read_write_remove_names_are_not_confused_with_verbs() {
 
 #[test]
 fn cli_grammar_rejects_malformed_and_ambiguous_flags() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     let malformed = [
         "",
         "allow-all",
@@ -450,7 +467,7 @@ fn cli_grammar_rejects_malformed_and_ambiguous_flags() {
 
 #[test]
 fn selector_and_layer_bounds_overflow_with_limit_code() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let long_selector = format!("key:{}", "A".repeat(MAX_SELECTOR_BYTES));
     let flag = format!("--allow-env=write@{long_selector}");
     let error = parse_cli_permission_flag(&flag, base).unwrap_err();
@@ -506,7 +523,7 @@ fn selector_and_layer_bounds_overflow_with_limit_code() {
 
 #[test]
 fn unix_filesystem_paths_normalize_and_match_by_component() {
-    let base = Path::new("/work/project");
+    let base = host_base("/work/project");
     let policy = policy_from_flags(
         base,
         &[
@@ -518,48 +535,56 @@ fn unix_filesystem_paths_normalize_and_match_by_component() {
 
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/project/src/main.ts")
+        fs_ev(
+            FsVerb::Read,
+            Namespace::Host,
+            &host("/work/project/src/main.ts")
+        )
     ));
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::List, Namespace::Host, "/work/project/src")
+        fs_ev(FsVerb::List, Namespace::Host, &host("/work/project/src"))
     ));
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/project/exact.txt")
+        fs_ev(
+            FsVerb::Read,
+            Namespace::Host,
+            &host("/work/project/exact.txt")
+        )
     ));
     assert!(!allowed(
         &policy,
         fs_ev(
             FsVerb::Read,
             Namespace::Host,
-            "/work/project/exact.txt/child"
+            &host("/work/project/exact.txt/child")
         )
     ));
     // Component boundary: `src` does not match `src2`.
     assert!(!allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/project/src2/main.ts")
+        fs_ev(
+            FsVerb::Read,
+            Namespace::Host,
+            &host("/work/project/src2/main.ts")
+        )
     ));
     assert!(!allowed(
         &policy,
         fs_ev(
             FsVerb::Read,
             Namespace::Host,
-            "/work/project/src/secret.txt"
+            &host("/work/project/src/secret.txt")
         )
     ));
     // `.` is normalized; any `..` component in checked native input fails closed.
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/project/src/./main.ts")
-    ));
-    assert!(!allowed(
-        &policy,
         fs_ev(
             FsVerb::Read,
             Namespace::Host,
-            "/work/project/src/./../src/main.ts"
+            &host("/work/project/src/./main.ts")
         )
     ));
     assert!(!allowed(
@@ -567,12 +592,24 @@ fn unix_filesystem_paths_normalize_and_match_by_component() {
         fs_ev(
             FsVerb::Read,
             Namespace::Host,
-            "/work/project/src/../../etc/passwd"
+            &host("/work/project/src/./../src/main.ts")
         )
     ));
     assert!(!allowed(
         &policy,
-        fs_ev(FsVerb::Write, Namespace::Host, "/work/project/src/main.ts")
+        fs_ev(
+            FsVerb::Read,
+            Namespace::Host,
+            &host("/work/project/src/../../etc/passwd")
+        )
+    ));
+    assert!(!allowed(
+        &policy,
+        fs_ev(
+            FsVerb::Write,
+            Namespace::Host,
+            &host("/work/project/src/main.ts")
+        )
     ));
     // Malformed relative event path fails closed.
     assert!(!allowed(
@@ -583,7 +620,7 @@ fn unix_filesystem_paths_normalize_and_match_by_component() {
     let normalized = parse_cli_permission_flag("--allow-fs=read@tree:./a/./b/../c", base).unwrap();
     assert_eq!(
         normalized.selector().unwrap().to_string(),
-        "tree:/work/project/a/c"
+        format!("tree:{}", host("/work/project/a/c"))
     );
 }
 
@@ -647,7 +684,7 @@ fn windows_paths_are_strict_and_component_based() {
 
 #[test]
 fn vfs_and_npm_namespaces_never_cross_match() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     let policy = policy_from_flags(
         base,
         &[
@@ -673,7 +710,7 @@ fn vfs_and_npm_namespaces_never_cross_match() {
     ));
     assert!(!allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/vfs/root/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/vfs/root/a.txt"))
     ));
     assert!(!allowed(
         &policy,
@@ -750,7 +787,7 @@ fn vfs_and_npm_namespaces_never_cross_match() {
 
 #[test]
 fn env_selectors_case_glob_and_windows_ambiguity() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let policy = policy_from_flags(
         base,
         &[
@@ -808,7 +845,7 @@ fn env_selectors_case_glob_and_windows_ambiguity() {
 
 #[test]
 fn network_host_ip_cidr_wildcard_and_port_matching() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let policy = policy_from_flags(
         base,
         &[
@@ -1047,14 +1084,16 @@ fn host_selector_validation_rejects_bad_forms() {
 
 #[test]
 fn run_ffi_native_and_sys_selectors_match_their_units() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
+    let run_flag = format!("--allow-run=spawn,shell@bin:{}", host("/usr/bin/node"));
+    let ffi_flag = format!("--allow-ffi=open,symbol,call@lib:{}", host("/work/liba.so"));
     let policy = policy_from_flags(
         base,
         &[
-            "--allow-run=spawn,shell@bin:/usr/bin/node",
+            &run_flag,
             "--allow-run=kill@pid:4242",
             "--allow-run=worker@entry:file",
-            "--allow-ffi=open,symbol,call@lib:/work/liba.so",
+            &ffi_flag,
             "--allow-ffi=memory@image:raw",
             "--allow-native=load@addon:./native/addon.node",
             "--allow-sys=read@resource:cpu",
@@ -1064,8 +1103,8 @@ fn run_ffi_native_and_sys_selectors_match_their_units() {
         ],
     );
 
-    assert!(allowed(&policy, run_spawn("/usr/bin/node")));
-    assert!(!allowed(&policy, run_spawn("/usr/bin/other")));
+    assert!(allowed(&policy, run_spawn(&host("/usr/bin/node"))));
+    assert!(!allowed(&policy, run_spawn(&host("/usr/bin/other"))));
     assert!(allowed(&policy, run_kill(4242)));
     assert!(!allowed(&policy, run_kill(4243)));
     assert!(allowed(&policy, run_worker(EntryKind::File)));
@@ -1073,11 +1112,11 @@ fn run_ffi_native_and_sys_selectors_match_their_units() {
 
     assert!(allowed(
         &policy,
-        ffi_ev(FfiVerb::Call, Image::Library, Some("/work/liba.so"))
+        ffi_ev(FfiVerb::Call, Image::Library, Some(&host("/work/liba.so")))
     ));
     assert!(!allowed(
         &policy,
-        ffi_ev(FfiVerb::Call, Image::Library, Some("/work/libb.so"))
+        ffi_ev(FfiVerb::Call, Image::Library, Some(&host("/work/libb.so")))
     ));
     assert!(allowed(&policy, ffi_ev(FfiVerb::Memory, Image::Raw, None)));
     assert!(!allowed(
@@ -1085,8 +1124,14 @@ fn run_ffi_native_and_sys_selectors_match_their_units() {
         ffi_ev(FfiVerb::Open, Image::SelfImage, None)
     ));
 
-    assert!(allowed(&policy, native_ev("/work/native/addon.node")));
-    assert!(!allowed(&policy, native_ev("/work/native/other.node")));
+    assert!(allowed(
+        &policy,
+        native_ev(&host("/work/native/addon.node"))
+    ));
+    assert!(!allowed(
+        &policy,
+        native_ev(&host("/work/native/other.node"))
+    ));
 
     assert!(allowed(&policy, sys_resource_ev(SysVerb::Read, "cpu")));
     assert!(!allowed(&policy, sys_resource_ev(SysVerb::Read, "memory")));
@@ -1099,7 +1144,7 @@ fn run_ffi_native_and_sys_selectors_match_their_units() {
 
 #[test]
 fn deny_overrides_allow_in_every_permutation() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     let flags = [
         "--allow-all",
         "--allow-env=write@key:OTHER",
@@ -1130,15 +1175,15 @@ fn deny_overrides_allow_in_every_permutation() {
         assert!(allowed(&policy, env_ev(EnvVerb::Write, "SECRET")));
         assert!(allowed(
             &policy,
-            fs_ev(FsVerb::List, Namespace::Host, "/work/src/a")
+            fs_ev(FsVerb::List, Namespace::Host, &host("/work/src/a"))
         ));
         assert!(!allowed(
             &policy,
-            fs_ev(FsVerb::Read, Namespace::Host, "/work/src/secret.txt")
+            fs_ev(FsVerb::Read, Namespace::Host, &host("/work/src/secret.txt"))
         ));
         assert!(allowed(
             &policy,
-            fs_ev(FsVerb::Read, Namespace::Host, "/work/src/a")
+            fs_ev(FsVerb::Read, Namespace::Host, &host("/work/src/a"))
         ));
     }
 
@@ -1148,7 +1193,7 @@ fn deny_overrides_allow_in_every_permutation() {
     assert!(!allowed(&deny_only, env_ev(EnvVerb::Write, "Y")));
     assert!(!allowed(
         &deny_only,
-        fs_ev(FsVerb::Read, Namespace::Host, "/x")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/x"))
     ));
 
     // Explicit `--deny-all` is an absolute veto even with allow rules.
@@ -1159,18 +1204,18 @@ fn deny_overrides_allow_in_every_permutation() {
     assert!(!allowed(&deny_all, env_ev(EnvVerb::Write, "X")));
     assert!(!allowed(
         &deny_all,
-        fs_ev(FsVerb::Read, Namespace::Host, "/x")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/x"))
     ));
 }
 
 #[test]
 fn intersect_and_additional_denies_never_widen_authority() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     let events = [
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/in/a.txt"),
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/in/sub/b.txt"),
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/out/c.txt"),
-        fs_ev(FsVerb::Write, Namespace::Host, "/work/in/a.txt"),
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/in/a.txt")),
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/in/sub/b.txt")),
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/out/c.txt")),
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/in/a.txt")),
         env_ev(EnvVerb::Read, "APP_MODE"),
         env_ev(EnvVerb::Read, "APP_PRIVATE"),
         env_ev(EnvVerb::List, "APP_MODE"),
@@ -1182,7 +1227,7 @@ fn intersect_and_additional_denies_never_widen_authority() {
             Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
             None,
         ),
-        run_spawn("/usr/bin/node"),
+        run_spawn(&host("/usr/bin/node")),
     ];
 
     let allow_all = PermissionPolicy::allow_all();
@@ -1282,7 +1327,7 @@ fn intersect_and_additional_denies_never_widen_authority() {
 
 #[test]
 fn query_is_precise_for_exact_targets_and_conditional_for_scopes() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     let policy = policy_from_flags(
         base,
         &[
@@ -1409,7 +1454,7 @@ fn fast_path_is_sealed_and_revocation_opt_in_is_checked() {
     let allow_all = PermissionPolicy::allow_all();
     assert!(allow_all.is_unrestricted_fast_path());
     assert!(!PermissionPolicy::deny_all().is_unrestricted_fast_path());
-    let with_deny = policy_from_flags(Path::new("/"), &["--allow-all", "--deny-env"]);
+    let with_deny = policy_from_flags(host_base("/"), &["--allow-all", "--deny-env"]);
     assert!(!with_deny.is_unrestricted_fast_path());
 
     let engine = PermissionEngine::new(PermissionPolicy::allow_all());
@@ -1422,7 +1467,7 @@ fn fast_path_is_sealed_and_revocation_opt_in_is_checked() {
         .with_verb(Verb::Env(EnvVerb::Read))
         .unwrap()
         .with_target("key:X");
-    let error = engine.revoke(&descriptor, Path::new("/")).unwrap_err();
+    let error = engine.revoke(&descriptor, host_base("/")).unwrap_err();
     assert_eq!(error, PermissionError::Sealed);
     assert_eq!(error.code(), VAEL_PERMISSIONS_SEALED_CODE);
     assert_eq!(engine.revision(), 0);
@@ -1433,7 +1478,7 @@ fn fast_path_is_sealed_and_revocation_opt_in_is_checked() {
     assert!(!revocable.is_unrestricted_fast_path());
     assert!(!revocable.is_sealed());
     assert!(revocable.is_locked());
-    revocable.revoke(&descriptor, Path::new("/")).unwrap();
+    revocable.revoke(&descriptor, host_base("/")).unwrap();
     assert_eq!(revocable.revision(), 1);
     assert!(revocable.evaluate(&env_ev(EnvVerb::Read, "X")).is_err());
     let err = revocable.evaluate(&env_ev(EnvVerb::Read, "X")).unwrap_err();
@@ -1443,7 +1488,7 @@ fn fast_path_is_sealed_and_revocation_opt_in_is_checked() {
 
 #[test]
 fn revocation_is_monotonic_bounded_idempotent_and_shared() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let policy = policy_from_flags(base, &["--allow-all", "--deny-run"]);
     let engine = PermissionEngine::new(policy);
     assert!(!engine.is_unrestricted_fast_path());
@@ -1533,7 +1578,7 @@ fn revocation_is_monotonic_bounded_idempotent_and_shared() {
 
 #[test]
 fn revocation_cap_is_exact_for_single_verb_descriptors() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let engine = PermissionEngine::new(policy_from_flags(base, &["--allow-all", "--deny-run"]));
     for index in 0..MAX_REVOCATIONS {
         let descriptor = PermissionDescriptor::domain(PermissionDomain::Env)
@@ -1556,7 +1601,7 @@ fn revocation_cap_is_exact_for_single_verb_descriptors() {
 
 #[test]
 fn engine_query_accounts_for_revocations_hooks_and_observers() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let policy = policy_from_flags(base, &["--allow-all", "--deny-run"]);
     let engine = PermissionEngine::new(policy);
     let descriptor = PermissionDescriptor::domain(PermissionDomain::Env)
@@ -1637,7 +1682,7 @@ fn engine_query_accounts_for_revocations_hooks_and_observers() {
 
 #[test]
 fn malformed_events_fail_closed() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let policy = policy_from_flags(base, &["--allow-all"]);
     // Relative host path is malformed.
     assert!(
@@ -1654,14 +1699,18 @@ fn malformed_events_fail_closed() {
     // Invalid env key with `=` is malformed.
     assert!(policy.evaluate(&env_ev(EnvVerb::Read, "A=B")).is_err());
     // Native path must be a `.node` file.
-    assert!(policy.evaluate(&native_ev("/work/addon.so")).is_err());
+    assert!(
+        policy
+            .evaluate(&native_ev(&host("/work/addon.so")))
+            .is_err()
+    );
     // Callback/memory FFI with a library image is a malformed combination.
     assert!(
         policy
             .evaluate(&ffi_ev(
                 FfiVerb::Callback,
                 Image::Library,
-                Some("/work/lib.so")
+                Some(&host("/work/lib.so"))
             ))
             .is_err()
     );
@@ -1691,7 +1740,7 @@ fn layer_from_flags(base: &Path, flags: &[&str]) -> PermissionLayer {
 
 #[test]
 fn env_permission_variables_parse_all_documented_forms() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
 
     let empty = parse_env_permissions(Vec::<(&str, &str)>::new(), base).unwrap();
     assert!(!empty.has_any_rule);
@@ -1757,15 +1806,15 @@ fn env_permission_variables_parse_all_documented_forms() {
     .policy;
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/file")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/file"))
     ));
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Write, Namespace::Host, "/work/file")
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/file"))
     ));
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Remove, Namespace::Host, "/work/file")
+        fs_ev(FsVerb::Remove, Namespace::Host, &host("/work/file"))
     ));
     assert!(!allowed(&policy, env_ev(EnvVerb::Read, "ANY")));
 
@@ -1810,19 +1859,19 @@ fn env_permission_variables_parse_all_documented_forms() {
     );
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/in/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/in/a.txt"))
     ));
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Write, Namespace::Host, "/work/out/a.txt")
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/out/a.txt"))
     ));
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Remove, Namespace::Host, "/work/gone.txt")
+        fs_ev(FsVerb::Remove, Namespace::Host, &host("/work/gone.txt"))
     ));
     assert!(!allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/out/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/out/a.txt"))
     ));
 
     // VAELJS_PERMISSIONS carries complete CLI permission tokens.
@@ -1835,11 +1884,11 @@ fn env_permission_variables_parse_all_documented_forms() {
     );
     assert!(allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/in/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/in/a.txt"))
     ));
     assert!(!allowed(
         &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/in/secret.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/in/secret.txt"))
     ));
     assert!(allowed(&policy, env_ev(EnvVerb::Read, "APP_OK")));
     for value in [
@@ -1876,7 +1925,7 @@ fn env_permission_variables_parse_all_documented_forms() {
 
 #[test]
 fn env_permission_variables_enforce_layer_bounds() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
 
     let flags: Vec<String> = (0..=MAX_RULES_PER_LAYER)
         .map(|index| format!("--allow-env=write@key:K{index}"))
@@ -1893,7 +1942,12 @@ fn env_permission_variables_enforce_layer_bounds() {
 
     let long_segment = "a".repeat(3900);
     let flags: Vec<String> = (0..70)
-        .map(|index| format!("--allow-fs=read@tree:/work/{index}{long_segment}"))
+        .map(|index| {
+            format!(
+                "--allow-fs=read@tree:{}/{index}{long_segment}",
+                host("/work")
+            )
+        })
         .collect();
     let joined = flags.join(" ");
     let error = parse_env_permissions([("VAELJS_PERMISSIONS", joined.as_str())], base).unwrap_err();
@@ -1902,7 +1956,7 @@ fn env_permission_variables_enforce_layer_bounds() {
 
 #[test]
 fn only_explicit_ignores_env_manifest_and_env_policy() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     let env_config = parse_env_permissions(
         [
             ("VAELJS_ALLOW_ALL", "1"),
@@ -1943,10 +1997,19 @@ fn only_explicit_ignores_env_manifest_and_env_policy() {
     assert!(
         resolved
             .policy
-            .evaluate(&fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt"))
+            .evaluate(&fs_ev(
+                FsVerb::Read,
+                Namespace::Host,
+                &host("/work/inputs/a.txt")
+            ))
             .is_err()
     );
-    assert!(resolved.policy.evaluate(&run_spawn("/bin/sh")).is_err());
+    assert!(
+        resolved
+            .policy
+            .evaluate(&run_spawn(&host("/bin/sh")))
+            .is_err()
+    );
 
     let resolved = compose_cli_permissions(LauncherPermissionInputs {
         only_explicit: true,
@@ -1965,7 +2028,7 @@ fn only_explicit_ignores_env_manifest_and_env_policy() {
 
 #[test]
 fn only_explicit_fs_write_read_allows_those_verbs_and_denies_remove() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     let env_config = parse_env_permissions(
         [
             ("VAELJS_ALLOW_ALL", "1"),
@@ -1991,15 +2054,15 @@ fn only_explicit_fs_write_read_allows_those_verbs_and_denies_remove() {
 
     assert!(allowed(
         policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/file.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/file.txt"))
     ));
     assert!(allowed(
         policy,
-        fs_ev(FsVerb::Write, Namespace::Host, "/work/file.txt")
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/file.txt"))
     ));
     assert!(!allowed(
         policy,
-        fs_ev(FsVerb::Remove, Namespace::Host, "/work/file.txt")
+        fs_ev(FsVerb::Remove, Namespace::Host, &host("/work/file.txt"))
     ));
     assert!(!allowed(policy, env_ev(EnvVerb::Read, "APP")));
 
@@ -2008,7 +2071,7 @@ fn only_explicit_fs_write_read_allows_those_verbs_and_denies_remove() {
             .query(
                 PermissionDomain::Fs,
                 Some(Verb::Fs(FsVerb::Read)),
-                Some("path:/work/file.txt"),
+                Some(&format!("path:{}", host("/work/file.txt"))),
                 base
             )
             .unwrap(),
@@ -2019,7 +2082,7 @@ fn only_explicit_fs_write_read_allows_those_verbs_and_denies_remove() {
             .query(
                 PermissionDomain::Fs,
                 Some(Verb::Fs(FsVerb::Write)),
-                Some("path:/work/file.txt"),
+                Some(&format!("path:{}", host("/work/file.txt"))),
                 base
             )
             .unwrap(),
@@ -2030,7 +2093,7 @@ fn only_explicit_fs_write_read_allows_those_verbs_and_denies_remove() {
             .query(
                 PermissionDomain::Fs,
                 Some(Verb::Fs(FsVerb::Remove)),
-                Some("path:/work/file.txt"),
+                Some(&format!("path:{}", host("/work/file.txt"))),
                 base
             )
             .unwrap(),
@@ -2057,18 +2120,26 @@ fn only_explicit_fs_write_read_allows_those_verbs_and_denies_remove() {
         })
         .build();
     let denied = engine
-        .evaluate(&fs_ev(FsVerb::Read, Namespace::Host, "/work/file.txt"))
+        .evaluate(&fs_ev(
+            FsVerb::Read,
+            Namespace::Host,
+            &host("/work/file.txt"),
+        ))
         .unwrap_err();
     assert_eq!(denied.by, DecisionBy::Rust);
     let denied = engine
-        .evaluate(&fs_ev(FsVerb::Remove, Namespace::Host, "/work/file.txt"))
+        .evaluate(&fs_ev(
+            FsVerb::Remove,
+            Namespace::Host,
+            &host("/work/file.txt"),
+        ))
         .unwrap_err();
     assert_eq!(denied.by, DecisionBy::Rules);
 }
 
 #[test]
 fn active_manifest_env_and_cli_combine_with_strict_deny_overrides() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     let manifest = ManifestPermissionLayer::new(
         Some(layer_from_flags(
             base,
@@ -2104,7 +2175,7 @@ fn active_manifest_env_and_cli_combine_with_strict_deny_overrides() {
     .unwrap();
     assert!(!allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
     // CeilingOnly with CLI grants narrower than the ceiling keeps only the
     // intersection.
@@ -2124,11 +2195,11 @@ fn active_manifest_env_and_cli_combine_with_strict_deny_overrides() {
     .unwrap();
     assert!(allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
     assert!(!allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Write, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
 
     // ActiveLocal: manifest allow grants for local project runs with no
@@ -2143,12 +2214,12 @@ fn active_manifest_env_and_cli_combine_with_strict_deny_overrides() {
     .unwrap();
     assert!(allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
     assert!(allowed(&resolved.policy, env_ev(EnvVerb::Read, "APP_MODE")));
     assert!(!allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Write, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
 
     // Environment allow adds rights alongside the active manifest layer.
@@ -2177,7 +2248,7 @@ fn active_manifest_env_and_cli_combine_with_strict_deny_overrides() {
     ));
     assert!(allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
 
     // CLI --deny-* overrides an active manifest allow.
@@ -2185,13 +2256,19 @@ fn active_manifest_env_and_cli_combine_with_strict_deny_overrides() {
         ManifestPermissionMode::ActiveLocal,
         EnvPermissionConfig::default(),
         vec![manifest.clone()],
-        layer_from_flags(base, &["--deny-fs=read@path:/work/inputs/a.txt"]),
+        layer_from_flags(
+            base,
+            &[&format!(
+                "--deny-fs=read@path:{}",
+                host("/work/inputs/a.txt")
+            )],
+        ),
         None,
     ))
     .unwrap();
     assert!(!allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
 
     // Env --deny-* overrides both a manifest allow and a CLI allow.
@@ -2206,7 +2283,7 @@ fn active_manifest_env_and_cli_combine_with_strict_deny_overrides() {
     .unwrap();
     assert!(!allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
 
     // Manifest deny overrides CLI and env allows.
@@ -2334,7 +2411,7 @@ fn windows_paths_and_pipes_match_ascii_case_insensitively() {
 
 #[test]
 fn net_endpoint_phase_invariants_are_enforced() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let policy = policy_from_flags(
         base,
         &[
@@ -2447,7 +2524,7 @@ fn net_endpoint_phase_invariants_are_enforced() {
 
 #[test]
 fn querying_hostname_with_ip_or_cidr_deny_is_conditional() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let allowed_only = policy_from_flags(base, &["--allow-net=connect@host:example.com:443"]);
     assert_eq!(
         allowed_only
@@ -2515,7 +2592,7 @@ fn querying_hostname_with_ip_or_cidr_deny_is_conditional() {
 
 #[test]
 fn ipv6_cidrs_match_ipv4_candidates_through_mapped_form() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let target = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
     let other = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7));
 
@@ -2573,7 +2650,7 @@ fn decide_validates_event_invariants_on_unrestricted_fast_path() {
 
 #[test]
 fn lock_and_seal_are_irreversible_across_clones_and_late_mutation_fails() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let engine = PermissionEngine::builder(PermissionPolicy::allow_all())
         .with_revocation(true)
         .build();
@@ -2629,7 +2706,7 @@ fn lock_and_seal_are_irreversible_across_clones_and_late_mutation_fails() {
 fn seal_and_revoke_are_serialized_with_no_post_seal_revocation() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let base = Path::new("/");
+    let base = host_base("/");
     for _round in 0..8 {
         let engine = PermissionEngine::builder(PermissionPolicy::allow_all())
             .with_revocation(true)
@@ -2685,7 +2762,7 @@ fn seal_and_revoke_are_serialized_with_no_post_seal_revocation() {
 
 #[test]
 fn revocation_cap_failure_is_atomic_and_preserves_existing_revocations() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let engine = PermissionEngine::new(policy_from_flags(base, &["--allow-all", "--deny-run"]));
     for index in 0..(MAX_REVOCATIONS - 1) {
         let descriptor = PermissionDescriptor::domain(PermissionDomain::Env)
@@ -2731,7 +2808,7 @@ fn revocation_cap_failure_is_atomic_and_preserves_existing_revocations() {
 
 #[test]
 fn manifest_modes_preserve_omitted_vs_empty_allow_and_deny_overrides() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     assert_eq!(
         ManifestPermissionMode::default(),
         ManifestPermissionMode::CeilingOnly
@@ -2751,11 +2828,11 @@ fn manifest_modes_preserve_omitted_vs_empty_allow_and_deny_overrides() {
     .unwrap();
     assert!(allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
     assert!(!allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Write, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
 
     // Explicit empty allow caps at none in both modes, even with --allow-all.
@@ -2774,7 +2851,7 @@ fn manifest_modes_preserve_omitted_vs_empty_allow_and_deny_overrides() {
         .unwrap();
         assert!(!allowed(
             &resolved.policy,
-            fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+            fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
         ));
         assert!(!allowed(&resolved.policy, env_ev(EnvVerb::Read, "ANY")));
     }
@@ -2794,11 +2871,11 @@ fn manifest_modes_preserve_omitted_vs_empty_allow_and_deny_overrides() {
     .unwrap();
     assert!(allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
     assert!(allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Write, Namespace::Host, "/work/other.txt")
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/other.txt"))
     ));
 
     let resolved = compose_cli_permissions(LauncherPermissionInputs {
@@ -2813,11 +2890,11 @@ fn manifest_modes_preserve_omitted_vs_empty_allow_and_deny_overrides() {
     .unwrap();
     assert!(!allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
     assert!(allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/b.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/b.txt"))
     ));
 
     // CeilingOnly intersects a CLI grant with a manifest ceiling.
@@ -2833,21 +2910,21 @@ fn manifest_modes_preserve_omitted_vs_empty_allow_and_deny_overrides() {
     .unwrap();
     assert!(allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
     assert!(!allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/outside.txt")
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/outside.txt"))
     ));
     assert!(!allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Write, Namespace::Host, "/work/inputs/a.txt")
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
 }
 
 #[test]
 fn env_permissions_reject_duplicates_budget_and_preserve_trailing_whitespace() {
-    let base = Path::new("/work");
+    let base = host_base("/work");
     let duplicate = parse_env_permissions(
         [("VAELJS_ALLOW_ENV", "read"), ("VAELJS_ALLOW_ENV", "write")],
         base,
@@ -2859,23 +2936,37 @@ fn env_permissions_reject_duplicates_budget_and_preserve_trailing_whitespace() {
     let budget = parse_env_permissions([("VAELJS_PERMISSIONS", huge.as_str())], base).unwrap_err();
     assert_eq!(budget, PermissionError::LimitExceeded);
 
-    // Trailing whitespace after '@' is part of the selector payload.
-    let config =
-        parse_env_permissions([("VAELJS_ALLOW_FS", "read@path:/work/file ")], base).unwrap();
-    let policy = compose_cli_permissions(LauncherPermissionInputs {
-        env_config: config,
-        ..LauncherPermissionInputs::default()
-    })
-    .unwrap()
-    .policy;
-    assert!(allowed(
-        &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/file ")
-    ));
-    assert!(!allowed(
-        &policy,
-        fs_ev(FsVerb::Read, Namespace::Host, "/work/file")
-    ));
+    // Trailing whitespace after '@' is part of the selector payload on Unix;
+    // Windows rejects trailing spaces in path components.
+    let trailing_space_flag = format!("read@path:{}", host("/work/file "));
+    #[cfg(not(windows))]
+    {
+        let config =
+            parse_env_permissions([("VAELJS_ALLOW_FS", trailing_space_flag.as_str())], base)
+                .unwrap();
+        let policy = compose_cli_permissions(LauncherPermissionInputs {
+            env_config: config,
+            ..LauncherPermissionInputs::default()
+        })
+        .unwrap()
+        .policy;
+        assert!(allowed(
+            &policy,
+            fs_ev(FsVerb::Read, Namespace::Host, &host("/work/file "))
+        ));
+        assert!(!allowed(
+            &policy,
+            fs_ev(FsVerb::Read, Namespace::Host, &host("/work/file"))
+        ));
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            parse_env_permissions([("VAELJS_ALLOW_FS", trailing_space_flag.as_str())], base)
+                .unwrap_err(),
+            PermissionError::InvalidTarget
+        );
+    }
 }
 
 #[test]
@@ -3143,7 +3234,7 @@ fn revoke_rejects_cross_flavor_selector_for_engine_platform() {
 
 #[test]
 fn engine_hostname_query_is_conditional_when_ip_or_cidr_revocation_exists() {
-    let base = Path::new("/");
+    let base = host_base("/");
     let query_hostname = |engine: &PermissionEngine| {
         engine
             .query(

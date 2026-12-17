@@ -165,10 +165,35 @@ test("loopback bidi, uni, ALPN, datagrams, stats, and graceful close", async () 
     const uni = await session.createUnidirectionalStream({ body: "hello uni" });
     assert.strictEqual(uni.direction, "uni");
 
-    // Multiplexed concurrent streams.
-    const streams = await Promise.all(
-        Array.from({ length: 8 }, (_, index) => session.createBidirectionalStream()),
-    );
+    // Multiplexed concurrent streams within the documented 8-stream cap.
+    // The finished stream's credit is replenished by a peer MAX_STREAMS frame
+    // after the transport ACKs both FINs; wait for its native slot to retire
+    // and retry the one stream that waits for replenishment so this is
+    // deterministic across Linux, macOS, and Windows timing.
+    const waitForSlots = async (target, label) => {
+        const startedAt = Date.now();
+        for (;;) {
+            const stats = await target.refreshStats();
+            if (stats.openStreams === 0n) return;
+            if (Date.now() - startedAt > 15000) {
+                throw new Error(`timed out waiting for ${label}: openStreams=${stats.openStreams}`);
+            }
+            await sleep(5);
+        }
+    };
+    await waitForSlots(session, "client stream retirement");
+    await waitForSlots(serverSession, "server stream retirement");
+    const streams = [];
+    const openStartedAt = Date.now();
+    while (streams.length < 8) {
+        try {
+            streams.push(await session.createBidirectionalStream());
+        } catch (error) {
+            if (error?.code !== "ERR_QUIC_STREAM_LIMIT") throw error;
+            if (Date.now() - openStartedAt > 15000) throw error;
+            await sleep(5);
+        }
+    }
     await Promise.all(streams.map((stream, index) => stream.write(`stream-${index}`)));
     await Promise.all(streams.map((stream) => stream.end()));
     const echoed = await Promise.all(streams.map((stream) => readAll(stream)));

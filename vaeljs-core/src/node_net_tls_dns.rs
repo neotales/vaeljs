@@ -1661,6 +1661,7 @@ fn build_tls_client_config_with_outcome(
     Ok((Arc::new(config), outcome))
 }
 
+#[cfg(feature = "node-http2")]
 pub(crate) fn build_tls_client_config(
     opts: &TlsConnectOpts,
 ) -> Result<Arc<rustls::ClientConfig>, NetOpError> {

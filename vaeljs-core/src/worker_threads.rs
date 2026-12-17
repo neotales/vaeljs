@@ -1569,6 +1569,15 @@ fn op_vael_worker_spawn<'s, 'i>(
             "Worker environment exceeds supported limits",
         );
     }
+    if let Err(error) = crate::runtime::validate_process_env_snapshot(&descriptor.env) {
+        return bridge_error_object(
+            scope,
+            "RangeError",
+            Some("ERR_OUT_OF_RANGE"),
+            "RangeError",
+            error.message(),
+        );
+    }
     let role = current_role();
     let policy = role
         .as_ref()

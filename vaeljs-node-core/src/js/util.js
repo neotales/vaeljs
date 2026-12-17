@@ -4,6 +4,14 @@
     const objectToString = fnCallBind(Object.prototype.toString);
     const dateGetTime = fnCallBind(Date.prototype.getTime);
     const regExpSource = fnCallBind(getOwnPropertyDescriptor(RegExp.prototype, "source").get);
+    // Bootstrap-captured intrinsics used on comparison and inspection paths.
+    const utilObjectIs = Object.is;
+    const utilObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
+    const utilObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
+    const utilObjectSetPrototypeOf = Object.setPrototypeOf;
+    const utilMathMin = Math.min;
+    const utilPromiseCtor = Promise;
+    const utilSymbolToStringTag = Symbol.toStringTag;
 
     // Individual flag getters read [[OriginalFlags]]. RegExp.prototype.flags
     // reads this.global and the other instance properties, so a user getter
@@ -156,14 +164,14 @@
     function isNativeErrorBrand(value) {
         if (errorIsError !== null) {
             try {
-                return Boolean(errorIsError(value));
+                return !!errorIsError(value);
             } catch {
                 return false;
             }
         }
         if (value === null || typeof value !== "object") return false;
         try {
-            if (hasOwn(value, Symbol.toStringTag)) return false;
+            if (hasOwn(value, utilSymbolToStringTag)) return false;
             return value instanceof makeError;
         } catch {
             return false;
@@ -184,20 +192,20 @@
     function hostTypeBrand(op, value) {
         if (typeof op !== "function") return false;
         try {
-            return Boolean(op(value));
+            return !!op(value);
         } catch {
             return false;
         }
     }
 
-    const utilTypesMod = Object.freeze({
+    const utilTypesMod = objectFreeze({
         isAnyArrayBuffer(value) {
             return isRealArrayBuffer(value);
         },
         isArgumentsObject(value) {
             if (value === null || typeof value !== "object") return false;
             try {
-                if (getOwnPropertyDescriptor(value, Symbol.toStringTag) !== undefined) return false;
+                if (getOwnPropertyDescriptor(value, utilSymbolToStringTag) !== undefined) return false;
                 return objectToString(value) === "[object Arguments]";
             } catch {
                 return false;
@@ -281,7 +289,7 @@
         isGeneratorObject(value) {
             if (value === null || typeof value !== "object") return false;
             try {
-                if (getOwnPropertyDescriptor(value, Symbol.toStringTag) !== undefined) return false;
+                if (getOwnPropertyDescriptor(value, utilSymbolToStringTag) !== undefined) return false;
                 const proto = getPrototypeOf(value);
                 if (proto === null) return false;
                 const shared = getPrototypeOf(proto);
@@ -331,7 +339,7 @@
         },
         isProxy(value) {
             if (typeof host.utilIsProxy === "function") {
-                return Boolean(host.utilIsProxy(value));
+                return !!host.utilIsProxy(value);
             }
             return false;
         },
@@ -429,7 +437,7 @@
     function getEnumerableKeys(obj, strict) {
         const keys = objectKeys(obj);
         if (!strict) return keys;
-        const syms = Object.getOwnPropertySymbols(obj);
+        const syms = utilObjectGetOwnPropertySymbols(obj);
         for (let i = 0; i < syms.length; i++) {
             const desc = getOwnPropertyDescriptor(obj, syms[i]);
             if (desc && desc.enumerable) keys.push(syms[i]);
@@ -439,7 +447,7 @@
 
     function boxedEqual(a, b) {
         if (utilTypesMod.isNumberObject(a)) {
-            return utilTypesMod.isNumberObject(b) && Object.is(numValueOf(a), numValueOf(b));
+            return utilTypesMod.isNumberObject(b) && utilObjectIs(numValueOf(a), numValueOf(b));
         }
         if (utilTypesMod.isStringObject(a)) {
             return utilTypesMod.isStringObject(b) && strValueOf(a) === strValueOf(b);
@@ -460,13 +468,13 @@
     }
 
     function innerDeepEqual(val1, val2, strict, memos) {
-        if (strict ? Object.is(val1, val2) : val1 === val2) {
+        if (strict ? utilObjectIs(val1, val2) : val1 === val2) {
             return true;
         }
         if (val1 === null || val2 === null || typeof val1 !== "object" || typeof val2 !== "object") {
             if (!strict) {
                 return typeof val1 !== "object" && typeof val2 !== "object"
-                    ? (val1 == val2 || (Number.isNaN(val1) && Number.isNaN(val2)))
+                    ? (val1 == val2 || (bootNumberIsNaN(val1) && bootNumberIsNaN(val2)))
                     : false;
             }
             return false;
@@ -482,7 +490,7 @@
             if (!utilTypesMod.isDate(val1) || !utilTypesMod.isDate(val2)) return false;
             const t1 = dateGetTime(val1);
             const t2 = dateGetTime(val2);
-            if (!(strict ? Object.is(t1, t2) : (t1 === t2 || (Number.isNaN(t1) && Number.isNaN(t2))))) {
+            if (!(strict ? utilObjectIs(t1, t2) : (t1 === t2 || (bootNumberIsNaN(t1) && bootNumberIsNaN(t2))))) {
                 return false;
             }
         }
@@ -555,7 +563,7 @@
         // Cyclic reference tracking
         let aMemos = memos.get(val1);
         if (aMemos === undefined) {
-            aMemos = new Set();
+            aMemos = new makeSet();
             memos.set(val1, aMemos);
         } else if (aMemos.has(val2)) {
             return true;
@@ -580,7 +588,7 @@
             }
 
             if (set1) {
-                const unmatched = Array.from(val2);
+                const unmatched = bootArrayFrom(val2);
                 for (const item of val1) {
                     let found = false;
                     for (let j = 0; j < unmatched.length; j++) {
@@ -595,7 +603,7 @@
             }
 
             if (map1) {
-                const unmatched = Array.from(val2.entries());
+                const unmatched = bootArrayFrom(val2.entries());
                 for (const [k1, v1] of val1.entries()) {
                     let found = false;
                     for (let j = 0; j < unmatched.length; j++) {
@@ -617,11 +625,11 @@
     }
 
     function isDeepStrictEqual(val1, val2) {
-        return innerDeepEqual(val1, val2, true, new WeakMap());
+        return innerDeepEqual(val1, val2, true, new makeWeakMap());
     }
 
     function isDeepLooseEqual(val1, val2) {
-        return innerDeepEqual(val1, val2, false, new WeakMap());
+        return innerDeepEqual(val1, val2, false, new makeWeakMap());
     }
 
     // -------------------------------------------------------------------------
@@ -666,7 +674,7 @@
 
     function isProxyInspectValue(value) {
         try {
-            return typeof host.utilIsProxy === "function" && Boolean(host.utilIsProxy(value));
+            return typeof host.utilIsProxy === "function" && !!host.utilIsProxy(value);
         } catch {
             return false;
         }
@@ -749,7 +757,7 @@
                 } catch (err) {
                     let message = "Error";
                     try {
-                        message = String(err && err.message ? err.message : err);
+                        message = stringCoerce(err && err.message ? err.message : err);
                     } catch {
                         message = "Error";
                     }
@@ -777,7 +785,7 @@
             }
             return `'${rendered}'`;
         }
-        if (t === "number") return Object.is(val, -0) ? "-0" : String(val);
+        if (t === "number") return utilObjectIs(val, -0) ? "-0" : stringCoerce(val);
         if (t === "boolean") return val ? "true" : "false";
         if (t === "bigint") return `${val}n`;
         if (t === "symbol") {
@@ -817,7 +825,7 @@
                 } catch (err) {
                     let message = "Error";
                     try {
-                        message = String(err && err.message ? err.message : err);
+                        message = stringCoerce(err && err.message ? err.message : err);
                     } catch {
                         message = "Error";
                     }
@@ -828,7 +836,7 @@
 
         if (utilTypesMod.isDate(val)) {
             const ms = dateGetTime(val);
-            if (Number.isNaN(ms)) return "Invalid Date";
+            if (bootNumberIsNaN(ms)) return "Invalid Date";
             try {
                 return dateToISOString(val);
             } catch {
@@ -860,7 +868,7 @@
         if (val instanceof Buffer) {
             const maxArr = opts.maxArrayLength ?? 50;
             const hexBytes = [];
-            const limit = Math.min(val.length, maxArr);
+            const limit = utilMathMin(val.length, maxArr);
             for (let i = 0; i < limit; i++) {
                 hexBytes.push(val[i].toString(16).padStart(2, "0"));
             }
@@ -890,7 +898,7 @@
                 }
                 if (length === 0) return "[]";
                 const maxArr = opts.maxArrayLength ?? 100;
-                const limit = Math.min(length, maxArr);
+                const limit = utilMathMin(length, maxArr);
                 const items = [];
                 for (let i = 0; i < limit; i++) {
                     let desc;
@@ -935,7 +943,7 @@
             let keys;
             let syms;
             try {
-                keys = opts.showHidden ? Object.getOwnPropertyNames(val) : objectKeys(val);
+                keys = opts.showHidden ? utilObjectGetOwnPropertyNames(val) : objectKeys(val);
             } catch {
                 return "[Object: unreadable]";
             }
@@ -943,7 +951,7 @@
                 keys.sort(typeof opts.sorted === "function" ? opts.sorted : undefined);
             }
             try {
-                syms = Object.getOwnPropertySymbols(val).filter((s) => {
+                syms = utilObjectGetOwnPropertySymbols(val).filter((s) => {
                     if (opts.showHidden) return true;
                     const desc = getOwnPropertyDescriptor(val, s);
                     return desc !== undefined && desc.enumerable;
@@ -986,17 +994,17 @@
             opts = showHiddenOrOpts;
         } else {
             opts = {
-                showHidden: Boolean(showHiddenOrOpts),
+                showHidden: !!showHiddenOrOpts,
                 depth: depth === undefined ? 2 : depth,
-                colors: Boolean(color),
+                colors: !!color,
             };
         }
         try {
-            return formatValue(object, opts, new Map(), 0);
+            return formatValue(object, opts, new makeMap(), 0);
         } catch (err) {
             let message = "Error";
             try {
-                message = String(err && err.message ? err.message : err);
+                message = stringCoerce(err && err.message ? err.message : err);
             } catch {
                 message = "Error";
             }
@@ -1033,7 +1041,7 @@
                 let replacement = null;
                 switch (spec) {
                     case 115: // %s
-                        replacement = String(args[i++]);
+                        replacement = stringCoerce(args[i++]);
                         break;
                     case 100: { // %d
                         const v = args[i++];
@@ -1042,8 +1050,8 @@
                         } else if (typeof v === "symbol") {
                             replacement = "NaN";
                         } else {
-                            const n = Number(v);
-                            replacement = Object.is(n, -0) ? "-0" : String(n);
+                            const n = numberCoerce(v);
+                            replacement = utilObjectIs(n, -0) ? "-0" : stringCoerce(n);
                         }
                         break;
                     }
@@ -1054,7 +1062,7 @@
                         } else if (typeof v === "symbol") {
                             replacement = "NaN";
                         } else {
-                            replacement = String(parseInt(v, 10));
+                            replacement = stringCoerce(bootNumberParseInt(v, 10));
                         }
                         break;
                     }
@@ -1064,13 +1072,13 @@
                             replacement = "NaN";
                         } else {
                             const n = parseFloat(v);
-                            replacement = Object.is(n, -0) ? "-0" : String(n);
+                            replacement = utilObjectIs(n, -0) ? "-0" : stringCoerce(n);
                         }
                         break;
                     }
                     case 106: // %j
                         try {
-                            replacement = JSON.stringify(args[i++]);
+                            replacement = jsonStringify(args[i++]);
                         } catch {
                             replacement = "[Circular]";
                         }
@@ -1117,7 +1125,7 @@
             return customFn;
         }
         function fn(...args) {
-            return new Promise((resolve, reject) => {
+            return new utilPromiseCtor((resolve, reject) => {
                 args.push((err, ...values) => {
                     if (err) {
                         reject(err);
@@ -1125,11 +1133,11 @@
                         resolve(values[0]);
                     }
                 });
-                Reflect.apply(original, this, args);
+                reflectApplyIntrinsic(original, this, args);
             });
         }
-        Object.setPrototypeOf(fn, getPrototypeOf(original));
-        Object.defineProperty(fn, promisifyCustomSymbol, {
+        utilObjectSetPrototypeOf(fn, getPrototypeOf(original));
+        objectDefineProperty(fn, promisifyCustomSymbol, {
             value: fn,
             enumerable: false,
             writable: false,
@@ -1148,8 +1156,8 @@
             if (typeof cb !== "function") {
                 throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The last argument must be of type function");
             }
-            Promise.resolve()
-                .then(() => Reflect.apply(original, this, args))
+            utilPromiseCtor.resolve()
+                .then(() => reflectApplyIntrinsic(original, this, args))
                 .then(
                     (ret) => cb(null, ret),
                     (reason) => {
@@ -1162,7 +1170,7 @@
                     },
                 );
         }
-        Object.setPrototypeOf(callbackified, getPrototypeOf(original));
+        utilObjectSetPrototypeOf(callbackified, getPrototypeOf(original));
         return callbackified;
     }
 
@@ -1179,9 +1187,9 @@
                     processMod.stderr.write(`DeprecationWarning: ${prefix}${msg}\n`);
                 }
             }
-            return Reflect.apply(fn, this, args);
+            return reflectApplyIntrinsic(fn, this, args);
         }
-        Object.setPrototypeOf(deprecated, getPrototypeOf(fn));
+        utilObjectSetPrototypeOf(deprecated, getPrototypeOf(fn));
         return deprecated;
     }
 
@@ -1195,26 +1203,26 @@
         if (superCtor.prototype === undefined) {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"superCtor.prototype\" property must be defined");
         }
-        Object.defineProperty(ctor, "super_", {
+        objectDefineProperty(ctor, "super_", {
             value: superCtor,
             writable: true,
             configurable: true,
         });
-        Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+        utilObjectSetPrototypeOf(ctor.prototype, superCtor.prototype);
     }
 
     function parseArgsFn(config = {}) {
         if (config === null || typeof config !== "object") {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "config must be an object");
         }
-        const args = config.args !== undefined ? Array.from(config.args) : processMod.argv.slice(2);
+        const args = config.args !== undefined ? bootArrayFrom(config.args) : processMod.argv.slice(2);
         const options = config.options && typeof config.options === "object" ? config.options : {};
-        const strict = config.strict !== undefined ? Boolean(config.strict) : true;
-        const allowPositionals = config.allowPositionals !== undefined ? Boolean(config.allowPositionals) : !strict;
-        const allowNegative = Boolean(config.allowNegative);
-        const returnTokens = Boolean(config.tokens);
+        const strict = config.strict !== undefined ? !!config.strict : true;
+        const allowPositionals = config.allowPositionals !== undefined ? !!config.allowPositionals : !strict;
+        const allowNegative = !!config.allowNegative;
+        const returnTokens = !!config.tokens;
 
-        const shortMap = new Map();
+        const shortMap = new makeMap();
         for (const longName of objectKeys(options)) {
             const spec = options[longName];
             if (!spec || (spec.type !== "string" && spec.type !== "boolean")) {
@@ -1245,7 +1253,7 @@
 
         let afterTerminator = false;
         for (let i = 0; i < args.length; i++) {
-            const arg = String(args[i]);
+            const arg = stringCoerce(args[i]);
             if (afterTerminator) {
                 if (!allowPositionals) {
                     throw makeNodeError(makeTypeError, "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL", `Unexpected argument '${arg}'`);
@@ -1282,7 +1290,7 @@
                         if (i + 1 >= args.length) {
                             throw makeNodeError(makeTypeError, "ERR_PARSE_ARGS_INVALID_OPTION_VALUE", `Option '${rawName}' argument missing`);
                         }
-                        recordOption(longName, rawName, i, String(args[++i]), false);
+                        recordOption(longName, rawName, i, stringCoerce(args[++i]), false);
                     }
                 } else {
                     if (eqIdx !== -1 && strict) {
@@ -1310,7 +1318,7 @@
                         if (i + 1 >= args.length) {
                             throw makeNodeError(makeTypeError, "ERR_PARSE_ARGS_INVALID_OPTION_VALUE", `Option '-${ch}' argument missing`);
                         }
-                        recordOption(name, `-${ch}`, i, String(args[++i]), false);
+                        recordOption(name, `-${ch}`, i, stringCoerce(args[++i]), false);
                         break;
                     }
                     recordOption(name, `-${ch}`, i, true, undefined);
@@ -1396,7 +1404,7 @@
             const name = formats[i];
             const pair = hasOwn(STYLE_CODES, name) ? STYLE_CODES[name] : null;
             if (!pair) {
-                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", `Unknown style format: ${String(name)}`);
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", `Unknown style format: ${stringCoerce(name)}`);
             }
             result = `\x1b[${pair[0]}m${result}\x1b[${pair[1]}m`;
         }
@@ -1563,7 +1571,7 @@
             }
         }
         if (parts.length === 0) return false;
-        const target = String(section).toUpperCase();
+        const target = stringCoerce(section).toUpperCase();
         for (let i = 0; i < parts.length; i++) {
             if (debugGlobMatches(parts[i], target)) return true;
         }
@@ -1826,7 +1834,7 @@
         return out;
     }
 
-    const utilMod = Object.freeze({
+    const utilMod = objectFreeze({
         format: formatFn,
         formatWithOptions,
         inspect: inspectFn,

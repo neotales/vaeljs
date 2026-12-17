@@ -3089,6 +3089,14 @@ fn host_worker_spawn<'js>(
             .saturating_add(value.len());
         process_env.insert(key, value);
     }
+    if let Err(error) = crate::vael::validate_process_env_snapshot(&process_env) {
+        return Err(super::node_compat::throw_with_code(
+            &ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            &error.to_string(),
+        ));
+    }
 
     let entry_val: Value<'js> = options.get("entry")?;
     let entry_spec = read_bounded_js_string(

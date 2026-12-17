@@ -547,6 +547,235 @@ parentPort.close();`;
     }
 });
 
+workerTest("worker process.env can update and delete non-OS keys with nested inheritance", async () => {
+    const nestedSource = `import process from "node:process";
+import { parentPort } from "node:worker_threads";
+const inherited = process.env["odd=key"];
+const inheritedDeleted = process.env["odd=deleted"];
+delete process.env["odd=key"];
+parentPort.postMessage({
+    inherited,
+    inheritedDeleted,
+    afterDelete: process.env["odd=key"],
+    hasAfterDelete: "odd=key" in process.env,
+    keys: Object.keys(process.env),
+});
+parentPort.close();`;
+    const parentSource = `import process from "node:process";
+import { Worker, parentPort } from "node:worker_threads";
+const initial = process.env["odd=key"];
+const initialDeleted = process.env["odd=deleted"];
+process.env["odd=key"] = "updated";
+const updated = process.env["odd=key"];
+const hasUpdated = "odd=key" in process.env;
+const keysAfterUpdate = Object.keys(process.env);
+delete process.env["odd=deleted"];
+const afterDeleted = process.env["odd=deleted"];
+const hasDeleted = "odd=deleted" in process.env;
+const nested = new Worker(${JSON.stringify(nestedSource)}, { eval: true });
+nested.on("message", (result) => {
+    parentPort.postMessage({
+        initial,
+        initialDeleted,
+        updated,
+        hasUpdated,
+        keysAfterUpdate,
+        afterDeleted,
+        hasDeleted,
+        nested: result,
+        afterNested: process.env["odd=key"],
+    });
+    parentPort.close();
+});
+`;
+    const worker = new Worker(parentSource, {
+        eval: true,
+        env: { "odd=key": "odd", "odd=deleted": "delete-me" },
+    });
+    const inbox = messageInbox(worker);
+    try {
+        const result = await inbox.next();
+        assert.strictEquals(result.initial, "odd");
+        assert.strictEquals(result.initialDeleted, "delete-me");
+        assert.strictEquals(result.updated, "updated");
+        assert.strictEquals(result.hasUpdated, true);
+        assert.ok(result.keysAfterUpdate.includes("odd=key"));
+        assert.strictEquals(result.afterDeleted, undefined);
+        assert.strictEquals(result.hasDeleted, false);
+        assert.strictEquals(result.nested.inherited, "updated");
+        assert.strictEquals(result.nested.inheritedDeleted, undefined);
+        assert.strictEquals(result.nested.afterDelete, undefined);
+        assert.strictEquals(result.nested.hasAfterDelete, false);
+        assert.ok(!result.nested.keys.includes("odd=key"));
+        assert.strictEquals(result.afterNested, "updated");
+    } finally {
+        await worker.terminate();
+    }
+});
+
+workerTest("worker with non-OS process.env key spawns implicit-env children and rejects explicit invalid env", async () => {
+    const childSource = `import process from "node:process";
+process.stdout.write(JSON.stringify({
+    hasOdd: Object.prototype.hasOwnProperty.call(process.env, "odd=key"),
+    value: process.env["odd=key"] ?? null,
+}));`;
+    const workerSource = `import process from "node:process";
+import { spawnSync } from "node:child_process";
+import { parentPort } from "node:worker_threads";
+const implicit = spawnSync(process.execPath, ["-e", ${JSON.stringify(childSource)}], { encoding: "utf8" });
+let explicitRejected = false;
+let explicitMessage = "";
+try {
+    spawnSync(process.execPath, ["-e", "0"], { env: { "bad=key": "x" }, encoding: "utf8" });
+} catch (error) {
+    explicitRejected = true;
+    explicitMessage = String(error && error.message ? error.message : error);
+}
+parentPort.postMessage({
+    odd: process.env["odd=key"],
+    implicitStatus: implicit.status,
+    implicitStdout: implicit.stdout,
+    implicitError: implicit.error ? String(implicit.error.message) : null,
+    explicitRejected,
+    explicitMessage,
+});
+parentPort.close();`;
+    const worker = new Worker(workerSource, { eval: true, env: { "odd=key": "odd" } });
+    const inbox = messageInbox(worker);
+    try {
+        const result = await inbox.next();
+        assert.strictEquals(result.odd, "odd");
+        assert.strictEquals(result.implicitStatus, 0, `implicit child failed: ${result.implicitError} ${result.implicitStdout}`);
+        assert.strictEquals(result.implicitError, null);
+        assert.equals(JSON.parse(result.implicitStdout), { hasOdd: false, value: null });
+        assert.strictEquals(result.explicitRejected, true, `explicit invalid env was accepted: ${result.explicitMessage}`);
+    } finally {
+        await worker.terminate();
+    }
+});
+
+test("process.env rejects over-limit assignments with RangeError", () => {
+    const key = "VAELJS_PROCESS_ENV_OVER_LIMIT";
+    const previous = process.env[key];
+    try {
+        process.env[key] = "old";
+        let caught = null;
+        try {
+            process.env[key] = "x".repeat(1024 * 1024 + 1);
+        } catch (error) {
+            caught = error;
+        }
+        assert.ok(caught, "over-limit process.env assignment must throw");
+        assert.strictEquals(caught.name, "RangeError");
+        assert.strictEquals(caught.code, "ERR_OUT_OF_RANGE");
+        assert.strictEquals(process.env[key], "old");
+    } finally {
+        if (previous === undefined) delete process.env[key];
+        else process.env[key] = previous;
+    }
+});
+
+test("worker rejects over-limit env snapshots with RangeError", () => {
+    const huge = "x".repeat(23 * 1024 * 1024);
+    let caught = null;
+    try {
+        new Worker("./worker.js", { env: { VAELJS_WORKER_ENV_TOO_LARGE: huge } });
+    } catch (error) {
+        caught = error;
+    }
+    assert.ok(caught, "over-limit worker environment must throw");
+    assert.ok(caught instanceof RangeError, "expected RangeError instance");
+    assert.strictEquals(caught.name, "RangeError");
+    assert.strictEquals(caught.code, "ERR_OUT_OF_RANGE");
+});
+
+workerTest("worker async spawn uses filtered implicit env and rejects explicit invalid env", async () => {
+    const childSource = `import process from "node:process";
+process.stdout.write(JSON.stringify({
+    hasOdd: Object.prototype.hasOwnProperty.call(process.env, "odd=key"),
+    value: process.env["odd=key"] ?? null,
+}));`;
+    const workerSource = `import process from "node:process";
+import { spawn } from "node:child_process";
+import { parentPort } from "node:worker_threads";
+const childSource = ${JSON.stringify(childSource)};
+function runImplicit() {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            resolve(result);
+        };
+        const child = spawn(process.execPath, ["-e", childSource], { stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+        child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+        child.on("error", (error) => finish({
+            status: null,
+            stdout,
+            stderr,
+            error: String(error && error.message ? error.message : error),
+        }));
+        child.on("close", (code) => finish({ status: code, stdout, stderr, error: null }));
+    });
+}
+function runExplicit() {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            resolve(result);
+        };
+        let child;
+        try {
+            child = spawn(process.execPath, ["-e", "0"], {
+                env: { "bad=key": "x" },
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+        } catch (error) {
+            finish({
+                rejected: true,
+                source: "throw",
+                code: error && error.code,
+                message: String(error && error.message ? error.message : error),
+            });
+            return;
+        }
+        child.on("error", (error) => finish({
+            rejected: true,
+            source: "error",
+            code: error && error.code,
+            message: String(error && error.message ? error.message : error),
+        }));
+        child.on("spawn", () => finish({ rejected: false, source: "spawn" }));
+        child.on("close", (code) => finish({ rejected: false, source: "close", code }));
+    });
+}
+const implicit = await runImplicit();
+const explicit = await runExplicit();
+parentPort.postMessage({ odd: process.env["odd=key"], implicit, explicit });
+parentPort.close();`;
+    const worker = new Worker(workerSource, { eval: true, env: { "odd=key": "odd" } });
+    const inbox = messageInbox(worker);
+    try {
+        const result = await inbox.next();
+        assert.strictEquals(result.odd, "odd");
+        assert.strictEquals(result.implicit.error, null, `implicit child failed: ${result.implicit.error} ${result.implicit.stderr}`);
+        assert.strictEquals(result.implicit.status, 0, `implicit child exited ${result.implicit.status}: ${result.implicit.stderr}`);
+        assert.equals(JSON.parse(result.implicit.stdout), { hasOdd: false, value: null });
+        assert.strictEquals(result.explicit.rejected, true, `explicit invalid env was accepted: ${result.explicit.message || result.explicit.source}`);
+        assert.ok(
+            /environment/i.test(String(result.explicit.message || "")),
+            `unexpected explicit invalid env error: ${result.explicit.message}`,
+        );
+    } finally {
+        await worker.terminate();
+    }
+});
+
 workerTest("worker vael:env is isolated from the subprocess OS environment", async () => {
     const childSource = `
         import { Worker } from "node:worker_threads";

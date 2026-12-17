@@ -1726,6 +1726,7 @@ impl Engine {
                 now,
             );
             flush_all_writes(endpoint, id, slot, events);
+            announce_freed_stream_credit(slot);
             poll_transmits(slot, scratch, &mut out, now);
             slot.timeout = slot.conn.poll_timeout();
             // A completed handshake must stop contributing a deadline, or
@@ -1890,6 +1891,15 @@ impl Engine {
             return Err(QuicError::closed());
         };
         let Some(state) = slot.streams.get_mut(&stream) else {
+            let id = stream_id(stream);
+            if (id.dir() == Dir::Bi || id.initiator() == slot.conn.side())
+                && let Ok(Some(code)) = slot.conn.send_stream(id).stopped()
+            {
+                return Err(QuicError::new(
+                    "ERR_QUIC_STOPPED",
+                    format!("Peer stopped the stream with code {}", code.into_inner()),
+                ));
+            }
             return Err(QuicError::new("ERR_QUIC_STREAM_CLOSED", "Stream is closed"));
         };
         if let Some(code) = state.stopped {
@@ -2888,6 +2898,28 @@ fn flush_stream(
     }
 }
 
+/// Quinn batches `MAX_STREAMS` until more than 1/8 of the concurrent-stream
+/// window has been consumed. With the documented 8-stream cap that requires
+/// two finished streams before the peer learns a slot was released. Lower the
+/// target for one synchronous step so any pending freed credit is queued, then
+/// restore the configured limit; the announced value is still `max_remote`.
+fn announce_freed_stream_credit(slot: &mut SessionSlot) {
+    if slot.conn.is_handshaking() || slot.conn.is_closed() {
+        return;
+    }
+    for dir in [Dir::Bi, Dir::Uni] {
+        let Ok(cap) = VarInt::from_u64(slot.conn.max_concurrent_streams(dir)) else {
+            continue;
+        };
+        if cap == VarInt::from_u32(0) {
+            continue;
+        }
+        slot.conn
+            .set_max_concurrent_streams(dir, VarInt::from_u32(0));
+        slot.conn.set_max_concurrent_streams(dir, cap);
+    }
+}
+
 fn flush_all_writes(
     endpoint: u32,
     session: u32,
@@ -3422,6 +3454,81 @@ mod tests {
         harness.pump();
         assert!(harness.client.stream_count(session) <= 4);
         assert!(harness.server.stream_count(server_session) <= 4);
+    }
+
+    #[test]
+    fn finished_stream_announces_replenished_credit_promptly() {
+        let pki = pki();
+        let server =
+            server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
+        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
+            .expect("client config");
+        let mut harness = Harness::new(server, client);
+        harness.handshake();
+        let session = harness.client_session;
+        let server_session = harness.server_session.expect("server session");
+
+        let first = harness
+            .client
+            .open_stream(session, true, harness.now)
+            .expect("open first bidi");
+        harness
+            .client
+            .write_stream(session, first, b"first")
+            .expect("client write");
+        harness
+            .client
+            .end_stream(session, first, harness.now)
+            .expect("client end");
+        harness.await_event(
+            |event| matches!(event, EngineEvent::StreamOpened { stream: id, .. } if *id == first),
+            "server stream",
+        );
+        assert_eq!(
+            read_all(&mut harness, true, server_session, first),
+            b"first"
+        );
+        harness
+            .server
+            .end_stream(server_session, first, harness.now)
+            .expect("server end");
+        let started = harness.now;
+        loop {
+            match harness
+                .client
+                .read_stream(session, first, 1024)
+                .expect("read")
+            {
+                ReadResult::Data(_) => {}
+                ReadResult::Finished => break,
+                ReadResult::Blocked => {
+                    assert!(
+                        harness.now.duration_since(started) < Duration::from_secs(2),
+                        "first stream did not finish"
+                    );
+                    harness.pump();
+                }
+                ReadResult::Reset(code) => panic!("unexpected reset {code}"),
+                ReadResult::Stopped(code) => panic!("unexpected stop {code}"),
+            }
+        }
+        // Let the delayed ACK and replenished MAX_STREAMS cross the link.
+        for _ in 0..100 {
+            harness.pump();
+        }
+        assert_eq!(
+            harness.client.stream_count(session),
+            0,
+            "first stream slot must retire"
+        );
+        for index in 0..MAX_CONCURRENT_REMOTE_BIDI_STREAMS {
+            harness
+                .client
+                .open_stream(session, true, harness.now)
+                .unwrap_or_else(|error| {
+                    panic!("replenished slot {index} was not available: {error}")
+                });
+        }
     }
 
     #[test]

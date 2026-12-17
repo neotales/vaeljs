@@ -436,7 +436,7 @@ fn formats_console_arguments() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         stdout(&output),
-        "number 1 true null undefined\nUint8Array(3) [1, 2, 3]\n{\n  \"a\": 1\n}\n"
+        "number 1 true null undefined\nUint8Array(3) [1, 2, 3]\n{ a: 1 }\n"
     );
 }
 

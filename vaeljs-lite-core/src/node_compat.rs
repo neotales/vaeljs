@@ -1768,13 +1768,29 @@ fn host_process_env_get<'js>(ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
 
 fn host_process_env_set<'js>(ctx: Ctx<'js>, key: String, value: String) -> Result<bool> {
     if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
-        state.env_store.borrow_mut().process_set(&key, &value);
+        let result = state.env_store.borrow_mut().process_set(&key, &value);
+        result.map_err(|error| {
+            throw_with_code(
+                &ctx,
+                Some("RangeError"),
+                Some("ERR_OUT_OF_RANGE"),
+                &error.to_string(),
+            )
+        })?;
         return Ok(true);
     }
     if let Some(state) = ctx.userdata::<NodeCompatState>()
         && let Some(worker_env) = state.worker_env.as_ref()
     {
-        worker_env.borrow_mut().process_set(&key, &value);
+        let result = worker_env.borrow_mut().process_set(&key, &value);
+        result.map_err(|error| {
+            throw_with_code(
+                &ctx,
+                Some("RangeError"),
+                Some("ERR_OUT_OF_RANGE"),
+                &error.to_string(),
+            )
+        })?;
         return Ok(true);
     }
     Ok(false)
@@ -8725,8 +8741,15 @@ pub(super) fn install_process_env<'js>(
         .ok_or(rquickjs::Error::Unknown)?;
     let has_shared_worker_env = state.worker_env.is_some();
     if let Some(worker_env) = state.worker_env.as_ref() {
-        let mut store = worker_env.borrow_mut();
-        *store = crate::vael::SharedEnvStore::from_snapshot(&entries);
+        let store = crate::vael::SharedEnvStore::from_snapshot(&entries).map_err(|error| {
+            throw_with_code(
+                ctx,
+                Some("RangeError"),
+                Some("ERR_OUT_OF_RANGE"),
+                &error.to_string(),
+            )
+        })?;
+        *worker_env.borrow_mut() = store;
     }
     if !has_shared_worker_env {
         *state.process_env.borrow_mut() = Some(entries);

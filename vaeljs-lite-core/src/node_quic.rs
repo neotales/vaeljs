@@ -1814,23 +1814,40 @@ mod tests {
         now: Instant,
     }
 
-    fn fixture_b64(name: &str) -> String {
-        let bytes = match name {
-            "cert" => include_bytes!("../../tests/js/shared/fixtures/quic/server.pem").as_slice(),
-            "key" => include_bytes!("../../tests/js/shared/fixtures/quic/server.key").as_slice(),
-            "ca" => include_bytes!("../../tests/js/shared/fixtures/quic/ca.pem").as_slice(),
-            _ => unreachable!(),
-        };
-        encode(bytes, Encoding::Base64)
+    struct TestPki {
+        cert_b64: String,
+        key_b64: String,
+        ca_b64: String,
+    }
+
+    fn test_pki() -> TestPki {
+        let mut ca_params = rcgen::CertificateParams::new(vec!["VaelJS QUIC Test CA".to_owned()])
+            .expect("ca params");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().expect("ca key");
+        let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+        let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let srv_params =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+                .expect("server params");
+        let srv_key = rcgen::KeyPair::generate().expect("server key");
+        let srv_cert = srv_params
+            .signed_by(&srv_key, &ca_issuer)
+            .expect("server cert");
+        TestPki {
+            cert_b64: encode(srv_cert.pem().as_bytes(), Encoding::Base64),
+            key_b64: encode(srv_key.serialize_pem().as_bytes(), Encoding::Base64),
+            ca_b64: encode(ca_cert.pem().as_bytes(), Encoding::Base64),
+        }
     }
 
     fn linked_pair() -> LinkedPair {
         let (mut driver, endpoint) = driver();
+        let pki = test_pki();
         let server = quic_server_config(
             &Options::parse(&format!(
                 r#"{{"alpn":"vael-quic-test","certs":["{}"],"keys":["{}"]}}"#,
-                fixture_b64("cert"),
-                fixture_b64("key")
+                pki.cert_b64, pki.key_b64
             ))
             .expect("server options"),
         )
@@ -1840,7 +1857,7 @@ mod tests {
         let (client, servername) = quic_client_config(
             &Options::parse(&format!(
                 r#"{{"alpn":"vael-quic-test","ca":["{}"],"servername":"localhost","rejectUnauthorized":true}}"#,
-                fixture_b64("ca")
+                pki.ca_b64
             ))
             .expect("client options"),
         )

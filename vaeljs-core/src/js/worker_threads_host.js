@@ -52,6 +52,7 @@ function installWorkerThreadsHost(root, config, hostEnv) {
     const hasOwnProperty = bi ? bi.hasOwnProperty : Object.prototype.hasOwnProperty;
     const ErrorCtor = bi ? bi.ErrorCtor : Error;
     const TypeErrorCtor = bi ? bi.TypeErrorCtor : TypeError;
+    const RangeErrorCtor = bi ? bi.RangeErrorCtor : RangeError;
     const PromiseCtor = bi ? bi.PromiseCtor : Promise;
     const promiseResolve = bi ? bi.promiseResolve : Promise.resolve;
     const promiseReject = bi ? bi.promiseReject : Promise.reject;
@@ -129,9 +130,12 @@ function installWorkerThreadsHost(root, config, hostEnv) {
     }
 
     function makeBridgeError(info) {
-        const error = field(info, "class") === "TypeError"
+        const errorClass = field(info, "class");
+        const error = errorClass === "TypeError"
             ? new TypeErrorCtor(field(info, "message"))
-            : new ErrorCtor(field(info, "message"));
+            : errorClass === "RangeError"
+                ? new RangeErrorCtor(field(info, "message"))
+                : new ErrorCtor(field(info, "message"));
         if (field(info, "name")) {
             defineProperty(error, "name", dataDesc(field(info, "name"), false));
         }
@@ -203,7 +207,7 @@ function installWorkerThreadsHost(root, config, hostEnv) {
             bytes += (key.length + text.length) * 3;
             if (++count > 65536 || bytes > 64 * 1024 * 1024) {
                 throw makeBridgeError({
-                    class: "Error",
+                    class: "RangeError",
                     code: "ERR_OUT_OF_RANGE",
                     message: "Worker environment exceeds supported limits",
                 });

@@ -1988,7 +1988,7 @@
             // Three bytes per UTF-16 code unit is a conservative UTF-8 bound.
             bytes += (key.length + text.length) * 3;
             if (++count > MAX_CLONE_NODES || bytes > MAX_CLONE_BYTES) {
-                throw makeNodeError(makeError, "ERR_OUT_OF_RANGE", "Worker environment exceeds supported limits");
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Worker environment exceeds supported limits");
             }
             defineDataProp(out, key, text);
         }

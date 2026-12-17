@@ -112,7 +112,7 @@ impl TimerQueue {
         not(any(
             feature = "vael-concurrency",
             feature = "vael-test",
-            feature = "node-compat"
+            feature = "vael-otel"
         )),
         allow(dead_code)
     )]
@@ -132,7 +132,8 @@ impl TimerQueue {
         not(any(
             feature = "vael-concurrency",
             feature = "vael-test",
-            feature = "node-compat"
+            feature = "node-compat",
+            feature = "vael-otel"
         )),
         allow(dead_code)
     )]

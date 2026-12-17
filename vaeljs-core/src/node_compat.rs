@@ -1772,12 +1772,14 @@ fn op_node_process_env_set(
     state: &mut OpState,
     #[string] key: &str,
     #[string] value: &str,
-) -> bool {
+) -> Result<bool, NodeOpError> {
     if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-        store.process_set(key, value);
-        return true;
+        store
+            .process_set(key, value)
+            .map_err(|error| NodeOpError::range_err(Some("ERR_OUT_OF_RANGE"), error.message()))?;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 #[op2(fast)]
@@ -7545,6 +7547,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         hasOwnProperty: Object.prototype.hasOwnProperty,
         ErrorCtor: Error,
         TypeErrorCtor: TypeError,
+        RangeErrorCtor: RangeError,
         PromiseCtor: Promise,
         promiseResolve: Promise.resolve,
         promiseReject: Promise.reject,

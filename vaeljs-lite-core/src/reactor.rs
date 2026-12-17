@@ -1565,7 +1565,6 @@ impl HostReactor {
         any(
             feature = "vael-concurrency",
             feature = "vael-test",
-            feature = "node-compat",
             feature = "vael-otel"
         )
     ))]

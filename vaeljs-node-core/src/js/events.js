@@ -12,12 +12,34 @@
     const nativeStringStartsWith = String.prototype.startsWith;
     const nativeStringIndexOf = String.prototype.indexOf;
 
+    const MAX_PROCESS_ENV_KEY_BYTES = 4096;
+    const MAX_PROCESS_ENV_VALUE_BYTES = 1024 * 1024;
+
+    function processEnvBytesWithinLimit(value, limit) {
+        if (value.length > limit) return false;
+        if (value.length * 3 <= limit) return true;
+        return taByteLengthOf(toBytes(value, "utf8")) <= limit;
+    }
+
+    function isValidProcessEnvKey(key) {
+        return typeof key === "string"
+            && key.length > 0
+            && reflectApplyIntrinsic(nativeStringIndexOf, key, ["\0"]) === -1;
+    }
+
     function isValidProcessEnvEntry(key, value) {
+        return isValidProcessEnvKey(key)
+            && typeof value === "string"
+            && reflectApplyIntrinsic(nativeStringIndexOf, value, ["\0"]) === -1
+            && processEnvBytesWithinLimit(key, MAX_PROCESS_ENV_KEY_BYTES)
+            && processEnvBytesWithinLimit(value, MAX_PROCESS_ENV_VALUE_BYTES);
+    }
+
+    function isOsProcessEnvKey(key) {
         return typeof key === "string"
             && key.length > 0
             && reflectApplyIntrinsic(nativeStringIndexOf, key, ["="]) === -1
-            && reflectApplyIntrinsic(nativeStringIndexOf, key, ["\0"]) === -1
-            && reflectApplyIntrinsic(nativeStringIndexOf, value, ["\0"]) === -1;
+            && reflectApplyIntrinsic(nativeStringIndexOf, key, ["\0"]) === -1;
     }
 
     let defaultMaxListenersValue = 10;
@@ -599,11 +621,17 @@
         set(_target, prop, value) {
             if (typeof prop === "symbol") return false;
             const nextValue = String(value);
-            if (!isValidProcessEnvEntry(prop, nextValue)) return true;
             if (hostProcessEnvSet !== null && hostProcessEnvSet(prop, nextValue) === true) {
                 envDeleted.delete(prop);
                 envOverrides.delete(prop);
                 return true;
+            }
+            if (!isValidProcessEnvEntry(prop, nextValue)) {
+                throw makeNodeError(
+                    makeRangeError,
+                    "ERR_OUT_OF_RANGE",
+                    "process.env entry exceeds supported limits",
+                );
             }
             envDeleted.delete(prop);
             envOverrides.set(prop, nextValue);
@@ -617,7 +645,7 @@
         },
         deleteProperty(_target, prop) {
             if (typeof prop === "symbol") return false;
-            if (!isValidProcessEnvEntry(prop, "")) return true;
+            if (!isValidProcessEnvKey(prop)) return true;
             if (hostProcessEnvDelete !== null && hostProcessEnvDelete(prop) === true) {
                 envOverrides.delete(prop);
                 envDeleted.delete(prop);
@@ -666,14 +694,18 @@
         for (let i = 0; i < hostEntries.length; i++) {
             const pair = hostEntries[i];
             const key = pair[0];
-            if (typeof key !== "string" || envDeleted.has(key)) continue;
+            if (!isOsProcessEnvKey(key) || envDeleted.has(key)) continue;
             const value = envOverrides.has(key) ? envOverrides.get(key) : pair[1];
-            entries.push([key, String(value)]);
+            const text = String(value);
+            if (reflectApplyIntrinsic(nativeStringIndexOf, text, ["\0"]) !== -1) continue;
+            entries.push([key, text]);
             seen.add(key);
         }
         for (const key of envOverrides.keys()) {
-            if (seen.has(key) || envDeleted.has(key)) continue;
-            entries.push([key, String(envOverrides.get(key))]);
+            if (!isOsProcessEnvKey(key) || seen.has(key) || envDeleted.has(key)) continue;
+            const text = String(envOverrides.get(key));
+            if (reflectApplyIntrinsic(nativeStringIndexOf, text, ["\0"]) !== -1) continue;
+            entries.push([key, text]);
         }
         return entries;
     }

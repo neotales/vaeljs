@@ -964,6 +964,13 @@ test("Pass-4 Request transfer proxy locks retained stream, WebCrypto prototype h
             booleanHookCalls += 1;
             return true;
         };
+        // util comparison and inspection paths must not call the poisoned global Boolean.
+        const utilMod = await import("node:util");
+        assert.equal(utilMod.isDeepStrictEqual({ a: 1 }, { a: 1 }), true);
+        assert.equal(utilMod.isDeepStrictEqual({ a: 1 }, { a: 2 }), false);
+        assert.equal(utilMod.inspect({ a: 1 }), "{ a: 1 }");
+        assert.equal(utilMod.types.isProxy({ a: 1 }), false);
+        assert.equal(booleanHookCalls, 0);
 
         const imported = await origImportKey.call(
             crypto.subtle,
@@ -2511,4 +2518,20 @@ mc.port2.close();
         descOk: true,
         portOk: true,
     });
+});
+
+test("node:util inspect and deep equality survive a poisoned globalThis.Boolean", async () => {
+    const util = await import("node:util");
+    const originalBoolean = globalThis.Boolean;
+    try {
+        globalThis.Boolean = () => true;
+        assert.equal(util.isDeepStrictEqual({ a: 1 }, { a: 1 }), true);
+        assert.equal(util.isDeepStrictEqual({ a: 1 }, { a: 2 }), false);
+        assert.equal(util.isDeepStrictEqual(["encrypt", "decrypt"], ["encrypt", "decrypt"]), true);
+        assert.equal(util.inspect({ a: 1 }), "{ a: 1 }");
+        assert.equal(util.types.isBooleanObject(true), false);
+        assert.deepEqual(["encrypt", "decrypt"], ["encrypt", "decrypt"]);
+    } finally {
+        globalThis.Boolean = originalBoolean;
+    }
 });

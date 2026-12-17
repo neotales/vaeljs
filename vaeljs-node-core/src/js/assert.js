@@ -1,14 +1,20 @@
     // -------------------------------------------------------------------------
     // node:assert & node:assert/strict
     // -------------------------------------------------------------------------
-    class AssertionError extends Error {
+    const assertObjectIs = Object.is;
+    const assertObjectToString = fnCallBind(Object.prototype.toString);
+    const assertStringCoerce = stringCoerce;
+    const assertErrorCtor = makeError;
+    const assertRegExpCtor = RegExp;
+    const assertErrorCtors = bootProtos.cloneErrorCtors;
+    class AssertionError extends assertErrorCtor {
         constructor(options = {}) {
             const opts = options && typeof options === "object" ? options : {};
             const generated = opts.message === undefined;
-            const op = opts.operator === undefined ? "" : String(opts.operator);
+            const op = opts.operator === undefined ? "" : assertStringCoerce(opts.operator);
             let msg;
             if (opts.message !== undefined) {
-                msg = String(opts.message);
+                msg = assertStringCoerce(opts.message);
             } else if (op === "fail") {
                 msg = "Failed";
             } else {
@@ -28,7 +34,7 @@
     }
 
     function innerFail(actual, expected, message, operator, stackStartFn) {
-        if (message instanceof Error) {
+        if (message instanceof assertErrorCtor) {
             throw message;
         }
         throw new AssertionError({
@@ -47,13 +53,13 @@
     }
 
     function strictEqualAssert(actual, expected, message) {
-        if (!Object.is(actual, expected)) {
+        if (!assertObjectIs(actual, expected)) {
             innerFail(actual, expected, message, "strictEqual", strictEqualAssert);
         }
     }
 
     function notStrictEqualAssert(actual, expected, message) {
-        if (Object.is(actual, expected)) {
+        if (assertObjectIs(actual, expected)) {
             innerFail(actual, expected, message, "notStrictEqual", notStrictEqualAssert);
         }
     }
@@ -104,10 +110,10 @@
                     ctor === makeError ||
                     ctor === makeTypeError ||
                     ctor === makeRangeError ||
-                    ctor === SyntaxError ||
-                    ctor === ReferenceError ||
-                    ctor === EvalError ||
-                    ctor === URIError
+                    ctor === assertErrorCtors.SyntaxError ||
+                    ctor === assertErrorCtors.ReferenceError ||
+                    ctor === assertErrorCtors.EvalError ||
+                    ctor === assertErrorCtors.URIError
                 ) {
                     return true;
                 }
@@ -125,7 +131,7 @@
         if (proto === null || (typeof proto !== "object" && typeof proto !== "function")) {
             return false;
         }
-        const toTag = fnCallBind(Object.prototype.toString);
+        const toTag = assertObjectToString;
         let cur = proto;
         guard = 0;
         try {
@@ -160,8 +166,8 @@
 
     function expectedExceptionMatches(actual, expected) {
         if (expected === undefined) return true;
-        if (expected instanceof RegExp) {
-            return expected.test(String(actual instanceof Error ? actual.message : actual));
+        if (expected instanceof assertRegExpCtor) {
+            return expected.test(assertStringCoerce(actual instanceof assertErrorCtor ? actual.message : actual));
         }
         if (typeof expected === "function") {
             if (expected.prototype !== undefined) {
@@ -181,8 +187,8 @@
                 const k = keys[i];
                 const expVal = expected[k];
                 const actVal = actual[k];
-                if (expVal instanceof RegExp) {
-                    if (!expVal.test(String(actVal))) return false;
+                if (expVal instanceof assertRegExpCtor) {
+                    if (!expVal.test(assertStringCoerce(actVal))) return false;
                 } else if (!isDeepStrictEqual(actVal, expVal)) {
                     return false;
                 }
@@ -200,7 +206,7 @@
         let threw = false;
         let errMatcher = error;
         let msg = message;
-        if (typeof error === "string" || error instanceof Error) {
+        if (typeof error === "string" || error instanceof assertErrorCtor) {
             msg = error;
             errMatcher = undefined;
         }
@@ -232,7 +238,7 @@
             fn();
         } catch (err) {
             if (errMatcher === undefined || expectedExceptionMatches(err, errMatcher)) {
-                innerFail(err, undefined, msg || `Got unwanted exception: ${err && err.message ? err.message : String(err)}`, stackStartFn.name, stackStartFn);
+                innerFail(err, undefined, msg || `Got unwanted exception: ${err && err.message ? err.message : assertStringCoerce(err)}`, stackStartFn.name, stackStartFn);
             }
             throw err;
         }
@@ -249,7 +255,7 @@
     async function rejectsAssert(fnOrPromise, error, message) {
         let errMatcher = error;
         let msg = message;
-        if (typeof error === "string" || error instanceof Error) {
+        if (typeof error === "string" || error instanceof assertErrorCtor) {
             msg = error;
             errMatcher = undefined;
         }
@@ -296,14 +302,14 @@
             await promise;
         } catch (err) {
             if (errMatcher === undefined || expectedExceptionMatches(err, errMatcher)) {
-                innerFail(err, undefined, msg || `Got unwanted rejection: ${err && err.message ? err.message : String(err)}`, "doesNotReject", doesNotRejectAssert);
+                innerFail(err, undefined, msg || `Got unwanted rejection: ${err && err.message ? err.message : assertStringCoerce(err)}`, "doesNotReject", doesNotRejectAssert);
             }
             throw err;
         }
     }
 
     function matchAssert(string, regexp, message) {
-        if (!(regexp instanceof RegExp)) {
+        if (!(regexp instanceof assertRegExpCtor)) {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"regexp\" argument must be an instance of RegExp");
         }
         if (typeof string !== "string" || !regexp.test(string)) {
@@ -312,7 +318,7 @@
     }
 
     function doesNotMatchAssert(string, regexp, message) {
-        if (!(regexp instanceof RegExp)) {
+        if (!(regexp instanceof assertRegExpCtor)) {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"regexp\" argument must be an instance of RegExp");
         }
         if (typeof string !== "string") {
@@ -344,8 +350,8 @@
     }
 
     function failAssert(message) {
-        if (message instanceof Error) throw message;
-        innerFail(undefined, undefined, message === undefined ? "Failed" : String(message), "fail", failAssert);
+        if (message instanceof assertErrorCtor) throw message;
+        innerFail(undefined, undefined, message === undefined ? "Failed" : assertStringCoerce(message), "fail", failAssert);
     }
 
     function assertStrictCallable(value, message) {
