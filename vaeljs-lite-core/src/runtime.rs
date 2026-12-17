@@ -53,12 +53,11 @@ const TEST_JOB_BUDGET: usize = 1_000_000;
 /// Shared console installer source compiled into the fallback build too, so a
 /// build without the optional `vael-console` module still gets the same
 /// bounded, descriptor-only, five-method console formatter.
+///
+/// The bytes live in `vaeljs-builtins` so this crate's package does not
+/// `include_str!` a sibling crate.
 #[cfg(not(feature = "vael-console"))]
-const FALLBACK_CONSOLE_INSTALLER: &str = concat!(
-    "(\n",
-    include_str!("../../vaeljs-builtins/src/console.js"),
-    "\n)"
-);
+const FALLBACK_CONSOLE_INSTALLER: &str = vaeljs_builtins::console::INSTALLER_SOURCE;
 
 /// Shared writer handle for capturing or redirecting `Runtime` stdout.
 #[derive(Clone)]
@@ -2678,6 +2677,18 @@ impl Runtime {
                         })?,
                     )?;
                     host.set("target", console_obj)?;
+                    if let Ok(is_proxy) = crate::vael::console_is_proxy_fn(&ctx) {
+                        host.set("isProxy", is_proxy)?;
+                    }
+                    if let Ok(is_error) = crate::vael::console_is_error_fn(&ctx) {
+                        host.set("isError", is_error)?;
+                    }
+                    if let Ok(parts) = crate::vael::console_regexp_parts_fn(&ctx) {
+                        host.set("getRegExpParts", parts)?;
+                    }
+                    if let Ok(own_keys) = crate::vael::console_own_keys_fn(&ctx) {
+                        host.set("ownKeysBounded", own_keys)?;
+                    }
                     let _: Value<'_> = installer.call((host,))?;
                 }
                 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

@@ -63,6 +63,9 @@ pub(super) struct Request {
     pub stream_write: bool,
     #[serde(skip)]
     pub data: Vec<u8>,
+    /// Worker-side whole-file read. Sync reads leave this false and reject FIFOs.
+    #[serde(skip)]
+    pub allow_fifo: bool,
 }
 impl Request {
     fn boolean(&self, key: &str, default: bool) -> bool {
@@ -71,20 +74,47 @@ impl Request {
     fn mode(&self) -> Option<u32> {
         self.options["mode"].as_u64().map(|value| value as u32)
     }
+    /// `maxBytes` when it is a non-negative integer.
+    ///
+    /// `serde_v8` stores JS integers above `u32::MAX` as `f64`. `Number::as_u64`
+    /// is `None` for those, so a present limit must also be read from an exact
+    /// non-negative float. A present value that is not an integer stays `None`
+    /// here; [`Self::allow_unbounded`] still treats the key as specified.
     fn max_bytes(&self) -> Option<u64> {
-        self.options["maxBytes"].as_u64()
+        let value = self.options.get("maxBytes")?;
+        if let Some(n) = value.as_u64() {
+            return Some(n);
+        }
+        let n = value.as_f64()?;
+        if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= SAFE_INTEGER as f64 {
+            Some(n as u64)
+        } else {
+            None
+        }
+    }
+    /// True when the request object carries a `maxBytes` key, including a
+    /// float, a non-integer, or any other present value.
+    fn specifies_max_bytes(&self) -> bool {
+        self.options.get("maxBytes").is_some()
     }
     pub fn staged(&self, op: &str, token: u32, input_len: usize) -> (usize, bool) {
         match (token, op) {
-            (0, "readFile" | "readTextFile") => {
-                // FS-06: reserve a zero floor and grow in the worker as bytes
-                // are read; multiple concurrent small reads no longer each
-                // pre-charge the full 32 MiB staging budget.
-                (0, true)
-            }
+            // Incremental reservation. Concurrent default `readFile()` calls
+            // must not each pin the whole cap. An unbounded read may grow past
+            // the cap later, and only after it has actually done so.
+            (0, "readFile" | "readTextFile") => (0, true),
             (_, "read" | "readAt") => (self.length, self.length != 0),
             _ => (input_len, input_len != 0),
         }
+    }
+    /// True when this whole-file read omitted `maxBytes` and may grow past the
+    /// staging cap once it is the sole buffered job.
+    ///
+    /// Any present `maxBytes` value, including a large safe integer stored as
+    /// an `f64`, keeps the read bounded. A parse failure must not look like an
+    /// omitted limit.
+    pub fn allow_unbounded(&self, op: &str) -> bool {
+        matches!(op, "readFile" | "readTextFile") && !self.specifies_max_bytes()
     }
     pub fn position(&self) -> Result<u64, FsError> {
         let position = self.position;
@@ -202,25 +232,33 @@ impl Backend {
         bytes: usize,
         queued: bool,
         buffered: bool,
+        allow_unbounded: bool,
     ) -> Result<Permit, FsError> {
         let mut state = lock(&self.state);
         if state.shutdown {
             return Err(FsError::BadResource);
         }
         if (queued && state.dispatches >= 256)
-            || (buffered && (state.exclusive || bytes > STAGING_LIMIT - state.staged))
+            || (buffered && (state.exclusive || bytes > STAGING_LIMIT.saturating_sub(state.staged)))
         {
             return Err(too_large());
         }
+        // Admission never takes the exclusive lane. A full upfront reservation
+        // still occupies `staged`. Whole-file reads reserve 0 and become
+        // exclusive only in `Permit::grow`, after the sole in-flight unbounded
+        // read has actually passed the cap.
+        let exclusive = false;
         state.dispatches += usize::from(queued);
         state.buffer_jobs += usize::from(buffered);
         state.staged += bytes;
+        state.exclusive = state.exclusive || exclusive;
         Ok(Permit {
             backend: Arc::clone(self),
             bytes,
             queued,
             buffered,
-            exclusive: false,
+            exclusive,
+            allow_unbounded,
         })
     }
     fn token(&self) -> Result<u32, FsError> {
@@ -298,12 +336,14 @@ impl Backend {
             "gid" => return Ok(Output::Json(json!(gid()))),
             "umask" => return Ok(Output::Json(self.context.umask(r.mask)?.into())),
             "readFile" | "readTextFile" => {
+                let allow_fifo = r.allow_fifo;
                 let bytes = read_file_cancellable_with_budget(
                     path,
                     ReadOptions {
                         max_bytes: r.max_bytes(),
                     },
                     Some(cancel),
+                    allow_fifo,
                     |n| match permit.as_mut() {
                         Some(p) => p.grow(n),
                         None => Ok(()),
@@ -529,29 +569,33 @@ pub(super) struct Permit {
     queued: bool,
     buffered: bool,
     exclusive: bool,
+    /// `maxBytes` was omitted. Only this kind of read may pass the cap.
+    allow_unbounded: bool,
 }
 impl Permit {
     fn grow(&mut self, bytes: usize) -> Result<(), FsError> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let mut state = lock(&self.backend.state);
         if state.shutdown {
             return Err(FsError::BadResource);
         }
         let total = state.staged.checked_add(bytes).ok_or_else(too_large)?;
-        // A lone exclusive read must not grow past the shared memory cap.
-        if self.bytes.saturating_add(bytes) > STAGING_LIMIT
-            || total > STAGING_LIMIT && self.exclusive
-        {
-            return Err(too_large());
-        }
-        if total > STAGING_LIMIT && !self.exclusive {
-            if state.buffer_jobs != 1 {
+        let next = self.bytes.saturating_add(bytes);
+        // Only the sole in-flight unbounded read may grow past the cap, and
+        // only once it has actually done so does the lane become exclusive.
+        // A bounded read is refused at the cap even when it is alone.
+        if next > STAGING_LIMIT || total > STAGING_LIMIT {
+            let sole_unbounded = self.allow_unbounded && self.buffered && state.buffer_jobs == 1;
+            if !sole_unbounded {
                 return Err(too_large());
             }
             state.exclusive = true;
             self.exclusive = true;
         }
         state.staged = total;
-        self.bytes += bytes;
+        self.bytes = next;
         Ok(())
     }
 }
@@ -704,28 +748,90 @@ mod tests {
     fn fs_dispatch_admission_caps_held_jobs_and_releases_on_drop() {
         let backend = Arc::new(Backend::new());
         let permits: Vec<_> = (0..256)
-            .map(|_| backend.budget(0, true, false).unwrap())
+            .map(|_| backend.budget(0, true, false, false).unwrap())
             .collect();
         assert!(matches!(
-            backend.budget(0, true, false),
+            backend.budget(0, true, false, false),
             Err(FsError::TooLarge { .. })
         ));
         assert!(
-            backend.budget(0, false, false).is_ok(),
+            backend.budget(0, false, false, false).is_ok(),
             "sync cleanup can run"
         );
         drop(permits);
-        let permit = backend.budget(STAGING_LIMIT, true, true).unwrap();
+        let permit = backend.budget(STAGING_LIMIT, true, true, false).unwrap();
         assert!(matches!(
-            backend.budget(1, false, true),
+            backend.budget(1, false, true, false),
             Err(FsError::TooLarge { .. })
         ));
         drop(permit);
-        assert!(backend.budget(1, false, true).is_ok());
+        assert!(backend.budget(1, false, true, false).is_ok());
         backend.shutdown();
         assert!(matches!(
-            backend.budget(0, false, false),
+            backend.budget(0, false, false, false),
             Err(FsError::BadResource)
+        ));
+    }
+
+    #[test]
+    fn present_max_bytes_is_never_an_unbounded_read() {
+        let float_limit = deno_core::serde_json::Number::from_f64(4_294_967_296.0).unwrap();
+        assert!(
+            float_limit.as_u64().is_none(),
+            "serde_json stores this safe integer as f64"
+        );
+        let present = Request {
+            options: json!({ "maxBytes": float_limit }),
+            ..Request::default()
+        };
+        assert_eq!(present.max_bytes(), Some(4_294_967_296));
+        assert!(!present.allow_unbounded("readFile"));
+        let garbage = Request {
+            options: json!({ "maxBytes": "nope" }),
+            ..Request::default()
+        };
+        assert!(garbage.max_bytes().is_none());
+        assert!(
+            !garbage.allow_unbounded("readTextFile"),
+            "a present non-integer must not enter the exclusive path"
+        );
+        assert!(Request::default().allow_unbounded("readFile"));
+        assert!(!Request::default().allow_unbounded("writeFile"));
+    }
+
+    #[test]
+    fn unbounded_read_is_exclusive_only_after_it_grows_past_the_cap() {
+        let backend = Arc::new(Backend::new());
+        let mut sole = backend.budget(0, true, true, true).unwrap();
+        let other = backend.budget(0, false, true, false).unwrap();
+        drop(other);
+        sole.grow(STAGING_LIMIT).unwrap();
+        assert!(
+            backend.budget(0, false, true, false).is_ok(),
+            "a full cap without exclusive still admits a zero reservation"
+        );
+        sole.grow(1).unwrap();
+        assert!(matches!(
+            backend.budget(0, false, true, false),
+            Err(FsError::TooLarge { .. })
+        ));
+        drop(sole);
+        let mut bounded = backend.budget(0, false, true, false).unwrap();
+        bounded.grow(STAGING_LIMIT).unwrap();
+        assert!(
+            matches!(bounded.grow(1), Err(FsError::TooLarge { .. })),
+            "a bounded read must not pass the cap even when it is alone"
+        );
+        drop(bounded);
+        let mut first = backend.budget(0, true, true, true).unwrap();
+        let mut second = backend.budget(0, true, true, true).unwrap();
+        assert!(matches!(
+            first.grow(STAGING_LIMIT + 1),
+            Err(FsError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            second.grow(STAGING_LIMIT + 1),
+            Err(FsError::TooLarge { .. })
         ));
     }
 

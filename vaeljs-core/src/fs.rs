@@ -212,7 +212,7 @@ fn op_vael_fs_bytes<'s>(
         let _permit = state
             .borrow::<FsState>()
             .backend
-            .budget(len, false, len != 0)
+            .budget(len, false, len != 0, false)
             .map_err(|_| JsErrorBox::from_err(FsAllocationError))?;
         let data = snapshot(view, buffer)?;
         Ok(bytes(scope, data))
@@ -239,7 +239,7 @@ fn op_vael_fs_encode<'s>(
     let _permit = match state
         .borrow::<FsState>()
         .backend
-        .budget(size, false, size != 0)
+        .budget(size, false, size != 0, false)
     {
         Ok(permit) => permit,
         Err(error) => return Ok(outcome(scope, Err(error))),
@@ -365,14 +365,15 @@ fn admit_request<'s>(
     };
     let input_len = input.map_or(0, |(view, _)| view.byte_length());
     let (bytes, buffered) = request.staged(op, token, input_len);
+    let allow_unbounded = request.allow_unbounded(op);
     // Close must succeed even when the async admission cap is full.
     if op == "walkClose" || op == "directoryClose" {
-        return match backend.budget(0, false, false) {
+        return match backend.budget(0, false, false, false) {
             Ok(permit) => Ok(Ok((request, permit))),
             Err(error) => Ok(Err(error)),
         };
     }
-    let permit = match backend.budget(bytes, queued, buffered) {
+    let permit = match backend.budget(bytes, queued, buffered, allow_unbounded) {
         Ok(permit) => permit,
         Err(error) => return Ok(Err(error)),
     };
@@ -420,7 +421,7 @@ fn op_vael_fs_submit<'s>(
     #[smi] token: u32,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
     let fs = state.borrow_mut::<FsState>();
-    let (request, mut permit) =
+    let (mut request, mut permit) =
         match admit_request(scope, &fs.backend, &op, token, value, data, true)? {
             Ok(admitted) => admitted,
             Err(error) => return Ok(outcome(scope, Err(error))),
@@ -445,6 +446,10 @@ fn op_vael_fs_submit<'s>(
         };
         let backend = Arc::clone(&fs.backend);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Async whole-file reads may wait on a FIFO. Sync reads must not.
+        if token == 0 && (op == "readFile" || op == "readTextFile") {
+            request.allow_fifo = true;
+        }
         let work_cancel = Arc::clone(&cancel);
         let driver = tokio::runtime::Handle::try_current()
             .ok()

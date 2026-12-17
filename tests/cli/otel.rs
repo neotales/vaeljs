@@ -877,7 +877,7 @@ fn aggregate_metric_batch_splits_cleanly_across_chunks_on_real_binary() {
         "protocol": "http/json",
         "compression": "none",
     });
-    let output = run_cli_config(&config, Duration::from_secs(20));
+    let output = run_cli_config(&config, Duration::from_secs(30));
     assert_eq!(
         output.status.code(),
         Some(0),

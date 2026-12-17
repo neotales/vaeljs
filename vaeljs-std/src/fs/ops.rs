@@ -2500,8 +2500,19 @@ pub fn truncate(path: impl AsRef<Path>, len: u64) -> Result<(), FsError> {
     file.set_len(len).map_err(map_io_error)
 }
 
-/// Reject non-regular files on the opened fd, then optionally truncate and
-/// clear `O_NONBLOCK` so later I/O is not stuck in nonblocking mode.
+/// True for a FIFO. Device nodes and sockets stay rejected.
+#[cfg(unix)]
+pub(crate) fn is_fifo(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    meta.file_type().is_fifo()
+}
+
+/// Reject directories, sockets, and device nodes on the opened fd.
+///
+/// Regular files and FIFOs are accepted. FIFOs are how cancellable native
+/// writes reach a peer without blocking `open`; devices such as `/dev/zero`
+/// are still refused. Optionally truncate regular files, then clear
+/// `O_NONBLOCK` so later I/O is not stuck in nonblocking mode.
 pub(crate) fn require_regular_then_prepare(file: &File, truncate: bool) -> Result<(), FsError> {
     let meta = file.metadata().map_err(map_io_error)?;
     if meta.is_dir() {
@@ -2509,14 +2520,23 @@ pub(crate) fn require_regular_then_prepare(file: &File, truncate: bool) -> Resul
             source: io::Error::from(io::ErrorKind::IsADirectory),
         });
     }
-    if !meta.is_file() {
+    #[cfg(unix)]
+    let fifo = is_fifo(&meta);
+    #[cfg(not(unix))]
+    let fifo = false;
+    if !meta.is_file() && !fifo {
         return Err(FsError::InvalidArgument {
             reason: "target path must be a regular file",
         });
     }
-    if truncate {
+    if truncate && !fifo {
         file.set_len(0).map_err(map_io_error)?;
     }
+    clear_nonblock(file)
+}
+
+/// Clear `O_NONBLOCK` so later reads of a regular file do not return `EAGAIN`.
+pub(crate) fn clear_nonblock(file: &File) -> Result<(), FsError> {
     #[cfg(unix)]
     {
         use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -2524,7 +2544,60 @@ pub(crate) fn require_regular_then_prepare(file: &File, truncate: bool) -> Resul
         flags.remove(OFlags::NONBLOCK);
         fcntl_setfl(file, flags).map_err(|err| map_io_error(err.into()))?;
     }
+    #[cfg(not(unix))]
+    let _ = file;
     Ok(())
+}
+
+/// Result of a short `poll(POLLIN)` on an already-opened descriptor.
+#[cfg(unix)]
+pub(crate) enum PollIn {
+    /// The timeout elapsed with no readability and no hangup.
+    Timeout,
+    /// `POLLIN` is set. `hangup` is also set when the peer has closed.
+    Readable { hangup: bool },
+    /// Hangup, error, or invalid fd, with no buffered input.
+    Hangup,
+}
+
+/// Wait up to `timeout` for `file` to become readable.
+///
+/// `EINTR` is retried. The caller checks cancellation between slices so a
+/// writerless FIFO never sits in an uninterruptible `open` or `read`.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) fn poll_read(file: &File, timeout: std::time::Duration) -> io::Result<PollIn> {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    loop {
+        // SAFETY: `pfd` is a live stack `pollfd` and `nfds` is 1.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Ok(PollIn::Timeout);
+        }
+        let rev = pfd.revents;
+        let readable = rev & libc::POLLIN != 0;
+        let hangup = rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+        if readable {
+            return Ok(PollIn::Readable { hangup });
+        }
+        if hangup {
+            return Ok(PollIn::Hangup);
+        }
+        return Ok(PollIn::Timeout);
+    }
 }
 
 pub(crate) fn resolve_path_for_descendant_check(path: &Path) -> Result<PathBuf, FsError> {

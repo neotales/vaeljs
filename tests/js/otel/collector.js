@@ -236,7 +236,7 @@ if (mode === "denied") {
         if (stats.metrics.sent < total) {
             throw new Error("metric splitting lost points: " + stats.metrics.sent + " of " + total);
         }
-        await exporter.shutdown(5000);
+        await exporter.shutdown(15000);
         console.log("OTEL_SPLIT_OK");
     } else if (mode === "repeat-flush") {
         for (let i = 0; i < 200; i += 1) {

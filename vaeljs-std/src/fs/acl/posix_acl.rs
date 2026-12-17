@@ -555,7 +555,10 @@ fn acl_from_fd(pinned: &PinnedAcl, mode: u32) -> Result<AclInfo, AclError> {
         None => mode_entries_from_permissions(mode),
     };
     #[cfg(not(target_os = "linux"))]
-    let entries = mode_entries_from_permissions(mode);
+    let entries = {
+        let _ = pinned;
+        mode_entries_from_permissions(mode)
+    };
     Ok(AclInfo {
         scheme: AclScheme::Posix,
         mode: Some(mode),

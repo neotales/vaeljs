@@ -148,20 +148,33 @@ pub fn mkdir_with_mode(
     builder.create(path).map_err(map_io_error)
 }
 /// Bounded 64 KiB read loop with fallible growth and an extra-byte limit probe.
+///
+/// Synchronous callers pass `allow_fifo = false`. A FIFO, socket, or device is
+/// rejected after a non-blocking open and never blocks the caller.
 pub fn read_file_cancellable(
     path: impl AsRef<Path>,
     options: ReadOptions,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, FsError> {
-    read_file_cancellable_with_budget(path, options, cancel, |_| Ok(()))
+    read_file_cancellable_with_budget(path, options, cancel, false, |_| Ok(()))
 }
 
-/// Like [`read_file_cancellable`], reporting each appended chunk to `on_bytes`
-/// before allocating it so callers can enforce a shared staging budget.
+/// Like [`read_file_cancellable`], reporting each growth of the result buffer's
+/// allocated capacity to `on_bytes` before the bytes are retained.
+///
+/// `on_bytes` is charged the `Vec` capacity delta, not the logical chunk
+/// length, so a doubling buffer cannot slip past a shared staging cap.
+/// `allow_fifo` is for a worker-side read: a FIFO is waited on with short
+/// cancellation-checked slices. Directories, sockets, and device nodes are
+/// still rejected before any wait. A writerless FIFO returns EOF after a
+/// 500 ms startup grace on every Unix target, so it cannot occupy a worker
+/// forever. On Linux, a writer that already opened and closed is immediate
+/// EOF (`POLLHUP`), including a zero-byte close.
 pub fn read_file_cancellable_with_budget<F>(
     path: impl AsRef<Path>,
     options: ReadOptions,
     cancel: Option<&AtomicBool>,
+    allow_fifo: bool,
     mut on_bytes: F,
 ) -> Result<Vec<u8>, FsError>
 where
@@ -169,9 +182,7 @@ where
 {
     validate_path(path.as_ref())?;
     check_cancel(cancel)?;
-    // FS-05: non-blocking open (Unix) + regular-file gate on the handle, so
-    // FIFOs/devices are refused promptly instead of blocking or reading
-    // without bound.
+    // Non-blocking open so a writerless FIFO or a device cannot block `open`.
     let mut open_opts = fs::OpenOptions::new();
     open_opts.read(true);
     #[cfg(unix)]
@@ -185,48 +196,321 @@ where
     check_cancel(cancel)?;
     let meta = file.metadata().map_err(map_io_error)?;
     if meta.is_dir() {
-        return Err(map_io_error(io::ErrorKind::IsADirectory.into()));
+        return Err(FsError::IsADirectory {
+            source: io::Error::from(io::ErrorKind::IsADirectory),
+        });
     }
-    if !meta.is_file() {
+    #[cfg(unix)]
+    let fifo = ops::is_fifo(&meta);
+    #[cfg(not(unix))]
+    let fifo = false;
+    if fifo {
+        if !allow_fifo {
+            return Err(FsError::InvalidArgument {
+                reason: "target path must be a regular file",
+            });
+        }
+    } else if !meta.is_file() {
+        // Sockets and character/block devices are refused before any read.
         return Err(FsError::InvalidArgument {
             reason: "target path must be a regular file",
         });
     }
-    if options.max_bytes.is_some_and(|max| meta.len() > max) {
+    if options
+        .max_bytes
+        .is_some_and(|max| meta.is_file() && meta.len() > max)
+    {
         return Err(FsError::TooLarge {
             limit: options.max_bytes.unwrap(),
             actual: Some(meta.len()),
         });
     }
+    if fifo {
+        #[cfg(unix)]
+        {
+            return read_fifo_cancellable(&mut file, options, cancel, &mut on_bytes);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, options, cancel, on_bytes);
+            return Err(FsError::InvalidArgument {
+                reason: "target path must be a regular file",
+            });
+        }
+    }
+    ops::clear_nonblock(&file)?;
+    read_regular_cancellable(&mut file, options, cancel, &mut on_bytes)
+}
+
+fn read_limit(options: ReadOptions, len: usize) -> usize {
+    let remaining = options
+        .max_bytes
+        .map_or(u64::MAX, |max| max.saturating_sub(len as u64));
+    let count = 65536.min(remaining.saturating_add(1) as usize);
+    if count == 0 { 65536 } else { count }
+}
+
+fn charge_and_append<F>(
+    result: &mut Vec<u8>,
+    charged_cap: &mut usize,
+    chunk: &[u8],
+    on_bytes: &mut F,
+) -> Result<(), FsError>
+where
+    F: FnMut(usize) -> Result<(), FsError>,
+{
+    // Charge the logical capacity before any allocation so a budget rejection
+    // does not leave a new buffer behind. `try_reserve_exact` may still round
+    // up; that slack is charged or released before the bytes are retained.
+    let needed_cap = result
+        .len()
+        .checked_add(chunk.len())
+        .ok_or_else(|| limit(usize::MAX))?;
+    if needed_cap > *charged_cap {
+        on_bytes(needed_cap - *charged_cap)?;
+        *charged_cap = needed_cap;
+    }
+    result
+        .try_reserve_exact(chunk.len())
+        .map_err(|_| limit(usize::MAX))?;
+    if result.capacity() > *charged_cap {
+        let extra = result.capacity() - *charged_cap;
+        if let Err(error) = on_bytes(extra) {
+            result.shrink_to(*charged_cap);
+            if result.capacity() > *charged_cap || !matches!(error, FsError::TooLarge { .. }) {
+                return Err(error);
+            }
+        } else {
+            *charged_cap = result.capacity();
+        }
+    }
+    result.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn take_chunk(
+    options: ReadOptions,
+    result: &mut Vec<u8>,
+    charged_cap: &mut usize,
+    scratch: &mut [u8],
+    n: usize,
+    on_bytes: &mut impl FnMut(usize) -> Result<(), FsError>,
+) -> Result<(), FsError> {
+    if options
+        .max_bytes
+        .is_some_and(|max| (result.len() as u64).saturating_add(n as u64) > max)
+    {
+        return Err(FsError::TooLarge {
+            limit: options.max_bytes.unwrap(),
+            actual: None,
+        });
+    }
+    charge_and_append(result, charged_cap, &scratch[..n], on_bytes)
+}
+
+fn read_regular_cancellable<F>(
+    file: &mut File,
+    options: ReadOptions,
+    cancel: Option<&AtomicBool>,
+    on_bytes: &mut F,
+) -> Result<Vec<u8>, FsError>
+where
+    F: FnMut(usize) -> Result<(), FsError>,
+{
     let mut result = Vec::new();
+    let mut charged_cap = 0usize;
     let mut scratch = [0u8; 65536];
     loop {
         check_cancel(cancel)?;
-        let remaining = options
-            .max_bytes
-            .map_or(u64::MAX, |max| max.saturating_sub(result.len() as u64));
-        let count = scratch.len().min(remaining.saturating_add(1) as usize);
-        let count = if count == 0 { scratch.len() } else { count };
+        let count = read_limit(options, result.len());
         let n = file.read(&mut scratch[..count]).map_err(map_io_error)?;
         if n == 0 {
             break;
         }
-        if options
-            .max_bytes
-            .is_some_and(|max| (result.len() as u64).saturating_add(n as u64) > max)
-        {
-            return Err(FsError::TooLarge {
-                limit: options.max_bytes.unwrap(),
-                actual: None,
-            });
-        }
-        on_bytes(n)?;
-        result.try_reserve(n).map_err(|_| limit(usize::MAX))?;
-        result.extend_from_slice(&scratch[..n]);
+        take_chunk(
+            options,
+            &mut result,
+            &mut charged_cap,
+            &mut scratch,
+            n,
+            on_bytes,
+        )?;
     }
     check_cancel(cancel)?;
     Ok(result)
 }
+
+/// Cancellable FIFO read. `O_RDONLY|O_NONBLOCK` does not block in `open`.
+///
+/// POSIX.1-2008 non-blocking FIFO `read(2)`:
+/// - `n > 0`: bytes arrived; a writer has connected.
+/// - `WouldBlock`: a writer is open and the buffer is empty. The startup grace
+///   does not apply, so a slow connected writer is kept until data, EOF, or
+///   cancellation. `Timeout` loops. `Hangup`, or readable with hangup, drains
+///   and returns — a `WouldBlock` plus hangup is never slept through.
+/// - `0`: no writer currently has the FIFO open. A previously seen writer is
+///   EOF. Otherwise the loop waits in 25 ms cancellation-checked slices for
+///   at most 500 ms, then returns EOF, whether `poll` reported `Timeout` or
+///   `POLLHUP`. On Linux, `POLLHUP` inside that window means a writer already
+///   opened and closed (even with zero bytes) and is immediate EOF.
+#[cfg(unix)]
+fn read_fifo_cancellable<F>(
+    file: &mut File,
+    options: ReadOptions,
+    cancel: Option<&AtomicBool>,
+    on_bytes: &mut F,
+) -> Result<Vec<u8>, FsError>
+where
+    F: FnMut(usize) -> Result<(), FsError>,
+{
+    let mut result = Vec::new();
+    let mut charged_cap = 0usize;
+    let mut scratch = [0u8; 65536];
+    let started = std::time::Instant::now();
+    let mut saw_writer = false;
+    loop {
+        check_cancel(cancel)?;
+        match read_fifo_chunk(file, &mut scratch, options, result.len())? {
+            Some(0) => {
+                // No writer currently has the FIFO open.
+                if saw_writer {
+                    break;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // Linux withholds `POLLHUP` until a writer has opened and
+                    // closed. A writerless FIFO stays in the startup grace.
+                    match ops::poll_read(file, std::time::Duration::ZERO).map_err(map_io_error)? {
+                        ops::PollIn::Hangup | ops::PollIn::Readable { hangup: true } => {
+                            drain_fifo(
+                                file,
+                                options,
+                                cancel,
+                                &mut result,
+                                &mut charged_cap,
+                                &mut scratch,
+                                on_bytes,
+                            )?;
+                            break;
+                        }
+                        ops::PollIn::Timeout | ops::PollIn::Readable { hangup: false } => {}
+                    }
+                }
+                if fifo_startup_grace_elapsed(started) {
+                    break;
+                }
+                wait_cancel_slice(cancel, std::time::Duration::from_millis(25))?;
+            }
+            Some(n) => {
+                saw_writer = true;
+                take_chunk(
+                    options,
+                    &mut result,
+                    &mut charged_cap,
+                    &mut scratch,
+                    n,
+                    on_bytes,
+                )?;
+            }
+            None => {
+                // `WouldBlock`: at least one writer is open and the buffer is empty.
+                saw_writer = true;
+                match ops::poll_read(file, std::time::Duration::from_millis(25))
+                    .map_err(map_io_error)?
+                {
+                    ops::PollIn::Timeout => {}
+                    ops::PollIn::Hangup | ops::PollIn::Readable { hangup: true } => {
+                        drain_fifo(
+                            file,
+                            options,
+                            cancel,
+                            &mut result,
+                            &mut charged_cap,
+                            &mut scratch,
+                            on_bytes,
+                        )?;
+                        break;
+                    }
+                    ops::PollIn::Readable { hangup: false } => {}
+                }
+            }
+        }
+    }
+    check_cancel(cancel)?;
+    Ok(result)
+}
+
+/// Appends every currently readable FIFO byte. `Ok(false)` means the read was
+/// empty or would block, so the caller must decide EOF. Cancellation is checked
+/// before each read and before returning so a hangup drain cannot outrun `cancel`.
+#[cfg(unix)]
+fn drain_fifo<F>(
+    file: &mut File,
+    options: ReadOptions,
+    cancel: Option<&AtomicBool>,
+    result: &mut Vec<u8>,
+    charged_cap: &mut usize,
+    scratch: &mut [u8],
+    on_bytes: &mut F,
+) -> Result<bool, FsError>
+where
+    F: FnMut(usize) -> Result<(), FsError>,
+{
+    let mut drained = false;
+    loop {
+        check_cancel(cancel)?;
+        match read_fifo_chunk(file, scratch, options, result.len())? {
+            Some(n) if n > 0 => {
+                drained = true;
+                take_chunk(options, result, charged_cap, scratch, n, on_bytes)?;
+            }
+            _ => {
+                check_cancel(cancel)?;
+                return Ok(drained);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fifo_startup_grace_elapsed(started: std::time::Instant) -> bool {
+    started.elapsed() >= std::time::Duration::from_millis(500)
+}
+
+/// Sleeps `total` in cancellation-checked slices so a writerless wait cannot
+/// run ahead of `cancel`.
+#[cfg(unix)]
+fn wait_cancel_slice(
+    cancel: Option<&AtomicBool>,
+    total: std::time::Duration,
+) -> Result<(), FsError> {
+    let step = std::time::Duration::from_millis(25);
+    let started = std::time::Instant::now();
+    while started.elapsed() < total {
+        check_cancel(cancel)?;
+        let remaining = total.saturating_sub(started.elapsed());
+        std::thread::sleep(remaining.min(step));
+    }
+    check_cancel(cancel)
+}
+
+/// `Ok(None)` is `EAGAIN`. `Ok(Some(0))` is a zero-length read. The caller
+/// decides whether that is EOF.
+#[cfg(unix)]
+fn read_fifo_chunk(
+    file: &mut File,
+    scratch: &mut [u8],
+    options: ReadOptions,
+    len: usize,
+) -> Result<Option<usize>, FsError> {
+    let count = read_limit(options, len).min(scratch.len());
+    match file.read(&mut scratch[..count]) {
+        Ok(n) => Ok(Some(n)),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(map_io_error(err)),
+    }
+}
+
 /// Strict UTF-8 decode over the cancellable bounded reader. Retains BOM.
 pub fn read_text_file_cancellable(
     path: impl AsRef<Path>,

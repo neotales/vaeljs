@@ -4803,8 +4803,9 @@ fn regexp_parts_value<'js>(
         }
     }
     let array = Array::new(ctx.clone())?;
-    array.set(0, source)?;
-    array.set(1, flags)?;
+    // Own indexes. `Array::set` walks `Array.prototype` and can run a Proxy trap.
+    crate::native::define_own_index(ctx, array.as_object(), 0, source)?;
+    crate::native::define_own_index(ctx, array.as_object(), 1, flags)?;
     Ok(array.into_value())
 }
 
@@ -4815,7 +4816,6 @@ pub(super) fn console_is_proxy_fn<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> 
 
 /// Native Error brand check. `Value::is_error` is `JS_IsError`, a class-id
 /// test that does not walk `[[Prototype]]` or run a Proxy trap.
-#[cfg(feature = "vael-console")]
 pub(super) fn console_is_error_fn<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     Function::new(ctx.clone(), |value: Value<'_>| {
         !value.is_proxy() && value.is_error()
@@ -4838,14 +4838,12 @@ pub(super) fn console_regexp_parts_fn<'js>(ctx: &Ctx<'js>) -> Result<Function<'j
     )
 }
 
-#[cfg(feature = "vael-console")]
 struct PropertyEnumGuard {
     raw: *mut rquickjs::qjs::JSContext,
     tab: *mut rquickjs::qjs::JSPropertyEnum,
     len: u32,
 }
 
-#[cfg(feature = "vael-console")]
 impl Drop for PropertyEnumGuard {
     fn drop(&mut self) {
         if !self.tab.is_null() {
@@ -4868,7 +4866,6 @@ impl Drop for PropertyEnumGuard {
 /// `PropertyEnumGuard::drop` immediately after the copy. Numeric own keys are
 /// included so `{ 0: "value", a: 1 }` matches V8. Arrays and typed arrays
 /// return an empty list so index names are never materialized.
-#[cfg(feature = "vael-console")]
 pub(super) fn console_own_keys_fn<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     let skip_classes = collection_class_ids(ctx)?;
     Function::new(
@@ -4923,7 +4920,6 @@ pub(super) fn console_own_keys_fn<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> 
     )
 }
 
-#[cfg(feature = "vael-console")]
 fn empty_key_list<'js>(ctx: &Ctx<'js>, truncated: bool) -> Result<Value<'js>> {
     let keys = Array::new(ctx.clone())?;
     let out = Array::new(ctx.clone())?;
@@ -4932,7 +4928,6 @@ fn empty_key_list<'js>(ctx: &Ctx<'js>, truncated: bool) -> Result<Value<'js>> {
     Ok(out.into_value())
 }
 
-#[cfg(feature = "vael-console")]
 fn collection_class_ids(ctx: &Ctx<'_>) -> Result<Rc<std::collections::HashSet<u32>>> {
     let samples: Array<'_> = ctx.eval(
         r#"(() => {

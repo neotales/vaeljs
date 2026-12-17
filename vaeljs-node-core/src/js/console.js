@@ -447,3 +447,40 @@
         trace: defaultConsole.trace.bind(defaultConsole),
         warn: defaultConsole.warn.bind(defaultConsole),
     });
+
+    // `import "node:console"` default, `process.getBuiltinModule`, and
+    // `Vael.getBuiltInModule` must be the installed console. Named exports that
+    // the installed object does not already own are copied non-enumerably so
+    // `Object.keys(console)` stays the five logging methods.
+    const nodeConsoleExport = (() => {
+        // Bootstrap snapshot passed on the frozen deps bag. The eager factory
+        // does not declare that binding; `typeof` on an undeclared name is safe.
+        const installed = typeof bootstrapConsole === "undefined" ? undefined : bootstrapConsole;
+        if (installed === null || (typeof installed !== "object" && typeof installed !== "function")) {
+            return consoleMod;
+        }
+        const names = objectKeys(consoleMod);
+        for (let i = 0; i < names.length; i++) {
+            const name = names[i];
+            let already = false;
+            try {
+                already = hasOwn(installed, name);
+            } catch {
+                already = false;
+            }
+            if (already) continue;
+            try {
+                // Null prototype so `Object.prototype.get` / `set` pollution
+                // cannot break the descriptor install.
+                const desc = objectCreate(null);
+                desc.value = consoleMod[name];
+                desc.enumerable = false;
+                desc.configurable = true;
+                desc.writable = true;
+                objectDefineProperty(installed, name, desc);
+            } catch {
+                return consoleMod;
+            }
+        }
+        return installed;
+    })();

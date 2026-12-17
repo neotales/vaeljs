@@ -4756,12 +4756,39 @@ async fn evaluate_and_drain_entry(
 const TEST_RUN_SCRIPT: &str =
     r#"Vael.getBuiltInModule("vael:test").run({ throwOnFailure: false, settle: true })"#;
 
+/// Encodes `value` as a JSON string literal for the test-runner script.
+///
+/// Solo-feature builds compile this runner without optional `serde_json`, so
+/// the filter is quoted here. U+2028 and U+2029 are escaped because the result
+/// is embedded in JavaScript source, not parsed as JSON.
+fn json_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Runs the `test` built-in and reads its cumulative report.
 async fn run_tests(js: &mut JsRuntime, filter: Option<&str>) -> Result<TestReport, Error> {
     let script = match filter {
         Some(filter) => format!(
             r#"Vael.getBuiltInModule("vael:test").run({{ throwOnFailure: false, settle: true, filter: {} }})"#,
-            serde_json::to_string(filter).unwrap_or_else(|_| "\"\"".to_owned())
+            json_string_literal(filter)
         ),
         None => TEST_RUN_SCRIPT.to_owned(),
     };

@@ -378,6 +378,7 @@ macro_rules! lazy_group_factory {
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
         bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
+        bootstrapConsole,
         Object, Math, JSON, Reflect, Symbol,
         WeakMap, WeakSet, Map, Set, Promise, Array, Number, String, Boolean, Date, RegExp,
         Error, TypeError, RangeError, ArrayBuffer, Uint8Array, DataView, SharedArrayBuffer,
@@ -577,8 +578,12 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         return objectFreeze(sym);
     }
 
+    // Captured once, before any user script can replace `globalThis.console`.
+    // Lazy `node:console` must not read the mutable global on first import.
+    const bootstrapConsole = globalThis.console;
     const coreDeps = objectFreeze({
         __proto__: null,
+        bootstrapConsole,
         host, isV8, hasTimers, hasFsPromises, hasAsyncZlib, hasAsyncCrypto, hasAsyncChildProcess,
         isBuiltinBlocked,
         isBlockedNodeBuiltin,
@@ -824,7 +829,7 @@ const LAZY_GROUP_ASSERT_SOURCE: &str = lazy_group_factory!(
 const LAZY_GROUP_CONSOLE_SOURCE: &str = lazy_group_factory!(
     "",
     include_str!("js/console.js"),
-    r#"{ modules: { "node:console": consoleMod } }"#
+    r#"{ modules: { "node:console": nodeConsoleExport } }"#
 );
 
 const LAZY_GROUP_DIAGNOSTICS_CHANNEL_SOURCE: &str = lazy_group_factory!(

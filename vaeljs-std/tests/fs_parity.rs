@@ -1028,6 +1028,133 @@ mod unix {
             .unwrap();
     }
 
+    /// Writerless reads must EOF inside the startup grace. A writer that opens
+    /// and closes with no bytes is EOF without that grace on Linux. A writer
+    /// that stays open past the grace must still deliver its later bytes.
+    #[test]
+    fn fifo_read_eof_follows_writer_lifetime() {
+        use std::{
+            io::Write,
+            os::unix::fs::OpenOptionsExt,
+            process::Command,
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        fn make_fifo() -> (tempfile::TempDir, std::path::PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("fifo");
+            let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+            assert!(status.success(), "mkfifo failed");
+            (dir, fifo)
+        }
+
+        fn read_fifo(path: std::path::PathBuf) -> Result<Vec<u8>, FsError> {
+            read_file_cancellable_with_budget(path, ReadOptions::default(), None, true, |_| Ok(()))
+        }
+
+        fn open_writer_when_reader_ready(path: &std::path::Path) -> fs::File {
+            let started = Instant::now();
+            loop {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(path)
+                {
+                    Ok(file) => return file,
+                    Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(2),
+                            "FIFO reader did not connect"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("open FIFO writer: {err}"),
+                }
+            }
+        }
+
+        // No writer ever connects: bounded empty EOF, never an indefinite wait.
+        {
+            let (dir, fifo) = make_fifo();
+            let (done, finished) = mpsc::channel();
+            thread::spawn(move || {
+                let started = Instant::now();
+                let result = read_fifo(fifo);
+                let _ = done.send((started.elapsed(), result));
+            });
+            let (elapsed, result) = finished
+                .recv_timeout(Duration::from_millis(2000))
+                .expect("writerless FIFO read hung");
+            drop(dir);
+            assert!(
+                result.expect("writerless FIFO").is_empty(),
+                "writerless FIFO must return empty EOF"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(400) && elapsed < Duration::from_millis(1500),
+                "writerless FIFO read took {elapsed:?}, want the 500ms grace and < 1.5s"
+            );
+        }
+
+        // Writer opens and closes with zero bytes while the reader is connected.
+        {
+            let (dir, fifo) = make_fifo();
+            let reader_path = fifo.clone();
+            let (done, finished) = mpsc::channel();
+            thread::spawn(move || {
+                let started = Instant::now();
+                let result = read_fifo(reader_path);
+                let _ = done.send((started.elapsed(), result));
+            });
+            let writer = open_writer_when_reader_ready(&fifo);
+            drop(writer);
+            let (elapsed, result) = finished
+                .recv_timeout(Duration::from_millis(1500))
+                .expect("zero-byte writer FIFO read hung");
+            drop(dir);
+            assert!(
+                result.expect("zero-byte writer").is_empty(),
+                "zero-byte writer must return empty EOF"
+            );
+            assert!(
+                elapsed < Duration::from_millis(1500),
+                "zero-byte writer read took {elapsed:?}"
+            );
+            #[cfg(target_os = "linux")]
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "Linux zero-byte writer must not wait out the 500ms grace, took {elapsed:?}"
+            );
+        }
+
+        // Writer stays open past the 500ms connect grace, then writes and closes.
+        {
+            let (dir, fifo) = make_fifo();
+            let reader_path = fifo.clone();
+            let (done, finished) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = done.send(read_fifo(reader_path));
+            });
+            let mut writer = open_writer_when_reader_ready(&fifo);
+            thread::sleep(Duration::from_millis(650));
+            match finished.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                other => {
+                    panic!("slow connected writer was dropped at the grace deadline: {other:?}")
+                }
+            }
+            writer.write_all(b"delayed").expect("write delayed payload");
+            drop(writer);
+            let result = finished
+                .recv_timeout(Duration::from_secs(3))
+                .expect("slow writer FIFO read hung");
+            drop(dir);
+            assert_eq!(result.expect("slow writer"), b"delayed");
+        }
+    }
+
     #[cfg(feature = "unix")]
     #[test]
     fn unix_worker_may_query_but_not_set_umask() {

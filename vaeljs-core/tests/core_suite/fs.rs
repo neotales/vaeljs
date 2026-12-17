@@ -128,14 +128,9 @@ fn fs_unbounded_read_can_exceed_staging_budget_as_sole_buffer_job() {
     run_js(&format!(
         r#"
 import * as fs from "vael:fs";
-const pending = fs.readFile({path});
-let syncError, asyncError;
-try {{ fs.readFileSync({small}, {{maxBytes: 5}}); }} catch (error) {{ syncError = error; }}
-try {{ await fs.readFile({small}, {{maxBytes: 5}}); }} catch (error) {{ asyncError = error; }}
-const bytes = await pending;
-if (syncError?.code !== "VAEL_FS_TOO_LARGE" || asyncError?.code !== "VAEL_FS_TOO_LARGE") {{
-    throw new Error("large-read lane was not exclusive");
-}}
+const concurrent = await Promise.all(Array.from({{length: 8}}, () => fs.readFile({small})));
+if (concurrent.some((bytes) => bytes.length !== 5)) throw new Error("concurrent small read");
+const bytes = await fs.readFile({path});
 if (bytes.length !== 33 * 1024 * 1024) throw new Error("unbounded native read was capped");
 if (fs.readTextFileSync({path}).length !== bytes.length) throw new Error("large strict decode");
 if (await fs.readTextFile({small}) !== "small") throw new Error("large-read lane was not released");
@@ -1223,7 +1218,7 @@ if (Object.isExtensible(fsMod) !== false) throw new Error("namespace is extensib
 if ("default" in fsMod) throw new Error("unexpected default export");
 
 const expected = Object.keys(registry);
-if (expected.length !== 81) throw new Error("expected exactly 81 values");
+if (expected.length !== 87) throw new Error("expected exactly 87 values");
 for (const name of ["exists", "existsSync", "remove", "readDir", "default", "copy", "copySync", "utime", "utimeSync", "isdir", "isdirSync", "isfile", "isfileSync"]) {
     if (name in registry) throw new Error("legacy export");
 }

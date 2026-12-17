@@ -731,10 +731,9 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
+            // Keep `..`. Collapsing it lexically turns `link/../target` into
+            // `target` and skips the symlink the caller named.
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
             other => out.push(other.as_os_str()),
         }
     }

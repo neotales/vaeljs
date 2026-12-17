@@ -694,17 +694,38 @@ import {{ setTimeout as delay }} from "node:timers/promises";
 const cert = {cert_js};
 const key = {key_js};
 
-async function expectDestroyInterrupts(stream, big) {{
+async function expectDestroyInterrupts(stream, chunk) {{
+    // `write()` reports JS highWaterMark backpressure (16 KiB), not a full
+    // kernel/TLS send buffer. Windows loopback absorbed one 16 MiB write
+    // before the stall check. Pump 4 MiB copies until an in-flight callback
+    // is still pending, capped at 64 MiB so the test cannot OOM.
+    const piece = chunk.length > 4 * 1024 * 1024 ? chunk.subarray(0, 4 * 1024 * 1024) : chunk;
+    const limit = 64 * 1024 * 1024;
+    let queued = 0;
     let settled = false;
     let writeError = null;
-    const writeDone = new Promise((resolve) => {{
-        stream.write(big, (err) => {{
+    let resolveWrite = () => {{}};
+    let writeDone = Promise.resolve();
+    let stalled = false;
+    while (queued + piece.length <= limit) {{
+        settled = false;
+        writeError = null;
+        writeDone = new Promise((resolve) => {{
+            resolveWrite = resolve;
+        }});
+        stream.write(piece, (err) => {{
             settled = true;
             writeError = err || null;
-            resolve();
+            resolveWrite();
         }});
-    }});
-    await delay(80);
+        queued += piece.length;
+        await delay(80);
+        if (!settled) {{
+            stalled = true;
+            break;
+        }}
+    }}
+    assert.equal(stalled, true, "write must still be stalled before destroy");
     assert.equal(settled, false, "write must still be stalled before destroy");
     stream.destroy();
     await Promise.race([
@@ -724,7 +745,7 @@ async function expectDestroyInterrupts(stream, big) {{
     const client = net.connect(server.address().port, "127.0.0.1");
     client.on("error", () => {{}});
     await once(client, "connect");
-    await expectDestroyInterrupts(client, Buffer.alloc(16 * 1024 * 1024, 0x61));
+    await expectDestroyInterrupts(client, Buffer.alloc(4 * 1024 * 1024, 0x61));
     serverSock?.destroy();
     await new Promise((r) => server.close(r));
 }}
@@ -745,7 +766,7 @@ async function expectDestroyInterrupts(stream, big) {{
     }});
     client.on("error", () => {{}});
     await once(client, "secureConnect");
-    await expectDestroyInterrupts(client, Buffer.alloc(16 * 1024 * 1024, 0x62));
+    await expectDestroyInterrupts(client, Buffer.alloc(4 * 1024 * 1024, 0x62));
     serverSock?.destroy();
     await new Promise((r) => server.close(r));
 }}
