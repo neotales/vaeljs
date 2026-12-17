@@ -332,7 +332,14 @@ for (const suffix of ["Sync", ""]) {
                 // ceiling (or fail) without identity-based ancestor protection.
                 const followed = await paths({ followSymlinks: true, canonicalize: false, maxDepth: Infinity });
                 assert.equals(followed, [dir, join(dir, "a.txt"), sub, cycle, join(sub, "b.txt"), join(sub, "c.js")]);
-                assert.equals(await paths({ followSymlinks: true }), [dir, join(dir, "a.txt"), sub, join(sub, "b.txt"), join(sub, "c.js")]);
+                const canonical = fs.realpathSync(dir);
+                assert.equals(await paths({ followSymlinks: true }), [
+                    canonical,
+                    join(canonical, "a.txt"),
+                    join(canonical, "sub"),
+                    join(canonical, "sub", "b.txt"),
+                    join(canonical, "sub", "c.js"),
+                ]);
             }
         });
     });

@@ -222,6 +222,13 @@ await Promise.all(jobs);
         gate.wait_finished_count_timeout(4, WAIT_TIMEOUT),
         "the four running Shamir workers did not finish"
     );
+    // Leaving the gate precedes Tokio dropping the detached outputs, and
+    // each output now owns its reservation until it is dropped unconsumed.
+    assert!(
+        wait_until(|| gate.budget() == (0, 0)),
+        "abandoned Shamir worker results were not dropped: {:?}",
+        gate.budget()
+    );
     assert_eq!(gate.budget(), (0, 0));
 
     drop(caller);

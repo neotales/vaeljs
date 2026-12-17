@@ -50,14 +50,144 @@ const JOB_BUDGET: usize = 100_000;
 /// settle machinery uses several microtasks per registered test.
 const TEST_JOB_BUDGET: usize = 1_000_000;
 
-/// Shared console installer source compiled into the fallback build too, so a
-/// build without the optional `vael-console` module still gets the same
-/// bounded, descriptor-only, five-method console formatter.
-///
-/// The bytes live in `vaeljs-builtins` so this crate's package does not
-/// `include_str!` a sibling crate.
+/// Minimal fallback `console` installer used only when `vael-console` is
+/// opted out (`--no-default-features`). `vaeljs-lite-core` intentionally
+/// provides a minimal primordial-safe, non-coercing, control-escaped,
+/// bounded five-method fallback (`log`/`debug`/`info`/`warn`/`error`)
+/// without embedding `vaeljs-builtins/src/console.js`. It keeps the five
+/// global logging methods available for user scripts and for
+/// `node:console`'s bootstrap snapshot. Formatting is non-coercing and
+/// bounded: primitives are rendered from captured primordials only,
+/// terminal controls in formatted strings and symbol descriptions are
+/// escaped, while objects and functions become fixed labels with no
+/// property reads, and the joined line is capped before the host writer
+/// is called.
 #[cfg(not(feature = "vael-console"))]
-const FALLBACK_CONSOLE_INSTALLER: &str = vaeljs_builtins::console::INSTALLER_SOURCE;
+const FALLBACK_CONSOLE_INSTALLER: &str = r#"
+(function (host) {
+    "use strict";
+    const print = host.print;
+    const target = host.target;
+    // Capture primordials up front so later guest mutation of `globalThis`
+    // or prototype properties cannot steer formatting. Deliberately no
+    // `Object.prototype.toString` or `Reflect.getPrototypeOf`, and the sole
+    // `getOwnPropertyDescriptor` call reads only trusted `Symbol.prototype`
+    // at install time: calling them on untrusted objects can run getters or
+    // proxy traps. Objects and functions are never inspected.
+    const uncurry = (fn) => Function.prototype.call.bind(fn);
+    const numberToString = uncurry(Number.prototype.toString);
+    const bigIntToString = uncurry(BigInt.prototype.toString);
+    const symbolDescription = uncurry(
+        Object.getOwnPropertyDescriptor(Symbol.prototype, "description").get,
+    );
+    const stringSlice = uncurry(String.prototype.slice);
+    const stringCharCodeAt = uncurry(String.prototype.charCodeAt);
+    // Matches the shared console's total-char cap and stays well under the
+    // host print cap, so the joined line is bounded in JS before the host
+    // writer is called. Appending stops, and any partial argument is
+    // sliced, once `MAX_LEN` is reached.
+    const MAX_LEN = 65536;
+    const MAX_BIGINT = 1n << 4096n;
+    const HEX_DIGITS = "0123456789ABCDEF";
+    const hexEscape = (code) => {
+        if (code <= 0xff) {
+            return "\\x" +
+                stringSlice(HEX_DIGITS, (code >> 4) & 15, ((code >> 4) & 15) + 1) +
+                stringSlice(HEX_DIGITS, code & 15, (code & 15) + 1);
+        }
+        return "\\u" +
+            stringSlice(HEX_DIGITS, (code >> 12) & 15, ((code >> 12) & 15) + 1) +
+            stringSlice(HEX_DIGITS, (code >> 8) & 15, ((code >> 8) & 15) + 1) +
+            stringSlice(HEX_DIGITS, (code >> 4) & 15, ((code >> 4) & 15) + 1) +
+            stringSlice(HEX_DIGITS, code & 15, (code & 15) + 1);
+    };
+    const isBidiControl = (code) =>
+        code === 0x061c ||
+        code === 0x200e ||
+        code === 0x200f ||
+        (code >= 0x202a && code <= 0x202e) ||
+        (code >= 0x2066 && code <= 0x2069);
+    const isDangerousControl = (code) =>
+        code < 0x20 ||
+        code === 0x7f ||
+        (code >= 0x80 && code <= 0x9f) ||
+        code === 0x2028 ||
+        code === 0x2029 ||
+        isBidiControl(code);
+    // Escape terminal controls using captured primordials only. Top-level
+    // strings keep `\n`/`\t`; `\r` and every other C0/C1, DEL, line/paragraph
+    // separator, and bidi control is hex-escaped. Bounded by `MAX_LEN`.
+    // Top-level `\n`/`\t` match `console.js`; all other controls are escaped, and symbol descriptions escape `\n`/`\t` too.
+    const escapeText = (text, keepNewlineTab, limit) => {
+        let out = "";
+        for (let index = 0; index < text.length; index += 1) {
+            if (out.length >= limit) break;
+            const code = stringCharCodeAt(text, index);
+            if (!keepNewlineTab && code === 92) out += "\\\\";
+            else if (!keepNewlineTab && code === 39) out += "\\'";
+            else if (code === 10) out += keepNewlineTab ? "\n" : "\\n";
+            else if (code === 13) out += "\\r";
+            else if (code === 9) out += keepNewlineTab ? "\t" : "\\t";
+            else if (isDangerousControl(code)) out += hexEscape(code);
+            else out += stringSlice(text, index, index + 1);
+        }
+        return stringSlice(out, 0, limit);
+    };
+    const safeFormat = (arg, limit) => {
+        try {
+            if (arg === null) return "null";
+            const kind = typeof arg;
+            if (kind === "undefined") return "undefined";
+            if (kind === "string") return escapeText(arg, true, limit);
+            if (kind === "boolean") return arg ? "true" : "false";
+            if (kind === "number") {
+                return arg === 0 && 1 / arg < 0 ? "-0" : numberToString(arg);
+            }
+            if (kind === "bigint") {
+                if (arg >= MAX_BIGINT || arg <= -MAX_BIGINT) return "[BigInt]";
+                return bigIntToString(arg) + "n";
+            }
+            if (kind === "symbol") {
+                const desc = symbolDescription(arg);
+                if (desc === undefined) return "Symbol()";
+                const sliced = stringSlice(desc, 0, limit);
+                return "Symbol(" + escapeText(sliced, false, limit) + ")";
+            }
+            if (kind === "function") return "[Function]";
+            return "[Object]";
+        } catch {
+            return "[Unprintable]";
+        }
+    };
+    const writer = (isError) => (...args) => {
+        let out = "";
+        for (let i = 0; i < args.length && out.length < MAX_LEN; i += 1) {
+            if (out.length >= MAX_LEN) break;
+            if (i > 0) out += " ";
+            if (out.length >= MAX_LEN) break;
+            const remaining = MAX_LEN - out.length;
+            let formatted;
+            try {
+                formatted = safeFormat(args[i], remaining);
+            } catch {
+                formatted = "[Unprintable]";
+            }
+            if (typeof formatted !== "string") formatted = "[Unprintable]";
+            if (formatted.length > remaining) {
+                out += stringSlice(formatted, 0, remaining);
+                break;
+            }
+            out += formatted;
+        }
+        print(out + "\n", isError);
+    };
+    target.log = writer(false);
+    target.debug = writer(false);
+    target.info = writer(false);
+    target.warn = writer(true);
+    target.error = writer(true);
+})
+"#;
 
 /// Shared writer handle for capturing or redirecting `Runtime` stdout.
 #[derive(Clone)]
@@ -2677,18 +2807,6 @@ impl Runtime {
                         })?,
                     )?;
                     host.set("target", console_obj)?;
-                    if let Ok(is_proxy) = crate::vael::console_is_proxy_fn(&ctx) {
-                        host.set("isProxy", is_proxy)?;
-                    }
-                    if let Ok(is_error) = crate::vael::console_is_error_fn(&ctx) {
-                        host.set("isError", is_error)?;
-                    }
-                    if let Ok(parts) = crate::vael::console_regexp_parts_fn(&ctx) {
-                        host.set("getRegExpParts", parts)?;
-                    }
-                    if let Ok(own_keys) = crate::vael::console_own_keys_fn(&ctx) {
-                        host.set("ownKeysBounded", own_keys)?;
-                    }
                     let _: Value<'_> = installer.call((host,))?;
                 }
                 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -6323,6 +6441,157 @@ Promise.reject(reason);
             .expect("inspect getter counters");
         assert_eq!(calls, (0, 0, 0, 0), "formatting invoked user code");
         assert!(!runtime.ctx().with(|ctx| ctx.has_exception()));
+    }
+
+    #[cfg(not(feature = "vael-console"))]
+    #[test]
+    fn fallback_console_never_coerces_and_bounds_output() {
+        use std::sync::{Arc, Mutex};
+
+        let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::new().with_stdout(Arc::clone(&stdout)))
+                .expect("runtime");
+        runtime
+            .run_source(
+                "fallback-console.js",
+                r#"
+let traps = 0;
+const evil = {};
+Object.defineProperties(evil, {
+    toString: { configurable: true, get() { traps++; throw new Error("toString getter"); } },
+    valueOf: { configurable: true, get() { traps++; throw new Error("valueOf getter"); } },
+});
+Object.defineProperty(evil, Symbol.toPrimitive, {
+    configurable: true,
+    get() { traps++; throw new Error("toPrimitive getter"); },
+});
+Object.defineProperty(evil, Symbol.toStringTag, {
+    configurable: true,
+    get() { traps++; throw new Error("toStringTag getter"); },
+});
+const proxy = new Proxy({}, {
+    get() { traps++; throw new Error("get trap"); },
+    getPrototypeOf() { traps++; throw new Error("getPrototypeOf trap"); },
+    has() { traps++; throw new Error("has trap"); },
+    ownKeys() { traps++; throw new Error("ownKeys trap"); },
+    getOwnPropertyDescriptor() { traps++; throw new Error("descriptor trap"); },
+});
+const revoked = Proxy.revocable({}, {
+    get() { traps++; throw new Error("revoked get trap"); },
+});
+revoked.revoke();
+console.log("proxy-case", proxy, evil, revoked.proxy, function () {}, 42n, Symbol("sym"), -0, 1.5, true, null, undefined);
+if (traps !== 0) throw new Error("fallback console invoked traps: " + traps);
+console.log("controls", "\x1b[31mred\x1b[0m", "a\rb", "a\x00b", "a\x7fb", "a\u009bb", "a\u2028b", "a\u200eb", "tab\tnewline\nend");
+console.log(Symbol("sym\x1b[31m"), Symbol("a\rb\x00c\x7fd\u009be"));
+const savedString = globalThis.String;
+const savedSlice = savedString.prototype.slice;
+const savedNumberToString = Number.prototype.toString;
+savedString.prototype.slice = () => { throw new Error("boom"); };
+Number.prototype.toString = () => { throw new Error("boom"); };
+globalThis.String = () => { throw new Error("boom"); };
+console.log("after-mutation", 123, 45n, -0);
+const huge = "x".repeat(200000);
+console.log(huge);
+const many = Array.from({ length: 60000 }, () => "yyyy");
+console.log(...many);
+if (traps !== 0) throw new Error("fallback console invoked traps: " + traps);
+savedString.prototype.slice = savedSlice;
+Number.prototype.toString = savedNumberToString;
+globalThis.String = savedString;
+console.log(1n << 10000n, Symbol("x".repeat(200_000)));
+console.log("done-marker");
+"#,
+            )
+            .expect("fallback console must not invoke guest coercion");
+        let captured = String::from_utf8(stdout.lock().expect("stdout lock").clone())
+            .expect("captured stdout is UTF-8");
+        assert!(
+            captured.contains("proxy-case [Object] [Object] "),
+            "missing proxy-case object labels"
+        );
+        assert!(
+            captured.contains("[Function] 42n Symbol(sym) -0 1.5 true null undefined"),
+            "missing proxy-case primitive labels"
+        );
+        assert!(
+            captured.contains("after-mutation 123 45n -0"),
+            "missing after-mutation line"
+        );
+        assert!(
+            !captured.contains('\u{1b}'),
+            "raw ESC reached fallback output"
+        );
+        assert!(!captured.contains('\r'), "raw CR reached fallback output");
+        assert!(!captured.contains('\0'), "raw NUL reached fallback output");
+        assert!(
+            !captured.contains('\u{7f}'),
+            "raw DEL reached fallback output"
+        );
+        assert!(
+            !captured.contains('\u{9b}'),
+            "raw C1 control reached fallback output"
+        );
+        assert!(
+            !captured.contains('\u{2028}'),
+            "raw line separator reached fallback output"
+        );
+        assert!(
+            !captured.contains('\u{200e}'),
+            "raw bidi control reached fallback output"
+        );
+        assert!(
+            captured.contains("\\x1B[31mred\\x1B[0m"),
+            "ESC in a string was not hex-escaped"
+        );
+        assert!(captured.contains("a\\rb"), "CR in a string was not escaped");
+        assert!(
+            captured.contains("a\\x00b"),
+            "NUL in a string was not hex-escaped"
+        );
+        assert!(
+            captured.contains("a\\x7Fb"),
+            "DEL in a string was not hex-escaped"
+        );
+        assert!(
+            captured.contains("a\\x9Bb"),
+            "C1 control in a string was not hex-escaped"
+        );
+        assert!(
+            captured.contains("Symbol(sym\\x1B[31m)"),
+            "ESC in a symbol description was not hex-escaped"
+        );
+        assert!(
+            captured.contains("Symbol(a\\rb\\x00c\\x7Fd\\x9Be)"),
+            "controls in a symbol description were not escaped"
+        );
+        assert!(
+            captured.contains("tab\tnewline\nend"),
+            "harmless tab/newline in a string were not kept"
+        );
+        assert!(
+            captured.contains("[BigInt]"),
+            "giant BigInt was not bounded to [BigInt]"
+        );
+        assert!(
+            captured.contains("Symbol(xxxxxxxxxx"),
+            "giant Symbol description was not bounded"
+        );
+        assert!(captured.contains("done-marker"), "missing done-marker line");
+        for line in captured.split('\n') {
+            assert!(
+                line.len() <= 65537,
+                "fallback console line exceeded the JS cap: {} chars",
+                line.len()
+            );
+        }
+        assert!(
+            captured.len() < 200_000,
+            "fallback console output was not bounded before host write: {} bytes",
+            captured.len()
+        );
+        drop(captured);
     }
 
     #[test]

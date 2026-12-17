@@ -3591,6 +3591,7 @@ name = "vaeljs-lite-core"
 version = "0.0.0-alpha.20"
 dependencies = [
  "base64 0.23.1",
+ "getrandom 0.4.4",
  "rustls",
  "serde",
  "serde_json",

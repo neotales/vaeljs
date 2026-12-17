@@ -435,7 +435,7 @@ pub(crate) fn zeroized_v8_buffers() -> usize {
 
 #[cfg(feature = "test-support")]
 pub(crate) fn zeroized_worker_results() -> usize {
-    ZEROIZED_WORKER_RESULTS.load(std::sync::atomic::Ordering::Relaxed)
+    ZEROIZED_WORKER_RESULTS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 struct VecOwner {
@@ -703,6 +703,7 @@ fn op_vael_crypto_shamir_split_async_submit<'s, 'i>(
             secret,
             threshold,
             share_count,
+            reservation: Some(reservation),
         };
         let join = state
             .borrow::<CryptoExecutor>()
@@ -710,7 +711,6 @@ fn op_vael_crypto_shamir_split_async_submit<'s, 'i>(
         Ok(state.resource_table.add(AsyncShamirJob {
             handle: RefCell::new(Some(join)),
             result: RefCell::new(None),
-            _reservation: reservation,
         }))
     })();
     outcome_id(scope, result)
@@ -773,14 +773,16 @@ fn op_vael_crypto_shamir_combine_async_submit<'s, 'i>(
             return Err(ShamirError::new(ShamirErrorCode::Busy));
         };
         let shares = copy_shares(&plans)?;
-        let job = CombineJob { shares };
+        let job = CombineJob {
+            shares,
+            reservation: Some(reservation),
+        };
         let join = state
             .borrow::<CryptoExecutor>()
             .spawn_blocking(move || job.run());
         Ok(state.resource_table.add(AsyncShamirJob {
             handle: RefCell::new(Some(join)),
             result: RefCell::new(None),
-            _reservation: reservation,
         }))
     })();
     outcome_id(scope, result)
@@ -853,7 +855,7 @@ impl Drop for SensitiveVec {
                 }
             }
             #[cfg(feature = "test-support")]
-            ZEROIZED_WORKER_RESULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ZEROIZED_WORKER_RESULTS.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -862,30 +864,71 @@ struct WorkerResult {
     status: u8,
     data: SensitiveVec,
     shares: Vec<ShamirShare>,
+    /// Pending-budget charge transferred from the job on completion. Held
+    /// while this result sits unconsumed in the join handle or the resource
+    /// table; released only when the result is dropped after transfer to V8,
+    /// or dropped unconsumed on teardown/cancellation.
+    reservation: Option<PendingReservation>,
 }
 
 impl WorkerResult {
-    fn success(data: SensitiveVec) -> Self {
+    fn success(data: SensitiveVec, reservation: Option<PendingReservation>) -> Self {
         Self {
             status: 0,
             data,
             shares: Vec::new(),
+            reservation,
         }
     }
 
-    fn shares(shares: Vec<ShamirShare>) -> Self {
+    fn shares(shares: Vec<ShamirShare>, reservation: Option<PendingReservation>) -> Self {
         Self {
             status: 0,
             data: SensitiveVec::empty(),
             shares,
+            reservation,
         }
     }
 
-    fn error(error: ShamirError) -> Self {
+    fn error(error: ShamirError, reservation: Option<PendingReservation>) -> Self {
         Self {
             status: error.code().tag(),
             data: SensitiveVec::empty(),
             shares: Vec::new(),
+            reservation,
+        }
+    }
+}
+
+impl Drop for WorkerResult {
+    fn drop(&mut self) {
+        // Strict ordering: (a) wipe, (b) release reservation, (c) signal.
+        // Taking the buffers out of `data`/`shares` leaves both containers
+        // empty for the normal field drops that follow, so the counter
+        // below advances exactly once per abandoned result and only after
+        // both the wipe and the reservation release have completed. Any
+        // observer seeing the counter increment (read with `Acquire`) is
+        // therefore guaranteed the wipe and the release already happened.
+        // Results consumed by `take_result` arrive here already emptied
+        // and count nothing.
+        #[cfg(feature = "test-support")]
+        let had_data = self.data.bytes.is_some();
+        if let Some(mut bytes) = self.data.take() {
+            bytes.zeroize();
+            drop(bytes);
+        }
+        #[cfg(feature = "test-support")]
+        let had_shares = !self.shares.is_empty();
+        for share in self.shares.drain(..) {
+            let mut value = share.into_value();
+            value.zeroize();
+            drop(value);
+        }
+        self.shares.clear();
+        drop(self.reservation.take());
+        #[cfg(feature = "test-support")]
+        if had_data || had_shares {
+            ZEROIZED_WORKER_RESULTS.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -894,28 +937,40 @@ struct SplitJob {
     secret: Zeroizing<Vec<u8>>,
     threshold: usize,
     share_count: usize,
+    /// Held while queued and while the worker is computing, then
+    /// transferred into the completed `WorkerResult` so the charge survives
+    /// until that result is consumed into V8 or dropped unconsumed. A queued
+    /// job aborted before it starts drops the reservation here instead.
+    reservation: Option<PendingReservation>,
 }
 
 impl SplitJob {
-    fn run(self) -> WorkerResult {
+    fn run(mut self) -> WorkerResult {
+        let reservation = self.reservation.take();
         match split_for_worker(&self.secret, self.threshold, self.share_count) {
-            Ok(shares) => WorkerResult::shares(shares),
-            Err(error) => WorkerResult::error(error),
+            Ok(shares) => WorkerResult::shares(shares, reservation),
+            Err(error) => WorkerResult::error(error, reservation),
         }
     }
 }
 
 struct CombineJob {
     shares: Vec<ShamirShare>,
+    /// Held while queued and while the worker is computing, then
+    /// transferred into the completed `WorkerResult` so the charge survives
+    /// until that result is consumed into V8 or dropped unconsumed. A queued
+    /// job aborted before it starts drops the reservation here instead.
+    reservation: Option<PendingReservation>,
 }
 
 impl CombineJob {
-    fn run(self) -> WorkerResult {
+    fn run(mut self) -> WorkerResult {
+        let reservation = self.reservation.take();
         match combine(&self.shares) {
             Ok(mut secret) => {
-                WorkerResult::success(SensitiveVec::new(std::mem::take(&mut *secret)))
+                WorkerResult::success(SensitiveVec::new(std::mem::take(&mut *secret)), reservation)
             }
-            Err(error) => WorkerResult::error(error),
+            Err(error) => WorkerResult::error(error, reservation),
         }
     }
 }
@@ -923,9 +978,6 @@ impl CombineJob {
 struct AsyncShamirJob {
     handle: RefCell<Option<JoinHandle<WorkerResult>>>,
     result: RefCell<Option<WorkerResult>>,
-    /// Released when the resource is dropped, which is after `take_result`
-    /// has converted the native output into a JavaScript value.
-    _reservation: PendingReservation,
 }
 
 impl Drop for AsyncShamirJob {
@@ -973,7 +1025,10 @@ async fn op_vael_crypto_shamir_async_join(
     let _abort = AbortOnDrop(handle.abort_handle());
     let output = match handle.await {
         Ok(output) => output,
-        Err(_) => WorkerResult::error(ShamirError::new(ShamirErrorCode::Internal)),
+        // The job already dropped its reservation transferring it nowhere:
+        // a panicked or aborted worker discards its `WorkerResult` (or the
+        // job itself if it never started), so there is no charge to carry.
+        Err(_) => WorkerResult::error(ShamirError::new(ShamirErrorCode::Internal), None),
     };
     let status = output.status;
     {
@@ -1052,9 +1107,21 @@ deno_core::extension!(
 mod tests {
     use super::*;
 
+    // Serializes unit tests that read/assert deltas on, or drop values
+    // advancing, the process-global `ZEROIZED_WORKER_RESULTS` counter, so
+    // parallel in-process test threads cannot race the delta assertions.
+    // Held across each such test's entire body (declared first, so every
+    // other local -- including any dropped `WorkerResult` -- is dropped
+    // before the guard releases the lock).
+    #[cfg(test)]
+    static ZEROIZED_COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     // Unit test: SensitiveVec Drop full-capacity zeroization boundary check.
     #[test]
     fn sensitive_vec_drop_clears_full_capacity_at_the_boundary() {
+        let _guard = ZEROIZED_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut vec = Vec::with_capacity(32);
         vec.extend_from_slice(b"secret");
         let capacity = vec.capacity();
@@ -1120,5 +1187,89 @@ mod tests {
         assert_eq!(split_pending_bytes(1000, 3, 5).unwrap(), 8013);
         assert_eq!(split_pending_bytes(100, 255, 255).unwrap(), 51263);
         assert_eq!(combine_pending_bytes(5000, 1000, 5).unwrap(), 6005);
+    }
+
+    // Unit test: a completed-but-unconsumed `WorkerResult` still owns the
+    // job's pending reservation until it is dropped (or consumed into V8).
+    #[test]
+    fn completed_worker_result_holds_reservation_until_dropped() {
+        // Dropping these `WorkerResult`s advances the same global counter
+        // the boundary test asserts deltas on; hold the lock for the whole
+        // body so parallel threads cannot interleave.
+        let _guard = ZEROIZED_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::sync::Arc;
+
+        use crate::crypto_hash::{Budget, MAX_PENDING_ASYNC_BYTES, MAX_PENDING_ASYNC_JOBS};
+
+        // Split path: reservation transfers from job into the result.
+        let budget = Arc::new(Budget::default());
+        let job = SplitJob {
+            secret: Zeroizing::new(vec![1, 2, 3, 4]),
+            threshold: 2,
+            share_count: 3,
+            reservation: Some(budget.reserve_pending_busy(32).expect("reserve split job")),
+        };
+        let result = job.run();
+        assert_eq!(result.status, 0);
+        assert!(
+            budget
+                .reserve_pending_busy(MAX_PENDING_ASYNC_BYTES)
+                .is_none(),
+            "completed-but-unconsumed result must still count pending bytes"
+        );
+        let mut held = Vec::new();
+        for _ in 1..MAX_PENDING_ASYNC_JOBS {
+            held.push(
+                budget
+                    .reserve_pending_busy(0)
+                    .expect("fill pending job cap"),
+            );
+        }
+        assert!(
+            budget.reserve_pending_busy(0).is_none(),
+            "completed-but-unconsumed result must still count as a pending job"
+        );
+        drop(result);
+        let replacement = budget
+            .reserve_pending_busy(0)
+            .expect("dropping the result releases its job slot");
+        drop(replacement);
+        drop(held);
+        assert!(
+            budget
+                .reserve_pending_busy(MAX_PENDING_ASYNC_BYTES)
+                .is_some(),
+            "dropping the result releases its pending bytes"
+        );
+
+        // Combine path: same transfer on a fresh budget.
+        let budget = Arc::new(Budget::default());
+        let job = CombineJob {
+            shares: vec![
+                ShamirShare::new(1, vec![0x51, 0x52]),
+                ShamirShare::new(2, vec![0x64, 0x65]),
+            ],
+            reservation: Some(
+                budget
+                    .reserve_pending_busy(16)
+                    .expect("reserve combine job"),
+            ),
+        };
+        let result = job.run();
+        assert!(
+            budget
+                .reserve_pending_busy(MAX_PENDING_ASYNC_BYTES)
+                .is_none(),
+            "completed-but-unconsumed combine result must still count pending bytes"
+        );
+        drop(result);
+        assert!(
+            budget
+                .reserve_pending_busy(MAX_PENDING_ASYNC_BYTES)
+                .is_some(),
+            "dropping the combine result releases its pending bytes"
+        );
     }
 }

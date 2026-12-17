@@ -88,9 +88,7 @@ pub mod assert;
 pub mod chars;
 #[cfg(feature = "concurrency")]
 pub mod concurrency;
-// Always compiled. Lite's no-`vael-console` fallback reads
-// `console::INSTALLER_SOURCE` without `include_str!`-ing this crate from
-// outside its package root.
+#[cfg(feature = "console")]
 pub mod console;
 #[cfg(feature = "db")]
 pub mod db;

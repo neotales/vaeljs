@@ -2354,15 +2354,31 @@ impl Cache {
         self.lock_for(url, None, deadline)
     }
 
-    /// Acquires the publication lock for one URL and `Accept` representation.
+    /// Acquires the publication lock for one URL and `Accept` representation,
+    /// capped at [`CACHE_LOCK_BUDGET`] so a contended lock cannot stall a fetch.
     fn lock_for(
         &self,
         url: &Url,
         accept: Option<&str>,
         deadline: Instant,
     ) -> std::io::Result<CacheLock> {
+        self.lock_for_until(
+            url,
+            accept,
+            deadline.min(Instant::now() + CACHE_LOCK_BUDGET),
+        )
+    }
+
+    /// Acquires the publication lock until the exact `deadline` without the
+    /// fetch lock-budget cap. Test helpers use this to give concurrent writers
+    /// realistic headroom on loaded CI runners.
+    fn lock_for_until(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        deadline: Instant,
+    ) -> std::io::Result<CacheLock> {
         ensure_cache_dir_ready(&self.dir)?;
-        let deadline = deadline.min(Instant::now() + CACHE_LOCK_BUDGET);
         let mut lock_path = self.path_for(url, accept).into_os_string();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
@@ -2562,7 +2578,7 @@ impl Cache {
     /// Writes an entry atomically, returning a filesystem error on failure.
     #[cfg(test)]
     fn store(&self, url: &Url, entry: &CachedModule) -> std::io::Result<()> {
-        let _lock = self.lock_for(url, None, Instant::now() + Duration::from_secs(5))?;
+        let _lock = self.lock_for_until(url, None, Instant::now() + Duration::from_secs(5))?;
         self.write_entry_for(url, None, entry)?;
         let _ = std::fs::remove_file(self.tombstone_path_for(url, None));
         let _ = std::fs::remove_file(self.redirect_path_for(url, None));
