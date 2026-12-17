@@ -7,10 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.21] - 2026-12-17
+
+> **Alpha Pre-Release Notice:** This prerelease introduces breaking module and repository changes; review migration notes before upgrading. `latest.txt` remains at `v0.0.0-alpha.20` until the `v0.0.0-alpha.21` GitHub Release assets are live.
+
+### Breaking Changes
+
+- **`vael:env` moved to `vael:os/env`** across `vaeljs-builtins`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs-dts`, `vaeljs-lsp`, and `vaeljs-playground-wasm`, including tests and documentation. There is no legacy alias; update imports to `vael:os/env`. The `vael:env` name is reclaimed for the multi-tool namespace.
+- **Repository and organization migrated to `github.com/vaelworks/vaeljs`.** Installer defaults, manifests, crate metadata, and documentation now use the new repository location.
+- **TypeScript declarations npm package metadata and entry points renamed from `@neotales/types-vaeljs` to `@vaeljs/types`** (`@vaeljs/types/v8`, `@vaeljs/types/lite`, `@vaeljs/types/vael`, `@vaeljs/types/vael/modules`). npm publication of `@vaeljs/types` is currently paused (see `RELEASE.md`); generate declarations locally with `vjs types --out-dir ./types` or `vjs-lite types --out-dir ./types`, or use the `types/` directory bundled in release archives.
+
 ### Added
 
 - Added opt-in native `vael:otel` OTLP/HTTP export for logs, traces, and metrics in both `vjs` and `vjs-lite` behind the `vael-otel` Cargo feature (never default, native-only, no new packages or policy exemptions): strict allowlisted config/env resolution with SSRF/loopback policy, protobuf and JSON codecs with gzip/none, bounded retry/queue/worker lifecycle, explicit flush/shutdown/disposal, metric reader/visitor integration, TypeScript declarations and LSP indexing, and real-binary loopback collector E2E tests.
 - Added the first-party interactive REPL shell to both `vjs` and `vjs-lite` (`repl` subcommand, plus bare no-argument entry on a TTY with the legacy non-TTY error preserved). Shared native terminal controller, raw/cooked/batch modes, escape decoder and grapheme-aware line editor, bracketed paste, Tab completion, reverse history search, bounded XDG history (`0600`, lock/merge/atomic replace, `--no-history` / `--history-file` / `VAEL_REPL_HISTORY`), `.help`/`.exit`/`.clear`/`.break`/`.editor`/`.load`/`.save`/`.modules`, source transcript, and Ctrl+C interrupt with realm reset; V8 and Lite consume `Runtime::into_repl()` through the shared `vaeljs-std/repl` controller. Added piped and real Unix `openpty`/Windows ConPTY integration corpora for both binaries plus `repl`-only CI feature and engine-isolation checks.
+- Added `Vael.permissions` Phase 1 policy, configuration, and flag-parser infrastructure in `vaeljs-module-policy` and `vaeljs-manifest`, including `vael.jsonc` and environment policy configuration. CLI wiring and runtime enforcement are not yet enabled in `v0.0.0-alpha.21`; `--allow-*`, `--deny-*`, and `--only-explicit` are not enforced by `vjs` or `vjs-lite`.
+- Added `THIRD_PARTY_NOTICES.md` license attribution to release archives.
+
+### Security & Hardening
+
+- Remediated 598 findings across Waves 1–3A and 2B in 29/80 module families, closing all 6/6 Critical findings. Coverage includes `vael:assert`, `vael:ansi`, `vael:chars`, `vael:fmt`, `vael:path`, `vael:slices`, `vael:strings`, `vael:uuid`, `vael:error`, `vael:results`, `vael:concurrency`, `vael:resilience`, `vael:config`, `vael:dotenv`, `vael:console`, `vael:stdio`, `vael:test`, `vael:cron`, `vael:fs`, `vael:fs/acl`, `vael:archive`, `vael:template`, `vael:html`, `vael:age`, `vael:crypto`, `vael:keepass`, `vael:ssh`, `vael:exec`, `vael:os/env`, `vael:os/*`, and `vael:unix/*`. Highlights include per-runtime environment overlay isolation, BatBadBut `.bat`/`.cmd` execution blocking in `vael:exec`, Windows 128-bit `FileIdInfo` SFTP handle anchoring, and cross-OS parity fixes.
+- Hardened and accelerated CI with `mr-boxington` (`mbx 2.2.0`) and SHA-256-pinned offline `mold 3.0.0` on Linux.
 
 ## [0.0.0-alpha.20] - 2026-12-16
 
