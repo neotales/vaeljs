@@ -34,6 +34,12 @@ pub(crate) mod unix;
     feature = "vael-freebsd"
 ))]
 pub(crate) const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+#[cfg(any(
+    feature = "vael-linux",
+    feature = "vael-darwin",
+    feature = "vael-freebsd",
+    feature = "vael-os-facades"
+))]
 pub(crate) const MAX_STRING_ARG_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(any(
     feature = "vael-linux",
@@ -397,8 +403,20 @@ impl<'a, T: ParseV8Input> FromV8<'a> for JsInput<T> {
     }
 }
 
+#[cfg(any(
+    feature = "vael-linux",
+    feature = "vael-darwin",
+    feature = "vael-freebsd",
+    feature = "vael-os-facades"
+))]
 #[allow(dead_code)]
 pub(crate) struct StrArg(pub(crate) String);
+#[cfg(any(
+    feature = "vael-linux",
+    feature = "vael-darwin",
+    feature = "vael-freebsd",
+    feature = "vael-os-facades"
+))]
 impl ParseV8Input for StrArg {
     fn parse_v8<'s>(
         scope: &mut v8::PinScope<'s, '_>,

@@ -2,11 +2,24 @@ name: Install SHA-256-verified mbx
 description: >-
   Download mbx 2.2.0 from the jdx/mr-boxington v2.2.0 release, verify its
   hardcoded per-platform SHA-256, install it to RUNNER_TEMP/mbx-bin, and add
-  that directory to GITHUB_PATH. Callers then invoke
-  jdx/mr-boxington-action with `version` omitted and `github-token: ""` so
-  the action reuses the PATH mbx (setupMbx/mbxReleaseToInstall in
-  src/index.ts: omitted version + mbx on PATH returns the PATH binary and
-  never probes or executes a binary restored from the mbx target cache).
+  that directory to GITHUB_PATH. On Linux it also downloads mold 3.0.0 from
+  the rui314/mold v3.0.0 release (a direct release-asset download, never an
+  api.github.com query), verifies its hardcoded per-arch SHA-256, installs
+  the full bin/lib layout to RUNNER_TEMP/mold, adds RUNNER_TEMP/mold/bin to
+  GITHUB_PATH, and — when the caller has not already set MBX_LINKER (for
+  example `system` on wasm/macOS/Windows jobs) — exports
+  MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold to GITHUB_ENV. Empirically
+  (mbx 2.2.0, isolated network namespace): bare `mold` is rejected
+  (`unknown linker selector`; valid selectors are `system`, `rust-lld`,
+  `path:<executable>`, `mold|wild@<version>`); `mold@3.0.0` queries
+  https://api.github.com/repos/rui314/mold/releases/tags/v3.0.0 even when
+  mold is already on PATH (the shared-runner-IP 403 rate limit that broke
+  CI), while `path:<abs>` links with the pre-installed binary and makes no
+  network calls. Callers then invoke jdx/mr-boxington-action with `version`
+  omitted and `github-token: ""` so the action reuses the PATH mbx
+  (setupMbx/mbxReleaseToInstall in src/index.ts: omitted version + mbx on
+  PATH returns the PATH binary and never probes or executes a binary
+  restored from the mbx target cache).
 
 runs:
   using: composite
@@ -56,6 +69,52 @@ runs:
         esac
         printf '%s\n' "${bin_dir}" >> "${GITHUB_PATH}"
         echo "Installed SHA-256-verified mbx 2.2.0 (${asset})"
+
+    - name: Install verified mold 3.0.0 (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: | # zizmor: ignore[github-env] mold_dir and the exported MBX_LINKER path are only the fixed ${RUNNER_TEMP}/mold suffix under the runner temp dir; no untrusted input reaches GITHUB_PATH or GITHUB_ENV.
+        set -euo pipefail
+        : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+        mold_dir="${RUNNER_TEMP}/mold"
+        mkdir -p "${mold_dir}"
+        arch=$(uname -m)
+        case "${arch}" in
+          x86_64)
+            asset="mold-3.0.0-x86_64-linux.tar.gz"
+            expected_sha256="6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189"
+            ;;
+          aarch64|arm64)
+            asset="mold-3.0.0-aarch64-linux.tar.gz"
+            expected_sha256="52c759d3689babaea4c42af2f31062a74ab83e17ffb5a8090232534c67b70577"
+            ;;
+          *)
+            echo "ERROR: no pinned mold 3.0.0 asset for arch ${arch}" >&2
+            exit 1
+            ;;
+        esac
+        archive="${RUNNER_TEMP}/${asset}"
+        url="https://github.com/rui314/mold/releases/download/v3.0.0/${asset}"
+        curl -fsSL --proto '=https' --tlsv1.2 "${url}" -o "${archive}"
+        if command -v sha256sum >/dev/null 2>&1; then
+          printf '%s  %s\n' "${expected_sha256}" "${archive}" | sha256sum -c -
+        else
+          printf '%s  %s\n' "${expected_sha256}" "${archive}" | shasum -a 256 -c -
+        fi
+        tar -xzf "${archive}" --strip-components=1 -C "${mold_dir}"
+        rm -f "${archive}"
+        test -x "${mold_dir}/bin/mold"
+        test -f "${mold_dir}/lib/mold/mold-wrapper.so"
+        version_output=$("${mold_dir}/bin/mold" --version)
+        case "${version_output}" in
+          *"mold 3.0.0"*) ;;
+          *) echo "ERROR: unexpected mold version: ${version_output}" >&2; exit 1 ;;
+        esac
+        printf '%s\n' "${mold_dir}/bin" >> "${GITHUB_PATH}"
+        if [ -z "${MBX_LINKER:-}" ]; then
+          printf 'MBX_LINKER=path:%s\n' "${mold_dir}/bin/mold" >> "${GITHUB_ENV}"
+        fi
+        echo "Installed SHA-256-verified mold 3.0.0 (${asset})"
 
     - name: Install verified mbx (Windows)
       if: runner.os == 'Windows'

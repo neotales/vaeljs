@@ -85,18 +85,38 @@ Build & test speed and hardening highlights:
   executable's own directory first, so a cached `VCRUNTIME140.dll` beside
   the staged copy must never shadow the system DLL.
 - **Fast linker**: Linux mbx jobs (`fmt-and-lint`, `test-v8`,
-  `test-shared-crates`, `test-lite`, `test-lite-tokio-db`) set
-  `MBX_LINKER: "mold@3.0.0"` — mbx's SHA-256-pinned managed mold, verified
-  against `librusty_v8.a` upstream — replacing the old `apt install lld` +
-  `RUSTFLAGS: "-C link-arg=-fuse-ld=lld"` steps (mold/wild install only on
-  Linux; non-`system` linkers route through `clang`, which the
-  `ubuntu-24.04` image provides — see failure modes). macOS (`macos-15`),
-  Windows (`windows-latest`), and `test-playground-wasm` set
-  `MBX_LINKER: "system"`: macOS keeps Apple's `ld_prime`, wasm keeps
-  `wasm-ld` undisturbed, and Windows **must** stay `system` because mbx does
-  not support `rust-lld` selection on Windows (mold/wild are Linux-only and
-  fail the build otherwise — verified in mbx `docs/linkers.md` at `v2.2.0`);
-  with `system`, mbx preserves Cargo's own linker choice, including the
+  `test-shared-crates`, `test-lite`, `test-lite-tokio-db`) link with mold
+  3.0.0 pre-installed by the local `./.github/actions/install-mbx`
+  composite: it downloads the official `rui314/mold` v3.0.0 release asset
+  (`mold-3.0.0-{x86_64,aarch64}-linux.tar.gz`, hardcoded per-arch SHA-256
+  verified — `6c90d4a4…1189` / `52c759d3…0577`), installs the full
+  `bin/`+`lib/mold/mold-wrapper.so` layout to `${RUNNER_TEMP}/mold`, adds
+  `${RUNNER_TEMP}/mold/bin` to `GITHUB_PATH`, and exports
+  `MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold` via `GITHUB_ENV` when the
+  caller has not set `MBX_LINKER`. That `path:<executable>` selector is
+  mbx 2.2.0's designed zero-network route (verified empirically in an
+  isolated network namespace: a tiny crate links and runs with no network,
+  and a logging wrapper at the `path:` target receives the real link
+  invocation): bare `mold` is rejected (`unknown linker selector `mold`;
+  use system, rust-lld, path:<executable>, or mold|wild@<version>`), and
+  `mold@3.0.0` queries `https://api.github.com/repos/rui314/mold/releases/tags/v3.0.0`
+  unauthenticated **even when mold is already on `PATH`** — the
+  `403 rate limit exceeded` failure on shared GitHub-hosted runner IPs
+  (60 req/hr). The release-asset download in the composite is a direct
+  `github.com/…/releases/download/…` fetch, never an `api.github.com`
+  query, so Linux CI makes zero `api.github.com` calls for mold. This
+  replaces the old `apt install lld` + `RUSTFLAGS: "-C link-arg=-fuse-ld=lld"`
+  steps (mold installs only on Linux; non-`system` linkers route through
+  `clang`, which the `ubuntu-24.04` image provides — see failure modes).
+  macOS (`macos-15`), Windows (`windows-latest`), and
+  `test-playground-wasm` set `MBX_LINKER: "system"`: the composite's mold
+  step is Linux-only and its `GITHUB_ENV` export is skipped when
+  `MBX_LINKER` is already set, so `system` is never overridden — macOS
+  keeps Apple's `ld_prime`, wasm keeps `wasm-ld` undisturbed, and Windows
+  **must** stay `system` because mbx does not support `rust-lld` selection
+  on Windows (mold/wild are Linux-only and fail the build otherwise —
+  verified in mbx `docs/linkers.md` at `v2.2.0`); with `system`, mbx
+  preserves Cargo's own linker choice, including the
   `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` the MSVC step exports for the
   later `native-addons` steps in `test-cross-os-v8`.
 - **`librusty_v8` archive cache (kept, deliberately; write-restricted)**:
@@ -246,15 +266,20 @@ Jobs:
   see the cache bullet above); on a `gn_out` miss,
   `prune-stale-v8-cache.sh` invalidates stale `v8` build/fingerprint
   directories so `v8`'s `build.rs` re-runs cleanly and repopulates the cache.
-- **Linker selection leaking to `wasm32` or non-Linux targets**: Keep
-  `MBX_LINKER: "mold@3.0.0"` scoped strictly to Linux jobs
-  (`fmt-and-lint`, `test-v8`, `test-shared-crates`, `test-lite`,
-  `test-lite-tokio-db`), and `MBX_LINKER: "system"` on `test-playground-wasm`,
-  macOS, and Windows. mbx installs mold/wild on Linux only and does not
-  support `rust-lld` on Windows — a non-`system` selector there fails before
-  Cargo starts rather than silently relinking. Non-`system` linkers route
-  through `clang`, so a Linux image without `clang` on `PATH` fails the same
-  way; the stock `ubuntu-24.04` image provides it.
+- **Linker selection leaking to `wasm32` or non-Linux targets**: Linux
+  jobs set no `MBX_LINKER`: the install-mbx composite installs mold only
+  on Linux and exports `MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold`
+  only when `MBX_LINKER` is unset, so the explicit
+  `MBX_LINKER: "system"` on `test-playground-wasm`, macOS, and Windows is
+  never overridden. Never reintroduce `mold@3.0.0` (or bare `mold`, an
+  invalid selector): `mold@<version>` makes mbx query
+  `api.github.com/repos/rui314/mold/releases/tags/<version>`
+  unauthenticated even with mold on `PATH`, which 403-rate-limits on
+  shared runner IPs. mbx installs managed mold/wild on Linux only and does
+  not support `rust-lld` on Windows — a non-`system` selector there fails
+  before Cargo starts rather than silently relinking. Non-`system`
+  linkers route through `clang`, so a Linux image without `clang` on
+  `PATH` fails the same way; the stock `ubuntu-24.04` image provides it.
 - **mbx invoked via plain `cargo` (silent bypass)**: The action installs no
   Cargo shim, so any future `cargo build|test|clippy|...` added to an mbx job
   compiles without mbx (no eager incremental state, no in-job dedup) even
@@ -483,7 +508,8 @@ Runs on a daily `06:17 UTC` schedule (`17 6 * * *`) and `workflow_dispatch`, wit
 read-only permissions (`contents: read`), `CARGO_INCREMENTAL: "0"`, and
 `persist-credentials: false`. Restores Cargo cache via mbx
 (`cache-key-suffix: nightly-smoke`, `cache-generation: v1`,
-`MBX_LINKER: "mold@3.0.0"`, Linux; SHA-256-verified mbx 2.2.0 pre-installed by
+Linux mold via the composite-exported `MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold`;
+SHA-256-verified mbx 2.2.0 pre-installed by
 `./.github/actions/install-mbx`, `version` omitted, `github-token: ""`) plus
 `target/debug/build/gn_out` via `actions/cache/restore` only — same
 `rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8_ver.outputs.version }}`
@@ -517,7 +543,8 @@ strictly `contents: read`, `concurrency` never cancels in progress, and
 `CARGO_INCREMENTAL: "0"`/`RUST_TOOLCHAIN: "1.100.0"` match the other workflows.
 Uses pinned Rust `1.100.0`, Node `26.13.0` (`actions/setup-node` v7.2.0 with
 `package-manager-cache: false`), mbx (`cache-key-suffix: npm-compat`,
-`cache-generation: v1`, `MBX_LINKER: "mold@3.0.0"`; SHA-256-verified mbx 2.2.0
+`cache-generation: v1`, Linux mold via the composite-exported
+`MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold`; SHA-256-verified mbx 2.2.0
 pre-installed by `./.github/actions/install-mbx`, `version` omitted,
 `github-token: ""`), the
 `target/debug/build/gn_out` `librusty_v8` archive cache restored (never saved)
@@ -646,7 +673,8 @@ Each OS job sets up mbx (SHA-256-verified mbx 2.2.0 pre-installed by
 `./.github/actions/install-mbx`, `version` omitted, `github-token: ""`;
 `cache-key-suffix: targeted-<suite>`, `cache-generation: v1`,
 `save-on-workflow-dispatch: false`, so dispatches restore-only and never
-save) with `MBX_LINKER: "mold@3.0.0"` on Linux and `"system"` on
+save) with Linux mold via the composite-exported
+`MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold` and `"system"` on
 macOS/Windows, and routes `eng/ci-targeted-run.sh` through `mbx` via the
 allowlisted `INPUT_CARGO_BIN=mbx` env (the script defaults to plain `cargo`
 locally and rejects any other value).

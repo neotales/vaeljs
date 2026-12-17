@@ -105,10 +105,14 @@ test("vael:os/user queries current user, lookups, groups, and elevation", () => 
         assert.ok(bySid !== null);
         assert.strictEquals(bySid.sid, me.sid);
 
-        const sys = lookup("S-1-5-18");
-        assert.ok(sys !== null);
+        assert.strictEquals(lookup("S-1-5-18"), null);
+        const sysGroup = lookupGroup("S-1-5-18");
+        assert.ok(sysGroup !== null);
+        assertValidOsGroupShape(sysGroup);
         const admins = lookupGroup("S-1-5-32-544");
         assert.ok(admins !== null);
+        assertValidOsGroupShape(admins);
+        assert.strictEquals(lookup("S-1-5-32-544"), null);
     }
 
     const curGroups = groups();

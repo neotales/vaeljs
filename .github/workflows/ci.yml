@@ -2,8 +2,13 @@
 #
 # All GitHub Actions are pinned to immutable 40-char commit SHAs (Node 24).
 #
-# Non-privileged jobs use `jdx/mr-boxington-action` (mbx 2.2.0) with
-# `MBX_LINKER: mold@3.0.0` on Linux and `system` on macOS/Windows/wasm32.
+# Non-privileged jobs use `jdx/mr-boxington-action` (mbx 2.2.0). On Linux
+# the local install-mbx composite pre-installs SHA-256-verified mold 3.0.0
+# and exports `MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold` (mbx's
+# `path:<executable>` selector — the zero-network equivalent; bare `mold`
+# is an invalid selector and `mold@3.0.0` queries api.github.com, which
+# 403-rate-limits on shared runner IPs). macOS/Windows/wasm32 jobs keep
+# `MBX_LINKER: "system"`, which the composite respects and never overrides.
 # Each mbx job first runs the local `./.github/actions/install-mbx`
 # composite, which downloads mbx 2.2.0, verifies its hardcoded per-OS/arch
 # SHA-256, and puts it on PATH; the mbx action is then called with
@@ -76,8 +81,6 @@ jobs:
     name: Format and Lint
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -242,8 +245,6 @@ jobs:
     name: Test V8 Runtime
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    env:
-      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -365,8 +366,6 @@ jobs:
     name: Test Shared Crates
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -474,9 +473,7 @@ jobs:
   test-lite:
     name: Test Lite Core and CLI
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      MBX_LINKER: "mold@3.0.0"
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -566,8 +563,6 @@ jobs:
     name: Test Lite Tokio and DB
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

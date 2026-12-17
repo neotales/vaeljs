@@ -223,8 +223,10 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      MBX_LINKER: "mold@3.0.0"
+    # No MBX_LINKER here: the install-mbx composite below installs
+    # SHA-256-verified mold 3.0.0 on Linux and exports
+    # MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold via GITHUB_ENV
+    # (zero api.github.com calls; see ci.yml header).
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

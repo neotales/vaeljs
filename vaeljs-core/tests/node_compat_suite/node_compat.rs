@@ -510,7 +510,12 @@ if (msg !== "ok") {
     .expect("EventEmitter own-property initialization must bypass Object.prototype symbol setters");
 }
 
-#[cfg(all(feature = "vael-env", feature = "vael-exec", feature = "node-compat"))]
+#[cfg(all(
+    feature = "vael-env",
+    feature = "vael-exec",
+    feature = "node-compat",
+    unix
+))]
 #[test]
 fn v8_env_overlay_is_shared_with_process_env_exec_and_children() {
     let source = r#"
@@ -548,6 +553,34 @@ const scrubbedExec = execSync("/bin/sh", ["-c", 'printf "%s" "${VAEL_ENV_OVERLAY
 if (scrubbedExec.text() !== "unset") {
     throw new Error(`removed key leaked to vael:exec child: ${JSON.stringify(scrubbedExec.text())}`);
 }
+
+process.env[KEY] = "temporary";
+delete process.env[KEY];
+if (env.has(KEY)) throw new Error("delete process.env did not remove from overlay store");
+"#;
+    run_with_options(source, RuntimeOptions::new()).expect("env overlay shared");
+}
+
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+#[test]
+fn v8_env_overlay_is_shared_with_process_env_and_expand() {
+    let source = r#"
+import * as env from "vael:os/env";
+import process from "node:process";
+
+const KEY = "VAEL_ENV_OVERLAY_TEST_KEY";
+env.set(KEY, "from-env");
+if (process.env[KEY] !== "from-env") throw new Error("process.env did not see vael:os/env.set");
+if (env.get(KEY) !== "from-env") throw new Error("vael:os/env did not see its own set");
+if (env.expand(`\${${KEY}}`) !== "from-env") throw new Error("expand did not see the overlay store");
+
+process.env[KEY] = "from-process";
+if (env.get(KEY) !== "from-process") throw new Error("vael:os/env did not see process.env write");
+if (env.expand(`\${${KEY}}`) !== "from-process") throw new Error("expand did not see process.env write");
+
+env.remove(KEY);
+if (process.env[KEY] !== undefined) throw new Error("process.env still has removed key");
+if (env.has(KEY)) throw new Error("vael:os/env still has removed key");
 
 process.env[KEY] = "temporary";
 delete process.env[KEY];

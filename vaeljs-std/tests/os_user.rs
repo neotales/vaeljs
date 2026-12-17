@@ -40,10 +40,26 @@ fn current_user_and_groups_and_elevation_work() {
             .expect("sid exists");
         assert_eq!(by_sid.sid.as_deref(), Some(sid));
 
-        let system = lookup_user(LookupKey::Name("S-1-5-18")).expect("lookup SYSTEM");
-        assert!(system.is_some());
-        let admins = lookup_group(LookupKey::Name("S-1-5-32-544")).expect("lookup Administrators");
-        assert!(admins.is_some());
+        assert!(
+            lookup_user(LookupKey::Name("S-1-5-18"))
+                .expect("lookup SYSTEM user")
+                .is_none()
+        );
+        assert!(
+            lookup_group(LookupKey::Name("S-1-5-18"))
+                .expect("lookup SYSTEM group")
+                .is_some()
+        );
+        assert!(
+            lookup_group(LookupKey::Name("S-1-5-32-544"))
+                .expect("lookup Administrators")
+                .is_some()
+        );
+        assert!(
+            lookup_user(LookupKey::Name("S-1-5-32-544"))
+                .expect("lookup Administrators user")
+                .is_none()
+        );
     }
 
     let current_groups = user_groups(None).expect("current groups");
