@@ -444,6 +444,10 @@ pub(crate) enum ProcessEnvError {
     /// Adding or updating the entry would exceed [`MAX_PROCESS_ENV_TOTAL_BYTES`].
     TotalBytesExceeded,
     /// The backing environment store rejected the update for another reason.
+    ///
+    /// Only `vael-env` maps `vaeljs_std::env::StdEnvError` onto this variant.
+    /// `node-compat` and the telemetry features still compile the enum.
+    #[cfg_attr(not(feature = "vael-env"), allow(dead_code))]
     StoreRejected,
 }
 

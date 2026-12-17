@@ -191,7 +191,28 @@ for (const specifier of list.filter((s) => s.startsWith("vael:"))) {{
         }} else if (specifier === "vael:assert" && key === "assert") {{
             if (ns.assert !== reg) throw new Error("vael:assert.assert != reg");
         }} else if (ns[key] !== reg[key]) {{
-            throw new Error(`${{specifier}}.${{key}} differs between namespace and registry`);
+            // Fresh-RegExp getters such as vael:path.SEPARATOR_PATTERN return a
+            // new RegExp on every read. The ESM binding snapshots one instance
+            // (wrapped so lastIndex mutation cannot leak); the registry getter
+            // does not. Identity differs; source and flags must not.
+            // Ordinary RegExp exports still require identity. This fallback
+            // applies only when the registry property is an accessor that
+            // returns a fresh RegExp on every read, and only for the known
+            // vael:path.SEPARATOR_PATTERN export.
+            const live = ns[key];
+            const registered = reg[key];
+            const desc = Object.getOwnPropertyDescriptor(reg, key);
+            const isFreshRegExpGetter = typeof desc?.get === "function" && reg[key] instanceof RegExp && reg[key] !== reg[key];
+            const sameFreshRegExp = live instanceof RegExp
+                && registered instanceof RegExp
+                && live.source === registered.source
+                && live.flags === registered.flags
+                && isFreshRegExpGetter
+                && specifier === "vael:path"
+                && key === "SEPARATOR_PATTERN";
+            if (!sameFreshRegExp) {{
+                throw new Error(`${{specifier}}.${{key}} differs between namespace and registry`);
+            }}
         }}
     }}
 

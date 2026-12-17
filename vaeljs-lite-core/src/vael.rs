@@ -1469,6 +1469,10 @@ pub(crate) enum ProcessEnvError {
     /// Adding or updating the entry would exceed [`MAX_PROCESS_ENV_TOTAL_BYTES`].
     TotalBytesExceeded,
     /// The backing environment store rejected the update for another reason.
+    ///
+    /// Only `vael-env` maps `vaeljs_std::env::StdEnvError` onto this variant.
+    /// `node-compat` and the telemetry features still compile the enum.
+    #[cfg_attr(not(feature = "vael-env"), allow(dead_code))]
     StoreRejected,
 }
 
@@ -1765,6 +1769,7 @@ impl SharedEnvStore {
         store
     }
 
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     fn current_usage(&self) -> (usize, usize) {
         let mut entries = 0usize;
         let mut total_bytes = 0usize;
@@ -1789,6 +1794,7 @@ impl SharedEnvStore {
         (entries, total_bytes)
     }
 
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     fn existing_value_bytes(&self, key: &str) -> Option<usize> {
         #[cfg(feature = "vael-env")]
         {
@@ -1813,6 +1819,7 @@ impl SharedEnvStore {
         }
     }
 
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     fn check_entry(&self, key: &str, value: &str) -> std::result::Result<(), ProcessEnvError> {
         validate_process_env_entry(key, value)?;
         let (entries, total_bytes) = self.current_usage();
@@ -1843,6 +1850,7 @@ impl SharedEnvStore {
         Ok(())
     }
 
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     fn insert_checked(
         &mut self,
         key: &str,

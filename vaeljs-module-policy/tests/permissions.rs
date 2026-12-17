@@ -814,7 +814,7 @@ fn env_selectors_case_glob_and_windows_ambiguity() {
     assert!(q.matches_on("ABC", Platform::Unix).unwrap());
     assert!(!q.matches_on("AC", Platform::Unix).unwrap());
     assert!(!q.matches_on("ABBC", Platform::Unix).unwrap());
-    let unicode = EnvSelector::parse("glob:é*").unwrap();
+    let unicode = EnvSelector::parse_for_platform("glob:é*", Platform::Unix).unwrap();
     assert!(unicode.matches_on("éclair", Platform::Unix).unwrap());
     assert!(!unicode.matches_on("eclair", Platform::Unix).unwrap());
 

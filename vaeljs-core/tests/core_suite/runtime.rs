@@ -3494,13 +3494,31 @@ try {
             throw new Error(`missing default export on ${spec}`);
         }
         const exported = Object.keys(ns).filter((k) => k !== "default").sort();
-        const ownKeys = Object.keys(ns.default).filter((k) => exported.includes(k)).sort();
-        if (exported.length === 0 || exported.join(",") !== ownKeys.join(",")) {
+        const posixOnlyProcess = ["getuid", "geteuid", "getgid", "getegid", "getgroups"];
+        const winProcess = spec === "node:process" && ns.default.platform === "win32";
+        const parityKeys = winProcess
+            ? exported.filter((key) => !posixOnlyProcess.includes(key))
+            : exported;
+        const ownKeys = Object.keys(ns.default).filter((k) => parityKeys.includes(k)).sort();
+        if (parityKeys.length === 0 || parityKeys.join(",") !== ownKeys.join(",")) {
             throw new Error(`export parity mismatch for ${spec}`);
         }
-        for (const key of exported) {
+        for (const key of parityKeys) {
             if (ns[key] !== ns.default[key]) {
                 throw new Error(`export ${spec}.${key} does not match default.${key}`);
+            }
+        }
+        if (winProcess) {
+            for (const key of posixOnlyProcess) {
+                if (
+                    !exported.includes(key) ||
+                    ns[key] !== undefined ||
+                    Object.prototype.hasOwnProperty.call(ns.default, key)
+                ) {
+                    throw new Error(
+                        `POSIX-only export ${spec}.${key} must be undefined on the namespace and absent from default on win32`
+                    );
+                }
             }
         }
     }

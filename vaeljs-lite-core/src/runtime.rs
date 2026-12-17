@@ -371,6 +371,19 @@ fn promise_identity(promise: &Value<'_>) -> usize {
 
 /// Bootstrap promise-hook carrier. The object is not published on `globalThis`.
 pub(crate) struct PromiseHooksCarrier {
+    /// Read by [`promise_hooks_carrier`]. Solo features that never install a
+    /// consumer still store the carrier, so the field is unread unless
+    /// `node-compat`, concurrency, or a telemetry module is enabled.
+    #[cfg_attr(
+        not(any(
+            feature = "node-compat",
+            feature = "vael-concurrency",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
+        )),
+        allow(dead_code)
+    )]
     carrier: Persistent<Object<'static>>,
 }
 
@@ -390,6 +403,20 @@ pub(crate) fn install_promise_hooks_carrier(ctx: &Ctx<'_>) -> rquickjs::Result<(
 }
 
 /// Restores the bootstrap carrier, if this context installed one.
+///
+/// Callers are `node:async_hooks`, `vael:concurrency`, and the telemetry
+/// promise-hook dispatcher. Other solo features install the carrier but never
+/// read it back.
+#[cfg_attr(
+    not(any(
+        feature = "node-compat",
+        feature = "vael-concurrency",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn promise_hooks_carrier<'js>(ctx: &Ctx<'js>) -> Option<Object<'js>> {
     let slot = ctx.userdata::<PromiseHooksCarrier>()?;
     slot.carrier.clone().restore(ctx).ok()
