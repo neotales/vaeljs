@@ -77,7 +77,7 @@ impl Read for Fails {
 
 impl Write for Fails {
     fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        Err(io::ErrorKind::BrokenPipe.into())
+        Err(io::Error::other("simulated write failure"))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -92,6 +92,18 @@ impl Write for FailsFlush {
         assert_eq!(bytes.first(), Some(&b'x'));
         self.0 += 1;
         Ok(1)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::other("simulated flush failure"))
+    }
+}
+
+struct BrokenPipeWriter;
+
+impl Write for BrokenPipeWriter {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -143,6 +155,23 @@ fn unavailable_stdin_and_failed_host_io_never_succeed() {
 }
 
 #[test]
+fn broken_pipe_writes_are_benign() {
+    let mut options = RuntimeOptions::new().with_stdout(Arc::new(Mutex::new(BrokenPipeWriter)));
+    options = options.with_stderr(Arc::new(Mutex::new(BrokenPipeWriter)));
+    Runtime::with_options(options)
+        .unwrap()
+        .run_source(
+            "stdio-broken-pipe.mjs",
+            r#"
+import { stdout, stderr } from "vael:stdio";
+if (stdout.writeSync("x") !== 1) throw new Error("stdout broken pipe did not report accepted bytes");
+if (stderr.writeSync("xy") !== 2) throw new Error("stderr broken pipe did not report accepted bytes");
+"#,
+        )
+        .unwrap();
+}
+
+#[test]
 fn poisoned_input_lock_is_a_read_error() {
     let input = Arc::new(Mutex::new(io::empty()));
     let held = Arc::clone(&input);
@@ -158,6 +187,52 @@ fn poisoned_input_lock_is_a_read_error() {
         RuntimeOptions::new().with_stdin(input),
         "VAEL_STDIO_READ",
         false,
+    );
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[test]
+fn workers_inherit_stdout_and_stderr_sinks() {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let err = Arc::new(Mutex::new(Vec::new()));
+    Runtime::with_options(
+        RuntimeOptions::new()
+            .with_worker_host(true)
+            .with_stdout(Arc::clone(&out))
+            .with_stderr(Arc::clone(&err)),
+    )
+    .unwrap()
+    .run_source(
+        "stdio-worker-sinks.mjs",
+        r#"
+        import { Worker } from "node:worker_threads";
+        const worker = new Worker(`
+            import { parentPort } from "node:worker_threads";
+            import { stdout, stderr } from "vael:stdio";
+            stdout.writeSync("worker-out");
+            stderr.writeSync("worker-err");
+            console.log("worker-console-out");
+            console.error("worker-console-err");
+            parentPort.close();
+        `, { eval: true });
+        await new Promise((resolve, reject) => {
+            worker.once("exit", resolve);
+            worker.once("error", reject);
+        });
+        "#,
+    )
+    .unwrap();
+    let out = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+    let err = String::from_utf8(err.lock().unwrap().clone()).unwrap();
+    assert!(out.contains("worker-out"), "stdout sink missed worker stdio: {out:?}");
+    assert!(
+        out.contains("worker-console-out"),
+        "stdout sink missed worker console: {out:?}"
+    );
+    assert!(err.contains("worker-err"), "stderr sink missed worker stdio: {err:?}");
+    assert!(
+        err.contains("worker-console-err"),
+        "stderr sink missed worker console: {err:?}"
     );
 }
 

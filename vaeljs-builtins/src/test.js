@@ -1,4 +1,4 @@
-function createVaelTest(host) {
+function createVaelTest(host, intrinsics) {
     "use strict";
 
     // The `test` built-in module.
@@ -12,6 +12,11 @@ function createVaelTest(host) {
     // and fails the run. An unhandled rejection that occurs while the module
     // or the runner is active is recorded and fails the run.
     //
+    // `test.skip(name, fn?)`, `test.todo(name)`, and the `{ skip }` option mark
+    // tests as skipped without running them. A run in which every registered
+    // test was skipped still reports skipped tests; the CLI treats a vacuous
+    // all-skipped file as a failure.
+    //
     // This is not Node's `node:test`. There are no subtests, hooks, mocks,
     // snapshots, tags, filters, retries, or parallel execution, and `test()`
     // returns `undefined` rather than a Promise. Tests share one realm per
@@ -19,33 +24,85 @@ function createVaelTest(host) {
     // sandbox, and a callback that blocks the isolate forever cannot be
     // interrupted.
     //
-    // The bookkeeping below avoids mutable prototypes for the queue and the
-    // failure list, so replacing array methods after this shim runs cannot drop
-    // a registration. Native Promises are observed through the host's native
-    // Promise observation hook, and non-native thenables are assimilated
-    // recursively with first-settlement, cycle, and depth guards. Replacing
+    // The bookkeeping below uses bootstrap-captured intrinsics supplied by the
+    // host (or, when absent, intrinsics captured when this factory runs) and
+    // avoids mutable prototypes for the queue and failure list, so replacing
+    // array methods or globals after bootstrap cannot drop a registration.
+    // Native Promises are observed through the host's native Promise
+    // observation hook, and non-native thenables are assimilated recursively
+    // with first-settlement, cycle, and depth guards. Replacing
     // Promise.resolve, Promise.prototype.then, constructor, or Symbol.species
     // does not turn a pending test into a pass.
-    const makeTypeError = TypeError;
-    const makeRangeError = RangeError;
-    const NativeError = Error;
-    const NativeString = String;
-    const NativePromise = Promise;
-    const nativePromiseResolve = NativePromise.resolve.bind(NativePromise);
-    const NativeSymbol = Symbol;
-    const isInteger = Number.isInteger;
-    const defineProperty = Object.defineProperty;
-    const freeze = Object.freeze;
-    const objectKeys = Object.keys;
-    const stringSlice = Function.prototype.call.bind(String.prototype.slice);
-    const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
-    const uncurry = Function.prototype.call.bind(Function.prototype.call);
-    const functionHasInstance = Function.prototype[NativeSymbol.hasInstance];
-    const testObjectToString = Object.prototype.toString;
+    const bag = intrinsics === null || intrinsics === undefined ? null : intrinsics;
+    const fromBag = (name, fallback) => {
+        if (bag !== null) {
+            const value = bag[name];
+            if (value !== undefined) return value;
+        }
+        return typeof fallback === "function" ? fallback() : fallback;
+    };
+    const makeTypeError = fromBag("TypeError", () => TypeError);
+    const makeRangeError = fromBag("RangeError", () => RangeError);
+    const NativeError = fromBag("Error", () => Error);
+    const NativeString = fromBag("String", () => String);
+    const NativePromise = fromBag("Promise", () => Promise);
+    const NativeSymbol = fromBag("Symbol", () => Symbol);
+    const isInteger = fromBag("isInteger", () => Number.isInteger);
+    const arrayIsArray = fromBag("arrayIsArray", () => Array.isArray);
+    const defineProperty = fromBag("defineProperty", () => Object.defineProperty);
+    const freeze = fromBag("freeze", () => Object.freeze);
+    const objectKeys = fromBag("objectKeys", () => Object.keys);
+    const reflectApply = fromBag("reflectApply", () => Reflect.apply);
+    const rawStringSlice = fromBag("stringSlice", () =>
+        Function.prototype.call.bind(String.prototype.slice),
+    );
+    const rawArrayJoin = fromBag("arrayJoin", () =>
+        Function.prototype.call.bind(Array.prototype.join),
+    );
+    const rawStringIndexOf = fromBag("stringIndexOf", () =>
+        Function.prototype.call.bind(String.prototype.indexOf),
+    );
+    const stringCharCodeAt = fromBag("stringCharCodeAt", () =>
+        Function.prototype.call.bind(String.prototype.charCodeAt),
+    );
+    const functionHasInstance = fromBag("functionHasInstance", () =>
+        Function.prototype[NativeSymbol.hasInstance],
+    );
+    const testObjectToString = fromBag("objectToString", () =>
+        Function.prototype.call.bind(Object.prototype.toString),
+    );
     const toWellFormed =
-        typeof String.prototype.toWellFormed === "function"
-            ? String.prototype.toWellFormed
-            : null;
+        bag !== null
+            ? bag.stringToWellFormed
+            : typeof String.prototype.toWellFormed === "function"
+              ? Function.prototype.call.bind(String.prototype.toWellFormed)
+              : undefined;
+    const promiseConstructorDescriptor = {
+        __proto__: null,
+        value: NativePromise,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+    };
+    function sealPromise(executor) {
+        const promise = new NativePromise(executor);
+        try {
+            defineProperty(promise, "constructor", promiseConstructorDescriptor);
+        } catch {
+            // An own constructor is defense in depth; observation still uses the host hook.
+        }
+        return promise;
+    }
+    let nativePromiseResolve = fromBag("promiseResolve", () => null);
+    if (typeof nativePromiseResolve !== "function") {
+        nativePromiseResolve = NativePromise.resolve.bind(NativePromise);
+    }
+    let symbolFor = fromBag("symbolFor", () => null);
+    if (typeof symbolFor !== "function") {
+        symbolFor = function (description) {
+            return NativeSymbol.for(description);
+        };
+    }
 
     if (
         !host ||
@@ -67,20 +124,30 @@ function createVaelTest(host) {
         typeof testCreateTimer === "function" && typeof testCancelTimer === "function";
     const testSetUnhandledRejectionHandler = host.setUnhandledRejectionHandler;
     const testEventLoopHasMoreWork = host.eventLoopHasMoreWork;
+    const testActiveWorkIds = host.activeWorkIds;
     const testFlushUnhandled = host.flushUnhandledRejections;
+    const ownHas = fromBag("hasOwn", () =>
+        Function.prototype.call.bind(Object.prototype.hasOwnProperty),
+    );
 
     const OBSERVE_PENDING = NativeSymbol("test.pending");
     const OBSERVE_FULFILLED = NativeSymbol("test.fulfilled");
     const OBSERVE_REJECTED = NativeSymbol("test.rejected");
     const OBSERVE_FAILED = NativeSymbol("test.inspection-failed");
-    // Only host adapters opt into interpreting the callback's return value as
-    // a node:test verdict; ordinary vael:test callbacks keep their semantics.
-    const nodeTestResult = NativeSymbol.for("vael.internal.nodeTestResult");
+    const nodeTestResult = symbolFor("vael.internal.nodeTestResult");
 
     const TEST_MAX = 10000;
     const TEST_DEFAULT_TIMEOUT_MS = 30000;
     const TEST_MAX_TEXT = 2000;
+    const TEST_MAX_NAME = 64;
+    const TEST_MAX_CODE = 64;
+    const TEST_MAX_LABEL = 200;
+    const TEST_MAX_FAILURES = 1000;
+    const TEST_MAX_FAILURE_CHARS = 1024 * 1024;
+    const TEST_MAX_DIAGNOSTIC_BYTES = 1024 * 1024;
+    const TEST_MAX_UNHANDLED_LINES = 100;
     const TEST_SETTLE_ROUNDS = 100;
+    const TEST_MAX_SETTLE_MS = 60000;
     const TEST_MAX_CHAIN = 1000;
 
     let testQueueLength = 0;
@@ -96,8 +163,42 @@ function createVaelTest(host) {
     let testUnhandled = 0;
     let testUnsettled = 0;
     let testUnsettledRecorded = false;
+    let testReported = 0;
+    let testSuppressedFailures = 0;
+    let testFailureChars = 0;
+    let testDiagnosticBytes = 0;
+    let testDiagnosticTruncated = false;
+    let testSuppressedUnhandled = 0;
+    let testUnhandledOverflow = false;
+    let testSawStrict = false;
+    let testSawOptOut = false;
+    let testStrictIntroducedWork = false;
     const testFailures = [];
     let testHandlerInstalled = false;
+
+    function stringSlice(text, start, end) {
+        return rawStringSlice(text, start, end);
+    }
+
+    function arrayJoin(array, separator) {
+        return rawArrayJoin(array, separator);
+    }
+
+    function stringIndexOf(text, needle) {
+        return rawStringIndexOf(text, needle);
+    }
+
+    function tagOf(value) {
+        return testObjectToString(value);
+    }
+
+    function applyWellFormed(text) {
+        return toWellFormed(text);
+    }
+
+    function callThen(then, receiver, onFulfilled, onRejected) {
+        return reflectApply(then, receiver, [onFulfilled, onRejected]);
+    }
 
     function defineField(object, key, value) {
         defineProperty(object, key, {
@@ -122,43 +223,49 @@ function createVaelTest(host) {
 
     function hasBrand(value, constructor) {
         try {
-            return uncurry(functionHasInstance, constructor, value);
+            return reflectApply(functionHasInstance, constructor, [value]) === true;
         } catch {
             return false;
         }
     }
 
-    function observePromise(promise) {
-        const observation = {
-            status: OBSERVE_PENDING,
-            value: undefined,
-            error: undefined,
-        };
-        observation.promise = new NativePromise(function (resolve) {
-            try {
-                observePromiseOp(
-                    promise,
-                    function (value) {
-                        observation.status = OBSERVE_FULFILLED;
-                        observation.value = value;
-                        resolve(undefined);
-                    },
-                    function (reason) {
-                        observation.status = OBSERVE_REJECTED;
-                        observation.value = reason;
-                        resolve(undefined);
-                    },
-                );
-            } catch (error) {
-                observation.status = OBSERVE_FAILED;
-                observation.error = error;
-                resolve(undefined);
-            }
-        });
-        return observation;
+    function isErrorLike(value) {
+        if (hasBrand(value, NativeError)) return true;
+        if (
+            value === null ||
+            (typeof value !== "object" && typeof value !== "function")
+        ) {
+            return false;
+        }
+        try {
+            return (
+                typeof value.message === "string" ||
+                typeof value.name === "string" ||
+                typeof value.stack === "string"
+            );
+        } catch {
+            return false;
+        }
     }
 
-    function testWrite(text, isError) {
+    function testChargeDiagnostic(text) {
+        const bytes = utf8ByteLength(text) + 1;
+        if (testDiagnosticBytes + bytes > TEST_MAX_DIAGNOSTIC_BYTES) {
+            if (!testDiagnosticTruncated) {
+                testDiagnosticTruncated = true;
+                try {
+                    testPrint("# diagnostics truncated\n", false);
+                } catch {
+                    // A closed descriptor must not hide the counts.
+                }
+            }
+            return false;
+        }
+        testDiagnosticBytes += bytes;
+        return true;
+    }
+
+    function testEmit(text, isError) {
         try {
             testPrint(testWellFormed(text), isError === true);
         } catch {
@@ -166,13 +273,26 @@ function createVaelTest(host) {
         }
     }
 
+    function testWrite(text, isError) {
+        if (!testChargeDiagnostic(text)) return;
+        testEmit(text, isError);
+    }
+
     function testPrintLine(text) {
         testWrite(`${text}\n`, false);
     }
 
+    /**
+     * TAP verdict and the final summary are not diagnostic text. Exhausting
+     * the diagnostic budget must not suppress them.
+     */
+    function testPrintVerdict(text) {
+        testEmit(`${text}\n`, false);
+    }
+
     function testWellFormed(text) {
         try {
-            if (typeof toWellFormed === "function") return uncurry(toWellFormed, text);
+            if (typeof toWellFormed === "function") return applyWellFormed(text);
         } catch {
             // Fall through to the raw text.
         }
@@ -187,26 +307,82 @@ function createVaelTest(host) {
         }
     }
 
+    function isControlCode(code) {
+        return (
+            code < 0x20 ||
+            code === 0x7f ||
+            (code >= 0x80 && code <= 0x9f) ||
+            code === 0x2028 ||
+            code === 0x2029 ||
+            code === 0x061c ||
+            code === 0x200e ||
+            code === 0x200f ||
+            (code >= 0x202a && code <= 0x202e) ||
+            (code >= 0x2066 && code <= 0x2069)
+        );
+    }
+
+    function utf8ByteLength(text) {
+        let bytes = 0;
+        for (let index = 0; index < text.length; index += 1) {
+            const code = stringCharCodeAt(text, index);
+            if (code < 0x80) bytes += 1;
+            else if (code < 0x800) bytes += 2;
+            else if (code >= 0xd800 && code <= 0xdbff) {
+                const next = index + 1 < text.length ? stringCharCodeAt(text, index + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    bytes += 4;
+                    index += 1;
+                } else bytes += 3;
+            } else bytes += 3;
+        }
+        return bytes;
+    }
+
     function testOneLine(text, limit) {
+        return testTapEscape(testText(text), limit);
+    }
+
+    /**
+     * One TAP-safe escaping routine for labels, reasons, failure text, and
+     * diagnostics. Backslashes are escaped before `#`, so a literal backslash
+     * cannot change the meaning of a following `#`. C0/C1/DEL/ESC/CR/LF and
+     * bidi controls are stripped to spaces.
+     */
+    function testTapEscape(text, limit) {
         const value = testText(text);
         let out = "";
         let count = 0;
         for (let index = 0; index < value.length; index += 1) {
             if (count >= limit) return `${out}...`;
-            const character = value[index];
-            if (character === "\n" || character === "\r") {
-                if (out.length === 0 || out[out.length - 1] !== " ") out += " ";
+            const code = stringCharCodeAt(value, index);
+            if (code === 92) {
+                out += "\\\\";
+                count += 2;
+                continue;
+            }
+            if (code === 35) {
+                out += "\\#";
+                count += 2;
+                continue;
+            }
+            if (isControlCode(code)) {
+                if (out.length === 0 || stringCharCodeAt(out, out.length - 1) !== 32) out += " ";
                 count += 1;
                 continue;
             }
-            out += character;
+            out += stringSlice(value, index, index + 1);
             count += 1;
         }
         return out;
     }
 
+    function testEscapeLabel(text) {
+        return testTapEscape(text, TEST_MAX_LABEL);
+    }
+
     function testLabel(name) {
-        return testOneLine(name, 200);
+        return testTapEscape(name, TEST_MAX_LABEL);
     }
 
     function testError(code, message, kind) {
@@ -218,17 +394,21 @@ function createVaelTest(host) {
 
     function testDescribeError(error) {
         try {
-            if (hasBrand(error, NativeError)) {
+            if (isErrorLike(error)) {
                 let name = "Error";
                 let code = "";
                 let message = "";
                 try {
-                    if (typeof error.name === "string" && error.name) name = error.name;
+                    if (typeof error.name === "string" && error.name) {
+                        name = testOneLine(error.name, TEST_MAX_NAME);
+                    }
                 } catch {
                     // Keep the fallback name.
                 }
                 try {
-                    if (typeof error.code === "string" && error.code) code = ` [${error.code}]`;
+                    if (typeof error.code === "string" && error.code) {
+                        code = ` [${testOneLine(error.code, TEST_MAX_CODE)}]`;
+                    }
                 } catch {
                     // Keep the fallback code.
                 }
@@ -251,21 +431,27 @@ function createVaelTest(host) {
     function testPrintIndented(text) {
         const value = testText(text);
         let start = 0;
+        let printed = 0;
         for (let index = 0; index <= value.length; index += 1) {
             if (index !== value.length && value[index] !== "\n") continue;
-            testPrintLine(`  ${stringSlice(value, start, index)}`);
+            const line = stringSlice(value, start, index);
+            if (printed + line.length + 1 > TEST_MAX_TEXT) break;
+            printed += line.length + 1;
+            testPrintLine(`  ${line}`);
             start = index + 1;
-            if (index - start > TEST_MAX_TEXT) break;
         }
     }
 
     function testPrintStack(error) {
         let stack = "";
         try {
-            if (!hasBrand(error, NativeError) || typeof error.stack !== "string") return;
+            if (!isErrorLike(error) || typeof error.stack !== "string") return;
             stack = error.stack;
         } catch {
             return;
+        }
+        if (stack.length > TEST_MAX_TEXT * 4) {
+            stack = stringSlice(stack, 0, TEST_MAX_TEXT * 4);
         }
         let start = 0;
         let printed = 0;
@@ -273,7 +459,7 @@ function createVaelTest(host) {
             if (index !== stack.length && stack[index] !== "\n") continue;
             const line = stringSlice(stack, start, index);
             if (stringSlice(line, 0, 5) === "    at " || stringSlice(line, 0, 3) === "  at ") {
-                testPrintLine(`  ${line}`);
+                testPrintLine(`  ${testTapEscape(line, TEST_MAX_TEXT)}`);
                 printed += 1;
             }
             start = index + 1;
@@ -282,7 +468,7 @@ function createVaelTest(host) {
 
     function testFunctionKind(value) {
         try {
-            const tag = uncurry(testObjectToString, value);
+            const tag = tagOf(value);
             if (tag === "[object GeneratorFunction]" || tag === "[object AsyncGeneratorFunction]") {
                 return "generator";
             }
@@ -297,7 +483,7 @@ function createVaelTest(host) {
             return false;
         }
         try {
-            const tag = uncurry(testObjectToString, value);
+            const tag = tagOf(value);
             return tag === "[object Generator]" || tag === "[object AsyncGenerator]";
         } catch {
             return false;
@@ -329,7 +515,7 @@ function createVaelTest(host) {
      * first settlement is ignored.
      */
     function testCallThenable(value, then) {
-        return new NativePromise(function (resolve) {
+        return sealPromise(function (resolve) {
             let settled = false;
             const settle = function (status, payload) {
                 if (settled) return;
@@ -337,7 +523,7 @@ function createVaelTest(host) {
                 resolve(testSettledWrapper(status, payload));
             };
             try {
-                uncurry(
+                callThen(
                     then,
                     value,
                     function (fulfilled) {
@@ -394,35 +580,117 @@ function createVaelTest(host) {
      * Cycles and chains longer than `TEST_MAX_CHAIN` fail rather than
      * starving the timeout.
      */
-    async function testResolveValue(value, seen, depth, name) {
-        if (depth > TEST_MAX_CHAIN) throw testChainError(name);
-        // Check identity before reading `then` again. A stateful getter can
-        // return a function on the first read and undefined or throw on the
-        // second; reading it first would turn a cycle into a pass or mask the
-        // cycle with the getter's later error. Plain objects are never added to
-        // `seen`, so an ordinary value that is encountered again is not a cycle.
-        if (contains(seen, value)) throw testCycleError(name);
-        if (coreIsPromise(value)) {
-            append(seen, value);
-            const observation = observePromise(value);
-            await observation.promise;
-            if (observation.status === OBSERVE_REJECTED) throw observation.value;
-            if (observation.status !== OBSERVE_FULFILLED) {
-                throw testObserveError(name, observation.error);
+    function testResolveValue(value, seen, depth, name, firstThen) {
+        return sealPromise(function (resolve, reject) {
+            function step(current, nextDepth, thenOverride) {
+                if (nextDepth > TEST_MAX_CHAIN) {
+                    reject(testChainError(name));
+                    return;
+                }
+                // Check identity before reading `then` again. A stateful getter can
+                // return a function on the first read and undefined or throw on the
+                // second; reading it first would turn a cycle into a pass or mask the
+                // cycle with the getter's later error. Plain objects are never added to
+                // `seen`, so an ordinary value that is encountered again is not a cycle.
+                if (contains(seen, current)) {
+                    reject(testCycleError(name));
+                    return;
+                }
+                if (coreIsPromise(current)) {
+                    append(seen, current);
+                    try {
+                        observePromiseOp(
+                            current,
+                            function (fulfilled) {
+                                step(fulfilled, nextDepth + 1, undefined);
+                            },
+                            function (reason) {
+                                reject(reason);
+                            },
+                        );
+                    } catch (error) {
+                        reject(testObserveError(name, error));
+                    }
+                    return;
+                }
+                let then = thenOverride;
+                if (then === undefined) {
+                    try {
+                        then = testThen(current);
+                    } catch (error) {
+                        reject(error);
+                        return;
+                    }
+                }
+                if (then === null) {
+                    resolve(testSettledWrapper("fulfilled", current));
+                    return;
+                }
+                append(seen, current);
+                let settled = false;
+                const settle = function (status, payload) {
+                    if (settled) return;
+                    settled = true;
+                    if (status === "rejected") reject(payload);
+                    else step(payload, nextDepth + 1, undefined);
+                };
+                try {
+                    callThen(
+                        then,
+                        current,
+                        function (fulfilled) {
+                            settle("fulfilled", fulfilled);
+                        },
+                        function (rejected) {
+                            settle("rejected", rejected);
+                        },
+                    );
+                } catch (error) {
+                    settle("rejected", error);
+                }
             }
-            return await testResolveValue(observation.value, seen, depth + 1, name);
-        }
-        const then = testThen(value);
-        if (then === null) return testSettledWrapper("fulfilled", value);
-        append(seen, value);
-        const outcome = await testCallThenable(value, then);
-        if (outcome.status === "rejected") throw outcome.value;
-        return await testResolveValue(outcome.value, seen, depth + 1, name);
+            step(value, depth, firstThen);
+        });
+    }
+
+    function observePromise(promise) {
+        const observation = {
+            __proto__: null,
+            status: OBSERVE_PENDING,
+            value: undefined,
+            error: undefined,
+            promise: null,
+        };
+        observation.promise = sealPromise(function (resolve) {
+            let settled = false;
+            const settle = function (status, value, error) {
+                if (settled) return;
+                settled = true;
+                observation.status = status;
+                observation.value = value;
+                observation.error = error;
+                resolve(undefined);
+            };
+            try {
+                observePromiseOp(
+                    promise,
+                    function (value) {
+                        settle(OBSERVE_FULFILLED, value, undefined);
+                    },
+                    function (reason) {
+                        settle(OBSERVE_REJECTED, reason, undefined);
+                    },
+                );
+            } catch (error) {
+                settle(OBSERVE_FAILED, undefined, error);
+            }
+        });
+        return observation;
     }
 
     function testTimeoutError(name, milliseconds) {
         return testError(
-            "VAEL_TEST_PENDING",
+            "VAEL_TEST_TIMEOUT",
             `test "${name}" did not settle within ${milliseconds} ms`,
             "Error",
         );
@@ -439,24 +707,41 @@ function createVaelTest(host) {
     /**
      * Bound one assimilation chain by one timeout when host timers exist.
      *
-     * `promise` is the native Promise returned by `testResolveValue`; it
-     * fulfills with a non-thenable wrapper or rejects with the failure reason.
-     * The observation attaches handlers through the host hook, so a subclass
-     * with a throwing `then`, `constructor`, or `Symbol.species` is observed by
-     * its real state instead of tripping a prototype getter.
+     * The source promise is observed directly through the host hook, so no
+     * intermediate observation Promise is allocated and a timed-out test does
+     * not retain an async observation frame. A non-timer build fails closed
+     * with `VAEL_TEST_NO_TIMER` as soon as an async result is returned.
      */
-    function testWithTimeout(promise, milliseconds, name) {
+    function testWithTimeout(promise, milliseconds, name, onTimeout) {
         if (!hasTimers) {
-            return promise;
+            throw testTimeoutUnavailable(name);
         }
-        return new NativePromise(function (resolve, reject) {
+        return sealPromise(function (resolve, reject) {
             let settled = false;
             let timer;
+            const clearTimer = function () {
+                if (timer === undefined) return;
+                const current = timer;
+                timer = undefined;
+                try {
+                    testCancelTimer(current);
+                } catch {
+                    // The timer already fired or was cleaned up.
+                }
+            };
             try {
                 timer = testCreateTimer(
                     function () {
                         if (settled) return;
                         settled = true;
+                        timer = undefined;
+                        if (onTimeout !== null) {
+                            try {
+                                onTimeout();
+                            } catch {
+                                // A context abort listener must not change the verdict.
+                            }
+                        }
                         reject(testTimeoutError(name, milliseconds));
                     },
                     milliseconds,
@@ -466,62 +751,61 @@ function createVaelTest(host) {
                     false,
                 );
             } catch {
-                try {
-                    observePromise(promise);
-                } catch {
-                    // The timer failure is the useful result.
-                }
                 reject(testTimeoutUnavailable(name));
                 return;
             }
-            let observation;
             try {
-                observation = observePromise(promise);
+                observePromiseOp(
+                    promise,
+                    function (value) {
+                        if (settled) return;
+                        settled = true;
+                        clearTimer();
+                        resolve(value);
+                    },
+                    function (error) {
+                        if (settled) return;
+                        settled = true;
+                        clearTimer();
+                        reject(error);
+                    },
+                );
             } catch (error) {
-                try {
-                    testCancelTimer(timer);
-                } catch {
-                    // The timer already fired or was cleaned up.
-                }
-                reject(error);
-                return;
+                clearTimer();
+                reject(testObserveError(name, error));
             }
-            (async function () {
-                try {
-                    await observation.promise;
-                    if (settled) return;
-                    settled = true;
-                    try {
-                        testCancelTimer(timer);
-                    } catch {
-                        // The timer already fired or was cleaned up.
-                    }
-                    if (observation.status === OBSERVE_FULFILLED) {
-                        // The wrapper is non-thenable; native resolution cannot
-                        // assimilate it through a mutable `then`.
-                        resolve(observation.value);
-                    } else if (observation.status === OBSERVE_REJECTED) {
-                        reject(observation.value);
-                    } else {
-                        reject(testObserveError(name, observation.error));
-                    }
-                } catch (error) {
-                    if (settled) return;
-                    settled = true;
-                    reject(error);
-                }
-            })();
         });
     }
 
-    async function testDrain(milliseconds) {
-        if (!hasTimers) {
-            await nativePromiseResolve(undefined);
+    function yieldTurn(done) {
+        const turned = sealPromise(function (resolve) {
+            resolve(undefined);
+        });
+        try {
+            observePromiseOp(turned, function () { done(); }, function () { done(); });
+        } catch {
+            done();
+        }
+    }
+
+    function testDrain(milliseconds, done) {
+        const finish = function () {
             if (typeof testFlushUnhandled === "function") testFlushUnhandled();
+            done();
+        };
+        if (!hasTimers) {
+            yieldTurn(finish);
+            return;
+        }
+        if (
+            typeof testEventLoopHasMoreWork === "function" &&
+            !testEventLoopHasMoreWork()
+        ) {
+            yieldTurn(finish);
             return;
         }
         const delay = milliseconds === undefined ? 1 : milliseconds;
-        await new NativePromise(function (resolve) {
+        const waited = sealPromise(function (resolve) {
             try {
                 testCreateTimer(
                     function () {
@@ -537,6 +821,11 @@ function createVaelTest(host) {
                 resolve(undefined);
             }
         });
+        try {
+            observePromiseOp(waited, function () { finish(); }, function () { finish(); });
+        } catch {
+            finish();
+        }
     }
 
     /**
@@ -545,39 +834,43 @@ function createVaelTest(host) {
      * a detached timer, async op, dynamic import, or rejection event may
      * still change the result after the summary was built.
      */
-    async function testSettle() {
-        if (!hasTimers) {
-            if (typeof testEventLoopHasMoreWork !== "function") {
-                await testDrain();
-                return true;
-            }
-            for (let round = 0; round < TEST_SETTLE_ROUNDS; round += 1) {
-                await nativePromiseResolve(undefined);
-                if (!testEventLoopHasMoreWork()) {
-                    if (typeof testFlushUnhandled === "function") testFlushUnhandled();
-                    return true;
-                }
-            }
-            if (typeof testFlushUnhandled === "function") testFlushUnhandled();
-            return false;
-        }
+    function testSettle(budgetMs, done) {
+        const rounds = budgetMs === undefined ? TEST_SETTLE_ROUNDS : budgetMs;
         if (typeof testEventLoopHasMoreWork !== "function") {
-            await testDrain();
-            return true;
+            testDrain(undefined, function () { done(true); });
+            return;
         }
-        for (let round = 0; round < TEST_SETTLE_ROUNDS; round += 1) {
-            await testDrain();
-            if (!testEventLoopHasMoreWork()) {
-                // A node:timers callback runs as a microtask of an async op.
-                // That op can leave the pending set before the callback's
-                // rejection is queued. One more turn lets dispatch_rejections
-                // record it before this verdict is treated as idle.
-                await testDrain();
+        let round = 0;
+        const turn = function () {
+            if (round >= rounds) {
                 if (typeof testFlushUnhandled === "function") testFlushUnhandled();
-                if (!testEventLoopHasMoreWork()) return true;
+                done(false);
+                return;
             }
-        }
-        return false;
+            round += 1;
+            const after = function () {
+                if (!testEventLoopHasMoreWork()) {
+                    if (!hasTimers) {
+                        if (typeof testFlushUnhandled === "function") testFlushUnhandled();
+                        done(true);
+                        return;
+                    }
+                    // A node:timers callback runs as a microtask of an async op.
+                    // That op can leave the pending set before the callback's
+                    // rejection is queued. One more turn lets dispatch_rejections
+                    // record it before this verdict is treated as idle.
+                    testDrain(undefined, function () {
+                        if (typeof testFlushUnhandled === "function") testFlushUnhandled();
+                        done(!testEventLoopHasMoreWork());
+                    });
+                    return;
+                }
+                turn();
+            };
+            if (hasTimers) testDrain(undefined, after);
+            else yieldTurn(after);
+        };
+        turn();
     }
 
     function testIsBlank(name) {
@@ -595,22 +888,44 @@ function createVaelTest(host) {
         return true;
     }
 
-    function testRegistrationTimeout(options) {
+    function parseRegistrationOptions(options) {
         if (options === undefined) {
-            return hasTimers ? TEST_DEFAULT_TIMEOUT_MS : 0;
+            return { timeout: hasTimers ? TEST_DEFAULT_TIMEOUT_MS : undefined, skip: null, settle: true };
         }
         if (options === null || typeof options !== "object") {
             throw new makeTypeError("test options must be an object");
         }
         const keys = objectKeys(options);
+        let hasSkip = false;
+        let hasSettle = false;
         for (let index = 0; index < keys.length; index += 1) {
-            if (keys[index] !== "timeout") {
-                throw new makeTypeError(`unknown test option \`${NativeString(keys[index])}\``);
+            const key = keys[index];
+            if (key === "skip") hasSkip = true;
+            else if (key === "settle") hasSettle = true;
+            else if (key !== "timeout") {
+                throw new makeTypeError(`unknown test option \`${NativeString(key)}\``);
             }
+        }
+        let skip = null;
+        if (hasSkip) {
+            const skipValue = options.skip;
+            if (typeof skipValue === "string") skip = skipValue;
+            else if (skipValue === true) skip = "";
+            else if (skipValue !== false && skipValue !== undefined) {
+                throw new makeTypeError("test option skip must be a boolean or string");
+            }
+        }
+        let settle = true;
+        if (hasSettle) {
+            const settleValue = options.settle;
+            if (typeof settleValue !== "boolean") {
+                throw new makeTypeError("test option settle must be a boolean");
+            }
+            settle = settleValue;
         }
         const timeout = options.timeout;
         if (timeout === undefined) {
-            return hasTimers ? TEST_DEFAULT_TIMEOUT_MS : 0;
+            return { timeout: hasTimers ? TEST_DEFAULT_TIMEOUT_MS : undefined, skip, settle };
         }
         if (!isInteger(timeout) || timeout <= 0 || timeout > 2147483647) {
             throw makeRangeError("test timeout must be a positive integer of milliseconds");
@@ -622,31 +937,93 @@ function createVaelTest(host) {
                 "Error",
             );
         }
-        return timeout;
+        return { timeout, skip, settle };
     }
 
     function testRunOptions(options) {
-        if (options === undefined) return { throwOnFailure: true, settle: false };
+        if (options === undefined) {
+            return {
+                throwOnFailure: true,
+                settle: false,
+                settleMs: TEST_SETTLE_ROUNDS,
+                filter: null,
+            };
+        }
         if (options === null || typeof options !== "object") {
             throw new makeTypeError("run options must be an object");
         }
         const keys = objectKeys(options);
         for (let index = 0; index < keys.length; index += 1) {
-            if (keys[index] !== "throwOnFailure" && keys[index] !== "settle") {
-                throw new makeTypeError(`unknown run option \`${NativeString(keys[index])}\``);
+            const key = keys[index];
+            if (
+                key !== "throwOnFailure" &&
+                key !== "settle" &&
+                key !== "settleMs" &&
+                key !== "filter"
+            ) {
+                throw new makeTypeError(`unknown run option \`${NativeString(key)}\``);
             }
+        }
+        let filter = null;
+        if (options.filter !== undefined) {
+            if (typeof options.filter !== "string") {
+                throw new makeTypeError("run option filter must be a string");
+            }
+            filter = options.filter;
         }
         const throwOnFailure = options.throwOnFailure;
         if (throwOnFailure !== undefined && typeof throwOnFailure !== "boolean") {
             throw new makeTypeError("run option throwOnFailure must be a boolean");
         }
-        const settle = options.settle;
-        if (settle !== undefined && typeof settle !== "boolean") {
-            throw new makeTypeError("run option settle must be a boolean");
+        let settle = false;
+        let settleMs = TEST_SETTLE_ROUNDS;
+        if (options.settle !== undefined) {
+            const settleValue = options.settle;
+            if (typeof settleValue === "boolean") {
+                settle = settleValue;
+            } else if (
+                settleValue !== null &&
+                typeof settleValue === "object" &&
+                !arrayIsArray(settleValue)
+            ) {
+                const settleKeys = objectKeys(settleValue);
+                for (let index = 0; index < settleKeys.length; index += 1) {
+                    if (settleKeys[index] !== "ms") {
+                        throw new makeTypeError(
+                            `unknown run option settle.${NativeString(settleKeys[index])}`,
+                        );
+                    }
+                }
+                const ms = settleValue.ms;
+                if (
+                    ms !== undefined &&
+                    (!isInteger(ms) || ms <= 0 || ms > TEST_MAX_SETTLE_MS)
+                ) {
+                    throw makeRangeError(
+                        `run option settle.ms must be an integer between 1 and ${TEST_MAX_SETTLE_MS}`,
+                    );
+                }
+                settle = true;
+                if (ms !== undefined) settleMs = ms;
+            } else {
+                throw new makeTypeError("run option settle must be a boolean or { ms }");
+            }
+        }
+        if (options.settleMs !== undefined) {
+            const value = options.settleMs;
+            if (!isInteger(value) || value <= 0 || value > TEST_MAX_SETTLE_MS) {
+                throw makeRangeError(
+                    `run option settleMs must be an integer between 1 and ${TEST_MAX_SETTLE_MS}`,
+                );
+            }
+            settleMs = value;
+            if (options.settle === undefined) settle = true;
         }
         return {
             throwOnFailure: throwOnFailure === undefined ? true : throwOnFailure,
-            settle: settle === undefined ? false : settle,
+            settle,
+            settleMs,
+            filter,
         };
     }
 
@@ -658,12 +1035,14 @@ function createVaelTest(host) {
         defineField(summary, "pending", testPending);
         defineField(summary, "skipped", testSkipped);
         defineField(summary, "unhandled", testUnhandled);
+        defineField(summary, "unhandledOverflow", testUnhandledOverflow ? 1 : 0);
         defineField(summary, "unsettled", testUnsettled);
         const failures = [];
         for (let index = 0; index < testFailures.length; index += 1) {
             append(failures, testFailures[index]);
         }
         defineField(summary, "failures", failures);
+        defineField(summary, "suppressed", testSuppressedFailures);
         return summary;
     }
 
@@ -674,20 +1053,61 @@ function createVaelTest(host) {
         if (testPending > 0) append(parts, `${testPending} pending`);
         if (testSkipped > 0) append(parts, `${testSkipped} skipped`);
         if (testUnhandled > 0) append(parts, `${testUnhandled} unhandled`);
+        if (testUnhandledOverflow) append(parts, "rejection overflow");
         if (testUnsettled > 0) append(parts, `${testUnsettled} unsettled`);
-        testPrintLine(`# ${arrayJoin(parts, ", ")}`);
+        testPrintVerdict(`# ${arrayJoin(parts, ", ")}`);
+        if (testUnhandledOverflow) {
+            // Printed directly so a full diagnostic budget cannot hide overflow.
+            testPrintLine(
+                "# rejection overflow: retained unhandled count is a lower bound",
+            );
+        }
+        if (testSuppressedFailures > 0) {
+            testPrintLine(`# ${testSuppressedFailures} further failure line(s) suppressed`);
+        }
     }
 
     function testRecordFailure(line) {
+        const bytes = utf8ByteLength(line);
+        if (
+            testFailures.length >= TEST_MAX_FAILURES ||
+            testFailureChars + bytes > TEST_MAX_FAILURE_CHARS
+        ) {
+            testSuppressedFailures += 1;
+            return false;
+        }
         append(testFailures, line);
+        testFailureChars += bytes;
+        return true;
     }
 
-    function testUnhandledRejection(promise, reason) {
+    function testUnhandledRejection(promise, reason, count, overflow) {
         try {
-            testUnhandled += 1;
-            const line = `unhandled rejection: ${testDescribeError(reason)}`;
-            testRecordFailure(line);
-            testPrintLine(`# ${line}`);
+            if (overflow === true) {
+                if (!testUnhandledOverflow) {
+                    testUnhandledOverflow = true;
+                    const line = "unhandled rejection tracking overflowed; exact count unavailable";
+                    testRecordFailure(line);
+                    testPrintLine(`# ${line}`);
+                }
+                return true;
+            }
+            const amount =
+                typeof count === "number" && count > 0 ? count : 1;
+            testUnhandled += amount;
+            if (amount === 1 && testUnhandled <= TEST_MAX_UNHANDLED_LINES) {
+                const line = `unhandled rejection: ${testDescribeError(reason)}`;
+                if (testRecordFailure(line)) {
+                    testPrintLine(`# ${line}`);
+                }
+            } else if (testUnhandled > TEST_MAX_UNHANDLED_LINES) {
+                testSuppressedUnhandled += amount;
+            } else {
+                const line = `unhandled rejection: ${amount} further rejection(s) (${testDescribeError(reason)})`;
+                if (testRecordFailure(line)) {
+                    testPrintLine(`# ${line}`);
+                }
+            }
         } catch {
             // The count is already recorded, so the run still fails.
         }
@@ -719,19 +1139,46 @@ function createVaelTest(host) {
         }
     }
 
-    /**
-     * Register a test. Sync and async callbacks are both accepted; a returned
-     * thenable is awaited. With no callback the test is registered as pending,
-     * which fails the run. A generator function is rejected at registration.
-     *
-     * @throws {TypeError} for a bad name, callback, or options.
-     * @throws {Error} with code `VAEL_TEST_DURING_RUN` when called during a run.
-     * @throws {Error} with code `VAEL_TEST_LIMIT` past `MAX_TESTS`.
-     */
-    function test(name, fn, options) {
-        if (arguments.length < 1 || arguments.length > 3) {
-            throw new makeTypeError("test expects one to three arguments");
-        }
+    function makeSignal() {
+        const listeners = [];
+        const signal = {
+            __proto__: null,
+            aborted: false,
+            reason: undefined,
+            addEventListener: function (type, listener) {
+                if (type === "abort" && typeof listener === "function") {
+                    append(listeners, listener);
+                }
+            },
+            removeEventListener: function (type, listener) {
+                if (type !== "abort") return;
+                for (let index = 0; index < listeners.length; index += 1) {
+                    if (listeners[index] === listener) {
+                        listeners[index] = undefined;
+                    }
+                }
+            },
+        };
+        return {
+            signal,
+            abort: function (reason) {
+                if (signal.aborted) return;
+                signal.aborted = true;
+                signal.reason = reason;
+                for (let index = 0; index < listeners.length; index += 1) {
+                    const listener = listeners[index];
+                    if (typeof listener !== "function") continue;
+                    try {
+                        reflectApply(listener, signal, [{ type: "abort", target: signal }]);
+                    } catch {
+                        // An abort listener must not alter the verdict.
+                    }
+                }
+            },
+        };
+    }
+
+    function registerEntry(name, fn, options, forcedSkip, forcedTodo, isPending) {
         if (testRunning) {
             throw testError(
                 "VAEL_TEST_DURING_RUN",
@@ -742,20 +1189,31 @@ function createVaelTest(host) {
         if (typeof name !== "string" || testIsBlank(name)) {
             throw new makeTypeError("test name must be a non-empty string");
         }
-        const pending = arguments.length === 1;
-        let timeout = 0;
-        if (!pending) {
-            if (typeof fn !== "function") {
+        let timeout;
+        let skip = null;
+        let settle = true;
+        if (!isPending) {
+            if (typeof fn !== "function" && forcedSkip === null && !forcedTodo) {
                 throw new makeTypeError("test callback must be a function");
             }
-            if (testFunctionKind(fn) === "generator") {
+            if (typeof fn === "function" && testFunctionKind(fn) === "generator") {
                 throw testError(
                     "VAEL_TEST_UNSUPPORTED",
                     `test "${testLabel(name)}" must be a sync or async function, not a generator function`,
                     "TypeError",
                 );
             }
-            timeout = testRegistrationTimeout(options);
+            if (forcedSkip !== null || forcedTodo) {
+                const parsed = parseRegistrationOptions(options);
+                skip = forcedSkip === null ? null : forcedSkip;
+                settle = parsed.settle;
+                timeout = parsed.timeout;
+            } else {
+                const parsed = parseRegistrationOptions(options);
+                timeout = parsed.timeout;
+                skip = parsed.skip;
+                settle = parsed.settle;
+            }
         }
         if (testRegistered >= TEST_MAX) {
             throw testError(
@@ -765,15 +1223,73 @@ function createVaelTest(host) {
             );
         }
         testRegistered += 1;
-        defineField(testQueue, testQueueLength, {
-            name,
-            fn: pending ? undefined : fn,
-            pending,
-            timeout,
-            nodeResult: options?.[nodeTestResult] === true,
+        const entry = { __proto__: null };
+        defineField(entry, "name", name);
+        defineField(entry, "skip", forcedTodo ? "" : skip);
+        defineField(entry, "fn", forcedSkip !== null || forcedTodo || isPending ? undefined : fn);
+        defineField(entry, "pending", isPending === true);
+        defineField(entry, "todo", forcedTodo === true);
+        defineField(entry, "timeout", timeout);
+        defineField(entry, "settle", settle);
+        defineField(
+            entry,
+            "nodeResult",
+            options !== undefined &&
+                options !== null &&
+                typeof options === "object" &&
+                options[nodeTestResult] === true,
+        );
+        freeze(entry);
+        defineProperty(testQueue, testQueueLength, {
+            __proto__: null,
+            value: entry,
+            enumerable: true,
+            configurable: true,
+            writable: true,
         });
         testQueueLength += 1;
     }
+
+    /**
+     * Register a test. Sync and async callbacks are both accepted; a returned
+     * thenable is awaited. With no callback the test is registered as pending,
+     * which fails the run. A generator function is rejected at registration.
+     *
+     * @throws {TypeError} for a bad name, callback, or options.
+     * @throws {RangeError} for an invalid `timeout` value.
+     * @throws {Error} with code `VAEL_TEST_DURING_RUN` when called during a run.
+     * @throws {Error} with code `VAEL_TEST_LIMIT` past `MAX_TESTS`.
+     */
+    function test(name, fn, options) {
+        if (arguments.length < 1 || arguments.length > 3) {
+            throw new makeTypeError("test expects one to three arguments");
+        }
+        registerEntry(name, fn, options, null, false, arguments.length === 1);
+    }
+
+    test.skip = function skip(name, fn, options) {
+        if (arguments.length < 1 || arguments.length > 3) {
+            throw new makeTypeError("test.skip expects one to three arguments");
+        }
+        if (arguments.length >= 2 && fn !== undefined && typeof fn !== "function") {
+            throw new makeTypeError("test callback must be a function");
+        }
+        let reason = "";
+        if (options !== undefined) {
+            parseRegistrationOptions(options);
+            if (options !== null && typeof options === "object" && typeof options.skip === "string") {
+                reason = options.skip;
+            }
+        }
+        registerEntry(name, fn, options, reason, false, false);
+    };
+
+    test.todo = function todo(name) {
+        if (arguments.length !== 1) {
+            throw new makeTypeError("test.todo expects exactly one argument");
+        }
+        registerEntry(name, undefined, undefined, "", true, false);
+    };
 
     /**
      * Run every queued test in registration order and return cumulative counts.
@@ -790,9 +1306,52 @@ function createVaelTest(host) {
      * callback that never settles is failed after its timeout (30 seconds by
      * default).
      */
-    async function run(options) {
+    function activeWorkIds() {
+        if (typeof testActiveWorkIds === "function") {
+            try {
+                const ids = testActiveWorkIds();
+                if (arrayIsArray(ids)) return ids;
+            } catch {
+                // Fall through to the boolean probe.
+            }
+        }
+        return typeof testEventLoopHasMoreWork === "function" && testEventLoopHasMoreWork()
+            ? ["job"]
+            : [];
+    }
+
+    function captureWorkIds(ids) {
+        const map = { __proto__: null };
+        if (!arrayIsArray(ids)) return map;
+        for (let index = 0; index < ids.length; index += 1) {
+            const id = ids[index];
+            if (typeof id !== "string" && typeof id !== "number") continue;
+            defineProperty(map, NativeString(id), {
+                __proto__: null,
+                value: true,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
+        }
+        return map;
+    }
+
+    function introducedWork(beforeMap, afterIds) {
+        if (!arrayIsArray(afterIds)) return false;
+        for (let index = 0; index < afterIds.length; index += 1) {
+            const id = afterIds[index];
+            if (typeof id !== "string" && typeof id !== "number") continue;
+            if (!ownHas(beforeMap, NativeString(id))) return true;
+        }
+        return false;
+    }
+
+    function run(options) {
         const runOptions = testRunOptions(options);
         const throwOnFailure = runOptions.throwOnFailure;
+        const settleMs = runOptions.settleMs;
+        const filter = runOptions.filter;
         if (testRunning) {
             throw testError(
                 "VAEL_TEST_ALREADY_RUNNING",
@@ -801,24 +1360,219 @@ function createVaelTest(host) {
             );
         }
         testRunning = true;
-        try {
+        return sealPromise(function (resolve, reject) {
             const start = testCursor;
-            let runIndex = 0;
-            for (let index = start; index < testQueueLength; index += 1) {
+            const end = testQueueLength;
+            let failedRun = false;
+            function finishSuccess() {
+                if (failedRun) return;
+                failedRun = true;
+                testRunning = false;
+                const summary = testSummaryObject();
+                if (runOptions.settle) {
+                    if (testSuppressedUnhandled > 0) {
+                        testPrintLine(
+                            `# ${testSuppressedUnhandled} further unhandled rejection line(s) suppressed`,
+                        );
+                    }
+                    testPrintSummary();
+                }
+                if (
+                    throwOnFailure &&
+                    (testFailed > 0 ||
+                        testPending > 0 ||
+                        testUnhandled > 0 ||
+                        testUnsettled > 0 ||
+                        testUnhandledOverflow)
+                ) {
+                    reject(
+                        new TestFailureError(
+                            `${testFailed} failed, ${testPending} pending, ${testUnhandled} unhandled, ${testUnsettled} unsettled of ${testTotal} total (${testPassed} passed)`,
+                            summary.failures,
+                        ),
+                    );
+                    return;
+                }
+                resolve(summary);
+            }
+            function finishError(err) {
+                if (failedRun) return;
+                failedRun = true;
+                testRunning = false;
+                reject(err);
+            }
+            function noteUnsettled(settled) {
+                const optOutOnly = testSawOptOut && !testSawStrict;
+                if (
+                    !settled &&
+                    !optOutOnly &&
+                    !testUnsettledRecorded &&
+                    (testStrictIntroducedWork || !testSawOptOut)
+                ) {
+                    testUnsettledRecorded = true;
+                    testUnsettled = 1;
+                    const detail = hasTimers
+                        ? `unsettled work: pending event-loop work remained after ${settleMs} ms`
+                        : `unsettled work: pending job queue work remained after ${settleMs} rounds`;
+                    testRecordFailure(detail);
+                    testPrintLine(`# ${detail}`);
+                }
+            }
+            function afterQueue() {
+                testCursor = 0;
+                testQueueLength = 0;
+                testQueue.length = 0;
+                if (runOptions.settle) {
+                    testSettle(settleMs, function (settled) {
+                        noteUnsettled(settled);
+                        finishSuccess();
+                    });
+                } else {
+                    testDrain(undefined, function () {
+                        finishSuccess();
+                    });
+                }
+            }
+            function afterEntry(entrySettle, beforeIds) {
+                if (entrySettle === false) {
+                    testSawOptOut = true;
+                } else {
+                    testSawStrict = true;
+                    if (introducedWork(beforeIds, activeWorkIds())) testStrictIntroducedWork = true;
+                }
+            }
+            let nextRunning = false;
+            let nextQueued;
+            function next(index) {
+                if (nextRunning) {
+                    nextQueued = index;
+                    return;
+                }
+                nextRunning = true;
+                try {
+                    let current = index;
+                    while (current !== undefined && !failedRun) {
+                        nextQueued = undefined;
+                        runAt(current);
+                        current = nextQueued;
+                    }
+                } finally {
+                    nextRunning = false;
+                }
+            }
+            function runAt(index) {
+                if (failedRun) return;
+                if (index >= end) {
+                    afterQueue();
+                    return;
+                }
                 const entry = testQueue[index];
-                let name = testLabel(entry.name);
-                runIndex += 1;
+                defineProperty(testQueue, index, {
+                    __proto__: null,
+                    value: null,
+                    enumerable: true,
+                    configurable: true,
+                    writable: true,
+                });
+                const entryName = entry.name;
+                const entryFn = entry.fn;
+                const entryPending = entry.pending;
+                const entrySkip = entry.skip;
+                const entryTodo = entry.todo;
+                const entryTimeout = entry.timeout;
+                const entrySettle = entry.settle;
+                const entryNodeResult = entry.nodeResult;
+                let name = testLabel(entryName);
+                testReported += 1;
+                const runIndex = testReported;
                 testTotal += 1;
-                if (entry.pending) {
+                if (filter !== null && stringIndexOf(entryName, filter) === -1) {
+                    testSkipped += 1;
+                    testPrintVerdict(`ok ${runIndex} - ${name} # SKIP filter`);
+                    next(index + 1);
+                    return;
+                }
+                if (entryTodo || entrySkip !== null) {
+                    testSkipped += 1;
+                    const directive = entryTodo ? "# TODO" : "# SKIP";
+                    const reason =
+                        typeof entrySkip === "string" && entrySkip.length > 0
+                            ? ` ${testOneLine(entrySkip, TEST_MAX_NAME)}`
+                            : "";
+                    testPrintVerdict(`ok ${runIndex} - ${name} ${directive}${reason}`);
+                    next(index + 1);
+                    return;
+                }
+                if (entryPending) {
                     testPending += 1;
                     const detail = `${name}: pending; no callback was supplied`;
                     testRecordFailure(detail);
-                    testPrintLine(`not ok ${runIndex} - ${name} # PENDING`);
+                    testPrintVerdict(`not ok ${runIndex} - ${name} # PENDING`);
                     testPrintLine(`  ${detail}`);
-                    continue;
+                    next(index + 1);
+                    return;
                 }
+                const countBefore = captureWorkIds(activeWorkIds());
+                let signalState = null;
+                const failEntry = function (error) {
+                    testFailed += 1;
+                    const description = testDescribeError(error);
+                    const detail = `${name}: ${description}`;
+                    const recorded = testRecordFailure(detail);
+                    testPrintVerdict(`not ok ${runIndex} - ${name}`);
+                    if (recorded) {
+                        testPrintIndented(description);
+                        testPrintStack(error);
+                    }
+                    afterEntry(entrySettle, countBefore);
+                    next(index + 1);
+                };
+                const passEntry = function () {
+                    testPassed += 1;
+                    testPrintVerdict(`ok ${runIndex} - ${name}`);
+                    afterEntry(entrySettle, countBefore);
+                    next(index + 1);
+                };
+                const acceptSettled = function (settled) {
+                    try {
+                        if (entryNodeResult) {
+                            const verdict = settled.value;
+                            switch (verdict.status) {
+                                case "skip":
+                                case "filtered":
+                                case "todo":
+                                    testSkipped += 1;
+                                    testPrintVerdict(`ok ${runIndex} - ${name} # ${
+                                        verdict.status === "todo" ? "TODO" :
+                                            verdict.status === "filtered" ? "SKIP only filter" : "SKIP"}`);
+                                    afterEntry(entrySettle, countBefore);
+                                    next(index + 1);
+                                    return;
+                                case "fail":
+                                    name = testLabel(verdict.failure.path);
+                                    failEntry(verdict.failure.reason);
+                                    return;
+                                case "pass":
+                                    break;
+                                default:
+                                    failEntry(new NativeError("Invalid managed node:test verdict"));
+                                    return;
+                            }
+                        }
+                        passEntry();
+                    } catch (error) {
+                        failEntry(error);
+                    }
+                };
                 try {
-                    const result = entry.fn();
+                    const context = { __proto__: null };
+                    signalState = makeSignal();
+                    defineField(context, "name", testLabel(entryName));
+                    defineField(context, "signal", signalState.signal);
+                    defineField(context, "diagnostic", function (message) {
+                        testPrintLine(`# ${testOneLine(message, TEST_MAX_TEXT)}`);
+                    });
+                    const result = reflectApply(entryFn, undefined, [context]);
                     if (testGeneratorObject(result)) {
                         throw testError(
                             "VAEL_TEST_UNSUPPORTED",
@@ -826,76 +1580,49 @@ function createVaelTest(host) {
                             "TypeError",
                         );
                     }
-                    const settled = await testWithTimeout(testResolveValue(result, [], 0, name), entry.timeout, name);
-                    if (entry.nodeResult) {
-                        const verdict = settled.value;
-                        switch (verdict.status) {
-                            case "skip":
-                            case "filtered":
-                            case "todo":
-                                testSkipped += 1;
-                                testPrintLine(`ok ${runIndex} - ${name} # ${
-                                    verdict.status === "todo" ? "TODO" :
-                                        verdict.status === "filtered" ? "SKIP only filter" : "SKIP"}`);
-                                continue;
-                            case "fail":
-                                name = testLabel(verdict.failure.path);
-                                throw verdict.failure.reason;
-                            case "pass":
-                                break;
-                            default:
-                                throw new NativeError("Invalid managed node:test verdict");
-                        }
+                    let firstThen;
+                    const nativePromise = coreIsPromise(result);
+                    if (!nativePromise) firstThen = testThen(result);
+                    if (nativePromise || firstThen !== null) {
+                        if (!hasTimers) throw testTimeoutUnavailable(name);
+                        const timeoutPromise = testWithTimeout(
+                            testResolveValue(result, [], 0, name, firstThen),
+                            entryTimeout === undefined ? TEST_DEFAULT_TIMEOUT_MS : entryTimeout,
+                            name,
+                            function () {
+                                if (signalState !== null) {
+                                    signalState.abort(testTimeoutError(name, entryTimeout));
+                                }
+                            },
+                        );
+                        observePromiseOp(
+                            timeoutPromise,
+                            function (settled) {
+                                if (signalState !== null) signalState.abort();
+                                acceptSettled(settled);
+                            },
+                            function (error) {
+                                if (signalState !== null) signalState.abort();
+                                failEntry(error);
+                            },
+                        );
+                        return;
                     }
-                    testPassed += 1;
-                    testPrintLine(`ok ${runIndex} - ${name}`);
+                    if (signalState !== null) signalState.abort();
+                    acceptSettled(testSettledWrapper("fulfilled", result));
                 } catch (error) {
-                    testFailed += 1;
-                    const detail = `${name}: ${testDescribeError(error)}`;
-                    testRecordFailure(detail);
-                    testPrintLine(`not ok ${runIndex} - ${name}`);
-                    testPrintIndented(testDescribeError(error));
-                    testPrintStack(error);
+                    if (signalState !== null) signalState.abort();
+                    failEntry(error);
                 }
             }
-            testCursor = testQueueLength;
-            if (runOptions.settle) {
-                // Drain bounded event-loop work so a detached timer or async op
-                // that was scheduled by a test gets a chance to settle or
-                // reject. If the loop still reports work, the verdict is
-                // unsafe.
-                const settled = await testSettle();
-                if (!settled && !testUnsettledRecorded) {
-                    testUnsettledRecorded = true;
-                    testUnsettled = 1;
-                    const detail = hasTimers
-                        ? `unsettled work: pending event-loop work remained after ${TEST_SETTLE_ROUNDS} ms`
-                        : `unsettled work: pending job queue work remained after ${TEST_SETTLE_ROUNDS} rounds`;
-                    testRecordFailure(detail);
-                    testPrintLine(`# ${detail}`);
-                }
-            } else {
-                // Deliver microtask/macrotask rejection events without claiming
-                // to have observed all detached work. The host's final pass
-                // uses `settle: true`.
-                await testDrain();
+            try {
+                next(start);
+            } catch (error) {
+                finishError(error);
             }
-        } finally {
-            testRunning = false;
-        }
-        const summary = testSummaryObject();
-        testPrintSummary();
-        if (
-            throwOnFailure &&
-            (testFailed > 0 || testPending > 0 || testUnhandled > 0 || testUnsettled > 0)
-        ) {
-            throw new TestFailureError(
-                `${testFailed} failed, ${testPending} pending, ${testUnhandled} unhandled, ${testUnsettled} unsettled`,
-                summary.failures,
-            );
-        }
-        return summary;
+        });
     }
+
 
     const testModule = freeze({
         test,

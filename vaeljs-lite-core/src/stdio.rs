@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use rquickjs::module::{Declarations, Exports, ModuleDef};
-use rquickjs::{Ctx, Exception, Function, IntoJs, Object, Result, TypedArray, Value};
+use rquickjs::{Ctx, Exception, Function, IntoJs, Object, Result, TypedArray, Value, qjs};
 use vaeljs_builtins::stdio::{EXPORTS, FACTORY_SOURCE, MAX_BYTES, ReadError, SPECIFIER, Stdin};
 
 use crate::native::{BoundedStringError, js_string_to_bounded_utf8};
@@ -48,13 +48,113 @@ fn view<'js>(value: Value<'js>) -> Outcome<TypedArray<'js, u8>> {
     TypedArray::from_value(value).map_err(|_| Failure::Type)
 }
 
-fn length(view: &TypedArray<'_, u8>) -> Outcome<usize> {
-    view.as_raw().map(|bytes| bytes.len()).ok_or_else(|| {
-        if view.ctx().has_exception() {
-            let _ = view.ctx().catch();
+/// Returns whether a typed array's backing buffer is actually detached.
+///
+/// `TypedArray::as_raw` returns `None` for both a detached buffer and an
+/// out-of-bounds view over a live resizable buffer (QuickJS reports one error
+/// for both). Reading the backing buffer through the property and checking
+/// `JS_GetArrayBuffer` distinguishes them: only a detached buffer sets a
+/// pending exception.
+fn backing_buffer_is_detached(view: &TypedArray<'_, u8>) -> bool {
+    let ctx = view.ctx();
+    let raw_ctx = ctx.as_raw().as_ptr();
+    // `JS_GetTypedArrayBuffer` reads the internal buffer slot. It does not look
+    // up the public `buffer` property, so a shadowed getter cannot run. It
+    // throws for both a detached buffer and an out-of-bounds view; only a
+    // detached backing store makes `JS_GetArrayBuffer` fail.
+    let mut byte_offset: qjs::size_t = 0;
+    let buffer = unsafe {
+        qjs::JS_GetTypedArrayBuffer(
+            raw_ctx,
+            view.as_value().as_raw(),
+            &mut byte_offset,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if unsafe { qjs::JS_IsException(buffer) } {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
         }
-        Failure::Detached
-    })
+        // `JS_GetTypedArrayBuffer` throws for both a detached buffer and an
+        // out-of-bounds view. Distinguish them with the bootstrap-captured
+        // intrinsic getter, never by walking `TypedArray.prototype` at call time.
+        return captured_buffer_is_detached(view);
+    }
+    let result = if unsafe { qjs::JS_IsArrayBuffer(buffer) } {
+        let mut size = 0;
+        let ptr = unsafe { qjs::JS_GetArrayBuffer(raw_ctx, &mut size, buffer) };
+        let detached = ptr.is_null() && ctx.has_exception();
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        detached
+    } else {
+        true
+    };
+    unsafe { qjs::JS_FreeValue(raw_ctx, buffer) };
+    result
+}
+
+fn captured_buffer_is_detached(view: &TypedArray<'_, u8>) -> bool {
+    let ctx = view.ctx();
+    let Some(state) = ctx.userdata::<crate::vael::VaelState>() else {
+        return true;
+    };
+    let Some(getter) = state.typed_array_buffer_get.clone() else {
+        return true;
+    };
+    let Ok(getter) = getter.restore(ctx) else {
+        return true;
+    };
+    let raw_ctx = ctx.as_raw().as_ptr();
+    let buffer = unsafe {
+        qjs::JS_Call(
+            raw_ctx,
+            getter.as_raw(),
+            view.as_value().as_raw(),
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if unsafe { qjs::JS_IsException(buffer) } {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        return true;
+    }
+    let detached = if unsafe { qjs::JS_IsArrayBuffer(buffer) } {
+        let mut size = 0;
+        let ptr = unsafe { qjs::JS_GetArrayBuffer(raw_ctx, &mut size, buffer) };
+        let detached = ptr.is_null() && ctx.has_exception();
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        detached
+    } else {
+        false
+    };
+    unsafe { qjs::JS_FreeValue(raw_ctx, buffer) };
+    detached
+}
+
+/// Returns the view's byte length. An out-of-bounds view over a live resizable
+/// buffer is an empty view (`0`), matching V8; a detached buffer is
+/// `VAEL_STDIO_DETACHED` on both engines.
+fn length(view: &TypedArray<'_, u8>) -> Outcome<usize> {
+    match view.as_raw() {
+        Some(bytes) => Ok(bytes.len()),
+        None => {
+            if view.ctx().has_exception() {
+                let _ = view.ctx().catch();
+            }
+            if backing_buffer_is_detached(view) {
+                Err(Failure::Detached)
+            } else {
+                Ok(0)
+            }
+        }
+    }
 }
 
 fn copy_range(view: &TypedArray<'_, u8>, start: usize, end: usize) -> Outcome<Vec<u8>> {
@@ -64,6 +164,9 @@ fn copy_range(view: &TypedArray<'_, u8>, start: usize, end: usize) -> Outcome<Ve
     }
     if end - start > MAX_BYTES {
         return Err(Failure::Limit);
+    }
+    if end == start {
+        return Ok(Vec::new());
     }
     let mut out = Vec::new();
     out.try_reserve_exact(end - start)
@@ -157,9 +260,39 @@ fn read(input: Option<&Stdin>, target: Value<'_>) -> Outcome<Vec<u8>> {
 }
 
 fn write_all(mut writer: impl Write, bytes: &[u8]) -> io::Result<usize> {
-    writer.write_all(bytes)?;
+    crate::runtime::write_all_retrying(&mut writer, bytes)?;
     writer.flush()?;
     Ok(bytes.len())
+}
+
+fn write_failure_is_benign(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected | io::ErrorKind::ConnectionReset
+    )
+}
+
+fn write_stream_bytes(
+    stream: u8,
+    bytes: &[u8],
+    stdout: Option<&StdoutSink>,
+    stderr: Option<&StdoutSink>,
+) -> Outcome<usize> {
+    let length = bytes.len();
+    if length > MAX_BYTES {
+        return Err(Failure::Limit);
+    }
+    let result = match (stream, stdout, stderr) {
+        (1, Some(sink), _) | (2, _, Some(sink)) => sink.write_bytes(bytes),
+        (1, _, _) => write_all(io::stdout().lock(), bytes),
+        (2, _, _) => write_all(io::stderr().lock(), bytes),
+        _ => return Err(Failure::Argument),
+    };
+    match result {
+        Ok(_) => Ok(length),
+        Err(error) if write_failure_is_benign(&error) => Ok(length),
+        Err(_) => Err(Failure::Write),
+    }
 }
 
 pub(super) fn install<'js>(
@@ -198,17 +331,40 @@ pub(super) fn install<'js>(
     )?;
     let stdout = stdout.cloned();
     let stderr = stderr.cloned();
+    let stdout_bytes = stdout.clone();
+    let stderr_bytes = stderr.clone();
     host.set(
         "write",
         Function::new(ctx.clone(), move |ctx, stream: u8, input| {
             let outcome = copy_input(&ctx, input, MAX_BYTES).and_then(|bytes| {
-                let result = match (stream, stdout.as_ref(), stderr.as_ref()) {
-                    (1, Some(sink), _) | (2, _, Some(sink)) => sink.write_bytes(&bytes),
-                    (1, _, _) => write_all(io::stdout().lock(), &bytes),
-                    (2, _, _) => write_all(io::stderr().lock(), &bytes),
-                    _ => return Err(Failure::Argument),
+                write_stream_bytes(stream, &bytes, stdout.as_ref(), stderr.as_ref())
+            });
+            response(&ctx, outcome, None)
+        })?,
+    )?;
+    host.set(
+        "writeBytes",
+        Function::new(ctx.clone(), move |ctx, stream: u8, input| {
+            let outcome = view(input).and_then(|view| {
+                let length = length(&view)?;
+                if length > MAX_BYTES {
+                    return Err(Failure::Limit);
+                }
+                if length == 0 {
+                    return write_stream_bytes(
+                        stream,
+                        &[],
+                        stdout_bytes.as_ref(),
+                        stderr_bytes.as_ref(),
+                    );
+                }
+                let Some(raw) = view.as_raw() else {
+                    return Err(Failure::Detached);
                 };
-                result.map_err(|_| Failure::Write)
+                // SAFETY: the typed array owns its backing store for the
+                // duration of this host call, and no JS runs while writing.
+                let bytes = unsafe { raw.as_ref() };
+                write_stream_bytes(stream, bytes, stdout_bytes.as_ref(), stderr_bytes.as_ref())
             });
             response(&ctx, outcome, None)
         })?,

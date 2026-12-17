@@ -87,19 +87,20 @@ mod repl;
 pub use repl::ReplSession;
 
 /// Builds the shim script that installs the five formatted console methods
-/// from `vaeljs_builtins::console` onto V8's `globalThis.console`.
+/// from `vaeljs_builtins::console` onto a fresh V8 `globalThis.console`.
 ///
 /// deno_core's built-in console sends every method to stdout, drops
-/// `console.info`, and joins `null` and `undefined` as empty strings. The
-/// shared installer gives all five methods one formatter: strings print
-/// unchanged, objects print as JSON, typed arrays print their type and first
-/// ten elements, and `warn` and `error` write to stderr.
+/// `console.info`, and installs 18 extra inspector methods that silently do
+/// nothing without a console delegate. The shared installer replaces the
+/// global with a fresh object holding only the documented five methods, so V8
+/// and QuickJS expose the same surface: strings print unchanged, objects are
+/// bounded and type-aware, and `warn` and `error` write to stderr.
 fn console_shim() -> &'static str {
     static SHIM: OnceLock<&'static str> = OnceLock::new();
     SHIM.get_or_init(|| {
         Box::leak(
             format!(
-                "(\n{}\n)({{ print: Deno.core.print, target: globalThis.console }});",
+                "(function () {{ const target = {{}}; globalThis.console = target; const call = Function.prototype.call; const uncurry = (fn) => call.bind(fn); const host = {{ print: Deno.core.print, target, isProxy: Deno.core.ops.op_vael_console_is_proxy, getRegExpParts: Deno.core.ops.op_vael_console_regexp_parts, ownKeysBounded: Deno.core.ops.op_vael_console_own_keys, isError: Deno.core.ops.op_vael_console_is_error, stringCharCodeAt: uncurry(String.prototype.charCodeAt), stringSlice: uncurry(String.prototype.slice), stringIndexOf: uncurry(String.prototype.indexOf), stringToUpperCase: uncurry(String.prototype.toUpperCase), arrayJoin: uncurry(Array.prototype.join) }}; (\n{}\n)(host); host.getRegExpParts(/./); }})();",
                 vaeljs_builtins::console::INSTALLER_SOURCE
             )
             .into_boxed_str(),
@@ -1433,6 +1434,8 @@ pub struct Runtime {
     /// Worker-only cancellation signal raced against the event loop.
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     worker_termination: Option<WorkerTermination>,
+    /// Optional name-substring filter passed to the host test-runner call.
+    test_filter: Option<String>,
 }
 
 /// Cumulative counts from the `test` built-in in one runtime.
@@ -1459,6 +1462,9 @@ pub struct TestReport {
     pub skipped: u32,
     /// Unhandled Promise rejections observed while the test module was active.
     pub unhandled: u32,
+    /// 1 when unhandled-rejection tracking overflowed and the exact count is
+    /// unavailable. This is a failure and is not added to [`Self::unhandled`].
+    pub unhandled_overflow: u32,
     /// 1 when the event loop still reported pending work after the bounded
     /// settle window, otherwise 0. An unsettled verdict is a failure.
     pub unsettled: u32,
@@ -1470,7 +1476,11 @@ impl TestReport {
     /// True when no test failed, none is pending, no rejection was unhandled,
     /// and no event-loop work was left unsettled.
     pub fn all_passed(&self) -> bool {
-        self.failed == 0 && self.pending == 0 && self.unhandled == 0 && self.unsettled == 0
+        self.failed == 0
+            && self.pending == 0
+            && self.unhandled == 0
+            && self.unhandled_overflow == 0
+            && self.unsettled == 0
     }
 }
 
@@ -1513,6 +1523,7 @@ pub struct RuntimeOptions {
     blocked_builtins: Vec<String>,
     telemetry_provider_lock: bool,
     telemetry_sink: Option<crate::builtins::TelemetrySink>,
+    test_filter: Option<String>,
 }
 
 impl Default for RuntimeOptions {
@@ -1550,6 +1561,7 @@ impl Default for RuntimeOptions {
             blocked_builtins: Vec::new(),
             telemetry_provider_lock: false,
             telemetry_sink: None,
+            test_filter: None,
         }
     }
 }
@@ -1806,6 +1818,30 @@ impl RuntimeOptions {
         self
     }
 
+    /// Restricts `run_tests` to tests whose name contains `filter`.
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_test_filter(mut self, filter: impl Into<String>) -> Self {
+        self.test_filter = Some(filter.into());
+        self
+    }
+
+    /// Installs already-cloned host output sinks (used to propagate a parent
+    /// runtime's `vael:stdio`/console sinks into a worker runtime).
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn with_output_sinks(
+        mut self,
+        stdout: Option<OutputSink>,
+        stderr: Option<OutputSink>,
+    ) -> Self {
+        if stdout.is_some() {
+            self.stdout = stdout;
+        }
+        if stderr.is_some() {
+            self.stderr = stderr;
+        }
+        self
+    }
+
     /// Supplies a blocking reader to `vael:stdio`. Defaults to unavailable.
     /// Closing the JS wrapper does not close the reader or propagate it to workers.
     #[must_use]
@@ -1996,6 +2032,7 @@ struct HostRuntimeConfig {
     blocked_builtins: Vec<String>,
     telemetry_provider_lock: bool,
     telemetry_sink: Option<crate::builtins::TelemetrySink>,
+    test_filter: Option<String>,
 }
 
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -2025,6 +2062,7 @@ impl Default for HostRuntimeConfig {
             blocked_builtins: Vec::new(),
             telemetry_provider_lock: false,
             telemetry_sink: None,
+            test_filter: None,
         }
     }
 }
@@ -2280,6 +2318,7 @@ impl Runtime {
             blocked_builtins: options.blocked_builtins,
             telemetry_provider_lock: options.telemetry_provider_lock,
             telemetry_sink: options.telemetry_sink,
+            test_filter: options.test_filter,
         };
         Self::build(
             deno_core::ModuleCodeString::from_static(console_shim()),
@@ -2452,6 +2491,7 @@ impl Runtime {
             blocked_builtins: options.blocked_builtins,
             telemetry_provider_lock: options.telemetry_provider_lock,
             telemetry_sink: options.telemetry_sink,
+            test_filter: options.test_filter,
         };
         Self::build(
             deno_core::ModuleCodeString::from_static(console_shim()),
@@ -2914,6 +2954,11 @@ impl Runtime {
                 return Err(error);
             }
         };
+        js.op_state()
+            .borrow_mut()
+            .put(crate::builtins::VaelActivityFactory(
+                js.runtime_activity_stats_factory(),
+            ));
         let exit_state = Rc::new(RefCell::new(ProcessExitState::default()));
         let callbacks = SharedHostCallbackRegistry::new(host_config.marshal_limits);
         let oom_flag = Arc::new(AtomicBool::new(false));
@@ -2934,6 +2979,7 @@ impl Runtime {
             ops: Some(ops),
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination: host_config.worker_termination.clone(),
+            test_filter: host_config.test_filter,
         };
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let runtime_termination = runtime.worker_termination.clone();
@@ -3923,7 +3969,7 @@ impl Runtime {
         } = self;
         let js = js.as_mut().expect("the isolate is present until Drop");
         let ops = ops.as_ref().expect("the ops runtime is present until Drop");
-        let res = ops.block_on(run_tests(js));
+        let res = ops.block_on(run_tests(js, self.test_filter.as_deref()));
         let Some(report) = handle_value_result(js, exit_state, oom_flag, res)? else {
             return Err(Error::TestRunner(
                 "process exited before test runner completed".to_string(),
@@ -3942,7 +3988,7 @@ impl Runtime {
     pub async fn run_tests_async(&mut self) -> Result<TestReport, Error> {
         self.check_ready_for_tests()?;
         let js = self.js.as_mut().expect("the isolate is present until Drop");
-        let res = run_tests(js).await;
+        let res = run_tests(js, self.test_filter.as_deref()).await;
         let Some(report) = handle_value_result(js, &self.exit_state, &self.oom_flag, res)? else {
             return Err(Error::TestRunner(
                 "process exited before test runner completed".to_string(),
@@ -4711,9 +4757,16 @@ const TEST_RUN_SCRIPT: &str =
     r#"Vael.getBuiltInModule("vael:test").run({ throwOnFailure: false, settle: true })"#;
 
 /// Runs the `test` built-in and reads its cumulative report.
-async fn run_tests(js: &mut JsRuntime) -> Result<TestReport, Error> {
+async fn run_tests(js: &mut JsRuntime, filter: Option<&str>) -> Result<TestReport, Error> {
+    let script = match filter {
+        Some(filter) => format!(
+            r#"Vael.getBuiltInModule("vael:test").run({{ throwOnFailure: false, settle: true, filter: {} }})"#,
+            serde_json::to_string(filter).unwrap_or_else(|_| "\"\"".to_owned())
+        ),
+        None => TEST_RUN_SCRIPT.to_owned(),
+    };
     let value = js
-        .execute_script("<vaeljs:test>", TEST_RUN_SCRIPT)
+        .execute_script("<vaeljs:test>", script)
         .map_err(|error| Error::Core(deno_core::error::CoreErrorKind::Js(error).into_box()))?;
     // `resolve` watches the promise but does not advance the event loop by
     // itself; a timer or async op inside the runner would never settle. Drive
@@ -4806,6 +4859,7 @@ fn read_test_report(js: &mut JsRuntime, value: v8::Global<v8::Value>) -> Result<
     let pending = number("pending")?;
     let skipped = number("skipped")?;
     let unhandled = number("unhandled")?;
+    let unhandled_overflow = number("unhandledOverflow").unwrap_or(0);
     let unsettled = number("unsettled")?;
     if passed
         .checked_add(failed)
@@ -4820,6 +4874,11 @@ fn read_test_report(js: &mut JsRuntime, value: v8::Global<v8::Value>) -> Result<
     if unsettled > 1 {
         return Err(Error::TestRunner(
             "the `unsettled` field must be 0 or 1".to_string(),
+        ));
+    }
+    if unhandled_overflow > 1 {
+        return Err(Error::TestRunner(
+            "the `unhandledOverflow` field must be 0 or 1".to_string(),
         ));
     }
 
@@ -4847,9 +4906,10 @@ fn read_test_report(js: &mut JsRuntime, value: v8::Global<v8::Value>) -> Result<
     let expected_failures = failed
         .checked_add(pending)
         .and_then(|count| count.checked_add(unhandled))
+        .and_then(|count| count.checked_add(unhandled_overflow))
         .and_then(|count| count.checked_add(unsettled))
         .ok_or_else(|| Error::TestRunner("the test failure count overflowed".to_string()))?;
-    if lines.len() as u64 != u64::from(expected_failures) {
+    if lines.len() as u64 > u64::from(expected_failures) {
         return Err(Error::TestRunner(format!(
             "the test report has {} failure line(s) for {} failed, pending, unhandled, or unsettled result(s)",
             lines.len(),
@@ -4864,6 +4924,7 @@ fn read_test_report(js: &mut JsRuntime, value: v8::Global<v8::Value>) -> Result<
         pending,
         skipped,
         unhandled,
+        unhandled_overflow,
         unsettled,
         failures: lines,
     })

@@ -37,9 +37,10 @@
 //! - Only one field is `*`: the other field alone decides.
 //! - Neither field is `*`: a day matches when **either** field matches.
 //!
-//! Only a literal `*` counts as unrestricted. `*/2` in one of those fields is a
-//! restriction, so `0 0 */2 * MON` matches every second day of the month **or**
-//! any Monday.
+//! A field is unrestricted when its resolved value set covers the whole field
+//! range, which includes a literal `*`, `*/1`, and `1-31` for day-of-month (or
+//! `0-7` for day-of-week). `*/2` is a restriction, so `0 0 */2 * MON` matches
+//! every second day of the month **or** any Monday.
 //!
 //! # Time zone and search bound
 //!
@@ -99,6 +100,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -116,8 +118,10 @@ use std::sync::Mutex;
 
 /// Largest cron expression accepted, in bytes.
 ///
-/// The bound is applied before splitting or allocating, so a long input cannot
-/// make parsing work unbounded.
+/// The JavaScript boundary rejects a string whose UTF-16 length exceeds this
+/// limit before calling the host op; the host parser enforces the same bound on
+/// the copied Rust string before splitting or allocating, so parsing itself is
+/// bounded.
 pub(crate) const MAX_EXPRESSION_BYTES: usize = 512;
 
 /// Largest number of live jobs one runtime may hold.
@@ -156,7 +160,9 @@ pub(crate) enum CronErrorCode {
     /// The expression is not five fields, or a field is malformed or out of
     /// range.
     Expression,
-    /// The expression or the number of live jobs exceeds a documented bound.
+    /// The expression exceeds the 512-byte limit.
+    ExpressionLength,
+    /// The number of live jobs exceeds the 1024-job limit.
     Limit,
     /// The expression is valid but has no representable occurrence in the
     /// search window.
@@ -170,6 +176,7 @@ impl CronErrorCode {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Expression => "VAEL_CRON_EXPRESSION",
+            Self::ExpressionLength => "VAEL_CRON_EXPRESSION_LENGTH",
             Self::Limit => "VAEL_CRON_LIMIT",
             Self::NoOccurrence => "VAEL_CRON_NO_OCCURRENCE",
             Self::Argument => "VAEL_CRON_ARGUMENT",
@@ -178,25 +185,35 @@ impl CronErrorCode {
 }
 
 /// A failure safe to return to JavaScript.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CronError {
     code: CronErrorCode,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 impl CronError {
-    fn new(code: CronErrorCode, message: &'static str) -> Self {
-        Self { code, message }
+    fn new(code: CronErrorCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 
-    fn expression(message: &'static str) -> Self {
+    fn expression(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(CronErrorCode::Expression, message)
+    }
+
+    fn expression_length() -> Self {
+        Self::new(
+            CronErrorCode::ExpressionLength,
+            format!("the cron expression exceeds the {MAX_EXPRESSION_BYTES}-byte limit"),
+        )
     }
 
     fn limit() -> Self {
         Self::new(
             CronErrorCode::Limit,
-            "the cron expression or the number of jobs exceeds the vael:cron limit",
+            format!("the runtime already has the maximum of {MAX_JOBS} live cron jobs"),
         )
     }
 
@@ -214,12 +231,12 @@ impl CronError {
         )
     }
 
-    pub(crate) fn code(self) -> CronErrorCode {
+    pub(crate) fn code(&self) -> CronErrorCode {
         self.code
     }
 
-    pub(crate) fn message(self) -> &'static str {
-        self.message
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
 }
 
@@ -274,7 +291,7 @@ impl Schedule {
     /// Parses an expression, or reports why it is not one this module accepts.
     pub(crate) fn parse(expression: &str) -> Result<Self, CronError> {
         if expression.len() > MAX_EXPRESSION_BYTES {
-            return Err(CronError::limit());
+            return Err(CronError::expression_length());
         }
         let fields = expression.split_whitespace().collect::<Vec<_>>();
         if fields.len() != 5 {
@@ -287,20 +304,30 @@ impl Schedule {
         let hours = parse_field(fields[1], Field::Hour)?;
         let days_of_month = parse_field(fields[2], Field::DayOfMonth)?;
         let months = parse_field(fields[3], Field::Month)?;
-        let days_of_week = parse_field(fields[4], Field::DayOfWeek)?;
+        let days_of_week_raw = parse_field(fields[4], Field::DayOfWeek)?;
+        // Numeric 7 is the Sunday alias; fold it onto bit 0. Bit 0 is
+        // otherwise the only Sunday bit, so a range such as `5-7` becomes
+        // Friday, Saturday, Sunday.
+        let days_of_week = (days_of_week_raw as u8 & !(1 << 7))
+            | if days_of_week_raw & (1 << 7) != 0 {
+                1
+            } else {
+                0
+            };
+        // A field is unrestricted when its resolved set covers the whole field
+        // range, not only when the source text was literally `*`.
+        const DAY_OF_MONTH_FULL: u64 = (1u64 << 32) - 2;
+        let day_of_month_any = days_of_month & DAY_OF_MONTH_FULL == DAY_OF_MONTH_FULL;
+        let day_of_week_any = days_of_week & 0x7f == 0x7f;
 
         Ok(Self {
             minutes,
             hours: hours as u32,
             days_of_month: days_of_month as u32,
             months: months as u16,
-            // Numeric 7 is the Sunday alias; fold it onto bit 0. Bit 0 is
-            // otherwise the only Sunday bit, so a range such as `5-7` becomes
-            // Friday, Saturday, Sunday.
-            days_of_week: (days_of_week as u8 & !(1 << 7))
-                | if days_of_week & (1 << 7) != 0 { 1 } else { 0 },
-            day_of_month_any: fields[2] == "*",
-            day_of_week_any: fields[4] == "*",
+            days_of_week,
+            day_of_month_any,
+            day_of_week_any,
         })
     }
 
@@ -342,7 +369,8 @@ impl Schedule {
                 let candidate = day
                     .checked_mul(MS_PER_DAY)?
                     .checked_add(i64::from(minute_of_day).checked_mul(MS_PER_MINUTE)?)?;
-                if candidate >= start && candidate <= end {
+                debug_assert!(candidate >= start);
+                if candidate <= end {
                     return Some(candidate);
                 }
             }
@@ -388,25 +416,60 @@ impl Schedule {
     }
 }
 
+impl Field {
+    fn index(self) -> usize {
+        match self {
+            Self::Minute => 1,
+            Self::Hour => 2,
+            Self::DayOfMonth => 3,
+            Self::Month => 4,
+            Self::DayOfWeek => 5,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Minute => "minute",
+            Self::Hour => "hour",
+            Self::DayOfMonth => "day-of-month",
+            Self::Month => "month",
+            Self::DayOfWeek => "day-of-week",
+        }
+    }
+}
+
+fn field_error(field: Field, message: impl fmt::Display) -> CronError {
+    CronError::expression(format!(
+        "cron field {} ({}): {message}",
+        field.index(),
+        field.name()
+    ))
+}
+
 /// Parses one field into a bit set covering values `0..=63`.
 fn parse_field(text: &str, field: Field) -> Result<u64, CronError> {
     if text.is_empty() {
-        return Err(CronError::expression("a cron field cannot be empty"));
+        return Err(field_error(field, "a cron field cannot be empty"));
     }
     let mut bits = 0u64;
-    let mut saw_part = false;
     for part in text.split(',') {
         if part.is_empty() {
-            return Err(CronError::expression(
+            return Err(field_error(
+                field,
                 "a cron field cannot contain an empty list entry",
             ));
         }
-        bits |= parse_part(part, field)?;
-        saw_part = true;
+        bits |= parse_part(part, field).map_err(|error| {
+            if matches!(error.code, CronErrorCode::Expression)
+                && !error.message.starts_with("cron field ")
+            {
+                field_error(field, &error.message)
+            } else {
+                error
+            }
+        })?;
     }
-    if !saw_part || bits == 0 {
-        return Err(CronError::expression("a cron field selects no values"));
-    }
+    debug_assert!(bits != 0, "parse_part always selects at least one value");
     Ok(bits)
 }
 
@@ -478,22 +541,32 @@ fn parse_value(text: &str, field: Field) -> Result<u32, CronError> {
         }
         _ => {}
     }
+    if text
+        .bytes()
+        .any(|byte| matches!(byte, b'L' | b'W' | b'#' | b'?' | b'l' | b'w'))
+    {
+        return Err(CronError::expression(format!(
+            "extended cron syntax is not supported: {text:?}"
+        )));
+    }
     parse_number(text, field.min(), field.max())
-        .map_err(|_| CronError::expression("a cron field value is out of range or malformed"))
+        .map_err(|error| CronError::expression(error.message.into_owned()))
 }
 
 /// Parses an unsigned decimal with no sign and no more than two digits.
 fn parse_number(text: &str, min: u32, max: u32) -> Result<u32, CronError> {
     if text.is_empty() || text.len() > 2 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(CronError::expression(
-            "a cron number must be one or two decimal digits",
-        ));
+        return Err(CronError::expression(format!(
+            "value {text:?} must be one or two decimal digits"
+        )));
     }
     let value = text
         .parse::<u32>()
-        .map_err(|_| CronError::expression("a cron number is too large"))?;
+        .map_err(|_| CronError::expression(format!("value {text:?} is too large")))?;
     if value < min || value > max {
-        return Err(CronError::expression("a cron field value is out of range"));
+        return Err(CronError::expression(format!(
+            "value {value} is out of range {min}-{max}"
+        )));
     }
     Ok(value)
 }
@@ -764,7 +837,7 @@ fn set_number<'s>(
 fn set_failure<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
-    error: CronError,
+    error: &CronError,
 ) {
     set(scope, object, "ok", v8::Boolean::new(scope, false).into());
     set_string(scope, object, "code", error.code().as_str());
@@ -812,7 +885,7 @@ fn op_vael_cron_create<'s>(
             object.into()
         }
         Err(error) => {
-            set_failure(scope, object, error);
+            set_failure(scope, object, &error);
             object.into()
         }
     }
@@ -827,8 +900,18 @@ fn op_vael_cron_dispose(state: Rc<RefCell<OpState>>, #[smi] token: ResourceId) -
     };
     resource.job.cancel.cancel();
     let cron = state.borrow_mut::<CronState>();
-    cron.jobs = cron.jobs.saturating_sub(1);
+    debug_assert!(cron.jobs > 0, "every live job has one counted slot");
+    cron.jobs -= 1;
     true
+}
+
+/// Number of live cron jobs in this runtime.
+#[op2(fast)]
+fn op_vael_cron_active(state: Rc<RefCell<OpState>>) -> f64 {
+    let state = state.borrow();
+    #[allow(clippy::cast_precision_loss)]
+    let count = state.borrow::<CronState>().jobs as f64;
+    count
 }
 
 /// The next occurrence after an explicit time, for `vael:cron`'s `next`.
@@ -859,7 +942,7 @@ fn op_vael_cron_next<'s>(
             object.into()
         }
         Err(error) => {
-            set_failure(scope, object, error);
+            set_failure(scope, object, &error);
             object.into()
         }
     }
@@ -887,8 +970,8 @@ fn op_vael_cron_following(
 
 /// Sleep until `due_ms`. Returns the due time, or `-1` when cancelled.
 ///
-/// A bad token or an out-of-range due time also returns `-1`, because the
-/// JavaScript scheduler treats every non-positive result as "stop".
+/// A bad token or an out-of-range due time also returns `-1`; the JavaScript
+/// scheduler stops only on exactly `-1` (or `NaN`).
 #[op2]
 async fn op_vael_cron_wait(
     state: Rc<RefCell<OpState>>,
@@ -929,7 +1012,8 @@ deno_core::extension!(
         op_vael_cron_next,
         op_vael_cron_following,
         op_vael_cron_wait,
-        op_vael_cron_now
+        op_vael_cron_now,
+        op_vael_cron_active
     ],
     state = |state| {
         state.put(CronState { jobs: 0 });
@@ -1223,6 +1307,17 @@ mod tests {
             next("0 0 * * 7", at(2024, 1, 5, 0, 0)),
             Some(at(2024, 1, 7, 0, 0))
         );
+    }
+
+    /// Unit case (exact parser assertion): `*/1` and `1-31` resolve to the full
+    /// day-of-month range, so they behave like `*` rather than restricting the
+    /// day rule to an OR with day-of-week.
+    #[test]
+    fn full_range_day_fields_are_unrestricted() {
+        let after = at(2024, 5, 14, 1, 0);
+        assert_eq!(next("0 0 */1 * MON", after), next("0 0 * * MON", after));
+        assert_eq!(next("0 0 1-31 * MON", after), next("0 0 * * MON", after));
+        assert_eq!(next("0 0 * * 0-7", after), next("0 0 * * *", after));
     }
 
     /// Unit case (exact parser assertion): the POSIX/Vixie day rule, including

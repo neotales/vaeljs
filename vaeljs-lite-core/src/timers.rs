@@ -305,6 +305,28 @@ impl TimerQueue {
         self.refed_count > 0
     }
 
+    /// Unique ids of active ref'd timers and immediates.
+    ///
+    /// Ids come from the same monotonic counter, so a timer and an immediate
+    /// never share an id. Callers prefix the kind when mixing them with reactor
+    /// operation ids.
+    #[cfg(feature = "vael-test")]
+    pub(crate) fn refed_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for (id, entry) in &self.callbacks {
+            if !entry.unref {
+                ids.push(*id);
+            }
+        }
+        for entry in &self.immediates {
+            if !entry.unref {
+                ids.push(entry.id);
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
     /// Returns `true` if at least one active timer or immediate has not yet
     /// fired or been cancelled.
     pub(crate) fn has_active(&self) -> bool {

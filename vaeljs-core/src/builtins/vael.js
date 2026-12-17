@@ -27,7 +27,8 @@
 // command at a time, and perform bounded async-first (on a dedicated bounded
 // SSH blocking pool) and synchronous command execution and SFTP operations. None of
 // them is a permission or sandbox and none is gated on a secure context or TLS.
-// `stdio` adds no filesystem, arbitrary descriptor, or environment access. `ssh`
+// `stdio` adds no filesystem, arbitrary descriptor, or environment access; its
+// `stdin` reads only from a reader the embedder supplied with `with_stdin`. `ssh`
 // adds outbound TCP, SSH command execution, and SFTP file transfer; explicit
 // agent opt-in (`agent: true` or `agentSocket`) contacts the agent only after
 // host verification, while other modes read no environment and no agent. It adds
@@ -96,6 +97,16 @@
     const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
+    const makeWeakSet = WeakSet;
+    const expandLimitErrors = new makeWeakSet();
+    function markExpandLimitError(err) {
+        weakSetAdd(expandLimitErrors, err);
+        return err;
+    }
+    function isExpandLimitError(err) {
+        if (err === null || (typeof err !== "object" && typeof err !== "function")) return false;
+        return weakSetHas(expandLimitErrors, err) === true;
+    }
     const makeError = Error;
     const makeTypeError = TypeError;
     const makeRangeError = RangeError;
@@ -2374,6 +2385,7 @@
         viewLength: Deno.core.ops.op_vael_stdio_view_length,
         slice: Deno.core.ops.op_vael_stdio_slice,
         write: Deno.core.ops.op_vael_stdio_write,
+        writeBytes: Deno.core.ops.op_vael_stdio_write_bytes,
         read: Deno.core.ops.op_vael_stdio_read,
     }, __VAEL_STDIO_MAX_BYTES__);
     // The console module is the realm's installed console object. The console
@@ -2428,9 +2440,9 @@
     // can still make a tick late, which the `missed` rule then discards rather
     // than replaying a backlog. A callback's thrown value or rejected Promise
     // is reported as `error` and does not stop the schedule. With no `onEvent`
-    // observer, callback failures are thrown from a microtask so they are not
-    // silently lost; an exception thrown by `onEvent` itself is discarded to
-    // keep the schedule alive.
+    // observer, callback failures are written as a diagnostic line to stderr
+    // so they are not silently lost; an exception thrown by `onEvent` itself is
+    // discarded to keep the schedule alive.
     //
     // An undisposed job keeps the isolate alive: its pending wait op is
     // event-loop work. `dispose()` cancels the pending wait, but an already
@@ -2447,37 +2459,66 @@
         const opFollowing = cronOps.op_vael_cron_following;
         const opWait = cronOps.op_vael_cron_wait;
         const opNow = cronOps.op_vael_cron_now;
+        const opActive = cronOps.op_vael_cron_active;
 
         const cronError = Error;
         const cronTypeError = TypeError;
         const cronRangeError = RangeError;
         const cronDate = Date;
         const cronGetTime = Function.prototype.call.bind(Date.prototype.getTime);
-        // `Promise.resolve` needs `this` to be the `Promise` constructor, so it
-        // cannot be called unbound. Bind it once, like the other intrinsics.
         const cronPromise = Promise;
         const cronResolve = Promise.resolve.bind(cronPromise);
-        const cronQueueMicrotask = queueMicrotask;
         const cronFreeze = Object.freeze;
         const cronDefineProperty = Object.defineProperty;
         const cronObjectKeys = Object.keys;
         const cronIsFinite = Number.isFinite;
         const cronIsNaN = Number.isNaN;
+        const cronIsPromise =
+            typeof Deno.core.isPromise === "function" ? Deno.core.isPromise : () => false;
+        const cronObserve =
+            typeof Deno.core.ops.op_vael_assert_observe_promise === "function"
+                ? Deno.core.ops.op_vael_assert_observe_promise
+                : null;
+        const cronApply = Reflect.apply;
+        const cronCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
         const cronDispose =
             typeof Symbol.dispose === "symbol" ? Symbol.dispose : null;
+        const cronPrint = Deno.core.print;
+        const cronUnref =
+            typeof Deno.core.unrefOpPromise === "function"
+                ? Deno.core.unrefOpPromise
+                : null;
+        const cronRef =
+            typeof Deno.core.refOpPromise === "function"
+                ? Deno.core.refOpPromise
+                : null;
+        const MAX_EXPRESSION_BYTES = 512;
+        const MAX_DATE_MS = 8_640_000_000_000_000;
 
         /**
-         * A cron expression, limit, no-occurrence, or argument failure.
+         * A cron expression, length, limit, no-occurrence, or argument failure.
          *
-         * `code` is one of `VAEL_CRON_EXPRESSION`, `VAEL_CRON_LIMIT`,
-         * `VAEL_CRON_NO_OCCURRENCE`, or `VAEL_CRON_ARGUMENT`. The message is for
-         * people and may change; match on the code.
+         * `code` is one of `VAEL_CRON_EXPRESSION`, `VAEL_CRON_EXPRESSION_LENGTH`,
+         * `VAEL_CRON_LIMIT`, `VAEL_CRON_NO_OCCURRENCE`, or `VAEL_CRON_ARGUMENT`.
+         * The message is for people and may change; match on the code.
          */
         class CronError extends cronError {
             constructor(code, message) {
                 super(message);
-                this.name = "CronError";
-                this.code = code;
+                cronDefineProperty(this, "name", {
+                    __proto__: null,
+                    value: "CronError",
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                });
+                cronDefineProperty(this, "code", {
+                    __proto__: null,
+                    value: code,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                });
             }
         }
 
@@ -2485,10 +2526,70 @@
             return new CronError(outcome.code, outcome.message);
         }
 
+        function utf8Exceeds(text, limit) {
+            let bytes = 0;
+            for (let index = 0; index < text.length; index += 1) {
+                const code = cronCharCodeAt(text, index);
+                let add;
+                if (code < 0x80) add = 1;
+                else if (code < 0x800) add = 2;
+                else if (code >= 0xd800 && code <= 0xdbff) {
+                    const next = index + 1 < text.length ? cronCharCodeAt(text, index + 1) : 0;
+                    if (next >= 0xdc00 && next <= 0xdfff) {
+                        add = 4;
+                        index += 1;
+                    } else add = 3;
+                } else add = 3;
+                bytes += add;
+                if (bytes > limit) return true;
+            }
+            return false;
+        }
+
         function requireExpression(expression) {
             if (typeof expression !== "string") {
                 throw new cronTypeError("cron expression must be a string");
             }
+            if (utf8Exceeds(expression, MAX_EXPRESSION_BYTES)) {
+                throw new CronError(
+                    "VAEL_CRON_EXPRESSION_LENGTH",
+                    `the cron expression exceeds the ${MAX_EXPRESSION_BYTES}-byte limit`,
+                );
+            }
+        }
+
+        function parseAfter(after) {
+            if (after === undefined) return opNow();
+            if (typeof after === "number") {
+                if (!cronIsFinite(after)) {
+                    throw new cronRangeError(
+                        "after must be a finite epoch millisecond number",
+                    );
+                }
+                if (after > MAX_DATE_MS || after < -MAX_DATE_MS) {
+                    throw new cronRangeError(
+                        "after must be within the JavaScript Date range",
+                    );
+                }
+                return after;
+            }
+            if (after !== null && typeof after === "object") {
+                let time;
+                try {
+                    time = cronGetTime(after);
+                } catch {
+                    throw new cronTypeError(
+                        "after must be a Date or an epoch millisecond number",
+                    );
+                }
+                if (!cronIsFinite(time)) {
+                    throw new cronRangeError("after is an invalid Date");
+                }
+                return time;
+            }
+            throw new cronTypeError(
+                "after must be a Date or an epoch millisecond number",
+            );
         }
 
         /**
@@ -2503,22 +2604,10 @@
          */
         function next(expression, after) {
             requireExpression(expression);
-            let at;
-            if (after === undefined) {
-                at = opNow();
-            } else if (after instanceof cronDate) {
-                at = cronGetTime(after);
-                if (!cronIsFinite(at)) {
-                    throw new cronRangeError("after is an invalid Date");
-                }
-            } else if (typeof after === "number") {
-                if (!cronIsFinite(after)) {
-                    throw new cronRangeError("after must be a finite epoch millisecond number");
-                }
-                at = after;
-            } else {
-                throw new cronTypeError("after must be a Date or an epoch millisecond number");
+            if (arguments.length > 2) {
+                throw new cronTypeError("next takes one or two arguments");
             }
+            const at = parseAfter(after);
             const outcome = opNext(expression, at);
             if (!outcome.ok) throw failure(outcome);
             return outcome.value === null ? null : new cronDate(outcome.value);
@@ -2530,22 +2619,22 @@
          * The first tick is strictly after this call. The returned controller is
          * frozen; `dispose()` is idempotent and cancels the pending wait.
          * `options.onEvent(event)` receives `{ type: "overlap" | "missed" |
-         * "error", ... }` events. The callback is called with no arguments; a
-         * returned Promise is awaited before the next tick is considered
-         * available. If the next occurrence is the last minute the `Date` range
-         * represents, it runs once and the job then stops and releases its host
-         * resource. If the preceding callback is still in flight, the overlap
-         * rule skips that final occurrence and reports `overlap` instead; the
-         * job still stops and releases. Throws `TypeError` for bad arguments
-         * and `CronError` for an invalid expression or one with no future
-         * occurrence.
+         * "error" | "stop", ... }` events. The callback is called with no
+         * arguments; a returned Promise is awaited before the next tick is
+         * considered available. If the next occurrence is the last minute the
+         * `Date` range represents, it runs once and the job then stops and
+         * releases its host resource. If the preceding callback is still in
+         * flight, the overlap rule skips that final occurrence and reports
+         * `overlap` instead; the job still stops and releases. Throws
+         * `TypeError` for bad arguments and `CronError` for an invalid
+         * expression or one with no future occurrence.
          */
         function cronJob(expression, callback, options) {
             requireExpression(expression);
             if (typeof callback !== "function") {
                 throw new cronTypeError("cron callback must be a function");
             }
-            let onEvent = null;
+            let observer = null;
             if (options !== undefined) {
                 if (options === null || typeof options !== "object") {
                     throw new cronTypeError("cron options must be an object");
@@ -2556,11 +2645,12 @@
                         throw new cronTypeError(`unknown cron option: ${keys[index]}`);
                     }
                 }
-                if (options.onEvent !== undefined) {
-                    if (typeof options.onEvent !== "function") {
+                const candidate = options.onEvent;
+                if (candidate !== undefined) {
+                    if (typeof candidate !== "function") {
                         throw new cronTypeError("cron option onEvent must be a function");
                     }
-                    onEvent = options.onEvent;
+                    observer = candidate;
                 }
             }
 
@@ -2569,40 +2659,204 @@
             const token = created.token;
             let disposed = false;
             let inFlight = false;
+            let unrefed = false;
+            let currentWait = null;
+            let stopReason = "disposed";
+            let job;
+
+            const MAX_THENABLE_DEPTH = 16;
+
+            function assimilate(value, onFulfilled, onRejected, depth) {
+                if (depth > MAX_THENABLE_DEPTH) {
+                    onRejected(new cronTypeError("thenable assimilation exceeded the depth limit"));
+                    return;
+                }
+                let settled = false;
+                const finish = function (fn, payload) {
+                    if (settled) return;
+                    settled = true;
+                    fn(payload);
+                };
+                if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+                    finish(onFulfilled, value);
+                    return;
+                }
+                if (cronIsPromise(value) && cronObserve !== null) {
+                    try {
+                        cronObserve(
+                            value,
+                            function (fulfilled) {
+                                finish(onFulfilled, fulfilled);
+                            },
+                            function (error) {
+                                finish(onRejected, error);
+                            },
+                        );
+                    } catch (error) {
+                        finish(onRejected, error);
+                    }
+                    return;
+                }
+                let thenFn;
+                try {
+                    thenFn = value.then;
+                } catch (error) {
+                    finish(onRejected, error);
+                    return;
+                }
+                if (typeof thenFn !== "function") {
+                    finish(onFulfilled, value);
+                    return;
+                }
+                try {
+                    cronApply(thenFn, value, [
+                        function (fulfilled) {
+                            if (settled) return;
+                            settled = true;
+                            assimilate(fulfilled, onFulfilled, onRejected, depth + 1);
+                        },
+                        function (error) {
+                            finish(onRejected, error);
+                        },
+                    ]);
+                } catch (error) {
+                    finish(onRejected, error);
+                }
+            }
 
             function emit(event) {
-                if (onEvent === null) return;
+                if (observer === null) return;
+                let returned;
                 try {
-                    onEvent(cronFreeze(event));
+                    returned = observer(cronFreeze(event));
                 } catch {
-                    // An observer that throws must not stop the schedule. The
-                    // module does not log; a failing observer is the caller's
-                    // diagnostic to make.
+                    // An observer that throws must not stop the schedule.
+                    return;
+                }
+                assimilate(returned, function () {}, function () {
+                    // An async observer rejection must not become unhandled or
+                    // stop the schedule.
+                }, 0);
+            }
+
+            function describeError(error) {
+                try {
+                    if (
+                        error !== null &&
+                        typeof error === "object" &&
+                        typeof error.message === "string"
+                    ) {
+                        const name =
+                            typeof error.name === "string" && error.name.length > 0
+                                ? error.name
+                                : "Error";
+                        return `${name}: ${error.message}`;
+                    }
+                    return String(error);
+                } catch {
+                    return "unprintable error";
                 }
             }
 
             function reportError(error, fatal) {
-                if (onEvent !== null) {
+                if (observer !== null) {
                     emit({ type: "error", error, fatal });
                     return;
                 }
-                // No observer: surface the failure as an uncaught exception
-                // instead of discarding it. `queueMicrotask` routes through the
-                // engine's report-exception callback.
-                cronQueueMicrotask(() => {
-                    throw error;
-                });
+                // No observer: write a diagnostic to stderr instead of throwing
+                // from a microtask, so a failing callback never terminates the
+                // schedule or the process.
+                try {
+                    cronPrint(`cron callback error: ${describeError(error)}\n`, true);
+                } catch {
+                    // A closed stderr must not stop the schedule either.
+                }
             }
 
-            function dispose() {
+            function dispose(reason) {
                 if (disposed) return;
                 disposed = true;
+                if (reason !== undefined) stopReason = reason;
                 opDispose(token);
+                emit({ type: "stop", reason: stopReason });
             }
 
-            const job = { dispose };
+            function jobNext(after) {
+                if (arguments.length > 1) {
+                    throw new cronTypeError("job.next takes zero or one argument");
+                }
+                const at = parseAfter(after);
+                const value = opFollowing(token, at);
+                if (cronIsNaN(value)) return null;
+                return new cronDate(value);
+            }
+
+            function unref() {
+                if (!disposed) {
+                    unrefed = true;
+                    if (currentWait !== null && cronUnref !== null) {
+                        try {
+                            cronUnref(currentWait);
+                        } catch {
+                            // The wait already settled.
+                        }
+                    }
+                }
+                return job;
+            }
+
+            function ref() {
+                if (!disposed) {
+                    unrefed = false;
+                    if (currentWait !== null && cronRef !== null) {
+                        try {
+                            cronRef(currentWait);
+                        } catch {
+                            // The wait already settled.
+                        }
+                    }
+                }
+                return job;
+            }
+
+            let released = false;
+            function releaseToken() {
+                if (released) return;
+                released = true;
+                try {
+                    opDispose(token);
+                } catch {
+                    // The slot is already released.
+                }
+                disposed = true;
+            }
+            try {
+            job = {
+                expression,
+                dispose,
+                next: jobNext,
+                unref,
+                ref,
+            };
+            cronDefineProperty(job, "disposed", {
+                __proto__: null,
+                get() {
+                    return disposed;
+                },
+                enumerable: true,
+                configurable: false,
+            });
+            cronDefineProperty(job, "active", {
+                __proto__: null,
+                get() {
+                    return !disposed;
+                },
+                enumerable: true,
+                configurable: false,
+            });
             if (cronDispose !== null) {
                 cronDefineProperty(job, cronDispose, {
+                    __proto__: null,
                     value: dispose,
                     enumerable: false,
                     writable: false,
@@ -2610,12 +2864,25 @@
                 });
             }
             cronFreeze(job);
-
             (async () => {
                 let due = created.next;
                 try {
                     while (!disposed) {
-                        const woke = await opWait(token, due);
+                        const pending = opWait(token, due);
+                        currentWait = pending;
+                        if (unrefed && cronUnref !== null) {
+                            try {
+                                cronUnref(pending);
+                            } catch {
+                                // The wait already settled.
+                            }
+                        }
+                        let woke;
+                        try {
+                            woke = await pending;
+                        } finally {
+                            currentWait = null;
+                        }
                         if (disposed || woke === -1 || cronIsNaN(woke)) break;
                         due = woke;
                         const now = opNow();
@@ -2632,8 +2899,12 @@
                                 scheduledTime: new cronDate(due),
                                 wokeAt: new cronDate(now),
                             });
-                            due = opFollowing(token, now);
-                            if (cronIsNaN(due)) break;
+                            const nextDue = opFollowing(token, now);
+                            if (cronIsNaN(nextDue)) {
+                                stopReason = "completed";
+                                break;
+                            }
+                            due = nextDue;
                             continue;
                         }
 
@@ -2642,47 +2913,52 @@
                         // the lookup after the callback stops the loop and
                         // releases the job.
                         const following = opFollowing(token, due);
+                        if (cronIsNaN(following)) stopReason = "completed";
                         if (!cronIsNaN(following) && following <= now) {
                             emit({
                                 type: "missed",
                                 scheduledTime: new cronDate(due),
                                 wokeAt: new cronDate(now),
+                                skipped: 1,
                             });
-                            due = opFollowing(token, now);
-                            if (cronIsNaN(due)) break;
+                            if (following === now) {
+                                due = following;
+                            } else {
+                                const nextDue = opFollowing(token, now);
+                                if (cronIsNaN(nextDue)) {
+                                    stopReason = "completed";
+                                    break;
+                                }
+                                due = nextDue;
+                            }
                             continue;
                         }
 
                         inFlight = true;
                         try {
                             const result = callback();
-                            let then;
-                            if (
-                                result !== null &&
-                                (typeof result === "object" || typeof result === "function")
-                            ) {
-                                then = result.then;
-                            }
-                            if (typeof then === "function") {
-                                cronResolve(result).then(
-                                    () => {
-                                        inFlight = false;
-                                    },
-                                    (error) => {
-                                        inFlight = false;
-                                        reportError(error, false);
-                                    },
-                                );
-                            } else {
-                                inFlight = false;
-                            }
+                            assimilate(
+                                result,
+                                function () {
+                                    inFlight = false;
+                                },
+                                function (error) {
+                                    inFlight = false;
+                                    reportError(error, false);
+                                },
+                                0,
+                            );
                         } catch (error) {
                             inFlight = false;
                             reportError(error, false);
                         }
 
-                        due = opFollowing(token, due);
-                        if (cronIsNaN(due)) break;
+                        const nextDue = opFollowing(token, due);
+                        if (cronIsNaN(nextDue)) {
+                            stopReason = "completed";
+                            break;
+                        }
+                        due = nextDue;
                     }
                 } catch (error) {
                     reportError(error, true);
@@ -2690,13 +2966,24 @@
                     dispose();
                 }
             })();
-
             return job;
+            } catch (error) {
+                releaseToken();
+                throw error;
+            }
+        }
+
+        function activeJobs() {
+            if (arguments.length !== 0) {
+                throw new cronTypeError("activeJobs takes no arguments");
+            }
+            return opActive();
         }
 
         return cronFreeze({
             cron: cronJob,
             next,
+            activeJobs,
             CronError,
         });
     })();
@@ -3291,6 +3578,7 @@
     const corePrint = vaelCore.print;
     const coreSetUnhandledRejectionHandler = vaelCore.setUnhandledPromiseRejectionHandler;
     const coreEventLoopHasMoreWork = vaelCore.eventLoopHasMoreWork;
+    const coreActiveWorkIds = vaelOps.op_vael_test_active_work_ids;
     const opVaelLoadFactory = vaelOps.op_vael_load_factory;
 
     const vaelObjectFacade = freeze({
@@ -3452,6 +3740,13 @@
     const primStringSlice = primUncurry(String.prototype.slice);
     const primStringIndexOf = primUncurry(String.prototype.indexOf);
     const primStringToLowerCase = lowerCase;
+    const primArrayJoin = primUncurry(Array.prototype.join);
+    const primObjectToString = primUncurry(Object.prototype.toString);
+    const primStringToWellFormed =
+        typeof String.prototype.toWellFormed === "function"
+            ? primUncurry(String.prototype.toWellFormed)
+            : undefined;
+    const primFunctionHasInstance = Function.prototype[NativeSymbolCtor.hasInstance];
     const primDateCtor = Date;
     const primDateParse = Date.parse;
     const primDateNow = Date.now;
@@ -3493,7 +3788,7 @@
         arrayFilter: primUncurry(Array.prototype.filter),
         arrayMap: primUncurry(Array.prototype.map),
         arraySort: primUncurry(Array.prototype.sort),
-        arrayJoin: primUncurry(Array.prototype.join),
+        arrayJoin: primArrayJoin,
         arrayIncludes: primUncurry(Array.prototype.includes),
         arrayIndexOf: primUncurry(Array.prototype.indexOf),
         arrayFrom: Array.from,
@@ -3564,7 +3859,6 @@
     const primStringIncludes = primUncurry(String.prototype.includes);
     const primStringSplit = primUncurry(String.prototype.split);
     const primStringLastIndexOf = primUncurry(String.prototype.lastIndexOf);
-    const primArrayJoin = primUncurry(Array.prototype.join);
     const primArraySlice = primUncurry(Array.prototype.slice);
     const primArrayPop = primUncurry(Array.prototype.pop);
     const primArraySort = primUncurry(Array.prototype.sort);
@@ -3783,11 +4077,36 @@
         typedArrayBufferOf: typedArrayBuffer,
         typedArrayTagOf: typedArrayToStringTag,
     });
+    const testIntrinsics = freeze({
+        __proto__: null,
+        Error: makeError,
+        TypeError: makeTypeError,
+        RangeError: makeRangeError,
+        String,
+        Promise: makePromise,
+        promiseResolve: primPromiseResolve,
+        Symbol: vaelSymbolFacade,
+        symbolFor: vaelSymbolFacade.for,
+        isInteger: primNumberIsInteger,
+        arrayIsArray: primArrayIsArray,
+        defineProperty,
+        freeze,
+        objectKeys: vaelObjectFacade.keys,
+        reflectApply: primReflectApply,
+        stringSlice: primStringSlice,
+        stringIndexOf: primStringIndexOf,
+        stringCharCodeAt: primStringCharCodeAt,
+        arrayJoin: primArrayJoin,
+        objectToString: primObjectToString,
+        functionHasInstance: primFunctionHasInstance,
+        stringToWellFormed: primStringToWellFormed,
+    });
     const vaelEnv = freeze({
         __proto__: null,
         intrinsics: vaelIntrinsics,
         fetchInstrumentation: vaelFetchInstrumentationSlot,
         primordials: vaelPrimordials,
+        testIntrinsics,
         Deno: bootDeno,
         ops: vaelOps,
         coreIsPromise,
@@ -3797,6 +4116,7 @@
         print: corePrint,
         setUnhandledRejectionHandler: coreSetUnhandledRejectionHandler,
         eventLoopHasMoreWork: coreEventLoopHasMoreWork,
+        activeWorkIds: coreActiveWorkIds,
         defineProperty,
         freeze,
         makeError,
@@ -3843,6 +4163,8 @@
         Number,
         String,
         promiseHooks,
+        markExpandLimitError,
+        isExpandLimitError,
     });
 
     function ensureLazyGroup(group) {

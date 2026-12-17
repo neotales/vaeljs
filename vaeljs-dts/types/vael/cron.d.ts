@@ -1,9 +1,26 @@
 /**
  * UTC five-field cron scheduler and next-occurrence calculator.
  *
- * Available in the `vjs` (`vaeljs`) runtime only; absent in `vjs-lite`.
- * Evaluates standard five-field UTC expressions (`minute hour dom month dow`)
- * with overlap and missed-tick protection.
+ * Available in the `vjs` (`vaeljs`) runtime only; absent in `vjs-lite` and
+ * `wasm32`. Evaluates standard five-field UTC expressions
+ * (`minute hour day-of-month month day-of-week`) with overlap and missed-tick
+ * protection.
+ *
+ * Day-of-month and day-of-week follow the POSIX/Vixie rule. A field is
+ * unrestricted when its resolved value set covers the whole field range: `*`,
+ * a wildcard with step 1, and `1-31` for day-of-month (and `0-7` for
+ * day-of-week) all behave as unrestricted. When both fields are restricted, a
+ * day matches when either matches; when only one is restricted, that field
+ * alone decides.
+ *
+ * Every occurrence is UTC. There is no local-time mode, DST handling, or
+ * time-zone option; `0 9 * * *` is 09:00 UTC. A local 09:00 schedule must be
+ * converted to the current UTC offset by the caller (for example with `Intl`
+ * or `vael:fmt`) and re-created when the offset changes at a DST transition.
+ *
+ * Without an `onEvent` observer, a callback error is written as a diagnostic
+ * line to stderr and the schedule continues; with an observer it is delivered
+ * as a non-fatal `error` event. `onEvent` errors are discarded.
  *
  * @example
  * ```ts
@@ -28,13 +45,14 @@ declare module "vael:cron" {
    */
   export type CronErrorCode =
     | "VAEL_CRON_EXPRESSION"
+    | "VAEL_CRON_EXPRESSION_LENGTH"
     | "VAEL_CRON_LIMIT"
     | "VAEL_CRON_NO_OCCURRENCE"
     | "VAEL_CRON_ARGUMENT";
 
   /**
-   * Error thrown for invalid cron expressions, job limits, missing future
-   * occurrences, or invalid cron arguments.
+   * Error thrown for invalid cron expressions, expression length limits, job
+   * limits, missing future occurrences, or invalid cron arguments.
    *
    * @since 0.0.0-alpha.0
    */
@@ -91,6 +109,8 @@ declare module "vael:cron" {
         readonly scheduledTime: Date;
         /** Actual UTC wake-up time. @since 0.0.0-alpha.0 */
         readonly wokeAt: Date;
+        /** Number of stale occurrences skipped by this wake-up. @since 0.0.0-alpha.0 */
+        readonly skipped: number;
       }
     | {
         /** Callback threw synchronously, returned a rejected Promise, or the scheduler encountered a wait error. @since 0.0.0-alpha.0 */
@@ -99,6 +119,12 @@ declare module "vael:cron" {
         readonly error: unknown;
         /** `true` if a fatal scheduler error terminated the job; `false` for a callback error. @since 0.0.0-alpha.0 */
         readonly fatal: boolean;
+      }
+    | {
+        /** Job ended and released its host resource. @since 0.0.0-alpha.0 */
+        readonly type: "stop";
+        /** Why the job stopped. @since 0.0.0-alpha.0 */
+        readonly reason: "disposed" | "completed";
       };
 
   /**
@@ -108,8 +134,9 @@ declare module "vael:cron" {
    */
   export interface CronOptions {
     /**
-     * Observer invoked with frozen `overlap`, `missed`, or `error` events.
-     * Errors thrown by `onEvent` itself are discarded so the schedule stays alive.
+     * Observer invoked with frozen `overlap`, `missed`, `error`, or `stop`
+     * events. It is read once and errors thrown by it are discarded so the
+     * schedule stays alive.
      *
      * @since 0.0.0-alpha.0
      */
@@ -119,12 +146,23 @@ declare module "vael:cron" {
   /**
    * Frozen handle controlling a scheduled UTC cron job.
    *
-   * Undisposed jobs keep the event loop alive. `[Symbol.dispose]` is also
-   * installed as an alias for `dispose` when `Symbol.dispose` exists in the engine.
+   * Undisposed jobs keep the event loop alive by default; `unref()` releases
+   * the event-loop ref while the job remains active, and `ref()` restores it.
+   * `[Symbol.dispose]` is also installed as an alias for `dispose` when
+   * `Symbol.dispose` exists in the engine.
    *
    * @since 0.0.0-alpha.0
    */
   export interface CronJob {
+    /** Validated cron expression text for this job. @since 0.0.0-alpha.0 */
+    readonly expression: string;
+
+    /** Whether `dispose()` has ended this job. @since 0.0.0-alpha.0 */
+    readonly disposed: boolean;
+
+    /** Whether this job is still active (`!disposed`). @since 0.0.0-alpha.0 */
+    readonly active: boolean;
+
     /**
      * Cancel any pending timer wait and release the host job resource.
      * Idempotent; does not interrupt a callback that is already running.
@@ -141,6 +179,70 @@ declare module "vael:cron" {
      * @since 0.0.0-alpha.0
      */
     dispose(): void;
+
+    /**
+     * Return the next occurrence strictly after `after` (default: now) for this
+     * job's already-parsed expression, or `null` when none exists.
+     *
+     * @param after Optional reference `Date` or epoch milliseconds.
+     * @returns Next matching UTC `Date`, or `null`.
+     * @throws {TypeError} when `after` has an invalid type.
+     * @throws {RangeError} when `after` is an invalid `Date` or non-finite/out-of-range number.
+     * @example
+     * ```ts
+     * import { cron } from "vael:cron";
+     *
+     * const job = cron("0 * * * *", () => {});
+     * console.log(job.next(new Date("2026-01-01T00:00:00Z"))?.toISOString());
+     * job.dispose();
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    next(after?: Date | number): Date | null;
+
+    /**
+     * Stop keeping the event loop alive for this job's pending wait.
+     *
+     * @returns This job for chaining.
+     * @example
+     * ```ts
+     * import { cron } from "vael:cron";
+     *
+     * const job = cron("0 * * * *", () => {}).unref();
+     * job.dispose();
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    unref(): CronJob;
+
+    /**
+     * Restore the event-loop ref for this job's pending wait.
+     *
+     * @returns This job for chaining.
+     * @example
+     * ```ts
+     * import { cron } from "vael:cron";
+     *
+     * const job = cron("0 * * * *", () => {}).unref().ref();
+     * job.dispose();
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    ref(): CronJob;
+
+    /**
+     * Alias for `dispose` when the engine provides `Symbol.dispose`.
+     *
+     * @example
+     * ```ts
+     * import { cron } from "vael:cron";
+     *
+     * const job = cron("0 * * * *", () => {});
+     * job[Symbol.dispose]();
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    [Symbol.dispose](): void;
   }
 
   /**
@@ -155,7 +257,8 @@ declare module "vael:cron" {
    * @param options Optional `{ onEvent }` observer.
    * @returns Frozen `CronJob` handle whose `dispose()` stops future ticks.
    * @throws {TypeError} on invalid arguments or unknown options.
-   * @throws {CronError} with `code` `"VAEL_CRON_EXPRESSION"`, `"VAEL_CRON_LIMIT"`,
+   * @throws {CronError} with `code` `"VAEL_CRON_EXPRESSION"`,
+   * `"VAEL_CRON_EXPRESSION_LENGTH"`, `"VAEL_CRON_LIMIT"`,
    * `"VAEL_CRON_NO_OCCURRENCE"`, or `"VAEL_CRON_ARGUMENT"`.
    * @example
    * ```ts
@@ -184,8 +287,9 @@ declare module "vael:cron" {
    * @param after Reference `Date` or epoch milliseconds (defaults to current host UTC time).
    * @returns Next matching UTC `Date`, or `null` when no occurrence exists in range.
    * @throws {TypeError} when `expression` or `after` has an invalid type.
-   * @throws {RangeError} when `after` is an invalid `Date` or non-finite number.
-   * @throws {CronError} with `code` `"VAEL_CRON_EXPRESSION"` or `"VAEL_CRON_ARGUMENT"`.
+   * @throws {RangeError} when `after` is an invalid `Date`, non-finite, or outside the JavaScript `Date` range (`±8.64e15` ms).
+   * @throws {CronError} with `code` `"VAEL_CRON_EXPRESSION"`,
+   * `"VAEL_CRON_EXPRESSION_LENGTH"`, or `"VAEL_CRON_ARGUMENT"`.
    * @example
    * ```ts
    * import { next } from "vael:cron";
@@ -196,4 +300,20 @@ declare module "vael:cron" {
    * @since 0.0.0-alpha.0
    */
   export function next(expression: string, after?: Date | number): Date | null;
+
+  /**
+   * Number of live cron jobs in this runtime (out of the 1024-job cap).
+   *
+   * @returns Count of active jobs.
+   * @example
+   * ```ts
+   * import { activeJobs, cron } from "vael:cron";
+   *
+   * const job = cron("0 * * * *", () => {});
+   * console.log(activeJobs()); // 1
+   * job.dispose();
+   * ```
+   * @since 0.0.0-alpha.0
+   */
+  export function activeJobs(): number;
 }

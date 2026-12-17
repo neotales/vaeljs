@@ -170,6 +170,11 @@ test("vael:console resists hostile prototypes, null-proto circular/typed values,
             fn(nullProtoTyped);
             fn(mutatedDataView);
             fn(throwingProxy);
+            fn(Object.setPrototypeOf({}, new Proxy({}, {
+                getPrototypeOf() {
+                    throw new Error("trap");
+                },
+            })));
             fn("a\uD800b");
             fn(new Uint8Array([1, 2]), circularNull, "a\uD800b");
         }

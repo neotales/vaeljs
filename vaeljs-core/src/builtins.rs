@@ -73,8 +73,10 @@
 //! string per code point.
 //! `stdio` is plain
 //! ECMAScript plus host ops registered by [`crate::stdio`]: bounded in-memory
-//! byte streams and writes to the current process's standard output and standard
-//! error. It adds no filesystem, process, environment, or stdin capability. The
+//! byte streams, writes to the runtime's standard output and standard error,
+//! and reads only from a reader explicitly supplied with
+//! `RuntimeOptions::with_stdin`. It adds no filesystem, arbitrary descriptor,
+//! or environment access. The
 //! `console` module is the realm's installed console object, not a separate
 //! console or an isolation boundary. `fs` installs the shared facade with
 //! private V8 dispatch/resource hooks and engine-neutral native operations in
@@ -389,7 +391,7 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
     "use strict";
     const {{
         Deno, ops, coreIsPromise, coreCreateTimer, coreCancelTimer, observePromise,
-        print, setUnhandledRejectionHandler, eventLoopHasMoreWork,
+        print, setUnhandledRejectionHandler, eventLoopHasMoreWork, activeWorkIds,
         defineProperty, freeze, makeError, makeRangeError, makeTypeError,
         makeUint8Array, typedArrayIndexOf, typedArraySet, typedArrayByteLength,
         typedArrayToStringTag, uint8Slice, stringToLowerCase,
@@ -399,8 +401,10 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         promiseThen, unwrapUnit, engine, getBuiltIn, getVaelChars, fetchInstrumentation,
         primordials,
         promiseHooks,
+        testIntrinsics,
         WeakMap, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
         Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry, Number, String,
+        markExpandLimitError, isExpandLimitError,
     }} = v;
     const makeBag = (src) => {{
         const out = Object.create(null);
@@ -438,7 +442,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
             vaeljs_builtins::path::FACTORY_SOURCE
         ))),
         "test" => Some(cached_lazy_vael!(format!(
-            "const h = (\n{}\n)(makeBag({{ __proto__: null, isNativePromise: coreIsPromise, observePromise, print, createTimer: coreCreateTimer, cancelTimer: coreCancelTimer, setUnhandledRejectionHandler, eventLoopHasMoreWork, flushUnhandledRejections: undefined }}));\nreturn makeBag({{ __proto__: null, modules: makeBag({{ __proto__: null, \"vael:test\": h.module }}), ensureHandler: h.ensureHandler }});",
+            "const h = (\n{}\n)(makeBag({{ __proto__: null, isNativePromise: coreIsPromise, observePromise, print, createTimer: coreCreateTimer, cancelTimer: coreCancelTimer, setUnhandledRejectionHandler, eventLoopHasMoreWork, activeWorkIds, flushUnhandledRejections: undefined }}), testIntrinsics);\nreturn makeBag({{ __proto__: null, modules: makeBag({{ __proto__: null, \"vael:test\": h.module }}), ensureHandler: h.ensureHandler }});",
             vaeljs_builtins::test::FACTORY_SOURCE
         ))),
         "fs_acl" => Some(cached_lazy_vael!(format!(
@@ -476,7 +480,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-env")]
         "env" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:env\": (\n{ENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:env\": (\n{ENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, markExpandLimitError }})) }});"
         ))),
         #[cfg(feature = "vael-config")]
         "config" => Some(cached_lazy_vael!({
@@ -498,7 +502,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         })),
         #[cfg(feature = "vael-dotenv")]
         "dotenv" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:dotenv\": (\n{DOTENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, env: {} }})) }});",
+            "return makeBag({{ __proto__: null, \"vael:dotenv\": (\n{DOTENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, env: {}, isExpandLimitError }})) }});",
             if cfg!(feature = "vael-env") {
                 "getBuiltIn(\"vael:env\") ?? null"
             } else {
@@ -524,7 +528,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-http")]
         "http" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:http\": (\n{HTTP_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:http\": (\n{HTTP_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, console: getBuiltIn(\"vael:console\") }})) }});"
         ))),
         #[cfg(feature = "vael-template")]
         "template" => Some(cached_lazy_vael!(format!(
@@ -724,6 +728,229 @@ pub fn op_vael_telemetry_emit_tracing(
     }
 }
 
+/// Bootstrap-captured `RegExp.prototype` flag getters. They read internal slots
+/// when called with a regexp receiver and are never the `flags` getter, which
+/// re-reads public properties.
+struct ConsoleRegexpInspect {
+    getters: Vec<(u8, v8::Global<v8::Function>)>,
+}
+
+fn capture_regexp_flag_getters(
+    scope: &mut v8::PinScope<'_, '_>,
+) -> Option<Vec<(u8, v8::Global<v8::Function>)>> {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let regexp_key = v8::String::new(scope, "RegExp")?;
+    let ctor = global.get(scope, regexp_key.into())?.to_object(scope)?;
+    let proto_key = v8::String::new(scope, "prototype")?;
+    let proto = ctor.get(scope, proto_key.into())?.to_object(scope)?;
+    let get_key = v8::String::new(scope, "get")?;
+    let names: &[(&str, u8)] = &[
+        ("hasIndices", b'd'),
+        ("global", b'g'),
+        ("ignoreCase", b'i'),
+        ("multiline", b'm'),
+        ("dotAll", b's'),
+        ("unicode", b'u'),
+        ("unicodeSets", b'v'),
+        ("sticky", b'y'),
+    ];
+    let mut getters = Vec::with_capacity(names.len());
+    for (name, letter) in names {
+        let key = v8::String::new(scope, name)?;
+        let Some(descriptor) = proto.get_own_property_descriptor(scope, key.into()) else {
+            continue;
+        };
+        let Some(descriptor) = descriptor.to_object(scope) else {
+            continue;
+        };
+        let Some(getter_value) = descriptor.get(scope, get_key.into()) else {
+            continue;
+        };
+        let Ok(getter) = v8::Local::<v8::Function>::try_from(getter_value) else {
+            continue;
+        };
+        getters.push((*letter, v8::Global::new(scope, getter)));
+    }
+    Some(getters)
+}
+
+/// Reports whether `value` is a Proxy without invoking any trap.
+#[op2(fast)]
+fn op_vael_console_is_proxy(value: v8::Local<v8::Value>) -> bool {
+    value.is_proxy()
+}
+
+/// Native Error brand check. `Value::is_native_error` reads V8's error bit and
+/// does not walk the prototype chain, so a Proxy installed as
+/// `[[Prototype]]` cannot run `getPrototypeOf`.
+#[op2(fast)]
+fn op_vael_console_is_error(value: v8::Local<v8::Value>) -> bool {
+    !value.is_proxy() && value.is_native_error()
+}
+
+/// Returns `[source, flags]` from a regexp's internal slots, or `null`.
+///
+/// Proxies and non-regexps return `null`. Source comes from V8's `GetSource`.
+/// Flags are read by calling bootstrap-captured per-flag internal-slot getters,
+/// never `RegExp.prototype.flags` or a property lookup on the receiver.
+#[op2]
+fn op_vael_console_regexp_parts<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    value: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    if value.is_proxy() {
+        return v8::null(scope).into();
+    }
+    let Ok(regexp) = v8::Local::<v8::RegExp>::try_from(value) else {
+        return v8::null(scope).into();
+    };
+    if !state.has::<ConsoleRegexpInspect>() {
+        let getters = capture_regexp_flag_getters(scope).unwrap_or_default();
+        state.put(ConsoleRegexpInspect { getters });
+    }
+    let getters: Vec<(u8, v8::Global<v8::Function>)> =
+        state.borrow::<ConsoleRegexpInspect>().getters.clone();
+    let source = regexp.get_source(scope);
+    let mut flags = String::new();
+    let receiver = value;
+    for (letter, getter) in getters {
+        let function = v8::Local::new(scope, &getter);
+        let Some(result) = function.call(scope, receiver, &[]) else {
+            continue;
+        };
+        if result.is_true() {
+            flags.push(letter as char);
+        }
+    }
+    let flags_value = v8::String::new(scope, &flags).unwrap_or_else(|| v8::String::empty(scope));
+    let parts = v8::Array::new(scope, 2);
+    let _ = parts.set_index(scope, 0, source.into());
+    let _ = parts.set_index(scope, 1, flags_value.into());
+    parts.into()
+}
+
+/// Own enumerable string keys, capped, with no prototype walk and no proxy traps.
+///
+/// Returns `null` for proxies and non-objects. Otherwise `[keys, truncated]`.
+/// Arrays and typed arrays return an empty key list: the formatter indexes
+/// `0..min(length, MAX_ITEMS)` directly and must not materialize index names.
+/// Plain objects include numeric own keys (`IndexFilter::IncludeIndices`) so
+/// `{ 0: "value", a: 1 }` matches QuickJS enumeration.
+///
+/// Checked against `deno_core` 0.414 / `v8` 150: `v8::Object::get_property_names`
+/// and `get_own_property_names` take `GetPropertyNamesArgs` (mode, filter, index
+/// filter, key conversion) and have no max-count. `v8::Object` exposes no
+/// `GetOwnPropertyCount` and no bounded `KeyCollection`. The public bindings
+/// therefore allocate the full own-name array; this op copies at most
+/// `max_keys` entries into the returned array and drops the engine array.
+#[op2]
+fn op_vael_console_own_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    #[smi] max_keys: i32,
+) -> v8::Local<'s, v8::Value> {
+    if value.is_proxy() || !value.is_object() {
+        return v8::null(scope).into();
+    }
+    let empty = |scope: &mut v8::PinScope<'s, '_>| {
+        let keys = v8::Array::new_with_elements(scope, &[]);
+        let truncated = v8::Boolean::new(scope, false).into();
+        v8::Array::new_with_elements(scope, &[keys.into(), truncated]).into()
+    };
+    if value.is_array() || value.is_typed_array() || value.is_array_buffer_view() {
+        return empty(scope);
+    }
+    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
+        return v8::null(scope).into();
+    };
+    let args = v8::GetPropertyNamesArgsBuilder::new()
+        .mode(v8::KeyCollectionMode::OwnOnly)
+        .property_filter(v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS)
+        .index_filter(v8::IndexFilter::IncludeIndices)
+        .key_conversion(v8::KeyConversionMode::ConvertToString)
+        .build();
+    let names = {
+        v8::tc_scope!(let tc, scope);
+        object.get_property_names(tc, args).or_else(|| {
+            object.get_own_property_names(
+                tc,
+                v8::GetPropertyNamesArgs {
+                    property_filter: v8::PropertyFilter::ONLY_ENUMERABLE
+                        | v8::PropertyFilter::SKIP_SYMBOLS,
+                    key_conversion: v8::KeyConversionMode::ConvertToString,
+                    ..Default::default()
+                },
+            )
+        })
+    };
+    let Some(names) = names else {
+        return empty(scope);
+    };
+    let len = names.length();
+    let cap = u32::try_from(max_keys).unwrap_or(0).min(10_000);
+    let take = len.min(cap);
+    let truncated = len > cap;
+    let mut elements = Vec::with_capacity(take as usize);
+    for index in 0..take {
+        elements.push(
+            names
+                .get_index(scope, index)
+                .unwrap_or_else(|| v8::undefined(scope).into()),
+        );
+    }
+    let keys = v8::Array::new_with_elements(scope, &elements);
+    let truncated_value = v8::Boolean::new(scope, truncated).into();
+    v8::Array::new_with_elements(scope, &[keys.into(), truncated_value]).into()
+}
+
+/// Captured at runtime construction so test leak detection can count ref'd
+/// timers and in-flight ops without borrowing `OpState` re-entrantly.
+pub(crate) struct VaelActivityFactory(pub deno_core::stats::RuntimeActivityStatsFactory);
+
+/// Identities of active timers, intervals, and in-flight async ops.
+///
+/// Each entry is `t:<id>`, `i:<id>`, or `o:<id>`. A strict test compares the
+/// set of identities, so clearing timer A and starting timer B is a leak even
+/// when the net count stays the same. `deno_core::stats::RuntimeActivity`
+/// already carries those unique ids; this op only formats them.
+#[op2]
+fn op_vael_test_active_work_ids<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: std::rc::Rc<std::cell::RefCell<OpState>>,
+) -> v8::Local<'s, v8::Array> {
+    let factory = {
+        let borrowed = state.borrow();
+        let Some(slot) = borrowed.try_borrow::<VaelActivityFactory>() else {
+            return v8::Array::new(scope, 0);
+        };
+        slot.0.clone()
+    };
+    let filter = deno_core::stats::RuntimeActivityStatsFilter::default()
+        .with_timers()
+        .with_ops();
+    let stats = factory.capture(&filter);
+    let mut ids = Vec::new();
+    for activity in stats.dump().active {
+        match activity {
+            deno_core::stats::RuntimeActivity::Timer(id, _) => ids.push(format!("t:{id}")),
+            deno_core::stats::RuntimeActivity::Interval(id, _) => ids.push(format!("i:{id}")),
+            deno_core::stats::RuntimeActivity::AsyncOp(id, _, _) => ids.push(format!("o:{id}")),
+            deno_core::stats::RuntimeActivity::Resource(_, _, _) => {}
+        }
+    }
+    let mut elements = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let value = match v8::String::new(scope, id) {
+            Some(text) => text.into(),
+            None => v8::undefined(scope).into(),
+        };
+        elements.push(value);
+    }
+    v8::Array::new_with_elements(scope, &elements)
+}
+
 deno_core::extension!(
     vaeljs_builtins_lazy,
     ops = [
@@ -732,7 +959,12 @@ deno_core::extension!(
         op_vael_telemetry_otel_allowed,
         op_vael_telemetry_has_host_sink,
         op_vael_telemetry_host_sink,
-        op_vael_telemetry_emit_tracing
+        op_vael_telemetry_emit_tracing,
+        op_vael_console_is_proxy,
+        op_vael_console_is_error,
+        op_vael_console_regexp_parts,
+        op_vael_console_own_keys,
+        op_vael_test_active_work_ids
     ],
     docs = "Private on-demand static script loader for built-in vael:* modules."
 );

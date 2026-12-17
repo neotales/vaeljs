@@ -37,6 +37,15 @@ pub(super) struct VaelState {
     pub(super) json_stringify: Persistent<Function<'static>>,
     /// Bootstrap-captured frozen null-prototype intrinsics bag.
     pub(super) boot_intrinsics: Persistent<Object<'static>>,
+    /// Private expand-limit brand shared only with `vael:env` and `vael:dotenv`.
+    expand_limit_brand: Persistent<Object<'static>>,
+    /// Bootstrap-captured `TypedArray.prototype.buffer` getter. Call-time stdio
+    /// checks use this intrinsic instead of walking a mutable prototype chain.
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    pub(super) typed_array_buffer_get: Option<Persistent<Function<'static>>>,
+    /// Bootstrap-captured `RegExp.prototype` getters. Held in userdata so user
+    /// code cannot replace them and they are dropped before the runtime.
+    regexp_inspect: Option<Rc<RegExpInspect>>,
     /// Bootstrap-captured `Symbol.dispose` (or `Symbol.for("Symbol.dispose")`).
     #[cfg(any(
         feature = "vael-html",
@@ -637,8 +646,15 @@ pub(super) fn install<'js>(
             Persistent::save(ctx, stringify_fn),
         )
     };
-    let boot_intrinsics: Persistent<Object<'static>> = {
-        let bag: Object<'js> = ctx.eval(
+    ctx.globals()
+        .set("__vaelConsoleIsProxy", console_is_proxy_fn(ctx)?)?;
+    ctx.globals()
+        .set("__vaelConsoleRegExpParts", console_regexp_parts_fn(ctx)?)?;
+    let (boot_intrinsics, expand_limit_brand): (
+        Persistent<Object<'static>>,
+        Persistent<Object<'static>>,
+    ) = {
+        let boot_pack: Object<'js> = ctx.eval(
             r#"(() => {
                 "use strict";
                 const c = Function.prototype.call;
@@ -674,15 +690,37 @@ pub(super) fn install<'js>(
                 const regexpStickyGet = regexpGetter("sticky");
                 const errorIsError =
                     typeof Error.isError === "function" ? Error.isError.bind(Error) : null;
-                return Object.freeze({
+                const weakSetAdd = bind(WeakSet.prototype.add);
+                const weakSetHas = bind(WeakSet.prototype.has);
+                const expandLimitErrors = new WeakSet();
+                function markExpandLimitError(err) {
+                    weakSetAdd(expandLimitErrors, err);
+                    return err;
+                }
+                function isExpandLimitError(err) {
+                    if (err === null || (typeof err !== "object" && typeof err !== "function")) return false;
+                    return weakSetHas(expandLimitErrors, err) === true;
+                }
+                const bag = Object.freeze({
                     __proto__: null,
                     objectCreate: Object.create,
                     objectDefineProperty: Object.defineProperty,
+                    defineProperty: Object.defineProperty,
                     objectFreeze: Object.freeze,
+                    freeze: Object.freeze,
                     objectKeys: Object.keys,
                     objectGetOwnPropertyDescriptor: Object.getOwnPropertyDescriptor,
                     arrayIsArray: Array.isArray,
                     hasOwn: bind(Object.prototype.hasOwnProperty),
+                    objectToString: bind(Object.prototype.toString),
+                    functionHasInstance: Function.prototype[Symbol.hasInstance],
+                    stringToWellFormed:
+                        typeof String.prototype.toWellFormed === "function"
+                            ? bind(String.prototype.toWellFormed)
+                            : undefined,
+                    isInteger: Number.isInteger,
+                    Symbol: Symbol,
+                    symbolFor: bind(Symbol.for, Symbol),
                     jsonParse: JSON.parse,
                     jsonStringify: JSON.stringify,
                     makeWeakMap: WeakMap,
@@ -702,6 +740,7 @@ pub(super) fn install<'js>(
                     taTag: bind(Object.getOwnPropertyDescriptor(tp, Symbol.toStringTag).get),
                     strLower: bind(String.prototype.toLowerCase),
                     strUpper: bind(String.prototype.toUpperCase),
+                    stringToUpperCase: bind(String.prototype.toUpperCase),
                     objectGetOwnPropertyNames: Object.getOwnPropertyNames,
                     objectGetOwnPropertySymbols: Object.getOwnPropertySymbols,
                     objectGetPrototypeOf: Object.getPrototypeOf,
@@ -862,7 +901,6 @@ pub(super) fn install<'js>(
                     regexpStickyGet,
                     errorIsError,
                     symbolDescriptionGet,
-                    Symbol: Symbol,
                     makeWeakSet: WeakSet,
                     mapSizeGet,
                     setSizeGet,
@@ -876,11 +914,40 @@ pub(super) fn install<'js>(
                     typedArrayLengthGet: bind(Object.getOwnPropertyDescriptor(tp, "length").get),
                     typedArrayTagGet: bind(Object.getOwnPropertyDescriptor(tp, Symbol.toStringTag).get),
                     arrayPop: bind(Array.prototype.pop),
+                    isProxy: globalThis.__vaelConsoleIsProxy,
+                    getRegExpParts: globalThis.__vaelConsoleRegExpParts,
+                    arrayPrototype: Array.prototype,
+                });
+                return Object.freeze({
+                    __proto__: null,
+                    bag,
+                    markExpandLimitError,
+                    isExpandLimitError,
                 });
             })()"#,
         )?;
-        Persistent::save(ctx, bag)
+        let bag: Object<'js> = boot_pack.get("bag")?;
+        let expand_limit_brand = crate::native::new_null_proto_object(ctx)?;
+        let mark_expand_limit: Function<'js> = boot_pack.get("markExpandLimitError")?;
+        let is_expand_limit: Function<'js> = boot_pack.get("isExpandLimitError")?;
+        crate::native::define_own_prop(
+            ctx,
+            &expand_limit_brand,
+            "markExpandLimitError",
+            mark_expand_limit,
+        )?;
+        crate::native::define_own_prop(
+            ctx,
+            &expand_limit_brand,
+            "isExpandLimitError",
+            is_expand_limit,
+        )?;
+        let boot_intrinsics = Persistent::save(ctx, bag);
+        let expand_limit_brand = Persistent::save(ctx, expand_limit_brand);
+        (boot_intrinsics, expand_limit_brand)
     };
+    let _ = ctx.globals().remove("__vaelConsoleIsProxy");
+    let _ = ctx.globals().remove("__vaelConsoleRegExpParts");
     #[cfg(any(
         feature = "vael-html",
         feature = "vael-ssh",
@@ -1021,6 +1088,10 @@ pub(super) fn install<'js>(
         json_parse,
         json_stringify,
         boot_intrinsics,
+        expand_limit_brand,
+        #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+        typed_array_buffer_get: capture_typed_array_buffer_getter(ctx).ok(),
+        regexp_inspect: capture_regexp_inspect(ctx).ok(),
         #[cfg(any(
             feature = "vael-html",
             feature = "vael-ssh",
@@ -2652,6 +2723,12 @@ fn build_test<'js>(
         "eventLoopHasMoreWork",
         Function::new(ctx.clone(), test_is_job_pending)?,
     )?;
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "activeWorkIds",
+        Function::new(ctx.clone(), test_active_work_ids)?,
+    )?;
     let flush_rejections = Rc::clone(rejections);
     crate::native::define_own_prop(
         ctx,
@@ -2728,7 +2805,8 @@ fn build_test<'js>(
         )?;
     }
     crate::native::freeze_native(ctx, &host)?;
-    let harness: Object<'js> = factory.call((host,))?;
+    let intrinsics = captured_boot_intrinsics(ctx)?;
+    let harness: Object<'js> = factory.call((host, intrinsics))?;
     let module: Object<'js> = harness.get("module")?;
     let ensure_handler: Function<'js> = harness.get("ensureHandler")?;
     Ok((module, ensure_handler))
@@ -2744,6 +2822,25 @@ fn test_set_rejection_handler<'js>(ctx: Ctx<'js>, handler: Opt<Value<'js>>) -> R
     };
     *state.rejection_handler.borrow_mut() = Some(Persistent::save(&ctx, handler));
     Ok(())
+}
+
+#[cfg(feature = "vael-test")]
+fn test_active_work_ids(ctx: Ctx<'_>) -> Result<Array<'_>> {
+    let array = Array::new(ctx.clone())?;
+    let mut index = 0u32;
+    if crate::runtime::is_job_pending(&ctx) {
+        crate::native::define_own_index(&ctx, array.as_object(), index, "job")?;
+        index += 1;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(state) = ctx.userdata::<VaelState>() {
+        for id in state.reactor.borrow().active_refed_work_ids() {
+            crate::native::define_own_index(&ctx, array.as_object(), index, id.as_str())?;
+            index += 1;
+        }
+    }
+    let _ = index;
+    Ok(array)
 }
 
 #[cfg(feature = "vael-test")]
@@ -4610,6 +4707,251 @@ pub(super) fn captured_json_stringify<'js>(ctx: &Ctx<'js>) -> Result<Function<'j
     json_obj.get("stringify")
 }
 
+struct RegExpInspect {
+    source: Persistent<Function<'static>>,
+    flags: Vec<(u8, Persistent<Function<'static>>)>,
+}
+
+/// Captures `RegExp.prototype` internal-slot getters once. The persistents live
+/// in Rust, not on `globalThis`, so user code cannot delete or replace them.
+#[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+fn capture_typed_array_buffer_getter<'js>(ctx: &Ctx<'js>) -> Result<Persistent<Function<'static>>> {
+    let object_ctor: Object<'js> = ctx.globals().get("Object")?;
+    let get_desc: Function<'js> = object_ctor.get("getOwnPropertyDescriptor")?;
+    let get_proto: Function<'js> = object_ctor.get("getPrototypeOf")?;
+    let uint8: Object<'js> = ctx.globals().get("Uint8Array")?;
+    let uint8_proto: Object<'js> = uint8.get("prototype")?;
+    let typed_proto: Object<'js> = get_proto.call((uint8_proto,))?;
+    let desc: Object<'js> = get_desc.call((typed_proto, "buffer"))?;
+    let getter: Function<'js> = desc.get("get")?;
+    Ok(Persistent::save(ctx, getter))
+}
+
+fn capture_regexp_inspect<'js>(ctx: &Ctx<'js>) -> Result<Rc<RegExpInspect>> {
+    let object_ctor: Object<'js> = ctx.globals().get("Object")?;
+    let get_desc: Function<'js> = object_ctor.get("getOwnPropertyDescriptor")?;
+    let regexp: Object<'js> = ctx.globals().get("RegExp")?;
+    let proto: Object<'js> = regexp.get("prototype")?;
+    let source_desc: Object<'js> = get_desc.call((proto.clone(), "source"))?;
+    let source: Function<'js> = source_desc.get("get")?;
+    let names: &[(&str, u8)] = &[
+        ("hasIndices", b'd'),
+        ("global", b'g'),
+        ("ignoreCase", b'i'),
+        ("multiline", b'm'),
+        ("dotAll", b's'),
+        ("unicode", b'u'),
+        ("unicodeSets", b'v'),
+        ("sticky", b'y'),
+    ];
+    let mut flags = Vec::with_capacity(names.len());
+    for (name, letter) in names {
+        let desc: Object<'js> = get_desc.call((proto.clone(), *name))?;
+        let getter: Function<'js> = desc.get("get")?;
+        flags.push((*letter, Persistent::save(ctx, getter)));
+    }
+    Ok(Rc::new(RegExpInspect {
+        source: Persistent::save(ctx, source),
+        flags,
+    }))
+}
+
+fn call_getter<'js>(
+    ctx: &Ctx<'js>,
+    getter: &Function<'js>,
+    receiver: &Value<'js>,
+) -> Result<Value<'js>> {
+    let raw = unsafe {
+        rquickjs::qjs::JS_Call(
+            ctx.as_raw().as_ptr(),
+            getter.as_raw(),
+            receiver.as_raw(),
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if unsafe { rquickjs::qjs::JS_IsException(raw) } {
+        let _ = ctx.catch();
+        return Err(rquickjs::Error::Exception);
+    }
+    Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
+}
+
+fn regexp_parts_value<'js>(
+    ctx: &Ctx<'js>,
+    inspect: &RegExpInspect,
+    value: Value<'js>,
+) -> Result<Value<'js>> {
+    if value.is_proxy() || unsafe { !rquickjs::qjs::JS_IsRegExp(value.as_raw()) } {
+        return Ok(Value::new_null(ctx.clone()));
+    }
+    let source_fn = inspect.source.clone().restore(ctx)?;
+    let source =
+        call_getter(ctx, &source_fn, &value).unwrap_or_else(|_| Value::new_undefined(ctx.clone()));
+    let mut flags = String::new();
+    for (letter, getter) in &inspect.flags {
+        let function = getter.clone().restore(ctx)?;
+        if let Ok(result) = call_getter(ctx, &function, &value)
+            && result.as_bool() == Some(true)
+        {
+            flags.push(char::from(*letter));
+        }
+    }
+    let array = Array::new(ctx.clone())?;
+    array.set(0, source)?;
+    array.set(1, flags)?;
+    Ok(array.into_value())
+}
+
+/// Trap-free proxy check for console and dotenv record validation.
+pub(super) fn console_is_proxy_fn<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    Function::new(ctx.clone(), |value: Value<'_>| value.is_proxy())
+}
+
+/// Native Error brand check. `Value::is_error` is `JS_IsError`, a class-id
+/// test that does not walk `[[Prototype]]` or run a Proxy trap.
+#[cfg(feature = "vael-console")]
+pub(super) fn console_is_error_fn<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    Function::new(ctx.clone(), |value: Value<'_>| {
+        !value.is_proxy() && value.is_error()
+    })
+}
+
+/// Internal-slot regexp reader. Does not look up `.source` or `.flags` on the receiver.
+pub(super) fn console_regexp_parts_fn<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, value: Value<'js>| -> Result<Value<'js>> {
+            let inspect = ctx
+                .userdata::<VaelState>()
+                .and_then(|state| state.regexp_inspect.clone());
+            let Some(inspect) = inspect else {
+                return Ok(Value::new_null(ctx));
+            };
+            regexp_parts_value(&ctx, &inspect, value)
+        },
+    )
+}
+
+#[cfg(feature = "vael-console")]
+struct PropertyEnumGuard {
+    raw: *mut rquickjs::qjs::JSContext,
+    tab: *mut rquickjs::qjs::JSPropertyEnum,
+    len: u32,
+}
+
+#[cfg(feature = "vael-console")]
+impl Drop for PropertyEnumGuard {
+    fn drop(&mut self) {
+        if !self.tab.is_null() {
+            // SAFETY: `tab` and `len` were returned by `JS_GetOwnPropertyNames`
+            // on this context and have not been freed yet.
+            unsafe { rquickjs::qjs::JS_FreePropertyEnum(self.raw, self.tab, self.len) };
+        }
+    }
+}
+
+/// Own enumerable string keys, capped. Proxies return null without traps.
+///
+/// Checked against `rquickjs-sys` 0.14 `qjs`: `JS_GetOwnPropertyNames` writes a
+/// heap `JSPropertyEnum` table and a `len`, and `JS_GetOwnProperty` reads one
+/// property. There is no `JS_GetOwnPropertyCount`, no max-count argument, and
+/// no per-object shape-size query. `JSMemoryUsage::prop_count` is a
+/// runtime-wide counter from `JS_ComputeMemoryUsage`, not an object property
+/// count. QuickJS therefore allocates the full own-key table. This function
+/// converts at most `max_keys` atoms to strings and frees that C array in
+/// `PropertyEnumGuard::drop` immediately after the copy. Numeric own keys are
+/// included so `{ 0: "value", a: 1 }` matches V8. Arrays and typed arrays
+/// return an empty list so index names are never materialized.
+#[cfg(feature = "vael-console")]
+pub(super) fn console_own_keys_fn<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    let skip_classes = collection_class_ids(ctx)?;
+    Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, value: Value<'js>, max_keys: Opt<i32>| -> Result<Value<'js>> {
+            if value.is_proxy() || !value.is_object() {
+                return Ok(Value::new_null(ctx));
+            }
+            let class_id = unsafe { rquickjs::qjs::JS_GetClassID(value.as_raw()) };
+            if skip_classes.contains(&class_id)
+                || unsafe { rquickjs::qjs::JS_IsArray(value.as_raw()) }
+            {
+                return empty_key_list(&ctx, false);
+            }
+            let raw = ctx.as_raw().as_ptr();
+            let mut tab: *mut rquickjs::qjs::JSPropertyEnum = std::ptr::null_mut();
+            let mut len: u32 = 0;
+            let flags = (rquickjs::qjs::JS_GPN_STRING_MASK | rquickjs::qjs::JS_GPN_ENUM_ONLY)
+                as std::ffi::c_int;
+            let rc = unsafe {
+                rquickjs::qjs::JS_GetOwnPropertyNames(
+                    raw,
+                    &mut tab,
+                    &mut len,
+                    value.as_raw(),
+                    flags,
+                )
+            };
+            let _guard = PropertyEnumGuard { raw, tab, len };
+            if rc < 0 {
+                if ctx.has_exception() {
+                    let _ = ctx.catch();
+                }
+                return Ok(Value::new_null(ctx));
+            }
+            let cap = max_keys.0.unwrap_or(0).clamp(0, 10_000) as u32;
+            let take = len.min(cap);
+            let truncated = len > cap;
+            let keys = Array::new(ctx.clone())?;
+            for index in 0..take {
+                let atom = unsafe { (*tab.add(index as usize)).atom };
+                let key = unsafe {
+                    Value::from_raw(ctx.clone(), rquickjs::qjs::JS_AtomToValue(raw, atom))
+                };
+                crate::native::define_own_index(&ctx, keys.as_object(), index, key)?;
+            }
+            let out = Array::new(ctx.clone())?;
+            crate::native::define_own_index(&ctx, out.as_object(), 0, keys)?;
+            crate::native::define_own_index(&ctx, out.as_object(), 1, truncated)?;
+            Ok(out.into_value())
+        },
+    )
+}
+
+#[cfg(feature = "vael-console")]
+fn empty_key_list<'js>(ctx: &Ctx<'js>, truncated: bool) -> Result<Value<'js>> {
+    let keys = Array::new(ctx.clone())?;
+    let out = Array::new(ctx.clone())?;
+    crate::native::define_own_index(ctx, out.as_object(), 0, keys)?;
+    crate::native::define_own_index(ctx, out.as_object(), 1, truncated)?;
+    Ok(out.into_value())
+}
+
+#[cfg(feature = "vael-console")]
+fn collection_class_ids(ctx: &Ctx<'_>) -> Result<Rc<std::collections::HashSet<u32>>> {
+    let samples: Array<'_> = ctx.eval(
+        r#"(() => {
+            const samples = [[]];
+            const ctors = [Uint8Array, Int8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, DataView];
+            for (let index = 0; index < ctors.length; index += 1) {
+                const ctor = ctors[index];
+                if (typeof ctor === "function") {
+                    try { samples.push(ctor === DataView ? new ctor(new ArrayBuffer(0)) : new ctor(0)); } catch { /* optional typed array */ }
+                }
+            }
+            return samples;
+        })()"#,
+    )?;
+    let mut ids = std::collections::HashSet::new();
+    for index in 0..samples.len() {
+        let sample: Value<'_> = samples.get(index)?;
+        if sample.is_object() {
+            ids.insert(unsafe { rquickjs::qjs::JS_GetClassID(sample.as_raw()) });
+        }
+    }
+    Ok(Rc::new(ids))
+}
+
 /// Returns the bootstrap-captured frozen null-prototype intrinsics bag.
 #[allow(dead_code)]
 pub(super) fn captured_boot_intrinsics<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
@@ -4617,6 +4959,18 @@ pub(super) fn captured_boot_intrinsics<'js>(ctx: &Ctx<'js>) -> Result<Object<'js
         .userdata::<VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
     state.boot_intrinsics.clone().restore(ctx)
+}
+
+/// Returns the private expand-limit brand (`markExpandLimitError` / `isExpandLimitError`).
+///
+/// The functions close over a bootstrap `WeakSet` and are copied only onto the
+/// internal `vael:env` and `vael:dotenv` host bags.
+#[allow(dead_code)]
+pub(super) fn captured_expand_limit_brand<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let state = ctx
+        .userdata::<VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state.expand_limit_brand.clone().restore(ctx)
 }
 
 #[cfg(all(test, feature = "vael-env", feature = "node-compat"))]

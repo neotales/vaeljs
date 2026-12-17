@@ -9030,7 +9030,44 @@ lazy_node_module_def!(
     dgram
 );
 lazy_node_module_def!(NodeModuleModule, "node:module", MODULE_EXPORTS, module);
-lazy_node_module_def!(NodeConsoleModule, "node:console", CONSOLE_EXPORTS, console);
+pub(super) struct NodeConsoleModule;
+
+impl ModuleDef for NodeConsoleModule {
+    fn declare(declarations: &Declarations<'_>) -> Result<()> {
+        for name in CONSOLE_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        declarations.declare("default")?;
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        let obj = resolve_lazy_module(ctx, "node:console", |s| &s.console)?;
+        let console: Object<'js> = ctx.globals().get("console")?;
+        if let Ok(console_class) = obj.get::<_, Value<'js>>("Console") {
+            let raw = ctx.as_raw().as_ptr();
+            let key = c"Console".as_ptr();
+            let rc = unsafe {
+                qjs::JS_DefinePropertyValueStr(
+                    raw,
+                    console.as_raw(),
+                    key,
+                    qjs::JS_DupValue(raw, console_class.as_raw()),
+                    (qjs::JS_PROP_CONFIGURABLE | qjs::JS_PROP_WRITABLE) as i32,
+                )
+            };
+            if rc < 0 && ctx.has_exception() {
+                let _ = ctx.catch();
+            }
+        }
+        for name in CONSOLE_EXPORTS {
+            let value: Value<'js> = obj.get(*name)?;
+            exports.export(*name, value)?;
+        }
+        exports.export("default", console)?;
+        Ok(())
+    }
+}
 lazy_node_module_def!(
     NodeReadlineModule,
     "node:readline",

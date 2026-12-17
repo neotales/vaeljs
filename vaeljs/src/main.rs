@@ -130,6 +130,7 @@ fn main() -> ExitCode {
         }
         Command::Test {
             patterns,
+            filter,
             allow_remote,
             config,
             npm,
@@ -145,7 +146,15 @@ fn main() -> ExitCode {
                 Err(message) => return startup_failure(&prog_name, &message),
             };
             match CompatInputs::snapshot(node_globals, node_compat, npm) {
-                Ok(compat) => run_tests(&prog_name, &patterns, allow_remote, &config, npm, compat),
+                Ok(compat) => run_tests(
+                    &prog_name,
+                    &patterns,
+                    filter.as_deref(),
+                    allow_remote,
+                    &config,
+                    npm,
+                    compat,
+                ),
                 Err(message) => startup_failure(&prog_name, &message),
             }
         }
@@ -397,6 +406,8 @@ enum Command {
     },
     Test {
         patterns: Vec<String>,
+        /// Optional substring filter applied to each test name.
+        filter: Option<String>,
         allow_remote: AllowRemote,
         config: ConfigChoice,
         npm: NpmFlags,
@@ -1476,6 +1487,7 @@ fn parse_test_args(
         return Ok(Command::Help);
     }
     let mut patterns = Vec::new();
+    let mut filter: Option<String> = None;
     let mut after_double_dash = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
@@ -1595,6 +1607,26 @@ fn parse_test_args(
             index += 1;
             continue;
         }
+        if !after_double_dash && (value == "--filter" || value.starts_with("--filter=")) {
+            if filter.is_some() {
+                return Err("`--filter` may only be given once".to_string());
+            }
+            let selected = if let Some(rest) = value.strip_prefix("--filter=") {
+                rest.to_string()
+            } else {
+                let Some(next) = args.get(index + 1) else {
+                    return Err("`--filter` requires a substring".to_string());
+                };
+                let Some(next) = next.to_str() else {
+                    return Err("`--filter` value must be valid UTF-8".to_string());
+                };
+                index += 1;
+                next.to_string()
+            };
+            filter = Some(selected);
+            index += 1;
+            continue;
+        }
         if !after_double_dash && value.starts_with('-') {
             return Err(format!("unknown option `{value}`"));
         }
@@ -1607,6 +1639,7 @@ fn parse_test_args(
     reject_node_globals_conflict(node_globals, node_compat)?;
     Ok(Command::Test {
         patterns,
+        filter,
         allow_remote,
         config,
         npm,
@@ -2193,6 +2226,7 @@ impl TestTotals {
 fn run_tests(
     prog_name: &str,
     patterns: &[String],
+    filter: Option<&str>,
     allow_remote: bool,
     config: &ConfigChoice,
     npm: NpmFlags,
@@ -2226,13 +2260,17 @@ fn run_tests(
     let mut failed_files = 0usize;
     for (file, (resolver, effective)) in files.iter().zip(settings) {
         println!("test {}:", file.display());
+        let runtime_options = match filter {
+            Some(selected) => RuntimeOptions::new().with_test_filter(selected.to_owned()),
+            None => RuntimeOptions::new(),
+        };
         let mut runtime = match create_runtime(
             allow_remote,
             resolver,
             npm,
             effective,
             !matches!(config, ConfigChoice::Disabled),
-            RuntimeOptions::new(),
+            runtime_options,
         ) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -2256,9 +2294,21 @@ fn run_tests(
         match runtime.run_tests() {
             Ok(report) => {
                 let no_tests = report.total == 0 && report.unhandled == 0;
+                let all_skipped = report.total > 0
+                    && report.passed == 0
+                    && report.failed == 0
+                    && report.pending == 0
+                    && report.skipped > 0;
                 totals.add(&report);
                 if no_tests {
                     eprintln!("{prog_name}: {}: no tests registered", file.display());
+                    failed_files += 1;
+                } else if all_skipped {
+                    eprintln!(
+                        "{prog_name}: {}: no tests ran (all {} were skipped or filtered)",
+                        file.display(),
+                        report.skipped
+                    );
                     failed_files += 1;
                 } else if !report.all_passed() {
                     failed_files += 1;
@@ -2271,6 +2321,9 @@ fn run_tests(
         }
     }
 
+    if totals.files != files.len() {
+        println!("# {} file(s) executed", totals.files);
+    }
     let skipped = if totals.skipped == 0 {
         String::new()
     } else {
@@ -2558,6 +2611,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--allow-remote", "test", "a.test.js"])),
             Ok(Command::Test {
+                filter: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Enabled,
                 config: ConfigChoice::Auto,
@@ -2574,6 +2628,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["test", "--allow-remote", "a.test.js"])),
             Ok(Command::Test {
+                filter: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Enabled,
                 config: ConfigChoice::Auto,
@@ -2594,6 +2649,7 @@ mod tests {
             assert_eq!(
                 parse_args(args(values)),
                 Ok(Command::Test {
+                    filter: None,
                     patterns: vec!["a.test.js".to_string()],
                     allow_remote: AllowRemote::Disabled,
                     config: ConfigChoice::Auto,
@@ -2611,6 +2667,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["test", "a.test.js"])),
             Ok(Command::Test {
+                filter: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
@@ -2627,6 +2684,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["test", "--", "--allow-remote", "--no-allow-remote"])),
             Ok(Command::Test {
+                filter: None,
                 patterns: vec![
                     "--allow-remote".to_string(),
                     "--no-allow-remote".to_string()
@@ -2716,6 +2774,7 @@ mod tests {
                 "a.test.js"
             ])),
             Ok(Command::Test {
+                filter: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
@@ -2782,6 +2841,7 @@ mod tests {
             assert_eq!(
                 parse_args(args(values)),
                 Ok(Command::Test {
+                    filter: None,
                     patterns: vec!["a.test.js".to_string()],
                     allow_remote: AllowRemote::Unspecified,
                     config: ConfigChoice::Auto,
@@ -2820,6 +2880,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--config=custom.jsonc", "test", "a.test.js"])),
             Ok(Command::Test {
+                filter: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Explicit(PathBuf::from("custom.jsonc")),
@@ -2832,6 +2893,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["test", "--no-config", "a.test.js"])),
             Ok(Command::Test {
+                filter: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Disabled,
@@ -3344,6 +3406,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["A=1", "B=2", "test", "./a.test.js"])),
             Ok(Command::Test {
+                filter: None,
                 patterns: vec!["./a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,

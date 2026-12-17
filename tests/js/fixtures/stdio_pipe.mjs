@@ -23,7 +23,7 @@ const registry = Vael.getBuiltInModule("vael:stdio");
 const dynamic = await import("vael:stdio");
 check(Object.isFrozen(registry), "registry frozen");
 check(Vael.getBuiltInModulesList().includes("vael:stdio"), "listed");
-const names = "MAX_BYTES,Readable,Writable,stderr,stdin,stdout";
+const names = "MAX_BYTES,Readable,StdioError,Writable,stderr,stdin,stdout";
 check(Object.keys(streams).sort().join(",") === names, "module exports");
 check(Object.keys(registry).sort().join(",") === names, "registry exports");
 for (const name of Object.keys(streams)) {

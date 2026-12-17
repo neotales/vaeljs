@@ -22,4 +22,5 @@ const builtin = Vael.getBuiltInModule("vael:cron");
 
 export const cron = builtin.cron;
 export const next = builtin.next;
+export const activeJobs = builtin.activeJobs;
 export const CronError = builtin.CronError;

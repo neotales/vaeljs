@@ -2,9 +2,11 @@
  * Sequential registration-based test runner and reporting API.
  *
  * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes.
- * Note that `TestOptions.timeout` requires host timers (enabled by default in
- * `vjs` and native `vjs-lite`; throws `VAEL_TEST_NO_TIMER` when timers are
- * disabled or on `wasm32`).
+ * The default per-test timeout is 30 seconds in builds with host timers
+ * (enabled by default in `vjs` and native `vjs-lite`). Without host timers
+ * (`wasm32` or builds without `timers`), an explicit `timeout` option throws
+ * `VAEL_TEST_NO_TIMER` at registration and an async test result fails closed
+ * with `VAEL_TEST_NO_TIMER` instead of hanging; synchronous tests still run.
  *
  * @example
  * ```ts
@@ -41,7 +43,7 @@ declare module "vael:test" {
     | "VAEL_TEST_LIMIT"
     | "VAEL_TEST_UNSUPPORTED"
     | "VAEL_TEST_NO_TIMER"
-    | "VAEL_TEST_PENDING"
+    | "VAEL_TEST_TIMEOUT"
     | "VAEL_TEST_CYCLE"
     | "VAEL_TEST_CHAIN"
     | "VAEL_TEST_OBSERVE";
@@ -54,7 +56,8 @@ declare module "vael:test" {
   export interface TestOptions {
     /**
      * Per-test timeout in milliseconds (`1..=2_147_483_647`, default `30_000`
-     * in `vjs` V8).
+     * when host timers are available). A non-integer or out-of-range value
+     * throws `RangeError`.
      *
      * Supported in `vjs` and native `vjs-lite` builds with `timers`; throws
      * `VAEL_TEST_NO_TIMER` when host timers are absent (such as `wasm32` or
@@ -63,7 +66,76 @@ declare module "vael:test" {
      * @since 0.0.0-alpha.0
      */
     timeout?: number;
+
+    /**
+     * Skip this test without running its callback; `true` or a string reason
+     * counts as skipped in `TestReport.skipped`.
+     *
+     * @since 0.0.0-alpha.0
+     */
+    skip?: boolean | string;
+
+    /**
+     * When `false`, exempts only unsettled work created while this test runs
+     * from the final event-loop settle check (default: `true`). A sibling test
+     * that does not opt out still fails the run if it leaves refed work.
+     *
+     * @since 0.0.0-alpha.0
+     */
+    settle?: boolean;
   }
+
+  /**
+   * Context passed to a test callback.
+   *
+   * A zero-argument callback remains assignable. `signal` is a minimal abort
+   * controller surface, not a platform `AbortSignal`: it has `aborted`,
+   * `reason`, `addEventListener("abort", listener)`, and
+   * `removeEventListener`. It does not implement `throwIfAborted`, `any`, or
+   * the event-target inheritance chain. The runner aborts it when the test
+   * settles or times out.
+   *
+   * @since 0.0.0-alpha.0
+   */
+  export interface TestContext {
+    /** The registered test name, TAP-escaped. @since 0.0.0-alpha.0 */
+    readonly name: string;
+    /**
+     * Abort signal for this test. `aborted` becomes true when the test settles
+     * or times out. Only the `"abort"` event is delivered, and listeners are
+     * invoked as functions rather than through `EventTarget`.
+     *
+     * @since 0.0.0-alpha.0
+     */
+    readonly signal: {
+      readonly aborted: boolean;
+      readonly reason: unknown;
+      addEventListener(type: "abort", listener: (event: { type: "abort"; target: unknown }) => void): void;
+      removeEventListener(type: "abort", listener: (event: { type: "abort"; target: unknown }) => void): void;
+    };
+    /**
+     * Write one TAP diagnostic line. Control characters are escaped and the
+     * line is bounded by the diagnostic byte budget.
+     *
+     * @example
+     * ```ts
+     * import test from "vael:test";
+     *
+     * test("notes a detail", (ctx) => {
+     *   ctx.diagnostic("checked the fixture");
+     * });
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    diagnostic(message: unknown): void;
+  }
+
+  /**
+   * Test callback. Zero-argument functions are assignable to this signature.
+   *
+   * @since 0.0.0-alpha.0
+   */
+  export type TestCallback = (ctx?: TestContext) => void | Promise<void>;
 
   /**
    * Options accepted by `run(options)`.
@@ -83,10 +155,27 @@ declare module "vael:test" {
     /**
      * Run a bounded event-loop settle drain after tests finish (default: `false`).
      * Intended for the runtime's final pass after entry module evaluation.
+     * An object form `{ ms }` selects the drain budget in milliseconds.
      *
      * @since 0.0.0-alpha.0
      */
-    settle?: boolean;
+    settle?: boolean | { readonly ms?: number };
+
+    /**
+     * Settle drain budget in milliseconds (`1..=60_000`, default `100`). Setting
+     * this implies `settle: true` unless `settle` is explicitly `false`.
+     *
+     * @since 0.0.0-alpha.0
+     */
+    settleMs?: number;
+
+    /**
+     * Run only tests whose name contains this substring; non-matching tests are
+     * reported as skipped (`# SKIP filter`).
+     *
+     * @since 0.0.0-alpha.0
+     */
+    filter?: string;
   }
 
   /**
@@ -103,14 +192,16 @@ declare module "vael:test" {
     failed: number;
     /** Count of pending tests (registered without a callback). @since 0.0.0-alpha.0 */
     pending: number;
-    /** Count of skipped, filtered, or todo tests from the managed `node:test` adapter. */
+    /** Count of skipped, filtered, or todo tests from the managed `node:test` adapter or `test.skip`/`test.todo`. */
     skipped: number;
     /** Count of unhandled Promise rejections observed during the run. @since 0.0.0-alpha.0 */
     unhandled: number;
-    /** Count of unsettled async test promises. @since 0.0.0-alpha.0 */
-    unsettled: number;
-    /** Formatted failure messages for all failing/pending/unhandled items. @since 0.0.0-alpha.0 */
+    /** `1` when the bounded event-loop settle drain still reported work, otherwise `0`. @since 0.0.0-alpha.0 */
+    unsettled: 0 | 1;
+    /** Formatted failure messages for all retained failing/pending/unhandled items; bounded in count and bytes. @since 0.0.0-alpha.0 */
     failures: string[];
+    /** Count of failure lines omitted after the retention budget was reached. @since 0.0.0-alpha.0 */
+    suppressed: number;
   }
 
   /**
@@ -187,8 +278,9 @@ declare module "vael:test" {
    *
    * @param name Non-blank test name.
    * @param fn Synchronous or async test body.
-   * @param options Optional registration options (`{ timeout }`).
+   * @param options Optional registration options (`{ timeout, skip, settle }`).
    * @throws {TypeError} on invalid arguments or unknown options.
+   * @throws {RangeError} when `timeout` is not a positive integer in range.
    * @throws {Error} with `code` `"VAEL_TEST_DURING_RUN"`, `"VAEL_TEST_LIMIT"`,
    * `"VAEL_TEST_UNSUPPORTED"`, or `"VAEL_TEST_NO_TIMER"`.
    * @example
@@ -203,15 +295,65 @@ declare module "vael:test" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function test(name: string, fn: () => unknown, options?: TestOptions): void;
+  export function test(name: string, fn: TestCallback, options?: TestOptions): void;
+
+  /**
+   * Skip a test without executing its callback.
+   *
+   * @param name Non-blank test name.
+   * @param fn Optional callback that is registered but never called.
+   * @param options Optional registration options.
+   * @throws {TypeError} on invalid arguments or unknown options.
+   * @example
+   * ```ts
+   * import test from "vael:test";
+   *
+   * test.skip("only on windows", () => {});
+   * ```
+   * @since 0.0.0-alpha.0
+   */
+  export namespace test {
+    /**
+     * Register a skipped test that does not execute.
+     *
+     * @param name Non-blank test name.
+     * @param fn Optional callback that is not called.
+     * @param options Optional registration options.
+     * @throws {TypeError} on invalid arguments or unknown options.
+     * @example
+     * ```ts
+     * import test from "vael:test";
+     *
+     * test.skip("not applicable", () => {});
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    function skip(name: string, fn?: TestCallback, options?: TestOptions): void;
+
+    /**
+     * Register a todo test reported as `# TODO` without executing.
+     *
+     * @param name Non-blank test name.
+     * @throws {TypeError} when `name` is invalid.
+     * @example
+     * ```ts
+     * import test from "vael:test";
+     *
+     * test.todo("implement later");
+     * ```
+     * @since 0.0.0-alpha.0
+     */
+    function todo(name: string): void;
+  }
 
   /**
    * Execute queued tests in registration order and return the cumulative
    * `TestReport`.
    *
-   * @param options Optional `{ throwOnFailure, settle }` flags.
+   * @param options Optional `{ throwOnFailure, settle, settleMs }` flags.
    * @returns Promise resolving to the cumulative `TestReport`.
    * @throws {TypeError} on invalid options.
+   * @throws {RangeError} when `settleMs` or `settle.ms` is out of range.
    * @throws {Error} with `code = "VAEL_TEST_ALREADY_RUNNING"` if re-entered.
    * @throws {TestFailureError} (`code = "VAEL_TEST_FAILURES"`) when `throwOnFailure`
    * is `true` and any failure, pending test, unhandled rejection, or unsettled
