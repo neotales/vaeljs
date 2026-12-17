@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.22] - 2026-12-17
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.22` supersedes `v0.0.0-alpha.21` (which published all 18 crates to crates.io without GitHub Release binaries after smoke tests caught three cross-platform issues), delivering the full `v0.0.0-alpha.21` feature set and breaking changes (`vael:env` → `vael:os/env`, `vaelworks/vaeljs` migration, `@vaeljs/types` rename with npm publish paused, `vael:otel`, interactive REPL, `Vael.permissions` Phase 1 policy/manifest infrastructure without CLI/runtime enforcement yet, and 598 hardening remediations) together with the three smoke fixes below. `latest.txt` remains at `v0.0.0-alpha.20` until the `v0.0.0-alpha.22` GitHub Release assets are live.
+
+### Fixed
+
+- **BusyBox / multicall `argv[0]` preservation (`vaeljs-std`):** Preserve the selected allowlisted applet path via Unix `CommandExt::arg0` while executing the canonicalized target; reject canonicalization failures and multi-component relative names. Fixes Alpine musl command substitution (`exit 127`).
+- **V8 `vael:test` runner drain ordering (`vaeljs-builtins`):** Ensure `testDrain` crosses a host event-loop turn before snapshotting unhandled rejections on runtimes without a synchronous flush hook (`deno_core`); fail closed with `VAEL_TEST_DRAIN_FAILED` if timer creation fails.
+- **Lite `node:http2` graceful close and test cleanup (`vaeljs-lite-core`, `tests/js/shared/node_http2_transport.test.js`):** Add TLS `close_notify`, write half-close (`Shutdown::Write`), and a non-blocking deadline- and 64 KiB byte-capped raw-TCP inbound drain before final shutdown to protect in-flight `GOAWAY` frames from Windows TCP `RST` (`WSAECONNRESET` 10054); tighten `reset_is_clean_close` and bound shared transport test cleanup with `try/finally`.
+
+
 ## [0.0.0-alpha.21] - 2026-12-17
 
 > **Alpha Pre-Release Notice:** This prerelease introduces breaking module and repository changes; review migration notes before upgrading. `latest.txt` remains at `v0.0.0-alpha.20` until the `v0.0.0-alpha.21` GitHub Release assets are live.
