@@ -74,7 +74,8 @@ pub struct KeePassLimits {
     pub max_binary_bytes: Option<u64>,
     /// Maximum binary-pool record count.
     pub max_binary_records: Option<u64>,
-    /// Maximum groups + entries, including history snapshots.
+    /// Maximum groups + live entries. History snapshots are excluded; they are
+    /// bounded by `history_max_items` / `history_max_size`.
     pub max_entries: Option<u64>,
 }
 
@@ -83,7 +84,7 @@ pub struct KeePassLimits {
 pub struct Limits {
     /// Limits passed to `KdbxFile::load` and `KdbxFile::save`.
     pub read: KdbxReadLimits,
-    /// Adapter-level groups + entries cap.
+    /// Adapter-level groups + live entries cap. History snapshots are not counted.
     pub max_entries: u64,
 }
 
@@ -111,7 +112,9 @@ impl Limits {
                 // and 1_024 public-custom-data entries).
                 max_xml_nodes: 250_000,
                 max_xml_attributes_per_element: 32,
-                max_binary_bytes: 32 * 1024 * 1024,
+                // Half of `max_input_bytes` so the binary pool, XML, and KDBX
+                // framing of an accepted vault still fit in the save output cap.
+                max_binary_bytes: 16 * 1024 * 1024,
                 max_binary_record_bytes: 16 * 1024 * 1024,
                 max_binary_records: 4096,
                 max_custom_icons_bytes: 8 * 1024 * 1024,

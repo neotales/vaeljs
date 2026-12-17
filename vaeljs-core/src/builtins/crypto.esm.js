@@ -53,11 +53,17 @@ export const encrypt = crypto.encrypt;
 export const generateEnvelopeKey = crypto.generateEnvelopeKey;
 export const hashAsync = crypto.hashAsync;
 export const hmacAsync = crypto.hmacAsync;
+export const hmacVerify = crypto.hmacVerify;
+export const hmacVerifyAsync = crypto.hmacVerifyAsync;
 export const pbkdf2 = crypto.pbkdf2;
 export const pbkdf2Async = crypto.pbkdf2Async;
 export const randomBytes = crypto.randomBytes;
+export const randomInt = crypto.randomInt;
+export const scrypt = crypto.scrypt;
+export const scryptAsync = crypto.scryptAsync;
 export const shamirCombine = crypto.shamirCombine;
 export const shamirCombineAsync = crypto.shamirCombineAsync;
 export const shamirSplit = crypto.shamirSplit;
 export const shamirSplitAsync = crypto.shamirSplitAsync;
+export const timingSafeEqual = crypto.timingSafeEqual;
 

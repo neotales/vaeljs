@@ -510,7 +510,15 @@ pub(super) fn with_uint8_array_bytes<'js, T>(
         value,
         type_msg,
         |ctx| Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds"),
-        |slice, _is_shared| f(slice),
+        |slice, is_shared| {
+            if is_shared {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "SharedArrayBuffer-backed inputs are not supported",
+                ));
+            }
+            f(slice)
+        },
     )
 }
 
@@ -693,12 +701,17 @@ pub(super) fn with_uint8_array_bytes_ex<'js, T>(
     f: impl FnOnce(&[u8], bool) -> Result<T>,
 ) -> Result<T> {
     let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, on_detached_or_oob)?;
+    if resolved.is_shared {
+        // Do not form a native slice over shared memory. Callers observe
+        // `is_shared` and must reject before reading bytes.
+        return f(&[], true);
+    }
     // SAFETY: `resolved.ptr` is valid for `resolved.buf_size` bytes, `resolved.end <= resolved.buf_size`,
-    // and no JavaScript executes while `slice` is alive.
+    // the view is not shared, and no JavaScript executes while `slice` is alive.
     let slice = unsafe {
         &std::slice::from_raw_parts(resolved.ptr, resolved.buf_size)[resolved.offset..resolved.end]
     };
-    f(slice, resolved.is_shared)
+    f(slice, false)
 }
 
 /// Validates a `Uint8Array` view (including resizable-`ArrayBuffer` views) and
@@ -777,6 +790,16 @@ pub(super) fn parse_options<'js>(
         || unsafe { qjs::JS_IsArray(value.as_raw()) }
         || unsafe { qjs::JS_IsFunction(raw, value.as_raw()) }
     {
+        return Err(Exception::throw_type(ctx, type_msg));
+    }
+    // Class identity, not the prototype chain. Mutating an exotic object's
+    // prototype to `Object.prototype` or `null` must not make it a plain
+    // options object. A genuine object (including one with a null prototype)
+    // still has the intrinsic object class id.
+    let plain_for_class = Object::new(ctx.clone())?;
+    let expected_class = unsafe { qjs::JS_GetClassID(plain_for_class.as_raw()) };
+    let actual_class = unsafe { qjs::JS_GetClassID(value.as_raw()) };
+    if actual_class != expected_class {
         return Err(Exception::throw_type(ctx, type_msg));
     }
 

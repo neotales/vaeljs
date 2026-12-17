@@ -5,17 +5,23 @@
 //! Tokio blocking-pool worker dispatch, shared budget reservations, and
 //! `deno_core` ops.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use deno_core::OpState;
 use deno_core::Resource;
 use deno_core::ResourceId;
+use deno_core::ToV8;
 use deno_core::op2;
 use deno_core::v8;
+use deno_error::JsErrorBox;
 use tokio::runtime::Handle;
 use tokio::runtime::RuntimeFlavor;
 use tokio::task::JoinHandle;
+use vaeljs_std::crypto::hash::{
+    HmacAlgorithm, HmacHasher, MAX_HASH_INPUT_BYTES, MAX_HMAC_KEY_BYTES,
+};
 use vaeljs_std::crypto::password::{
     BCRYPT_HASH_BYTES, DEFAULT_BCRYPT_COST, MAX_BCRYPT_COST, MAX_BCRYPT_PASSWORD_BYTES,
     MAX_PBKDF2_INPUT_BYTES, MAX_PBKDF2_ITERATIONS, MAX_PBKDF2_OUTPUT_BYTES, MIN_BCRYPT_COST,
@@ -52,6 +58,7 @@ enum PasswordErrorCode {
     NoExecutor,
     Random,
     Detached,
+    Shared,
     Internal,
     Type,
     Range,
@@ -66,6 +73,7 @@ impl PasswordErrorCode {
             Self::NoExecutor => "VAEL_CRYPTO_NO_EXECUTOR",
             Self::Random => "VAEL_CRYPTO_RANDOM",
             Self::Detached => "VAEL_CRYPTO_DETACHED",
+            Self::Shared => "VAEL_CRYPTO_SHARED",
             Self::Internal => "VAEL_CRYPTO_INTERNAL",
             Self::Type | Self::Range => return None,
         })
@@ -104,6 +112,9 @@ impl PasswordError {
             }
             PasswordErrorCode::Random => "operating system random number generator failed",
             PasswordErrorCode::Detached => "input is detached or out of bounds",
+            PasswordErrorCode::Shared => {
+                "SharedArrayBuffer-backed input cannot be copied coherently"
+            }
             PasswordErrorCode::Internal => "the password hashing worker failed",
             PasswordErrorCode::Type => "expected a Uint8Array or a string",
             PasswordErrorCode::Range => "numeric argument is outside its documented range",
@@ -119,6 +130,7 @@ impl From<HashError> for PasswordError {
             HashErrorCode::Busy => PasswordErrorCode::Busy,
             HashErrorCode::NoExecutor => PasswordErrorCode::NoExecutor,
             HashErrorCode::Detached => PasswordErrorCode::Detached,
+            HashErrorCode::Shared => PasswordErrorCode::Shared,
             HashErrorCode::Type => PasswordErrorCode::Type,
             HashErrorCode::Range => PasswordErrorCode::Range,
             _ => PasswordErrorCode::Internal,
@@ -132,6 +144,7 @@ impl From<CryptoError> for PasswordError {
         let code = match error.code() {
             CryptoErrorCode::Type => PasswordErrorCode::Type,
             CryptoErrorCode::Detached => PasswordErrorCode::Detached,
+            CryptoErrorCode::Shared => PasswordErrorCode::Shared,
             CryptoErrorCode::Limit => PasswordErrorCode::Limit,
             _ => PasswordErrorCode::Internal,
         };
@@ -157,20 +170,20 @@ const WORKER_RANDOM: u8 = 1;
 const WORKER_LIMIT: u8 = 2;
 const WORKER_INTERNAL: u8 = 3;
 
-fn worker_success(payload: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(payload.len() + 1);
+fn worker_success(payload: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut output = Zeroizing::new(Vec::with_capacity(payload.len().saturating_add(1)));
     output.push(WORKER_OK);
     output.extend_from_slice(payload);
     output
 }
 
-fn worker_error(error: PasswordError) -> Vec<u8> {
+fn worker_error(error: PasswordError) -> Zeroizing<Vec<u8>> {
     let tag = match error.code() {
         PasswordErrorCode::Random => WORKER_RANDOM,
         PasswordErrorCode::Limit => WORKER_LIMIT,
         _ => WORKER_INTERNAL,
     };
-    vec![tag]
+    Zeroizing::new(vec![tag])
 }
 
 fn copy_zeroizing<F>(
@@ -214,6 +227,9 @@ fn read_secret_input(
         });
     }
     let view = checked_view(scope, value)?;
+    if view.shared {
+        return Err(PasswordError::new(PasswordErrorCode::Shared));
+    }
     copy_zeroizing(
         view.length,
         limit,
@@ -426,7 +442,59 @@ impl BcryptVerifyJob {
 }
 
 struct AsyncPasswordJob {
-    handle: RefCell<Option<JoinHandle<Vec<u8>>>>,
+    handle: RefCell<Option<JoinHandle<Zeroizing<Vec<u8>>>>>,
+    /// Held until the join copies the worker buffer into a V8 `ArrayBuffer`.
+    /// Scrypt keeps this so the derived key stays charged against the pending
+    /// budget after the worker returns and until JavaScript receives it.
+    reservation: RefCell<Option<PendingReservation>>,
+}
+
+/// Worker bytes plus the pending-budget charge that must outlive the worker.
+struct ChargedBuffer {
+    bytes: Zeroizing<Vec<u8>>,
+    reservation: Option<PendingReservation>,
+}
+
+impl ChargedBuffer {
+    fn empty() -> Self {
+        Self {
+            bytes: Zeroizing::new(Vec::new()),
+            reservation: None,
+        }
+    }
+}
+
+impl<'a> ToV8<'a> for ChargedBuffer {
+    type Error = JsErrorBox;
+
+    fn to_v8<'i>(
+        mut self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+        let length = self.bytes.len();
+        let bytes = std::mem::take(&mut *self.bytes);
+        let view = if length == 0 {
+            let buffer = v8::ArrayBuffer::new(scope, 0);
+            v8::Uint8Array::new(scope, buffer, 0, 0)
+        } else {
+            let store = v8::ArrayBuffer::new_backing_store_from_bytes(bytes.into_boxed_slice());
+            let store = store.make_shared();
+            let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+            v8::Uint8Array::new(scope, buffer, 0, length)
+        };
+        // The Rust copy now lives in the V8 heap (or was empty). Release the
+        // pending charge only after that handoff.
+        drop(self.reservation);
+        view.map(Into::into)
+            .ok_or_else(|| JsErrorBox::generic("failed to allocate password result buffer"))
+    }
+}
+
+fn password_job(handle: JoinHandle<Zeroizing<Vec<u8>>>) -> AsyncPasswordJob {
+    AsyncPasswordJob {
+        handle: RefCell::new(Some(handle)),
+        reservation: RefCell::new(None),
+    }
 }
 
 impl Drop for AsyncPasswordJob {
@@ -516,9 +584,7 @@ pub(super) fn op_vael_crypto_pbkdf2_async_submit<'s, 'i>(
                 Err(error) => worker_error(error),
             }
         });
-        Ok(state.resource_table.add(AsyncPasswordJob {
-            handle: RefCell::new(Some(join)),
-        }))
+        Ok(state.resource_table.add(password_job(join)))
     })();
     outcome_id(scope, result)
 }
@@ -572,9 +638,7 @@ pub(super) fn op_vael_crypto_bcrypt_hash_async_submit<'s, 'i>(
                 Ok(hash) => worker_success(hash.as_bytes()),
                 Err(error) => worker_error(error),
             });
-        Ok(state.resource_table.add(AsyncPasswordJob {
-            handle: RefCell::new(Some(join)),
-        }))
+        Ok(state.resource_table.add(password_job(join)))
     })();
     outcome_id(scope, result)
 }
@@ -638,11 +702,9 @@ pub(super) fn op_vael_crypto_bcrypt_verify_async_submit<'s, 'i>(
         let join = state
             .borrow::<CryptoExecutor>()
             .spawn_blocking(move || worker_success(&[u8::from(job.run())]));
-        Ok(VerifyAsync::Job(state.resource_table.add(
-            AsyncPasswordJob {
-                handle: RefCell::new(Some(join)),
-            },
-        )))
+        Ok(VerifyAsync::Job(
+            state.resource_table.add(password_job(join)),
+        ))
     })();
     match result {
         Ok(VerifyAsync::Immediate(value)) => outcome_bool(scope, Ok(value)),
@@ -657,20 +719,25 @@ enum VerifyAsync {
 }
 
 #[op2]
-#[buffer]
 pub(super) async fn op_vael_crypto_password_async_join(
     state: Rc<RefCell<OpState>>,
     #[smi] id: ResourceId,
-) -> Vec<u8> {
-    let handle = {
+) -> ChargedBuffer {
+    let (handle, reservation) = {
         let mut state = state.borrow_mut();
         let Ok(job) = state.resource_table.take::<AsyncPasswordJob>(id) else {
-            return Vec::new();
+            return ChargedBuffer::empty();
         };
-        job.handle.borrow_mut().take()
+        (
+            job.handle.borrow_mut().take(),
+            job.reservation.borrow_mut().take(),
+        )
     };
     let Some(handle) = handle else {
-        return Vec::new();
+        return ChargedBuffer {
+            bytes: Zeroizing::new(Vec::new()),
+            reservation,
+        };
     };
     #[cfg(feature = "test-support")]
     if let Some(gate) = state
@@ -682,7 +749,471 @@ pub(super) async fn op_vael_crypto_password_async_join(
         gate.join_started();
     }
     let _abort = AbortOnDrop(handle.abort_handle());
-    handle.await.unwrap_or_default()
+    let bytes = handle.await.unwrap_or_else(|_| Zeroizing::new(Vec::new()));
+    ChargedBuffer { bytes, reservation }
+}
+
+fn read_scrypt_u32(
+    scope: &v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Result<u32, PasswordError> {
+    if !value.is_number() {
+        return Err(PasswordError::new(PasswordErrorCode::Range));
+    }
+    let number = value
+        .number_value(scope)
+        .ok_or_else(|| PasswordError::new(PasswordErrorCode::Range))?;
+    if !number.is_finite() || number.trunc() != number || number < 0.0 || number > u32::MAX as f64 {
+        return Err(PasswordError::new(PasswordErrorCode::Range));
+    }
+    Ok(number as u32)
+}
+
+fn scrypt_type() -> PasswordError {
+    PasswordError::new(PasswordErrorCode::Type)
+}
+
+fn scrypt_descriptor_bool(
+    scope: &v8::PinScope<'_, '_>,
+    descriptor: v8::Local<'_, v8::Object>,
+    name: &str,
+) -> Result<bool, PasswordError> {
+    let Some(key) = v8::String::new(scope, name) else {
+        return Err(PasswordError::new(PasswordErrorCode::Internal));
+    };
+    let Some(value) = descriptor.get(scope, key.into()) else {
+        return Err(scrypt_type());
+    };
+    if !value.is_boolean() {
+        return Err(scrypt_type());
+    }
+    Ok(value.boolean_value(scope))
+}
+
+fn scrypt_descriptor_field<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    descriptor: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> Result<Option<v8::Local<'s, v8::Value>>, PasswordError> {
+    let Some(key) = v8::String::new(scope, name) else {
+        return Err(PasswordError::new(PasswordErrorCode::Internal));
+    };
+    match descriptor.has_own_property(scope, key.into()) {
+        Some(true) => descriptor
+            .get(scope, key.into())
+            .map(Some)
+            .ok_or_else(scrypt_type),
+        Some(false) => Ok(None),
+        None => Err(scrypt_type()),
+    }
+}
+
+/// Read scrypt options from a plain data object.
+///
+/// Proxies, arrays, iterators, functions, exotic prototypes, symbol keys,
+/// non-enumerable keys, accessors, and unknown keys are rejected. Values are
+/// taken from own data descriptors, so user getters and Proxy traps never run.
+fn scrypt_options(
+    scope: &v8::PinScope<'_, '_>,
+    options: v8::Local<'_, v8::Value>,
+) -> Result<(u8, u32, u32, Option<usize>), PasswordError> {
+    if options.is_undefined() {
+        return Ok((14, 8, 1, None));
+    }
+    if !options.is_object() || is_exotic_scrypt_options(options) {
+        return Err(scrypt_type());
+    }
+    let object = v8::Local::<v8::Object>::try_from(options).map_err(|_| scrypt_type())?;
+    let Some(prototype) = object.get_prototype(scope) else {
+        return Err(scrypt_type());
+    };
+    let plain = v8::Object::new(scope);
+    let Some(plain_proto) = plain.get_prototype(scope) else {
+        return Err(scrypt_type());
+    };
+    if !prototype.is_null() && prototype != plain_proto {
+        return Err(scrypt_type());
+    }
+    let names = object
+        .get_own_property_names(
+            scope,
+            v8::GetPropertyNamesArgs {
+                mode: v8::KeyCollectionMode::OwnOnly,
+                property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+                index_filter: v8::IndexFilter::IncludeIndices,
+                key_conversion: v8::KeyConversionMode::ConvertToString,
+            },
+        )
+        .ok_or_else(scrypt_type)?;
+    let mut log_n = 14u8;
+    let mut n_log = None;
+    let mut r = 8u32;
+    let mut p = 1u32;
+    let mut maxmem = None;
+    for index in 0..names.length() {
+        let Some(name_value) = names.get_index(scope, index) else {
+            return Err(scrypt_type());
+        };
+        if name_value.is_symbol() {
+            return Err(scrypt_type());
+        }
+        let Ok(name) = v8::Local::<v8::Name>::try_from(name_value) else {
+            return Err(scrypt_type());
+        };
+        let Some(descriptor_value) = object.get_own_property_descriptor(scope, name) else {
+            return Err(scrypt_type());
+        };
+        let Ok(descriptor) = v8::Local::<v8::Object>::try_from(descriptor_value) else {
+            return Err(scrypt_type());
+        };
+        if !scrypt_descriptor_bool(scope, descriptor, "enumerable")? {
+            return Err(scrypt_type());
+        }
+        if scrypt_descriptor_field(scope, descriptor, "get")?.is_some()
+            || scrypt_descriptor_field(scope, descriptor, "set")?.is_some()
+        {
+            return Err(scrypt_type());
+        }
+        let Ok(key) = v8::Local::<v8::String>::try_from(name_value) else {
+            return Err(scrypt_type());
+        };
+        let key = key.to_rust_string_lossy(scope);
+        let Some(value) = scrypt_descriptor_field(scope, descriptor, "value")? else {
+            return Err(scrypt_type());
+        };
+        // Unknown names are rejected before the undefined skip, so
+        // `{ bogus: undefined }` is not a plain omitted option.
+        if !matches!(key.as_str(), "logN" | "N" | "r" | "p" | "maxmem") {
+            return Err(scrypt_type());
+        }
+        if value.is_undefined() {
+            continue;
+        }
+        let number = read_scrypt_u32(scope, value)?;
+        match key.as_str() {
+            "logN" => {
+                if number == 0 || number >= 31 {
+                    return Err(PasswordError::new(PasswordErrorCode::Range));
+                }
+                log_n = number as u8;
+            }
+            "N" => {
+                if !number.is_power_of_two() || number <= 1 {
+                    return Err(PasswordError::new(PasswordErrorCode::Range));
+                }
+                n_log = Some(number.trailing_zeros() as u8);
+            }
+            "r" => {
+                if number == 0 {
+                    return Err(PasswordError::new(PasswordErrorCode::Range));
+                }
+                r = number;
+            }
+            "p" => {
+                if number == 0 {
+                    return Err(PasswordError::new(PasswordErrorCode::Range));
+                }
+                p = number;
+            }
+            "maxmem" => {
+                if number == 0
+                    || number as usize > vaeljs_std::crypto::scrypt::VAEL_CRYPTO_SCRYPT_MAXMEM
+                {
+                    return Err(PasswordError::new(PasswordErrorCode::Limit));
+                }
+                maxmem = Some(number as usize);
+            }
+            _ => return Err(scrypt_type()),
+        }
+    }
+    if let Some(log_n_from_n) = n_log {
+        log_n = log_n_from_n;
+    }
+    // Own keys are an ASCII allowlist, so an own `@@toStringTag` cannot hide an
+    // iterator. `Object.prototype.toString` still reports `[object Object]`
+    // after `setPrototypeOf` removes the prototype tag, and this V8 has no
+    // `is_array_iterator` / `is_string_iterator` predicate. Constructor name
+    // distinguishes array iterators ("Array Iterator") from plain objects even
+    // after re-prototyping. String iterators share the "Object" class name; the
+    // structured-clone serializer rejects those instance types before it reads
+    // properties. Both probes run only after the prototype check and the
+    // own-property allowlist. Accessors were already rejected above, and every
+    // accepted value is a primitive, so neither probe runs user getters.
+    if !plain_constructor_name(scope, object)
+        || !structured_clone_accepts_plain_object(scope, object)
+    {
+        return Err(scrypt_type());
+    }
+    Ok((log_n, r, p, maxmem))
+}
+
+fn run_scrypt(
+    password: &[u8],
+    salt: &[u8],
+    keylen: usize,
+    log_n: u8,
+    r: u32,
+    p: u32,
+    maxmem: Option<usize>,
+) -> Result<Vec<u8>, PasswordError> {
+    vaeljs_std::crypto::scrypt::scrypt_derive(password, salt, keylen, log_n, r, p, maxmem).map_err(
+        |error| match error.code() {
+            vaeljs_std::crypto::scrypt::ScryptErrorCode::Range => {
+                PasswordError::new(PasswordErrorCode::Range)
+            }
+            vaeljs_std::crypto::scrypt::ScryptErrorCode::Limit => {
+                PasswordError::new(PasswordErrorCode::Limit)
+            }
+            _ => PasswordError::new(PasswordErrorCode::Internal),
+        },
+    )
+}
+
+#[op2]
+pub(super) fn op_vael_crypto_scrypt<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    password: v8::Local<'s, v8::Value>,
+    salt: v8::Local<'s, v8::Value>,
+    keylen: v8::Local<'s, v8::Value>,
+    options: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let keylen = read_count(scope, keylen, 0, 1024 * 1024)?;
+        let (log_n, r, p, maxmem) = scrypt_options(scope, options)?;
+        let password = read_secret_input(scope, password, 1024 * 1024)?;
+        let salt = read_secret_input(scope, salt, 1024 * 1024)?;
+        run_scrypt(
+            password.as_slice(),
+            salt.as_slice(),
+            keylen as usize,
+            log_n,
+            r,
+            p,
+            maxmem,
+        )
+        .map(Zeroizing::new)
+    })();
+    outcome_bytes(scope, result)
+}
+
+#[op2]
+pub(super) fn op_vael_crypto_scrypt_async_submit<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    password: v8::Local<'s, v8::Value>,
+    salt: v8::Local<'s, v8::Value>,
+    keylen: v8::Local<'s, v8::Value>,
+    options: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        check_executor()?;
+        let keylen = read_count(scope, keylen, 0, 1024 * 1024)? as usize;
+        let (log_n, r, p, maxmem) = scrypt_options(scope, options)?;
+        let password_length = input_length(scope, password, 1024 * 1024)?;
+        let salt_length = input_length(scope, salt, 1024 * 1024)?;
+        let scratch = vaeljs_std::crypto::scrypt::scrypt_scratch_bytes(log_n, r, p, maxmem)
+            .map_err(|error| match error.code() {
+                vaeljs_std::crypto::scrypt::ScryptErrorCode::Range => {
+                    PasswordError::new(PasswordErrorCode::Range)
+                }
+                vaeljs_std::crypto::scrypt::ScryptErrorCode::Limit => {
+                    PasswordError::new(PasswordErrorCode::Limit)
+                }
+                _ => PasswordError::new(PasswordErrorCode::Internal),
+            })?;
+        // Charge the password, salt, derived key, the tagged delivery copy that
+        // exists beside that key until the worker returns, and the ROMix scratch.
+        // `scrypt_derive` borrows the password and salt, so those are not copied
+        // again inside the derivation.
+        let pending = password_length
+            .checked_add(salt_length)
+            .and_then(|n| n.checked_add(keylen))
+            .and_then(|n| n.checked_add(keylen.saturating_add(1)))
+            .and_then(|n| n.checked_add(scratch))
+            .ok_or_else(|| PasswordError::new(PasswordErrorCode::Busy))?;
+        let budget = state.borrow::<CryptoExecutor>().budget();
+        let reservation = budget.reserve_pending(pending)?;
+        let password = read_secret_input(scope, password, 1024 * 1024)?;
+        let salt = read_secret_input(scope, salt, 1024 * 1024)?;
+        let join = state.borrow::<CryptoExecutor>().spawn_blocking(move || {
+            match run_scrypt(
+                password.as_slice(),
+                salt.as_slice(),
+                keylen,
+                log_n,
+                r,
+                p,
+                maxmem,
+            ) {
+                Ok(bytes) => {
+                    let derived = Zeroizing::new(bytes);
+                    worker_success(&derived)
+                }
+                Err(error) => worker_error(error),
+            }
+        });
+        Ok(state.resource_table.add(AsyncPasswordJob {
+            handle: RefCell::new(Some(join)),
+            reservation: RefCell::new(Some(reservation)),
+        }))
+    })();
+    outcome_id(scope, result)
+}
+
+fn run_hmac_verify(
+    algorithm: &str,
+    key: &[u8],
+    data: &[u8],
+    tag: &[u8],
+) -> Result<bool, PasswordError> {
+    let Some(algorithm) = HmacAlgorithm::parse(algorithm) else {
+        return Err(PasswordError::new(PasswordErrorCode::Algorithm));
+    };
+    let mut mac = HmacHasher::new(algorithm, key)
+        .map_err(|_| PasswordError::new(PasswordErrorCode::Limit))?;
+    mac.update(data)
+        .map_err(|_| PasswordError::new(PasswordErrorCode::Limit))?;
+    Ok(mac.verify(tag))
+}
+
+#[op2]
+pub(super) fn op_vael_crypto_hmac_verify_async_submit<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    algorithm: v8::Local<'s, v8::Value>,
+    key: v8::Local<'s, v8::Value>,
+    data: v8::Local<'s, v8::Value>,
+    tag: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        check_executor()?;
+        let algorithm = checked_string(algorithm)?;
+        if algorithm.length() > 16 {
+            return Err(PasswordError::new(PasswordErrorCode::Algorithm));
+        }
+        let algorithm = algorithm.to_rust_string_lossy(scope);
+        let key_len = input_length(scope, key, MAX_HMAC_KEY_BYTES)?;
+        let data_len = input_length(scope, data, MAX_HASH_INPUT_BYTES)?;
+        let tag_len = input_length(scope, tag, 128)?;
+        let pending = key_len
+            .checked_add(data_len)
+            .and_then(|n| n.checked_add(tag_len))
+            .ok_or_else(|| PasswordError::new(PasswordErrorCode::Busy))?;
+        let budget = state.borrow::<CryptoExecutor>().budget();
+        let reservation = budget.reserve_pending(pending)?;
+        let key = read_secret_input(scope, key, MAX_HMAC_KEY_BYTES)?;
+        let data = read_secret_input(scope, data, MAX_HASH_INPUT_BYTES)?;
+        let tag = read_secret_input(scope, tag, 128)?;
+        let join = state.borrow::<CryptoExecutor>().spawn_blocking(move || {
+            let _reservation = reservation;
+            match run_hmac_verify(&algorithm, key.as_slice(), data.as_slice(), tag.as_slice()) {
+                Ok(value) => worker_success(&[u8::from(value)]),
+                Err(error) => worker_error(error),
+            }
+        });
+        Ok(state.resource_table.add(password_job(join)))
+    })();
+    outcome_id(scope, result)
+}
+
+fn is_exotic_scrypt_options(value: v8::Local<'_, v8::Value>) -> bool {
+    // Pure C++ brand checks, not the prototype chain and not property reads.
+    // Re-prototyping a `WeakMap` onto `Object.prototype` or `null` must still
+    // fail before prototype or descriptor validation. `v8` 158.1.0 has no
+    // `is_array_iterator` / `is_string_iterator` predicates; those brands are
+    // rejected later by constructor name and the structured-clone probe, after
+    // the own-property allowlist.
+    if exotic_value_brand(value) {
+        return true;
+    }
+    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
+        return true;
+    };
+    // Embedder wrappers and objects with internal fields are not plain data.
+    object.is_api_wrapper() || object.internal_field_count() > 0
+}
+
+fn plain_constructor_name(scope: &v8::PinScope<'_, '_>, object: v8::Local<'_, v8::Object>) -> bool {
+    let actual = object.get_constructor_name().to_rust_string_lossy(scope);
+    let Some(prototype) = object.get_prototype(scope) else {
+        return false;
+    };
+    let plain = v8::Object::new(scope);
+    if prototype.is_null() {
+        let null = v8::null(scope);
+        if plain.set_prototype(scope, null.into()) != Some(true) {
+            return false;
+        }
+    }
+    let expected = plain.get_constructor_name().to_rust_string_lossy(scope);
+    actual == expected
+}
+
+struct CloneProbe {
+    rejected: Rc<Cell<bool>>,
+}
+
+impl v8::ValueSerializerImpl for CloneProbe {
+    fn throw_data_clone_error<'s>(
+        &self,
+        _scope: &mut v8::PinScope<'s, '_>,
+        _message: v8::Local<'s, v8::String>,
+    ) {
+        // Record the brand failure without leaving a pending exception. V8
+        // still returns `Nothing` from the write after this callback.
+        self.rejected.set(true);
+    }
+}
+
+fn structured_clone_accepts_plain_object(
+    scope: &v8::PinScope<'_, '_>,
+    object: v8::Local<'_, v8::Object>,
+) -> bool {
+    let rejected = Rc::new(Cell::new(false));
+    let serializer = v8::ValueSerializer::new(
+        scope,
+        Box::new(CloneProbe {
+            rejected: Rc::clone(&rejected),
+        }),
+    );
+    let wrote = serializer.write_value(scope.get_current_context(), object.into());
+    !rejected.get() && wrote == Some(true)
+}
+
+fn exotic_value_brand(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_proxy()
+        || value.is_array()
+        || value.is_array_buffer()
+        || value.is_shared_array_buffer()
+        || value.is_array_buffer_view()
+        || value.is_data_view()
+        || value.is_typed_array()
+        || value.is_date()
+        || value.is_reg_exp()
+        || value.is_map()
+        || value.is_set()
+        || value.is_weak_map()
+        || value.is_weak_set()
+        || value.is_weak_ref()
+        || value.is_map_iterator()
+        || value.is_set_iterator()
+        || value.is_promise()
+        || value.is_function()
+        || value.is_async_function()
+        || value.is_generator_function()
+        || value.is_generator_object()
+        || value.is_arguments_object()
+        || value.is_native_error()
+        || value.is_string_object()
+        || value.is_number_object()
+        || value.is_boolean_object()
+        || value.is_symbol_object()
+        || value.is_big_int_object()
+        || value.is_module_namespace_object()
+        || value.is_wasm_memory_object()
+        || value.is_wasm_module_object()
+        || value.is_wasm_null()
+        || value.is_external()
 }
 
 #[cfg(test)]
@@ -776,6 +1307,7 @@ mod tests {
             PasswordErrorCode::NoExecutor,
             PasswordErrorCode::Random,
             PasswordErrorCode::Detached,
+            PasswordErrorCode::Shared,
             PasswordErrorCode::Internal,
             PasswordErrorCode::Type,
             PasswordErrorCode::Range,
@@ -814,7 +1346,7 @@ mod tests {
     #[test]
     fn shared_budget_constants_are_the_documented_values() {
         assert_eq!(MAX_PENDING_ASYNC_JOBS, 64);
-        assert_eq!(MAX_PENDING_ASYNC_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_PENDING_ASYNC_BYTES, 80 * 1024 * 1024);
         assert_eq!(MIN_BCRYPT_COST, 4);
         assert_eq!(MAX_BCRYPT_COST, 16);
         assert_eq!(DEFAULT_BCRYPT_COST, 10);

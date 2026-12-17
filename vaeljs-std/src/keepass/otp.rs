@@ -332,7 +332,8 @@ pub fn encode_base32(bytes: &[u8]) -> String {
 /// Returns `VAEL_KEEPASS_MALFORMED` for an unsupported or malformed URI. The
 /// URI is not echoed.
 pub fn parse_otp_uri(uri: &str) -> Result<OtpConfig, KeePassError> {
-    let parsed = OtpUri::parse(uri).map_err(KeePassError::from_kdbx)?;
+    let otp_uri = Zeroizing::new(uri.to_owned());
+    let parsed = OtpUri::parse(otp_uri.as_str()).map_err(KeePassError::from_kdbx)?;
     // `OtpUri` fields are encapsulated in neotales-keepass 0.1; use the
     // accessor methods. The secret is already decoded at parse time.
     let secret_length = parsed.secret().len();
@@ -378,7 +379,16 @@ pub fn totp(params: &TotpParams, timestamp: u64) -> Result<String, KeePassError>
     // 0.1 generation is fallible (empty secret / digit validation) and
     // returns a redacted `SecretString`.
     if params.encoder == OtpEncoderOption::Steam {
-        return Totp::generate_steam(secret.expose(), timestamp)
+        if secret.expose().len() < 16 {
+            return Err(KeePassError::new(
+                KeePassErrorCode::Invalid,
+                "Steam OTP secret must be at least 16 bytes",
+            ));
+        }
+        // The crate helper divides by a hard-coded 30s step. Pass
+        // `counter * 30` so the generated counter matches `params.period`.
+        let counter = timestamp / params.period;
+        return Totp::generate_steam(secret.expose(), counter.saturating_mul(30))
             .map(|code| code.as_str().to_owned())
             .map_err(KeePassError::from_kdbx);
     }
@@ -437,12 +447,19 @@ pub fn verify_totp(
         ));
     }
     let secret = decode_secret(&params.secret)?;
+    if secret.expose().len() < 16 {
+        return Err(KeePassError::new(
+            KeePassErrorCode::Invalid,
+            "OTP secret must be at least 16 bytes",
+        ));
+    }
     if params.encoder == OtpEncoderOption::Steam {
         let step = params.period;
         let start = (timestamp / step).saturating_sub(window);
         let end = (timestamp / step).saturating_add(window);
         return Ok((start..=end).any(|counter| {
-            Totp::generate_steam(secret.expose(), counter.saturating_mul(step))
+            // `generate_steam` always divides its timestamp by 30.
+            Totp::generate_steam(secret.expose(), counter.saturating_mul(30))
                 .map(|generated| constant_time_eq(code.as_bytes(), generated.as_str().as_bytes()))
                 .unwrap_or(false)
         }));
@@ -526,6 +543,16 @@ pub fn write_otp(entry: &mut neotales_keepass::Entry, uri: &OtpUri) -> Result<()
 /// Returns `VAEL_KEEPASS_MALFORMED` for invalid parameters.
 pub fn uri_from_params(params: OtpUriParams<'_>) -> Result<OtpUri, KeePassError> {
     OtpUri::from_params(params).map_err(KeePassError::from_kdbx)
+}
+
+/// Formats a parsed OTP URI into a zeroizing buffer.
+///
+/// The returned string is the raw `otpauth://` value. Callers must drop it
+/// after copying it across the engine boundary.
+#[must_use]
+pub fn reveal_otp_uri(uri: &OtpUri) -> Zeroizing<String> {
+    let secret = uri.to_uri_string();
+    Zeroizing::new(secret.as_str().to_owned())
 }
 
 /// Removes every OTP field from an entry and reports whether any existed.

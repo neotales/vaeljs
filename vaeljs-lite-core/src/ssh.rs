@@ -336,18 +336,35 @@ impl Drop for PanicCloseGuard<'_> {
     }
 }
 
+fn operation_timed_out(timed_out: Option<&AtomicBool>) -> bool {
+    timed_out.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 fn run_on_connection<R>(
     inner: &Arc<SshConnInner>,
-    _in_flight: InFlightGuard,
+    _in_flight: &InFlightGuard,
+    timed_out: Option<&AtomicBool>,
     op: impl FnOnce(&mut Connection) -> std::result::Result<R, SshError>,
 ) -> std::result::Result<R, (SshError, bool)> {
     let _panic_guard = PanicCloseGuard { inner };
+    // A queued watchdog abort removes the connection and would otherwise
+    // surface as `Closed`. Check the operation flag first so `exec` reports
+    // `VAEL_SSH_TIMEOUT`.
+    if operation_timed_out(timed_out) {
+        return Err((SshError::Timeout, true));
+    }
     let Ok(mut guard) = inner.conn.lock() else {
+        if operation_timed_out(timed_out) {
+            return Err((SshError::Timeout, true));
+        }
         inner.close_abortive();
         return Err((SshError::Closed, true));
     };
     let Some(conn) = guard.as_mut() else {
         drop(guard);
+        if operation_timed_out(timed_out) {
+            return Err((SshError::Timeout, true));
+        }
         inner.close_abortive();
         return Err((SshError::Closed, true));
     };
@@ -369,10 +386,16 @@ fn run_on_connection<R>(
     if conn_closed || abort_closed || post_abort_closed {
         inner.close_abortive();
     }
+    let watchdog = operation_timed_out(timed_out);
     match op_res {
         Ok(val) => Ok(val),
         Err(err) => {
-            if abort_closed || post_abort_closed {
+            // A watchdog abort closes the socket and surfaces as `Closed`.
+            // The caller that armed the deadline distinguishes that from a
+            // real close via `timed_out` and reports `VAEL_SSH_TIMEOUT`.
+            if watchdog && (abort_closed || post_abort_closed || matches!(err, SshError::Closed)) {
+                Err((SshError::Timeout, true))
+            } else if abort_closed || post_abort_closed {
                 Err((SshError::Closed, true))
             } else {
                 Err((err, conn_closed))
@@ -474,7 +497,10 @@ impl LiteSshState {
         let Some(pool) = self.pool.as_ref() else {
             return Err(SshError::internal());
         };
-        pool.submit(job).map_err(|_| SshError::internal())
+        pool.submit(job).map_err(|err| match err {
+            crate::reactor::WorkerDispatchError::QueueFull => SshError::Timeout,
+            crate::reactor::WorkerDispatchError::Closed => SshError::Closed,
+        })
     }
 }
 
@@ -542,8 +568,87 @@ pub(super) fn connection_proto<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         proto.prop(atom, Property::from(async_dispose_fn))?;
     }
 
+    let exec_fn = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| {
+            let id = connection_id(&ctx, &this.0)?;
+            exec_connection_async(&ctx, id, args)
+        },
+    )?
+    .with_name("exec")?
+    .with_length(1)?;
+    let exec_sync_fn = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| {
+            let id = connection_id(&ctx, &this.0)?;
+            exec_connection(&ctx, id, args)
+        },
+    )?
+    .with_name("execSync")?
+    .with_length(1)?;
+    let close_fn = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| {
+            let id = connection_id(&ctx, &this.0)?;
+            close_connection_async(&ctx, id, args)
+        },
+    )?
+    .with_name("close")?
+    .with_length(0)?;
+    let close_sync_fn = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| {
+            let id = connection_id(&ctx, &this.0)?;
+            close_connection(&ctx, id, args)
+        },
+    )?
+    .with_name("closeSync")?
+    .with_length(0)?;
+    proto.prop("exec", Property::from(exec_fn).enumerable().configurable())?;
+    proto.prop(
+        "execSync",
+        Property::from(exec_sync_fn).enumerable().configurable(),
+    )?;
+    proto.prop(
+        "close",
+        Property::from(close_fn).enumerable().configurable(),
+    )?;
+    proto.prop(
+        "closeSync",
+        Property::from(close_sync_fn).enumerable().configurable(),
+    )?;
+    proto.prop(
+        "closed",
+        Accessor::from(|ctx: Ctx<'js>, this: This<Value<'js>>| -> Result<bool> {
+            let id = connection_id(&ctx, &this.0)?;
+            is_connection_closed(&ctx, id)
+        })
+        .configurable(),
+    )?;
+    proto.prop(
+        "sftp",
+        Accessor::from(
+            |ctx: Ctx<'js>, this: This<Value<'js>>| -> Result<Object<'js>> {
+                let id = connection_id(&ctx, &this.0)?;
+                let object = this
+                    .0
+                    .as_object()
+                    .ok_or_else(|| Exception::throw_type(&ctx, "SshConnection expected"))?;
+                build_sftp_object(&ctx, id, object)
+            },
+        )
+        .configurable(),
+    )?;
+
     freeze_native(ctx, &proto)?;
     Ok(proto)
+}
+
+fn connection_id<'js>(ctx: &Ctx<'js>, this: &Value<'js>) -> Result<u32> {
+    this.as_object()
+        .and_then(Class::<SshConnectionBrand>::from_object)
+        .map(|cls| cls.borrow().id)
+        .ok_or_else(|| Exception::throw_type(ctx, "SshConnection expected"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -973,20 +1078,37 @@ fn parse_connect_options<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Conn
     )
     .map_err(|e| throw_ssh_error(ctx, e))?;
 
-    let host_key = optional_bytes(
-        ctx,
-        fields.host_key.as_ref(),
-        "hostKey must be a Uint8Array",
-        MAX_HOST_KEY_BYTES,
-    )?;
     let known_hosts = optional_string(
         ctx,
         fields.known_hosts.as_ref(),
         "knownHosts must be a string",
         MAX_KNOWN_HOSTS_BYTES,
     )?;
-    let trust = HostTrust::from_parts(host_key.as_deref(), known_hosts.as_deref())
-        .map_err(|e| throw_ssh_error(ctx, e))?;
+    let trust = if fields
+        .host_key
+        .as_ref()
+        .is_some_and(|value| value.is_string())
+    {
+        if known_hosts.is_some() {
+            return Err(throw_ssh_error(ctx, SshError::HostKeyRequired));
+        }
+        let text = required_string(
+            ctx,
+            fields.host_key.as_ref(),
+            "hostKey must be a Uint8Array or string",
+            MAX_HOST_KEY_BYTES,
+        )?;
+        HostTrust::host_key_text(&text).map_err(|e| throw_ssh_error(ctx, e))?
+    } else {
+        let host_key = optional_bytes(
+            ctx,
+            fields.host_key.as_ref(),
+            "hostKey must be a Uint8Array or string",
+            MAX_HOST_KEY_BYTES,
+        )?;
+        HostTrust::from_parts(host_key.as_deref(), known_hosts.as_deref())
+            .map_err(|e| throw_ssh_error(ctx, e))?
+    };
 
     let connect_timeout = Duration::from_millis(optional_int_range(
         ctx,
@@ -1016,7 +1138,8 @@ fn parse_connect_options<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Conn
     Ok(ConnectOptions::new(host, port, username, auth, trust)
         .with_connect_timeout(connect_timeout)
         .with_exec_timeout(exec_timeout)
-        .with_sftp_timeout(sftp_timeout))
+        .with_sftp_timeout(sftp_timeout)
+        .with_connect_deadline(std::time::Instant::now() + connect_timeout))
 }
 
 fn connect_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
@@ -1107,6 +1230,12 @@ fn connect_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js
 }
 
 fn connect_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = args;
+        return Err(throw_ssh_error(&ctx, SshError::internal()));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if args.0.len() != 1 {
         return Err(Exception::throw_type(
             &ctx,
@@ -1180,7 +1309,13 @@ fn build_sftp_object<'js>(ctx: &Ctx<'js>, id: u32, conn: &Object<'js>) -> Result
                 let run = |ctx: &Ctx<'js>| {
                     let work = parse_memory_transfer(ctx, &args, write, text)?;
                     if asynchronous {
-                        run_async_conn_op(ctx, id, work, memory_output_to_js)
+                        run_async_conn_op(
+                            ctx,
+                            id,
+                            vaeljs_std::ssh::QueuedOp::SftpTransfer,
+                            work,
+                            memory_output_to_js,
+                        )
                     } else {
                         memory_output_to_js(ctx, run_sync_conn_op(ctx, id, work)?)
                     }
@@ -1254,50 +1389,6 @@ fn build_connection_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> 
             .restore(ctx)?
     };
     let conn = Class::instance_proto(SshConnectionBrand { id }, proto)?;
-    let exec_async_fn =
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-            exec_connection_async(&ctx, id, args)
-        })?
-        .with_name("exec")?
-        .with_length(1)?;
-    let exec_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-        exec_connection(&ctx, id, args)
-    })?
-    .with_name("execSync")?
-    .with_length(1)?;
-    let close_async_fn =
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-            close_connection_async(&ctx, id, args)
-        })?
-        .with_name("close")?
-        .with_length(0)?;
-    let close_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-        close_connection(&ctx, id, args)
-    })?
-    .with_name("closeSync")?
-    .with_length(0)?;
-    let sftp_obj = build_sftp_object(ctx, id, &conn)?;
-    conn.prop(
-        "exec",
-        Property::from(exec_async_fn).writable().configurable(),
-    )?;
-    conn.prop(
-        "execSync",
-        Property::from(exec_fn).writable().configurable(),
-    )?;
-    conn.prop(
-        "close",
-        Property::from(close_async_fn).writable().configurable(),
-    )?;
-    conn.prop(
-        "closeSync",
-        Property::from(close_fn).writable().configurable(),
-    )?;
-    conn.prop(
-        "closed",
-        Accessor::from(move |ctx: Ctx<'js>| is_connection_closed(&ctx, id)).configurable(),
-    )?;
-    conn.prop("sftp", Property::from(sftp_obj).writable().configurable())?;
     freeze_native(ctx, &conn)?;
     register_gc(ctx, &conn, id)?;
     slot_guard.id = None;
@@ -1329,7 +1420,7 @@ fn run_sync_conn_op<R>(
     op: impl FnOnce(&mut Connection) -> std::result::Result<R, SshError>,
 ) -> Result<R> {
     let (inner, guard) = acquire_op_from_ctx(ctx, id)?;
-    let res = run_on_connection(&inner, guard, op);
+    let res = run_on_connection(&inner, &guard, None, op);
     match res {
         Ok(val) => {
             if inner.closed.load(Ordering::Acquire) {
@@ -1349,6 +1440,7 @@ fn run_sync_conn_op<R>(
 fn run_async_conn_op<'js, R, F, M>(
     ctx: &Ctx<'js>,
     id: u32,
+    kind: vaeljs_std::ssh::QueuedOp,
     work: F,
     map_ok: M,
 ) -> Result<Value<'js>>
@@ -1378,9 +1470,127 @@ where
         drop(reactor);
 
         let worker_inner = Arc::clone(&inner);
+        let enqueued = std::time::Instant::now();
+        let deadline = {
+            let guard = inner.conn.lock().unwrap_or_else(|err| err.into_inner());
+            guard
+                .as_ref()
+                .map(|conn| conn.deadline_from(enqueued, kind))
+                .unwrap_or(enqueued)
+        };
+        let deadline_inner = Arc::clone(&inner);
+        let settle_if_queued = matches!(
+            kind,
+            vaeljs_std::ssh::QueuedOp::Exec
+                | vaeljs_std::ssh::QueuedOp::SftpMetadata
+                | vaeljs_std::ssh::QueuedOp::SftpTransfer
+        );
+        // `started` flips when the worker dequeues the job. `settle_slot` is
+        // taken by whichever side settles the JS promise first. `finished` is
+        // claimed by whichever side completes first: the worker, or the
+        // watchdog. A watchdog that loses must not close a healthy connection.
+        let started = Arc::new(AtomicBool::new(false));
+        let settle_slot = Arc::new(Mutex::new(Some(())));
+        let finished = Arc::new(AtomicBool::new(false));
+        let deadline_started = Arc::clone(&started);
+        let deadline_slot = Arc::clone(&settle_slot);
+        let deadline_finished = Arc::clone(&finished);
+        let deadline_completions = Arc::clone(&completions);
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let deadline_timed_out = Arc::clone(&timed_out);
+        let deadline_id = Arc::new(std::sync::Mutex::new(
+            completions.register_deadline_callback(
+                deadline,
+                Box::new(move || {
+                    if deadline_finished.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    deadline_timed_out.store(true, Ordering::Release);
+                    deadline_inner.close_abortive();
+                    if !settle_if_queued || deadline_started.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let taken = deadline_slot
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .take();
+                    if taken.is_none() {
+                        return;
+                    }
+                    deadline_completions.push_resolve(
+                        op_id,
+                        Box::new(|ctx| {
+                            Ok(JsOutcome::Reject(make_ssh_error(ctx, SshError::Timeout)?))
+                        }),
+                    );
+                }),
+            ),
+        ));
+        let worker_deadline = Arc::clone(&deadline_id);
+        let worker_completions = Arc::clone(&completions);
+        let worker_started = Arc::clone(&started);
+        let worker_slot = Arc::clone(&settle_slot);
+        let worker_timed_out = Arc::clone(&timed_out);
+        let worker_finished = Arc::clone(&finished);
         let dispatch_res = state.ssh_state.borrow_mut().spawn_worker(Box::new(move || {
-            let result = run_on_connection(&worker_inner, guard, work);
-            completions.push_resolve(
+            // Keep the outer deadline armed for the whole operation. Cancelling
+            // it when the worker starts let a stalled transfer run past the
+            // enqueue budget. Claim `finished` before releasing the in-flight
+            // guard and before cancelling, so a late watchdog cannot close a
+            // healthy reused connection.
+            let cancel_watchdog = || {
+                if let Some(id) = worker_deadline
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .take()
+                {
+                    worker_completions.cancel_deadline_callback(id);
+                }
+            };
+            worker_started.store(true, Ordering::Release);
+            if worker_slot
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take()
+                .is_none()
+            {
+                // The queued-timeout watchdog already rejected the promise.
+                let _already_timed_out = worker_finished.swap(true, Ordering::AcqRel);
+                drop(guard);
+                cancel_watchdog();
+                return;
+            }
+            let result = run_on_connection(
+                &worker_inner,
+                &guard,
+                Some(&worker_timed_out),
+                move |conn| {
+                    conn.note_enqueued(enqueued);
+                    conn.set_operation_deadline(deadline);
+                    work(conn)
+                },
+            );
+            let already_timed_out = worker_finished.swap(true, Ordering::AcqRel);
+            drop(guard);
+            let timed_out = already_timed_out || worker_timed_out.load(Ordering::Acquire);
+            if !already_timed_out {
+                cancel_watchdog();
+            }
+            if timed_out {
+                // The watchdog won the finish race and already closed the
+                // socket. Settle once here; the callback does not settle a
+                // started operation, and a queued callback that already took
+                // the slot returned above.
+                worker_completions.push_resolve(
+                    op_id,
+                    Box::new(move |ctx| {
+                        let _ = close_and_unregister_ssh(ctx, id);
+                        Ok(JsOutcome::Reject(make_ssh_error(ctx, SshError::Timeout)?))
+                    }),
+                );
+                return;
+            }
+            worker_completions.push_resolve(
                 op_id,
                 Box::new(move |ctx| match result {
                     Ok(val) => {
@@ -1405,7 +1615,15 @@ where
             );
         }));
         if let Err(err) = dispatch_res {
-            let _ = state.reactor.borrow_mut().cancel_op(op_id);
+            // The job never started. Do not fire the abortive socket shutdown.
+            if let Some(id) = deadline_id
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take()
+            {
+                completions.cancel_deadline_callback(id);
+            }
+            let _ = state.reactor.borrow_mut().take_pending_promise(op_id);
             return Err(throw_ssh_error(ctx, err));
         }
         Ok(promise.into_value())
@@ -1643,10 +1861,14 @@ fn parse_download_args<'js>(
     require_string_arg(ctx, &args.0[1], "localPath must be a string")?;
     let mut max_bytes_val: Option<Value<'js>> = None;
     let mut overwrite_val: Option<Value<'js>> = None;
+    let mut mode_val: Option<Value<'js>> = None;
+    let mut follow_symlinks_val: Option<Value<'js>> = None;
     parse_options(ctx, args.0.get(2), opts_msg, |ctx, key, val| {
         match key {
             "maxBytes" => max_bytes_val = Some(val.clone()),
             "overwrite" => overwrite_val = Some(val.clone()),
+            "mode" => mode_val = Some(val.clone()),
+            "followSymlinks" => follow_symlinks_val = Some(val.clone()),
             _ => {
                 return Err(Exception::throw_type(
                     ctx,
@@ -1656,6 +1878,13 @@ fn parse_download_args<'js>(
         }
         Ok(())
     })?;
+    #[cfg(not(unix))]
+    if mode_val.is_some() {
+        return Err(throw_ssh_error(
+            ctx,
+            SshError::argument("mode is not applied to downloads on this platform"),
+        ));
+    }
     let transfer_opts = SftpTransferOptions {
         max_bytes: optional_int_range(
             ctx,
@@ -1671,7 +1900,13 @@ fn parse_download_args<'js>(
             true,
             "overwrite must be a boolean",
         )?,
-        ..SftpTransferOptions::default()
+        mode: optional_mode(ctx, mode_val.as_ref())?,
+        follow_symlinks: optional_bool(
+            ctx,
+            follow_symlinks_val.as_ref(),
+            false,
+            "followSymlinks must be a boolean",
+        )?,
     };
     ensure_connection_open(ctx, id)?;
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
@@ -1709,6 +1944,7 @@ fn parse_memory_transfer<'js>(
     }
     let path = copy_remote_path(ctx, &args.0[0])?;
     let mut options = SftpWriteOptions::default();
+    let mut follow_symlinks = false;
     parse_options(
         ctx,
         args.0.get(required),
@@ -1730,6 +1966,10 @@ fn parse_memory_transfer<'js>(
                         optional_bool(ctx, Some(value), true, "overwrite must be a boolean")?
                 }
                 "mode" if write => options.mode = optional_mode(ctx, Some(value))?,
+                "followSymlinks" if !write => {
+                    follow_symlinks =
+                        optional_bool(ctx, Some(value), false, "followSymlinks must be a boolean")?
+                }
                 _ => return Err(Exception::throw_type(ctx, "unknown SFTP file option")),
             }
             Ok(())
@@ -1751,10 +1991,10 @@ fn parse_memory_transfer<'js>(
             .sftp_write_file(&path, &bytes, &options)
             .map(|()| MemoryOutput::Unit),
         None if text => conn
-            .sftp_read_text_file(&path, options.max_bytes)
+            .sftp_read_text_file(&path, options.max_bytes, follow_symlinks)
             .map(MemoryOutput::Text),
         None => conn
-            .sftp_read_file(&path, options.max_bytes)
+            .sftp_read_file(&path, options.max_bytes, follow_symlinks)
             .map(MemoryOutput::Bytes),
     })
 }
@@ -1766,6 +2006,7 @@ fn sftp_stat_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Resu
         run_async_conn_op(
             ctx,
             id,
+            vaeljs_std::ssh::QueuedOp::SftpMetadata,
             move |conn| conn.sftp_stat(&remote_path),
             |ctx, stat| Ok(sftp_stat_to_js(ctx, stat)?.into_value()),
         )
@@ -1791,6 +2032,7 @@ fn sftp_read_dir_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> 
         run_async_conn_op(
             ctx,
             id,
+            vaeljs_std::ssh::QueuedOp::SftpMetadata,
             move |conn| conn.sftp_read_dir(&remote_path, max_entries),
             |ctx, entries| Ok(sftp_dir_entries_to_js(ctx, entries)?.into_value()),
         )
@@ -1823,6 +2065,7 @@ fn sftp_mkdir_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Res
         run_async_conn_op(
             ctx,
             id,
+            vaeljs_std::ssh::QueuedOp::SftpMetadata,
             move |conn| conn.sftp_mkdir(&remote_path, mode),
             |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
         )
@@ -1847,6 +2090,7 @@ fn sftp_remove_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Re
         run_async_conn_op(
             ctx,
             id,
+            vaeljs_std::ssh::QueuedOp::SftpMetadata,
             move |conn| conn.sftp_remove(&remote_path),
             |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
         )
@@ -1866,6 +2110,7 @@ fn sftp_rmdir_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Res
         run_async_conn_op(
             ctx,
             id,
+            vaeljs_std::ssh::QueuedOp::SftpMetadata,
             move |conn| conn.sftp_rmdir(&remote_path),
             |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
         )
@@ -1890,6 +2135,7 @@ fn sftp_upload_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Re
         run_async_conn_op(
             ctx,
             id,
+            vaeljs_std::ssh::QueuedOp::SftpTransfer,
             move |conn| conn.sftp_upload(Path::new(&local_path), &remote_path, &transfer_opts),
             |ctx, res| Ok(sftp_transfer_result_to_js(ctx, res)?.into_value()),
         )
@@ -1922,6 +2168,7 @@ fn sftp_download_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> 
         run_async_conn_op(
             ctx,
             id,
+            vaeljs_std::ssh::QueuedOp::SftpTransfer,
             move |conn| conn.sftp_download(&remote_path, Path::new(&local_path), &transfer_opts),
             |ctx, res| Ok(sftp_transfer_result_to_js(ctx, res)?.into_value()),
         )
@@ -1961,6 +2208,8 @@ fn read_command<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Vec<u8>> {
 }
 
 fn exec_output_to_js<'js>(ctx: &Ctx<'js>, id: u32, output: ExecOutput) -> Result<Object<'js>> {
+    let stdout_owned = output.stdout.clone();
+    let stderr_owned = output.stderr.clone();
     let (stdout, stderr) = match TypedArray::<u8>::new(ctx.clone(), output.stdout)
         .and_then(|stdout| Ok((stdout, TypedArray::<u8>::new(ctx.clone(), output.stderr)?)))
     {
@@ -1971,6 +2220,7 @@ fn exec_output_to_js<'js>(ctx: &Ctx<'js>, id: u32, output: ExecOutput) -> Result
         }
     };
     let result = Object::new(ctx.clone())?;
+    crate::native::set_null_proto(ctx, &result)?;
     result.prop(
         "stdout",
         Property::from(stdout)
@@ -1992,26 +2242,44 @@ fn exec_output_to_js<'js>(ctx: &Ctx<'js>, id: u32, output: ExecOutput) -> Result
             .enumerable()
             .configurable(),
     )?;
-    for (method, field) in [("text", "stdout"), ("stderrText", "stderr")] {
-        result.prop(
-            method,
-            Property::from(Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, this: This<Object<'js>>| -> Result<String> {
-                    let bytes = copy_bytes(
-                        &ctx,
-                        &this.0.get(field)?,
-                        "expected Uint8Array",
-                        MAX_OUTPUT_BYTES,
-                    )?;
-                    Ok(String::from_utf8_lossy(&bytes).into_owned())
-                },
-            )?)
+    let signal = match output.signal {
+        Some(signal) => rquickjs::String::from_str(ctx.clone(), &signal)?.into_value(),
+        None => Value::new_null(ctx.clone()),
+    };
+    result.prop(
+        "signal",
+        Property::from(signal)
             .writable()
             .enumerable()
             .configurable(),
-        )?;
-    }
+    )?;
+    let stdout_text = String::from_utf8_lossy(&stdout_owned).into_owned();
+    let stderr_text = String::from_utf8_lossy(&stderr_owned).into_owned();
+    let text_fn = Function::new(ctx.clone(), move |_ctx: Ctx<'js>| -> Result<String> {
+        Ok(stdout_text.clone())
+    })?
+    .with_name("text")?
+    .with_length(0)?;
+    let stderr_text_fn = Function::new(ctx.clone(), move |_ctx: Ctx<'js>| -> Result<String> {
+        Ok(stderr_text.clone())
+    })?
+    .with_name("stderrText")?
+    .with_length(0)?;
+    result.prop(
+        "text",
+        Property::from(text_fn)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    result.prop(
+        "stderrText",
+        Property::from(stderr_text_fn)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    freeze_native(ctx, &result)?;
     Ok(result)
 }
 
@@ -2032,6 +2300,7 @@ fn exec_connection_async<'js>(
         run_async_conn_op(
             ctx,
             id,
+            vaeljs_std::ssh::QueuedOp::Exec,
             move |conn| conn.exec(&command),
             move |ctx, output| Ok(exec_output_to_js(ctx, id, output)?.into_value()),
         )

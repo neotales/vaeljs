@@ -22,7 +22,7 @@ use std::fmt;
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{AeadInOut, KeyInit, Nonce, Tag};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Length of an AES-256 key in bytes.
 pub const KEY_LEN: usize = 32;
@@ -294,32 +294,35 @@ fn encrypt_with_nonce(
     envelope.push(VERSION);
     envelope.push(ALGORITHM_AES_256_GCM);
     envelope.extend_from_slice(&nonce);
+    let body_start = envelope.len();
+    envelope.extend_from_slice(&plaintext);
 
     let mut aad = Vec::new();
     aad.try_reserve_exact(aad_capacity(associated_data.len())?)
         .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Limit))?;
-    aad.extend_from_slice(&envelope);
+    aad.extend_from_slice(&envelope[..body_start]);
     aad.extend_from_slice(associated_data);
 
     let nonce_arr = Nonce::<Aes256Gcm>::from(nonce);
     let tag = cipher
-        .encrypt_inout_detached(&nonce_arr, &aad, plaintext.as_mut_slice().into())
+        .encrypt_inout_detached(&nonce_arr, &aad, (&mut envelope[body_start..]).into())
         .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Limit))?;
 
-    envelope.extend_from_slice(&plaintext);
     envelope.extend_from_slice(tag.as_slice());
+    plaintext.zeroize();
     Ok(envelope)
 }
 
 /// Decrypt and authenticate one versioned NEO1 envelope.
 ///
-/// `key` must be exactly 32 bytes. On success, reuses `envelope`'s buffer for
-/// the plaintext. Fails with [`EnvelopeErrorCode::Key`],
+/// `key` must be exactly 32 bytes. On success, copies the authenticated
+/// plaintext into a buffer whose capacity equals its length, then wipes the
+/// envelope. Fails with [`EnvelopeErrorCode::Key`],
 /// [`EnvelopeErrorCode::Format`], [`EnvelopeErrorCode::Limit`], or
 /// [`EnvelopeErrorCode::Authentication`], never returning unauthenticated bytes.
 pub fn decrypt(
     key: &[u8],
-    mut envelope: Vec<u8>,
+    envelope: Vec<u8>,
     associated_data: &[u8],
     limits: CryptoLimits,
 ) -> Result<Vec<u8>, EnvelopeError> {
@@ -354,6 +357,9 @@ pub fn decrypt(
     aad.extend_from_slice(&envelope[..HEADER_LEN + NONCE_LEN]);
     aad.extend_from_slice(associated_data);
 
+    // Own the envelope before in-place decryption so a later output allocation
+    // failure still wipes any recovered plaintext when this guard drops.
+    let mut envelope = Zeroizing::new(envelope);
     let tag_start = envelope.len() - TAG_LEN;
     let (body, tag) = envelope.split_at_mut(tag_start);
     let mut nonce = [0u8; NONCE_LEN];
@@ -366,9 +372,12 @@ pub fn decrypt(
         .decrypt_inout_detached(&nonce, &aad, ciphertext.into(), &tag)
         .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Authentication))?;
 
-    envelope.drain(..HEADER_LEN + NONCE_LEN);
-    envelope.truncate(ciphertext_len);
-    Ok(envelope)
+    let mut plaintext = Vec::new();
+    plaintext
+        .try_reserve_exact(ciphertext_len)
+        .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Limit))?;
+    plaintext.extend_from_slice(&envelope[HEADER_LEN + NONCE_LEN..tag_start]);
+    Ok(plaintext)
 }
 
 fn fill_random(bytes: &mut [u8]) -> Result<(), EnvelopeError> {
@@ -402,13 +411,22 @@ pub fn random_bytes(length: usize) -> Result<Vec<u8>, EnvelopeError> {
     Ok(std::mem::take(&mut *bytes))
 }
 
+/// Largest magnitude that round-trips through a JavaScript number exactly.
+pub const MAX_JS_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
 /// Returns a cryptographically random integer uniformly sampled in `[min, max)`
 /// using rejection sampling with zero modulo bias.
 ///
-/// Requires `max > min` and `max - min <= 2^48 - 1` ([`MAX_RANDOM_INT_RANGE`]).
-/// Rejects invalid bounds with [`EnvelopeErrorCode::Limit`] and OS CSPRNG
-/// failures with [`EnvelopeErrorCode::Random`].
+/// Requires `max > min`, both bounds inside [`MAX_JS_SAFE_INTEGER`], and
+/// `max - min <= 2^48 - 1` ([`MAX_RANDOM_INT_RANGE`]). Rejects invalid bounds
+/// with [`EnvelopeErrorCode::Limit`] and OS CSPRNG failures with
+/// [`EnvelopeErrorCode::Random`].
 pub fn random_int(min: i64, max: i64) -> Result<i64, EnvelopeError> {
+    // Reject before sampling. An `i64` outside the safe-integer range is not
+    // exact as `f64`, so the JavaScript result could round up to `max`.
+    if min < -MAX_JS_SAFE_INTEGER || max > MAX_JS_SAFE_INTEGER {
+        return Err(EnvelopeError::new(EnvelopeErrorCode::Limit));
+    }
     if max <= min {
         return Err(EnvelopeError::new(EnvelopeErrorCode::Limit));
     }

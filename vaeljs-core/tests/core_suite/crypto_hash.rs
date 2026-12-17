@@ -141,13 +141,15 @@ const viewDigest = createHash("sha256").update(view).digest("hex");
 const abc = createHash("sha256").update("bc").digest("hex");
 if (viewDigest !== abc) throw new Error("offset view");
 
-// A SharedArrayBuffer-backed view.
+// A SharedArrayBuffer-backed view cannot be copied as one coherent snapshot.
 const shared = new SharedArrayBuffer(8);
 const sharedView = new Uint8Array(shared, 2, 3);
 sharedView.set([0x61, 0x62, 0x63]);
-if (createHash("sha256").update(sharedView).digest("hex") !==
-    createHash("sha256").update("abc").digest("hex")) {
-    throw new Error("shared view");
+try {
+    createHash("sha256").update(sharedView);
+    throw new Error("shared view was accepted");
+} catch (error) {
+    if (error.code !== "VAEL_CRYPTO_SHARED") throw error;
 }
 
 // A resizable buffer, including growth and a length-tracking view.
@@ -165,13 +167,15 @@ if (tracking.length !== 12) throw new Error("tracking view did not grow");
 const trackingDigest = createHash("sha256").update(tracking).digest("hex");
 if (trackingDigest.length !== 64) throw new Error("tracking view");
 
-// Shrinking until a fixed-length view is out of bounds exposes a zero-length
-// view; it hashes as empty rather than reading stale memory.
+// Shrinking until a fixed-length view is out of bounds is rejected, matching
+// QuickJS, rather than hashed as empty.
 resizable.resize(1);
 if (resizableView.length !== 0) throw new Error("out-of-bounds view is not empty");
-if (createHash("sha256").update(resizableView).digest("hex") !==
-    createHash("sha256").update("").digest("hex")) {
-    throw new Error("out-of-bounds view");
+try {
+    createHash("sha256").update(resizableView);
+    throw new Error("out-of-bounds view was accepted");
+} catch (error) {
+    if (error.code !== "VAEL_CRYPTO_DETACHED") throw error;
 }
 
 // Empty input still produces the empty-message digest.
@@ -791,7 +795,7 @@ if (hmacAsync !== registry.hmacAsync) throw new Error("named hmacAsync identity"
 if ("default" in crypto) throw new Error("crypto must not have a default export");
 if (import.meta.resolve("vael:crypto") !== "vael:crypto") throw new Error("resolve");
 if (import.meta.resolve("vael:crypto") !== "vael:crypto") throw new Error("alias resolve");
-if (Object.keys(registry).length !== 25) throw new Error("unexpected export count");
+if (Object.keys(registry).length !== 31) throw new Error("unexpected export count");
 "#,
     );
 }

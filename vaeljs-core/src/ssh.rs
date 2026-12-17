@@ -81,6 +81,17 @@ fn internal_error() -> BindingError {
 #[derive(Default)]
 struct SshCounts {
     open_connections: AtomicUsize,
+    pending_jobs: AtomicUsize,
+}
+
+struct PendingJobGuard {
+    counts: Arc<SshCounts>,
+}
+
+impl Drop for PendingJobGuard {
+    fn drop(&mut self) {
+        self.counts.pending_jobs.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct SshBlockingPool(Option<tokio::runtime::Runtime>);
@@ -130,6 +141,15 @@ impl SshState {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(BindingError::Ssh(SshError::Closed));
         }
+        self.counts
+            .pending_jobs
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_OPEN_CONNECTIONS).then_some(current + 1)
+            })
+            .map_err(|_| BindingError::Ssh(SshError::Timeout))?;
+        let permit = PendingJobGuard {
+            counts: Arc::clone(&self.counts),
+        };
         let mut guard = self.pool.lock().map_err(|_| internal_error())?;
         if guard.is_none() {
             let pool = SshBlockingPool::new().map_err(|_| internal_error())?;
@@ -138,7 +158,10 @@ impl SshState {
         let Some(handle) = guard.as_ref().and_then(SshBlockingPool::handle) else {
             return Err(internal_error());
         };
-        Ok(handle.spawn_blocking(work))
+        Ok(handle.spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        }))
     }
 }
 
@@ -1049,6 +1072,14 @@ fn exec_ok_to_v8<'s>(
         "status",
         v8::Number::new(scope, f64::from(output.status)).into(),
     );
+    match output
+        .signal
+        .as_deref()
+        .and_then(|signal| v8::String::new(scope, signal))
+    {
+        Some(signal) => set(scope, object, "signal", signal.into()),
+        None => set(scope, object, "signal", v8::null(scope).into()),
+    }
     object.into()
 }
 
@@ -1139,15 +1170,24 @@ fn parse_connect_options<'s>(
         passphrase,
     )?;
 
-    let host_key = match fields.host_key {
-        Some(v) => optional_bytes(scope, v, MAX_HOST_KEY_BYTES)?,
-        None => None,
-    };
     let known_hosts = match fields.known_hosts {
         Some(v) => optional_string(scope, v, MAX_KNOWN_HOSTS_BYTES)?,
         None => None,
     };
-    let trust = HostTrust::from_parts(host_key.as_deref(), known_hosts.as_deref())?;
+    let trust = match fields.host_key {
+        Some(v) if v.is_string() => {
+            if known_hosts.is_some() {
+                return Err(SshError::HostKeyRequired.into());
+            }
+            let text = required_string(scope, v, MAX_HOST_KEY_BYTES)?;
+            HostTrust::host_key_text(&text)?
+        }
+        Some(v) => {
+            let host_key = optional_bytes(scope, v, MAX_HOST_KEY_BYTES)?;
+            HostTrust::from_parts(host_key.as_deref(), known_hosts.as_deref())?
+        }
+        None => HostTrust::from_parts(None, known_hosts.as_deref())?,
+    };
 
     let connect_timeout = Duration::from_millis(
         match fields.connect_timeout_ms {
@@ -1174,7 +1214,8 @@ fn parse_connect_options<'s>(
     Ok(ConnectOptions::new(host, port, username, auth, trust)
         .with_connect_timeout(connect_timeout)
         .with_exec_timeout(exec_timeout)
-        .with_sftp_timeout(sftp_timeout))
+        .with_sftp_timeout(sftp_timeout)
+        .with_connect_deadline(std::time::Instant::now() + connect_timeout))
 }
 
 fn parse_read_dir_options<'s>(
@@ -1262,14 +1303,24 @@ fn parse_download_options<'s>(
 ) -> Result<SftpTransferOptions, BindingError> {
     let mut max_bytes_val = None;
     let mut overwrite_val = None;
+    let mut mode_val = None;
+    let mut follow_symlinks_val = None;
     parse_optional_options(scope, options, |_scope, key, val| {
         match key {
             "maxBytes" => max_bytes_val = Some(val),
             "overwrite" => overwrite_val = Some(val),
+            "mode" => mode_val = Some(val),
+            "followSymlinks" => follow_symlinks_val = Some(val),
             _ => return Err(type_error()),
         }
         Ok(())
     })?;
+    #[cfg(not(unix))]
+    if mode_val.is_some() {
+        return Err(BindingError::Ssh(vaeljs_std::ssh::SshError::argument(
+            "mode is not applied to downloads on this platform",
+        )));
+    }
     Ok(SftpTransferOptions {
         max_bytes: match max_bytes_val {
             Some(v) => optional_integer_in_range(v, 1, HARD_MAX_SFTP_BYTES)?,
@@ -1281,8 +1332,15 @@ fn parse_download_options<'s>(
             None => None,
         }
         .unwrap_or(true),
-        mode: None,
-        follow_symlinks: false,
+        mode: match mode_val {
+            Some(v) => optional_integer_in_range(v, 0, 0o7777)?.map(|n| n as u32),
+            None => None,
+        },
+        follow_symlinks: match follow_symlinks_val {
+            Some(v) => optional_bool(v)?,
+            None => None,
+        }
+        .unwrap_or(false),
     })
 }
 
@@ -1296,6 +1354,7 @@ enum MemoryTransfer {
     Read {
         max_bytes: u64,
         text: bool,
+        follow_symlinks: bool,
     },
     Write {
         bytes: Vec<u8>,
@@ -1317,6 +1376,7 @@ impl MemoryTransfer {
             .is_some_and(|value| value.is_true());
         let write = request.length() == 3;
         let mut parsed = SftpWriteOptions::default();
+        let mut follow_symlinks = false;
         parse_optional_options(scope, options, |_, key, value| {
             match key {
                 "maxBytes" => {
@@ -1327,6 +1387,9 @@ impl MemoryTransfer {
                 "mode" if write => {
                     parsed.mode = optional_integer_in_range(value, 0, 0o7777)?.map(|m| m as u32)
                 }
+                "followSymlinks" if !write => {
+                    follow_symlinks = optional_bool(value)?.unwrap_or(false)
+                }
                 _ => return Err(type_error()),
             }
             Ok(())
@@ -1335,6 +1398,7 @@ impl MemoryTransfer {
             return Ok(Self::Read {
                 max_bytes: parsed.max_bytes,
                 text,
+                follow_symlinks,
             });
         }
         let data = request.get_index(scope, 2).ok_or_else(type_error)?;
@@ -1356,14 +1420,16 @@ impl MemoryTransfer {
             Self::Read {
                 max_bytes,
                 text: true,
+                follow_symlinks,
             } => conn
-                .sftp_read_text_file(path, max_bytes)
+                .sftp_read_text_file(path, max_bytes, follow_symlinks)
                 .map(MemoryOutput::Text),
             Self::Read {
                 max_bytes,
                 text: false,
+                follow_symlinks,
             } => conn
-                .sftp_read_file(path, max_bytes)
+                .sftp_read_file(path, max_bytes, follow_symlinks)
                 .map(MemoryOutput::Bytes),
             Self::Write { bytes, options } => conn
                 .sftp_write_file(path, &bytes, &options)
@@ -1567,6 +1633,7 @@ impl<'a> ToV8<'a> for SshOpOutcome {
 async fn run_async_conn_op<R, F, M>(
     state: Rc<RefCell<OpState>>,
     rid: ResourceId,
+    kind: vaeljs_std::ssh::QueuedOp,
     pre_check: impl FnOnce() -> Result<F, BindingError>,
     map_ok: M,
 ) -> SshOpOutcome
@@ -1590,31 +1657,49 @@ where
         }
     };
     let worker_inner = Arc::clone(&inner);
+    let enqueued = std::time::Instant::now();
+    let deadline = {
+        let guard = inner.conn.lock().unwrap_or_else(|err| err.into_inner());
+        guard
+            .as_ref()
+            .map(|conn| conn.deadline_from(enqueued, kind))
+            .unwrap_or(enqueued)
+    };
     let join = match spawn_blocking_work(&state, move || {
-        run_on_connection(&worker_inner, in_flight, work)
+        run_on_connection(&worker_inner, in_flight, move |conn| {
+            conn.note_enqueued(enqueued);
+            conn.set_operation_deadline(deadline);
+            work(conn)
+        })
     }) {
         Ok(h) => h,
         Err(err) => {
             return SshOpOutcome::err(err, false);
         }
     };
+    let join = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), join);
     match join.await {
-        Ok(Ok(val)) => {
+        Ok(Ok(Ok(val))) => {
             if inner.closed.load(Ordering::Acquire) {
                 remove_closed_resource(&mut state.borrow_mut(), rid);
             }
             map_ok(val, &inner)
         }
-        Ok(Err((err, closed))) => {
+        Ok(Ok(Err((err, closed)))) => {
             if closed {
                 remove_closed_resource(&mut state.borrow_mut(), rid);
             }
             SshOpOutcome::from_conn_err(err, closed)
         }
-        Err(_) => {
+        Ok(Err(_)) => {
             inner.close_abortive();
             remove_closed_resource(&mut state.borrow_mut(), rid);
             SshOpOutcome::err(internal_error(), true)
+        }
+        Err(_) => {
+            inner.close_abortive();
+            remove_closed_resource(&mut state.borrow_mut(), rid);
+            SshOpOutcome::from_conn_err(SshError::Timeout, true)
         }
     }
 }
@@ -1761,6 +1846,7 @@ async fn op_vael_ssh_exec(
     run_async_conn_op(
         state,
         rid,
+        vaeljs_std::ssh::QueuedOp::Exec,
         move || {
             let cmd = validate_command(raw_cmd)?;
             Ok(move |conn: &mut Connection| conn.exec(&cmd))
@@ -1842,6 +1928,7 @@ async fn op_vael_ssh_sftp_stat(
     run_async_conn_op(
         state,
         rid,
+        vaeljs_std::ssh::QueuedOp::SftpMetadata,
         move || {
             let path = validate_remote_path(raw_remote)?;
             Ok(move |conn: &mut Connection| conn.sftp_stat(&path))
@@ -1893,6 +1980,7 @@ async fn op_vael_ssh_sftp_read_dir(
     run_async_conn_op(
         state,
         rid,
+        vaeljs_std::ssh::QueuedOp::SftpMetadata,
         move || {
             let path = validate_remote_path(raw_remote)?;
             Ok(move |conn: &mut Connection| conn.sftp_read_dir(&path, max_entries))
@@ -1950,6 +2038,7 @@ async fn op_vael_ssh_sftp_mkdir(
     run_async_conn_op(
         state,
         rid,
+        vaeljs_std::ssh::QueuedOp::SftpMetadata,
         move || {
             let path = validate_remote_path(raw_remote)?;
             Ok(move |conn: &mut Connection| conn.sftp_mkdir(&path, mode))
@@ -1999,6 +2088,7 @@ async fn op_vael_ssh_sftp_remove(
     run_async_conn_op(
         state,
         rid,
+        vaeljs_std::ssh::QueuedOp::SftpMetadata,
         move || {
             let path = validate_remote_path(raw_remote)?;
             Ok(move |conn: &mut Connection| conn.sftp_remove(&path))
@@ -2042,6 +2132,7 @@ async fn op_vael_ssh_sftp_rmdir(
     run_async_conn_op(
         state,
         rid,
+        vaeljs_std::ssh::QueuedOp::SftpMetadata,
         move || {
             let path = validate_remote_path(raw_remote)?;
             Ok(move |conn: &mut Connection| conn.sftp_rmdir(&path))
@@ -2095,6 +2186,7 @@ async fn op_vael_ssh_sftp_upload(
     run_async_conn_op(
         state,
         rid,
+        vaeljs_std::ssh::QueuedOp::SftpTransfer,
         move || {
             let local = validate_local_path(raw_local)?;
             let remote = validate_remote_path(raw_remote)?;
@@ -2164,6 +2256,7 @@ async fn op_vael_ssh_sftp_download(
     run_async_conn_op(
         state,
         rid,
+        vaeljs_std::ssh::QueuedOp::SftpTransfer,
         move || {
             let remote = validate_remote_path(raw_remote)?;
             let local = validate_local_path(raw_local)?;
@@ -2229,6 +2322,7 @@ async fn op_vael_ssh_sftp_memory(
     run_async_conn_op(
         state,
         rid,
+        vaeljs_std::ssh::QueuedOp::SftpTransfer,
         move || Ok(move |conn: &mut Connection| transfer.run(conn, &path)),
         |result, _| SshOpOutcome::Memory(result),
     )

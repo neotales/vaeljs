@@ -9,7 +9,7 @@
 // binds its properties.
 //
 // The exported list must match the properties of the `age` object in `vael.js`.
-// `vaeljs-core/tests/age.rs` asserts that the two lists are identical and that
+// `vaeljs-core/tests/core_suite/age.rs` asserts that the two lists are identical and that
 // each export is identity-equal to the registry property.
 //
 // This is the synchronous binary age v1 post-quantum hybrid (`mlkem768x25519`)

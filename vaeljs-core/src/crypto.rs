@@ -11,7 +11,7 @@ use deno_core::v8;
 pub(crate) use vaeljs_std::crypto::envelope::{
     CryptoLimits, EnvelopeError, EnvelopeErrorCode, KEY_LEN, MAX_ASSOCIATED_DATA_BYTES,
     MAX_ENVELOPE_BYTES, MAX_RANDOM_BYTES, TAG_LEN, decrypt, encrypt, generate_envelope_key,
-    random_bytes,
+    random_bytes, random_int,
 };
 
 /// Stable machine-readable failure category.
@@ -29,6 +29,8 @@ pub(crate) enum CryptoErrorCode {
     Limit,
     /// The view's buffer was detached.
     Detached,
+    /// The view is backed by a `SharedArrayBuffer`.
+    Shared,
     /// An argument is not a `Uint8Array` or a number.
     Type,
     /// A numeric argument is not an integer or is outside its documented range.
@@ -49,6 +51,7 @@ impl CryptoErrorCode {
             Self::Random => "VAEL_CRYPTO_RANDOM",
             Self::Limit => "VAEL_CRYPTO_LIMIT",
             Self::Detached => "VAEL_CRYPTO_DETACHED",
+            Self::Shared => "VAEL_CRYPTO_SHARED",
             Self::Type | Self::Range => return None,
         })
     }
@@ -87,6 +90,7 @@ impl CryptoError {
             CryptoErrorCode::Random => "operating system random number generator failed",
             CryptoErrorCode::Limit => "input exceeds the crypto size limit",
             CryptoErrorCode::Detached => "input is detached or out of bounds",
+            CryptoErrorCode::Shared => "SharedArrayBuffer-backed input cannot be copied coherently",
             CryptoErrorCode::Type => "expected a Uint8Array or a number",
             CryptoErrorCode::Range => "length must be a non-negative safe integer within the limit",
         }
@@ -114,6 +118,7 @@ impl From<EnvelopeError> for CryptoError {
 pub(crate) struct View<'s> {
     pub(crate) view: v8::Local<'s, v8::Uint8Array>,
     pub(crate) length: usize,
+    pub(crate) shared: bool,
 }
 
 /// Validate a JavaScript value as a `Uint8Array` and read its length.
@@ -130,12 +135,98 @@ pub(crate) fn checked_view<'s>(
     if buffer.was_detached() {
         return Err(CryptoError::new(CryptoErrorCode::Detached));
     }
+    if uint8_view_out_of_bounds(view, buffer) {
+        return Err(CryptoError::new(CryptoErrorCode::Detached));
+    }
     let length = view.byte_length();
-    Ok(View { view, length })
+    Ok(View {
+        view,
+        length,
+        shared: buffer.get_backing_store().is_shared(),
+    })
+}
+
+/// Whether a `Uint8Array` is detached or a resizable view shrunk out of bounds.
+///
+/// Compares the view's public offset and length with both `buffer.byte_length()`
+/// and the backing-store length. V8's public `byte_offset` / `byte_length` both
+/// report `0` once a fixed view is out of bounds, so that comparison alone
+/// cannot see a view whose buffer shrank to `0`. `ArrayBufferView::GetContents`
+/// returns a null span for that detached-or-out-of-bounds state and a non-null
+/// span for an in-bounds empty view, including a `0`-length view at offset `0`
+/// on a non-empty resizable buffer. An in-bounds length-tracking view still
+/// reports its live offset and length.
+pub(crate) fn uint8_view_out_of_bounds(
+    view: v8::Local<'_, v8::Uint8Array>,
+    buffer: v8::Local<'_, v8::ArrayBuffer>,
+) -> bool {
+    if buffer.was_detached() {
+        return true;
+    }
+    // `has_buffer` is false for a small on-heap typed array that has not been
+    // externalized. Those views are still in bounds; detachment is reported by
+    // `was_detached` above. A resizable buffer is always off-heap.
+    let store = buffer.get_backing_store();
+    let offset = view.byte_offset();
+    let length = view.byte_length();
+    let end = offset.checked_add(length);
+    if end.is_none_or(|end| end > buffer.byte_length() || end > store.byte_length()) {
+        return true;
+    }
+    // Public offset/length collapse to 0/0 for an out-of-bounds fixed view,
+    // including one whose resizable buffer was resized to 0. A valid empty
+    // view at offset 0 stays in bounds and GetContents returns a non-null span.
+    offset == 0
+        && length == 0
+        && store.is_resizable_by_user_javascript()
+        && v8_view_contents_missing(view)
+}
+
+#[repr(C)]
+struct V8MemorySpan {
+    data: *mut u8,
+    size: usize,
+}
+
+unsafe extern "C" {
+    fn v8__ArrayBufferView__GetContents(
+        this: *const v8::ArrayBufferView,
+        storage: V8MemorySpan,
+    ) -> V8MemorySpan;
+}
+
+/// Whether V8 reports this view as detached or out of bounds via `GetContents`.
+///
+/// An in-bounds empty view returns a non-null data pointer (the backing store,
+/// or V8's empty-buffer sentinel). A detached or out-of-bounds view returns a
+/// null span before any copy.
+fn v8_view_contents_missing(view: v8::Local<'_, v8::Uint8Array>) -> bool {
+    // On-heap typed arrays copy into this storage; 64 bytes is V8's default
+    // `TYPED_ARRAY_MAX_SIZE_IN_HEAP`. The 0/0 case never needs those bytes.
+    let mut storage = [0u8; 64];
+    let span = unsafe {
+        // `Uint8Array` and `ArrayBufferView` are both single-field opaque V8
+        // handles. GetContents is defined on the view base.
+        let this = &*view as *const v8::Uint8Array as *const v8::ArrayBufferView;
+        v8__ArrayBufferView__GetContents(
+            this,
+            V8MemorySpan {
+                data: storage.as_mut_ptr(),
+                size: storage.len(),
+            },
+        )
+    };
+    span.data.is_null()
 }
 
 /// Copy the validated view's bytes into a new buffer.
+///
+/// `SharedArrayBuffer` views are rejected: a concurrent agent can tear the
+/// copy so it never existed at one instant.
 pub(crate) fn copy_view(view: &View<'_>) -> Result<Vec<u8>, CryptoError> {
+    if view.shared {
+        return Err(CryptoError::new(CryptoErrorCode::Shared));
+    }
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(view.length)
@@ -148,11 +239,11 @@ pub(crate) fn copy_view(view: &View<'_>) -> Result<Vec<u8>, CryptoError> {
     Ok(bytes)
 }
 
-fn key_from_view(view: &View<'_>) -> Result<Vec<u8>, CryptoError> {
+fn key_from_view(view: &View<'_>) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
     if view.length != KEY_LEN {
         Err(CryptoError::new(CryptoErrorCode::Key))
     } else {
-        copy_view(view)
+        copy_view(view).map(zeroize::Zeroizing::new)
     }
 }
 
@@ -307,6 +398,126 @@ fn op_vael_crypto_random_bytes<'s, 'i>(
     outcome(scope, result)
 }
 
+fn bool_outcome<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    result: Result<bool, CryptoError>,
+) -> v8::Local<'s, v8::Value> {
+    let object = response(scope);
+    match result {
+        Ok(value) => {
+            set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+            set(
+                scope,
+                object,
+                "value",
+                v8::Boolean::new(scope, value).into(),
+            );
+        }
+        Err(error) => set_failure(scope, object, error),
+    }
+    object.into()
+}
+
+fn number_outcome<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    result: Result<i64, CryptoError>,
+) -> v8::Local<'s, v8::Value> {
+    let object = response(scope);
+    match result {
+        Ok(value) => {
+            set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+            set(
+                scope,
+                object,
+                "value",
+                v8::Number::new(scope, value as f64).into(),
+            );
+        }
+        Err(error) => set_failure(scope, object, error),
+    }
+    object.into()
+}
+
+/// Largest slice `timingSafeEqual` will copy. Larger views fail with
+/// `VAEL_CRYPTO_LIMIT` before either side is read into a native buffer.
+pub(crate) const MAX_TIMING_SAFE_EQUAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Constant-time equality of two equal-length slices.
+///
+/// Callers must reject unequal lengths before copying. `black_box` keeps the
+/// XOR fold from being shortened to a prefix compare.
+fn timing_safe_equal(left: &[u8], right: &[u8]) -> bool {
+    debug_assert_eq!(left.len(), right.len());
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= std::hint::black_box(a ^ b);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn read_safe_int<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<i64, CryptoError> {
+    if !value.is_number() {
+        return Err(CryptoError::new(CryptoErrorCode::Type));
+    }
+    let number = value
+        .number_value(scope)
+        .ok_or_else(|| CryptoError::new(CryptoErrorCode::Type))?;
+    if !number.is_finite() || number.trunc() != number {
+        return Err(CryptoError::new(CryptoErrorCode::Range));
+    }
+    // Safe integers only. Values outside `±(2^53 - 1)` are not exact in `f64`,
+    // so converting the sampled `i64` back to a JavaScript number could round
+    // onto the exclusive upper bound.
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    if number < -MAX_SAFE || number > MAX_SAFE {
+        return Err(CryptoError::new(CryptoErrorCode::Range));
+    }
+    Ok(number as i64)
+}
+
+#[op2]
+fn op_vael_crypto_timing_safe_equal<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    left: v8::Local<'s, v8::Value>,
+    right: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let left = checked_view(scope, left)?;
+        let right = checked_view(scope, right)?;
+        if left.shared || right.shared {
+            return Err(CryptoError::new(CryptoErrorCode::Shared));
+        }
+        if left.length > MAX_TIMING_SAFE_EQUAL_BYTES || right.length > MAX_TIMING_SAFE_EQUAL_BYTES {
+            return Err(CryptoError::new(CryptoErrorCode::Limit));
+        }
+        // Different lengths are not a secret. Return before copying either view.
+        if left.length != right.length {
+            return Ok(false);
+        }
+        let left = copy_view(&left)?;
+        let right = copy_view(&right)?;
+        Ok(timing_safe_equal(&left, &right))
+    })();
+    bool_outcome(scope, result)
+}
+
+#[op2]
+fn op_vael_crypto_random_int<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    min: v8::Local<'s, v8::Value>,
+    max: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let min = read_safe_int(scope, min)?;
+        let max = read_safe_int(scope, max)?;
+        random_int(min, max).map_err(Into::into)
+    })();
+    number_outcome(scope, result)
+}
+
 #[op2]
 fn op_vael_crypto_encrypt<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -352,6 +563,8 @@ deno_core::extension!(
     ops = [
         op_vael_crypto_generate_envelope_key,
         op_vael_crypto_random_bytes,
+        op_vael_crypto_random_int,
+        op_vael_crypto_timing_safe_equal,
         op_vael_crypto_encrypt,
         op_vael_crypto_decrypt
     ],
@@ -418,6 +631,7 @@ mod tests {
             CryptoErrorCode::Random,
             CryptoErrorCode::Limit,
             CryptoErrorCode::Detached,
+            CryptoErrorCode::Shared,
             CryptoErrorCode::Type,
             CryptoErrorCode::Range,
         ] {

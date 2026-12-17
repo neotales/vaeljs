@@ -199,12 +199,12 @@ test("vael:ssh exposes frozen module registry, constants, and profile-accurate n
     assert.strictEquals(dyn.connect, reg.connect);
     assert.strictEquals(connect, reg.connect);
 
-    assert.strictEquals(MAX_COMMAND_BYTES, 65536);
+    assert.strictEquals(MAX_COMMAND_BYTES, 32768);
     assert.strictEquals(MAX_OUTPUT_BYTES, 8388608);
     assert.strictEquals(DEFAULT_CONNECT_TIMEOUT_MS, 15000);
     assert.strictEquals(DEFAULT_EXEC_TIMEOUT_MS, 30000);
 
-    assert.strictEquals(reg.MAX_COMMAND_BYTES, 65536);
+    assert.strictEquals(reg.MAX_COMMAND_BYTES, 32768);
     assert.strictEquals(reg.MAX_OUTPUT_BYTES, 8388608);
     assert.strictEquals(reg.DEFAULT_CONNECT_TIMEOUT_MS, 15000);
     assert.strictEquals(reg.DEFAULT_EXEC_TIMEOUT_MS, 30000);

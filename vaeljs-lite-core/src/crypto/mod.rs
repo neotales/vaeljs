@@ -2,8 +2,8 @@
 //!
 //! All pure cryptographic primitives, bounded stateful `CipherTable` /
 //! `DigestTable` handle tables, BLAKE2/BLAKE3, password hashing, and Shamir
-//! secret sharing live in [`vaeljs_std::crypto`]. This module exposes the 18
-//! synchronous exports in [`EXPORTS`] on one frozen registry object per context
+//! secret sharing live in [`vaeljs_std::crypto`]. This module exposes the 31
+//! exports (22 synchronous and 9 `*Async`) in [`EXPORTS`] on one frozen registry object per context
 //! and serves those exact function objects from both
 //! `Vael.getBuiltInModule("vael:crypto")` and `import ... from "vael:crypto"`.
 
@@ -13,13 +13,15 @@ mod hash;
 mod password;
 mod shamir;
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rquickjs::{
-    Ctx, Exception, Function, Object, Promise, Result, TypedArray, Value, function::Rest,
-    module::ModuleDef, object::Property, qjs,
+    Ctx, Exception, Function, Object, Persistent, Promise, Result, TypedArray, Value,
+    function::Rest, function::This, module::ModuleDef, object::Property, qjs,
 };
 use vaeljs_std::crypto::Zeroizing;
 use vaeljs_std::crypto::envelope::{
@@ -30,7 +32,8 @@ use vaeljs_std::crypto::envelope::{
 };
 
 use crate::native::{
-    freeze_native, make_coded_error, throw_coded_error, with_uint8_array_bytes_ex,
+    freeze_native, js_string_utf16_len, make_coded_error, parse_options, throw_coded_error,
+    with_uint8_array_bytes_ex,
 };
 
 pub(super) use self::cipher::build_cipher_proto;
@@ -59,19 +62,28 @@ pub(super) const EXPORTS: &[&str] = &[
     "generateEnvelopeKey",
     "hashAsync",
     "hmacAsync",
+    "hmacVerify",
+    "hmacVerifyAsync",
     "pbkdf2",
     "pbkdf2Async",
     "randomBytes",
+    "randomInt",
+    "scrypt",
+    "scryptAsync",
     "shamirCombine",
     "shamirCombineAsync",
     "shamirSplit",
     "shamirSplitAsync",
+    "timingSafeEqual",
 ];
 
 /// Maximum number of concurrently queued/running async crypto jobs.
 pub(crate) const MAX_PENDING_ASYNC_JOBS: usize = 64;
-/// Maximum total pending input bytes across async crypto jobs (64 MiB).
-pub(crate) const MAX_PENDING_ASYNC_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total pending input bytes across async crypto jobs.
+///
+/// Above the 64 MiB Shamir share-byte cap so a documented maximum split is
+/// admissible. See `vaeljs-core`'s matching constant.
+pub(crate) const MAX_PENDING_ASYNC_BYTES: usize = 80 * 1024 * 1024;
 
 #[derive(Default)]
 struct CryptoBudgetState {
@@ -181,8 +193,9 @@ fn finish_crypto_inline<'js, T>(
     to_js: impl FnOnce(&Ctx<'js>, T) -> Result<CryptoAsyncOutcome<'js>>,
 ) -> Result<Value<'js>> {
     let output = work();
+    let outcome = to_js(ctx, output)?;
     drop(reservation);
-    match to_js(ctx, output)? {
+    match outcome {
         CryptoAsyncOutcome::Resolve(val) => resolved_promise(ctx, val),
         CryptoAsyncOutcome::RejectCoded { code, message } => {
             rejected_coded_error(ctx, code, &message)
@@ -229,19 +242,24 @@ pub(super) fn spawn_crypto_async<'js, T: Send + 'static>(
                 return;
             }
             let output = work();
-            drop(_reservation);
             completions.push_resolve(
                 op_id,
-                Box::new(move |ctx| match to_js(ctx, output)? {
-                    CryptoAsyncOutcome::Resolve(val) => Ok(crate::reactor::JsOutcome::Resolve(val)),
-                    CryptoAsyncOutcome::RejectCoded { code, message } => {
-                        let err = make_coded_error(ctx, None, code, &message)?;
-                        Ok(crate::reactor::JsOutcome::Reject(err))
-                    }
-                    CryptoAsyncOutcome::RejectRange(msg) => {
-                        let _ = Exception::throw_range(ctx, &msg);
-                        let exc = ctx.catch();
-                        Ok(crate::reactor::JsOutcome::Reject(exc))
+                Box::new(move |ctx| {
+                    let outcome = to_js(ctx, output);
+                    drop(_reservation);
+                    match outcome? {
+                        CryptoAsyncOutcome::Resolve(val) => {
+                            Ok(crate::reactor::JsOutcome::Resolve(val))
+                        }
+                        CryptoAsyncOutcome::RejectCoded { code, message } => {
+                            let err = make_coded_error(ctx, None, code, &message)?;
+                            Ok(crate::reactor::JsOutcome::Reject(err))
+                        }
+                        CryptoAsyncOutcome::RejectRange(msg) => {
+                            let _ = Exception::throw_range(ctx, &msg);
+                            let exc = ctx.catch();
+                            Ok(crate::reactor::JsOutcome::Reject(exc))
+                        }
                     }
                 }),
             );
@@ -377,6 +395,18 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
     define_method(
         &object,
+        "hmacVerify",
+        Function::new(ctx.clone(), hash::hmac_verify)?,
+        4,
+    )?;
+    define_method(
+        &object,
+        "hmacVerifyAsync",
+        Function::new(ctx.clone(), hash::hmac_verify_async)?,
+        4,
+    )?;
+    define_method(
+        &object,
         "pbkdf2",
         Function::new(ctx.clone(), password::pbkdf2)?,
         5,
@@ -392,6 +422,19 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         "randomBytes",
         Function::new(ctx.clone(), random_bytes)?,
         1,
+    )?;
+    define_method(
+        &object,
+        "randomInt",
+        Function::new(ctx.clone(), random_int)?,
+        2,
+    )?;
+    define_method(&object, "scrypt", Function::new(ctx.clone(), scrypt)?, 4)?;
+    define_method(
+        &object,
+        "scryptAsync",
+        Function::new(ctx.clone(), scrypt_async)?,
+        4,
     )?;
     define_method(
         &object,
@@ -413,12 +456,157 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
     define_method(
         &object,
+        "timingSafeEqual",
+        Function::new(ctx.clone(), timing_safe_equal)?,
+        2,
+    )?;
+    define_method(
+        &object,
         "shamirSplitAsync",
         Function::new(ctx.clone(), shamir::shamir_split_async)?,
         3,
     )?;
     freeze_native(ctx, &object)?;
     Ok(object)
+}
+
+/// Which native slot table a `FinalizationRegistry` callback reclaims.
+#[derive(Clone, Copy)]
+pub(super) enum GcSlotKind {
+    /// Stateful `Cipher` slots.
+    Cipher,
+    /// Stateful `Hash` / HMAC slots.
+    Hash,
+}
+
+/// Context-local `FinalizationRegistry` wiring for abandoned `Cipher` and
+/// `Hash` handles when QuickJS exposes `FinalizationRegistry`.
+///
+/// The unregister token is an opaque null-prototype object held only by this
+/// registry, matching `vael:ssh` / `vael:keepass`: explicit `.close()` and
+/// `[Symbol.dispose]` unregister the token, and a collected object runs the
+/// cleanup with the numeric slot id.
+pub(super) struct SlotGcRegistry {
+    registry: Persistent<Object<'static>>,
+    register: Persistent<Function<'static>>,
+    unregister: Persistent<Function<'static>>,
+    tokens: RefCell<BTreeMap<u32, Persistent<Object<'static>>>>,
+}
+
+type CryptoFrHandles<'js> = (
+    Function<'js>,
+    Persistent<Function<'static>>,
+    Persistent<Function<'static>>,
+);
+
+fn crypto_fr_handles<'js>(ctx: &Ctx<'js>) -> Result<Option<CryptoFrHandles<'js>>> {
+    let state = ctx
+        .userdata::<crate::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let (Some(ctor), Some(register), Some(unregister)) = (
+        state.crypto_fr_ctor.as_ref(),
+        state.crypto_fr_register.as_ref(),
+        state.crypto_fr_unregister.as_ref(),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        ctor.clone().restore(ctx)?,
+        register.clone(),
+        unregister.clone(),
+    )))
+}
+
+fn gc_slot(state: &crate::vael::VaelState, kind: GcSlotKind) -> &RefCell<Option<SlotGcRegistry>> {
+    match kind {
+        GcSlotKind::Cipher => &state.cipher_gc,
+        GcSlotKind::Hash => &state.hash_gc,
+    }
+}
+
+fn close_gc_slot(state: &crate::vael::VaelState, kind: GcSlotKind, id: u32) {
+    match kind {
+        GcSlotKind::Cipher => state.cipher_table.borrow_mut().close(id),
+        GcSlotKind::Hash => state.digest_table.borrow_mut().close(id),
+    }
+}
+
+/// Installs one opaque-token finalizer registry for `kind`.
+pub(super) fn init_slot_gc<'js>(
+    ctx: &Ctx<'js>,
+    kind: GcSlotKind,
+) -> Result<Option<SlotGcRegistry>> {
+    let Some((fr_ctor, register_fn, unregister_fn)) = crypto_fr_handles(ctx)? else {
+        return Ok(None);
+    };
+    let cleanup_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: u32| -> Result<()> {
+        if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+            {
+                let gc_borrow = gc_slot(&state, kind).borrow();
+                if let Some(ref gc) = *gc_borrow {
+                    gc.tokens.borrow_mut().remove(&id);
+                }
+            }
+            close_gc_slot(&state, kind, id);
+        }
+        Ok(())
+    })?;
+    let make_registry: Function<'js> = ctx.eval("(Ctor, cb) => new Ctor(cb)")?;
+    let registry_obj: Object<'js> = make_registry.call((fr_ctor, cleanup_fn))?;
+    Ok(Some(SlotGcRegistry {
+        registry: Persistent::save(ctx, registry_obj),
+        register: register_fn,
+        unregister: unregister_fn,
+        tokens: RefCell::new(BTreeMap::new()),
+    }))
+}
+
+/// Registers `target` so collecting it reclaims native slot `id` and zeroizes
+/// the cipher or hash state. No-op when `FinalizationRegistry` is absent.
+pub(super) fn register_slot_gc<'js>(
+    ctx: &Ctx<'js>,
+    kind: GcSlotKind,
+    target: &Object<'js>,
+    id: u32,
+) -> Result<()> {
+    let Some(state) = ctx.userdata::<crate::vael::VaelState>() else {
+        return Ok(());
+    };
+    let gc_borrow = gc_slot(&state, kind).borrow();
+    let Some(ref gc) = *gc_borrow else {
+        return Ok(());
+    };
+    let token = Object::new(ctx.clone())?;
+    crate::native::set_null_proto(ctx, &token)?;
+    let registry = gc.registry.clone().restore(ctx)?;
+    let register = gc.register.clone().restore(ctx)?;
+    register.call::<_, Value<'js>>((This(registry), target.clone(), id, token.clone()))?;
+    gc.tokens
+        .borrow_mut()
+        .insert(id, Persistent::save(ctx, token));
+    Ok(())
+}
+
+/// Drops the opaque unregister token so an explicit close does not run the
+/// finalizer a second time.
+pub(super) fn unregister_slot_gc(ctx: &Ctx<'_>, kind: GcSlotKind, id: u32) {
+    let Some(state) = ctx.userdata::<crate::vael::VaelState>() else {
+        return;
+    };
+    let gc_borrow = gc_slot(&state, kind).borrow();
+    let Some(ref gc) = *gc_borrow else {
+        return;
+    };
+    let Some(token) = gc.tokens.borrow_mut().remove(&id) else {
+        return;
+    };
+    if let (Ok(registry), Ok(unregister), Ok(token_obj)) = (
+        gc.registry.clone().restore(ctx),
+        gc.unregister.clone().restore(ctx),
+        token.restore(ctx),
+    ) {
+        let _ = unregister.call::<_, Value<'_>>((This(registry), token_obj));
+    }
 }
 
 /// The native QuickJS module served for `vael:crypto`.
@@ -450,6 +638,14 @@ pub(super) fn detached_error(ctx: &Ctx<'_>) -> rquickjs::Error {
 }
 
 pub(super) fn shared_buffer_error(ctx: &Ctx<'_>) -> rquickjs::Error {
+    throw_crypto_error(
+        ctx,
+        "VAEL_CRYPTO_SHARED",
+        "SharedArrayBuffer-backed input cannot be copied coherently",
+    )
+}
+
+pub(super) fn shamir_shared_error(ctx: &Ctx<'_>) -> rquickjs::Error {
     throw_crypto_error(
         ctx,
         "VAEL_CRYPTO_SHAMIR_SHARED",
@@ -489,7 +685,8 @@ pub(super) fn read_uint8_bytes<'js>(
     allow_shared: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
     with_uint8_array_bytes_ex(ctx, value, type_msg, detached_error, |slice, is_shared| {
-        if !allow_shared && is_shared {
+        let _ = allow_shared;
+        if is_shared {
             return Err(shared_buffer_error(ctx));
         }
         if slice.len() > max_len {
@@ -511,7 +708,10 @@ pub(super) fn read_uint8_exact<'js>(
     wrong_len_code: &str,
     wrong_len_msg: &str,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    with_uint8_array_bytes_ex(ctx, value, type_msg, detached_error, |slice, _is_shared| {
+    with_uint8_array_bytes_ex(ctx, value, type_msg, detached_error, |slice, is_shared| {
+        if is_shared {
+            return Err(shared_buffer_error(ctx));
+        }
         if slice.len() != expected_len {
             return Err(throw_crypto_error(ctx, wrong_len_code, wrong_len_msg));
         }
@@ -599,6 +799,10 @@ pub(super) fn read_ascii_or_utf8_string<'js>(
     max_units: usize,
     on_over_limit: impl FnOnce(&Ctx<'js>) -> rquickjs::Error,
 ) -> Result<String> {
+    // Measure UTF-16 length before `JS_ToCStringLenUTF16` copies the string.
+    if value.is_string() && js_string_utf16_len(ctx, value).is_some_and(|len| len > max_units) {
+        return Err(on_over_limit(ctx));
+    }
     with_string_utf16(ctx, value, type_msg, |units| {
         if units.len() > max_units {
             return Err(on_over_limit(ctx));
@@ -667,6 +871,283 @@ fn random_bytes<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<TypedArray
     )?;
     let bytes = Zeroizing::new(core_random_bytes(len).map_err(|e| throw_envelope_error(&ctx, e))?);
     bytes_to_uint8_array(&ctx, &bytes)
+}
+
+fn random_int<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<i64> {
+    if args.0.len() != 2 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "randomInt takes exactly two arguments",
+        ));
+    }
+    let min = read_i64(&ctx, &args.0[0])?;
+    let max = read_i64(&ctx, &args.0[1])?;
+    vaeljs_std::crypto::random_int(min, max).map_err(|e| throw_envelope_error(&ctx, e))
+}
+
+fn read_i64<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<i64> {
+    let Some(number) = value.as_number() else {
+        return Err(Exception::throw_type(ctx, "bound must be a number"));
+    };
+    if !number.is_finite() || number.trunc() != number {
+        return Err(Exception::throw_range(ctx, "bound must be an integer"));
+    }
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    if number < -MAX_SAFE || number > MAX_SAFE {
+        return Err(Exception::throw_range(
+            ctx,
+            "bound is outside the safe integer range",
+        ));
+    }
+    Ok(number as i64)
+}
+
+fn timing_safe_equal<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
+    if args.0.len() != 2 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "timingSafeEqual takes exactly two arguments",
+        ));
+    }
+    let left_len = uint8_view_len(&ctx, &args.0[0])?;
+    let right_len = uint8_view_len(&ctx, &args.0[1])?;
+    const MAX_TIMING_SAFE_EQUAL_BYTES: usize = 8 * 1024 * 1024;
+    if left_len > MAX_TIMING_SAFE_EQUAL_BYTES || right_len > MAX_TIMING_SAFE_EQUAL_BYTES {
+        return Err(limit_error(&ctx, "input exceeds the crypto size limit"));
+    }
+    if left_len != right_len {
+        return Ok(false);
+    }
+    let left = read_uint8_bytes(
+        &ctx,
+        &args.0[0],
+        "expected a Uint8Array",
+        MAX_TIMING_SAFE_EQUAL_BYTES,
+        "input exceeds the crypto size limit",
+        false,
+    )?;
+    let right = read_uint8_bytes(
+        &ctx,
+        &args.0[1],
+        "expected a Uint8Array",
+        MAX_TIMING_SAFE_EQUAL_BYTES,
+        "input exceeds the crypto size limit",
+        false,
+    )?;
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= std::hint::black_box(a ^ b);
+    }
+    Ok(std::hint::black_box(diff) == 0)
+}
+
+fn uint8_view_len<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<usize> {
+    with_uint8_array_bytes_ex(
+        ctx,
+        value,
+        "expected a Uint8Array",
+        detached_error,
+        |slice, is_shared| {
+            if is_shared {
+                return Err(shared_buffer_error(ctx));
+            }
+            Ok(slice.len())
+        },
+    )
+}
+
+fn scrypt<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<TypedArray<'js, u8>> {
+    if args.0.len() < 3 || args.0.len() > 4 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "scrypt takes three or four arguments",
+        ));
+    }
+    let (log_n, r, p, maxmem) = scrypt_options(&ctx, args.0.get(3))?;
+    let keylen = read_integer(
+        &ctx,
+        &args.0[2],
+        0,
+        vaeljs_std::crypto::scrypt::MAX_SCRYPT_KEYLEN,
+        "keyLen must be a number",
+        "keyLen is outside its documented range",
+    )?;
+    let password = read_uint8_or_string(&ctx, &args.0[0])?;
+    let salt = read_uint8_or_string(&ctx, &args.0[1])?;
+    let derived = Zeroizing::new(
+        vaeljs_std::crypto::scrypt::scrypt_derive(&password, &salt, keylen, log_n, r, p, maxmem)
+            .map_err(|error| throw_scrypt(&ctx, error))?,
+    );
+    bytes_to_uint8_array(&ctx, &derived)
+}
+
+fn scrypt_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        if args.0.len() < 3 || args.0.len() > 4 {
+            return Err(Exception::throw_type(
+                ctx,
+                "scryptAsync takes three or four arguments",
+            ));
+        }
+        let (log_n, r, p, maxmem) = scrypt_options(ctx, args.0.get(3))?;
+        let keylen = read_integer(
+            ctx,
+            &args.0[2],
+            0,
+            vaeljs_std::crypto::scrypt::MAX_SCRYPT_KEYLEN,
+            "keyLen must be a number",
+            "keyLen is outside its documented range",
+        )?;
+        let password = read_uint8_or_string(ctx, &args.0[0])?;
+        let salt = read_uint8_or_string(ctx, &args.0[1])?;
+        let scratch = vaeljs_std::crypto::scrypt::scrypt_scratch_bytes(log_n, r, p, maxmem)
+            .map_err(|error| throw_scrypt(ctx, error))?;
+        let pending = password
+            .len()
+            .saturating_add(salt.len())
+            .saturating_add(keylen)
+            .saturating_add(scratch);
+        let reservation =
+            reserve_async_budget(ctx, pending, "too much asynchronous crypto work is pending")?;
+        spawn_crypto_async(
+            ctx,
+            reservation,
+            move || {
+                vaeljs_std::crypto::scrypt::scrypt_derive(
+                    &password, &salt, keylen, log_n, r, p, maxmem,
+                )
+                .map(Zeroizing::new)
+            },
+            move |ctx, res| match res {
+                Ok(bytes) => Ok(CryptoAsyncOutcome::Resolve(
+                    bytes_to_uint8_array(ctx, &bytes)?.into_value(),
+                )),
+                Err(error) => Ok(CryptoAsyncOutcome::RejectCoded {
+                    code: error.code().as_str().unwrap_or("VAEL_CRYPTO_INTERNAL"),
+                    message: error.message().to_owned(),
+                }),
+            },
+        )
+    })
+}
+
+fn scrypt_options<'js>(
+    ctx: &Ctx<'js>,
+    options: Option<&Value<'js>>,
+) -> Result<(u8, u32, u32, Option<usize>)> {
+    let Some(options) = options.filter(|value| !value.is_undefined()) else {
+        return Ok((14, 8, 1, None));
+    };
+    let mut log_n = 14u8;
+    let mut n_log = None;
+    let mut r = 8u32;
+    let mut p = 1u32;
+    let mut maxmem = None;
+    parse_options(
+        ctx,
+        Some(options),
+        "scrypt options must be an object",
+        |ctx, key, value| {
+            if !matches!(key, "logN" | "N" | "r" | "p" | "maxmem") {
+                return Err(Exception::throw_type(ctx, "unknown scrypt option"));
+            }
+            if value.is_undefined() {
+                return Ok(());
+            }
+            match key {
+                "logN" => {
+                    log_n =
+                        read_integer(ctx, value, 1, 30, "logN must be a number", "invalid logN")?
+                            as u8;
+                }
+                "N" => {
+                    let n =
+                        read_integer(ctx, value, 2, 1 << 30, "N must be a number", "invalid N")?;
+                    if !n.is_power_of_two() {
+                        return Err(Exception::throw_range(ctx, "N must be a power of two"));
+                    }
+                    n_log = Some(n.trailing_zeros() as u8);
+                }
+                "r" => {
+                    r = read_integer(
+                        ctx,
+                        value,
+                        1,
+                        u32::MAX as usize,
+                        "r must be a number",
+                        "invalid r",
+                    )? as u32;
+                }
+                "p" => {
+                    p = read_integer(
+                        ctx,
+                        value,
+                        1,
+                        u32::MAX as usize,
+                        "p must be a number",
+                        "invalid p",
+                    )? as u32;
+                }
+                "maxmem" => {
+                    maxmem = Some(read_integer(
+                        ctx,
+                        value,
+                        1,
+                        vaeljs_std::crypto::scrypt::VAEL_CRYPTO_SCRYPT_MAXMEM,
+                        "maxmem must be a number",
+                        "invalid maxmem",
+                    )?);
+                }
+                _ => {
+                    return Err(Exception::throw_type(ctx, "unknown scrypt option"));
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if let Some(log_n_from_n) = n_log {
+        log_n = log_n_from_n;
+    }
+    Ok((log_n, r, p, maxmem))
+}
+
+fn read_uint8_or_string<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Zeroizing<Vec<u8>>> {
+    if value.is_string() {
+        let Some(utf16_len) = js_string_utf16_len(ctx, value) else {
+            return Err(Exception::throw_type(
+                ctx,
+                "expected a Uint8Array or a string",
+            ));
+        };
+        if utf16_len > vaeljs_std::crypto::scrypt::MAX_SCRYPT_INPUT_BYTES {
+            return Err(limit_error(ctx, "input exceeds the scrypt size limit"));
+        }
+        return read_utf8_bytes(
+            ctx,
+            value,
+            "expected a Uint8Array or a string",
+            vaeljs_std::crypto::scrypt::MAX_SCRYPT_INPUT_BYTES,
+            "input exceeds the scrypt size limit",
+        );
+    }
+    read_uint8_bytes(
+        ctx,
+        value,
+        "expected a Uint8Array or a string",
+        vaeljs_std::crypto::scrypt::MAX_SCRYPT_INPUT_BYTES,
+        "input exceeds the scrypt size limit",
+        false,
+    )
+}
+
+fn throw_scrypt<'js>(
+    ctx: &Ctx<'js>,
+    error: vaeljs_std::crypto::scrypt::ScryptError,
+) -> rquickjs::Error {
+    match error.code().as_str() {
+        Some(code) => throw_coded_error(ctx, None, code, error.message()),
+        None => Exception::throw_range(ctx, error.message()),
+    }
 }
 
 fn read_optional_aad<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> Result<Vec<u8>> {

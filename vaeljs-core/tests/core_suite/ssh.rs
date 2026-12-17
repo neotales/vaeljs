@@ -268,6 +268,10 @@ fn send_bytes_after_status<T: ChannelTransport>(
             Err(ChannelError::Window(WindowError::Insufficient { .. })) => {
                 match sessions.dispatch_one() {
                     Ok(SessionEvent::WindowAdjusted { .. }) => limit = chunk.len(),
+                    // Client stdin EOF must not abort a stdout flood. The
+                    // limit test depends on delivering more than
+                    // `MAX_OUTPUT_BYTES` after the client half-closes stdin.
+                    Ok(SessionEvent::Eof { .. } | SessionEvent::Data { .. }) => {}
                     _ => return false,
                 }
             }
@@ -299,7 +303,7 @@ if (registryNames !== moduleNames) throw Error("export list drifted: " + registr
 if (registryNames !== "DEFAULT_CONNECT_TIMEOUT_MS,DEFAULT_EXEC_TIMEOUT_MS,MAX_COMMAND_BYTES,MAX_OUTPUT_BYTES,connect,connectSync") {
     throw Error("unexpected v8 ssh exports: " + registryNames);
 }
-if (registry.MAX_COMMAND_BYTES !== 65536) throw Error("MAX_COMMAND_BYTES");
+if (registry.MAX_COMMAND_BYTES !== 32768) throw Error("MAX_COMMAND_BYTES");
 if (registry.MAX_OUTPUT_BYTES !== 8388608) throw Error("MAX_OUTPUT_BYTES");
 if (registry.DEFAULT_CONNECT_TIMEOUT_MS !== 15000) throw Error("DEFAULT_CONNECT_TIMEOUT_MS");
 if (registry.DEFAULT_EXEC_TIMEOUT_MS !== 30000) throw Error("DEFAULT_EXEC_TIMEOUT_MS");
@@ -396,7 +400,7 @@ expectType(() => connectSync({{ ...base, host: 1 }}), "host type");
 expectType(() => connectSync({{ ...base, username: null }}), "username type");
 expectType(() => connectSync({{ ...base, password: 1 }}), "password type");
 expectType(() => connectSync({{ ...base, privateKey: "text" }}), "privateKey type");
-expectType(() => connectSync({{ ...base, hostKey: "text" }}), "hostKey type");
+expectCode("VAEL_SSH_HOST_KEY", () => connectSync({{ ...base, hostKey: "text" }}), "bad hostKey string");
 expectRange(() => connectSync({{ ...base, port: 0 }}), "port zero");
 expectRange(() => connectSync({{ ...base, port: 65536 }}), "port high");
 expectRange(() => connectSync({{ ...base, port: 1.5 }}), "port fraction");
@@ -616,7 +620,7 @@ const connection = connectSync({{
     execTimeoutMs: 5000,
 }});
 if (connection.closed) throw Error("new connection is closed");
-if (MAX_COMMAND_BYTES !== 65536 || MAX_OUTPUT_BYTES !== 8388608) throw Error("limits");
+if (MAX_COMMAND_BYTES !== 32768 || MAX_OUTPUT_BYTES !== 8388608) throw Error("limits");
 
 function text(bytes) {{
     let result = "";
@@ -819,13 +823,9 @@ try {{
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_LIMIT") throw error;
 }}
-if (!connection.closed) throw Error("the connection stayed usable after a fatal limit");
-try {{
-    connection.execSync("echo again");
-    throw Error("exec after a fatal limit succeeded");
-}} catch (error) {{
-    if (error.name !== "SshError" || error.code !== "VAEL_SSH_CLOSED") throw error;
-}}
+if (!connection.closed) throw Error("output overflow must close the connection");
+connection.closeSync();
+if (!connection.closed) throw Error("close after overflow");
 if (MAX_OUTPUT_BYTES !== 8388608) throw Error("limit constant");
 "#,
         port = fixture.port,
@@ -1393,8 +1393,8 @@ expectRange(() => sftp.uploadSync("/l", "/r", {{ mode: 0o10000 }}), "uploadSync 
 expectType(() => sftp.uploadSync("/l", "/r", {{ followSymlinks: "yes" }}), "uploadSync followSymlinks type");
 
 expectType(() => sftp.downloadSync("/r", "/l", null), "downloadSync null opts");
-expectType(() => sftp.downloadSync("/r", "/l", {{ mode: 0o600 }}), "downloadSync rejects mode");
-expectType(() => sftp.downloadSync("/r", "/l", {{ followSymlinks: true }}), "downloadSync rejects followSymlinks");
+expectRange(() => sftp.downloadSync("/r", "/l", {{ mode: 0o10000 }}), "downloadSync mode range");
+expectType(() => sftp.downloadSync("/r", "/l", {{ followSymlinks: 1 }}), "downloadSync followSymlinks type");
 expectType(() => sftp.downloadSync("/r", "/l", {{ maxBytes: "10" }}), "downloadSync maxBytes type");
 expectRange(() => sftp.downloadSync("/r", "/l", {{ maxBytes: 0 }}), "downloadSync maxBytes 0");
 expectRange(() => sftp.downloadSync("/r", "/l", {{ maxBytes: 536870913 }}), "downloadSync maxBytes >512MiB");
@@ -1939,6 +1939,7 @@ try {{
     throw Error("expected stderr limit");
 }} catch (err) {{
     if (err.code !== "VAEL_SSH_LIMIT" || !overflowConn.closed) throw err;
+    overflowConn.closeSync();
 }}
 if (conn.closed) throw Error("connection must still be open before closeSync()");
 conn.closeSync();

@@ -14,8 +14,8 @@ use super::hash::parse_hash_algorithm;
 use super::{
     CryptoAsyncOutcome, busy_error, bytes_to_uint8_array, catch_to_rejected_promise,
     detached_error, limit_error, read_integer, read_uint8_bytes, read_utf8_bytes,
-    reserve_async_budget, resolved_promise, spawn_crypto_async, throw_crypto_error,
-    utf8_len_with_replacement, with_string_utf16,
+    reserve_async_budget, resolved_promise, shared_buffer_error, spawn_crypto_async,
+    throw_crypto_error, utf8_len_with_replacement, with_string_utf16,
 };
 use crate::native::with_uint8_array_bytes_ex;
 
@@ -140,7 +140,12 @@ pub(super) fn bcrypt_verify<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Resul
             password_val,
             "expected a Uint8Array or a string",
             detached_error,
-            |slice, _| Ok(slice.len() > MAX_BCRYPT_PASSWORD_BYTES),
+            |slice, is_shared| {
+                if is_shared {
+                    return Err(shared_buffer_error(&ctx));
+                }
+                Ok(slice.len() > MAX_BCRYPT_PASSWORD_BYTES)
+            },
         )?
     };
     if password_too_long {
@@ -194,7 +199,10 @@ fn measure_secret_input_len<'js>(
             value,
             "expected a Uint8Array or a string",
             detached_error,
-            |slice, _| {
+            |slice, is_shared| {
+                if is_shared {
+                    return Err(shared_buffer_error(ctx));
+                }
                 if slice.len() > limit {
                     return Err(limit_error(
                         ctx,

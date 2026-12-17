@@ -35,11 +35,13 @@
 //!   bounds ([`MAX_COMMAND_BYTES`], [`MAX_OUTPUT_BYTES`],
 //!   [`MAX_SFTP_PATH_BYTES`], [`HARD_MAX_SFTP_BYTES`], [`MAX_SFTP_DIR_ENTRIES`],
 //!   [`MAX_OPEN_CONNECTIONS`]).
-//! * **Fail-closed connection lifecycle**: any `exec` error after borrowing a
-//!   connection, or any fatal transport/session/timeout error during SFTP,
-//!   closes and drops the transport; recoverable [`SshErrorCode::Sftp`],
-//!   [`SshErrorCode::Argument`], [`SshErrorCode::Limit`], and local
-//!   [`SshErrorCode::Io`] errors keep the connection open.
+//! * **Fail-closed connection lifecycle**: any `exec` error after a session
+//!   channel is opened, including stdout/stderr overflow, or any fatal
+//!   transport/session/timeout error during SFTP, closes and drops the
+//!   transport. Pre-flight [`SshErrorCode::Limit`] (command longer than
+//!   [`MAX_COMMAND_BYTES`], before a channel opens) leaves the connection
+//!   open, as do recoverable [`SshErrorCode::Sftp`], [`SshErrorCode::Argument`],
+//!   and local [`SshErrorCode::Io`] errors.
 //!
 //! # Example
 //!
@@ -87,7 +89,7 @@ mod sftp;
 mod types;
 
 pub use client::{
-    Connection, ShutdownHandle, SshState, connect, connect_with_cancel, validate_host,
+    Connection, QueuedOp, ShutdownHandle, SshState, connect, connect_with_cancel, validate_host,
     validate_username,
 };
 pub use error::{SshError, SshErrorCode};
@@ -109,15 +111,6 @@ pub const SPECIFIER: &str = "vael:ssh";
 /// The named exports of the full `vael:ssh` JavaScript module (`vjs`), in property order.
 pub const EXPORTS: &[&str] = &[
     "connect",
-    "connectSync",
-    "MAX_COMMAND_BYTES",
-    "MAX_OUTPUT_BYTES",
-    "DEFAULT_CONNECT_TIMEOUT_MS",
-    "DEFAULT_EXEC_TIMEOUT_MS",
-];
-
-/// The named exports of the `vjs-lite` `vael:ssh` JavaScript module, in property order.
-pub const LITE_EXPORTS: &[&str] = &[
     "connectSync",
     "MAX_COMMAND_BYTES",
     "MAX_OUTPUT_BYTES",

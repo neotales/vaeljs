@@ -20,13 +20,19 @@ import {
     generateEnvelopeKey,
     hashAsync,
     hmacAsync,
+    hmacVerify,
+    hmacVerifyAsync,
     pbkdf2,
     pbkdf2Async,
     randomBytes,
+    randomInt,
+    scrypt,
+    scryptAsync,
     shamirCombine,
     shamirCombineAsync,
     shamirSplit,
     shamirSplitAsync,
+    timingSafeEqual,
 } from "vael:crypto";
 
 const SYNC_EXPORTS = [
@@ -44,10 +50,14 @@ const SYNC_EXPORTS = [
     "decrypt",
     "encrypt",
     "generateEnvelopeKey",
+    "hmacVerify",
     "pbkdf2",
     "randomBytes",
+    "randomInt",
+    "scrypt",
     "shamirCombine",
     "shamirSplit",
+    "timingSafeEqual",
 ];
 
 const ASYNC_EXPORTS = [
@@ -55,7 +65,9 @@ const ASYNC_EXPORTS = [
     "bcryptVerifyAsync",
     "hashAsync",
     "hmacAsync",
+    "hmacVerifyAsync",
     "pbkdf2Async",
+    "scryptAsync",
     "shamirCombineAsync",
     "shamirSplitAsync",
 ];
@@ -125,13 +137,19 @@ test("vael:crypto exposes frozen module and identical synchronous function refer
         generateEnvelopeKey,
         hashAsync,
         hmacAsync,
+        hmacVerify,
+        hmacVerifyAsync,
         pbkdf2,
         pbkdf2Async,
         randomBytes,
+        randomInt,
+        scrypt,
+        scryptAsync,
         shamirCombine,
         shamirCombineAsync,
         shamirSplit,
         shamirSplitAsync,
+        timingSafeEqual,
     };
 
     assert.equals(Object.keys(reg).sort(), ALL_EXPORTS);
@@ -202,7 +220,7 @@ test("createEncryptor and createDecryptor support AES-256-CBC and AES-256-GCM", 
     const enc = createEncryptor("aes-256-cbc", cbcKey, cbcIv);
     try {
         const up = enc.update(cbcPlain.subarray(0, 5));
-        assert.ok(up instanceof Uint8Array && up.length === 0);
+        assert.strictEquals(up, enc);
         enc.update(cbcPlain.subarray(5));
         const ct = enc.final();
         assert.strictEquals(toHex(ct), cbcExpected);
@@ -478,13 +496,11 @@ test("Uint8Array RAB views, detached buffers, and hostile prototypes are handled
     const envEmpty = encrypt(key, validEmpty);
     assert.equals(Array.from(decrypt(key, envEmpty)), []);
 
-    // OOB RAB view on QuickJS rejects cleanly with VAEL_CRYPTO_DETACHED
-    if (Vael.engine === "vael-lite") {
-        rab.resize(8);
-        const oob = new Uint8Array(rab, 4, 4);
-        rab.resize(2);
-        expectCryptoError(() => encrypt(key, oob), "VAEL_CRYPTO_DETACHED");
-    }
+    // A fixed view shrunk out of bounds is rejected on both engines.
+    rab.resize(8);
+    const oob = new Uint8Array(rab, 4, 4);
+    rab.resize(2);
+    expectCryptoError(() => encrypt(key, oob), "VAEL_CRYPTO_DETACHED");
 
     // Detached Uint8Array throws VAEL_CRYPTO_DETACHED across operations
     const ab = new ArrayBuffer(8);

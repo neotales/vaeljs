@@ -130,7 +130,7 @@ impl From<CryptoError> for CipherError {
         let code = match error.code() {
             CryptoErrorCode::Key => CipherErrorCode::Key,
             CryptoErrorCode::Limit => CipherErrorCode::Limit,
-            CryptoErrorCode::Detached => CipherErrorCode::Detached,
+            CryptoErrorCode::Detached | CryptoErrorCode::Shared => CipherErrorCode::Detached,
             CryptoErrorCode::Type => CipherErrorCode::Type,
             CryptoErrorCode::Range => CipherErrorCode::Range,
             CryptoErrorCode::Authentication => CipherErrorCode::Authentication,
@@ -521,12 +521,12 @@ fn op_vael_crypto_cipher_create<'s, 'i>(
         if key_view.length != KEY_LEN {
             return Err(CipherError::new(CipherErrorCode::Key));
         }
-        let key = copy_view(&key_view)?;
+        let key = zeroize::Zeroizing::new(copy_view(&key_view)?);
         let iv_view = checked_view(scope, iv)?;
         if iv_view.length != algorithm.iv_len() {
             return Err(CipherError::new(CipherErrorCode::Iv));
         }
-        let iv = copy_view(&iv_view)?;
+        let iv = zeroize::Zeroizing::new(copy_view(&iv_view)?);
         let budget = state.borrow::<CipherBudgetHandle>().budget();
         let open = budget.reserve_open()?;
         let cipher = CipherState::new(

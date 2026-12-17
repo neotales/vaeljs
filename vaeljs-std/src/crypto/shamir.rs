@@ -28,6 +28,13 @@ pub const MAX_SHAMIR_SHARES: usize = 255;
 /// largest total share-value bytes accepted by a combine.
 pub const MAX_SHAMIR_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
+/// Largest number of GF(256) coefficient evaluations one split may perform.
+///
+/// Work is `secret_len * share_count * (threshold - 1)`. The byte caps alone
+/// still admit about `1.4e11` inner-loop iterations at `threshold = 255`, so
+/// this cap rejects that CPU multiplier before any share buffer is filled.
+pub const MAX_SHAMIR_WORK_UNITS: usize = MAX_SHAMIR_TOTAL_BYTES;
+
 /// Chunk size for temporary random coefficient buffers during splitting.
 pub const NOISE_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -240,7 +247,15 @@ pub fn validate_split(
     if secret_length > MAX_SHAMIR_SECRET_BYTES {
         return Err(ShamirError::new(ShamirErrorCode::Limit));
     }
-    check_total(secret_length, share_count)
+    let total = check_total(secret_length, share_count)?;
+    let stride = threshold - 1;
+    let work = total
+        .checked_mul(stride)
+        .ok_or_else(|| ShamirError::new(ShamirErrorCode::Limit))?;
+    if work > MAX_SHAMIR_WORK_UNITS {
+        return Err(ShamirError::new(ShamirErrorCode::Limit));
+    }
+    Ok(total)
 }
 
 /// Validate a combine share set and return the secret length.
@@ -547,6 +562,13 @@ mod tests {
             .step_by(2)
             .map(|index| u8::from_str_radix(&value[index..index + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn split_rejects_unbounded_threshold_multiplier() {
+        let error = validate_split(8 * 1024 * 1024, 3, 5).unwrap_err();
+        assert_eq!(error.code(), ShamirErrorCode::Limit);
+        assert!(validate_split(32, 2, 3).is_ok());
     }
 
     // Unit test: GF(256) multiplication and multiplicative inverse over all 255 nonzero elements.

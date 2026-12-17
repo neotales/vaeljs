@@ -20,9 +20,9 @@ use tokio::runtime::RuntimeFlavor;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 use vaeljs_std::crypto::shamir::{
-    MAX_SHAMIR_PACKED_BYTES, MAX_SHAMIR_SECRET_BYTES, MAX_SHAMIR_SHARES, ShamirError as CoreError,
-    ShamirErrorCode as CoreErrorCode, ShamirShare, check_total, noise_size, parse_split_payload,
-    shamir_combine, shamir_split, shamir_split_packed, validate_split,
+    MAX_SHAMIR_SECRET_BYTES, MAX_SHAMIR_SHARES, ShamirError as CoreError,
+    ShamirErrorCode as CoreErrorCode, ShamirShare, check_total, noise_size, shamir_combine,
+    shamir_split, validate_split,
 };
 use zeroize::Zeroize;
 use zeroize::Zeroizing;
@@ -180,21 +180,6 @@ pub(crate) fn fail_next_shamir_random() {
     vaeljs_std::crypto::test_support::fail_next_shamir_random();
 }
 
-fn zeroed_vec(length: usize) -> Result<Vec<u8>, ShamirError> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| ShamirError::new(ShamirErrorCode::Limit))?;
-    bytes.resize(length, 0);
-    Ok(bytes)
-}
-
-fn copied_slice(source: &[u8]) -> Result<Vec<u8>, ShamirError> {
-    let mut bytes = zeroed_vec(source.len())?;
-    bytes.copy_from_slice(source);
-    Ok(bytes)
-}
-
 fn checked_shamir_view<'s>(
     scope: &v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
@@ -222,9 +207,14 @@ fn split_pending_bytes(
         .checked_add(share_count)
         .and_then(|bytes| bytes.checked_add(total))
         .ok_or_else(|| ShamirError::new(ShamirErrorCode::Busy))?;
-    secret_length
-        .checked_add(packed)
-        .and_then(|bytes| bytes.checked_add(noise_length))
+    // Charge the owned secret copy, the share buffers, and noise. Conversion
+    // moves each share `Vec` into a V8 backing store and drops it from the
+    // worker vector, so the packed buffer and the JavaScript copies are never
+    // live together. The documented maximum (8 MiB secret, 64 MiB of shares,
+    // 64 KiB noise) stays under the 80 MiB pending cap.
+    packed
+        .checked_add(noise_length)
+        .and_then(|bytes| bytes.checked_add(secret_length))
         .ok_or_else(|| ShamirError::new(ShamirErrorCode::Busy))
 }
 
@@ -421,16 +411,14 @@ fn copy_shares(plans: &[SharePlan<'_>]) -> Result<Vec<ShamirShare>, ShamirError>
     Ok(shares)
 }
 
-fn split_packed(
+fn split_for_worker(
     secret: &[u8],
     threshold: usize,
     share_count: usize,
-) -> Result<SensitiveVec, ShamirError> {
-    validate_split(secret.len(), threshold, share_count)?;
-    #[cfg(feature = "test-support")]
-    record_shamir_placement();
-    let mut packed = shamir_split_packed(secret, threshold, share_count)?;
-    Ok(SensitiveVec::new(std::mem::take(&mut *packed)))
+) -> Result<Vec<ShamirShare>, ShamirError> {
+    // Individual share allocations, not one packed buffer plus a second copy
+    // per share during the V8 conversion.
+    split(secret, threshold, share_count)
 }
 
 #[cfg(feature = "test-support")]
@@ -580,66 +568,14 @@ fn shares_to_v8<'s>(
     Ok(array)
 }
 
-fn packed_shares_to_v8<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    packed: &[u8],
-) -> Result<v8::Local<'s, v8::Array>, ShamirError> {
-    let payload = parse_split_payload(packed)?;
-    let count =
-        i32::try_from(payload.count).map_err(|_| ShamirError::new(ShamirErrorCode::Limit))?;
-    let array = v8::Array::new(scope, count);
-    let mut offset = 0usize;
-    for position in 0..payload.count {
-        let index = *payload
-            .body
-            .get(offset)
-            .ok_or_else(|| ShamirError::new(ShamirErrorCode::Internal))?;
-        if index == 0 {
-            return Err(ShamirError::new(ShamirErrorCode::Internal));
-        }
-        let end = offset + 1 + payload.length;
-        let value = payload
-            .body
-            .get(offset + 1..end)
-            .ok_or_else(|| ShamirError::new(ShamirErrorCode::Internal))?;
-        let value = zeroizing_bytes_to_v8(scope, Zeroizing::new(copied_slice(value)?))
-            .ok_or_else(|| ShamirError::new(ShamirErrorCode::Limit))?;
-        let object = v8::Object::new(scope);
-        set(
-            scope,
-            object,
-            "index",
-            v8::Integer::new_from_unsigned(scope, u32::from(index)).into(),
-        );
-        set(scope, object, "value", value.into());
-        define_array_index(scope, array, position as u32, object.into())?;
-        offset = end;
-    }
-    if offset != payload.body.len() {
-        return Err(ShamirError::new(ShamirErrorCode::Internal));
-    }
-    Ok(array)
-}
-
-fn unpack_split_result<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    packed: Vec<u8>,
-) -> Result<v8::Local<'s, v8::Array>, ShamirError> {
-    let packed = SensitiveVec::new(packed);
-    if packed.len() > MAX_SHAMIR_PACKED_BYTES {
-        return Err(ShamirError::new(ShamirErrorCode::Limit));
-    }
-    packed_shares_to_v8(scope, packed.as_slice())
-}
-
 fn unpack_combine_result<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     secret: Vec<u8>,
 ) -> Result<v8::Local<'s, v8::Uint8Array>, ShamirError> {
-    let mut secret = SensitiveVec::new(secret);
     if secret.is_empty() {
         return Err(ShamirError::new(ShamirErrorCode::Internal));
     }
+    let mut secret = SensitiveVec::new(secret);
     let bytes = secret
         .take()
         .ok_or_else(|| ShamirError::new(ShamirErrorCode::Internal))?;
@@ -767,7 +703,6 @@ fn op_vael_crypto_shamir_split_async_submit<'s, 'i>(
             secret,
             threshold,
             share_count,
-            _reservation: reservation,
         };
         let join = state
             .borrow::<CryptoExecutor>()
@@ -775,6 +710,7 @@ fn op_vael_crypto_shamir_split_async_submit<'s, 'i>(
         Ok(state.resource_table.add(AsyncShamirJob {
             handle: RefCell::new(Some(join)),
             result: RefCell::new(None),
+            _reservation: reservation,
         }))
     })();
     outcome_id(scope, result)
@@ -837,16 +773,14 @@ fn op_vael_crypto_shamir_combine_async_submit<'s, 'i>(
             return Err(ShamirError::new(ShamirErrorCode::Busy));
         };
         let shares = copy_shares(&plans)?;
-        let job = CombineJob {
-            shares,
-            _reservation: reservation,
-        };
+        let job = CombineJob { shares };
         let join = state
             .borrow::<CryptoExecutor>()
             .spawn_blocking(move || job.run());
         Ok(state.resource_table.add(AsyncShamirJob {
             handle: RefCell::new(Some(join)),
             result: RefCell::new(None),
+            _reservation: reservation,
         }))
     })();
     outcome_id(scope, result)
@@ -893,18 +827,6 @@ impl SensitiveVec {
     fn take(&mut self) -> Option<Vec<u8>> {
         self.bytes.take()
     }
-
-    fn as_slice(&self) -> &[u8] {
-        self.bytes.as_deref().unwrap_or(&[])
-    }
-
-    fn len(&self) -> usize {
-        self.bytes.as_ref().map_or(0, Vec::len)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 impl Drop for SensitiveVec {
@@ -939,17 +861,31 @@ impl Drop for SensitiveVec {
 struct WorkerResult {
     status: u8,
     data: SensitiveVec,
+    shares: Vec<ShamirShare>,
 }
 
 impl WorkerResult {
     fn success(data: SensitiveVec) -> Self {
-        Self { status: 0, data }
+        Self {
+            status: 0,
+            data,
+            shares: Vec::new(),
+        }
+    }
+
+    fn shares(shares: Vec<ShamirShare>) -> Self {
+        Self {
+            status: 0,
+            data: SensitiveVec::empty(),
+            shares,
+        }
     }
 
     fn error(error: ShamirError) -> Self {
         Self {
             status: error.code().tag(),
             data: SensitiveVec::empty(),
+            shares: Vec::new(),
         }
     }
 }
@@ -958,13 +894,12 @@ struct SplitJob {
     secret: Zeroizing<Vec<u8>>,
     threshold: usize,
     share_count: usize,
-    _reservation: PendingReservation,
 }
 
 impl SplitJob {
     fn run(self) -> WorkerResult {
-        match split_packed(&self.secret, self.threshold, self.share_count) {
-            Ok(packed) => WorkerResult::success(packed),
+        match split_for_worker(&self.secret, self.threshold, self.share_count) {
+            Ok(shares) => WorkerResult::shares(shares),
             Err(error) => WorkerResult::error(error),
         }
     }
@@ -972,7 +907,6 @@ impl SplitJob {
 
 struct CombineJob {
     shares: Vec<ShamirShare>,
-    _reservation: PendingReservation,
 }
 
 impl CombineJob {
@@ -989,6 +923,9 @@ impl CombineJob {
 struct AsyncShamirJob {
     handle: RefCell<Option<JoinHandle<WorkerResult>>>,
     result: RefCell<Option<WorkerResult>>,
+    /// Released when the resource is dropped, which is after `take_result`
+    /// has converted the native output into a JavaScript value.
+    _reservation: PendingReservation,
 }
 
 impl Drop for AsyncShamirJob {
@@ -1072,13 +1009,23 @@ fn op_vael_crypto_shamir_take_result<'s, 'i>(
         if status != 0 {
             return Err(ShamirError::new(ShamirErrorCode::from_tag(status)));
         }
-        let data = result
-            .data
-            .take()
-            .ok_or_else(|| ShamirError::new(ShamirErrorCode::Internal))?;
         match kind {
-            1 => unpack_split_result(scope, data).map(Into::into),
-            2 => unpack_combine_result(scope, data).map(Into::into),
+            1 => {
+                let shares = std::mem::take(&mut result.shares);
+                if shares.is_empty() {
+                    return Err(ShamirError::new(ShamirErrorCode::Internal));
+                }
+                // Move each share into V8 and drop it from this vec before the
+                // next conversion so packed+JS double buffering cannot occur.
+                shares_to_v8(scope, shares).map(Into::into)
+            }
+            2 => {
+                let data = result
+                    .data
+                    .take()
+                    .ok_or_else(|| ShamirError::new(ShamirErrorCode::Internal))?;
+                unpack_combine_result(scope, data).map(Into::into)
+            }
             _ => Err(ShamirError::new(ShamirErrorCode::Range)),
         }
     })();
@@ -1169,6 +1116,7 @@ mod tests {
     // Unit test: async worker pending-byte accounting exact match.
     #[test]
     fn async_pending_bytes_match_worker_peak() {
+        // Packed shares + noise + the owned secret copy.
         assert_eq!(split_pending_bytes(1000, 3, 5).unwrap(), 8013);
         assert_eq!(split_pending_bytes(100, 255, 255).unwrap(), 51263);
         assert_eq!(combine_pending_bytes(5000, 1000, 5).unwrap(), 6005);

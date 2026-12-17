@@ -17,7 +17,7 @@
 // secret sharing in `vaeljs-core/src/crypto_shamir.rs`. The hash-family and
 // Shamir ops include bounded asynchronous calls on the runtime's Tokio blocking
 // pool; the hash and cipher families also have explicit incremental-object
-// disposal; `age` calls four private host ops that use the
+// disposal; `age` calls five private host ops that use the
 // `neotales-age` crate
 // for binary age v1 post-quantum hybrid and X25519 encryption; `stdio` calls
 // private host ops to copy bytes, read from explicit host input, and write to
@@ -111,6 +111,7 @@
     const makeTypeError = TypeError;
     const makeRangeError = RangeError;
     const defineProperty = Object.defineProperty;
+    const objectCreate = Object.create;
     const freeze = Object.freeze;
     // Capture typed-array intrinsics at bootstrap, not after user code starts.
     const makeUint8Array = Uint8Array;
@@ -124,6 +125,11 @@
     const typedArrayByteLength = Function.prototype.call.bind(
         Object.getOwnPropertyDescriptor(typedArrayProto, "byteLength").get,
     );
+    const typedArrayByteOffset = Function.prototype.call.bind(
+        Object.getOwnPropertyDescriptor(typedArrayProto, "byteOffset").get,
+    );
+    const makeDataView = DataView;
+    const dataViewGetUint8 = Function.prototype.call.bind(DataView.prototype.getUint8);
     const typedArrayLength = Function.prototype.call.bind(
         Object.getOwnPropertyDescriptor(typedArrayProto, "length").get,
     );
@@ -158,6 +164,8 @@
     const cryptoOps = Deno.core.ops;
     const opGenerateEnvelopeKey = cryptoOps.op_vael_crypto_generate_envelope_key;
     const opRandomBytes = cryptoOps.op_vael_crypto_random_bytes;
+    const opRandomInt = cryptoOps.op_vael_crypto_random_int;
+    const opTimingSafeEqual = cryptoOps.op_vael_crypto_timing_safe_equal;
     const opEncrypt = cryptoOps.op_vael_crypto_encrypt;
     const opDecrypt = cryptoOps.op_vael_crypto_decrypt;
     const opCipherCreate = cryptoOps.op_vael_crypto_cipher_create;
@@ -170,7 +178,39 @@
     const opCipherRelease = cryptoOps.op_vael_crypto_cipher_release;
     const opHashCreate = cryptoOps.op_vael_crypto_hash_create;
     const opHmacCreate = cryptoOps.op_vael_crypto_hmac_create;
+    const opHmacVerify = cryptoOps.op_vael_crypto_hmac_verify;
+    const opHmacVerifyAsyncSubmit = cryptoOps.op_vael_crypto_hmac_verify_async_submit;
+    const opScrypt = cryptoOps.op_vael_crypto_scrypt;
+    const opScryptAsyncSubmit = cryptoOps.op_vael_crypto_scrypt_async_submit;
     const opHashRelease = cryptoOps.op_vael_crypto_hash_release;
+    const cipherFinalizationRegister =
+        typeof FinalizationRegistry === "function"
+            ? Function.prototype.call.bind(FinalizationRegistry.prototype.register)
+            : null;
+    const cipherFinalizationUnregister =
+        typeof FinalizationRegistry === "function"
+            ? Function.prototype.call.bind(FinalizationRegistry.prototype.unregister)
+            : null;
+    const cipherRegistry =
+        typeof FinalizationRegistry === "function"
+            ? new FinalizationRegistry((id) => {
+                  try {
+                      opCipherRelease(id);
+                  } catch {
+                      // Ignore teardown races.
+                  }
+              })
+            : null;
+    const hashRegistry =
+        typeof FinalizationRegistry === "function"
+            ? new FinalizationRegistry((id) => {
+                  try {
+                      opHashRelease(id);
+                  } catch {
+                      // Ignore teardown races.
+                  }
+              })
+            : null;
     const opHashUpdate = cryptoOps.op_vael_crypto_hash_update;
     const opHashDigest = cryptoOps.op_vael_crypto_hash_digest;
     const opAsyncSubmit = cryptoOps.op_vael_crypto_async_submit;
@@ -452,7 +492,7 @@
 
     // Stateful AES-256-CBC and AES-256-GCM. See
     // `vaeljs-core/src/crypto_cipher.rs`. `update` buffers a bounded amount of
-    // input and returns an empty Uint8Array; `final` performs the operation and
+    // input and returns `this` so calls can be chained; `final` performs the operation and
     // returns the output. GCM never releases plaintext before its tag check.
 
     const cipherToken = Symbol("vaeljs.crypto.Cipher");
@@ -508,6 +548,7 @@
             this.#id = id;
             this.#encrypt = encrypt;
             this.#gcm = gcm;
+            if (cipherRegistry) cipherFinalizationRegister(cipherRegistry, this, id, this);
         }
 
         #assertOpen() {
@@ -528,7 +569,7 @@
          *
          * @param {Uint8Array | string} data
          * @param {string} [encoding] only `utf8`/`utf-8`, and only for a string
-         * @returns {Uint8Array} always empty in this buffered slice
+         * @returns {Cipher} this cipher, so `update` can be chained like `Hash.update`
          * @throws {TypeError} for a wrong argument count or type, an encoding
          * supplied with binary input, or an unsupported input encoding.
          * @throws {Error} with `code` `VAEL_CRYPTO_CLOSED`, `VAEL_CRYPTO_STATE`,
@@ -549,7 +590,7 @@
                 code = undefined;
             }
             unwrapUnit(opCipherUpdate(this.#id, data, code));
-            return new makeUint8Array(0);
+            return this;
         }
 
         /**
@@ -692,8 +733,15 @@
                 throw new makeTypeError("close takes no arguments");
             }
             if (this.#closed) return;
-            this.#closed = true;
             opCipherRelease(this.#id);
+            if (cipherRegistry) {
+                try {
+                    cipherFinalizationUnregister(cipherRegistry, this);
+                } catch {
+                    // Ignore if already unregistered.
+                }
+            }
+            this.#closed = true;
         }
 
         /**
@@ -876,6 +924,7 @@
                 );
             }
             this.#id = id;
+            if (hashRegistry) cipherFinalizationRegister(hashRegistry, this, id, this);
         }
 
         /**
@@ -956,8 +1005,15 @@
                 throw new makeTypeError("close takes no arguments");
             }
             if (this.#closed) return;
-            this.#closed = true;
             opHashRelease(this.#id);
+            if (hashRegistry) {
+                try {
+                    cipherFinalizationUnregister(hashRegistry, this);
+                } catch {
+                    // Ignore if already unregistered.
+                }
+            }
+            this.#closed = true;
         }
 
         /**
@@ -999,7 +1055,7 @@
      * a key of any length, including zero. The key is copied now, so mutating
      * the caller's view afterwards does not change the MAC.
      *
-     * @param {"sha256" | "sha384" | "sha512"} algorithm case-insensitive
+     * @param {"sha1" | "sha256" | "sha384" | "sha512"} algorithm case-insensitive
      * @param {Uint8Array | string} key
      * @returns {Hash}
      * @throws {TypeError} when the argument count is not two or a value has
@@ -1075,7 +1131,7 @@
      * cancel the work. Only runtime teardown aborts a queued job; a running job
      * cannot be stopped.
      *
-     * @param {"sha256" | "sha384" | "sha512"} algorithm case-insensitive
+     * @param {"sha1" | "sha256" | "sha384" | "sha512"} algorithm case-insensitive
      * @param {Uint8Array | string} key a string is encoded as UTF-8
      * @param {Uint8Array | string} data a string is encoded as UTF-8
      * @param {"hex" | "base64" | "base64url" | "latin1" | "binary"} [encoding]
@@ -1092,6 +1148,112 @@
         return joinDigest(id, code);
     }
 
+    /**
+     * Verify an HMAC tag in constant time.
+     *
+     * Rejects a truncated tag by returning `false`. The comparison covers the
+     * full tag length and does not stop at the first differing byte.
+     *
+     * @param {"sha1" | "sha256" | "sha384" | "sha512"} algorithm
+     * @param {Uint8Array | string} key
+     * @param {Uint8Array | string} data
+     * @param {Uint8Array} tag
+     * @returns {boolean}
+     */
+    function hmacVerify(algorithm, key, data, tag) {
+        if (arguments.length !== 4) {
+            throw new makeTypeError("hmacVerify takes exactly four arguments");
+        }
+        return unwrapCrypto(opHmacVerify(algorithm, key, data, tag));
+    }
+
+    /**
+     * Asynchronous form of `hmacVerify`, offloaded to the crypto blocking pool.
+     *
+     * @returns {Promise<boolean>}
+     */
+    async function hmacVerifyAsync(algorithm, key, data, tag) {
+        if (arguments.length !== 4) {
+            throw new makeTypeError("hmacVerifyAsync takes exactly four arguments");
+        }
+        const id = unwrapId(opHmacVerifyAsyncSubmit(algorithm, key, data, tag));
+        return joinPassword(id, 2);
+    }
+
+    /**
+     * Derive a key with RFC 7914 scrypt.
+     *
+     * `options` may set `N` (power of two, default 16384), `logN` (default 14),
+     * `r` (default 8), `p` (default 1), and `maxmem` (default 32 MiB, hard cap
+     * 64 MiB so one `scryptAsync` scratch reservation fits the 80 MiB pending
+     * budget). The host rejects iterators, including ones whose prototype was
+     * replaced, without advancing them or reading their backing objects.
+     *
+     * @param {Uint8Array | string} password
+     * @param {Uint8Array | string} salt
+     * @param {number} keyLen
+     * @param {{ N?: number, logN?: number, r?: number, p?: number, maxmem?: number }} [options]
+     * @returns {Uint8Array}
+     */
+    function scrypt(password, salt, keyLen, options) {
+        if (arguments.length < 3 || arguments.length > 4) {
+            throw new makeTypeError("scrypt takes three or four arguments");
+        }
+        return unwrapCrypto(opScrypt(password, salt, keyLen, options));
+    }
+
+    /**
+     * Asynchronous form of `scrypt`, offloaded to the crypto blocking pool.
+     *
+     * Options are validated by the same host check as `scrypt` before the job
+     * is queued, so a rejected iterator is not advanced.
+     *
+     * @returns {Promise<Uint8Array>}
+     */
+    async function scryptAsync(password, salt, keyLen, options) {
+        if (arguments.length < 3 || arguments.length > 4) {
+            throw new makeTypeError("scryptAsync takes three or four arguments");
+        }
+        const id = unwrapId(opScryptAsyncSubmit(password, salt, keyLen, options));
+        return joinPassword(id, 0);
+    }
+
+    /**
+     * Compare two `Uint8Array`s in constant time when their lengths match.
+     *
+     * Non-`Uint8Array` throws `TypeError`. Detached buffers throw
+     * `VAEL_CRYPTO_DETACHED`. `SharedArrayBuffer` views throw
+     * `VAEL_CRYPTO_SHARED`. Different lengths return `false` without comparing
+     * bytes. Equal lengths fold XOR differences over the whole slice.
+     *
+     * @param {Uint8Array} a
+     * @param {Uint8Array} b
+     * @returns {boolean}
+     */
+    function timingSafeEqual(a, b) {
+        if (arguments.length !== 2) {
+            throw new makeTypeError("timingSafeEqual takes exactly two arguments");
+        }
+        return unwrapCrypto(opTimingSafeEqual(a, b));
+    }
+
+    /**
+     * Uniform random integer in `[min, max)`.
+     *
+     * `max` must be greater than `min`, both must be safe integers, and
+     * `max - min` must be at most `2^48 - 1`.
+     *
+     * @param {number} min
+     * @param {number} max
+     * @returns {number}
+     */
+    function randomInt(min, max) {
+        if (arguments.length !== 2) {
+            throw new makeTypeError("randomInt takes exactly two arguments");
+        }
+        return unwrapCrypto(opRandomInt(min, max));
+    }
+
     // PBKDF2 and bcrypt. These share the hash worker's bounded executor and
     // pending-job budget. The sync forms block the isolate; the async forms
     // return a Promise resolved by the same blocking pool. See
@@ -1105,19 +1267,30 @@
      * PBKDF2 bytes, 1 for an ASCII bcrypt hash, and 2 for a verification
      * boolean encoded as one byte.
      */
+    function uint8At(bytes, index) {
+        const view = new makeDataView(
+            typedArrayBuffer(bytes),
+            typedArrayByteOffset(bytes),
+            typedArrayByteLength(bytes),
+        );
+        return dataViewGetUint8(view, index);
+    }
+
     async function joinPassword(id, kind) {
         const bytes = await opPasswordJoin(id);
         // An empty buffer means the join/resource was missing or the worker
         // panicked. A tagged buffer carries either success or a stable worker
         // failure category, so a failed CSPRNG draw is not flattened into an
-        // internal error.
-        if (bytes.length === 0) {
+        // internal error. Length and bytes are read through captured intrinsics
+        // so a mutated `Uint8Array.prototype` cannot change the outcome.
+        const byteLength = typedArrayByteLength(bytes);
+        if (byteLength === 0) {
             throw hashError(
                 "VAEL_CRYPTO_INTERNAL",
                 "the password hashing worker failed",
             );
         }
-        const tag = bytes[0];
+        const tag = uint8At(bytes, 0);
         if (tag === 1) {
             throw hashError(
                 "VAEL_CRYPTO_RANDOM",
@@ -1140,17 +1313,17 @@
             // The bcrypt hash is ASCII. Build the string from the payload
             // without slicing the host buffer through a mutable prototype.
             let text = "";
-            for (let index = 1; index < bytes.length; index += 1) {
-                text += fromCharCode(bytes[index]);
+            for (let index = 1; index < byteLength; index += 1) {
+                text += fromCharCode(uint8At(bytes, index));
             }
             return text;
         }
-        if (kind === 2) return bytes[1] !== 0;
+        if (kind === 2) return uint8At(bytes, 1) !== 0;
         // PBKDF2 output. Copy the payload without `subarray`/`slice`, whose
         // species lookup could run user JavaScript.
-        const output = new makeUint8Array(bytes.length - 1);
-        for (let index = 1; index < bytes.length; index += 1) {
-            output[index - 1] = bytes[index];
+        const output = new makeUint8Array(byteLength - 1);
+        for (let index = 1; index < byteLength; index += 1) {
+            output[index - 1] = uint8At(bytes, index);
         }
         return output;
     }
@@ -1408,6 +1581,9 @@
      * mutable. This function is synchronous; `shamirSplitAsync` is the
      * nonblocking form.
      *
+     * Automatic backing-store zeroization on GC applies to V8 (`vjs`). Lite
+     * (`vjs-lite`) copies Shamir outputs into ordinary `Uint8Array`s; callers
+     * that need them cleared immediately should `.fill(0)` after use.
      * Shares are not authenticated. Tampered shares, shares from different
      * splits, and too few shares reconstruct a different byte string, often
      * without any error. Use a separate authenticated envelope or out-of-band
@@ -1615,6 +1791,9 @@
     const crypto = Object.freeze({
         generateEnvelopeKey,
         randomBytes,
+        randomInt,
+        scrypt,
+        scryptAsync,
         encrypt,
         decrypt,
         createEncryptor,
@@ -1623,6 +1802,8 @@
         createHmac,
         hashAsync,
         hmacAsync,
+        hmacVerify,
+        hmacVerifyAsync,
         pbkdf2,
         pbkdf2Async,
         bcryptHash,
@@ -1638,6 +1819,7 @@
         blake3DeriveKey,
         blake2b,
         blake2s,
+        timingSafeEqual,
     });
 
     /**
@@ -1941,7 +2123,7 @@
     // `knownHosts` is required, and there is no unknown-host mode. The limits
     // below must match the constants in `vaeljs-core/src/ssh.rs`; the boundary
     // tests exercise both sides.
-    const MAX_COMMAND_BYTES = 65536;
+    const MAX_COMMAND_BYTES = 32768;
     const MAX_OUTPUT_BYTES = 8388608;
     const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
     const DEFAULT_EXEC_TIMEOUT_MS = 30000;
@@ -2000,14 +2182,27 @@
         }
     }
 
-    function sshExecResult({ stdout, stderr, status }) {
-        return {
-            stdout,
-            stderr,
-            status,
-            text() { return decodeSshOutput(this.stdout); },
-            stderrText() { return decodeSshOutput(this.stderr); },
-        };
+    function sshExecResult({ stdout, stderr, status, signal }) {
+        const result = objectCreate(null);
+        // Snapshot at creation so mutating the exposed buffers cannot change
+        // text() / stderrText(). Lite captures the same snapshot.
+        const stdoutText = decodeSshOutput(stdout);
+        const stderrText = decodeSshOutput(stderr);
+        function own(key, value) {
+            const desc = objectCreate(null);
+            desc.value = value;
+            desc.writable = false;
+            desc.enumerable = true;
+            desc.configurable = false;
+            defineProperty(result, key, desc);
+        }
+        own("stdout", stdout);
+        own("stderr", stderr);
+        own("status", status);
+        own("signal", signal == null ? null : signal);
+        own("text", () => stdoutText);
+        own("stderrText", () => stderrText);
+        return freeze(result);
     }
 
     /**
@@ -4167,6 +4362,15 @@
         Symbol: vaelSymbolFacade,
         Reflect: vaelReflectFacade,
         FinalizationRegistry: typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined,
+        functionCall: Function.prototype.call,
+        registryRegister:
+            typeof FinalizationRegistry === "function"
+                ? Function.prototype.call.bind(FinalizationRegistry.prototype.register)
+                : undefined,
+        registryUnregister:
+            typeof FinalizationRegistry === "function"
+                ? Function.prototype.call.bind(FinalizationRegistry.prototype.unregister)
+                : undefined,
         Number,
         String,
         promiseHooks,

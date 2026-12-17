@@ -233,6 +233,10 @@ fn send_bytes_after_status<T: ChannelTransport>(
             Err(ChannelError::Window(WindowError::Insufficient { .. })) => {
                 match sessions.dispatch_one() {
                     Ok(SessionEvent::WindowAdjusted { .. }) => limit = chunk.len(),
+                    // Client stdin EOF must not abort a stdout flood. The
+                    // limit test depends on delivering more than
+                    // `MAX_OUTPUT_BYTES` after the client half-closes stdin.
+                    Ok(SessionEvent::Eof { .. } | SessionEvent::Data { .. }) => {}
                     _ => return false,
                 }
             }
@@ -452,7 +456,11 @@ fn peer_close_before_eof_and_output_over_limit() {
         .expect("connect");
     let err = state.exec(id, b"flood").expect_err("oversized output");
     assert_eq!(err.code(), SshErrorCode::Limit);
-    assert!(!state.is_open(id));
+    assert!(
+        !state.is_open(id),
+        "output overflow must close the connection"
+    );
+    assert!(!state.close(id), "overflow already removed the handle");
     let (commands, attempts) = fixture.finish();
     assert_eq!(commands, vec![b"flood".to_vec()]);
     assert_eq!(attempts, 1);
