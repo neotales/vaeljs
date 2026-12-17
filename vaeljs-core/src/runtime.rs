@@ -3246,12 +3246,32 @@ impl Runtime {
             let scrub_web_globals = !cfg!(feature = "node-compat") || !node_compat;
             js.execute_script("<vaeljs:fs-intrinsics>", crate::fs::configure_js())
                 .map_err(|error| Error::Core(error.into()))?;
+            #[cfg(feature = "vael-http")]
+            js.execute_script("<vaeljs:http-intrinsics>", crate::http::configure_js())
+                .map_err(|error| Error::Core(error.into()))?;
             // `deno_core` and the builtin scripts close over `Deno.core` during
             // install. User and npm code must not see a truthy `globalThis.Deno`
             // without `args` — `supports-color` / `chalk` take that branch and
             // crash on `argv.indexOf`. Under `--no-node-compat`, also remove
             // Web globals like `queueMicrotask` that `deno_core` pre-installs.
             hide_deno_namespace(js, scrub_web_globals)?;
+            // The web-globals installer hands the private
+            // `inspectWebResponseBody` helper to the vael.js
+            // bootstrap's private slot through the temporary
+            // `__vaelHttpInspectSink` setter (never through a
+            // the legacy global inspect carrier carrier,
+            // which must never exist at any point). Delete the sink
+            // UNCONDITIONALLY here — after every installer (web
+            // globals and node-compat alike) — so it can never exist
+            // in user code under any feature combination. The
+            // `__vaelAbortSignalSink` setter gets the same treatment:
+            // it has delivered the pristine abort hooks into the
+            // vael.js private slot for `vael:fetch` by now.
+            js.execute_script(
+                "<vaeljs:http-inspect-carrier-cleanup>",
+                "try { delete globalThis.__vaelHttpInspectSink; } catch {}\ntry { delete globalThis.__vaelAbortSignalSink; } catch {}",
+            )
+            .map_err(|error| Error::Core(error.into()))?;
             Ok(())
         })();
         if oom_flag.load(Ordering::Acquire) {

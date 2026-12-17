@@ -1066,17 +1066,17 @@ impl WorkerPool {
     }
 
     pub(crate) fn submit(&self, job: WorkerJob) -> std::result::Result<(), WorkerDispatchError> {
-        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return Err(WorkerDispatchError::Closed);
+        self.submit_handle().submit(job)
+    }
+
+    /// Thread-safe submit handle sharing this pool's queue, for
+    /// dispatchers that run off the JS thread (e.g. reactor deadline
+    /// callbacks granting queued fetch admission permits).
+    pub(crate) fn submit_handle(&self) -> WorkerSubmitHandle {
+        WorkerSubmitHandle {
+            shared: Arc::clone(&self.shared),
+            max_queued: self.max_queued,
         }
-        if guard.jobs.len() >= self.max_queued {
-            return Err(WorkerDispatchError::QueueFull);
-        }
-        guard.jobs.push_back(job);
-        drop(guard);
-        self.shared.condvar.notify_one();
-        Ok(())
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -1096,6 +1096,33 @@ impl WorkerPool {
 impl Drop for WorkerPool {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Cloneable, `Send` submit side of a [`WorkerPool`]: submitting a job
+/// only enqueues it and signals a worker, so it is safe (and brief) to
+/// call from deadline callbacks and other non-JS-thread dispatchers.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct WorkerSubmitHandle {
+    shared: Arc<WorkerPoolShared>,
+    max_queued: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WorkerSubmitHandle {
+    pub(crate) fn submit(&self, job: WorkerJob) -> std::result::Result<(), WorkerDispatchError> {
+        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(WorkerDispatchError::Closed);
+        }
+        if guard.jobs.len() >= self.max_queued {
+            return Err(WorkerDispatchError::QueueFull);
+        }
+        guard.jobs.push_back(job);
+        drop(guard);
+        self.shared.condvar.notify_one();
+        Ok(())
     }
 }
 
@@ -1409,6 +1436,13 @@ impl HostReactor {
             Some(pool) => pool.submit(job),
             None => Err(WorkerDispatchError::Closed),
         }
+    }
+
+    /// Returns a thread-safe submit handle for the lazily-created
+    /// worker pool, or `None` before the first [`Self::spawn_worker`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn worker_submit_handle(&self) -> Option<WorkerSubmitHandle> {
+        self.workers.as_ref().map(WorkerPool::submit_handle)
     }
 
     /// Like [`Self::spawn_worker`] but ignores the `allow_host_workers`

@@ -184,7 +184,23 @@ pub(crate) const HOST_JS: &str = r#"(() => {
         setApi(value) { api = value; },
     };
     define(globalThis, "__vaelFsSignalHooks", { __proto__: null, configurable: true,
-        value(stateHook, subscribeHook) { signalState = stateHook; subscribe = subscribeHook; } });
+        value(stateHook, subscribeHook) {
+            signalState = stateHook; subscribe = subscribeHook;
+            // Hand the same pristine hooks to the vael.js bootstrap's
+            // private abort-signal slot (temporary sink, deleted
+            // before user code runs) so the lazy `vael:fetch` factory
+            // captures them from the frozen bootstrap bag instead of
+            // reading replaceable `globalThis.signalState` /
+            // `globalThis.subscribe` at first import. Only this
+            // genuine web-globals installer path notifies: the
+            // private-namespace fallback in `__vaelFsConfigure`
+            // brands a shadow AbortSignal class and must not
+            // displace fetch's event-listener fallback there.
+            try {
+                const sink = globalThis.__vaelAbortSignalSink;
+                if (typeof sink === "function") sink(signalState, subscribe);
+            } catch {}
+        } });
     define(globalThis, "__vaelFsConfigure", { __proto__: null, configurable: true, value(privateWeb) {
         const publicStreams = typeof globalThis.ReadableStream === "function" &&
             typeof globalThis.ReadableStreamDefaultReader === "function" &&

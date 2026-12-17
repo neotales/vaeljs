@@ -130,6 +130,9 @@ pub(crate) fn percent_decode_segment(segment: &str) -> Result<String, &'static s
             if decoded == 0 {
                 return Err("path segment contains a percent-encoded NUL byte");
             }
+            if decoded == b'/' || decoded == b'\\' || decoded < 0x20 || decoded == 0x7F {
+                return Err("path segment contains a forbidden decoded byte");
+            }
             out.push(decoded);
             index += 3;
         } else {
@@ -138,7 +141,14 @@ pub(crate) fn percent_decode_segment(segment: &str) -> Result<String, &'static s
         }
     }
 
-    String::from_utf8(out).map_err(|_| "path segment is not valid UTF-8")
+    let decoded = String::from_utf8(out).map_err(|_| "path segment is not valid UTF-8")?;
+    if decoded.bytes().any(|b| b == b'/' || b == b'\\') {
+        return Err("path segment contains a forbidden traversal token");
+    }
+    if decoded == "." || decoded == ".." {
+        return Err("path segment must not be '.' or '..'");
+    }
+    Ok(decoded)
 }
 
 const fn hex_value(byte: u8) -> Option<u8> {

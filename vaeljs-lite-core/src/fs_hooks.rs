@@ -1,5 +1,8 @@
 //! Engine-only filesystem intrinsics. Deliberately independent of vaeljs-std.
-#![cfg_attr(not(feature = "vael-fs"), allow(dead_code))]
+#![cfg_attr(
+    not(any(feature = "vael-fs", feature = "virtual-fs")),
+    allow(dead_code)
+)]
 use rquickjs::{Ctx, Function, Object, Result, TypedArray, Value, qjs};
 
 use vaeljs_builtins::web_intrinsics::{STREAM_WEB_JS, WEB_GLOBALS_JS};
@@ -34,8 +37,11 @@ fn private_web<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let bridge: Function = ctx.eval(
         r#"(function(modules) {
         const hooks = Object.create(null), bag = Object.create(null);
-        bag.bindAbort = (_Signal, _Controller, add, remove) => {
+        bag.bindAbort = (Signal, _Controller, add, remove) => {
             const noop = () => {};
+            const apply = Reflect.apply;
+            const abortedGet = Signal ? Object.getOwnPropertyDescriptor(Signal.prototype, "aborted")?.get : undefined;
+            const reasonGet = Signal ? Object.getOwnPropertyDescriptor(Signal.prototype, "reason")?.get : undefined;
             hooks.signalBrand = value => {
                 const valid = add(value, noop);
                 if (valid) remove(value, noop);
@@ -45,6 +51,19 @@ fn private_web<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 add(value, callback);
                 let active = true;
                 return () => { if (active) { active = false; remove(value, callback); } };
+            };
+            // Pristine state probe: prototype getters captured HERE
+            // (bootstrap) so a guest-shadowed `signal.aborted` /
+            // `signal.reason` can never alter cancellation decisions
+            // made through this hook (mirrors `fs_hooks.js`).
+            hooks.signalState = value => {
+                if (!abortedGet || !hooks.signalBrand(value)) return null;
+                try {
+                    return {
+                        aborted: apply(abortedGet, value, []),
+                        reason: reasonGet ? apply(reasonGet, value, []) : undefined,
+                    };
+                } catch { return null; }
             };
         };
         modules.__vaelWebGlobals = bag;
@@ -108,8 +127,19 @@ fn install_with_web<'js>(
     host.set("decode", Function::new(ctx.clone(), decode)?)?;
     let prepare: Function = ctx.eval(concat!("(", include_str!("fs_hooks.js"), "\n)"))?;
     let host: Object = prepare.call((host, constructors, virtual_fs))?;
-    let factory: Function = ctx.eval(vaeljs_builtins::fs::FACADE_JS)?;
-    factory.call((host,))
+    // The fs facade source exists only with the builtins `fs` feature
+    // (`vael-fs`/`virtual-fs`); a `vael-fetch`-only build compiles this
+    // module for the private AbortSignal hooks and no fs caller invokes
+    // `install_with_web` there, so the prepared host is returned as-is.
+    #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+    {
+        let factory: Function = ctx.eval(vaeljs_builtins::fs::FACADE_JS)?;
+        factory.call((host,))
+    }
+    #[cfg(not(any(feature = "vael-fs", feature = "virtual-fs")))]
+    {
+        Ok(host)
+    }
 }
 
 fn encode<'js>(ctx: Ctx<'js>, value: rquickjs::String<'js>) -> Result<TypedArray<'js, u8>> {

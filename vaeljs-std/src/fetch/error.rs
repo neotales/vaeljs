@@ -44,6 +44,10 @@ pub enum FetchErrorCode {
     InvalidUtf8,
     /// Response body is not valid JSON.
     InvalidJson,
+    /// Per-isolate fetch admission (active + wait queue) is exhausted.
+    Busy,
+    /// Per-isolate aggregate fetch byte budget is exhausted.
+    Limit,
 }
 
 impl FetchErrorCode {
@@ -66,6 +70,8 @@ impl FetchErrorCode {
             Self::Cancelled => "VAEL_FETCH_CANCELLED",
             Self::InvalidUtf8 => "VAEL_FETCH_INVALID_UTF8",
             Self::InvalidJson => "VAEL_FETCH_INVALID_JSON",
+            Self::Busy => "VAEL_FETCH_BUSY",
+            Self::Limit => "VAEL_FETCH_LIMIT",
         }
     }
 }
@@ -222,6 +228,14 @@ pub enum FetchError {
         /// JSON parser diagnostic.
         reason: String,
     },
+
+    /// Too many fetch operations are already active or waiting for this isolate.
+    #[error("too many concurrent fetch operations")]
+    Busy,
+
+    /// The isolate's aggregate fetch byte budget is exhausted.
+    #[error("fetch memory budget exceeded")]
+    Limit,
 }
 
 impl FetchError {
@@ -247,6 +261,8 @@ impl FetchError {
             Self::Cancelled => FetchErrorCode::Cancelled,
             Self::InvalidUtf8 => FetchErrorCode::InvalidUtf8,
             Self::InvalidJson { .. } => FetchErrorCode::InvalidJson,
+            Self::Busy => FetchErrorCode::Busy,
+            Self::Limit => FetchErrorCode::Limit,
         }
     }
 
@@ -271,7 +287,9 @@ impl FetchError {
             | Self::Io { .. }
             | Self::Cancelled
             | Self::InvalidUtf8
-            | Self::InvalidJson { .. } => None,
+            | Self::InvalidJson { .. }
+            | Self::Busy
+            | Self::Limit => None,
         }
     }
 }

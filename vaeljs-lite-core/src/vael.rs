@@ -279,6 +279,20 @@ pub(super) struct VaelState {
     /// Active async download slot counter capped at `MAX_OPEN_DOWNLOADS`.
     #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
     pub(super) open_downloads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Per-context fetch admission gate (active + wait queue).
+    #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+    pub(super) fetch_admission: std::sync::Arc<vaeljs_std::fetch::FetchAdmission>,
+    /// Wakes queued fetches when an active slot is released.
+    #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+    pub(super) fetch_gate: std::sync::Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
+    /// Non-blocking FIFO admission queue for async fetches: waiters
+    /// sit here (never parked on the worker pool) until a permit is
+    /// granted on the JS thread / reactor deadline callback.
+    #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+    pub(super) fetch_wait_queue: std::sync::Arc<std::sync::Mutex<crate::fetch::FetchWaitQueue>>,
+    /// Per-context aggregate fetch byte budget.
+    #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+    pub(super) fetch_budget: std::sync::Arc<vaeljs_std::fetch::FetchByteBudget>,
     /// The frozen public `vael:fmt` object, when the feature is selected.
     #[cfg(feature = "vael-fmt")]
     pub(super) fmt: RefCell<Option<Persistent<Object<'static>>>>,
@@ -302,7 +316,7 @@ pub(super) struct VaelState {
     pub(super) fs: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(feature = "vael-fs")]
     pub(super) fs_state: std::sync::Arc<crate::fs::FsState>,
-    #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+    #[cfg(any(feature = "vael-fs", feature = "virtual-fs", feature = "vael-fetch"))]
     pub(super) fs_signal_hooks: RefCell<Option<Persistent<Object<'static>>>>,
     /// Frozen `vael:fs/acl` object, when `vael-fs` is enabled outside VFS mode.
     #[cfg(feature = "vael-fs")]
@@ -784,7 +798,17 @@ pub(super) fn install<'js>(
                     stringCharCodeAt: bind(String.prototype.charCodeAt),
                     stringSlice: bind(String.prototype.slice),
                     stringIndexOf: bind(String.prototype.indexOf),
+                    stringLastIndexOf: bind(String.prototype.lastIndexOf),
                     stringToLowerCase: bind(String.prototype.toLowerCase),
+                    URL: typeof URL === "function" ? URL : undefined,
+                    urlOriginGet: (() => {
+                        try {
+                            const desc = Object.getOwnPropertyDescriptor(URL.prototype, "origin");
+                            return desc && typeof desc.get === "function" ? desc.get : undefined;
+                        } catch {
+                            return undefined;
+                        }
+                    })(),
                     stringStartsWith: bind(String.prototype.startsWith),
                     stringEndsWith: bind(String.prototype.endsWith),
                     stringIncludes: bind(String.prototype.includes),
@@ -1294,6 +1318,16 @@ pub(super) fn install<'js>(
         fetch: RefCell::new(None),
         #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
         open_downloads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+        fetch_admission: vaeljs_std::fetch::FetchAdmission::with_defaults(),
+        #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+        fetch_gate: std::sync::Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new())),
+        #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+        fetch_wait_queue: std::sync::Arc::new(std::sync::Mutex::new(
+            crate::fetch::FetchWaitQueue::default(),
+        )),
+        #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+        fetch_budget: vaeljs_std::fetch::FetchByteBudget::with_default_limit(),
         #[cfg(feature = "vael-fmt")]
         fmt: RefCell::new(None),
         #[cfg(feature = "vael-fmt")]
@@ -1310,7 +1344,7 @@ pub(super) fn install<'js>(
         fs: RefCell::new(None),
         #[cfg(feature = "vael-fs")]
         fs_state: std::sync::Arc::new(crate::fs::FsState::new(worker_env.is_some())),
-        #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+        #[cfg(any(feature = "vael-fs", feature = "virtual-fs", feature = "vael-fetch"))]
         fs_signal_hooks: RefCell::new(None),
         #[cfg(feature = "vael-fs")]
         fs_acl: RefCell::new(None),

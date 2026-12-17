@@ -397,12 +397,12 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         typedArrayToStringTag, uint8Slice, stringToLowerCase,
         os, mapGet, mapSet, mapDelete,
         weakMapGet, weakMapSet, weakMapHas, weakMapDelete,
-        weakSetAdd, weakSetHas, weakSetDelete, intrinsics,
+        weakSetAdd, weakSetHas, weakSetDelete, arrayIsArray, intrinsics,
         promiseThen, unwrapUnit, engine, getBuiltIn, getVaelChars, fetchInstrumentation,
         primordials,
         promiseHooks,
         testIntrinsics,
-        WeakMap, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
+        WeakMap, WeakSet, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
         Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry,
         functionCall, registryRegister, registryUnregister, Number, String,
         markExpandLimitError, isExpandLimitError,
@@ -516,7 +516,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-fetch")]
         "fetch" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:fetch\": (\n{FETCH_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, makeUint8Array, taByteLength: typedArrayByteLength, uint8Set: typedArraySet, typedArrayIndexOf, typedArrayToStringTag, uint8Slice, stringToLowerCase, fetchInstrumentation }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:fetch\": (\n{FETCH_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, makeUint8Array, taByteLength: typedArrayByteLength, uint8Set: typedArraySet, typedArrayIndexOf, typedArrayToStringTag, uint8Slice, stringToLowerCase, arrayIsArray, fetchInstrumentation, signalState: intrinsics.abortSignalSlot && typeof intrinsics.abortSignalSlot.signalState === \"function\" ? intrinsics.abortSignalSlot.signalState : null, signalSubscribe: intrinsics.abortSignalSlot && typeof intrinsics.abortSignalSlot.subscribe === \"function\" ? intrinsics.abortSignalSlot.subscribe : null }})) }});"
         ))),
         #[cfg(feature = "vael-s3")]
         "s3" => Some(cached_lazy_vael!(format!(
@@ -529,7 +529,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-http")]
         "http" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:http\": (\n{HTTP_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, console: getBuiltIn(\"vael:console\") }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:http\": (\n{HTTP_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, console: getBuiltIn(\"vael:console\"), intrinsics, primordials, Error, TypeError, RangeError, URIError: intrinsics.NativeURIError ?? null, String, Number, Uint8Array, WeakMap, WeakSet, Set, Promise, Array, Object, Math, JSON, Symbol, FinalizationRegistry, defineProperty, freeze, makeError, makeTypeError, makeRangeError, makeUint8Array, typedArrayIndexOf, typedArraySet, typedArrayByteLength, typedArrayToStringTag, uint8Slice, stringToLowerCase, weakMapGet, weakMapSet, weakMapHas, weakSetHas, weakSetAdd, weakSetDelete, promiseThen, functionCall, registryRegister, registryUnregister, httpBootstrap: typeof __vaelHttpBootstrap === \"object\" && __vaelHttpBootstrap !== null ? __vaelHttpBootstrap : null, inspectWebResponseBody: intrinsics.httpInspectSlot && typeof intrinsics.httpInspectSlot.inspectWebResponseBody === \"function\" ? intrinsics.httpInspectSlot.inspectWebResponseBody : null, WebResponse: intrinsics.httpResponseCtor ?? null, setTimeoutFn: intrinsics.httpSetTimeoutFn ?? null, clearTimeoutFn: intrinsics.httpClearTimeoutFn ?? null }})) }});"
         ))),
         #[cfg(feature = "vael-template")]
         "template" => Some(cached_lazy_vael!(format!(

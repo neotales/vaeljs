@@ -98,6 +98,7 @@
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
     const makeWeakSet = WeakSet;
+    const arrayIsArray = Array.isArray;
     const expandLimitErrors = new makeWeakSet();
     function markExpandLimitError(err) {
         weakSetAdd(expandLimitErrors, err);
@@ -3929,6 +3930,52 @@
     // globalThis, so guest code cannot reach or replace the handler.
     const vaelFetchInstrumentationSlot = vaelObjectFacade.create(null);
     vaelFetchInstrumentationSlot.handler = null;
+    // Private slot for the `vael:http` buffered-Response inspector.
+    // The web-globals installer hands the helper (which lives only on
+    // the private `__vaelWebGlobals` bag) to this slot through the
+    // temporary bootstrap sink below; the lazy `vael:http` factory
+    // then receives it as a private closure argument. The sink is
+    // deleted by the runtime assembly before user code runs, and the
+    // slot itself is reachable only through the frozen bootstrap
+    // bags — the legacy global inspect carrier never exists.
+    const vaelHttpInspectSlot = vaelObjectFacade.create(null);
+    vaelHttpInspectSlot.inspectWebResponseBody = null;
+    Object.defineProperty(globalThis, "__vaelHttpInspectSink", {
+        __proto__: null,
+        value: (fn) => {
+            vaelHttpInspectSlot.inspectWebResponseBody =
+                typeof fn === "function" ? fn : null;
+        },
+        writable: true,
+        configurable: true,
+        enumerable: false,
+    });
+    // Private slot for the pristine AbortSignal state/subscribe hooks
+    // used by the lazy `vael:fetch` factory. The web-globals installer
+    // hands them to this slot through the temporary
+    // `__vaelAbortSignalSink` setter below (via the fs host's
+    // `__vaelFsSignalHooks` bridge) during bootstrap, BEFORE any user
+    // code runs; the sink is deleted before user code runs and the
+    // slot itself is reachable only through the frozen bootstrap
+    // bags. The lazy fetch factory therefore never reads mutable
+    // `globalThis.signalState` / `globalThis.subscribe`, which guest
+    // code could replace before the first `vael:fetch` import to
+    // suppress abort cancellation.
+    const vaelAbortSignalSlot = vaelObjectFacade.create(null);
+    vaelAbortSignalSlot.signalState = null;
+    vaelAbortSignalSlot.subscribe = null;
+    Object.defineProperty(globalThis, "__vaelAbortSignalSink", {
+        __proto__: null,
+        value: (stateHook, subscribeHook) => {
+            vaelAbortSignalSlot.signalState =
+                typeof stateHook === "function" ? stateHook : null;
+            vaelAbortSignalSlot.subscribe =
+                typeof subscribeHook === "function" ? subscribeHook : null;
+        },
+        writable: true,
+        configurable: true,
+        enumerable: false,
+    });
 
     const primUncurry = (fn) => Function.prototype.call.bind(fn);
     const primStringCharCodeAt = primUncurry(String.prototype.charCodeAt);
@@ -3964,6 +4011,7 @@
     const primSetHas = primUncurry(Set.prototype.has);
     const primSetAdd = primUncurry(Set.prototype.add);
     const primSetDelete = primUncurry(Set.prototype.delete);
+    const primSetClear = primUncurry(Set.prototype.clear);
     const primSetForEach = primUncurry(Set.prototype.forEach);
     const vaelPrimordials = freeze({
         __proto__: null,
@@ -4008,7 +4056,17 @@
         stringCharCodeAt: primStringCharCodeAt,
         stringSlice: primStringSlice,
         stringIndexOf: primStringIndexOf,
+        stringLastIndexOf: primUncurry(String.prototype.lastIndexOf),
         stringToLowerCase: primStringToLowerCase,
+        URL: typeof URL === "function" ? URL : undefined,
+        urlOriginGet: (() => {
+            try {
+                const desc = Object.getOwnPropertyDescriptor(URL.prototype, "origin");
+                return desc && typeof desc.get === "function" ? desc.get : undefined;
+            } catch {
+                return undefined;
+            }
+        })(),
         stringStartsWith: primUncurry(String.prototype.startsWith),
         stringEndsWith: primUncurry(String.prototype.endsWith),
         stringIncludes: primUncurry(String.prototype.includes),
@@ -4049,6 +4107,7 @@
         setHas: primSetHas,
         setAdd: primSetAdd,
         setDelete: primSetDelete,
+        setClear: primSetClear,
         setForEach: primSetForEach,
         Uint8Array: makeUint8Array,
         uint8ArrayProto: makeUint8Array.prototype,
@@ -4115,6 +4174,7 @@
     const primRegexpStickyGet = primRegexpGetter("sticky");
     const primErrorIsError =
         typeof Error.isError === "function" ? Error.isError.bind(Error) : null;
+    const primNativeURIError = URIError;
     const primNativeDate = Date;
     const primNativeMap = Map;
     const primNativeSet = Set;
@@ -4142,11 +4202,82 @@
         Object.getPrototypeOf(new Set().values()).next,
     );
     const primArrayBufferIsView = ArrayBuffer.isView;
+    // `vael:http` bootstrap captures, taken here (before user code runs) so
+    // later replacement of `globalThis.Response`/`setTimeout`/`clearTimeout`
+    // or of `Response`/`Headers`/`ReadableStream` prototype methods cannot
+    // change what the http factory uses at first import. Timers fall back
+    // to the bootstrap-captured core timer when no global timer exists yet.
+    const primHttpGetter = (proto, name) => {
+        if (!proto) return undefined;
+        const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+        return descriptor && typeof descriptor.get === "function"
+            ? primUncurry(descriptor.get)
+            : undefined;
+    };
+    const primHttpMethod = (proto, name) =>
+        proto && typeof proto[name] === "function" ? primUncurry(proto[name]) : undefined;
+    const primHttpResponseCtor = typeof Response === "function" ? Response : null;
+    const primHttpReadableStreamCtor =
+        typeof ReadableStream === "function" ? ReadableStream : null;
+    const primHttpHeadersCtor = typeof Headers === "function" ? Headers : null;
+    const primHttpResponseStatusGet = primHttpGetter(
+        primHttpResponseCtor && primHttpResponseCtor.prototype,
+        "status",
+    );
+    const primHttpResponseHeadersGet = primHttpGetter(
+        primHttpResponseCtor && primHttpResponseCtor.prototype,
+        "headers",
+    );
+    const primHttpResponseBodyGet = primHttpGetter(
+        primHttpResponseCtor && primHttpResponseCtor.prototype,
+        "body",
+    );
+    const primHttpResponseArrayBuffer = primHttpMethod(
+        primHttpResponseCtor && primHttpResponseCtor.prototype,
+        "arrayBuffer",
+    );
+    const primHttpHeadersGet = primHttpMethod(
+        primHttpHeadersCtor && primHttpHeadersCtor.prototype,
+        "get",
+    );
+    const primHttpHeadersForEach = primHttpMethod(
+        primHttpHeadersCtor && primHttpHeadersCtor.prototype,
+        "forEach",
+    );
+    const primHttpReadableStreamGetReader = primHttpMethod(
+        primHttpReadableStreamCtor && primHttpReadableStreamCtor.prototype,
+        "getReader",
+    );
+    const primHttpReadableStreamCancel = primHttpMethod(
+        primHttpReadableStreamCtor && primHttpReadableStreamCtor.prototype,
+        "cancel",
+    );
+    const primHttpReaderProto =
+        typeof ReadableStreamDefaultReader === "function"
+            ? ReadableStreamDefaultReader.prototype
+            : null;
+    const primHttpReaderRead = primHttpMethod(primHttpReaderProto, "read");
+    const primHttpReaderCancel = primHttpMethod(primHttpReaderProto, "cancel");
+    const primHttpReaderReleaseLock = primHttpMethod(primHttpReaderProto, "releaseLock");
+    const primHttpArrayBufferByteLengthGet = primHttpGetter(ArrayBuffer.prototype, "byteLength");
+    const primHttpSetTimeoutFn =
+        typeof setTimeout === "function"
+            ? setTimeout
+            : typeof coreCreateTimer === "function"
+              ? (callback, ms) => coreCreateTimer(callback, ms, undefined, false, true, false)
+              : null;
+    const primHttpClearTimeoutFn =
+        typeof clearTimeout === "function"
+            ? clearTimeout
+            : typeof coreCancelTimer === "function"
+              ? (timer) => coreCancelTimer(timer)
+              : null;
     const vaelIntrinsics = freeze({
         __proto__: null,
         NativeError: makeError,
         NativeTypeError: makeTypeError,
         NativeRangeError: makeRangeError,
+        NativeURIError: primNativeURIError,
         NativeRegExp: RegExp,
         NativeDate: primNativeDate,
         NativeMap: primNativeMap,
@@ -4241,6 +4372,10 @@
         setSizeGet: primSetSizeGet,
         mapEntries: primMapEntries,
         setValues: primSetValues,
+        setHas: primSetHas,
+        setAdd: primSetAdd,
+        setDelete: primSetDelete,
+        setClear: primSetClear,
         mapIteratorNext: primMapIteratorNext,
         setIteratorNext: primSetIteratorNext,
         dateValueOf: primDateValueOf,
@@ -4277,7 +4412,27 @@
         typedArrayPrototype: typedArrayProto,
         typedArrayLengthOf: typedArrayLength,
         typedArrayBufferOf: typedArrayBuffer,
+        typedArrayByteOffsetOf: typedArrayByteOffset,
         typedArrayTagOf: typedArrayToStringTag,
+        typedArraySubarrayOf: primUncurry(typedArrayProto.subarray),
+        httpResponseCtor: primHttpResponseCtor,
+        httpReadableStreamCtor: primHttpReadableStreamCtor,
+        httpResponseStatusGet: primHttpResponseStatusGet,
+        httpResponseHeadersGet: primHttpResponseHeadersGet,
+        httpResponseBodyGet: primHttpResponseBodyGet,
+        httpResponseArrayBuffer: primHttpResponseArrayBuffer,
+        httpHeadersGet: primHttpHeadersGet,
+        httpHeadersForEach: primHttpHeadersForEach,
+        httpReadableStreamGetReader: primHttpReadableStreamGetReader,
+        httpReaderRead: primHttpReaderRead,
+        httpReaderCancel: primHttpReaderCancel,
+        httpReaderReleaseLock: primHttpReaderReleaseLock,
+        httpArrayBufferByteLengthGet: primHttpArrayBufferByteLengthGet,
+        httpSetTimeoutFn: primHttpSetTimeoutFn,
+        httpClearTimeoutFn: primHttpClearTimeoutFn,
+        httpInspectSlot: vaelHttpInspectSlot,
+        abortSignalSlot: vaelAbortSignalSlot,
+        httpReadableStreamCancel: primHttpReadableStreamCancel,
     });
     const testIntrinsics = freeze({
         __proto__: null,
@@ -4342,12 +4497,14 @@
         weakSetAdd,
         weakSetHas,
         weakSetDelete,
+        arrayIsArray,
         promiseThen,
         unwrapUnit,
         engine,
         getBuiltIn: getBuiltInModule,
         getVaelChars: () => vaelCharsHost,
         WeakMap: makeWeakMap,
+        WeakSet: makeWeakSet,
         Map,
         Set,
         Promise: makePromise,

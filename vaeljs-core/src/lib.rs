@@ -435,6 +435,8 @@ mod error;
 mod exec;
 #[cfg(feature = "vael-fetch")]
 mod fetch;
+#[cfg(feature = "vael-fetch")]
+mod fetch_backing;
 mod fs;
 mod fs_acl;
 mod host_bridge;
@@ -449,6 +451,7 @@ mod keepass;
 mod otel;
 #[cfg(feature = "vael-s3")]
 mod s3;
+mod utf8_view;
 // The transport-backed loader for the private JSR resolver. `Runtime::new` does
 // not install it, so a public `jsr:` import requires the remote-loading opt-in.
 // The engine-neutral JSR core, remote transport, cache, and GitHub parser live

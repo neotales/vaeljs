@@ -1,7 +1,7 @@
 //! Go 1.22+ `ServeMux`-style HTTP method and path-parameter router.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::http::HttpCoreError;
 use crate::http::policy::{is_http_token_char, percent_decode_segment};
@@ -66,10 +66,10 @@ enum MethodRank {
     Exact = 3,
 }
 
+#[allow(dead_code)]
 struct CandidateMatch<'a> {
     route: &'a Route,
     method_rank: MethodRank,
-    params: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,10 +90,12 @@ impl Route {
                 .all(|(a, b)| a.conflicts_with(b))
     }
 
+    #[allow(dead_code)]
     fn has_wildcard(&self) -> bool {
         matches!(self.segments.last(), Some(Segment::Wildcard(_)))
     }
 
+    #[allow(dead_code)]
     fn rank_at(&self, idx: usize) -> u8 {
         if idx < self.segments.len() {
             self.segments[idx].rank()
@@ -103,41 +105,44 @@ impl Route {
         }
     }
 
-    fn match_path(&self, req_segs: &[String]) -> Option<Vec<(String, String)>> {
+    #[allow(dead_code)]
+    fn path_matches(&self, req_segs: &[String]) -> bool {
         if self.has_wildcard() {
             if req_segs.len() < self.segments.len() {
-                return None;
+                return false;
             }
         } else if req_segs.len() != self.segments.len() {
-            return None;
+            return false;
         }
+        for (idx, seg) in self.segments.iter().enumerate() {
+            match seg {
+                Segment::Literal(lit) if req_segs[idx] != *lit => return false,
+                Segment::Param(_) if req_segs[idx].is_empty() => return false,
+                Segment::Wildcard(_) => return true,
+                _ => {}
+            }
+        }
+        true
+    }
 
+    #[allow(dead_code)]
+    fn capture_params(&self, req_segs: &[String]) -> Vec<(String, String)> {
         let mut params = Vec::new();
         for (idx, seg) in self.segments.iter().enumerate() {
             match seg {
-                Segment::Literal(lit) => {
-                    if req_segs[idx] != *lit {
-                        return None;
-                    }
-                }
-                Segment::Param(name) => {
-                    if req_segs[idx].is_empty() {
-                        return None;
-                    }
-                    params.push((name.clone(), req_segs[idx].clone()));
-                }
+                Segment::Param(name) => params.push((name.clone(), req_segs[idx].clone())),
                 Segment::Wildcard(name) => {
-                    let remainder = req_segs[idx..].join("/");
-                    params.push((name.clone(), remainder));
+                    params.push((name.clone(), req_segs[idx..].join("/")));
                     break;
                 }
+                Segment::Literal(_) => {}
             }
         }
-
-        Some(params)
+        params
     }
 }
 
+#[allow(dead_code)]
 fn compare_route_specificity(
     a: &Route,
     a_rank: MethodRank,
@@ -214,9 +219,42 @@ fn compare_route_specificity(
 ///     }
 /// );
 /// ```
+#[derive(Clone, Debug, Default)]
+struct LeafEntry {
+    handler_id: usize,
+    ranks: Vec<u8>,
+    capture_names: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MethodLeaf {
+    exact: Vec<(String, LeafEntry)>,
+    any: Option<LeafEntry>,
+}
+
+impl MethodLeaf {
+    fn is_empty(&self) -> bool {
+        self.any.is_none() && self.exact.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct TrieNode {
+    literals: HashMap<String, TrieNode>,
+    param: Option<Box<TrieNode>>,
+    wildcard: Option<MethodLeaf>,
+    leaf: MethodLeaf,
+}
+
+/// Segment-indexed HTTP method and path router.
+///
+/// Dispatch walks a prefix trie (literal map, one param edge, one wildcard)
+/// so large tables cost O(segments) rather than a scan of every route.
+/// Specificity remains literal > param > wildcard, then method rank.
 #[derive(Clone, Debug)]
 pub struct Router {
     routes: Vec<Route>,
+    root: TrieNode,
     max_routes: usize,
 }
 
@@ -238,6 +276,7 @@ impl Router {
     pub fn with_max_routes(max_routes: usize) -> Self {
         Self {
             routes: Vec::new(),
+            root: TrieNode::default(),
             max_routes,
         }
     }
@@ -286,6 +325,7 @@ impl Router {
                 reason: "route pattern conflicts with an already-registered route",
             });
         }
+        insert_route(&mut self.root, &route);
         self.routes.push(route);
         Ok(())
     }
@@ -321,53 +361,23 @@ impl Router {
             req_segs.push(decoded);
         }
 
-        let mut best: Option<CandidateMatch<'_>> = None;
+        let mut best: Option<TrieHit> = None;
         let mut path_matched = false;
         let mut allowed_methods = BTreeSet::new();
-
-        for route in &self.routes {
-            let Some(params) = route.match_path(&req_segs) else {
-                continue;
-            };
-            path_matched = true;
-
-            if let Some(route_method) = &route.method {
-                allowed_methods.insert(route_method.clone());
-                if route_method == "GET" {
-                    allowed_methods.insert("HEAD".to_owned());
-                }
-            }
-
-            let method_rank = match route.method.as_deref() {
-                Some(m) if m == method => Some(MethodRank::Exact),
-                Some("GET") if method == "HEAD" => Some(MethodRank::GetForHead),
-                None => Some(MethodRank::Any),
-                Some(_) => None,
-            };
-
-            if let Some(rank) = method_rank {
-                let replace = best.as_ref().is_none_or(|current| {
-                    compare_route_specificity(
-                        route,
-                        rank,
-                        current.route,
-                        current.method_rank,
-                        req_segs.len(),
-                    ) == Ordering::Greater
-                });
-                if replace {
-                    best = Some(CandidateMatch {
-                        route,
-                        method_rank: rank,
-                        params,
-                    });
-                }
-            }
-        }
+        walk_trie(
+            &self.root,
+            &req_segs,
+            0,
+            method,
+            &mut Vec::new(),
+            &mut best,
+            &mut path_matched,
+            &mut allowed_methods,
+        );
 
         if let Some(matched) = best {
             RouteMatch::Matched {
-                handler_id: matched.route.handler_id,
+                handler_id: matched.handler_id,
                 params: matched.params,
             }
         } else if path_matched {
@@ -377,6 +387,222 @@ impl Router {
         } else {
             RouteMatch::NotFound
         }
+    }
+}
+
+struct TrieHit {
+    handler_id: usize,
+    method_rank: MethodRank,
+    ranks: Vec<u8>,
+    params: Vec<(String, String)>,
+}
+
+fn insert_route(root: &mut TrieNode, route: &Route) {
+    let capture_names: Vec<String> = route
+        .segments
+        .iter()
+        .filter_map(|seg| match seg {
+            Segment::Param(name) | Segment::Wildcard(name) => Some(name.clone()),
+            Segment::Literal(_) => None,
+        })
+        .collect();
+    let ranks = segment_ranks(&route.segments);
+    let mut node = root;
+    for seg in &route.segments {
+        match seg {
+            Segment::Literal(lit) => {
+                node = node.literals.entry(lit.clone()).or_default();
+            }
+            Segment::Param(_) => {
+                if node.param.is_none() {
+                    node.param = Some(Box::new(TrieNode::default()));
+                }
+                node = node.param.as_mut().expect("param node");
+            }
+            Segment::Wildcard(_) => {
+                let leaf = node.wildcard.get_or_insert_with(MethodLeaf::default);
+                push_leaf(leaf, route, ranks.clone(), capture_names.clone());
+                return;
+            }
+        }
+    }
+    push_leaf(&mut node.leaf, route, ranks, capture_names);
+}
+
+fn segment_ranks(segments: &[Segment]) -> Vec<u8> {
+    segments.iter().map(Segment::rank).collect()
+}
+
+fn push_leaf(leaf: &mut MethodLeaf, route: &Route, ranks: Vec<u8>, capture_names: Vec<String>) {
+    let entry = LeafEntry {
+        handler_id: route.handler_id,
+        ranks,
+        capture_names,
+    };
+    if let Some(method) = &route.method {
+        leaf.exact.push((method.clone(), entry));
+    } else {
+        leaf.any = Some(entry);
+    }
+}
+
+fn rank_at(ranks: &[u8], idx: usize) -> u8 {
+    ranks.get(idx).copied().unwrap_or(1)
+}
+
+fn leaf_params(capture_names: &[String], values: &[String]) -> Vec<(String, String)> {
+    capture_names
+        .iter()
+        .zip(values.iter())
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+fn consider_leaf(
+    leaf: &MethodLeaf,
+    method: &str,
+    req_len: usize,
+    values: &[String],
+    best: &mut Option<TrieHit>,
+    path_matched: &mut bool,
+    allowed: &mut BTreeSet<String>,
+) {
+    if leaf.is_empty() {
+        return;
+    }
+    *path_matched = true;
+    for (route_method, _) in &leaf.exact {
+        allowed.insert(route_method.clone());
+        if route_method == "GET" {
+            allowed.insert("HEAD".to_owned());
+        }
+    }
+    let mut maybe = None;
+    for (route_method, entry) in &leaf.exact {
+        let rank = if route_method == method {
+            Some(MethodRank::Exact)
+        } else if route_method == "GET" && method == "HEAD" {
+            Some(MethodRank::GetForHead)
+        } else {
+            None
+        };
+        if let Some(method_rank) = rank {
+            maybe = Some(TrieHit {
+                handler_id: entry.handler_id,
+                method_rank,
+                ranks: entry.ranks.clone(),
+                params: leaf_params(&entry.capture_names, values),
+            });
+            if method_rank == MethodRank::Exact {
+                break;
+            }
+        }
+    }
+    if maybe.is_none()
+        && let Some(entry) = &leaf.any
+    {
+        maybe = Some(TrieHit {
+            handler_id: entry.handler_id,
+            method_rank: MethodRank::Any,
+            ranks: entry.ranks.clone(),
+            params: leaf_params(&entry.capture_names, values),
+        });
+    }
+    if let Some(hit) = maybe {
+        let replace = best.as_ref().is_none_or(|current| {
+            compare_rank_lists(
+                &hit.ranks,
+                hit.method_rank,
+                &current.ranks,
+                current.method_rank,
+                req_len,
+            ) == Ordering::Greater
+        });
+        if replace {
+            *best = Some(hit);
+        }
+    }
+}
+
+fn compare_rank_lists(
+    a: &[u8],
+    a_rank: MethodRank,
+    b: &[u8],
+    b_rank: MethodRank,
+    req_len: usize,
+) -> Ordering {
+    for idx in 0..req_len {
+        let ord = rank_at(a, idx).cmp(&rank_at(b, idx));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a_rank.cmp(&b_rank)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_trie(
+    node: &TrieNode,
+    segs: &[String],
+    idx: usize,
+    method: &str,
+    values: &mut Vec<String>,
+    best: &mut Option<TrieHit>,
+    path_matched: &mut bool,
+    allowed: &mut BTreeSet<String>,
+) {
+    if idx == segs.len() {
+        consider_leaf(
+            &node.leaf,
+            method,
+            segs.len(),
+            values,
+            best,
+            path_matched,
+            allowed,
+        );
+        return;
+    }
+    if let Some(leaf) = &node.wildcard {
+        values.push(segs[idx..].join("/"));
+        consider_leaf(
+            leaf,
+            method,
+            segs.len(),
+            values,
+            best,
+            path_matched,
+            allowed,
+        );
+        values.pop();
+    }
+    if let Some(child) = node.literals.get(&segs[idx]) {
+        walk_trie(
+            child,
+            segs,
+            idx + 1,
+            method,
+            values,
+            best,
+            path_matched,
+            allowed,
+        );
+    }
+    if !segs[idx].is_empty()
+        && let Some(child) = &node.param
+    {
+        values.push(segs[idx].clone());
+        walk_trie(
+            child,
+            segs,
+            idx + 1,
+            method,
+            values,
+            best,
+            path_matched,
+            allowed,
+        );
+        values.pop();
     }
 }
 

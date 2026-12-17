@@ -44,7 +44,9 @@ exec = ["dep:libc", "dep:thiserror"]
 fetch = [
     "dep:brotli",
     "dep:flate2",
+    "dep:getrandom",
     "dep:libc",
+    "dep:rustix",
     "dep:rustls",
     "dep:rustls-pki-types",
     "dep:serde",
@@ -62,7 +64,7 @@ fs = ["dep:getrandom", "dep:libc", "dep:thiserror", "dep:windows-sys", "dep:vael
 # Synchronous HTML5 parsing, CSS selector querying, and DOM manipulation core for `vael:html`.
 html = ["dep:dom_query", "dep:thiserror", "dep:url"]
 # Synchronous HTTP routing, static file resolution, cookie, and policy primitives for `vael:http`.
-http = ["dep:thiserror"]
+http = ["dep:thiserror", "dep:httpdate", "dep:rustix"]
 # Pure-Rust bounded XML and binary `bplist00` property list parser and serializer.
 darwin-plist = []
 # macOS / Darwin Keychain, launchd, and property list cores (`vael:darwin/*`).

@@ -139,7 +139,7 @@ mod fetch;
 mod fs;
 #[cfg(feature = "vael-fs")]
 mod fs_acl;
-#[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+#[cfg(any(feature = "vael-fs", feature = "virtual-fs", feature = "vael-fetch"))]
 mod fs_hooks;
 mod host_bridge;
 #[cfg(feature = "vael-html")]

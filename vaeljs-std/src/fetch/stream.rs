@@ -12,10 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use rustls_pki_types::pem::PemObject as _;
 use url::Url;
 use zeroize::Zeroize;
 
-use crate::fetch::client::{is_redirect_status, prepare_body, prepare_headers, strip_body_headers};
+use crate::fetch::client::{
+    is_redirect_status, prepare_body, prepare_headers, read_pem_limited, strip_body_headers,
+};
 use crate::fetch::decode::{
     ContentCoding, ContentDecoderPipeline, parse_content_encodings, wire_limit_for_decoded,
 };
@@ -53,7 +56,7 @@ pub struct FetchCancelToken {
 
 #[derive(Debug)]
 struct FetchCancelInner {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     stream: Mutex<Option<TcpStream>>,
 }
 
@@ -69,7 +72,19 @@ impl FetchCancelToken {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(FetchCancelInner {
-                cancelled: AtomicBool::new(false),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                stream: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Wraps the caller's own cancellation flag (shared, never copied), so
+    /// socket connects dialed on behalf of that caller observe the caller's
+    /// cancellation directly instead of a detached token.
+    pub(crate) fn from_caller_flag(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Arc::new(FetchCancelInner {
+                cancelled: flag,
                 stream: Mutex::new(None),
             }),
         }
@@ -1066,9 +1081,17 @@ pub fn fetch_stream_open_with_budget(
         opts.bearer_token.as_deref().map(String::as_str),
         opts.user_agent.as_deref(),
     )?;
-    let mut body = prepare_body(&method, &opts.body, &mut headers)?;
+    let mut body_ledger = crate::fetch::client::BudgetLedger::new(None);
+    let mut body = prepare_body(&method, &opts.body, &mut headers, &mut body_ledger)?;
+    if opts.proxy.is_some() {
+        return Err(FetchError::InvalidOption {
+            reason: "proxy is not supported on streaming fetch",
+        });
+    }
     let mut current_url =
         validate_and_prepare_initial_url(url, &opts.query, opts.allow_private_ips)?;
+    let initial_origin = current_url.origin();
+    let mut use_client_auth = true;
     let mut redirects_followed: usize = 0;
 
     let result = loop {
@@ -1082,7 +1105,7 @@ pub fn fetch_stream_open_with_budget(
         }
 
         let mut stream =
-            match connect_transport(&current_url, opts.allow_private_ips, deadline, cancel) {
+            match connect_transport(&current_url, opts, deadline, cancel, use_client_auth) {
                 Ok(stream) => stream,
                 Err(err) => break Err(err),
             };
@@ -1172,11 +1195,15 @@ pub fn fetch_stream_open_with_budget(
                             &current_url,
                             location,
                             opts.allow_private_ips,
+                            opts.allow_insecure_redirects,
                         ) {
                             Ok(next) => next,
                             Err(err) => break Err(err),
                         };
 
+                        if next_url.origin() != initial_origin {
+                            use_client_auth = false;
+                        }
                         if next_url.origin() != current_url.origin() {
                             headers.retain_mut(|(name, value)| {
                                 if is_cross_origin_stripped_header(name)
@@ -1235,7 +1262,7 @@ pub fn fetch_stream_open_with_budget(
         });
     };
 
-    for (name, value) in &mut headers {
+    for (name, value) in headers.iter_mut() {
         if is_sensitive_header_name(name) {
             value.zeroize();
         }
@@ -1396,12 +1423,96 @@ fn tls_server_name(url: &Url) -> Result<rustls_pki_types::ServerName<'static>, F
     }
 }
 
+fn stream_tls_config(
+    opts: &FetchOptions,
+    use_client_auth: bool,
+) -> Result<Arc<rustls::ClientConfig>, FetchError> {
+    if opts.tls_ca_pem_path.is_none()
+        && opts.tls_client_cert_pem_path.is_none()
+        && opts.tls_client_key_pem_path.is_none()
+    {
+        return Ok(shared_tls_config());
+    }
+    if opts.tls_client_cert_pem_path.is_some() != opts.tls_client_key_pem_path.is_some() {
+        return Err(FetchError::InvalidOption {
+            reason: "tlsClientCertPemPath and tlsClientKeyPemPath must be set together",
+        });
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(path) = opts.tls_ca_pem_path.as_deref() {
+        let pem = read_pem_limited(path)?;
+        let mut any = false;
+        for item in rustls_pki_types::CertificateDer::pem_slice_iter(&pem) {
+            let cert = item.map_err(|_| FetchError::InvalidOption {
+                reason: "TLS CA PEM could not be parsed",
+            })?;
+            roots.add(cert).map_err(|_| FetchError::InvalidOption {
+                reason: "TLS CA PEM could not be parsed",
+            })?;
+            any = true;
+        }
+        if !any {
+            return Err(FetchError::InvalidOption {
+                reason: "TLS CA PEM did not contain a certificate",
+            });
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| FetchError::InvalidOption {
+            reason: "TLS configuration error",
+        })?
+        .with_root_certificates(roots);
+    let mut cfg = if use_client_auth
+        && let (Some(cert_path), Some(key_path)) = (
+            opts.tls_client_cert_pem_path.as_deref(),
+            opts.tls_client_key_pem_path.as_deref(),
+        ) {
+        let cert_pem = read_pem_limited(cert_path)?;
+        let key_pem = read_pem_limited(key_path)?;
+        let certs: Vec<_> = rustls_pki_types::CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| FetchError::InvalidOption {
+                reason: "TLS client certificate PEM could not be parsed",
+            })?;
+        if certs.is_empty() {
+            return Err(FetchError::InvalidOption {
+                reason: "TLS client certificate PEM did not contain a certificate",
+            });
+        }
+        let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(&key_pem).map_err(|_| {
+            FetchError::InvalidOption {
+                reason: "TLS client key PEM could not be parsed",
+            }
+        })?;
+        builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|_| FetchError::InvalidOption {
+                reason: "TLS client certificate PEM could not be parsed",
+            })?
+    } else {
+        builder.with_no_client_auth()
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 fn connect_transport(
     url: &Url,
-    allow_private_ips: bool,
+    opts: &FetchOptions,
     deadline: Instant,
     cancel: &FetchCancelToken,
+    use_client_auth: bool,
 ) -> Result<TransportStream, FetchError> {
+    if opts.proxy.is_some() {
+        return Err(FetchError::InvalidOption {
+            reason: "proxy is not supported on streaming fetch",
+        });
+    }
     let redacted = redact_url(url);
     let host_str = url.host_str().ok_or_else(|| FetchError::InvalidUrl {
         reason: "URL must include a host".to_owned(),
@@ -1413,7 +1524,7 @@ fn connect_transport(
         })?;
     let netloc = format!("{host_str}:{port}");
 
-    let resolver = SsrfGuardResolver::new(allow_private_ips, deadline);
+    let resolver = SsrfGuardResolver::new(opts.allow_private_ips, deadline);
     let addrs = resolver
         .resolve_cancellable(&netloc, Some(cancel.flag()), None)
         .map_err(|err| classify_dns_or_connect_io(&err, cancel, deadline, &redacted, true))?;
@@ -1427,11 +1538,10 @@ fn connect_transport(
     if url.scheme() == "https" {
         let server_name = tls_server_name(url)?;
         let mut conn =
-            rustls::ClientConnection::new(shared_tls_config(), server_name).map_err(|_| {
-                FetchError::Network {
-                    url: redacted.clone(),
-                    reason: "TLS configuration error",
-                }
+            rustls::ClientConnection::new(stream_tls_config(opts, use_client_auth)?, server_name)
+                .map_err(|_| FetchError::Network {
+                url: redacted.clone(),
+                reason: "TLS configuration error",
             })?;
         while conn.is_handshaking() {
             if cancel.is_cancelled() {

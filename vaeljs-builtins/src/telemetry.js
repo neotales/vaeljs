@@ -69,6 +69,8 @@ function installVaelTelemetry(host, promiseHooks) {
     const makeMap = P.Map || Map;
     const setAdd = P.setAdd || Function.prototype.call.bind(Set.prototype.add);
     const setHas = P.setHas || Function.prototype.call.bind(Set.prototype.has);
+    const setSize = P.setSizeGet || P.setSize
+        || Function.prototype.call.bind(getOwnPropertyDescriptor(Set.prototype, "size").get);
     const setDelete = P.setDelete || Function.prototype.call.bind(Set.prototype.delete);
     const setForEach = P.setForEach || Function.prototype.call.bind(Set.prototype.forEach);
     const makeSet = P.Set || Set;
@@ -90,6 +92,16 @@ function installVaelTelemetry(host, promiseHooks) {
     const stringCharCodeAt = P.stringCharCodeAt || Function.prototype.call.bind(String.prototype.charCodeAt);
     const stringSlice = P.stringSlice || Function.prototype.call.bind(String.prototype.slice);
     const stringIndexOf = P.stringIndexOf || Function.prototype.call.bind(String.prototype.indexOf);
+    const stringLastIndexOf = P.stringLastIndexOf || Function.prototype.call.bind(String.prototype.lastIndexOf);
+    // Pristine native `URL` constructor + `origin` getter captured in
+    // the bootstrap primordials bag (never a lazy global read), used by
+    // `originOf` so ASCII IDNA/default-port handling matches the Rust
+    // `url::Url` parser bit-for-bit. Absent on engines whose bag could
+    // not capture them at bootstrap: `originOf` then uses its
+    // ASCII-only fail-closed fallback.
+    const NativeURLCtor = P.URL && typeof P.URL === "function" ? P.URL : null;
+    const nativeUrlOriginGet =
+        P.urlOriginGet && typeof P.urlOriginGet === "function" ? P.urlOriginGet : null;
     const stringToLowerCase = P.stringToLowerCase || Function.prototype.call.bind(String.prototype.toLowerCase);
     const stringStartsWith = P.stringStartsWith || Function.prototype.call.bind(String.prototype.startsWith);
     const stringEndsWith = P.stringEndsWith || Function.prototype.call.bind(String.prototype.endsWith);
@@ -778,13 +790,18 @@ function installVaelTelemetry(host, promiseHooks) {
     }
 
     function percentDecodeName(name) {
+        // Primordials only: `stringCharCodeAt` / `stringFromCharCode` /
+        // `stringToLowerCase` are the bootstrap-captured call-bound
+        // intrinsics, so poisoned `String.prototype.charCodeAt`,
+        // `String.fromCharCode`, or `String.prototype.toLowerCase`
+        // can never change (or crash) sensitive-key decoding.
         let out = "";
         for (let i = 0; i < name.length; i += 1) {
             if (name[i] === "%" && i + 2 < name.length + 1 && i + 2 <= name.length - 1) {
-                const hi = hexValue(name.charCodeAt(i + 1));
-                const lo = hexValue(name.charCodeAt(i + 2));
+                const hi = hexValue(stringCharCodeAt(name, i + 1));
+                const lo = hexValue(stringCharCodeAt(name, i + 2));
                 if (hi >= 0 && lo >= 0) {
-                    out += String.fromCharCode(hi * 16 + lo);
+                    out += stringFromCharCode(hi * 16 + lo);
                     i += 2;
                     continue;
                 }
@@ -802,41 +819,110 @@ function installVaelTelemetry(host, promiseHooks) {
 
     // Linear-time O(n) URL scrubbing via single non-overlapping scans; no
     // backtracking regex and no rescanning of already-consumed regions.
-    function scrubUrlText(text) {
+    function scrubUrlText(text, singleUrl = false) {
         // Pass 1: redact userinfo (user:pass@ and user@) in scheme://authority.
-        // The backward scheme probe is bounded to 33 chars (a scheme longer
-        // than 32 is invalid anyway) so a `://` after a huge scheme-like run
-        // stays O(1), and the authority is scanned once tracking the last `@`.
+        // The backward scheme probe is bounded to 33 chars in freeform
+        // mode (a scheme longer than 32 is invalid anyway) so a `://`
+        // after a huge scheme-like run stays O(1). Single-URL mode scans
+        // back to offset 0 with no length cap: its input is already
+        // bounded to 65,536 chars by `safeSpanUrl`. The authority is
+        // scanned once tracking the last `@`.
         const pass1 = [];
         let start = 0;
         while (true) {
-            const idx = stringIndexOf(text, "://", start);
+            // Single-URL mode: ONLY a leading scheme at offset 0
+            // (`^[A-Za-z][A-Za-z0-9+.-]*:`) may open an authority span,
+            // and only once. Colons inside the path, query, or fragment
+            // (e.g. `?a=foo:bar&token=u@SECRET`) are NEVER schemes:
+            // after the single leading authority (if any) Pass 1 ends
+            // and Pass 2 query-key scrubbing runs from the first `?`.
+            // Freeform mode stays strict on `scheme://` at any offset
+            // so log text can never swallow a second URL into the
+            // first one's authority scan.
+            if (singleUrl === true && start !== 0) {
+                arrayPush(pass1, stringSlice(text, start));
+                break;
+            }
+            const idx = singleUrl === true
+                ? stringIndexOf(text, ":", start)
+                : stringIndexOf(text, "://", start);
             if (idx < 0) {
                 arrayPush(pass1, stringSlice(text, start));
                 break;
             }
             let schemeStart = idx;
-            const schemeFloor = mathMax(start, idx - 33);
+            const schemeFloor = singleUrl === true ? start : mathMax(start, idx - 33);
             while (schemeStart > schemeFloor && isSchemeChar(stringCharCodeAt(text, schemeStart - 1))) {
                 schemeStart -= 1;
             }
             const schemeCode = schemeStart < idx ? stringCharCodeAt(text, schemeStart) : 0;
-            const schemeOk = schemeStart < idx && idx - schemeStart <= 32
+            const schemeOk = schemeStart < idx
+                && (singleUrl === true || idx - schemeStart <= 32)
                 && ((schemeCode >= 0x41 && schemeCode <= 0x5a)
                     || (schemeCode >= 0x61 && schemeCode <= 0x7a));
+            if (singleUrl === true && schemeStart !== 0) {
+                // Not a leading scheme at offset 0: no authority scan
+                // at all; the remainder goes verbatim to Pass 2.
+                arrayPush(pass1, stringSlice(text, start));
+                break;
+            }
             if (!schemeOk) {
-                arrayPush(pass1, stringSlice(text, start, idx + 3));
-                start = idx + 3;
+                if (singleUrl === true) {
+                    arrayPush(pass1, stringSlice(text, start));
+                    break;
+                }
+                const consumed = idx + 3;
+                arrayPush(pass1, stringSlice(text, start, consumed));
+                start = consumed;
                 continue;
             }
-            const authStart = idx + 3;
+            // Single-URL mode: skip ANY leading `/` or `\` after the
+            // scheme colon so alternate authority spellings
+            // (`http:user@host/`, `https:\\user@host/`,
+            // `https:/\user@host/`, `https:///user@host/`) all open
+            // the authority span at the same place. The skipped
+            // separators stay verbatim in the output slice.
+            let authStart = idx + 1;
+            if (singleUrl === true) {
+                while (authStart < text.length) {
+                    const sc = stringCharCodeAt(text, authStart);
+                    if (sc !== 0x2f && sc !== 0x5c) break;
+                    authStart += 1;
+                }
+            } else {
+                authStart = idx + 3;
+            }
             let authEnd = authStart;
             let at = -1;
+            // Single-URL mode (`singleUrl === true`, used by
+            // `safeSpanUrl` where the entire input is one URL): the
+            // authority scan ends ONLY at `/`, `?`, `#`, or end of
+            // string. Whitespace, quotes, and angle brackets inside
+            // the authority span are authority content for scrubbing
+            // purposes: a native URL parser may reject
+            // `https://user pass:secret@host/` outright, but the span
+            // built BEFORE that rejection must still never leak the
+            // credentials. Terminating at whitespace/quotes (the old
+            // behavior) left everything after them unredacted.
+            //
+            // Freeform mode (default, log/error text): the scan ALSO
+            // stops at whitespace (`<= 0x20`), quotes (`"`, `'`,
+            // backtick), and `<`, `>`, `(`, `)`, `[`, `]` so a first
+            // URL without a path slash (e.g. `https://ok.example`)
+            // can never swallow past the separator into a SECOND
+            // URL's `://` and skip its userinfo redaction.
             while (authEnd < text.length) {
-                const c = text[authEnd];
-                if (c === "/" || c === "?" || c === "#" || c <= " " || c === '"'
-                    || c === "'" || c === "<" || c === ">") break;
-                if (c === "@") at = authEnd;
+                const code = stringCharCodeAt(text, authEnd);
+                // Single-URL mode also ends the authority at `\`:
+                // alternate spellings use backslash as a separator.
+                if (code === 0x2f || code === 0x3f || code === 0x23
+                    || (singleUrl === true && code === 0x5c)) break;
+                if (singleUrl !== true
+                    && (code <= 0x20 || code === 0x22 || code === 0x27
+                        || code === 0x60 || code === 0x3c || code === 0x3e
+                        || code === 0x28 || code === 0x29 || code === 0x5b
+                        || code === 0x5d)) break;
+                if (code === 0x40) at = authEnd;
                 authEnd += 1;
             }
             if (at > authStart) {
@@ -853,6 +939,19 @@ function installVaelTelemetry(host, promiseHooks) {
         const parts = [];
         let chunkStart = 0;
         let i = 0;
+        if (singleUrl === true) {
+            // Start Pass 2 at the first `?` before any `#` (never at
+            // index 0): an `&` inside the path (e.g.
+            // `https://example.com/a&b?token=...`) must not be scanned
+            // as a query delimiter, or its name scan would skip the
+            // real `?` and miss the sensitive parameter after it. With
+            // no such `?` there is no query to scrub.
+            const queryStart = stringIndexOf(first, "?", 0);
+            const fragmentStart = stringIndexOf(first, "#", 0);
+            i = queryStart >= 0 && (fragmentStart < 0 || queryStart < fragmentStart)
+                ? queryStart
+                : first.length;
+        }
         while (i < first.length) {
             const c = first[i];
             if (c === "?" || c === "&") {
@@ -869,7 +968,16 @@ function installVaelTelemetry(host, promiseHooks) {
                         let v = j + 1;
                         while (v < first.length) {
                             const vc = first[v];
-                            if (vc === "&" || vc === "#" || vc === '"'
+                            // Single-URL mode: the value is the rest of
+                            // this query parameter — whitespace and
+                            // quotes inside it are value content (e.g.
+                            // `?token=secret value&ok=1`,
+                            // `?api_key="secret"&ok=1`) and must not
+                            // terminate redaction early. Only `&`, `#`,
+                            // or end of string end the value.
+                            if (singleUrl === true) {
+                                if (vc === "&" || vc === "#") break;
+                            } else if (vc === "&" || vc === "#" || vc === '"'
                                 || vc === "'" || vc === "<" || vc === ">" || vc <= " ") break;
                             v += 1;
                         }
@@ -2515,7 +2623,11 @@ function installVaelTelemetry(host, promiseHooks) {
     }
 
     let autoInstrumentation = null;
-    let autoPropagateTo = [];
+    // Captured-`Set`-backed allowlist: membership goes through the
+    // bootstrap `setHas`/`setAdd`, never an array index loop whose
+    // backing store guest code could reach (extra elements, holes
+    // from a poisoned index setter, or a replaced `push`).
+    let autoPropagateTo = new makeSet();
     let autoChannels = ["vael:fetch", "vael:http", "vael:db", "vael:exec"];
     let autoWanted = false;
     let autoDcSubscribed = false;
@@ -2530,21 +2642,226 @@ function installVaelTelemetry(host, promiseHooks) {
         ? host.fetchInstrumentation
         : null;
 
+    // ASCII-only lowercasing (`A-Z` -> `a-z`) built from captured
+    // intrinsics. `String.prototype.toLowerCase` folds non-ASCII
+    // characters (e.g. U+0130, U+212A KELVIN SIGN) differently from
+    // IDNA/URL host processing, so it must never decide an origin.
+    function asciiLowerCase(text) {
+        let out = "";
+        for (let i = 0; i < text.length; i += 1) {
+            const code = stringCharCodeAt(text, i);
+            out += code >= 65 && code <= 90
+                ? stringFromCharCode(code + 32)
+                : stringSlice(text, i, i + 1);
+        }
+        return out;
+    }
+
     function originOf(url) {
         if (typeof url !== "string") return "";
-        const schemeEnd = url.indexOf("://");
+        // Pre-scan cap (`MAX_URL_BYTES` in the native fetch layer):
+        // an oversized input is rejected by native validation anyway,
+        // so return "" before ANY scanning, slicing, or parsing work
+        // or allocation is spent on it here.
+        if (url.length > 65536) return "";
+        // WHATWG URL preprocessing (the native `url::Url` parser the
+        // fetch layer connects with): strip leading/trailing C0
+        // controls and space, then REMOVE every ASCII tab, LF and CR
+        // anywhere in the input before parsing. A naive authority
+        // scan misreads e.g. `https://allowed.example<TAB>@evil.example/`
+        // as the allowlisted host (authority text ends at the tab)
+        // while the native parser deletes the tab and connects to
+        // `evil.example` (userinfo `allowed.example`) — leaking
+        // traceparent/tracestate there. Fail closed instead: any
+        // tab/CR/LF inside the trimmed input yields NO origin, so
+        // such URLs never receive propagated headers in either
+        // direction (`evil<TAB>@allowed` included).
+        // Every string operation below goes through bootstrap-captured
+        // intrinsics (`stringCharCodeAt`, `stringSlice`, ...), never a
+        // prototype method on the value itself, so guest tampering
+        // with `String.prototype` can never spoof this security
+        // decision (e.g. a poisoned `slice` returning an allowlisted
+        // authority for a denied URL).
+        let inputStart = 0;
+        let inputEnd = url.length;
+        while (inputStart < inputEnd && stringCharCodeAt(url, inputStart) <= 0x20) inputStart += 1;
+        while (inputEnd > inputStart && stringCharCodeAt(url, inputEnd - 1) <= 0x20) inputEnd -= 1;
+        for (let i = inputStart; i < inputEnd; i += 1) {
+            const code = stringCharCodeAt(url, i);
+            if (code === 0x09 || code === 0x0a || code === 0x0d) return "";
+        }
+        const input = inputStart === 0 && inputEnd === url.length
+            ? url
+            : stringSlice(url, inputStart, inputEnd);
+        const schemeEnd = stringIndexOf(input, "://");
         if (schemeEnd < 0) return "";
+        const scheme = asciiLowerCase(stringSlice(input, 0, schemeEnd));
+        if (scheme === "") return "";
+        // Scheme must be a valid WHATWG scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+        for (let i = 0; i < scheme.length; i += 1) {
+            const code = stringCharCodeAt(scheme, i);
+            const isAlpha = (code >= 97 && code <= 122);
+            const isDigit = code >= 48 && code <= 57;
+            const isSchemeTail = code === 43 || code === 45 || code === 46;
+            if (!isAlpha && !(i > 0 && (isDigit || isSchemeTail))) return "";
+        }
+        // WHATWG "special" schemes (http/https/ws/wss/ftp/file) treat
+        // `\` as an authority/path delimiter exactly like `/`, matching
+        // the native `url::Url` parser the fetch layer connects with.
+        // Without this, `https://evil.example\@allowed.example/` would
+        // be misread as allowlisted `https://allowed.example` (the `@`
+        // strip below) while the native parser connects to
+        // `evil.example` — leaking traceparent/tracestate there.
+        const isSpecial = scheme === "http" || scheme === "https"
+            || scheme === "ws" || scheme === "wss"
+            || scheme === "ftp" || scheme === "file";
         const authStart = schemeEnd + 3;
         let authEnd = authStart;
-        while (authEnd < url.length) {
-            const c = url[authEnd];
-            if (c === "/" || c === "?" || c === "#" || c <= " ") break;
+        let authorityHadControl = false;
+        while (authEnd < input.length) {
+            const code = stringCharCodeAt(input, authEnd);
+            if (code === 47 || code === 63 || code === 35) break;
+            if (code <= 0x20) {
+                // Interior ASCII control/space: NOT an authority
+                // terminator. The fallback scanner below must fail
+                // closed rather than deriving an origin from the
+                // text before the control (the native parser may
+                // attribute the URL to a different authority).
+                authorityHadControl = true;
+                break;
+            }
+            if (isSpecial && code === 92) break;
             authEnd += 1;
         }
-        let authority = url.slice(authStart, authEnd);
-        const at = authority.lastIndexOf("@");
-        if (at >= 0) authority = authority.slice(at + 1);
-        return url.slice(0, schemeEnd).toLowerCase() + "://" + authority.toLowerCase();
+        let authority = stringSlice(input, authStart, authEnd);
+        // Userinfo ends at the LAST `@` strictly inside this authority.
+        const at = stringLastIndexOf(authority, "@");
+        if (at >= 0) authority = stringSlice(authority, at + 1);
+        // Fail closed on any non-ASCII host character BEFORE either
+        // path below: without a pristine IDNA parser a non-ASCII host
+        // (e.g. U+212A KELVIN SIGN, which Unicode-lowercases to `k`)
+        // must never collide with an ASCII allowlist entry, because
+        // IDNA mapping/punycode results cannot be reproduced by
+        // ASCII-only lowercasing. (The native path is therefore only
+        // taken for pure-ASCII authorities, where its origin matches
+        // the Rust `url::Url` parser bit-for-bit.)
+        for (let i = 0; i < authority.length; i += 1) {
+            if (stringCharCodeAt(authority, i) > 0x7f) return "";
+        }
+        if (authority === "") return "";
+        const useNativeUrl = NativeURLCtor !== null &&
+            nativeUrlOriginGet !== null &&
+            (scheme === "http" || scheme === "https" || scheme === "ws" || scheme === "wss");
+        // Fallback path only: an interior control/space in the
+        // authority fails closed (see the scan above). The native
+        // parser path decides such inputs itself (and fails closed
+        // on its own parse errors).
+        if (authorityHadControl && !useNativeUrl) return "";
+        // Native path: pristine captured `URL` constructor + `origin`
+        // getter (never realm globals, never prototype methods on the
+        // input) for the special web schemes, so default-port and
+        // host normalization match Rust's `url::Url` exactly.
+        if (useNativeUrl) {
+            try {
+                const parsed = new NativeURLCtor(input);
+                const origin = reflectApply(nativeUrlOriginGet, parsed, []);
+                if (typeof origin !== "string" || origin === "" || origin === "null") return "";
+                return asciiLowerCase(origin);
+            } catch {
+                return "";
+            }
+        }
+        authority = asciiLowerCase(authority);
+        if (authority === "") return "";
+        // Normalize the scheme-default port away (`:80` for http/ws,
+        // `:443` for https/wss, including an empty port), handling
+        // bracketed IPv6 literals, so `https://host:443/` and
+        // `https://host/` produce the identical origin the native
+        // parser reports.
+        const defaultPort = scheme === "https" || scheme === "wss" ? 443 : 80;
+        // Manual digit accumulation (never the global `Number`, which
+        // guest code may have replaced); values above 65535 saturate
+        // to a sentinel that only matters for the range check below.
+        function portValue(text) {
+            let value = 0;
+            for (let i = 0; i < text.length; i += 1) {
+                value = value * 10 + (stringCharCodeAt(text, i) - 48);
+                if (value > 65535) return 65536;
+            }
+            return value;
+        }
+        function isAllDigits(text) {
+            if (text.length === 0) return false;
+            for (let i = 0; i < text.length; i += 1) {
+                const code = stringCharCodeAt(text, i);
+                if (code < 48 || code > 57) return false;
+            }
+            return true;
+        }
+        if (stringStartsWith(authority, "[")) {
+            const close = stringIndexOf(authority, "]");
+            if (close >= 0 && stringCharCodeAt(authority, close + 1) === 58) {
+                const port = stringSlice(authority, close + 2);
+                if (port === "" || (isAllDigits(port) && portValue(port) === defaultPort)) {
+                    authority = stringSlice(authority, 0, close + 1);
+                }
+            }
+        } else {
+            const colon = stringLastIndexOf(authority, ":");
+            if (colon > 0) {
+                const port = stringSlice(authority, colon + 1);
+                if (port === "" || (isAllDigits(port) && portValue(port) === defaultPort)) {
+                    authority = stringSlice(authority, 0, colon);
+                }
+            }
+        }
+        if (authority === "") return "";
+        // Reject invalid host/port characters and invalid ports
+        // rather than deriving an origin the native parser would
+        // reject or attribute to a different host.
+        let host = authority;
+        let portText = null;
+        let bracketed = false;
+        if (stringStartsWith(authority, "[")) {
+            const close = stringIndexOf(authority, "]");
+            if (close < 0) return "";
+            bracketed = true;
+            host = stringSlice(authority, 1, close);
+            if (close + 1 < authority.length) {
+                if (stringCharCodeAt(authority, close + 1) !== 58) return "";
+                portText = stringSlice(authority, close + 2);
+            }
+        } else {
+            const colon = stringLastIndexOf(authority, ":");
+            if (colon >= 0) {
+                host = stringSlice(authority, 0, colon);
+                portText = stringSlice(authority, colon + 1);
+            }
+        }
+        if (host === "") return "";
+        for (let i = 0; i < host.length; i += 1) {
+            const code = stringCharCodeAt(host, i);
+            if (code > 0x7f || code <= 0x20 || code === 0x7f) return "";
+            if (!bracketed && code === 58) return "";
+            if (code === 35 || code === 47 || code === 60 || code === 62
+                || code === 63 || code === 64 || code === 92 || code === 94 || code === 124) return "";
+            if (!bracketed && (code === 91 || code === 93)) return "";
+        }
+        if (portText !== null && portText !== "") {
+            if (!isAllDigits(portText)) return "";
+            if (portValue(portText) > 65535) return "";
+        }
+        return scheme + "://" + authority;
+    }
+
+    // Prototype-safe allowlist membership: captured `Set` membership
+    // (`setHas` bound at bootstrap), never `Array.prototype.includes`
+    // or an index loop over a guest-reachable array, both of which
+    // guest code could replace/spoof to authorize trace-header
+    // propagation to a non-allowlisted origin.
+    function propagateAllowed(origin) {
+        if (origin === "") return false;
+        return setHas(autoPropagateTo, origin);
     }
 
     function recordAutoMetrics(span, channelName, isError) {
@@ -2584,20 +2901,33 @@ function installVaelTelemetry(host, promiseHooks) {
     // fetch inside the child span via run(), and calls finish() on settle.
     // Execution control never leaves the trusted fetch wrapper: the handler
     // cannot substitute, wrap, or observe the fetch result.
+    // Span URL for an auto-instrumented fetch: the 65,536-char length
+    // gate runs FIRST (oversized URLs become a fixed safe placeholder
+    // with zero scanning of raw input), and redaction ALWAYS precedes
+    // truncation so truncation can never strip a trailing `@` and leak
+    // userinfo (e.g. `https://user:pass@<very long>@host/`) into a span.
+    function safeSpanUrl(url) {
+        if (url.length > 65536) return "[redacted:url-too-long]";
+        return truncateBytesNoSuffix(scrubUrlText(url, true), 2048);
+    }
+
     const fetchInstrumentationHandler = freeze({
         __proto__: null,
         begin(url, method) {
             const attrs = { "diagnostics.channel": "vael:fetch" };
             if (typeof url === "string") {
-                attrs.url = scrubUrlText(truncateBytesNoSuffix(url, 2048));
+                attrs.url = safeSpanUrl(url);
             }
             if (typeof method === "string" && method !== "") {
                 attrs.method = truncateBytesNoSuffix(stripControl(method), 64);
             }
             const span = startSpan("vael:fetch", { kind: "client", attributes: attrs });
             let headers = null;
-            const origin = typeof url === "string" ? originOf(url) : "";
-            if (origin !== "" && autoPropagateTo.includes(origin)) {
+            // Oversized URLs incur zero scanning/parsing work here:
+            // `originOf` rejects them before any scan, and the length
+            // gate keeps even that call out of the traced-fetch path.
+            const origin = typeof url === "string" && url.length <= 65536 ? originOf(url) : "";
+            if (propagateAllowed(origin)) {
                 const ctx = span.context();
                 try {
                     headers = create(null);
@@ -2661,7 +2991,7 @@ function installVaelTelemetry(host, promiseHooks) {
                                 "diagnostics.channel": StringCtor(channelName),
                             };
                             if (typeof msg.url === "string") {
-                                attrs.url = scrubUrlText(truncateBytesNoSuffix(msg.url, 2048));
+                                attrs.url = safeSpanUrl(msg.url);
                             }
                             if (typeof msg.method === "string") {
                                 attrs.method = truncateBytesNoSuffix(stripControl(msg.method), 64);
@@ -2671,10 +3001,10 @@ function installVaelTelemetry(host, promiseHooks) {
                                 attributes: attrs,
                             });
                             msg[spanKey] = span;
-                            if (autoPropagateTo.length > 0 && msg.headers
+                            if (setSize(autoPropagateTo) > 0 && msg.headers
                                 && typeof msg.headers === "object" && typeof msg.url === "string") {
                                 const origin = originOf(msg.url);
-                                if (autoPropagateTo.includes(origin)) {
+                                if (propagateAllowed(origin)) {
                                     injectTraceHeaders(msg.headers, span.context());
                                 }
                             }
@@ -2712,8 +3042,44 @@ function installVaelTelemetry(host, promiseHooks) {
     function enableAutoInstrumentation(opts) {
         const options = opts && typeof opts === "object" ? opts : {};
         autoWanted = true;
-        if (arrayIsArray(options.propagateTo)) {
-            autoPropagateTo = options.propagateTo.filter((o) => typeof o === "string");
+        // Read `propagateTo` exactly ONCE, and only when it is an OWN
+        // property: an inherited array must never authorize origins,
+        // and a getter that returns a different array on a second
+        // read (TOCTOU swap) can never smuggle entries past the
+        // `arrayIsArray` check. A throwing getter propagates, exactly
+        // as the single read would have before.
+        const hasPropagateTo = hasOwn(options, "propagateTo");
+        const rawPropagateTo = hasPropagateTo ? options.propagateTo : undefined;
+        if (hasPropagateTo && arrayIsArray(rawPropagateTo)) {
+            // Normalize allowlist entries through the exact same
+            // `originOf` used for request URLs (backslash delimiters,
+            // userinfo stripping, default-port removal, case), so an
+            // entry can never match a request origin the native URL
+            // parser would attribute to a different host.
+            const normalizedPropagateTo = new makeSet();
+            // Bound the index loop by `length` capped at
+            // MAX_PROPAGATE_TO WITHOUT enumerating keys first:
+            // `Object.keys` on a huge dense array would allocate
+            // every key before the cap could apply. Only indices
+            // `0..limit-1` are ever probed (each with `hasOwn`, so
+            // holes never resolve through `Array.prototype` and
+            // custom string properties on the array are ignored);
+            // a huge sparse array such as
+            // `const a = []; a[1e9] = "https://example.com"` costs
+            // at most the capped probe count — never a
+            // billion-step loop, never an O(n) key allocation.
+            const MAX_PROPAGATE_TO = 1024;
+            const len = rawPropagateTo.length;
+            const limit = mathMin(typeof len === "number" && len > 0 ? len : 0, MAX_PROPAGATE_TO);
+            for (let i = 0; i < limit; i += 1) {
+                if (!hasOwn(rawPropagateTo, i)) continue;
+                // Each present element is read exactly once.
+                const entry = rawPropagateTo[i];
+                if (typeof entry !== "string") continue;
+                const normalized = originOf(entry);
+                if (normalized !== "") setAdd(normalizedPropagateTo, normalized);
+            }
+            autoPropagateTo = normalizedPropagateTo;
         }
         if (arrayIsArray(options.channels) && options.channels.length > 0) {
             autoChannels = options.channels
@@ -2758,7 +3124,7 @@ function installVaelTelemetry(host, promiseHooks) {
         autoDcSubscribed = false;
         if (fetchSlot) fetchSlot.handler = null;
         autoInstrumentation = null;
-        autoPropagateTo = [];
+        autoPropagateTo = new makeSet();
         autoWanted = false;
         return true;
     }

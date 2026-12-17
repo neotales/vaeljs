@@ -28,6 +28,7 @@
         markReadableStreamDisturbed,
         isReadableStreamDisturbed,
         isReadableStreamLocked: isReadableStreamLockedInternal,
+        isReadableStreamOpen: isReadableStreamOpenInternal,
     } = streamWebInternals;
 
     const makePromise = Promise;
@@ -2098,6 +2099,69 @@
         return state;
     }
 
+    // Private bootstrap inspection for `vael:http` (exposed only through
+    // the frozen `__vaelHttpBootstrap` carrier, never as a public global):
+    // reports a Response body's shape WITHOUT touching the `body` getter,
+    // whose materialization clones buffered bytes before `vael:http` can
+    // check its size limit or charge its aggregate budget. `read()` for a
+    // buffered body transfers the internal bytes (marking the body used,
+    // mirroring `consumeBodyBytes`) and returns them WITHOUT copying —
+    // the caller copies into its own budgeted buffer.
+    function inspectWebResponseBody(res) {
+        const state = requireResponseState(res);
+        const body = state.body;
+        if (body.isNull) {
+            return { kind: "null" };
+        }
+        // A previously-read (consumed/disturbed) or locked body must
+        // never be handed to `vael:http` as a fresh empty body: report
+        // it distinctly so the HTTP layer rejects the response cleanly
+        // instead of silently sending `200` with an empty body.
+        if (isBodyUnusable(body)) {
+            // Disturbed-but-unlocked special case: the body is
+            // unusable as a fresh body ONLY because its stream was
+            // disturbed (a reader was taken and released), while the
+            // underlying stream is still unlocked and open. Expose
+            // that stream (kind stays "unusable" so normal readers
+            // still reject) so `vael:http`'s late-`onError` cleanup
+            // can cancel it via the pristine cancel and stop the
+            // producer — without ever touching `.body`.
+            if (!body.used && body.stream !== null
+                && isReadableStreamDisturbed(body.stream)
+                && !isReadableStreamLockedInternal(body.stream)
+                && (typeof isReadableStreamOpenInternal !== "function"
+                    || isReadableStreamOpenInternal(body.stream))) {
+                return {
+                    kind: "unusable",
+                    hasUnlockedStream: true,
+                    stream: body.stream,
+                };
+            }
+            return { kind: "unusable" };
+        }
+        if (body.stream !== null) {
+            return { kind: "stream", stream: body.stream };
+        }
+        const bytes = body.bytes;
+        if (bytes === null || bytes === undefined) {
+            // Transferred bodies always carry a stream; treat a missing
+            // buffered store as an (empty) stream via the normal path.
+            return { kind: "stream", stream: getBodyStream(body) };
+        }
+        return {
+            kind: "buffered",
+            byteLength: taByteLengthOf(bytes),
+            read() {
+                if (isBodyUnusable(body)) {
+                    throw new makeTypeError("Body has already been used");
+                }
+                body.used = true;
+                body.bytes = new makeUint8Array(0);
+                return bytes;
+            },
+        };
+    }
+
     function buildInternalResponse({
         status,
         statusText,
@@ -2710,6 +2774,7 @@
         fetch,
         bindAbort: bindWebAbort,
         subscribeSocketAbort,
+        inspectWebResponseBody,
         newAbortController: () => new webAbortControllerCtor(),
     });
     })();

@@ -76,6 +76,10 @@ mod fetch_socket_unix;
 #[cfg(all(feature = "fetch", windows, not(target_arch = "wasm32")))]
 mod fetch_socket_windows;
 
+#[cfg(all(feature = "http", windows, not(target_arch = "wasm32")))]
+#[path = "http/static_openat_windows.rs"]
+mod http_static_openat_windows;
+
 #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 #[forbid(unsafe_code)]
 pub mod fetch;

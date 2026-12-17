@@ -49,6 +49,15 @@ pub const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum outbound request body size (`64 MiB`).
 pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum request URL length, measured in UTF-16 code units at the
+/// JavaScript boundary and in bytes inside this crate (`64 KiB`).
+///
+/// Host bindings check this cap against the still-in-engine string
+/// length BEFORE copying the URL into Rust (and reserve the URL's
+/// transcode peak in the isolate fetch budget), so an oversized URL
+/// fails closed without ever materializing a Rust copy of it.
+pub const MAX_URL_BYTES: usize = 64 * 1024;
+
 /// Maximum number of response headers accepted per HTTP response (`256`).
 pub const MAX_RESPONSE_HEADERS: usize = 256;
 
@@ -167,6 +176,326 @@ pub trait FetchMemoryBudget: Send + Sync {
     fn release(&self, bytes: usize);
 }
 
+/// Default aggregate native-byte budget for one isolate's buffered `vael:fetch` work.
+pub const DEFAULT_FETCH_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+/// Maximum buffered fetches running at once per isolate.
+pub const MAX_ACTIVE_FETCHES: usize = 32;
+/// Maximum buffered fetches waiting for an active slot per isolate.
+pub const MAX_QUEUED_FETCHES: usize = 64;
+
+/// Shared per-isolate byte budget for request bodies copied out of JS and for
+/// buffered response bodies still owned by the fetch module.
+///
+/// Reservations are all-or-nothing. Dropping a [`FetchByteReservation`] releases
+/// the charge. Hosts must reserve the request body **before** copying it out of
+/// the JS heap.
+#[derive(Debug)]
+pub struct FetchByteBudget {
+    max_bytes: usize,
+    used_bytes: std::sync::Mutex<usize>,
+}
+
+impl FetchByteBudget {
+    /// Creates a budget capped at `max_bytes`.
+    #[must_use]
+    pub fn new(max_bytes: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            max_bytes,
+            used_bytes: std::sync::Mutex::new(0),
+        })
+    }
+
+    /// Creates the default 64 MiB isolate budget.
+    #[must_use]
+    pub fn with_default_limit() -> std::sync::Arc<Self> {
+        Self::new(DEFAULT_FETCH_BYTE_BUDGET)
+    }
+
+    /// Reserves `bytes`, or returns [`FetchError::Limit`] without charging.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FetchError::Limit`] when `bytes` would exceed the budget.
+    pub fn try_reserve(
+        self: &std::sync::Arc<Self>,
+        bytes: usize,
+    ) -> Result<FetchByteReservation, FetchError> {
+        if bytes == 0 {
+            return Ok(FetchByteReservation {
+                budget: std::sync::Arc::clone(self),
+                bytes: 0,
+            });
+        }
+        let mut used = self.used_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(next) = used.checked_add(bytes) else {
+            return Err(FetchError::Limit);
+        };
+        if next > self.max_bytes {
+            return Err(FetchError::Limit);
+        }
+        *used = next;
+        drop(used);
+        Ok(FetchByteReservation {
+            budget: std::sync::Arc::clone(self),
+            bytes,
+        })
+    }
+
+    /// Bytes still available under the cap.
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        let used = self.used_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        self.max_bytes.saturating_sub(*used)
+    }
+}
+
+/// RAII charge against a [`FetchByteBudget`].
+#[derive(Debug)]
+pub struct FetchByteReservation {
+    budget: std::sync::Arc<FetchByteBudget>,
+    bytes: usize,
+}
+
+impl FetchByteReservation {
+    /// Charged byte count.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Adds `other`'s charge into `self` when both share a budget.
+    ///
+    /// `other` is disarmed so dropping it does not release the merged charge.
+    pub fn merge(&mut self, mut other: Self) {
+        if std::sync::Arc::ptr_eq(&self.budget, &other.budget) {
+            self.bytes = self.bytes.saturating_add(other.bytes);
+            other.bytes = 0;
+        }
+    }
+
+    /// Releases any charge above `target` bytes back to the budget.
+    pub fn trim_to(&mut self, target: usize) {
+        if self.bytes > target {
+            let excess = self.bytes - target;
+            self.bytes = target;
+            let mut used = self
+                .budget
+                .used_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *used = used.saturating_sub(excess);
+        }
+    }
+}
+
+/// Single growable reservation against a [`FetchByteBudget`].
+///
+/// Serializers grow one hold in place (`try_grow` per emitted chunk) instead
+/// of accumulating a per-write vector of reservations; dropping the hold
+/// releases the total charged bytes exactly once.
+#[derive(Debug)]
+pub struct FetchBudgetHold {
+    budget: Option<std::sync::Arc<FetchByteBudget>>,
+    bytes: usize,
+}
+
+impl FetchBudgetHold {
+    /// Creates an empty hold against `budget` (`None` tracks bytes without a
+    /// budget charge, for wasm32 and budget-less embedders).
+    #[must_use]
+    pub fn new(budget: Option<std::sync::Arc<FetchByteBudget>>) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    /// The budget this hold charges, if any.
+    #[must_use]
+    pub fn budget(&self) -> Option<std::sync::Arc<FetchByteBudget>> {
+        self.budget.clone()
+    }
+
+    /// Total bytes currently reserved by this hold.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Atomically reserves `delta` more bytes and grows this hold in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FetchError::Limit`] without charging when `delta` would
+    /// exceed the budget.
+    pub fn try_grow(&mut self, delta: usize) -> Result<(), FetchError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        if let Some(budget) = &self.budget {
+            let mut extra = budget.try_reserve(delta)?;
+            // Fold the fresh reservation into this hold and disarm `extra`
+            // so its drop does not release the merged charge.
+            extra.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(delta);
+        Ok(())
+    }
+
+    /// Alias for [`Self::try_grow`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::try_grow`].
+    pub fn reserve_more(&mut self, delta: usize) -> Result<(), FetchError> {
+        self.try_grow(delta)
+    }
+
+    /// Releases any charge above `target` bytes back to the budget.
+    ///
+    /// Used after a worst-case reservation is trimmed down to the exact
+    /// transcoded length once the temporary copy exists.
+    pub fn trim_to(&mut self, target: usize) {
+        if self.bytes > target {
+            let excess = self.bytes - target;
+            self.bytes = target;
+            if let Some(budget) = &self.budget {
+                let mut used = budget.used_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                *used = used.saturating_sub(excess);
+            }
+        }
+    }
+}
+
+impl Drop for FetchBudgetHold {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        if let Some(budget) = &self.budget {
+            let mut used = budget.used_bytes.lock().unwrap_or_else(|e| e.into_inner());
+            *used = used.saturating_sub(self.bytes);
+        }
+        self.bytes = 0;
+    }
+}
+
+impl Drop for FetchByteReservation {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let mut used = self
+            .budget
+            .used_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.bytes);
+        self.bytes = 0;
+    }
+}
+
+/// Per-isolate admission gate for buffered fetch and download work.
+///
+/// At most [`MAX_ACTIVE_FETCHES`] calls run at once. Additional calls may wait
+/// in a queue of [`MAX_QUEUED_FETCHES`]. Overflow returns [`FetchError::Busy`]
+/// (`VAEL_FETCH_BUSY`) without queueing.
+#[derive(Debug)]
+pub struct FetchAdmission {
+    max_active: usize,
+    max_queued: usize,
+    active: std::sync::atomic::AtomicUsize,
+    queued: std::sync::atomic::AtomicUsize,
+}
+
+impl FetchAdmission {
+    /// Creates an admission gate with the documented default ceilings.
+    #[must_use]
+    pub fn with_defaults() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            max_active: MAX_ACTIVE_FETCHES,
+            max_queued: MAX_QUEUED_FETCHES,
+            active: std::sync::atomic::AtomicUsize::new(0),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Tries to take an active slot immediately.
+    pub fn try_acquire_active(self: &std::sync::Arc<Self>) -> Option<FetchActivePermit> {
+        let mut cur = self.active.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            if cur >= self.max_active {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(FetchActivePermit {
+                        admission: std::sync::Arc::clone(self),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Reserves a wait-queue slot, or returns [`FetchError::Busy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FetchError::Busy`] when the wait queue is full.
+    pub fn try_enqueue(self: &std::sync::Arc<Self>) -> Result<FetchQueuePermit, FetchError> {
+        let mut cur = self.queued.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            if cur >= self.max_queued {
+                return Err(FetchError::Busy);
+            }
+            match self.queued.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Ok(FetchQueuePermit {
+                        admission: std::sync::Arc::clone(self),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// Active-slot permit. Dropping it frees one concurrent fetch.
+#[derive(Debug)]
+pub struct FetchActivePermit {
+    admission: std::sync::Arc<FetchAdmission>,
+}
+
+impl Drop for FetchActivePermit {
+    fn drop(&mut self) {
+        self.admission
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Wait-queue permit. Dropping it frees one queued fetch.
+#[derive(Debug)]
+pub struct FetchQueuePermit {
+    admission: std::sync::Arc<FetchAdmission>,
+}
+
+impl Drop for FetchQueuePermit {
+    fn drop(&mut self) {
+        self.admission
+            .queued
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Policy controlling HTTP redirect handling in [`crate::fetch::fetch_sync`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RedirectPolicy {
@@ -192,6 +521,9 @@ pub enum FetchBody {
     /// JSON value serialized with `serde_json`; sets
     /// `Content-Type: application/json; charset=utf-8` if absent.
     Json(serde_json::Value),
+    /// Pre-serialized UTF-8 JSON bytes preserved in the caller's key order;
+    /// sets `Content-Type: application/json; charset=utf-8` if absent.
+    JsonRaw(Vec<u8>),
 }
 
 impl fmt::Debug for FetchBody {
@@ -210,6 +542,10 @@ impl fmt::Debug for FetchBody {
                 .debug_tuple("FetchBody::Json")
                 .field(&"[REDACTED]")
                 .finish(),
+            Self::JsonRaw(bytes) => f
+                .debug_tuple("FetchBody::JsonRaw")
+                .field(&format_args!("<{} bytes>", bytes.len()))
+                .finish(),
         }
     }
 }
@@ -226,7 +562,12 @@ pub struct FetchOptions {
     pub query: Vec<(String, String)>,
     /// Optional bearer token sent as `Authorization: Bearer <token>` if no
     /// case-insensitive `authorization` header is already present.
-    /// Redacted in `Debug` output and zeroized on drop.
+    ///
+    /// The token and the policy-layer `Authorization` value are held in
+    /// [`Zeroizing`] buffers and wiped on drop. Copies that `ureq` and `http`
+    /// place in wire buffers are best-effort only: those crates do not zeroize
+    /// header storage.
+    /// Redacted in `Debug` output.
     pub bearer_token: Option<Zeroizing<String>>,
     /// Request body payload. Default: [`FetchBody::None`].
     pub body: FetchBody,
@@ -243,6 +584,34 @@ pub struct FetchOptions {
     /// Allow connections to private, loopback, link-local, or metadata IPs.
     /// Default: `false` (SSRF protection active).
     pub allow_private_ips: bool,
+    /// Follow `https:` → `http:` redirects. Default: `false`.
+    ///
+    /// Cross-scheme downgrades are refused unless this is set. Same-scheme and
+    /// `http:` → `https:` hops are unaffected.
+    pub allow_insecure_redirects: bool,
+    /// Reuse a bounded idle connection pool and a ≤30s positive DNS cache.
+    /// Default: `false`, so every hop re-resolves and re-validates.
+    ///
+    /// Cached addresses are filtered by the SSRF policy both when inserted and
+    /// when read. The pool is capped (8 idle connections, 2 per host).
+    pub keep_alive: bool,
+    /// Optional PEM file of additional trust anchors. Certificate verification
+    /// stays mandatory; there is no insecure-TLS switch.
+    pub tls_ca_pem_path: Option<PathBuf>,
+    /// Optional PEM file containing the client certificate chain.
+    pub tls_client_cert_pem_path: Option<PathBuf>,
+    /// Optional PEM file containing the client private key. Required when
+    /// [`Self::tls_client_cert_pem_path`] is set.
+    pub tls_client_key_pem_path: Option<PathBuf>,
+    /// Optional HTTP or HTTPS proxy URL (`http://host:port` or `https://host:port`).
+    ///
+    /// HTTPS targets use HTTP CONNECT, so the TLS session is end-to-end with the
+    /// origin. The proxy host is still SSRF-checked unless
+    /// [`Self::allow_private_ips`] is set. `socks` proxies are not supported.
+    /// A cleartext `http://` proxy is accepted because CONNECT does not expose
+    /// the HTTPS payload; set this only for a proxy you trust to see the target
+    /// host. Ambient `HTTP_PROXY` / `HTTPS_PROXY` variables are never read.
+    pub proxy: Option<String>,
     /// Optional `User-Agent` header. Default: `Some("vaeljs/0.0.0-alpha.7")` (via [`DEFAULT_USER_AGENT`]).
     pub user_agent: Option<String>,
 }
@@ -260,6 +629,12 @@ impl Default for FetchOptions {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             redirect: RedirectPolicy::Follow,
             allow_private_ips: false,
+            allow_insecure_redirects: false,
+            keep_alive: false,
+            tls_ca_pem_path: None,
+            tls_client_cert_pem_path: None,
+            tls_client_key_pem_path: None,
+            proxy: None,
             user_agent: Some(DEFAULT_USER_AGENT.to_owned()),
         }
     }
@@ -289,6 +664,21 @@ impl fmt::Debug for FetchOptions {
             .field("max_redirects", &self.max_redirects)
             .field("redirect", &self.redirect)
             .field("allow_private_ips", &self.allow_private_ips)
+            .field("allow_insecure_redirects", &self.allow_insecure_redirects)
+            .field("keep_alive", &self.keep_alive)
+            .field(
+                "tls_ca_pem_path",
+                &self.tls_ca_pem_path.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "tls_client_cert_pem_path",
+                &self.tls_client_cert_pem_path.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "tls_client_key_pem_path",
+                &self.tls_client_key_pem_path.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
             .field("user_agent", &self.user_agent)
             .finish()
     }
@@ -324,7 +714,7 @@ impl FetchRequest {
 }
 
 /// Response returned by [`crate::fetch::fetch_sync`].
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct FetchResponse {
     /// HTTP status code.
     pub status: u16,
@@ -340,7 +730,42 @@ pub struct FetchResponse {
     pub headers: Vec<(String, String)>,
     /// Response body bytes (bounded by `max_response_bytes`).
     pub body: Vec<u8>,
+    /// Budget charge for [`Self::body`] while this response owns the bytes.
+    ///
+    /// Engines move this hold into the JS buffer free callback when the body
+    /// is transferred. It is not part of equality or the serialized form.
+    #[serde(skip)]
+    pub body_hold: Option<FetchByteReservation>,
 }
+
+impl Clone for FetchResponse {
+    fn clone(&self) -> Self {
+        Self {
+            status: self.status,
+            status_text: self.status_text.clone(),
+            ok: self.ok,
+            url: self.url.clone(),
+            redirected: self.redirected,
+            headers: self.headers.clone(),
+            body: self.body.clone(),
+            body_hold: None,
+        }
+    }
+}
+
+impl PartialEq for FetchResponse {
+    fn eq(&self, other: &Self) -> bool {
+        self.status == other.status
+            && self.status_text == other.status_text
+            && self.ok == other.ok
+            && self.url == other.url
+            && self.redirected == other.redirected
+            && self.headers == other.headers
+            && self.body == other.body
+    }
+}
+
+impl Eq for FetchResponse {}
 
 impl fmt::Debug for FetchResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -406,16 +831,34 @@ pub struct DownloadOptions {
     pub query: Vec<(String, String)>,
     /// Optional bearer token sent as `Authorization: Bearer <token>` if no
     /// case-insensitive `authorization` header is already present.
-    /// Redacted in `Debug` output and zeroized on drop.
+    ///
+    /// Policy-layer copies are zeroized on drop. `ureq` / `http` wire buffers
+    /// are best-effort and are not wiped by this crate.
+    /// Redacted in `Debug` output.
     pub bearer_token: Option<Zeroizing<String>>,
     /// Overall download deadline across redirects and disk streaming.
     /// Default: `30s`; must be `> 0` and `<= 600s`.
     pub timeout: Duration,
     /// Maximum number of HTTP redirects to follow. Default: `10`; max: `20`.
     pub max_redirects: usize,
+    /// HTTP redirect policy. Default: [`RedirectPolicy::Follow`].
+    pub redirect: RedirectPolicy,
     /// Allow connections to private, loopback, link-local, or metadata IPs.
     /// Default: `false` (SSRF protection active).
     pub allow_private_ips: bool,
+    /// Follow `https:` → `http:` redirects. Default: `false`.
+    pub allow_insecure_redirects: bool,
+    /// Reuse a bounded idle pool and a ≤30s SSRF-filtered DNS cache. Default: `false`.
+    pub keep_alive: bool,
+    /// Optional PEM file of additional trust anchors. Verification stays mandatory.
+    pub tls_ca_pem_path: Option<PathBuf>,
+    /// Optional PEM client certificate chain.
+    pub tls_client_cert_pem_path: Option<PathBuf>,
+    /// Optional PEM client private key.
+    pub tls_client_key_pem_path: Option<PathBuf>,
+    /// Optional HTTP(S) proxy URL. HTTPS uses CONNECT (TLS end-to-end). See
+    /// [`FetchOptions::proxy`].
+    pub proxy: Option<String>,
     /// Optional `User-Agent` header. Default: `Some("vaeljs/0.0.0-alpha.7")` (via [`DEFAULT_USER_AGENT`]).
     pub user_agent: Option<String>,
     /// Maximum bytes allowed to be written to disk.
@@ -436,7 +879,14 @@ impl Default for DownloadOptions {
             bearer_token: None,
             timeout: DEFAULT_TIMEOUT,
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            redirect: RedirectPolicy::Follow,
             allow_private_ips: false,
+            allow_insecure_redirects: false,
+            keep_alive: false,
+            tls_ca_pem_path: None,
+            tls_client_cert_pem_path: None,
+            tls_client_key_pem_path: None,
+            proxy: None,
             user_agent: Some(DEFAULT_USER_AGENT.to_owned()),
             max_bytes: DEFAULT_DOWNLOAD_MAX_BYTES,
             expected_sha256: None,
@@ -464,7 +914,23 @@ impl fmt::Debug for DownloadOptions {
             )
             .field("timeout", &self.timeout)
             .field("max_redirects", &self.max_redirects)
+            .field("redirect", &self.redirect)
             .field("allow_private_ips", &self.allow_private_ips)
+            .field("allow_insecure_redirects", &self.allow_insecure_redirects)
+            .field("keep_alive", &self.keep_alive)
+            .field(
+                "tls_ca_pem_path",
+                &self.tls_ca_pem_path.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "tls_client_cert_pem_path",
+                &self.tls_client_cert_pem_path.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "tls_client_key_pem_path",
+                &self.tls_client_key_pem_path.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
             .field("user_agent", &self.user_agent)
             .field("max_bytes", &self.max_bytes)
             .field("expected_sha256", &self.expected_sha256)
@@ -548,5 +1014,30 @@ impl fmt::Debug for RedactedQuery<'_> {
             list.entry(&(key.as_str(), "[REDACTED]"));
         }
         list.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_hold_coalesces_growth_and_releases_total_once() {
+        // Justification (unit test): per-write serializer charges are
+        // coalesced into one hold; many small grows must retain exactly
+        // the summed bytes and release everything on drop.
+        let budget = FetchByteBudget::new(1024);
+        let mut hold = FetchBudgetHold::new(Some(std::sync::Arc::clone(&budget)));
+        for _ in 0..100 {
+            hold.try_grow(3).unwrap();
+        }
+        assert_eq!(hold.bytes(), 300);
+        assert_eq!(budget.remaining(), 724);
+        assert!(hold.try_grow(725).is_err());
+        assert_eq!(hold.bytes(), 300);
+        hold.reserve_more(24).unwrap();
+        assert_eq!(budget.remaining(), 700);
+        drop(hold);
+        assert_eq!(budget.remaining(), 1024);
     }
 }

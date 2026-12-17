@@ -67,6 +67,7 @@ struct TestServer {
     addr: SocketAddr,
     captured: Arc<Mutex<Vec<CapturedRequest>>>,
     handle: Option<thread::JoinHandle<()>>,
+    max_requests: usize,
 }
 
 impl TestServer {
@@ -99,6 +100,7 @@ impl TestServer {
             addr,
             captured,
             handle: Some(handle),
+            max_requests,
         }
     }
 
@@ -114,7 +116,14 @@ impl TestServer {
 impl Drop for TestServer {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            let _ = TcpStream::connect(self.addr);
+            // Wake the accept loop once per remaining iteration: a
+            // single dummy connection only exhausts the loop when
+            // exactly one accept was left, otherwise join blocks
+            // forever on the next accept. Extra connects after the
+            // loop has exited are refused and ignored.
+            for _ in 0..self.max_requests {
+                let _ = TcpStream::connect(self.addr);
+            }
             let _ = handle.join();
         }
     }
@@ -777,4 +786,349 @@ if (!(typeErr instanceof TypeError)) {{
         "aborted async download must not commit destination file"
     );
     assert!(empty_dest.exists(), "0-byte download should commit file");
+}
+
+#[test]
+fn fetch_abort_hooks_are_bootstrap_captured_not_lazy_globals() {
+    // Mutating `globalThis.signalState` / `globalThis.subscribe`
+    // before the first `vael:fetch` import must NOT suppress abort
+    // cancellation: the lazy factory receives the pristine hooks
+    // from the bootstrap slot, never the mutable globals.
+    let server = TestServer::spawn(2, |_, _| ScriptedReply {
+        status: 200,
+        reason: "OK",
+        headers: Vec::new(),
+        body: b"slow-ok".to_vec(),
+        delay: Duration::from_millis(1500),
+        omit_content_length: false,
+    });
+    let slow_url = serde_json::to_string(&server.url("/slow")).unwrap();
+    run_js(&format!(
+        r#"
+globalThis.signalState = () => ({{ aborted: false, reason: undefined }});
+globalThis.subscribe = () => () => {{}};
+const {{ fetch }} = await import("vael:fetch");
+
+// Mid-flight abort still cancels despite the poisoned globals.
+const ac = new AbortController();
+const midReason = new Error("stop-now");
+setTimeout(() => ac.abort(midReason), 100);
+let midErr = null;
+try {{
+    await fetch({slow_url}, {{ allowPrivateIps: true, signal: ac.signal }});
+}} catch (e) {{
+    midErr = e;
+}}
+if (midErr !== midReason) {{
+    throw new Error(`mid-flight abort was suppressed by global mutation: ${{midErr}}`);
+}}
+
+// Pre-aborted signal still rejects immediately even though the
+// poisoned `signalState` claims `aborted: false`.
+const pre = new AbortController();
+const reason = new Error("pre-aborted");
+pre.abort(reason);
+let preErr = null;
+try {{
+    await fetch({slow_url}, {{ allowPrivateIps: true, signal: pre.signal }});
+}} catch (e) {{
+    preErr = e;
+}}
+if (preErr !== reason) {{
+    throw new Error(`pre-aborted signal not honored via pristine hooks: ${{preErr}}`);
+}}
+
+// A plain fetch without a signal is unaffected by the poison.
+const res = await fetch({slow_url}, {{ allowPrivateIps: true }});
+if (res.status !== 200 || res.text() !== "slow-ok") {{
+    throw new Error("plain fetch broken after global mutation");
+}}
+"#,
+    ));
+}
+
+#[test]
+fn fetch_cancellation_survives_prototype_get_pollution_and_shadowed_signal_props() {
+    // Descriptor reads in `fetch.js` must use own-field checks
+    // (`hasOwn(desc, "value"/"get"/"set")`), and settlement must
+    // read `{aborted, reason}` via the pristine bootstrap
+    // `signalState` hook — so polluting `Object.prototype.get` or
+    // shadowing `signal.aborted`/`signal.reason` on a native
+    // AbortSignal cannot break cancellation (pre-aborted or
+    // mid-flight).
+    let server = TestServer::spawn(2, |_, _| ScriptedReply {
+        status: 200,
+        reason: "OK",
+        headers: Vec::new(),
+        body: b"slow-ok".to_vec(),
+        delay: Duration::from_millis(1500),
+        omit_content_length: false,
+    });
+    let slow_url = serde_json::to_string(&server.url("/slow")).unwrap();
+    run_js(&format!(
+        r#"
+let fetchFn = null;
+({{ fetch: fetchFn }} = await import("vael:fetch"));
+
+// Pre-aborted signal with shadowed public props. The prototype is
+// polluted only around the fetch call itself (signal construction
+// and module import happen first, unpolluted): descriptor reads in
+// the fetch path must use own-field checks, and settlement must
+// use the pristine `signalState`, so this must still reject with
+// the pristine reason immediately (the server would otherwise
+// answer 200 after its delay, and the shadow claims
+// `aborted: false`).
+const reason = new Error("pristine-reason");
+const acPre = new AbortController();
+acPre.abort(reason);
+try {{ Object.defineProperty(acPre.signal, "aborted", {{ value: false, configurable: true }}); }} catch {{}}
+try {{ Object.defineProperty(acPre.signal, "reason", {{ value: new Error("fake-reason"), configurable: true }}); }} catch {{}}
+Object.prototype.get = () => {{ throw new Error("polluted Object.prototype.get must not run"); }};
+try {{
+    let preErr = null;
+    try {{
+        await fetchFn({slow_url}, {{ allowPrivateIps: true, signal: acPre.signal }});
+    }} catch (e) {{
+        preErr = e;
+    }}
+    if (preErr !== reason) {{
+        throw new Error(`pre-aborted cancellation broken by pollution/shadowing: ${{preErr}}`);
+    }}
+}} finally {{
+    delete Object.prototype.get;
+}}
+
+// Mid-flight abort, then shadow the public props: settlement must
+// still surface the pristine reason.
+const ac = new AbortController();
+const midReason = new Error("mid-flight-pristine");
+const pending = fetchFn({slow_url}, {{ allowPrivateIps: true, signal: ac.signal }});
+setTimeout(() => {{
+    ac.abort(midReason);
+    try {{ Object.defineProperty(ac.signal, "aborted", {{ value: false, configurable: true }}); }} catch {{}}
+    try {{ Object.defineProperty(ac.signal, "reason", {{ value: new Error("fake-mid"), configurable: true }}); }} catch {{}}
+}}, 100);
+let midErr = null;
+try {{
+    await pending;
+}} catch (e) {{
+    midErr = e;
+}}
+if (midErr !== midReason) {{
+    throw new Error(`mid-flight cancellation broken by shadowing: ${{midErr}}`);
+}}
+"#,
+    ));
+}
+
+#[test]
+fn json_node_cap_charges_sparse_and_skipped_and_uint8array_hijack_is_inert() {
+    let server = TestServer::spawn(2, |_, _| ScriptedReply::ok(b"ok"));
+    let script = format!(
+        r#"
+const {{ fetchSync }} = Vael.getBuiltInModule("vael:fetch");
+const sparse = [];
+sparse.length = 200000;
+let sparseCode = null;
+try {{ fetchSync("https://example.com/", {{ method: "POST", json: sparse }}); }} catch (e) {{ sparseCode = e.code; }}
+if (sparseCode !== "VAEL_FETCH_INVALID_OPTION") throw new Error(`sparse cap: ${{sparseCode}}`);
+const undef = {{}};
+for (let i = 0; i < 100001; i += 1) undef[`k${{i}}`] = undefined;
+let undefCode = null;
+try {{ fetchSync("https://example.com/", {{ method: "POST", json: undef }}); }} catch (e) {{ undefCode = e.code; }}
+if (undefCode !== "VAEL_FETCH_INVALID_OPTION") throw new Error(`undefined cap: ${{undefCode}}`);
+const OrigUint8Array = globalThis.Uint8Array;
+globalThis.Uint8Array = function () {{ throw new Error("hijack"); }};
+try {{
+    const res = fetchSync("{url}", {{ allowPrivateIps: true }});
+    const bytes = res.bytes();
+    if (bytes.length !== 2 || bytes[0] !== 111 || bytes[1] !== 107) throw new Error("hijacked bytes wrong");
+}} finally {{
+    globalThis.Uint8Array = OrigUint8Array;
+}}
+"#,
+        url = server.url("/hijack")
+    );
+    run_js(&script);
+}
+
+#[test]
+fn fetch_budget_is_fresh_for_new_runtime_on_same_thread() {
+    // A runtime that exhausts its isolate budget (retained 8 MiB bodies)
+    // must not poison a later runtime created on this same thread: the
+    // budget is retrieved from the isolate's OpState, never thread-local.
+    // (Two live V8 runtimes on one thread are not supported by the V8
+    // harness, so lifetimes are sequential; per-isolate independence with
+    // overlapping OpStates is covered by the `state_fetch_budget` unit
+    // test in `vaeljs-core::fetch`.)
+    let server = TestServer::spawn(16, |_, _| ScriptedReply::ok(vec![b'x'; 8 * 1024 * 1024]));
+    let url = server.url("/big");
+    let dir = tempfile::tempdir().expect("temp dir");
+    // NOTE: the loop must not assume an exact fit count: every fetch
+    // now also charges its URL (and pair) bytes against the same
+    // budget, so exhaustion can arrive a fetch earlier than the raw
+    // 8 x 8 MiB arithmetic suggests. Keep fetching retained bodies
+    // until the budget actually refuses one.
+    let exhaust_script = format!(
+        r#"
+const {{ fetchSync }} = Vael.getBuiltInModule("vael:fetch");
+globalThis.keep = [];
+let exhausted = false;
+for (let i = 0; i < 12; i += 1) {{
+    try {{
+        globalThis.keep.push(fetchSync("{url}", {{ allowPrivateIps: true }}));
+    }} catch (error) {{
+        if (error.code !== "VAEL_FETCH_LIMIT") throw error;
+        exhausted = true;
+        break;
+    }}
+}}
+if (!exhausted) throw new Error("budget never exhausted after retaining 12 bodies");
+let code = null;
+try {{
+    fetchSync("{url}", {{ allowPrivateIps: true }});
+}} catch (error) {{
+    code = error.code;
+}}
+if (code !== "VAEL_FETCH_LIMIT") throw new Error(`exhausted budget expected VAEL_FETCH_LIMIT, got ${{code}}`);
+"#
+    );
+    let fresh_script = format!(
+        r#"
+const {{ fetchSync }} = Vael.getBuiltInModule("vael:fetch");
+const res = fetchSync("{url}", {{ allowPrivateIps: true }});
+if (res.bytes().length !== 8 * 1024 * 1024) throw new Error("fresh runtime body length wrong");
+"#
+    );
+    let exhaust_file = dir.path().join("exhaust.js");
+    let fresh_file = dir.path().join("fresh.js");
+    fs::write(&exhaust_file, exhaust_script).expect("write exhaust script");
+    fs::write(&fresh_file, fresh_script).expect("write fresh script");
+    let mut runtime1 = Runtime::new().expect("runtime1");
+    runtime1
+        .run_file(&exhaust_file)
+        .expect("runtime1 exhausts its own budget");
+    drop(runtime1);
+    let mut runtime2 = Runtime::new().expect("runtime2");
+    runtime2
+        .run_file(&fresh_file)
+        .expect("runtime2 gets a fresh independent budget");
+}
+
+#[test]
+fn oversized_cons_string_rope_is_rejected_before_flattening_without_poisoning_budget() {
+    let server = TestServer::spawn(2, |_, _| ScriptedReply::ok(b"ok"));
+    let script = format!(
+        r#"
+const {{ fetchSync }} = Vael.getBuiltInModule("vael:fetch");
+// Build a ~33M-unit two-byte ConsString rope by concatenation (V8 keeps it
+// unflattened). Its UTF-16 length is under the 64 MiB body cap, but the
+// flattening bound (2 bytes/unit) exceeds the 64 MiB isolate budget, so it
+// must be rejected BEFORE `utf8_length` flattening — and the scoped
+// flatten reservation must be released so later fetches still succeed.
+let rope = "";
+const chunk = "\u4e2d".repeat(1024 * 1024);
+for (let i = 0; i < 33; i += 1) rope += chunk;
+if (rope.length !== 33 * 1024 * 1024) throw new Error("rope length wrong");
+let code = null;
+try {{ fetchSync("{url}", {{ method: "POST", json: rope, allowPrivateIps: true }}); }}
+catch (e) {{ code = e.code; }}
+if (code !== "VAEL_FETCH_LIMIT") throw new Error(`expected VAEL_FETCH_LIMIT, got ${{code}}`);
+const res = fetchSync("{url}", {{ allowPrivateIps: true }});
+if (res.bytes().length !== 2) throw new Error("budget poisoned after rope rejection");
+"#,
+        url = server.url("/rope")
+    );
+    run_js(&script);
+}
+
+#[test]
+fn many_header_pairs_referencing_one_large_string_fail_closed_before_copying() {
+    // 64 pairs all referencing ONE 8 KiB JS string: cumulative pair bytes
+    // cross the 64 KiB header budget after ~8 pairs. Parsing must reject
+    // from the pre-copy UTF-16 lengths (+ isolate budget charge) instead
+    // of flattening/transcoding the shared string 64 times, and must
+    // never reach the network (server only accepts the final valid call).
+    let server = TestServer::spawn(1, |_, _| ScriptedReply::ok(b"ok"));
+    let script = format!(
+        r#"
+const {{ fetchSync }} = Vael.getBuiltInModule("vael:fetch");
+const big = "x".repeat(8192);
+const headerPairs = [];
+const queryPairs = [];
+for (let i = 0; i < 64; i += 1) {{
+    headerPairs.push(["x-big-" + i, big]);
+    queryPairs.push(["q" + i, big]);
+}}
+let headerCode = null;
+try {{ fetchSync("{url}", {{ allowPrivateIps: true, headers: headerPairs }}); }}
+catch (e) {{ headerCode = e.code; }}
+if (headerCode !== "VAEL_FETCH_INVALID_OPTION") {{
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for headers, got ${{headerCode}}`);
+}}
+let queryCode = null;
+try {{ fetchSync("{url}", {{ allowPrivateIps: true, query: queryPairs }}); }}
+catch (e) {{ queryCode = e.code; }}
+if (queryCode !== "VAEL_FETCH_INVALID_OPTION") {{
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for query, got ${{queryCode}}`);
+}}
+let singleCode = null;
+try {{ fetchSync("{url}", {{ allowPrivateIps: true, headers: [["x-one", "y".repeat(70000)]] }}); }}
+catch (e) {{ singleCode = e.code; }}
+if (singleCode !== "VAEL_FETCH_INVALID_OPTION") {{
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for single pair, got ${{singleCode}}`);
+}}
+// The budget must not be poisoned by the rejections above.
+const res = fetchSync("{url}", {{ allowPrivateIps: true, headers: {{ "x-ok": "1" }} }});
+if (res.status !== 200) throw new Error(`valid fetch after rejections failed: ${{res.status}}`);
+"#,
+        url = server.url("/pairs")
+    );
+    run_js(&script);
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "only the valid fetch may reach the server"
+    );
+}
+
+#[test]
+fn oversized_object_form_header_and_query_keys_rejected_before_copy() {
+    // Object-form (record) headers/query: the KEY is huge (70k units >
+    // the 64 KiB pair budget). It must be rejected from its pre-copy
+    // UTF-16 length — before any `to_rust_string_lossy`-equivalent copy
+    // or peak transcode reservation — with VAEL_FETCH_INVALID_OPTION,
+    // must never reach the network, and must not poison the budget.
+    let server = TestServer::spawn(1, |_, _| ScriptedReply::ok(b"ok"));
+    let script = format!(
+        r#"
+const {{ fetchSync }} = Vael.getBuiltInModule("vael:fetch");
+const hugeKey = "x".repeat(70000);
+const hugeHeaders = {{}};
+hugeHeaders[hugeKey] = "v";
+let headerCode = null;
+try {{ fetchSync("{url}", {{ allowPrivateIps: true, headers: hugeHeaders }}); }}
+catch (e) {{ headerCode = e.code; }}
+if (headerCode !== "VAEL_FETCH_INVALID_OPTION") {{
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for oversized object header key, got ${{headerCode}}`);
+}}
+const hugeQuery = {{}};
+hugeQuery["q-" + hugeKey] = "v";
+let queryCode = null;
+try {{ fetchSync("{url}", {{ allowPrivateIps: true, query: hugeQuery }}); }}
+catch (e) {{ queryCode = e.code; }}
+if (queryCode !== "VAEL_FETCH_INVALID_OPTION") {{
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for oversized object query key, got ${{queryCode}}`);
+}}
+const res = fetchSync("{url}", {{ allowPrivateIps: true, headers: {{ "x-ok": "1" }} }});
+if (res.status !== 200) throw new Error(`valid fetch after rejections failed: ${{res.status}}`);
+"#,
+        url = server.url("/object-keys")
+    );
+    run_js(&script);
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "only the valid fetch may reach the server"
+    );
 }

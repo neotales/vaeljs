@@ -70,11 +70,48 @@ pub fn resolve_static_file(
 ) -> Result<StaticFile, HttpCoreError> {
     if let Some(index) = index_file {
         validate_index_file(index)?;
+        if index.starts_with('.') {
+            return Err(HttpCoreError::InvalidPath {
+                reason: "dotfile components are not served unless dotfiles is enabled",
+            });
+        }
     }
 
     let requires_dir = url_path != "/" && url_path.ends_with('/');
-    let rel_path = parse_safe_relative_path(url_path, true)?;
-    resolve_relative_path_buf(root_dir, &rel_path, requires_dir, index_file)
+    let rel_path = parse_safe_relative_path(url_path, true, false)?;
+    resolve_relative_path_buf(root_dir, &rel_path, requires_dir, index_file, false)
+}
+
+/// Like [`resolve_static_file`], but `allow_dotfiles` opts into serving
+/// components whose names start with `.`. The default remains rejection.
+///
+/// # Errors
+///
+/// Same contract as [`resolve_static_file`]. Dotfile components return
+/// [`HttpCoreError::InvalidPath`] unless `allow_dotfiles` is set.
+pub fn resolve_static_file_with_dotfiles(
+    root_dir: &Path,
+    url_path: &str,
+    index_file: Option<&str>,
+    allow_dotfiles: bool,
+) -> Result<StaticFile, HttpCoreError> {
+    if let Some(index) = index_file {
+        validate_index_file(index)?;
+        if !allow_dotfiles && index.starts_with('.') {
+            return Err(HttpCoreError::InvalidPath {
+                reason: "dotfile components are not served unless dotfiles is enabled",
+            });
+        }
+    }
+    let requires_dir = url_path != "/" && url_path.ends_with('/');
+    let rel_path = parse_safe_relative_path(url_path, true, allow_dotfiles)?;
+    resolve_relative_path_buf(
+        root_dir,
+        &rel_path,
+        requires_dir,
+        index_file,
+        allow_dotfiles,
+    )
 }
 
 /// Resolves an already percent-decoded `relative_path` (such as a
@@ -111,11 +148,71 @@ pub fn resolve_static_relative_path(
 ) -> Result<StaticFile, HttpCoreError> {
     if let Some(index) = index_file {
         validate_index_file(index)?;
+        if index.starts_with('.') {
+            return Err(HttpCoreError::InvalidPath {
+                reason: "dotfile components are not served unless dotfiles is enabled",
+            });
+        }
     }
 
     let requires_dir = !relative_path.is_empty() && relative_path.ends_with('/');
-    let rel_path = parse_safe_relative_path(relative_path, false)?;
-    resolve_relative_path_buf(root_dir, &rel_path, requires_dir, index_file)
+    let rel_path = parse_safe_relative_path(relative_path, false, false)?;
+    resolve_relative_path_buf(root_dir, &rel_path, requires_dir, index_file, false)
+}
+
+/// Like [`resolve_static_relative_path`] with an explicit dotfile policy.
+///
+/// # Errors
+///
+/// Same contract as [`resolve_static_relative_path`].
+pub fn resolve_static_relative_path_with_dotfiles(
+    root_dir: &Path,
+    relative_path: &str,
+    index_file: Option<&str>,
+    allow_dotfiles: bool,
+) -> Result<StaticFile, HttpCoreError> {
+    if let Some(index) = index_file {
+        validate_index_file(index)?;
+        if !allow_dotfiles && index.starts_with('.') {
+            return Err(HttpCoreError::InvalidPath {
+                reason: "dotfile components are not served unless dotfiles is enabled",
+            });
+        }
+    }
+    let requires_dir = !relative_path.is_empty() && relative_path.ends_with('/');
+    let rel_path = parse_safe_relative_path(relative_path, false, allow_dotfiles)?;
+    resolve_relative_path_buf(
+        root_dir,
+        &rel_path,
+        requires_dir,
+        index_file,
+        allow_dotfiles,
+    )
+}
+
+fn reject_dotfile_components(
+    canonical_root: &Path,
+    canonical_candidate: &Path,
+    allow_dotfiles: bool,
+) -> Result<(), HttpCoreError> {
+    if allow_dotfiles {
+        return Ok(());
+    }
+    let Ok(rel) = canonical_candidate.strip_prefix(canonical_root) else {
+        return Err(HttpCoreError::InvalidPath {
+            reason: "resolved path escapes static root directory",
+        });
+    };
+    for component in rel.components() {
+        if let Component::Normal(name) = component
+            && name.to_string_lossy().starts_with('.')
+        {
+            return Err(HttpCoreError::InvalidPath {
+                reason: "dotfile components are not served unless dotfiles is enabled",
+            });
+        }
+    }
+    Ok(())
 }
 
 fn resolve_relative_path_buf(
@@ -123,6 +220,7 @@ fn resolve_relative_path_buf(
     rel_path: &Path,
     requires_dir: bool,
     index_file: Option<&str>,
+    allow_dotfiles: bool,
 ) -> Result<StaticFile, HttpCoreError> {
     let canonical_root = fs::canonicalize(root_dir).map_err(map_io_error)?;
     if !canonical_root.is_dir() {
@@ -150,6 +248,9 @@ fn resolve_relative_path_buf(
             reason: "resolved path escapes static root directory",
         });
     }
+    // The dotfile policy applies to every component of the canonical
+    // target, so an in-root symlink aliasing a dotfile is still rejected.
+    reject_dotfile_components(&canonical_root, &canonical_candidate, allow_dotfiles)?;
 
     let meta = fs::metadata(&canonical_candidate).map_err(map_io_error)?;
     if meta.is_dir() {
@@ -165,6 +266,7 @@ fn resolve_relative_path_buf(
                 reason: "resolved index file escapes static root directory",
             });
         }
+        reject_dotfile_components(&canonical_root, &canonical_index, allow_dotfiles)?;
 
         let index_meta = fs::metadata(&canonical_index).map_err(map_io_error)?;
         if !index_meta.is_file() {
@@ -272,6 +374,7 @@ fn validate_index_file(index: &str) -> Result<(), HttpCoreError> {
 fn parse_safe_relative_path(
     raw_path: &str,
     decode_percent: bool,
+    allow_dotfiles: bool,
 ) -> Result<PathBuf, HttpCoreError> {
     if raw_path.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err(HttpCoreError::InvalidPath {
@@ -314,6 +417,11 @@ fn parse_safe_relative_path(
         }
         if decoded == "." {
             continue;
+        }
+        if !allow_dotfiles && decoded.starts_with('.') {
+            return Err(HttpCoreError::InvalidPath {
+                reason: "dotfile components are not served unless dotfiles is enabled",
+            });
         }
 
         let mut components = Path::new(&decoded).components();

@@ -250,7 +250,7 @@ pub(super) fn get_prototype<'js>(ctx: &Ctx<'js>, val: qjs::JSValue) -> Result<Va
     feature = "node-compat"
 ))]
 #[cfg_attr(
-    not(any(feature = "vael-crypto", feature = "vael-exec", feature = "vael-fetch")),
+    not(any(feature = "vael-crypto", feature = "vael-exec")),
     allow(dead_code)
 )]
 pub(super) fn own_data_property<'js>(
@@ -556,7 +556,7 @@ struct ResolvedUint8Buffer<'js> {
 
 /// Construct a pristine intrinsic view without consulting caller properties or
 /// species. The backing-store root remains live through the native constructor.
-#[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+#[cfg(any(feature = "vael-fs", feature = "virtual-fs", feature = "vael-fetch"))]
 pub(super) fn fs_uint8_alias<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
@@ -778,6 +778,70 @@ pub(super) fn parse_options<'js>(
     type_msg: &str,
     mut on_field: impl FnMut(&Ctx<'js>, &str, &Value<'js>) -> Result<()>,
 ) -> Result<()> {
+    parse_options_raw_keys(
+        ctx,
+        value,
+        type_msg,
+        |ctx, key_val, _key_utf16, field_val| {
+            let key = match JsString::from_value(key_val.clone()).and_then(|s| s.to_string()) {
+                Ok(key) => key,
+                Err(_) => {
+                    // Preserve a pending QuickJS exception (e.g. a throwing
+                    // getter/toString): propagate the exact error instead of
+                    // masking it behind a generic TypeError.
+                    if ctx.has_exception() {
+                        return Err(rquickjs::Error::Exception);
+                    }
+                    return Err(Exception::throw_type(ctx, type_msg));
+                }
+            };
+            on_field(ctx, &key, field_val)
+        },
+    )
+}
+
+/// Like [`parse_options`], but hands each property key to the callback as
+/// the still-in-QuickJS atom `Value` together with its pre-copy UTF-16
+/// length (`None` when the key is not a string), WITHOUT converting the
+/// key to a Rust `String` first. Budgeted callers (header/query record
+/// parsing) can therefore reject an oversized key and reserve the
+/// transcode peak BEFORE any copy allocates; the atom value is freed
+/// cleanly when the callback returns. The descriptor validation
+/// (plain object, no symbols/non-enumerable/accessors) is identical to
+/// [`parse_options`].
+#[cfg_attr(
+    not(any(
+        feature = "vael-archive",
+        feature = "vael-keepass",
+        feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
+        feature = "vael-exec",
+        feature = "vael-fetch",
+        feature = "vael-fs",
+        feature = "vael-html",
+        feature = "vael-ssh",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
+        feature = "virtual-fs",
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades",
+                feature = "vael-unix"
+            )
+        )
+    )),
+    allow(dead_code)
+)]
+pub(super) fn parse_options_raw_keys<'js>(
+    ctx: &Ctx<'js>,
+    value: Option<&Value<'js>>,
+    type_msg: &str,
+    mut on_field: impl FnMut(&Ctx<'js>, &Value<'js>, Option<usize>, &Value<'js>) -> Result<()>,
+) -> Result<()> {
     let Some(value) = value else {
         return Ok(());
     };
@@ -816,15 +880,24 @@ pub(super) fn parse_options<'js>(
     let rc = unsafe { qjs::JS_GetOwnPropertyNames(raw, &mut tab, &mut len, value.as_raw(), flags) };
     let _guard = PropertyEnumGuard { raw, tab, len };
     if rc < 0 {
+        // Preserve any pending QuickJS exception exactly; never clear it
+        // and mask it behind a generic TypeError.
         if ctx.has_exception() {
-            let _ = ctx.catch();
+            return Err(rquickjs::Error::Exception);
         }
         return Err(Exception::throw_type(ctx, type_msg));
     }
 
     for i in 0..len {
         let atom = unsafe { (*tab.add(i as usize)).atom };
-        let atom_val = unsafe { Value::from_raw(ctx.clone(), qjs::JS_AtomToValue(raw, atom)) };
+        let raw_atom = unsafe { qjs::JS_AtomToValue(raw, atom) };
+        // A failed atom conversion leaves a pending QuickJS exception:
+        // surface it immediately instead of letting the descriptor lookup
+        // or conversion mask it behind a later generic error.
+        if unsafe { qjs::JS_IsException(raw_atom) } || ctx.has_exception() {
+            return Err(rquickjs::Error::Exception);
+        }
+        let atom_val = unsafe { Value::from_raw(ctx.clone(), raw_atom) };
         if atom_val.is_symbol() {
             return Err(Exception::throw_type(
                 ctx,
@@ -836,7 +909,7 @@ pub(super) fn parse_options<'js>(
         let found = unsafe { qjs::JS_GetOwnProperty(raw, desc.as_mut_ptr(), value.as_raw(), atom) };
         if found <= 0 {
             if ctx.has_exception() {
-                let _ = ctx.catch();
+                return Err(rquickjs::Error::Exception);
             }
             return Err(Exception::throw_type(ctx, type_msg));
         }
@@ -858,10 +931,13 @@ pub(super) fn parse_options<'js>(
                 "options must not contain accessor properties",
             ));
         }
-        let key = JsString::from_value(atom_val)
-            .and_then(|s| s.to_string())
-            .map_err(|_| Exception::throw_type(ctx, type_msg))?;
-        on_field(ctx, &key, &field_val)?;
+        // Pre-copy UTF-16 length of the still-in-QuickJS key (no Rust
+        // copy yet): budgeted callers reject/reserve against this
+        // before converting. A length lookup exception surfaces as
+        // `None` here; the callback's own conversion path (or the
+        // `parse_options` wrapper) preserves pending exceptions.
+        let key_utf16_len = raw_js_string_utf16_len(ctx, atom_val.as_raw());
+        on_field(ctx, &atom_val, key_utf16_len, &field_val)?;
     }
     Ok(())
 }
