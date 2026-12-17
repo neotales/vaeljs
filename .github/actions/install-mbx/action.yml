@@ -1,0 +1,89 @@
+name: Install SHA-256-verified mbx
+description: >-
+  Download mbx 2.2.0 from the jdx/mr-boxington v2.2.0 release, verify its
+  hardcoded per-platform SHA-256, install it to RUNNER_TEMP/mbx-bin, and add
+  that directory to GITHUB_PATH. Callers then invoke
+  jdx/mr-boxington-action with `version` omitted and `github-token: ""` so
+  the action reuses the PATH mbx (setupMbx/mbxReleaseToInstall in
+  src/index.ts: omitted version + mbx on PATH returns the PATH binary and
+  never probes or executes a binary restored from the mbx target cache).
+
+runs:
+  using: composite
+  steps:
+    - name: Install verified mbx (Linux/macOS)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: | # zizmor: ignore[github-env] bin_dir is only ${RUNNER_TEMP}/mbx-bin (a fixed suffix under the runner temp dir); no untrusted input reaches GITHUB_PATH.
+        set -euo pipefail
+        : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+        bin_dir="${RUNNER_TEMP}/mbx-bin"
+        mkdir -p "${bin_dir}"
+        os=$(uname -s)
+        arch=$(uname -m)
+        case "${os}-${arch}" in
+          Linux-x86_64)
+            asset="mbx-x86_64-unknown-linux-musl.tar.gz"
+            expected_sha256="da6408db1e6f546a7193efc2f9400912d801790c9e9a36ec269bdc39a053e1cc"
+            ;;
+          Linux-aarch64|Linux-arm64)
+            asset="mbx-aarch64-unknown-linux-musl.tar.gz"
+            expected_sha256="e333266aef198510fd0547ad9237b6bd3895337c7d1208e0b5aa16817e057464"
+            ;;
+          Darwin-arm64)
+            asset="mbx-aarch64-apple-darwin.tar.gz"
+            expected_sha256="98e1015f18f6b90c27365f0721f6ded9af5def1dbe5cb07ee2c1f253002eef72"
+            ;;
+          *)
+            echo "ERROR: no pinned mbx 2.2.0 asset for ${os}-${arch}" >&2
+            exit 1
+            ;;
+        esac
+        archive="${RUNNER_TEMP}/${asset}"
+        url="https://github.com/jdx/mr-boxington/releases/download/v2.2.0/${asset}"
+        curl -fsSL --proto '=https' --tlsv1.2 "${url}" -o "${archive}"
+        if command -v sha256sum >/dev/null 2>&1; then
+          printf '%s  %s\n' "${expected_sha256}" "${archive}" | sha256sum -c -
+        else
+          printf '%s  %s\n' "${expected_sha256}" "${archive}" | shasum -a 256 -c -
+        fi
+        tar -xzf "${archive}" -C "${bin_dir}"
+        chmod +x "${bin_dir}/mbx"
+        version_output=$("${bin_dir}/mbx" --version)
+        case "${version_output}" in
+          *2.2.0*) ;;
+          *) echo "ERROR: unexpected mbx version: ${version_output}" >&2; exit 1 ;;
+        esac
+        printf '%s\n' "${bin_dir}" >> "${GITHUB_PATH}"
+        echo "Installed SHA-256-verified mbx 2.2.0 (${asset})"
+
+    - name: Install verified mbx (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { throw 'RUNNER_TEMP is required' }
+        $binDir = Join-Path $env:RUNNER_TEMP 'mbx-bin'
+        New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+        switch ($env:PROCESSOR_ARCHITECTURE) {
+          'AMD64' {
+            $asset = 'mbx-x86_64-pc-windows-msvc.zip'
+            $expectedSha256 = '246e5584a8d95ea21c62bb411f32ad2a7ce533c6b17c4b2f5903e38dd78ff58b'
+          }
+          'ARM64' {
+            $asset = 'mbx-aarch64-pc-windows-msvc.zip'
+            $expectedSha256 = '078e50714fd5c87663e375bbab2c26822eea0b77fefaa420d4f4c0ce481634e4'
+          }
+          default { throw "No pinned mbx 2.2.0 asset for architecture $env:PROCESSOR_ARCHITECTURE" }
+        }
+        $archive = Join-Path $env:RUNNER_TEMP $asset
+        $url = "https://github.com/jdx/mr-boxington/releases/download/v2.2.0/$asset"
+        curl.exe -fsSL --proto '=https' --tlsv1.2 $url -o $archive
+        if ($LASTEXITCODE -ne 0) { throw "curl failed with exit code $LASTEXITCODE" }
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+        if ($actual -ne $expectedSha256) { throw "SHA-256 mismatch for $asset" }
+        Expand-Archive -LiteralPath $archive -DestinationPath $binDir -Force
+        $versionOutput = (& (Join-Path $binDir 'mbx.exe') --version | Out-String).Trim()
+        if ($versionOutput -notmatch '2\.2\.0') { throw "Unexpected mbx version: $versionOutput" }
+        [System.IO.File]::AppendAllLines($env:GITHUB_PATH, [string[]]@($binDir))
+        Write-Host "Installed SHA-256-verified mbx 2.2.0 ($asset)"

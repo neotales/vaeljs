@@ -1,6 +1,29 @@
 # Continuous integration for vaeljs.
 #
 # All GitHub Actions are pinned to immutable 40-char commit SHAs (Node 24).
+#
+# Non-privileged jobs use `jdx/mr-boxington-action` (mbx 2.2.0) with
+# `MBX_LINKER: mold@3.0.0` on Linux and `system` on macOS/Windows/wasm32.
+# Each mbx job first runs the local `./.github/actions/install-mbx`
+# composite, which downloads mbx 2.2.0, verifies its hardcoded per-OS/arch
+# SHA-256, and puts it on PATH; the mbx action is then called with
+# `version` omitted and `github-token: ""`, so it reuses that PATH binary
+# and never executes a binary restored from the mbx target cache. The
+# action only puts `mbx` on PATH (no Cargo shim), so compile commands
+# in mbx jobs invoke `mbx <cargo-command>` directly. On Windows legs the
+# action also stages a copy of that verified binary in the restored tool
+# directory (${RUNNER_TEMP}/mbx-target-tool) and its post step executes
+# that staged absolute path, so a following Windows-only step re-prepends
+# the fresh install-mbx directory to PATH and deletes any *.dll files in
+# the restored tool directory — Windows searches the executable's own
+# directory first, and a cached VCRUNTIME140.dll must never shadow the
+# system DLL for either job steps or the post step. mbx and `gn_out`
+# cache saves happen only on pushes to `dev`; PRs restore read-only.
+# `size-gate` and `engine-isolation` intentionally stay mbx-free (the
+# `size-gate` registry cache is likewise restore-only outside `dev`
+# pushes). Never enable mbx on OIDC/release/publish/security jobs, nor
+# any cache on release/publish jobs (security.yml keeps only its
+# pre-existing CodeQL Cargo cache; see README.md).
 
 name: CI
 
@@ -40,6 +63,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # mbx jobs: mbx forces CARGO_INCREMENTAL=0 itself in CI and its eager
+  # incremental state (MBX_EAGER_INCREMENTAL=1, set by the action) works
+  # with 0; non-mbx jobs keep Cargo incremental off. Do not unset per-job.
   CARGO_INCREMENTAL: "0"
   # Must stay aligned with `workspace.package.rust-version` in Cargo.toml and
   # `eng/size/toolchain`.
@@ -51,7 +77,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,16 +100,17 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rustfmt,clippy
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Install lld linker
-        run: |
-          set -euo pipefail
-          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: fmt-and-lint
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          github-token: ""
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: fmt-and-lint
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
 
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
@@ -92,8 +119,9 @@ jobs:
           ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
           echo "version=${ver}" >> "${GITHUB_OUTPUT}"
 
-      - name: Cache librusty_v8 static archive
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore librusty_v8 static archive
+        id: v8-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug/build/gn_out
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
@@ -118,63 +146,63 @@ jobs:
           python3 eng/build-npm-types.py --self-test
 
       - name: Clippy default workspace (V8 + shared crates)
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: mbx clippy --locked --all-targets -- -D warnings
 
       - name: Clippy vaeljs-core standalone
-        run: cargo clippy --locked -p vaeljs-core --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-core --all-targets -- -D warnings
 
       - name: Clippy vaeljs (--no-default-features)
-        run: cargo clippy --locked -p vaeljs-core -p vaeljs --no-default-features --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-core -p vaeljs --no-default-features --all-targets -- -D warnings
 
       - name: Clippy vaeljs-builtins (all features)
-        run: cargo clippy --locked -p vaeljs-builtins --all-features --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-builtins --all-features --all-targets -- -D warnings
 
       - name: Clippy vaeljs-module-policy (all features)
-        run: cargo clippy --locked -p vaeljs-module-policy --all-features --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-module-policy --all-features --all-targets -- -D warnings
 
       - name: Clippy vaeljs-std (all features)
-        run: cargo clippy --locked -p vaeljs-std --all-features --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-std --all-features --all-targets -- -D warnings
 
       - name: Clippy vaeljs-std (repl only)
-        run: cargo clippy --locked -p vaeljs-std --no-default-features --features repl --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-std --no-default-features --features repl --all-targets -- -D warnings
 
       - name: Clippy vaeljs-lite-core (repl only)
-        run: cargo clippy --locked -p vaeljs-lite-core --no-default-features --features repl --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-lite-core --no-default-features --features repl --all-targets -- -D warnings
 
       - name: Clippy vaeljs-sqlite (default features)
-        run: cargo clippy --locked -p vaeljs-sqlite --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-sqlite --all-targets -- -D warnings
 
       - name: Clippy vaeljs-ffi (default features)
-        run: cargo clippy --locked -p vaeljs-ffi --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-ffi --all-targets -- -D warnings
 
       - name: Clippy vaeljs-remote (no default features)
-        run: cargo clippy --locked -p vaeljs-remote --no-default-features --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-remote --no-default-features --all-targets -- -D warnings
 
       - name: Clippy vaeljs-npm (all features)
-        run: cargo clippy --locked -p vaeljs-npm --all-features --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-npm --all-features --all-targets -- -D warnings
 
       - name: Clippy vaeljs-napi (native-addons, V8 only)
-        run: cargo clippy --locked -p vaeljs-napi -p vaeljs-core -p vaeljs --features native-addons --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-napi -p vaeljs-core -p vaeljs --features native-addons --all-targets -- -D warnings
 
       - name: Clippy vaeljs-lite (default features)
-        run: cargo clippy --locked -p vaeljs-lite-core -p vaeljs-lite --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-lite-core -p vaeljs-lite --all-targets -- -D warnings
 
       - name: Clippy vaeljs-lite (CLI --no-default-features)
-        run: cargo clippy --locked -p vaeljs-lite-core -p vaeljs-lite --no-default-features --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-lite-core -p vaeljs-lite --no-default-features --all-targets -- -D warnings
 
       - name: Clippy vaeljs-lite-core (--no-default-features)
-        run: cargo clippy --locked -p vaeljs-lite-core --no-default-features --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-lite-core --no-default-features --all-targets -- -D warnings
 
       - name: Clippy vaeljs-lite-core (tokio-reactor, vael-db)
-        run: cargo clippy --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --all-targets -- -D warnings
 
       - name: Clippy vaeljs-lsp
-        run: cargo clippy --locked -p vaeljs-lsp --all-targets -- -D warnings
+        run: mbx clippy --locked -p vaeljs-lsp --all-targets -- -D warnings
 
       - name: Verify rustdoc builds cleanly (-D warnings)
         run: |
           set -euo pipefail
-          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
+          RUSTDOCFLAGS="-D warnings" mbx doc --locked --no-deps \
             -p vaeljs-node-core \
             -p vaeljs-dbapi \
             -p vaeljs-sqlite \
@@ -188,13 +216,13 @@ jobs:
             -p vaeljs-lite-core \
             -p vaeljs-napi \
             -p vaeljs-lite
-          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
+          RUSTDOCFLAGS="-D warnings" mbx doc --locked --no-deps \
             -p vaeljs-std --all-features
-          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
+          RUSTDOCFLAGS="-D warnings" mbx doc --locked --no-deps \
             -p vaeljs-remote --no-default-features
-          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
+          RUSTDOCFLAGS="-D warnings" mbx doc --locked --no-deps \
             -p vaeljs-module-policy --all-features
-          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
+          RUSTDOCFLAGS="-D warnings" mbx doc --locked --no-deps \
             -p vaeljs-messaging-core --all-features
 
       - name: Lint release and size-tracking shell scripts
@@ -203,12 +231,19 @@ jobs:
           shellcheck -x -P eng/size eng/size/*.sh
           shellcheck eng/publish-crates.sh eng/prune-stale-v8-cache.sh
 
+      - name: Save librusty_v8 static archive (dev pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.v8-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
+
   test-v8:
     name: Test V8 Runtime
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -221,21 +256,22 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Install lld linker
-        run: |
-          set -euo pipefail
-          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
-
       - name: Install pinned cargo-nextest
         uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest@0.9.152
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: test-v8
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          github-token: ""
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: test-v8
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
 
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
@@ -244,8 +280,9 @@ jobs:
           ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
           echo "version=${ver}" >> "${GITHUB_OUTPUT}"
 
-      - name: Cache librusty_v8 static archive
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore librusty_v8 static archive
+        id: v8-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug/build/gn_out
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
@@ -256,45 +293,45 @@ jobs:
       - name: Test vaeljs-core and vaeljs (default features + doctests)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-core -p vaeljs
-          cargo test --locked --doc -p vaeljs-core -p vaeljs
+          mbx nextest run --locked -p vaeljs-core -p vaeljs
+          mbx test --locked --doc -p vaeljs-core -p vaeljs
 
       - name: Test vaeljs-core and vaeljs (opt-in vael-otel)
-        run: cargo nextest run --locked -p vaeljs-core -p vaeljs --features vael-otel -E 'test(/^(otel|dts_drift|feature_flags|vael)::/) | test(/(^|repl::)(reports_an_unknown_vael_module_and_lists_the_implemented_ones|imports_a_built_in_module_by_canonical_specifier|refuses_a_bare_built_in_name_and_exits_1|reports_bad_built_in_module_names_and_exits_1|reports_an_unknown_built_in_export_and_exits_1|help_lists_uuid_and_points_at_the_readme_for_every_specifier|help_lists_eight_commands_and_modules_lists_sorted_specifiers)$/)'
+        run: mbx nextest run --locked -p vaeljs-core -p vaeljs --features vael-otel -E 'test(/^(otel|dts_drift|feature_flags|vael)::/) | test(/(^|repl::)(reports_an_unknown_vael_module_and_lists_the_implemented_ones|imports_a_built_in_module_by_canonical_specifier|refuses_a_bare_built_in_name_and_exits_1|reports_bad_built_in_module_names_and_exits_1|reports_an_unknown_built_in_export_and_exits_1|help_lists_uuid_and_points_at_the_readme_for_every_specifier|help_lists_eight_commands_and_modules_lists_sorted_specifiers)$/)'
 
       - name: Test vaeljs-core and vaeljs (--no-default-features)
-        run: cargo nextest run --locked -p vaeljs-core -p vaeljs --no-default-features
+        run: mbx nextest run --locked -p vaeljs-core -p vaeljs --no-default-features
 
       - name: Test vaeljs-core REPL feature
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-core --features repl --lib
-          cargo check --locked -p vaeljs-core --no-default-features --features repl
+          mbx nextest run --locked -p vaeljs-core --features repl --lib
+          mbx check --locked -p vaeljs-core --no-default-features --features repl
 
       - name: Execute real Node-API shared objects on Linux
         run: |
           set -euo pipefail
-          cargo test --locked -p vaeljs-napi
-          cargo test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
+          mbx test --locked -p vaeljs-napi
+          mbx test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
 
       - name: Test vaeljs-core db integration (vael-db-all) and check vaeljs CLI
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-core --features vael-db-all --test db --test db_query_builder --test db_migrate
-          cargo check --locked -p vaeljs --features vael-db-all
+          mbx nextest run --locked -p vaeljs-core --features vael-db-all --test db --test db_query_builder --test db_migrate
+          mbx check --locked -p vaeljs --features vael-db-all
 
       - name: Test vaeljs-core messaging integration (vael-messaging) and check vaeljs CLI
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-core --features vael-messaging --test messaging
-          cargo nextest run --locked -p vaeljs-core --features vael-messaging --test core_suite -E 'test(/^(dts_drift|feature_flags)::/)'
-          cargo check --locked -p vaeljs --features vael-messaging
+          mbx nextest run --locked -p vaeljs-core --features vael-messaging --test messaging
+          mbx nextest run --locked -p vaeljs-core --features vael-messaging --test core_suite -E 'test(/^(dts_drift|feature_flags)::/)'
+          mbx check --locked -p vaeljs --features vael-messaging
 
       - name: Verify vaeljs-core solo-feature compilation and clippy
         run: |
           set -euo pipefail
           for feat in node-compat vael-redis vael-nats vael-amqp vael-error vael-results vael-concurrency vael-resilience vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html vael-otel; do
-            cargo clippy --locked -p vaeljs-core --no-default-features --features "${feat}" --all-targets -- -D warnings
+            mbx clippy --locked -p vaeljs-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
       - name: Build vjs binary and run JS/TS, Node.js conformance, and webapp suites
@@ -306,7 +343,7 @@ jobs:
             echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
             exit 1
           fi
-          cargo build --locked -p vaeljs --bin vjs
+          mbx build --locked -p vaeljs --bin vjs
           ./target/debug/vjs test "${shared_tests[@]}"
           VJS_BIN=./target/debug/vjs ./target/debug/vjs tests/node_compat/run.mjs
           ./target/debug/vjs test examples/webapp/app.test.ts
@@ -314,15 +351,22 @@ jobs:
       - name: Test and clippy standalone embed-v8 example
         run: |
           set -euo pipefail
-          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo clippy --manifest-path examples/embed-v8/Cargo.toml --locked --all-targets -- -D warnings
-          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo test --locked --manifest-path examples/embed-v8/Cargo.toml
+          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" mbx clippy --manifest-path examples/embed-v8/Cargo.toml --locked --all-targets -- -D warnings
+          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" mbx test --locked --manifest-path examples/embed-v8/Cargo.toml
+
+      - name: Save librusty_v8 static archive (dev pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.v8-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
 
   test-shared-crates:
     name: Test Shared Crates
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -335,103 +379,104 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Install lld linker
-        run: |
-          set -euo pipefail
-          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
-
       - name: Install pinned cargo-nextest
         uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest@0.9.152
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: test-shared-crates
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          github-token: ""
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: test-shared-crates
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
 
       - name: Test vaeljs-builtins (all features, no default features, and doctests)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-builtins --all-features
-          cargo nextest run --locked -p vaeljs-builtins --no-default-features
-          cargo nextest run --locked -p vaeljs-builtins --features repl
-          cargo test --locked --doc -p vaeljs-builtins --all-features
+          mbx nextest run --locked -p vaeljs-builtins --all-features
+          mbx nextest run --locked -p vaeljs-builtins --no-default-features
+          mbx nextest run --locked -p vaeljs-builtins --features repl
+          mbx test --locked --doc -p vaeljs-builtins --all-features
 
       - name: Test vaeljs-std (all features, no default, doctests, fuzz harnesses, and solo-feature clippy)
         run: |
           set -euo pipefail
-          cargo test --locked -p vaeljs-std --all-features
-          cargo test --locked -p vaeljs-std --no-default-features
-          cargo test --locked -p vaeljs-std --no-default-features --features otel
-          cargo test --locked -p vaeljs-std --features repl
-          cargo test --locked -p vaeljs-std --features otel,s3,repl --test fetch --test s3 --test otel --test repl_editor --test repl_history
+          mbx test --locked -p vaeljs-std --all-features
+          mbx test --locked -p vaeljs-std --no-default-features
+          mbx test --locked -p vaeljs-std --no-default-features --features otel
+          mbx test --locked -p vaeljs-std --features repl
+          mbx test --locked -p vaeljs-std --features otel,s3,repl --test fetch --test s3 --test otel --test repl_editor --test repl_history
           for feat in archive crypto exec fetch fs http os ssh template env dotenv win32-pe win32 darwin-plist darwin unix linux freebsd platform-facades html repl otel; do
-            cargo clippy --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets -- -D warnings
+            mbx clippy --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
       - name: Test vaeljs-remote (no default features, fuzz harness, and doctests)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-remote --no-default-features
-          cargo test --locked --doc -p vaeljs-remote --no-default-features
+          mbx nextest run --locked -p vaeljs-remote --no-default-features
+          mbx test --locked --doc -p vaeljs-remote --no-default-features
 
       - name: Test vaeljs-npm (all features, fuzz harnesses, and doctests)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-npm --all-features
-          cargo test --locked --doc -p vaeljs-npm --all-features
+          mbx nextest run --locked -p vaeljs-npm --all-features
+          mbx test --locked --doc -p vaeljs-npm --all-features
 
       - name: Test vaeljs-module-policy (no default features, all features, and doctests)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-module-policy --no-default-features
-          cargo nextest run --locked -p vaeljs-module-policy --features repl
-          cargo nextest run --locked -p vaeljs-module-policy --all-features
-          cargo test --locked --doc -p vaeljs-module-policy --all-features
+          mbx nextest run --locked -p vaeljs-module-policy --no-default-features
+          mbx nextest run --locked -p vaeljs-module-policy --features repl
+          mbx nextest run --locked -p vaeljs-module-policy --all-features
+          mbx test --locked --doc -p vaeljs-module-policy --all-features
 
       - name: Test engine-neutral core crates (dts, manifest + fuzz_jsonc, node-core, lsp)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-dts -p vaeljs-manifest -p vaeljs-lsp
-          cargo test --locked --doc -p vaeljs-dts -p vaeljs-manifest -p vaeljs-lsp
-          cargo test --locked -p vaeljs-node-core
+          mbx nextest run --locked -p vaeljs-dts -p vaeljs-manifest -p vaeljs-lsp
+          mbx test --locked --doc -p vaeljs-dts -p vaeljs-manifest -p vaeljs-lsp
+          mbx test --locked -p vaeljs-node-core
 
       - name: Test vaeljs-sqlite (default features and doctests)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-sqlite
-          cargo test --locked --doc -p vaeljs-sqlite
+          mbx nextest run --locked -p vaeljs-sqlite
+          mbx test --locked --doc -p vaeljs-sqlite
 
       - name: Test vaeljs-dbapi (all features, no default, fuzz_sql_rewriter, solo-feature check, and clippy)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-dbapi --all-features
-          cargo nextest run --locked -p vaeljs-dbapi --no-default-features
-          cargo test --locked --doc -p vaeljs-dbapi --all-features
+          mbx nextest run --locked -p vaeljs-dbapi --all-features
+          mbx nextest run --locked -p vaeljs-dbapi --no-default-features
+          mbx test --locked --doc -p vaeljs-dbapi --all-features
           for feat in postgres mysql mariadb mssql; do
-            cargo check --locked -p vaeljs-dbapi --no-default-features --features "${feat}" --all-targets
+            mbx check --locked -p vaeljs-dbapi --no-default-features --features "${feat}" --all-targets
           done
-          cargo clippy --locked -p vaeljs-dbapi --all-features --all-targets -- -D warnings
+          mbx clippy --locked -p vaeljs-dbapi --all-features --all-targets -- -D warnings
 
       - name: Test vaeljs-messaging-core (all features, no default, solo-feature check, and clippy)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-messaging-core --all-features
-          cargo test --locked -p vaeljs-messaging-core --no-default-features
-          cargo test --locked --doc -p vaeljs-messaging-core --all-features
+          mbx nextest run --locked -p vaeljs-messaging-core --all-features
+          mbx test --locked -p vaeljs-messaging-core --no-default-features
+          mbx test --locked --doc -p vaeljs-messaging-core --all-features
           for feat in redis nats amqp; do
-            cargo check --locked -p vaeljs-messaging-core --no-default-features --features "${feat}" --all-targets
+            mbx check --locked -p vaeljs-messaging-core --no-default-features --features "${feat}" --all-targets
           done
-          cargo clippy --locked -p vaeljs-messaging-core --all-features --all-targets -- -D warnings
+          mbx clippy --locked -p vaeljs-messaging-core --all-features --all-targets -- -D warnings
 
   test-lite:
     name: Test Lite Core and CLI
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -444,64 +489,65 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Install lld linker
-        run: |
-          set -euo pipefail
-          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
-
       - name: Install pinned cargo-nextest
         uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest@0.9.152
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: test-lite
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          github-token: ""
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: test-lite
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
 
       - name: Test vaeljs-lite-core and vaeljs-lite (default features + doctests)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-lite-core -p vaeljs-lite
-          cargo test --locked --doc -p vaeljs-lite-core -p vaeljs-lite
+          mbx nextest run --locked -p vaeljs-lite-core -p vaeljs-lite
+          mbx test --locked --doc -p vaeljs-lite-core -p vaeljs-lite
 
       - name: Test vaeljs-lite-core and vaeljs-lite (opt-in vael-otel)
-        run: cargo nextest run --locked -p vaeljs-lite-core -p vaeljs-lite --features vael-otel
+        run: mbx nextest run --locked -p vaeljs-lite-core -p vaeljs-lite --features vael-otel
 
       - name: Test vaeljs-lite CLI (--no-default-features)
-        run: cargo nextest run --locked -p vaeljs-lite --no-default-features
+        run: mbx nextest run --locked -p vaeljs-lite --no-default-features
 
       - name: Test vaeljs-lite-core (--no-default-features)
-        run: cargo nextest run --locked -p vaeljs-lite-core --no-default-features
+        run: mbx nextest run --locked -p vaeljs-lite-core --no-default-features
 
       - name: Test vaeljs-lite-core (--no-default-features --features node-compat)
-        run: cargo nextest run --locked -p vaeljs-lite-core --no-default-features --features node-compat
+        run: mbx nextest run --locked -p vaeljs-lite-core --no-default-features --features node-compat
 
       - name: Test vaeljs-lite-core (manifest feature)
-        run: cargo nextest run --locked -p vaeljs-lite-core --features manifest --test manifest --test embedder_host --test remote_npm
+        run: mbx nextest run --locked -p vaeljs-lite-core --features manifest --test manifest --test embedder_host --test remote_npm
 
       - name: Test vaeljs-lite-core (repl feature)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-lite-core --features repl --lib
-          cargo check --locked -p vaeljs-lite-core --no-default-features --features repl
+          mbx nextest run --locked -p vaeljs-lite-core --features repl --lib
+          mbx check --locked -p vaeljs-lite-core --no-default-features --features repl
 
       - name: Verify vaeljs-lite-core solo-feature clippy
         run: |
           set -euo pipefail
           for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html vael-win32-pe vael-darwin-plist vael-otel repl; do
-            cargo clippy --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets -- -D warnings
+            mbx clippy --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
       - name: Test vaeljs-lite-core without vael-archive
         run: |
-          cargo nextest run --locked -p vaeljs-lite-core --no-default-features \
+          mbx nextest run --locked -p vaeljs-lite-core --no-default-features \
             --features "timers,vael-ansi,vael-assert,vael-chars,vael-concurrency,vael-console,vael-crypto,vael-error,vael-exec,vael-fetch,vael-fmt,vael-fs,vael-os,vael-path,vael-resilience,vael-results,vael-slices,vael-ssh,vael-strings,vael-template,vael-test,vael-uuid,node-compat,typescript,remote,npm" \
             --test feature_flags --test runtime
 
       - name: Test vaeljs-lite-core virtual-fs feature
-        run: cargo nextest run --locked -p vaeljs-lite-core --features virtual-fs --test virtual_fs
+        run: mbx nextest run --locked -p vaeljs-lite-core --features virtual-fs --test virtual_fs
 
       - name: Build vjs-lite binary and run shared JS/TS and Node.js conformance suites
         run: |
@@ -512,7 +558,7 @@ jobs:
             echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
             exit 1
           fi
-          cargo build --locked -p vaeljs-lite --bin vjs-lite
+          mbx build --locked -p vaeljs-lite --bin vjs-lite
           ./target/debug/vjs-lite test "${shared_tests[@]}"
           VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs
 
@@ -521,7 +567,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -534,44 +580,47 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Install lld linker
-        run: |
-          set -euo pipefail
-          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
-
       - name: Install pinned cargo-nextest
         uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest@0.9.152
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: test-lite-tokio-db
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          github-token: ""
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: test-lite-tokio-db
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
 
       - name: Test vaeljs-lite-core (tokio-reactor)
-        run: cargo nextest run --locked -p vaeljs-lite-core --features tokio-reactor --test embedder_host --test async_std_parity
+        run: mbx nextest run --locked -p vaeljs-lite-core --features tokio-reactor --test embedder_host --test async_std_parity
 
       - name: Test vaeljs-lite-core (tokio-reactor, vael-db)
-        run: cargo nextest run --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --test db --test embedder_host --test async_std_parity --test node_compat_tier1 --test dts_drift --test feature_flags --test runtime --test timers_and_modules --test ssh
+        run: mbx nextest run --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --test db --test embedder_host --test async_std_parity --test node_compat_tier1 --test dts_drift --test feature_flags --test runtime --test timers_and_modules --test ssh
 
       - name: Check vaeljs-lite-core and vaeljs-lite (vael-db-all)
         run: |
           set -euo pipefail
-          cargo check --locked -p vaeljs-lite-core --features vael-db-all --all-targets
-          cargo check --locked -p vaeljs-lite --features vael-db-all --all-targets
+          mbx check --locked -p vaeljs-lite-core --features vael-db-all --all-targets
+          mbx check --locked -p vaeljs-lite --features vael-db-all --all-targets
 
       - name: Test and clippy standalone embed-lite-tokio example
         run: |
           set -euo pipefail
-          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo clippy --manifest-path examples/embed-lite-tokio/Cargo.toml --locked --all-targets -- -D warnings
-          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo test --locked --manifest-path examples/embed-lite-tokio/Cargo.toml
+          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" mbx clippy --manifest-path examples/embed-lite-tokio/Cargo.toml --locked --all-targets -- -D warnings
+          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" mbx test --locked --manifest-path examples/embed-lite-tokio/Cargo.toml
 
   test-playground-wasm:
     name: Test Wasm Playground
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      MBX_LINKER: "system"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -585,18 +634,25 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
           rustup target add wasm32-unknown-unknown
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          workspaces: "vaeljs-playground-wasm"
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          github-token: ""
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: test-playground-wasm
+          working-directory: vaeljs-playground-wasm
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
 
       - name: Test and wasm32 clippy vaeljs-playground-wasm
         run: |
           set -euo pipefail
-          cargo test --locked --manifest-path vaeljs-playground-wasm/Cargo.toml
-          cargo clippy --locked --manifest-path vaeljs-playground-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-          cargo clippy --locked -p vaeljs-lite-core --target wasm32-unknown-unknown --no-default-features --features "vael-error,vael-results,vael-concurrency,vael-resilience,timers" -- -D warnings
+          mbx test --locked --manifest-path vaeljs-playground-wasm/Cargo.toml
+          mbx clippy --locked --manifest-path vaeljs-playground-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          mbx clippy --locked -p vaeljs-lite-core --target wasm32-unknown-unknown --no-default-features --features "vael-error,vael-results,vael-concurrency,vael-resilience,timers" -- -D warnings
 
   engine-isolation:
     name: Engine Graph Isolation
@@ -942,8 +998,9 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Cache Cargo registry and git checkouts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Cargo registry and git checkouts
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/cache
@@ -956,10 +1013,21 @@ jobs:
       - name: Run size-tracker test and ledger validation
         run: bash eng/size/check.sh
 
+      - name: Save Cargo registry and git checkouts (dev pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: size-gate-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
   test-cross-os-v8:
     name: Cross-OS V8 Tests (${{ matrix.slug }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
+    env:
+      MBX_LINKER: "system"
     defaults:
       run:
         shell: bash
@@ -988,11 +1056,42 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: cross-os-v8
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          github-token: ""
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: cross-os-v8
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
+
+      - name: Keep verified mbx.exe outside restored cache dir (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: | # zizmor: ignore[github-env] entry is only the fixed ${RUNNER_TEMP}/mbx-bin suffix under the runner temp dir; no untrusted input reaches GITHUB_PATH.
+          set -euo pipefail
+          # The mbx action stages a copy of mbx.exe in the restored tool
+          # directory (${RUNNER_TEMP}/mbx-target-tool; targetToolDirectory
+          # in src/lib.ts), prepends it to PATH, and its post step later
+          # executes that staged absolute path (saved MBX_STATE in
+          # src/index.ts postCache), not PATH. On Windows the loader
+          # searches the executable's own directory first, so a cached
+          # VCRUNTIME140.dll restored beside the staged exe could load
+          # instead of the system DLL. Re-prepend the fresh, uncached
+          # install-mbx directory so job steps resolve mbx.exe outside
+          # restored cache storage, and delete any top-level DLLs from
+          # the restored tool directory so the staged copy the post step
+          # runs finds only system DLLs. The staged exe is overwritten
+          # from the verified PATH binary every run and mbx.exe needs
+          # only system DLLs, so no legitimate DLL lives at that level.
+          printf '%s\n' "${RUNNER_TEMP}/mbx-bin" >> "${GITHUB_PATH}"
+          tool_dir="${RUNNER_TEMP}/mbx-target-tool"
+          if [ -d "${tool_dir}" ]; then
+            find "${tool_dir}" -maxdepth 1 \( -type f -o -type l \) -iname '*.dll' -print -delete
+          fi
 
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
@@ -1001,8 +1100,9 @@ jobs:
           ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
           echo "version=${ver}" >> "${GITHUB_OUTPUT}"
 
-      - name: Cache librusty_v8 static archive
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore librusty_v8 static archive
+        id: v8-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug/build/gn_out
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
@@ -1011,7 +1111,7 @@ jobs:
         run: bash eng/prune-stale-v8-cache.sh
 
       - name: Test V8 vaeljs-core and vaeljs
-        run: cargo nextest run --locked --retries 1 -p vaeljs-core -p vaeljs
+        run: mbx nextest run --locked --retries 1 -p vaeljs-core -p vaeljs
 
       - name: Load MSVC developer environment (Windows)
         if: runner.os == 'Windows'
@@ -1201,8 +1301,8 @@ jobs:
       - name: Execute real Node-API shared objects (native-addons)
         run: |
           set -euo pipefail
-          cargo test --locked -p vaeljs-napi
-          cargo test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
+          mbx test --locked -p vaeljs-napi
+          mbx test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
 
       - name: Build vjs binary and run shared JS/TS and WPT URL tests
         run: |
@@ -1213,13 +1313,22 @@ jobs:
             echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
             exit 1
           fi
-          cargo build --locked -p vaeljs --bin vjs
+          mbx build --locked -p vaeljs --bin vjs
           ./target/debug/vjs test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js
+
+      - name: Save librusty_v8 static archive (dev pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.v8-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
 
   test-cross-os-lite:
     name: Cross-OS Lite and Shared Tests (${{ matrix.slug }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
+    env:
+      MBX_LINKER: "system"
     defaults:
       run:
         shell: bash
@@ -1248,43 +1357,74 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: cross-os-lite
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          github-token: ""
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: cross-os-lite
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
+
+      - name: Keep verified mbx.exe outside restored cache dir (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: | # zizmor: ignore[github-env] entry is only the fixed ${RUNNER_TEMP}/mbx-bin suffix under the runner temp dir; no untrusted input reaches GITHUB_PATH.
+          set -euo pipefail
+          # The mbx action stages a copy of mbx.exe in the restored tool
+          # directory (${RUNNER_TEMP}/mbx-target-tool; targetToolDirectory
+          # in src/lib.ts), prepends it to PATH, and its post step later
+          # executes that staged absolute path (saved MBX_STATE in
+          # src/index.ts postCache), not PATH. On Windows the loader
+          # searches the executable's own directory first, so a cached
+          # VCRUNTIME140.dll restored beside the staged exe could load
+          # instead of the system DLL. Re-prepend the fresh, uncached
+          # install-mbx directory so job steps resolve mbx.exe outside
+          # restored cache storage, and delete any top-level DLLs from
+          # the restored tool directory so the staged copy the post step
+          # runs finds only system DLLs. The staged exe is overwritten
+          # from the verified PATH binary every run and mbx.exe needs
+          # only system DLLs, so no legitimate DLL lives at that level.
+          printf '%s\n' "${RUNNER_TEMP}/mbx-bin" >> "${GITHUB_PATH}"
+          tool_dir="${RUNNER_TEMP}/mbx-target-tool"
+          if [ -d "${tool_dir}" ]; then
+            find "${tool_dir}" -maxdepth 1 \( -type f -o -type l \) -iname '*.dll' -print -delete
+          fi
 
       - name: Test feature-gated shared crates (--all-features)
         run: |
           set -euo pipefail
-          cargo nextest run --locked --retries 1 \
+          mbx nextest run --locked --retries 1 \
             -p vaeljs-builtins \
             -p vaeljs-module-policy \
             -p vaeljs-npm \
             -p vaeljs-messaging-core \
             --all-features
-          cargo test --locked -p vaeljs-std --all-features
+          mbx test --locked -p vaeljs-std --all-features
 
       - name: Test shared and engine-neutral core crates
         run: |
           set -euo pipefail
-          cargo nextest run --locked --retries 1 \
+          mbx nextest run --locked --retries 1 \
             -p vaeljs-dbapi \
             -p vaeljs-sqlite \
             -p vaeljs-manifest \
             -p vaeljs-remote \
             -p vaeljs-dts \
             -p vaeljs-lsp
-          cargo test --locked -p vaeljs-node-core
+          mbx test --locked -p vaeljs-node-core
 
       - name: Test vaeljs-lite-core and vaeljs-lite
         run: |
           set -euo pipefail
-          cargo nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite
-          cargo test --locked -p vaeljs-ffi
+          mbx nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite
+          mbx test --locked -p vaeljs-ffi
 
       - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
-        run: cargo test --locked -p vaeljs-lite --test napi_cli
+        run: mbx test --locked -p vaeljs-lite --test napi_cli
 
       - name: Build vjs-lite binary and run shared JS/TS and WPT URL tests
         run: |
@@ -1295,5 +1435,5 @@ jobs:
             echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
             exit 1
           fi
-          cargo build --locked -p vaeljs-lite --bin vjs-lite
+          mbx build --locked -p vaeljs-lite --bin vjs-lite
           ./target/debug/vjs-lite test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js

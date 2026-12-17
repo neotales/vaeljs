@@ -38,6 +38,10 @@ on:
         description: Run shared JavaScript tests
         type: boolean
         default: false
+      skip_cache:
+        description: Bypass/bust stale or corrupt cache during triage
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,6 +52,8 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: "1.100.0"
+  # mbx forces CARGO_INCREMENTAL=0 in CI; its eager incremental
+  # state works with 0 (see ci.yml). Keep 0 for non-mbx fallback runs.
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
 
@@ -58,6 +64,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      MBX_LINKER: "system"
     defaults:
       run:
         shell: bash
@@ -75,10 +83,44 @@ jobs:
         uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest@0.9.152
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: ${{ inputs.suite == 'v8' && 'cross-os-v8' || 'cross-os-lite' }}
+          github-token: ""
+          backend: ${{ inputs.skip_cache && 'local' || 'github' }}
+          compiler-warm: ${{ inputs.skip_cache && 'false' || 'true' }}
+          empty-volume-fallback: "false"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: targeted-${{ inputs.suite }}
+          cache-generation: v1
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
+      - name: Keep verified mbx.exe outside restored cache dir (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: | # zizmor: ignore[github-env] entry is only the fixed ${RUNNER_TEMP}/mbx-bin suffix under the runner temp dir; no untrusted input reaches GITHUB_PATH.
+          set -euo pipefail
+          # The mbx action stages a copy of mbx.exe in the restored tool
+          # directory (${RUNNER_TEMP}/mbx-target-tool; targetToolDirectory
+          # in src/lib.ts), prepends it to PATH, and its post step later
+          # executes that staged absolute path (saved MBX_STATE in
+          # src/index.ts postCache), not PATH. On Windows the loader
+          # searches the executable's own directory first, so a cached
+          # VCRUNTIME140.dll restored beside the staged exe could load
+          # instead of the system DLL. Re-prepend the fresh, uncached
+          # install-mbx directory so job steps resolve mbx.exe outside
+          # restored cache storage, and delete any top-level DLLs from
+          # the restored tool directory so the staged copy the post step
+          # runs finds only system DLLs. The staged exe is overwritten
+          # from the verified PATH binary every run and mbx.exe needs
+          # only system DLLs, so no legitimate DLL lives at that level.
+          printf '%s\n' "${RUNNER_TEMP}/mbx-bin" >> "${GITHUB_PATH}"
+          tool_dir="${RUNNER_TEMP}/mbx-target-tool"
+          if [ -d "${tool_dir}" ]; then
+            find "${tool_dir}" -maxdepth 1 \( -type f -o -type l \) -iname '*.dll' -print -delete
+          fi
       - name: Resolve V8 version
         if: inputs.suite == 'v8'
         id: v8-version
@@ -86,9 +128,9 @@ jobs:
           set -euo pipefail
           ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
           echo "version=${ver}" >> "${GITHUB_OUTPUT}"
-      - name: Cache V8 archive
-        if: inputs.suite == 'v8'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore V8 archive (restore-only)
+        if: ${{ !inputs.skip_cache && inputs.suite == 'v8' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug/build/gn_out
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
@@ -104,6 +146,7 @@ jobs:
           INPUT_FEATURES: ${{ inputs.features }}
           INPUT_NO_FAIL_FAST: ${{ inputs.no_fail_fast }}
           INPUT_RUN_SHARED_JS: ${{ inputs.run_shared_js }}
+          INPUT_CARGO_BIN: mbx
         run: bash eng/ci-targeted-run.sh
   macos-arm64:
     if: inputs.os == 'macos-15'
@@ -111,6 +154,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      MBX_LINKER: "system"
     defaults:
       run:
         shell: bash
@@ -128,10 +173,20 @@ jobs:
         uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest@0.9.152
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: ${{ inputs.suite == 'v8' && 'cross-os-v8' || 'cross-os-lite' }}
+          github-token: ""
+          backend: ${{ inputs.skip_cache && 'local' || 'github' }}
+          compiler-warm: ${{ inputs.skip_cache && 'false' || 'true' }}
+          empty-volume-fallback: "false"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: targeted-${{ inputs.suite }}
+          cache-generation: v1
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
       - name: Resolve V8 version
         if: inputs.suite == 'v8'
         id: v8-version
@@ -139,9 +194,9 @@ jobs:
           set -euo pipefail
           ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
           echo "version=${ver}" >> "${GITHUB_OUTPUT}"
-      - name: Cache V8 archive
-        if: inputs.suite == 'v8'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore V8 archive (restore-only)
+        if: ${{ !inputs.skip_cache && inputs.suite == 'v8' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug/build/gn_out
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
@@ -157,6 +212,7 @@ jobs:
           INPUT_FEATURES: ${{ inputs.features }}
           INPUT_NO_FAIL_FAST: ${{ inputs.no_fail_fast }}
           INPUT_RUN_SHARED_JS: ${{ inputs.run_shared_js }}
+          INPUT_CARGO_BIN: mbx
         run: bash eng/ci-targeted-run.sh
   linux-amd64:
     if: inputs.os == 'ubuntu-24.04'
@@ -168,7 +224,7 @@ jobs:
       run:
         shell: bash
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -179,18 +235,24 @@ jobs:
           set -euo pipefail
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
-      - name: Install lld
-        run: |
-          set -euo pipefail
-          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
       - name: Install nextest
         uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest@0.9.152
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: ${{ inputs.suite == 'v8' && 'linux-v8' || 'linux-lite' }}
+          github-token: ""
+          backend: ${{ inputs.skip_cache && 'local' || 'github' }}
+          compiler-warm: ${{ inputs.skip_cache && 'false' || 'true' }}
+          empty-volume-fallback: "false"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: targeted-${{ inputs.suite }}
+          cache-generation: v1
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
       - name: Resolve V8 version
         if: inputs.suite == 'v8'
         id: v8-version
@@ -198,9 +260,9 @@ jobs:
           set -euo pipefail
           ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
           echo "version=${ver}" >> "${GITHUB_OUTPUT}"
-      - name: Cache V8 archive
-        if: inputs.suite == 'v8'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore V8 archive (restore-only)
+        if: ${{ !inputs.skip_cache && inputs.suite == 'v8' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug/build/gn_out
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
@@ -216,4 +278,5 @@ jobs:
           INPUT_FEATURES: ${{ inputs.features }}
           INPUT_NO_FAIL_FAST: ${{ inputs.no_fail_fast }}
           INPUT_RUN_SHARED_JS: ${{ inputs.run_shared_js }}
+          INPUT_CARGO_BIN: mbx
         run: bash eng/ci-targeted-run.sh

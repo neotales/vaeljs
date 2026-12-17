@@ -6,7 +6,20 @@ are pinned by immutable 40-character commit SHAs to Node 24 / composite releases
 (`actions/checkout` v7.0.1 with `persist-credentials: false`,
 `actions/setup-node` v7.2.0 at `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`,
 `actions/cache` v6.1.0, `actions/upload-artifact` v7.0.2,
-`actions/download-artifact` v8.0.2, `Swatinem/rust-cache` v2.9.3,
+`actions/download-artifact` v8.0.2,
+`jdx/mr-boxington-action` at `a34932a06d87d50e23f9a772a023ffde78c05740`
+(**post-`v1.10.1` semver security fix**: the `v1.10.1` tag itself resolves to
+`b150db08a5c8bee93ac1dd6a04088a542b425718`; `a34932a` is exactly one commit
+ahead, bumping bundled `semver` 7.8.5 → 7.8.6 for GHSA-rfgr-cjwv-66j6, with no
+logic change — the pin comment in each workflow records this; callers omit
+`version` and pass `github-token: ""` after the local
+`.github/actions/install-mbx` composite installs a SHA-256-verified mbx
+2.2.0 on `PATH` — verified in the action's `src/index.ts`
+(`setupMbx`/`mbxReleaseToInstall`: omitted version + mbx on `PATH` returns
+the `PATH` binary and never probes the restored target-cache tool dir) —
+so no warm-cache binary is executed and no `GITHUB_TOKEN` reaches a
+download), and `actions/cache/restore` + `actions/cache/save` at the same
+`actions/cache` v6.1.0 SHA,
 `taiki-e/install-action` v2.90.13, `anchore/sbom-action` v0.24.4,
 `actions/attest-build-provenance` v4.2.2, `actions/attest` v4.2.2,
 `github/codeql-action` v4.39.5, `rust-lang/crates-io-auth-action` v1.0.6, and
@@ -28,16 +41,86 @@ automatically; `dev` and `main` push runs are never cancelled.
 Build & test speed and hardening highlights:
 - **Dev debuginfo trimming & `CARGO_INCREMENTAL=0`**: Workspace `Cargo.toml` sets
   `[profile.dev] debug = "line-tables-only"` and `[profile.dev.package."*"] debug = 0`,
-  and `ci.yml` sets `CARGO_INCREMENTAL: "0"` workflow-wide.
-- **Fast linker (`lld`) on Linux compile/test jobs**: `fmt-and-lint`, `test-v8`,
-  `test-shared-crates`, `test-lite`, and `test-lite-tokio-db` install `lld` (if absent)
-  and set `RUSTFLAGS: "-C link-arg=-fuse-ld=lld"`. `size-gate`, `test-playground-wasm`
-  (`wasm32-unknown-unknown`), and macOS/Windows jobs never set Linux `-fuse-ld=lld`.
-- **`librusty_v8` archive cache**: Non-release V8 jobs (`fmt-and-lint`, `test-v8`,
-  `test-cross-os-v8`) extract the pinned `v8` crate version from `Cargo.lock` and
-  cache `target/debug/build/gn_out` via `actions/cache` **after** `Swatinem/rust-cache`
-  and **before** `bash eng/prune-stale-v8-cache.sh`, keeping `v8` + `deno_core` warm
-  across runs while still pruning safely on cache miss.
+  and `ci.yml` sets `CARGO_INCREMENTAL: "0"` workflow-wide. This is compatible
+  with mbx: mbx forces `CARGO_INCREMENTAL=0` itself in CI, and the eager
+  incremental state the action enables (`MBX_EAGER_INCREMENTAL=1`) works with
+  `0` (verified in mbx `docs/incremental.md` at `v2.2.0`). Non-mbx jobs keep
+  Cargo incremental off via the same variable.
+- **`mr-boxington` (`mbx` 2.2.0) on non-privileged jobs**: `fmt-and-lint`,
+  `test-v8`, `test-shared-crates`, `test-lite`, `test-lite-tokio-db`,
+  `test-playground-wasm`, `test-cross-os-v8`, and `test-cross-os-lite` use
+  `jdx/mr-boxington-action` (pinned above), preceded by the local
+  `./.github/actions/install-mbx` composite (mbx 2.2.0 downloaded from the
+  `jdx/mr-boxington` `v2.2.0` release, hardcoded per-OS/arch SHA-256
+  verified, installed to `${RUNNER_TEMP}/mbx-bin` on `GITHUB_PATH`), with
+  `version` omitted, `github-token: ""`, and
+  `toolchain: ${{ env.RUST_TOOLCHAIN }}` (cache keys track the exact toolchain;
+  the toolchain is installed *before* the action so its `rustc -vV` probe sees
+  it), an explicit per-job `cache-key-suffix`, and `github-cache-mode: target`
+  (the default warm `target/` + registry payload with incremental state carried
+  in its own entry; Linux defaults `cache-links: auto`,
+  `compiler-warm: true`, `raise-dirty-page-limits: true`,
+  `restore-source-times: true`, `selective-restore: true`, and
+  `restore-generated-files: true` are left at their defaults). The action only
+  puts the `mbx` binary on `PATH` — it installs **no** Cargo shim and does not
+  run `mbx setup` — so compile commands in mbx jobs invoke `mbx <command>`
+  directly (`mbx build|check|test|clippy|doc|nextest`, all verified supported
+  at `v2.2.0`). Metadata-only commands that compile nothing (`cargo fmt`,
+  `cargo tree`, `cargo fetch`) intentionally stay plain `cargo`. Saves are
+  default-branch pushes only: `save-on-pull-request: false` and
+  `save-on-workflow-dispatch: false` are set explicitly, fork PRs never save,
+  and no secret env vars are fed into cached steps. `size-gate` and
+  `engine-isolation` stay completely mbx-free (exact release-binary size
+  tracking and a 28s metadata check, respectively). `release.yml` and
+  `publish-crates.yml` keep mbx and **all** caches 100% off
+  (OIDC/publish isolation); `security.yml` keeps mbx off, leaving its
+  pre-existing explicit CodeQL Cargo cache (the `actions/cache` step in
+  the `codeql` job, `security.yml:222`) and CodeQL's own action caching
+  unchanged. On Windows legs, a step right after
+  the mbx action re-prepends the fresh `${RUNNER_TEMP}/mbx-bin` directory
+  to `PATH` and deletes any `*.dll` files in the restored tool directory
+  (`${RUNNER_TEMP}/mbx-target-tool`): the action stages its `mbx.exe`
+  copy there and its post step executes that staged absolute path (saved
+  `MBX_STATE`; there is no separate `post.ts`), and Windows searches the
+  executable's own directory first, so a cached `VCRUNTIME140.dll` beside
+  the staged copy must never shadow the system DLL.
+- **Fast linker**: Linux mbx jobs (`fmt-and-lint`, `test-v8`,
+  `test-shared-crates`, `test-lite`, `test-lite-tokio-db`) set
+  `MBX_LINKER: "mold@3.0.0"` — mbx's SHA-256-pinned managed mold, verified
+  against `librusty_v8.a` upstream — replacing the old `apt install lld` +
+  `RUSTFLAGS: "-C link-arg=-fuse-ld=lld"` steps (mold/wild install only on
+  Linux; non-`system` linkers route through `clang`, which the
+  `ubuntu-24.04` image provides — see failure modes). macOS (`macos-15`),
+  Windows (`windows-latest`), and `test-playground-wasm` set
+  `MBX_LINKER: "system"`: macOS keeps Apple's `ld_prime`, wasm keeps
+  `wasm-ld` undisturbed, and Windows **must** stay `system` because mbx does
+  not support `rust-lld` selection on Windows (mold/wild are Linux-only and
+  fail the build otherwise — verified in mbx `docs/linkers.md` at `v2.2.0`);
+  with `system`, mbx preserves Cargo's own linker choice, including the
+  `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` the MSVC step exports for the
+  later `native-addons` steps in `test-cross-os-v8`.
+- **`librusty_v8` archive cache (kept, deliberately; write-restricted)**:
+  Non-release V8 jobs (`fmt-and-lint`, `test-v8`, `test-cross-os-v8`) still
+  extract the pinned `v8` crate version from `Cargo.lock` and restore
+  `target/debug/build/gn_out` via `actions/cache/restore` (`id: v8-cache`)
+  **after** the mbx action and **before**
+  `bash eng/prune-stale-v8-cache.sh`, under the key
+  `rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}`
+  — the same key the dispatch/scheduled workflows restore from, so they
+  warm-start from `dev` saves. The matching `actions/cache/save` runs only
+  at job end (after the V8 builds) and only when
+  `github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.v8-cache.outputs.cache-hit != 'true'`:
+  pull requests, `main` pushes, and every dispatch/scheduled run are
+  strictly restore-only and never write this cache. This composes with mbx: the action sets
+  `MBX_SHARE_OUT_DIR=0` so build-script output stays inside `target/` where
+  the `target` payload carries it, and the separate `gn_out` cache remains as
+  belt-and-suspenders if a pruned payload ever drops the archive (the prune
+  script then invalidates stale `v8` state so `v8/build.rs` re-runs). We
+  intentionally do **not** switch to an external `RUSTY_V8_ARCHIVE` path
+  outside `target/`: `v8/build.rs` fails when `RUSTY_V8_ARCHIVE` points at a
+  missing file, so it would need exists-guard secret wiring plus post-build
+  copy steps on three OSes (`librusty_v8.a` vs `rusty_v8.lib`) for no gain
+  over the proven `gn_out` cache.
 - **`cargo-nextest@0.9.152` & consolidated suites**: Test jobs run with `cargo-nextest`
   against consolidated `vaeljs-core/tests/` (`core_suite`, `vael_optional_suite`,
   `node_compat_suite`, `db`, `db_migrate`, `db_query_builder`, `messaging`,
@@ -94,11 +177,16 @@ Jobs:
   `feature_flags`, `runtime`, `timers_and_modules`, `ssh`), checks `vael-db-all`
   for `vaeljs-lite-core` and `vaeljs-lite`, and runs `clippy` + `test` on standalone
   `examples/embed-lite-tokio`.
-- **test-playground-wasm (`ubuntu-24.04`)**: Caches `vaeljs-playground-wasm`, runs
-  `vaeljs-playground-wasm` host tests and `wasm32-unknown-unknown` `clippy -D warnings`,
-  plus `vaeljs-lite-core` `wasm32-unknown-unknown` `clippy -D warnings` (without Linux `lld` `RUSTFLAGS`).
+- **test-playground-wasm (`ubuntu-24.04`)**: mbx with
+  `working-directory: vaeljs-playground-wasm` (its standalone `[workspace]`
+  with its own `Cargo.lock`, so the `target` payload caches that workspace's
+  `target/`; the root-workspace `vaeljs-lite-core` wasm32 `clippy` still runs
+  through `mbx` for in-job dedup) and `MBX_LINKER: "system"` so `wasm-ld` is
+  never disturbed. Runs `vaeljs-playground-wasm` host tests and
+  `wasm32-unknown-unknown` `clippy -D warnings`, plus `vaeljs-lite-core`
+  `wasm32-unknown-unknown` `clippy -D warnings`.
 - **engine-isolation (`ubuntu-24.04`)**: Runs `python3 eng/generate-lite-sbom-ws.py --self-test`
-  and verifies via `cargo tree --locked` (without `Swatinem/rust-cache`) that:
+  and verifies via `cargo tree --locked` (without mbx or any cache) that:
   1. Default workspace and `vaeljs` graphs exclude stock and forked QuickJS crates
      (`rquickjs`, `rquickjs-core`, `rquickjs-sys`, `vaeljs-quickjs-sys`, `vaeljs-rquickjs-core`).
   2. `vaeljs-lite` and `vaeljs-lite-core` exclude `deno_core`, `deno_v8`, `v8`, `tokio`,
@@ -118,17 +206,22 @@ Jobs:
      and `--no-default-features --features repl`, `vaeljs-std --no-default-features --features repl`)
      exclude `tokio`/`hyper`/V8/`deno_core` and other engine crates; `vaeljs-lite-core --no-default-features`
      still excludes `vaeljs-std`/`deno_ast`/`vaeljs-builtins`, and `vaeljs` never links QuickJS.
-- **size-gate (`ubuntu-24.04`)**: Caches `~/.cargo/registry/cache` and `~/.cargo/git/db`
-  (without `Swatinem/rust-cache` or `RUSTFLAGS`), populates metadata via
+- **size-gate (`ubuntu-24.04`)**: Restores `~/.cargo/registry/cache` and `~/.cargo/git/db`
+  via `actions/cache/restore` (`id: cargo-cache`, key unchanged) and saves
+  them only on `dev` pushes (`github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.cargo-cache.outputs.cache-hit != 'true'`),
+  at job end — still without mbx, `Swatinem/rust-cache`, or any linker override
+  (kept exact so release binary size tracking is never perturbed; this only
+  tightens cache-write security, it adds no mbx/mold), populates metadata via
   `cargo fetch --locked`, and runs `bash eng/size/check.sh`.
 - **test-cross-os-v8 (`macos-15` & `windows-latest`, `fail-fast: false`, `shell: bash`)**:
-  Uses `Swatinem/rust-cache` (`key: cross-os-v8`), `librusty_v8` archive cache,
-  `eng/prune-stale-v8-cache.sh`, and `cargo nextest run --locked --retries 1 -p vaeljs-core -p vaeljs`,
+  Uses mbx (`cache-key-suffix: cross-os-v8`, `MBX_LINKER: "system"` on both
+  legs — see linker note above), `librusty_v8` archive cache,
+  `eng/prune-stale-v8-cache.sh`, and `mbx nextest run --locked --retries 1 -p vaeljs-core -p vaeljs`,
   loads the MSVC x64 developer environment on Windows via built-in `vswhere.exe` + `vcvars64.bat`
   before compiling/executing `vaeljs-napi` and `native-addons` tests,
   then builds `vjs` once and runs `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js`.
 - **test-cross-os-lite (`macos-15` & `windows-latest`, `fail-fast: false`, `shell: bash`)**:
-  Uses `Swatinem/rust-cache` (`key: cross-os-lite`) and `cargo nextest run --locked --retries 1`
+  Uses mbx (`cache-key-suffix: cross-os-lite`, `MBX_LINKER: "system"`) and `mbx nextest run --locked --retries 1`
   across shared crates (`--all-features` and engine-neutral crates) plus `vaeljs-lite-core` + `vaeljs-lite`,
   then builds `vjs-lite` once and runs `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js`.
 
@@ -146,16 +239,36 @@ Jobs:
 - **Rustdoc warning regression**: Broken intra-doc links or bare URLs in the
   documented crates fail `RUSTDOCFLAGS="-D warnings" cargo doc`.
 - **Stale `v8` partial cache (`could not find native static library 'rusty_v8'`)**:
-  `Swatinem/rust-cache` prunes `gn_out` while keeping `v8` build/fingerprint state.
-  Non-release V8 jobs (`fmt-and-lint`, `test-v8`, `test-cross-os-v8`) cache
-  `target/debug/build/gn_out` via `actions/cache` **before** running
-  `bash eng/prune-stale-v8-cache.sh`; on a `gn_out` miss, `prune-stale-v8-cache.sh`
-  invalidates stale `v8` build/fingerprint directories so `v8`'s `build.rs` re-runs
-  cleanly and repopulates the cache.
-- **`lld` linker flags leaking to `wasm32` or non-Linux targets**: Keep
-  `RUSTFLAGS: "-C link-arg=-fuse-ld=lld"` scoped strictly to the 5 Linux Rust jobs
-  (`fmt-and-lint`, `test-v8`, `test-shared-crates`, `test-lite`, `test-lite-tokio-db`),
-  never on `test-playground-wasm`, `size-gate`, macOS, or Windows.
+  A pruned cache can drop `gn_out` while keeping `v8` build/fingerprint state.
+  Non-release V8 jobs (`fmt-and-lint`, `test-v8`, `test-cross-os-v8`) restore
+  `target/debug/build/gn_out` via `actions/cache/restore` after the mbx action and
+  **before** running `bash eng/prune-stale-v8-cache.sh` (saves are `dev`-push-only,
+  see the cache bullet above); on a `gn_out` miss,
+  `prune-stale-v8-cache.sh` invalidates stale `v8` build/fingerprint
+  directories so `v8`'s `build.rs` re-runs cleanly and repopulates the cache.
+- **Linker selection leaking to `wasm32` or non-Linux targets**: Keep
+  `MBX_LINKER: "mold@3.0.0"` scoped strictly to Linux jobs
+  (`fmt-and-lint`, `test-v8`, `test-shared-crates`, `test-lite`,
+  `test-lite-tokio-db`), and `MBX_LINKER: "system"` on `test-playground-wasm`,
+  macOS, and Windows. mbx installs mold/wild on Linux only and does not
+  support `rust-lld` on Windows — a non-`system` selector there fails before
+  Cargo starts rather than silently relinking. Non-`system` linkers route
+  through `clang`, so a Linux image without `clang` on `PATH` fails the same
+  way; the stock `ubuntu-24.04` image provides it.
+- **mbx invoked via plain `cargo` (silent bypass)**: The action installs no
+  Cargo shim, so any future `cargo build|test|clippy|...` added to an mbx job
+  compiles without mbx (no eager incremental state, no in-job dedup) even
+  though the `target/` payload still caches the result. Use `mbx <command>`
+  for compile commands; `cargo fmt|tree|fetch` (metadata only) may stay plain.
+- **Stale/corrupt mbx cache**: Bump `cache-generation` in `ci.yml` (the
+  dispatch/scheduled workflows pin `cache-generation: v1`; see the shared
+  restore-prefix note under `ci-targeted.yml` below) to start from an empty
+  cache namespace. On dispatch workflows, re-run with `skip_cache: true` for a
+  100% cold run: `backend: local`, `compiler-warm: false`,
+  `empty-volume-fallback: "false"`, and the `gn_out` restore is gated off
+  (`if: ${{ !inputs.skip_cache }}`), so nothing is restored or saved
+  (`cache-generation: v1` is unchanged but unused under the local backend).
+  Restored debuginfo can retain the saving checkout's paths; this is cosmetic in CI.
 - **Windows `native-addons` missing `cl.exe` / Windows SDK**: `test-cross-os-v8`
   runs under `shell: bash`, which does not inherit `vcvars64.bat` (`PATH`, `INCLUDE`,
   `LIB`, `LIBPATH`, `WindowsSdkDir`, `VCToolsInstallDir`). The `pwsh` step
@@ -210,7 +323,7 @@ Jobs:
   - `windows-amd64` (`x86_64-pc-windows-msvc` on `windows-2022`, `.zip`, native)
   - `windows-arm64` (`aarch64-pc-windows-msvc` on `windows-11-arm`, `.zip`, native)
   - Runs `step-security/harden-runner` (`egress-policy: audit`) on Linux runners,
-    keeps cold build cache isolation (no `Swatinem/rust-cache`), fetches locked
+    keeps cold build cache isolation (no mbx or `Swatinem/rust-cache`), fetches locked
     dependencies with 3x retry, builds `cargo build --release --locked --target <target> -p vaeljs -p vaeljs-lite`
     (emitting a `::error` check-run annotation on failure), and packs deterministic
     archives (`zstd -q -19 -T0` for `.tar.zst`, `gzip`/`pigz -n` for `.tar.gz`, `7z`/ZIP for Windows).
@@ -280,7 +393,7 @@ Tag-driven (`v*`) crates.io Trusted Publishing (OIDC) workflow for all 18
 workspace crates in canonical topological order. Workflow-level permissions are
 strictly `contents: read`; `workflow_dispatch` runs only the read-only `check`
 job (dry-run preflight) and never publishes. Runs with `CARGO_INCREMENTAL: "0"`,
-`persist-credentials: false`, and cold build cache isolation (no `Swatinem/rust-cache`).
+`persist-credentials: false`, and cold build cache isolation (no mbx or `Swatinem/rust-cache`).
 
 Jobs:
 - **check (`ubuntu-24.04`)**:
@@ -368,9 +481,17 @@ Jobs:
 
 Runs on a daily `06:17 UTC` schedule (`17 6 * * *`) and `workflow_dispatch`, with
 read-only permissions (`contents: read`), `CARGO_INCREMENTAL: "0"`, and
-`persist-credentials: false`. Restores Cargo cache via `Swatinem/rust-cache` plus
-`target/debug/build/gn_out` via `actions/cache` before `eng/prune-stale-v8-cache.sh`,
-builds `vjs` and `vjs-lite` with pinned Rust `1.100.0`, and executes live read-only
+`persist-credentials: false`. Restores Cargo cache via mbx
+(`cache-key-suffix: nightly-smoke`, `cache-generation: v1`,
+`MBX_LINKER: "mold@3.0.0"`, Linux; SHA-256-verified mbx 2.2.0 pre-installed by
+`./.github/actions/install-mbx`, `version` omitted, `github-token: ""`) plus
+`target/debug/build/gn_out` via `actions/cache/restore` only — same
+`rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8_ver.outputs.version }}`
+key `ci.yml` saves on `dev` pushes, gated on `if: ${{ !inputs.skip_cache }}`, so
+scheduled/dispatch runs never write `gn_out` — before `eng/prune-stale-v8-cache.sh`.
+`skip_cache: true` is 100% cold (`backend: local`, `compiler-warm: false`,
+`empty-volume-fallback: "false"`, no `gn_out` restore),
+builds `vjs` and `vjs-lite` with `mbx build` and pinned Rust `1.100.0`, and executes live read-only
 network smoke tests (with 3x retry on transient upstream network errors) in ephemeral
 temporary directories (`XDG_CACHE_HOME` isolated per run, cleaned up on exit):
 1. `registry.npmjs.org`: `vael:fetch` (`fetchSync` + `fetch`), live `npm:` ESM
@@ -395,8 +516,14 @@ Manual-only (`workflow_dispatch` only — no `push`, `pull_request`, or
 strictly `contents: read`, `concurrency` never cancels in progress, and
 `CARGO_INCREMENTAL: "0"`/`RUST_TOOLCHAIN: "1.100.0"` match the other workflows.
 Uses pinned Rust `1.100.0`, Node `26.13.0` (`actions/setup-node` v7.2.0 with
-`package-manager-cache: false`), `Swatinem/rust-cache` (`key: npm-compat`), the
-`target/debug/build/gn_out` `librusty_v8` archive cache, and
+`package-manager-cache: false`), mbx (`cache-key-suffix: npm-compat`,
+`cache-generation: v1`, `MBX_LINKER: "mold@3.0.0"`; SHA-256-verified mbx 2.2.0
+pre-installed by `./.github/actions/install-mbx`, `version` omitted,
+`github-token: ""`), the
+`target/debug/build/gn_out` `librusty_v8` archive cache restored (never saved)
+via `actions/cache/restore` under the same
+`rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}`
+key `ci.yml` saves on `dev` pushes, gated on `if: ${{ !inputs.skip_cache }}`, and
 `eng/prune-stale-v8-cache.sh` exactly as non-release V8 jobs do in `ci.yml`.
 
 Inputs:
@@ -406,14 +533,18 @@ Inputs:
 - `timeout_seconds` (per-package timeout, default `20`)
 - `fail_on_failures` (boolean, default `false` so exploratory runs always emit a
   full report and stay green)
+- `skip_cache` (boolean, default `false`; 100% cold triage: mbx
+  `backend: local` + `compiler-warm: false` + `empty-volume-fallback: "false"`,
+  and the `gn_out` restore is gated off — nothing is restored or saved;
+  `cache-generation: v1` is unchanged but unused under the local backend)
 
 Job:
-- **npm-compat (`ubuntu-24.04`, `timeout-minutes: 180`)**: installs Rust and
-  `lld`, runs `node --test eng/npm-compat/run.test.mjs` (helper unit tests), then
+- **npm-compat (`ubuntu-24.04`, `timeout-minutes: 180`)**: installs Rust,
+  sets up mbx/mold, runs `node --test eng/npm-compat/run.test.mjs` (helper unit tests), then
   `node eng/npm-compat/run.mjs --dry-run` (validates the exact 100-entry
   manifest, uniqueness, every `npm:` rewrite, and every smoke snippet), builds
   only the requested binaries with
-  `cargo build --locked -p vaeljs --bin vjs` and/or
+  `mbx build --locked -p vaeljs --bin vjs` and/or
   `-p vaeljs-lite --bin vjs-lite`, then executes `eng/npm-compat/run.mjs` over
   each selected package in an isolated temporary workspace with a throwaway
   `XDG_CACHE_HOME`. Every package is invoked as
@@ -489,13 +620,36 @@ job scope, with pinned actions and validated environment inputs. It does not
 replace full CI or Security. Select `os` (default `windows-latest`), `suite`
 (default `lite`), comma-separated `package` (default `vaeljs-lite-core`, empty
 for suite defaults), `test_target`, `test_filter`, `features` (default `default`),
-`no_fail_fast` (default true), and `run_shared_js` (default false). Feature
+`no_fail_fast` (default true), `run_shared_js` (default false), and
+`skip_cache` (default false; 100% cold: mbx `backend: local`,
+`compiler-warm: false`, `empty-volume-fallback: "false"`, and the `gn_out`
+restore is gated off with `if: ${{ !inputs.skip_cache && inputs.suite == 'v8' }}`,
+so a `skip_cache` run restores and saves nothing). Feature
 choices map to Cargo flags; not all packages support every feature. `node-compat`
 builds both runtimes and runs the strict lock-verified harness, ignoring package;
 it rejects target, filter and feature selections. Shared JS uses V8 for `v8` and
 `node-compat`, Lite otherwise. A cold V8 build may exceed the 20-minute limit;
-node-compat builds V8 without the V8 archive cache. Cache keys isolate OS and
-suite, and cache availability or a particular runtime is not guaranteed.
+node-compat builds V8 without the V8 archive cache. Cache scoping is
+deliberate and shared: `cache-key-suffix: targeted-<suite>` makes each targeted
+job's primary key distinct (`<os>-<arch>-mbx-v1-target-<toolchain>-<dependency/sha>-targeted-<suite>`),
+while `cache-generation: v1` — the `ci.yml` default — intentionally shares the
+generated restore prefix (`<os>-<arch>-mbx-v1-target-<toolchain>-`) across
+`ci.yml`, `ci-targeted.yml`, `nightly-smoke.yml`, and `npm-compat.yml` on the
+same OS/arch/toolchain, so a cold targeted job warm-starts from the newest
+compatible entry a `dev` push saved. Dispatch runs never save
+(`save-on-workflow-dispatch: false`), so they only ever read that shared prefix;
+the `gn_out` restore likewise uses the exact
+`rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}`
+key `ci.yml` saves on `dev` pushes. Cache availability or a particular runtime
+is not guaranteed.
+Each OS job sets up mbx (SHA-256-verified mbx 2.2.0 pre-installed by
+`./.github/actions/install-mbx`, `version` omitted, `github-token: ""`;
+`cache-key-suffix: targeted-<suite>`, `cache-generation: v1`,
+`save-on-workflow-dispatch: false`, so dispatches restore-only and never
+save) with `MBX_LINKER: "mold@3.0.0"` on Linux and `"system"` on
+macOS/Windows, and routes `eng/ci-targeted-run.sh` through `mbx` via the
+allowlisted `INPUT_CARGO_BIN=mbx` env (the script defaults to plain `cargo`
+locally and rejects any other value).
 
 ```sh
 gh workflow run ci-targeted.yml -f os=windows-latest -f suite=lite -f package=vaeljs-lite-core -f test_target=virtual_fs -f features=virtual-fs
@@ -505,5 +659,11 @@ gh workflow run ci-targeted.yml -f os=ubuntu-24.04 -f suite=v8 -f package=vaeljs
 Invalid names fail before execution. Unknown workspace packages, incompatible
 features or test targets fail in Cargo; correct the inputs and re-run. The helper
 supports `bash eng/ci-targeted-run.sh --dry-run` with all `INPUT_*` variables set;
-this prints commands without executing them. Each dispatch reruns tests and may
-update GitHub's caches; it does not deploy or mutate repository content.
+this prints commands without executing them. Each dispatch reruns tests; it
+restores mbx cache read-only (or goes fully cold with `skip_cache: true`) and
+never saves — mbx, `gn_out`, or otherwise — deploys, or mutates repository
+content. `test_filter` values starting with `-` are rejected before execution
+(option injection), and for `cargo test` suites the filter is passed after a
+`--` terminator. (`ci.yml` deliberately has no `workflow_dispatch` — `skip_cache`
+exists only on the dispatch workflows `ci-targeted.yml`, `nightly-smoke.yml`,
+and `npm-compat.yml`.)

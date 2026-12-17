@@ -10,6 +10,11 @@ on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      skip_cache:
+        description: Bypass/bust stale or corrupt cache during triage
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,6 +37,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,8 +51,20 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
+        with:
+          github-token: ""
+          backend: ${{ inputs.skip_cache && 'local' || 'github' }}
+          compiler-warm: ${{ inputs.skip_cache && 'false' || 'true' }}
+          empty-volume-fallback: "false"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: nightly-smoke
+          cache-generation: v1
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
 
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8_ver
@@ -54,19 +73,18 @@ jobs:
           ver=$(python3 -c 'import tomllib; pkgs=[p["version"] for p in tomllib.load(open("Cargo.lock","rb"))["package"] if p["name"]=="v8"]; print(pkgs[0])')
           echo "version=${ver}" >> "${GITHUB_OUTPUT}"
 
-      - name: Cache librusty_v8 build directory
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore librusty_v8 build directory (restore-only)
+        if: ${{ !inputs.skip_cache }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug/build/gn_out
-          key: nightly-smoke-v8-${{ runner.os }}-${{ steps.v8_ver.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            nightly-smoke-v8-${{ runner.os }}-${{ steps.v8_ver.outputs.version }}-
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8_ver.outputs.version }}
 
       - name: Prune stale v8 build cache when gn_out archive is missing
         run: bash eng/prune-stale-v8-cache.sh
 
       - name: Build vjs and vjs-lite
-        run: cargo build --locked -p vaeljs --bin vjs -p vaeljs-lite --bin vjs-lite
+        run: mbx build --locked -p vaeljs --bin vjs -p vaeljs-lite --bin vjs-lite
 
       - name: "Smoke test registry.npmjs.org (vael:fetch sync/async, npm:, and offline CAS replay)"
         run: |

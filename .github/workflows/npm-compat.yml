@@ -45,6 +45,10 @@ on:
         description: Fail the workflow when any package fails
         type: boolean
         default: false
+      skip_cache:
+        description: Bypass/bust stale or corrupt cache during triage
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -68,7 +72,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      MBX_LINKER: "mold@3.0.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,21 +85,26 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Install lld linker
-        run: |
-          set -euo pipefail
-          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
-
       - name: Setup pinned Node.js toolchain
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          key: npm-compat
+          github-token: ""
+          backend: ${{ inputs.skip_cache && 'local' || 'github' }}
+          compiler-warm: ${{ inputs.skip_cache && 'false' || 'true' }}
+          empty-volume-fallback: "false"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: npm-compat
+          cache-generation: v1
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
 
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
@@ -104,8 +113,9 @@ jobs:
           ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
           echo "version=${ver}" >> "${GITHUB_OUTPUT}"
 
-      - name: Cache librusty_v8 static archive
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore librusty_v8 static archive (restore-only)
+        if: ${{ !inputs.skip_cache }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug/build/gn_out
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
@@ -126,11 +136,11 @@ jobs:
           set -euo pipefail
           built=()
           if [ "${RUNTIME}" = "both" ] || [ "${RUNTIME}" = "vjs" ]; then
-            cargo build --locked -p vaeljs --bin vjs
+            mbx build --locked -p vaeljs --bin vjs
             built+=("target/debug/vjs")
           fi
           if [ "${RUNTIME}" = "both" ] || [ "${RUNTIME}" = "vjs-lite" ]; then
-            cargo build --locked -p vaeljs-lite --bin vjs-lite
+            mbx build --locked -p vaeljs-lite --bin vjs-lite
             built+=("target/debug/vjs-lite")
           fi
           if [ "${#built[@]}" -eq 0 ]; then
