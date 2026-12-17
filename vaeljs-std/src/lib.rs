@@ -13,7 +13,7 @@
 //! * `darwin-plist` -> [`darwin::plist`] (`vael:darwin/plist`)
 //! * `darwin` -> [`darwin`] (`vael:darwin/keychain`, `vael:darwin/plist`, `vael:darwin/launchd`)
 //! * `dotenv` -> [`dotenv`] (`vael:dotenv`)
-//! * `env` -> [`mod@env`] (`vael:env`)
+//! * `env` -> [`mod@env`] (`vael:os/env`)
 //! * `exec` -> [`exec`] (`vael:exec`)
 //! * `fetch` -> [`fetch`] (`vael:fetch`)
 //! * `freebsd` -> [`freebsd`] (`vael:freebsd/jails`, `vael:freebsd/rc`)

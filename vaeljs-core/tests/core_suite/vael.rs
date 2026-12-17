@@ -50,9 +50,6 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-dotenv") {
         entries.push("vael:dotenv");
     }
-    if cfg!(feature = "vael-env") {
-        entries.push("vael:env");
-    }
     if cfg!(feature = "vael-error") {
         entries.push("vael:error");
     }
@@ -103,6 +100,9 @@ fn expected_specifiers() -> String {
         entries.push("vael:nats");
     }
     entries.extend(["vael:os", "vael:os/dirs"]);
+    if cfg!(feature = "vael-env") {
+        entries.push("vael:os/env");
+    }
     if cfg!(feature = "vael-os-facades") {
         entries.push("vael:os/keyring");
     }

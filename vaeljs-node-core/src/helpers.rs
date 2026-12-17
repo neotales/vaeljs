@@ -358,7 +358,7 @@ macro_rules! lazy_group_factory {
         Blob, Buffer, EventEmitter, File, ReadableStream, Request, URL, WritableStream,
         abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
         bindAsyncContinuation, createBlobFromPrivateBytes, cryptoMod, defineDataProp,
-        dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind,
+        dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind, bootFnBind,
         formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked,
@@ -379,6 +379,7 @@ macro_rules! lazy_group_factory {
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
         bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
         bootstrapConsole,
+        bootstrapConsoleMethods,
         Object, Math, JSON, Reflect, Symbol,
         WeakMap, WeakSet, Map, Set, Promise, Array, Number, String, Boolean, Date, RegExp,
         Error, TypeError, RangeError, ArrayBuffer, Uint8Array, DataView, SharedArrayBuffer,
@@ -578,12 +579,40 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         return objectFreeze(sym);
     }
 
-    // Captured once, before any user script can replace `globalThis.console`.
-    // Lazy `node:console` must not read the mutable global on first import.
-    const bootstrapConsole = globalThis.console;
+    // Captured once from the frozen host, before any user script can replace
+    // the installed console. Lazy `node:console` must not read the mutable
+    // global on first import. Own method values are snapshotted here so a
+    // later overwrite cannot be mistaken for the trusted logging methods.
+    const bootstrapConsole = host && host.bootstrapConsole;
+    const bootstrapConsoleMethods = objectCreate(null);
+    if (
+        bootstrapConsole !== null
+        && bootstrapConsole !== undefined
+        && (typeof bootstrapConsole === "object" || typeof bootstrapConsole === "function")
+    ) {
+        const vaelConsoleMethodNames = ["log", "info", "warn", "error", "debug"];
+        for (let i = 0; i < vaelConsoleMethodNames.length; i++) {
+            const name = vaelConsoleMethodNames[i];
+            let desc;
+            try {
+                desc = getOwnPropertyDescriptor(bootstrapConsole, name);
+            } catch {
+                continue;
+            }
+            if (!desc || !hasOwn(desc, "value") || typeof desc.value !== "function") continue;
+            const methodDesc = objectCreate(null);
+            methodDesc.value = desc.value;
+            methodDesc.writable = false;
+            methodDesc.enumerable = true;
+            methodDesc.configurable = false;
+            objectDefineProperty(bootstrapConsoleMethods, name, methodDesc);
+        }
+    }
+    objectFreeze(bootstrapConsoleMethods);
     const coreDeps = objectFreeze({
         __proto__: null,
         bootstrapConsole,
+        bootstrapConsoleMethods,
         host, isV8, hasTimers, hasFsPromises, hasAsyncZlib, hasAsyncCrypto, hasAsyncChildProcess,
         isBuiltinBlocked,
         isBlockedNodeBuiltin,
@@ -596,7 +625,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         TextDecoder: web.encoding.TextDecoder,
         abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
         bindAsyncContinuation, createBlobFromPrivateBytes, cryptoMod, defineDataProp,
-        dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind,
+        dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind, bootFnBind,
         formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked: isBuiltinBlocked,

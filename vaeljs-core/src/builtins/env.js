@@ -1,4 +1,4 @@
-// The `vael:env` built-in module factory, evaluated inside `vael.js` only when
+// The `vael:os/env` built-in module factory, evaluated inside `vael.js` only when
 // the `vael-env` Cargo feature is enabled.
 function createVaelEnv(deps) {
     "use strict";

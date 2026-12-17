@@ -215,7 +215,7 @@ const DB_REGISTRY_TOKEN: &str = "// __VAEL_DB_REGISTRY_ENTRY__";
 /// The marker replaced with the `env` registry entry.
 const ENV_REGISTRY_TOKEN: &str = "// __VAEL_ENV_REGISTRY_ENTRY__";
 
-/// The `vael:env` factory source, compiled in only when `vael-env` is enabled.
+/// The `vael:os/env` factory source, compiled in only when `vael-env` is enabled.
 #[cfg(feature = "vael-env")]
 const ENV_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/env.js"), "\n)");
 
@@ -480,7 +480,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-env")]
         "env" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:env\": (\n{ENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, markExpandLimitError }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:os/env\": (\n{ENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, markExpandLimitError }})) }});"
         ))),
         #[cfg(feature = "vael-config")]
         "config" => Some(cached_lazy_vael!({
@@ -504,7 +504,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         "dotenv" => Some(cached_lazy_vael!(format!(
             "return makeBag({{ __proto__: null, \"vael:dotenv\": (\n{DOTENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, env: {}, isExpandLimitError }})) }});",
             if cfg!(feature = "vael-env") {
-                "getBuiltIn(\"vael:env\") ?? null"
+                "getBuiltIn(\"vael:os/env\") ?? null"
             } else {
                 "null"
             }
@@ -990,7 +990,7 @@ fn build_lazy_factories_init() -> String {
         out.push_str("        registerLazy(\"db\", [\"vael:db\", \"vael:db/migrate\"]);\n");
     }
     if cfg!(feature = "vael-env") {
-        out.push_str("        registerLazy(\"env\", [\"vael:env\"]);\n");
+        out.push_str("        registerLazy(\"env\", [\"vael:os/env\"]);\n");
     }
     if cfg!(feature = "vael-dotenv") {
         out.push_str("        registerLazy(\"dotenv\", [\"vael:dotenv\"]);\n");
@@ -1185,7 +1185,7 @@ fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
             ""
         })),
         ENV_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-env") {
-            "[\"vael:env\", null],"
+            "[\"vael:os/env\", null],"
         } else {
             ""
         })),
@@ -1662,7 +1662,7 @@ pub(crate) const CONFIG_KEEPASS_SPECIFIER: &str = vaeljs_std::config::KEEPASS_SP
 ))]
 const CONFIG_KEEPASS_MODULE: &str = include_str!("builtins/config-keepass.esm.js");
 
-/// The canonical module specifier for the `env` built-in.
+/// The canonical module specifier for the `vael:os/env` built-in.
 #[cfg(feature = "vael-env")]
 pub(crate) const ENV_SPECIFIER: &str = vaeljs_std::env::SPECIFIER;
 
@@ -2165,8 +2165,6 @@ const BUILTINS: &[(&str, &str)] = &[
     ("db/migrate", DB_MIGRATE_SPECIFIER),
     #[cfg(feature = "vael-dotenv")]
     ("dotenv", DOTENV_SPECIFIER),
-    #[cfg(feature = "vael-env")]
-    ("env", ENV_SPECIFIER),
     #[cfg(feature = "vael-error")]
     ("error", ERROR_SPECIFIER),
     #[cfg(feature = "vael-exec")]
@@ -2213,6 +2211,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("nats", NATS_SPECIFIER),
     ("os", OS_SPECIFIER),
     ("os/dirs", OS_DIRS_SPECIFIER),
+    #[cfg(feature = "vael-env")]
+    ("os/env", ENV_SPECIFIER),
     #[cfg(feature = "vael-os-facades")]
     ("os/keyring", OS_KEYRING_SPECIFIER),
     ("os/proc", OS_PROC_SPECIFIER),

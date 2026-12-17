@@ -3675,7 +3675,6 @@
         // __VAEL_DARWIN_REGISTRY_ENTRIES__
         // __VAEL_DB_REGISTRY_ENTRY__
         // __VAEL_DOTENV_REGISTRY_ENTRY__
-        // __VAEL_ENV_REGISTRY_ENTRY__
         // __VAEL_ERROR_REGISTRY_ENTRY__
         // __VAEL_EXEC_REGISTRY_ENTRY__
         // __VAEL_FETCH_REGISTRY_ENTRY__
@@ -3692,6 +3691,7 @@
         // __VAEL_NATS_REGISTRY_ENTRY__
         ["vael:os", os],
         ["vael:os/dirs", osDirs],
+        // __VAEL_ENV_REGISTRY_ENTRY__
         // __VAEL_OS_FACADES_KEYRING_REGISTRY_ENTRY__
         ["vael:os/proc", osProc],
         ["vael:os/release", osRelease],

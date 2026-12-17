@@ -352,7 +352,7 @@ if (LINUX) {
           "-e",
           [
             'import * as s from "vael:linux/systemd";',
-            'import { set as envSet } from "vael:env";',
+            'import { set as envSet } from "vael:os/env";',
             'if (s.notifySync("READY=1") !== false) throw new Error("unset NOTIFY_SOCKET must not notify");',
             'if (s.watchdogUsec() !== null) throw new Error("watchdogUsec must be null without WATCHDOG_USEC");',
             `envSet("NOTIFY_SOCKET", ${JSON.stringify(overlayPath)});`,

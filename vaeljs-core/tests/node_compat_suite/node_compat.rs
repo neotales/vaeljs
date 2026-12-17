@@ -514,19 +514,19 @@ if (msg !== "ok") {
 #[test]
 fn v8_env_overlay_is_shared_with_process_env_exec_and_children() {
     let source = r#"
-import * as env from "vael:env";
+import * as env from "vael:os/env";
 import process from "node:process";
 import { execSync } from "vael:exec";
 import { spawnSync } from "node:child_process";
 
 const KEY = "VAEL_ENV_OVERLAY_TEST_KEY";
 env.set(KEY, "from-env");
-if (process.env[KEY] !== "from-env") throw new Error("process.env did not see vael:env.set");
-if (env.get(KEY) !== "from-env") throw new Error("vael:env did not see its own set");
+if (process.env[KEY] !== "from-env") throw new Error("process.env did not see vael:os/env.set");
+if (env.get(KEY) !== "from-env") throw new Error("vael:os/env did not see its own set");
 if (env.expand(`\${${KEY}}`) !== "from-env") throw new Error("expand did not see the overlay store");
 
 process.env[KEY] = "from-process";
-if (env.get(KEY) !== "from-process") throw new Error("vael:env did not see process.env write");
+if (env.get(KEY) !== "from-process") throw new Error("vael:os/env did not see process.env write");
 
 const execOut = execSync("/bin/sh", ["-c", 'printf %s "$VAEL_ENV_OVERLAY_TEST_KEY"']);
 if (execOut.text() !== "from-process") {
@@ -539,7 +539,7 @@ if (child.status !== 0 || child.stdout !== "from-process") {
 
 env.remove(KEY);
 if (process.env[KEY] !== undefined) throw new Error("process.env still has removed key");
-if (env.has(KEY)) throw new Error("vael:env still has removed key");
+if (env.has(KEY)) throw new Error("vael:os/env still has removed key");
 const scrubbed = spawnSync("/bin/sh", ["-c", 'printf "%s" "${VAEL_ENV_OVERLAY_TEST_KEY-unset}"'], { encoding: "utf8" });
 if (scrubbed.stdout !== "unset") {
     throw new Error(`removed key leaked to node:child_process child: ${JSON.stringify(scrubbed.stdout)}`);
@@ -560,7 +560,7 @@ if (env.has(KEY)) throw new Error("delete process.env did not remove from overla
 #[test]
 fn v8_env_expand_bounds_recursion_depth() {
     let source = r#"
-import * as env from "vael:env";
+import * as env from "vael:os/env";
 
 const shallow = env.expand("${A:-${B:-fine}}", { get: () => undefined });
 if (shallow !== "fine") throw new Error(`unexpected shallow expand: ${shallow}`);
@@ -763,7 +763,7 @@ if (typeof (osMod.platform ?? osMod.default?.platform) !== "function") {
 fn v8_worker_env_scrubbing_applies_to_spawned_children() {
     let worker_source = r#"
 import process from "node:process";
-import * as env from "vael:env";
+import * as env from "vael:os/env";
 import { parentPort } from "node:worker_threads";
 import { spawnSync } from "node:child_process";
 import { execSync } from "vael:exec";
@@ -782,7 +782,7 @@ parentPort.postMessage({
     let worker_lit = serde_json::to_string(worker_source).expect("worker source literal");
     let source = r#"
 import process from "node:process";
-import * as env from "vael:env";
+import * as env from "vael:os/env";
 import { Worker } from "node:worker_threads";
 
 const KEY = "VAEL_WORKER_SECRET_TEST";

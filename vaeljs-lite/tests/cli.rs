@@ -105,7 +105,7 @@ console.log(typeof Vael.getBuiltInModule("vael:chars"));
 console.log(typeof Vael.getBuiltInModule("vael:console"));
 console.log(typeof Vael.getBuiltInModule("vael:crypto"));
 console.log(typeof Vael.getBuiltInModule("vael:dotenv"));
-console.log(typeof Vael.getBuiltInModule("vael:env"));
+console.log(typeof Vael.getBuiltInModule("vael:os/env"));
 console.log(typeof Vael.getBuiltInModule("vael:exec"));
 console.log(typeof Vael.getBuiltInModule("vael:fetch"));
 console.log(typeof Vael.getBuiltInModule("vael:fmt"));
@@ -2431,12 +2431,12 @@ fn eval_rejects_missing_duplicate_file_and_subcommand() {
 fn inline_env_reaches_vael_env_process_and_a_child() {
     let dir = tempfile::tempdir().expect("temp dir");
     let code = r#"
-import { get } from "vael:env";
+import { get } from "vael:os/env";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
 if (get("MY_VAR") !== "from-inline") process.exit(2);
 if (process.env.MY_VAR !== "from-inline") process.exit(3);
-const child = spawnSync(process.execPath, ["-e", "import { get } from 'vael:env'; import process from 'node:process'; if (get('MY_VAR') !== 'from-inline' || process.env.MY_VAR !== 'from-inline') process.exit(4);"], { encoding: "utf8" });
+const child = spawnSync(process.execPath, ["-e", "import { get } from 'vael:os/env'; import process from 'node:process'; if (get('MY_VAR') !== 'from-inline' || process.env.MY_VAR !== 'from-inline') process.exit(4);"], { encoding: "utf8" });
 if (child.error) {
   console.error(String(child.error));
   process.exit(6);
@@ -2459,7 +2459,7 @@ console.log("child-ok");
             "BAR=hello world",
             "BAZ=",
             "-e",
-            "import { get } from 'vael:env'; console.log(JSON.stringify(get('FOO'))); console.log(JSON.stringify(get('BAR'))); console.log(JSON.stringify(get('BAZ')));",
+            "import { get } from 'vael:os/env'; console.log(JSON.stringify(get('FOO'))); console.log(JSON.stringify(get('BAR'))); console.log(JSON.stringify(get('BAZ')));",
         ],
     );
     assert_eq!(values.status.code(), Some(0), "{}", stderr(&values));
@@ -2468,7 +2468,7 @@ console.log("child-ok");
     write(
         &dir,
         "env.test.js",
-        "import test from \"vael:test\";\nimport { get } from \"vael:env\";\ntest(\"sees inline env\", () => { if (get(\"A\") !== \"1\" || get(\"B\") !== \"2\") throw new Error(\"missing\"); });\n",
+        "import test from \"vael:test\";\nimport { get } from \"vael:os/env\";\ntest(\"sees inline env\", () => { if (get(\"A\") !== \"1\" || get(\"B\") !== \"2\") throw new Error(\"missing\"); });\n",
     );
     let test_file = dir.path().join("env.test.js");
     let test_out = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
@@ -2652,7 +2652,7 @@ fn task_shorthand_loses_to_files_builtins_and_no_config() {
         write(
             &dir,
             "env-file.vjs",
-            "import { get } from 'vael:env'; console.log(get('ENV'));\n",
+            "import { get } from 'vael:os/env'; console.log(get('ENV'));\n",
         );
         let with_env = run_tasks(dir.path(), &["ENV=prod", "./env-file.vjs"]);
         assert_eq!(with_env.status.code(), Some(0), "{}", stderr(&with_env));

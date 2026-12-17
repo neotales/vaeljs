@@ -384,13 +384,13 @@ mod tests {
             "vael:crypto",
             "vael:darwin/plist",
             "vael:dotenv",
-            "vael:env",
             "vael:error",
             "vael:fmt",
             "vael:fs",
             "vael:html",
             "vael:os",
             "vael:os/dirs",
+            "vael:os/env",
             "vael:resilience",
             "vael:resilience/http",
             "vael:results",
@@ -637,7 +637,7 @@ console.log("playground-wave3-ok");
             "files": {
                 "/main.ts": r#"
 import assert from "vael:assert";
-import * as env from "vael:env";
+import * as env from "vael:os/env";
 import * as dotenv from "vael:dotenv";
 
 const initial = env.toObject();

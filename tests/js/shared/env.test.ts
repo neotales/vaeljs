@@ -1,6 +1,6 @@
 import test from "vael:test";
 import assert from "vael:assert";
-import * as envNs from "vael:env";
+import * as envNs from "vael:os/env";
 import {
     EnvDiff,
     UnpermittedCommandError,
@@ -29,7 +29,7 @@ import {
     toObject,
     union,
     user,
-} from "vael:env";
+} from "vael:os/env";
 import { platform } from "vael:os";
 
 const IS_WINDOWS = platform === "windows";
@@ -45,18 +45,24 @@ function cleanupKeys(keys: string[]): void {
     }
 }
 
-test("vael:env registry and ESM namespace share frozen identity", async () => {
+test("removed vael:env specifier is not a built-in", async () => {
+    assert.strictEquals(Vael.getBuiltInModule("vael:env"), undefined);
+    assert.ok(!Vael.getBuiltInModulesList().includes("vael:env"));
+    await assert.rejects(() => import("vael:env"));
+});
+
+test("vael:os/env registry and ESM namespace share frozen identity", async () => {
     const list = Vael.getBuiltInModulesList();
-    assert.ok(list.includes("vael:env"));
+    assert.ok(list.includes("vael:os/env"));
     assert.ok(!list.includes("env"));
     assert.strictEquals(Vael.getBuiltInModule("env"), undefined);
 
-    const reg = Vael.getBuiltInModule("vael:env");
+    const reg = Vael.getBuiltInModule("vael:os/env");
     assert.ok(reg !== undefined && typeof reg === "object" && reg !== null);
     assert.strictEquals(Object.isFrozen(reg), true);
     assert.ok(!Object.prototype.hasOwnProperty.call(envNs, "default"));
 
-    const dyn = await import("vael:env");
+    const dyn = await import("vael:os/env");
     assert.strictEquals(dyn, envNs);
     assert.strictEquals(get, reg.get);
     assert.strictEquals(set, reg.set);

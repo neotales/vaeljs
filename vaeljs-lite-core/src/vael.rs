@@ -37,7 +37,7 @@ pub(super) struct VaelState {
     pub(super) json_stringify: Persistent<Function<'static>>,
     /// Bootstrap-captured frozen null-prototype intrinsics bag.
     pub(super) boot_intrinsics: Persistent<Object<'static>>,
-    /// Private expand-limit brand shared only with `vael:env` and `vael:dotenv`.
+    /// Private expand-limit brand shared only with `vael:os/env` and `vael:dotenv`.
     expand_limit_brand: Persistent<Object<'static>>,
     /// Bootstrap-captured `TypedArray.prototype.buffer` getter. Call-time stdio
     /// checks use this intrinsic instead of walking a mutable prototype chain.
@@ -198,7 +198,7 @@ pub(super) struct VaelState {
         not(target_arch = "wasm32")
     ))]
     pub(super) config_keepass_creds: RefCell<Option<Persistent<Object<'static>>>>,
-    /// The frozen public `vael:env` object, when the feature is selected.
+    /// The frozen public `vael:os/env` object, when the feature is selected.
     #[cfg(feature = "vael-env")]
     pub(super) env: RefCell<Option<Persistent<Object<'static>>>>,
     /// Per-runtime isolated environment store for `wasm32`, `virtual-fs`, or
@@ -4382,8 +4382,6 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     }
     #[cfg(feature = "vael-dotenv")]
     specs.push(super::dotenv::SPECIFIER);
-    #[cfg(feature = "vael-env")]
-    specs.push(super::env::SPECIFIER);
     #[cfg(feature = "vael-error")]
     specs.push(vaeljs_builtins::error::SPECIFIER);
     #[cfg(feature = "vael-exec")]
@@ -4444,6 +4442,8 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     {
         specs.push(super::os::SPECIFIER);
         specs.push(super::os::DIRS_SPECIFIER);
+        #[cfg(feature = "vael-env")]
+        specs.push(super::env::SPECIFIER);
         #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
         if !in_virtual_fs {
             specs.push(super::platform_os::os_facades::KEYRING_SPECIFIER);
@@ -4459,6 +4459,8 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
             specs.push(super::os::USER_SPECIFIER);
         }
     }
+    #[cfg(all(feature = "vael-env", not(feature = "vael-os")))]
+    specs.push(super::env::SPECIFIER);
     #[cfg(all(
         feature = "vael-os-facades",
         not(feature = "vael-os"),
@@ -4964,7 +4966,7 @@ pub(super) fn captured_boot_intrinsics<'js>(ctx: &Ctx<'js>) -> Result<Object<'js
 /// Returns the private expand-limit brand (`markExpandLimitError` / `isExpandLimitError`).
 ///
 /// The functions close over a bootstrap `WeakSet` and are copied only onto the
-/// internal `vael:env` and `vael:dotenv` host bags.
+/// internal `vael:os/env` and `vael:dotenv` host bags.
 #[allow(dead_code)]
 pub(super) fn captured_expand_limit_brand<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let state = ctx

@@ -213,7 +213,7 @@ fn run_with_manifest() -> Result<(), Box<dyn std::error::Error>> {
 | `vael-darwin-plist` | Yes | Pure-Rust XML and binary `bplist00` codec (`vael:darwin/plist`; Wasm-compatible). |
 | `vael-darwin` | Yes | All 3 `vael:darwin/*` modules (`keychain`, `launchd`, `plist`; host bindings native-only). |
 | `vael-dotenv` | Yes | `vael:dotenv` zero-I/O dotenv parser, document builder, and expansion (Wasm-compatible). |
-| `vael-env` | Yes | `vael:env` env store, `PATH` helpers, expansion, and `EnvDiff` (`wasm32`: in-memory store, no `$(cmd)`). |
+| `vael-env` | Yes | `vael:os/env` env store, `PATH` helpers, expansion, and `EnvDiff` (`wasm32`: in-memory store, no `$(cmd)`). |
 | `vael-error` | Yes | `vael:error` tagged errors, `Panic`, cause chains, and formatting (`vaeljs-builtins/error`). |
 | `vael-exec` | Yes | `vael:exec` argv-only sync + async `exec`/`run`/`which`/`lockFile`/`spawn` (`vaeljs-std/exec`). |
 | `vael-fetch` | Yes | `vael:fetch` SSRF-guarded sync + async `fetch`/`download` with `AbortSignal` & progress (`vaeljs-std/fetch`; global WHATWG `fetch()` uses this backend via `HostReactor` with loopback/private IPs permitted). |

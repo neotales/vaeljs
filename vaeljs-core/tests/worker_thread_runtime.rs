@@ -1160,7 +1160,7 @@ mod v8_worker_bridge {
 
     #[test]
     fn parent_builtin_override_is_not_restored_in_child_worker() {
-        let env_override = HostModule::new("vael:env")
+        let env_override = HostModule::new("vael:os/env")
             .allow_override_builtin(true)
             .with_sync_fn("ping", |_, _| Ok(HostValue::from("host-override")));
         let cron_override = HostModule::new("vael:cron")
@@ -1177,14 +1177,14 @@ mod v8_worker_bridge {
             .run_source(
                 "builtin-override-child.mjs",
                 r#"
-                import { ping } from "vael:env";
+                import { ping } from "vael:os/env";
                 import { Worker } from "node:worker_threads";
 
                 if (ping() !== "host-override") {
                     throw new Error("parent did not see host module override");
                 }
                 const parentList = Vael.getBuiltInModulesList();
-                if (!parentList.includes("vael:env") || Vael.getBuiltInModule("vael:env")?.ping?.() !== "host-override") {
+                if (!parentList.includes("vael:os/env") || Vael.getBuiltInModule("vael:os/env")?.ping?.() !== "host-override") {
                     throw new Error("parent Vael registry lost host module override");
                 }
 
@@ -1193,7 +1193,7 @@ mod v8_worker_bridge {
                     import { parentPort } from "node:worker_threads";
                     let envErr = null;
                     try {
-                        await import("vael:env");
+                        await import("vael:os/env");
                     } catch (error) {
                         envErr = String(error && error.message ? error.message : error);
                     }
@@ -1207,9 +1207,9 @@ mod v8_worker_bridge {
                     parentPort.postMessage({
                         envErr,
                         cronErr,
-                        vaelEnvInRegistry: typeof Vael.getBuiltInModule("vael:env"),
+                        vaelEnvInRegistry: typeof Vael.getBuiltInModule("vael:os/env"),
                         vaelCronInRegistry: typeof Vael.getBuiltInModule("vael:cron"),
-                        envListed: list.includes("vael:env"),
+                        envListed: list.includes("vael:os/env"),
                         cronListed: list.includes("vael:cron"),
                     });
                     parentPort.close();

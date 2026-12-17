@@ -163,7 +163,7 @@ All module features are opt-in (`default = []`):
 | `darwin` | No | `vaeljs_std::darwin` | `vael:darwin/{keychain,launchd,plist}` (macOS Keychain, `launchd`, property lists) |
 | `dotenv` | No | `vaeljs_std::dotenv` | `vael:dotenv` (pure zero-I/O dotenv parser, source-preserving `DotenvDocument`, expansion; Wasm-compatible) |
 | `config` | No | `vaeljs_std::config` | `vael:config` core (structured-node wire protocol, layered merge/provenance/secret marking over `neotales-config`; provider sub-features `config-env`, `config-dotenv`, `config-json`, `config-jsonc`, `config-toml`, `config-yaml`, and native-only `config-keepass` forwarded by the engines) |
-| `env` | No | `vaeljs_std::env` | `vael:env` (env store, `PATH`, Bash/Win32 expansion, `EnvDiff`; Wasm-compatible store without `$(cmd)`) |
+| `env` | No | `vaeljs_std::env` | `vael:os/env` (env store, `PATH`, Bash/Win32 expansion, `EnvDiff`; Wasm-compatible store without `$(cmd)`) |
 | `exec` | No | `vaeljs_std::exec` | `vael:exec` (argv-only process execution, `which`, advisory `FileLock`) |
 | `fetch` | No | `vaeljs_std::fetch` | `vael:fetch` (SSRF-guarded synchronous HTTP fetch via `ureq` and atomic streaming download) |
 | `s3` | No | `vaeljs_std::s3` | `vael:s3` (sync SigV4 S3 core over `ureq`: smart addressing, bounded XML, checksums, multipart with abort cleanup, presign, live streaming reads) |

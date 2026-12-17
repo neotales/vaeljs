@@ -168,9 +168,6 @@ fn expected_list() -> String {
     if cfg!(feature = "vael-dotenv") {
         entries.push(r#""vael:dotenv""#);
     }
-    if cfg!(feature = "vael-env") {
-        entries.push(r#""vael:env""#);
-    }
     if cfg!(feature = "vael-error") {
         entries.push(r#""vael:error""#);
     }
@@ -218,6 +215,9 @@ fn expected_list() -> String {
     if cfg!(feature = "vael-os") {
         entries.push(r#""vael:os""#);
         entries.push(r#""vael:os/dirs""#);
+        if cfg!(feature = "vael-env") {
+            entries.push(r#""vael:os/env""#);
+        }
         if cfg!(all(
             feature = "vael-os-facades",
             not(target_arch = "wasm32")
@@ -235,12 +235,17 @@ fn expected_list() -> String {
             entries.push(r#""vael:os/sysinfo""#);
             entries.push(r#""vael:os/user""#);
         }
-    } else if cfg!(all(
-        feature = "vael-os-facades",
-        not(target_arch = "wasm32")
-    )) {
-        entries.push(r#""vael:os/keyring""#);
-        entries.push(r#""vael:os/service""#);
+    } else {
+        if cfg!(feature = "vael-env") {
+            entries.push(r#""vael:os/env""#);
+        }
+        if cfg!(all(
+            feature = "vael-os-facades",
+            not(target_arch = "wasm32")
+        )) {
+            entries.push(r#""vael:os/keyring""#);
+            entries.push(r#""vael:os/service""#);
+        }
     }
     if cfg!(all(feature = "vael-otel", not(target_arch = "wasm32"))) {
         entries.push(r#""vael:otel""#);

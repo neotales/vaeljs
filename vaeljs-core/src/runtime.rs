@@ -291,7 +291,7 @@ pub(crate) fn effective_v8_memory_limit(limit: usize) -> usize {
     limit.max(MIN_V8_HEAP_LIMIT_BYTES)
 }
 
-/// Shared per-worker environment backing both `vael:env`, `vael:ansi`/`vael:fmt`
+/// Shared per-worker environment backing both `vael:os/env`, `vael:ansi`/`vael:fmt`
 /// env lookups, and `node:process` (`process.env`).
 #[cfg(any(
     feature = "vael-env",

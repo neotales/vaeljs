@@ -1,6 +1,6 @@
 //! Engine-neutral environment store, `PATH` manipulation, Bash/Windows
 //! expansion, bounded command substitution, and reversible shell diff core for
-//! `vael:env`.
+//! `vael:os/env`.
 //!
 //! Wraps [`neotales_env`] for process environment access, `PATH` composition,
 //! and [`EnvDiff`] rendering while adding:
@@ -30,8 +30,8 @@ use indexmap::IndexMap;
 pub use neotales_env::{EnvDiff, EnvError, Platform, Shell};
 use thiserror::Error;
 
-/// Canonical module specifier for `vael:env`.
-pub const SPECIFIER: &str = "vael:env";
+/// Canonical module specifier for `vael:os/env`.
+pub const SPECIFIER: &str = "vael:os/env";
 
 /// Default command-substitution output size cap (1 MiB).
 pub const DEFAULT_COMMAND_MAX_SIZE: usize = 1024 * 1024;

@@ -1,6 +1,6 @@
 import test from "vael:test";
 import assert from "vael:assert";
-import * as env from "vael:env";
+import * as env from "vael:os/env";
 import {
     DotenvDocument,
     expand,

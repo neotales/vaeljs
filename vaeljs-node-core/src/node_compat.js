@@ -44,6 +44,8 @@
     const fnCall = Function.prototype.call;
     const fnBind = Function.prototype.bind;
     const fnCallBind = (fn) => reflectApplyIntrinsic(fnBind, fnCall, [fn]);
+    // Captured before user code. Lazy `node:console` must not look up `.bind`.
+    const bootFnBind = Function.prototype.call.bind(Function.prototype.bind);
     const bootPromiseThen = fnCallBind(Promise.prototype.then);
     const bootArraySort = fnCallBind(Array.prototype.sort);
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);

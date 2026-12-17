@@ -1068,7 +1068,7 @@ fn virtual_fs_isolates_env_and_dotenv_from_host() {
     files.insert(
         "/main.js".to_owned(),
         br#"
-import * as env from "vael:env";
+import * as env from "vael:os/env";
 import * as dotenv from "vael:dotenv";
 import assert from "vael:assert";
 

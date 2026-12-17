@@ -776,13 +776,13 @@ parentPort.close();`;
     }
 });
 
-workerTest("worker vael:env is isolated from the subprocess OS environment", async () => {
+workerTest("worker vael:os/env is isolated from the subprocess OS environment", async () => {
     const childSource = `
         import { Worker } from "node:worker_threads";
         import process from "node:process";
         const source = \`
             import process from "node:process";
-            import * as env from "vael:env";
+            import * as env from "vael:os/env";
             import { parentPort } from "node:worker_threads";
             const result = {
                 processSentinel: process.env.VAEL_OS_HOST_SENTINEL,

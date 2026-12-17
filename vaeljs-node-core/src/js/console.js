@@ -216,6 +216,21 @@
         return lines.join("\n");
     }
 
+    // Defines an own data property through a null-prototype descriptor so an
+    // inherited `Object.prototype` setter cannot intercept the write.
+    function defineOwnData(target, key, value, enumerable) {
+        const desc = objectCreate(null);
+        desc.value = value;
+        desc.writable = true;
+        desc.enumerable = enumerable;
+        desc.configurable = true;
+        objectDefineProperty(target, key, desc);
+    }
+
+    function isVaelConsoleMethod(name) {
+        return name === "log" || name === "info" || name === "warn" || name === "error" || name === "debug";
+    }
+
     class Console {
         constructor(stdoutOrOpts, stderr, ignoreErrors) {
             let out;
@@ -274,14 +289,16 @@
                 );
             }
 
-            this._stdout = out;
-            this._stderr = err;
-            this._ignoreErrors = ignoreErr;
-            this._groupIndent = groupIndent;
-            this._groupDepth = 0;
-            this._inspectOpts = inspectOpts;
-            this._times = new Map();
-            this._counts = new Map();
+            // Own data properties. Assignment would invoke an inherited setter
+            // planted on `Object.prototype` before `defaultConsole` is built.
+            defineOwnData(this, "_stdout", out, true);
+            defineOwnData(this, "_stderr", err, true);
+            defineOwnData(this, "_ignoreErrors", ignoreErr, true);
+            defineOwnData(this, "_groupIndent", groupIndent, true);
+            defineOwnData(this, "_groupDepth", 0, true);
+            defineOwnData(this, "_inspectOpts", inspectOpts, true);
+            defineOwnData(this, "_times", new Map(), true);
+            defineOwnData(this, "_counts", new Map(), true);
         }
 
         _write(stream, text) {
@@ -426,58 +443,63 @@
         stderr: processMod.stderr,
     });
 
+    // Bootstrap capture from `node_compat.js` (eager) or `coreDeps` (lazy groups).
+    const bindFn = (fn, target) => bootFnBind(fn, target);
+
     const consoleMod = Object.freeze({
         Console,
-        assert: defaultConsole.assert.bind(defaultConsole),
-        clear: defaultConsole.clear.bind(defaultConsole),
-        count: defaultConsole.count.bind(defaultConsole),
-        countReset: defaultConsole.countReset.bind(defaultConsole),
-        debug: defaultConsole.debug.bind(defaultConsole),
-        dir: defaultConsole.dir.bind(defaultConsole),
-        error: defaultConsole.error.bind(defaultConsole),
-        group: defaultConsole.group.bind(defaultConsole),
-        groupCollapsed: defaultConsole.groupCollapsed.bind(defaultConsole),
-        groupEnd: defaultConsole.groupEnd.bind(defaultConsole),
-        info: defaultConsole.info.bind(defaultConsole),
-        log: defaultConsole.log.bind(defaultConsole),
-        table: defaultConsole.table.bind(defaultConsole),
-        time: defaultConsole.time.bind(defaultConsole),
-        timeEnd: defaultConsole.timeEnd.bind(defaultConsole),
-        timeLog: defaultConsole.timeLog.bind(defaultConsole),
-        trace: defaultConsole.trace.bind(defaultConsole),
-        warn: defaultConsole.warn.bind(defaultConsole),
+        assert: bindFn(Console.prototype.assert, defaultConsole),
+        clear: bindFn(Console.prototype.clear, defaultConsole),
+        count: bindFn(Console.prototype.count, defaultConsole),
+        countReset: bindFn(Console.prototype.countReset, defaultConsole),
+        debug: bindFn(Console.prototype.debug, defaultConsole),
+        dir: bindFn(Console.prototype.dir, defaultConsole),
+        error: bindFn(Console.prototype.error, defaultConsole),
+        group: bindFn(Console.prototype.group, defaultConsole),
+        groupCollapsed: bindFn(Console.prototype.groupCollapsed, defaultConsole),
+        groupEnd: bindFn(Console.prototype.groupEnd, defaultConsole),
+        info: bindFn(Console.prototype.info, defaultConsole),
+        log: bindFn(Console.prototype.log, defaultConsole),
+        table: bindFn(Console.prototype.table, defaultConsole),
+        time: bindFn(Console.prototype.time, defaultConsole),
+        timeEnd: bindFn(Console.prototype.timeEnd, defaultConsole),
+        timeLog: bindFn(Console.prototype.timeLog, defaultConsole),
+        trace: bindFn(Console.prototype.trace, defaultConsole),
+        warn: bindFn(Console.prototype.warn, defaultConsole),
     });
 
     // `import "node:console"` default, `process.getBuiltinModule`, and
-    // `Vael.getBuiltInModule` must be the installed console. Named exports that
-    // the installed object does not already own are copied non-enumerably so
-    // `Object.keys(console)` stays the five logging methods.
+    // `Vael.getBuiltInModule` must be the installed console. The five
+    // `vael:console` methods stay the bootstrap-captured own functions: a
+    // script that overwrites them on the installed object before the first
+    // import must not replace the trusted methods, and must not be treated as
+    // the `consoleMod` export. Every other `consoleMod` key is installed
+    // unconditionally and non-enumerably, replacing a spoofed own property,
+    // so `Object.keys(console)` stays the five logging methods.
     const nodeConsoleExport = (() => {
-        // Bootstrap snapshot passed on the frozen deps bag. The eager factory
-        // does not declare that binding; `typeof` on an undeclared name is safe.
+        // Bootstrap snapshots passed on the frozen deps bag. The eager factory
+        // does not declare those bindings; `typeof` on an undeclared name is safe.
         const installed = typeof bootstrapConsole === "undefined" ? undefined : bootstrapConsole;
         if (installed === null || (typeof installed !== "object" && typeof installed !== "function")) {
             return consoleMod;
         }
+        const captured = typeof bootstrapConsoleMethods === "undefined" ? undefined : bootstrapConsoleMethods;
         const names = objectKeys(consoleMod);
         for (let i = 0; i < names.length; i++) {
             const name = names[i];
-            let already = false;
             try {
-                already = hasOwn(installed, name);
-            } catch {
-                already = false;
-            }
-            if (already) continue;
-            try {
-                // Null prototype so `Object.prototype.get` / `set` pollution
-                // cannot break the descriptor install.
-                const desc = objectCreate(null);
-                desc.value = consoleMod[name];
-                desc.enumerable = false;
-                desc.configurable = true;
-                desc.writable = true;
-                objectDefineProperty(installed, name, desc);
+                if (isVaelConsoleMethod(name)) {
+                    const trusted = captured !== null
+                        && captured !== undefined
+                        && (typeof captured === "object" || typeof captured === "function")
+                        ? readOwnData(captured, name)
+                        : undefined;
+                    if (typeof trusted === "function") {
+                        defineOwnData(installed, name, trusted, true);
+                    }
+                    continue;
+                }
+                defineOwnData(installed, name, readOwnData(consoleMod, name), false);
             } catch {
                 return consoleMod;
             }

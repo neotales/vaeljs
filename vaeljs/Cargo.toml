@@ -52,7 +52,7 @@ config-yaml = ["vael-config", "vaeljs-core/config-yaml"]
 config-keepass = ["vael-config", "vaeljs-core/config-keepass"]
 # Enables `vael:dotenv` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-dotenv = ["vaeljs-core/vael-dotenv"]
-# Enables `vael:env` in `vaeljs-core`. Opt-outable with `--no-default-features`.
+# Enables `vael:os/env` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-env = ["vaeljs-core/vael-env"]
 # Enables `vael:error` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-error = ["vaeljs-core/vael-error"]

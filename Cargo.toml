@@ -211,7 +211,7 @@ neotales-sprig = "0.1.0"
 # Resilience policies (circuit breaker, bulkhead, hedging) and retry.
 neotales-resilience = "0.1.0"
 neotales-retry = "0.1.0"
-# Pure environment and dotenv primitives used by `vael:env` and `vael:dotenv`.
+# Pure environment and dotenv primitives used by `vael:os/env` and `vael:dotenv`.
 neotales-dotenv = "0.1.0"
 neotales-env = "0.1.0"
 # Layered configuration core for `vael:config` (published 0.1.0, MSRV 1.100).

@@ -130,8 +130,6 @@ interface VaelBuiltInModuleMap {
   "vael:config/keepass": typeof import("vael:config/keepass");
   /** Built-in `vael:dotenv` module object. @since 0.0.0-alpha.8 */
   "vael:dotenv": typeof import("vael:dotenv");
-  /** Built-in `vael:env` module object. @since 0.0.0-alpha.8 */
-  "vael:env": typeof import("vael:env");
   /** Built-in `vael:error` module object. @since 0.0.0-alpha.5 */
   "vael:error": typeof import("vael:error");
   /** Built-in `vael:exec` module object. @since 0.0.0-alpha.2 */
@@ -176,6 +174,8 @@ interface VaelBuiltInModuleMap {
   "vael:os": typeof import("vael:os");
   /** Built-in `vael:os/dirs` module object. @since 0.0.0-alpha.2 */
   "vael:os/dirs": typeof import("vael:os/dirs");
+  /** Built-in `vael:os/env` module object. @since 0.0.0-alpha.8 */
+  "vael:os/env": typeof import("vael:os/env");
   /** Built-in `vael:os/keyring` module object. @since 0.0.0-alpha.8 */
   "vael:os/keyring": typeof import("vael:os/keyring");
   /** Built-in `vael:os/proc` module object. @since 0.0.0-alpha.8 */

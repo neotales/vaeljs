@@ -1,5 +1,5 @@
-// The `env` built-in module as seen by `import ... from "vael:env"`.
-const env = Vael.getBuiltInModule("vael:env");
+// The `env` built-in module as seen by `import ... from "vael:os/env"`.
+const env = Vael.getBuiltInModule("vael:os/env");
 
 export const get = env.get;
 export const set = env.set;

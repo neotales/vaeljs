@@ -667,7 +667,7 @@ function createVaelDotenv(deps) {
 
     function expandRecord(data, options, pendingWrites, literalKeys) {
         if (envMod == null) {
-            throw new makeError("vael:dotenv expand requires vael:env to be enabled");
+            throw new makeError("vael:dotenv expand requires vael:os/env to be enabled");
         }
         const entries = collectStringRecord(data, false, "expand", true);
         const { userGet, userSet, parsed } = parseExpandConfig(options, "expand");
@@ -1074,7 +1074,7 @@ function createVaelDotenv(deps) {
 
     function load(source, options) {
         if (envMod == null) {
-            throw new makeError("vael:dotenv load requires vael:env to be enabled");
+            throw new makeError("vael:dotenv load requires vael:os/env to be enabled");
         }
         const config = validateLoadOptions(snapshotExpandOptions(options));
         let order = [];

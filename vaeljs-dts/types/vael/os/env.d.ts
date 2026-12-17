@@ -8,7 +8,7 @@
  *
  * @example
  * ```ts
- * import { EnvDiff, expand, get, prependPath, set } from "vael:env";
+ * import { EnvDiff, expand, get, prependPath, set } from "vael:os/env";
  *
  * set("APP_MODE", "production");
  * console.log(get("APP_MODE")); // "production"
@@ -21,7 +21,7 @@
  *
  * @since 0.0.0-alpha.8
  */
-declare module "vael:env" {
+declare module "vael:os/env" {
   /**
    * Target shell dialect accepted by `EnvDiff.render`.
    *
@@ -170,7 +170,7 @@ declare module "vael:env" {
      * @param message Optional custom error message.
      * @example
      * ```ts
-     * import { UnpermittedCommandError } from "vael:env";
+     * import { UnpermittedCommandError } from "vael:os/env";
      *
      * const err = new UnpermittedCommandError("curl https://example.com");
      * console.log(err.code, err.command);
@@ -193,7 +193,7 @@ declare module "vael:env" {
      * @throws {RangeError} if the per-runtime `EnvDiff` handle limit is exceeded.
      * @example
      * ```ts
-     * import { EnvDiff } from "vael:env";
+     * import { EnvDiff } from "vael:os/env";
      *
      * const diff = new EnvDiff().set("MODE", "release");
      * console.log(diff.render("bash"));
@@ -212,7 +212,7 @@ declare module "vael:env" {
      * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`) when `key` is invalid or `value` contains NUL bytes.
      * @example
      * ```ts
-     * import { EnvDiff } from "vael:env";
+     * import { EnvDiff } from "vael:os/env";
      *
      * const script = new EnvDiff().set("PORT", "8080").render("sh");
      * console.log(script);
@@ -230,7 +230,7 @@ declare module "vael:env" {
      * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`) when `key` is invalid.
      * @example
      * ```ts
-     * import { EnvDiff } from "vael:env";
+     * import { EnvDiff } from "vael:os/env";
      *
      * const script = new EnvDiff().unset("OLD_VAR").render("bash");
      * console.log(script);
@@ -249,7 +249,7 @@ declare module "vael:env" {
      * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`) when `key` is invalid or `entry` contains NUL bytes.
      * @example
      * ```ts
-     * import { EnvDiff } from "vael:env";
+     * import { EnvDiff } from "vael:os/env";
      *
      * const script = new EnvDiff().pathPrepend("PATH", "/opt/bin").render("zsh");
      * console.log(script);
@@ -268,7 +268,7 @@ declare module "vael:env" {
      * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`) when `key` is invalid or `entry` contains NUL bytes.
      * @example
      * ```ts
-     * import { EnvDiff } from "vael:env";
+     * import { EnvDiff } from "vael:os/env";
      *
      * const script = new EnvDiff().pathAppend("PATH", "/usr/local/bin").render("fish");
      * console.log(script);
@@ -287,7 +287,7 @@ declare module "vael:env" {
      * @throws {Error} (`"VAEL_ENV_INVALID_OPTION"`) when a recorded path entry or Nushell key is invalid.
      * @example
      * ```ts
-     * import { EnvDiff } from "vael:env";
+     * import { EnvDiff } from "vael:os/env";
      *
      * const diff = new EnvDiff().set("APP_ENV", "prod").unset("DEBUG");
      * console.log(diff.render("pwsh"));
@@ -305,7 +305,7 @@ declare module "vael:env" {
    * @throws {TypeError} when `key` is not a string.
    * @example
    * ```ts
-   * import { get, set } from "vael:env";
+   * import { get, set } from "vael:os/env";
    *
    * set("GREETING", "hello");
    * console.log(get("GREETING")); // "hello"
@@ -323,7 +323,7 @@ declare module "vael:env" {
    * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) on invalid key, NUL byte in value, or host environment failure.
    * @example
    * ```ts
-   * import { get, set } from "vael:env";
+   * import { get, set } from "vael:os/env";
    *
    * set("LOG_LEVEL", "info");
    * console.log(get("LOG_LEVEL"));
@@ -340,7 +340,7 @@ declare module "vael:env" {
    * @throws {TypeError} when `key` is not a string.
    * @example
    * ```ts
-   * import { has, set } from "vael:env";
+   * import { has, set } from "vael:os/env";
    *
    * set("FEATURE_X", "");
    * console.log(has("FEATURE_X")); // true
@@ -357,7 +357,7 @@ declare module "vael:env" {
    * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_SET_FAILED"`) on invalid key or host environment failure.
    * @example
    * ```ts
-   * import { has, remove, set } from "vael:env";
+   * import { has, remove, set } from "vael:os/env";
    *
    * set("TEMP_KEY", "1");
    * remove("TEMP_KEY");
@@ -373,7 +373,7 @@ declare module "vael:env" {
    * @returns Plain object mapping variable names to their string values.
    * @example
    * ```ts
-   * import { set, toObject } from "vael:env";
+   * import { set, toObject } from "vael:os/env";
    *
    * set("APP_NAME", "vael");
    * const snapshot = toObject();
@@ -391,7 +391,7 @@ declare module "vael:env" {
    * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) on invalid key, NUL byte in value, or host failure.
    * @example
    * ```ts
-   * import { get, merge } from "vael:env";
+   * import { get, merge } from "vael:os/env";
    *
    * merge({ A: "1", B: "2", OLD: undefined });
    * console.log(get("A"), get("OLD"));
@@ -408,7 +408,7 @@ declare module "vael:env" {
    * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) on invalid key, NUL byte in value, or host failure.
    * @example
    * ```ts
-   * import { get, set, union } from "vael:env";
+   * import { get, set, union } from "vael:os/env";
    *
    * set("PORT", "9000");
    * union({ PORT: "3000", HOST: "localhost" });
@@ -433,7 +433,7 @@ declare module "vael:env" {
    * @returns Home directory path or `undefined`.
    * @example
    * ```ts
-   * import { home } from "vael:env";
+   * import { home } from "vael:os/env";
    *
    * console.log(home() ?? "/tmp");
    * ```
@@ -448,7 +448,7 @@ declare module "vael:env" {
    * @returns Hostname string or `undefined`.
    * @example
    * ```ts
-   * import { hostname } from "vael:env";
+   * import { hostname } from "vael:os/env";
    *
    * console.log(hostname() ?? "localhost");
    * ```
@@ -463,7 +463,7 @@ declare module "vael:env" {
    * @returns Shell path or `undefined`.
    * @example
    * ```ts
-   * import { shell } from "vael:env";
+   * import { shell } from "vael:os/env";
    *
    * console.log(shell() ?? "/bin/sh");
    * ```
@@ -477,7 +477,7 @@ declare module "vael:env" {
    * @returns OS string or `undefined`.
    * @example
    * ```ts
-   * import { os } from "vael:env";
+   * import { os } from "vael:os/env";
    *
    * console.log(os() ?? "unknown");
    * ```
@@ -492,7 +492,7 @@ declare module "vael:env" {
    * @returns Username string or `undefined`.
    * @example
    * ```ts
-   * import { user } from "vael:env";
+   * import { user } from "vael:os/env";
    *
    * console.log(user() ?? "nobody");
    * ```
@@ -506,7 +506,7 @@ declare module "vael:env" {
    * @returns Raw `PATH` string.
    * @example
    * ```ts
-   * import { path } from "vael:env";
+   * import { path } from "vael:os/env";
    *
    * console.log(path());
    * ```
@@ -520,7 +520,7 @@ declare module "vael:env" {
    * @returns Raw `PATH` string.
    * @example
    * ```ts
-   * import { getPath } from "vael:env";
+   * import { getPath } from "vael:os/env";
    *
    * console.log(getPath());
    * ```
@@ -536,7 +536,7 @@ declare module "vael:env" {
    * @throws {Error} (`"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) if `value` contains NUL bytes or host update fails.
    * @example
    * ```ts
-   * import { getPath, setPath } from "vael:env";
+   * import { getPath, setPath } from "vael:os/env";
    *
    * setPath("/usr/local/bin:/usr/bin");
    * console.log(getPath());
@@ -554,7 +554,7 @@ declare module "vael:env" {
    * @throws {TypeError} when `value` is provided (not `undefined`) and not a string.
    * @example
    * ```ts
-   * import { splitPath } from "vael:env";
+   * import { splitPath } from "vael:os/env";
    *
    * console.log(splitPath("/usr/bin:/bin")); // ["/usr/bin", "/bin"]
    * ```
@@ -571,7 +571,7 @@ declare module "vael:env" {
    * @throws {Error} (`"VAEL_ENV_NUL_VALUE"`) if any entry contains NUL bytes.
    * @example
    * ```ts
-   * import { joinPath } from "vael:env";
+   * import { joinPath } from "vael:os/env";
    *
    * console.log(joinPath(["/opt/bin", "/usr/bin"]));
    * ```
@@ -587,7 +587,7 @@ declare module "vael:env" {
    * @throws {Error} (`"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) if `entry` contains NUL bytes or host update fails.
    * @example
    * ```ts
-   * import { hasPath, prependPath } from "vael:env";
+   * import { hasPath, prependPath } from "vael:os/env";
    *
    * prependPath("/opt/bin");
    * console.log(hasPath("/opt/bin")); // true
@@ -604,7 +604,7 @@ declare module "vael:env" {
    * @throws {Error} (`"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) if `entry` contains NUL bytes or host update fails.
    * @example
    * ```ts
-   * import { appendPath, hasPath } from "vael:env";
+   * import { appendPath, hasPath } from "vael:os/env";
    *
    * appendPath("/usr/local/bin");
    * console.log(hasPath("/usr/local/bin")); // true
@@ -621,7 +621,7 @@ declare module "vael:env" {
    * @throws {TypeError} when `entry` is not a string.
    * @example
    * ```ts
-   * import { appendPath, hasPath } from "vael:env";
+   * import { appendPath, hasPath } from "vael:os/env";
    *
    * appendPath("/opt/tools");
    * console.log(hasPath("/opt/tools")); // true
@@ -638,7 +638,7 @@ declare module "vael:env" {
    * @throws {Error} (`"VAEL_ENV_SET_FAILED"`) if host `PATH` update fails.
    * @example
    * ```ts
-   * import { hasPath, prependPath, removePath } from "vael:env";
+   * import { hasPath, prependPath, removePath } from "vael:os/env";
    *
    * prependPath("/tmp/bin");
    * removePath("/tmp/bin");
@@ -657,7 +657,7 @@ declare module "vael:env" {
    * @throws {Error} (`"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) if `newEntry` contains NUL bytes or host update fails.
    * @example
    * ```ts
-   * import { hasPath, prependPath, replacePath } from "vael:env";
+   * import { hasPath, prependPath, replacePath } from "vael:os/env";
    *
    * prependPath("/tmp/v1");
    * replacePath("/tmp/v1", "/tmp/v2");
@@ -681,7 +681,7 @@ declare module "vael:env" {
    * @throws {Error} with `.code` `"VAEL_ENV_SYNTAX"` (malformed template), `"VAEL_ENV_REQUIRED"` (`${VAR:?}` / `${VAR?}`), `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, or `"VAEL_UNSUPPORTED_PLATFORM"`.
    * @example
    * ```ts
-   * import { expand } from "vael:env";
+   * import { expand } from "vael:os/env";
    *
    * const url = expand("https://${HOST:-localhost}:${PORT:-8080}", {
    *   get: (k) => (k === "PORT" ? "9090" : undefined),
@@ -706,7 +706,7 @@ declare module "vael:env" {
    * @throws {Error} with `.code` `"VAEL_ENV_SYNTAX"` (malformed template), `"VAEL_ENV_REQUIRED"` (`${VAR:?}` / `${VAR?}`), `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, or `"VAEL_UNSUPPORTED_PLATFORM"`.
    * @example
    * ```ts
-   * import { expandAsync } from "vael:env";
+   * import { expandAsync } from "vael:os/env";
    *
    * const conn = await expandAsync("postgres://${DB_PASS}", {
    *   get: () => "vault://db/pass",

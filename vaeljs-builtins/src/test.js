@@ -570,18 +570,43 @@ function createVaelTest(host, intrinsics) {
     }
 
     /**
-     * Recursively reduce a test result to a non-thenable wrapper.
+     * Reduce a test result to a non-thenable wrapper in constant stack depth.
      *
      * A genuine native Promise is observed through the host's native Promise
      * observation hook, which attaches settlement handlers without reading
      * `then`, `constructor`, or `Symbol.species`. A non-native thenable has
      * its `then` read once, is called once, and its first settlement is
      * captured without letting native resolution assimilate the payload.
-     * Cycles and chains longer than `TEST_MAX_CHAIN` fail rather than
-     * starving the timeout.
+     * A synchronous thenable chain is drained by a trampoline: while `step`
+     * is on the stack, a fulfilled settlement stores the next task and
+     * returns instead of recursing. Cycles and chains longer than
+     * `TEST_MAX_CHAIN` fail rather than starving the timeout.
      */
     function testResolveValue(value, seen, depth, name, firstThen) {
         return sealPromise(function (resolve, reject) {
+            let inStep = false;
+            let nextTask = null;
+            function continueStep(current, nextDepth, thenOverride) {
+                if (inStep) {
+                    nextTask = { current, nextDepth, thenOverride };
+                    return;
+                }
+                runLoop(current, nextDepth, thenOverride);
+            }
+            function runLoop(current, nextDepth, thenOverride) {
+                inStep = true;
+                try {
+                    let task = { current, nextDepth, thenOverride };
+                    while (true) {
+                        step(task.current, task.nextDepth, task.thenOverride);
+                        if (nextTask === null) break;
+                        task = nextTask;
+                        nextTask = null;
+                    }
+                } finally {
+                    inStep = false;
+                }
+            }
             function step(current, nextDepth, thenOverride) {
                 if (nextDepth > TEST_MAX_CHAIN) {
                     reject(testChainError(name));
@@ -602,7 +627,7 @@ function createVaelTest(host, intrinsics) {
                         observePromiseOp(
                             current,
                             function (fulfilled) {
-                                step(fulfilled, nextDepth + 1, undefined);
+                                continueStep(fulfilled, nextDepth + 1, undefined);
                             },
                             function (reason) {
                                 reject(reason);
@@ -632,7 +657,15 @@ function createVaelTest(host, intrinsics) {
                     if (settled) return;
                     settled = true;
                     if (status === "rejected") reject(payload);
-                    else step(payload, nextDepth + 1, undefined);
+                    else if (inStep) {
+                        nextTask = {
+                            current: payload,
+                            nextDepth: nextDepth + 1,
+                            thenOverride: undefined,
+                        };
+                    } else {
+                        runLoop(payload, nextDepth + 1, undefined);
+                    }
                 };
                 try {
                     callThen(
@@ -649,7 +682,7 @@ function createVaelTest(host, intrinsics) {
                     settle("rejected", error);
                 }
             }
-            step(value, depth, firstThen);
+            runLoop(value, depth, firstThen);
         });
     }
 
@@ -857,12 +890,27 @@ function createVaelTest(host, intrinsics) {
                     }
                     // A node:timers callback runs as a microtask of an async op.
                     // That op can leave the pending set before the callback's
-                    // rejection is queued. One more turn lets dispatch_rejections
-                    // record it before this verdict is treated as idle.
-                    testDrain(undefined, function () {
-                        if (typeof testFlushUnhandled === "function") testFlushUnhandled();
-                        done(!testEventLoopHasMoreWork());
-                    });
+                    // rejection is queued, and the ref'd hold op is created only
+                    // inside that continuation. A same-turn microtask can observe
+                    // idle before the continuation runs. One host timer turn lets
+                    // dispatch_rejections record it before this verdict is idle.
+                    const finishIdle = function () {
+                        // The probe op can still be pending inside its own callback.
+                        // One microtask lets that op drop out before the idle check.
+                        yieldTurn(function () {
+                            if (typeof testFlushUnhandled === "function") testFlushUnhandled();
+                            if (testEventLoopHasMoreWork()) {
+                                turn();
+                                return;
+                            }
+                            done(true);
+                        });
+                    };
+                    try {
+                        testCreateTimer(finishIdle, 0, undefined, false, true, false);
+                    } catch {
+                        yieldTurn(finishIdle);
+                    }
                     return;
                 }
                 turn();

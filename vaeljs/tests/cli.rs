@@ -1347,9 +1347,6 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     if cfg!(feature = "vael-dotenv") {
         expected_specifiers.push("vael:dotenv");
     }
-    if cfg!(feature = "vael-env") {
-        expected_specifiers.push("vael:env");
-    }
     if cfg!(feature = "vael-error") {
         expected_specifiers.push("vael:error");
     }
@@ -1400,6 +1397,9 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
         expected_specifiers.push("vael:nats");
     }
     expected_specifiers.extend(["vael:os", "vael:os/dirs"]);
+    if cfg!(feature = "vael-env") {
+        expected_specifiers.push("vael:os/env");
+    }
     if cfg!(feature = "vael-os-facades") {
         expected_specifiers.push("vael:os/keyring");
     }
@@ -1887,7 +1887,7 @@ fn expected_help() -> String {
 
     #[cfg(feature = "vael-env")]
     let eval_example =
-        "vjs MY_VAR=test -e \"import { get } from 'vael:env'; console.log(get('MY_VAR'));\"";
+        "vjs MY_VAR=test -e \"import { get } from 'vael:os/env'; console.log(get('MY_VAR'));\"";
     #[cfg(not(feature = "vael-env"))]
     let eval_example = "vjs -e \"console.log(1 + 1);\"";
 
@@ -7554,12 +7554,12 @@ fn eval_rejects_missing_duplicate_file_and_subcommand() {
 fn inline_env_reaches_vael_env_process_and_a_child() {
     let project = Project::new();
     let code = r#"
-import { get } from "vael:env";
+import { get } from "vael:os/env";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
 if (get("MY_VAR") !== "from-inline") process.exit(2);
 if (process.env.MY_VAR !== "from-inline") process.exit(3);
-const child = spawnSync(process.execPath, ["-e", "import { get } from 'vael:env'; import process from 'node:process'; if (get('MY_VAR') !== 'from-inline' || process.env.MY_VAR !== 'from-inline') process.exit(4);"], { encoding: "utf8" });
+const child = spawnSync(process.execPath, ["-e", "import { get } from 'vael:os/env'; import process from 'node:process'; if (get('MY_VAR') !== 'from-inline' || process.env.MY_VAR !== 'from-inline') process.exit(4);"], { encoding: "utf8" });
 if (child.error) {
   console.error(String(child.error));
   process.exit(6);
@@ -7582,7 +7582,7 @@ console.log("child-ok");
             "BAR=hello world",
             "BAZ=",
             "-e",
-            "import { get } from 'vael:env'; console.log(JSON.stringify(get('FOO'))); console.log(JSON.stringify(get('BAR'))); console.log(JSON.stringify(get('BAZ')));",
+            "import { get } from 'vael:os/env'; console.log(JSON.stringify(get('FOO'))); console.log(JSON.stringify(get('BAR'))); console.log(JSON.stringify(get('BAZ')));",
         ],
     );
     assert_eq!(values.status.code(), Some(0), "{}", stderr(&values));
@@ -7590,7 +7590,7 @@ console.log("child-ok");
 
     project.write(
         "env.test.js",
-        "import test from \"vael:test\";\nimport { get } from \"vael:env\";\ntest(\"sees inline env\", () => { if (get(\"A\") !== \"1\" || get(\"B\") !== \"2\") throw new Error(\"missing\"); });\n",
+        "import test from \"vael:test\";\nimport { get } from \"vael:os/env\";\ntest(\"sees inline env\", () => { if (get(\"A\") !== \"1\" || get(\"B\") !== \"2\") throw new Error(\"missing\"); });\n",
     );
     let test_file = project.path("env.test.js");
     let test_out = vaeljs_command()
@@ -7674,14 +7674,14 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
         assert!(!text.contains("add <specifier>"), "{text}");
         assert!(!text.contains("install —"), "{text}");
     }
-    // The eval example must be the one this build actually prints. `vael:env`
+    // The eval example must be the one this build actually prints. `vael:os/env`
     // is absent when that feature is disabled, matching `expected_help()`.
     #[cfg(feature = "vael-env")]
     assert!(
         text.contains(
-            "vjs MY_VAR=test -e \"import { get } from 'vael:env'; console.log(get('MY_VAR'));\""
+            "vjs MY_VAR=test -e \"import { get } from 'vael:os/env'; console.log(get('MY_VAR'));\""
         ),
-        "missing vael:env eval example: {text}"
+        "missing vael:os/env eval example: {text}"
     );
     #[cfg(not(feature = "vael-env"))]
     {
@@ -7689,7 +7689,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
             text.contains("vjs -e \"console.log(1 + 1);\""),
             "missing plain eval example: {text}"
         );
-        assert!(!text.contains("vael:env"), "{text}");
+        assert!(!text.contains("vael:os/env"), "{text}");
     }
 
     let with_env = run_args(&["FOO=1", "--help"]);
@@ -7841,7 +7841,7 @@ fn task_shorthand_loses_to_files_builtins_and_no_config() {
     {
         project.write(
             "env-file.vjs",
-            "import { get } from 'vael:env'; console.log(get('ENV'));\n",
+            "import { get } from 'vael:os/env'; console.log(get('ENV'));\n",
         );
         let with_env = run_tasks(dir, &["ENV=prod", "./env-file.vjs"]);
         assert_eq!(with_env.status.code(), Some(0), "{}", stderr(&with_env));

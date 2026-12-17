@@ -159,8 +159,10 @@ function installVaelConsole(host) {
     };
 
     const appendEscaped = (out, code, keepNewlineTab) => {
-        if (code === 92) return out + "\\\\";
-        if (code === 39) return out + "\\'";
+        // Quoted nested strings escape `\` and `'`. Top-level unquoted
+        // arguments (`keepNewlineTab`) emit both verbatim.
+        if (!keepNewlineTab && code === 92) return out + "\\\\";
+        if (!keepNewlineTab && code === 39) return out + "\\'";
         if (code === 10) return keepNewlineTab ? out + "\n" : out + "\\n";
         if (code === 13) return out + "\\r";
         if (code === 9) return keepNewlineTab ? out + "\t" : out + "\\t";

@@ -1,4 +1,4 @@
-//! V8/`deno_core` host ops for `vael:env`.
+//! V8/`deno_core` host ops for `vael:os/env`.
 //!
 //! All process environment access, `PATH` composition, template AST parsing,
 //! bounded command substitution, and [`EnvDiff`] rendering live in
@@ -1071,5 +1071,5 @@ deno_core::extension!(
     state = |state| {
         state.put(EnvState::capture());
     },
-    docs = "Environment, PATH, expansion, and shell diff ops behind `Vael.getBuiltInModule(\"vael:env\")`."
+    docs = "Environment, PATH, expansion, and shell diff ops behind `Vael.getBuiltInModule(\"vael:os/env\")`."
 );

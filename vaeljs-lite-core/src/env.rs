@@ -1,4 +1,4 @@
-//! Native `vael:env` bindings for QuickJS.
+//! Native `vael:os/env` bindings for QuickJS.
 //!
 //! Every runtime owns a per-runtime [`SharedEnvStore`](super::vael::SharedEnvStore)
 //! overlay seeded from the host process environment on native targets and
@@ -32,10 +32,10 @@ use vaeljs_std::env::{
 
 use crate::native::{define_own_prop, freeze_native, new_null_proto_object, set_null_proto};
 
-/// Canonical module specifier for `vael:env`.
+/// Canonical module specifier for `vael:os/env`.
 pub(super) const SPECIFIER: &str = vaeljs_std::env::SPECIFIER;
 
-/// Exact sorted named exports of `vael:env`.
+/// Exact sorted named exports of `vael:os/env`.
 pub(super) const EXPORTS: &[&str] = &[
     "EnvDiff",
     "UnpermittedCommandError",
@@ -879,7 +879,7 @@ fn host_diff_render<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
     ok_result(&ctx, rendered)
 }
 
-/// Creates the frozen public registry object for `vael:env`.
+/// Creates the frozen public registry object for `vael:os/env`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>, in_virtual_fs: bool) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(FACTORY_SOURCE)?;
     let host = new_null_proto_object(ctx)?;
@@ -1062,7 +1062,7 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>, in_virtual_fs: bool) -> Result<Object<
     Ok(module)
 }
 
-/// Native QuickJS module served for `vael:env`.
+/// Native QuickJS module served for `vael:os/env`.
 pub(super) struct EnvModule;
 
 impl ModuleDef for EnvModule {

@@ -678,7 +678,7 @@ enum Input {
 /// Applies inline `KEY=VALUE` assignments before any environment is read.
 ///
 /// Must run on the main thread, before [`resolve_allow_remote`] and before a
-/// [`Runtime`] is built, so `VAELJS_ALLOW_REMOTE`, `vael:env`, `node:process`,
+/// [`Runtime`] is built, so `VAELJS_ALLOW_REMOTE`, `vael:os/env`, `node:process`,
 /// and child processes all observe the same values. The last assignment of a
 /// repeated key wins because writes happen in order. Errors name the key and
 /// never echo the value.
@@ -2499,7 +2499,7 @@ Docs: https://vaeljs.com/cli/commands/
 ///
 /// Kept to one screen. Module lists and remote limits live at the docs URL.
 /// Every option named here is one the parser accepts. The `-e` example uses
-/// `vael:env` only when that feature is enabled; otherwise it is a plain
+/// `vael:os/env` only when that feature is enabled; otherwise it is a plain
 /// `console.log` so the sample still runs.
 fn help(prog_name: &str) -> String {
     // `concat!` keeps the leading spaces. A `\` line continuation would drop them.
@@ -2536,11 +2536,11 @@ fn help(prog_name: &str) -> String {
     #[cfg(not(feature = "npm"))]
     let add_install_lines = "";
 
-    // The eval example must be runnable on this build. `vael:env` is absent when
+    // The eval example must be runnable on this build. `vael:os/env` is absent when
     // that feature is disabled.
     #[cfg(feature = "vael-env")]
     let eval_example = format!(
-        "{prog_name} MY_VAR=test -e \"import {{ get }} from 'vael:env'; console.log(get('MY_VAR'));\""
+        "{prog_name} MY_VAR=test -e \"import {{ get }} from 'vael:os/env'; console.log(get('MY_VAR'));\""
     );
     #[cfg(not(feature = "vael-env"))]
     let eval_example = format!("{prog_name} -e \"console.log(1 + 1);\"");
@@ -3654,14 +3654,14 @@ mod tests {
         #[cfg(feature = "vael-env")]
         assert!(
             text.contains(
-                "vjs MY_VAR=test -e \"import { get } from 'vael:env'; console.log(get('MY_VAR'));\""
+                "vjs MY_VAR=test -e \"import { get } from 'vael:os/env'; console.log(get('MY_VAR'));\""
             ),
             "{text}"
         );
         #[cfg(not(feature = "vael-env"))]
         {
             assert!(text.contains("vjs -e \"console.log(1 + 1);\""), "{text}");
-            assert!(!text.contains("vael:env"), "{text}");
+            assert!(!text.contains("vael:os/env"), "{text}");
         }
         let renamed = super::help("my-vjs");
         assert!(renamed.contains("my-vjs [KEY=VALUE...]"));

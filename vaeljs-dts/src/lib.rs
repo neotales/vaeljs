@@ -223,7 +223,7 @@ const VAEL_DARWIN_PLIST_DTS: &str = include_str!("../types/vael/darwin/plist.d.t
 const VAEL_DB_DTS: &str = include_str!("../types/vael/db.d.ts");
 const VAEL_DB_MIGRATE_DTS: &str = include_str!("../types/vael/db/migrate.d.ts");
 const VAEL_DOTENV_DTS: &str = include_str!("../types/vael/dotenv.d.ts");
-const VAEL_ENV_DTS: &str = include_str!("../types/vael/env.d.ts");
+const VAEL_ENV_DTS: &str = include_str!("../types/vael/os/env.d.ts");
 const VAEL_ERROR_DTS: &str = include_str!("../types/vael/error.d.ts");
 const VAEL_EXEC_DTS: &str = include_str!("../types/vael/exec.d.ts");
 const VAEL_FETCH_DTS: &str = include_str!("../types/vael/fetch.d.ts");
@@ -441,11 +441,6 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_DOTENV_DTS,
     },
     DtsFile {
-        path: "vael/env.d.ts",
-        specifier: Some("vael:env"),
-        content: VAEL_ENV_DTS,
-    },
-    DtsFile {
         path: "vael/error.d.ts",
         specifier: Some("vael:error"),
         content: VAEL_ERROR_DTS,
@@ -569,6 +564,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/os/dirs.d.ts",
         specifier: Some("vael:os/dirs"),
         content: VAEL_OS_DIRS_DTS,
+    },
+    DtsFile {
+        path: "vael/os/env.d.ts",
+        specifier: Some("vael:os/env"),
+        content: VAEL_ENV_DTS,
     },
     DtsFile {
         path: "vael/os/keyring.d.ts",
@@ -1094,11 +1094,6 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_DOTENV_DTS,
     },
     DtsFile {
-        path: "vael/env.d.ts",
-        specifier: Some("vael:env"),
-        content: VAEL_ENV_DTS,
-    },
-    DtsFile {
         path: "vael/error.d.ts",
         specifier: Some("vael:error"),
         content: VAEL_ERROR_DTS,
@@ -1212,6 +1207,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/os/dirs.d.ts",
         specifier: Some("vael:os/dirs"),
         content: VAEL_OS_DIRS_DTS,
+    },
+    DtsFile {
+        path: "vael/os/env.d.ts",
+        specifier: Some("vael:os/env"),
+        content: VAEL_ENV_DTS,
     },
     DtsFile {
         path: "vael/os/keyring.d.ts",
@@ -2196,7 +2196,7 @@ const DOTENV_EXPORTS: ModuleExports = ModuleExports {
 };
 
 const ENV_EXPORTS: ModuleExports = ModuleExports {
-    specifier: "vael:env",
+    specifier: "vael:os/env",
     exports: &[
         "EnvDiff",
         "UnpermittedCommandError",
@@ -4430,7 +4430,6 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     DB_EXPORTS,
     DB_MIGRATE_EXPORTS,
     DOTENV_EXPORTS,
-    ENV_EXPORTS,
     ERROR_EXPORTS,
     EXEC_EXPORTS,
     FETCH_EXPORTS,
@@ -4456,6 +4455,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NATS_EXPORTS,
     OS_EXPORTS,
     OS_DIRS_EXPORTS,
+    ENV_EXPORTS,
     OS_KEYRING_EXPORTS,
     OS_PROC_EXPORTS,
     OS_RELEASE_EXPORTS,
@@ -4561,7 +4561,6 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     DARWIN_LAUNCHD_EXPORTS,
     DARWIN_PLIST_EXPORTS,
     DOTENV_EXPORTS,
-    ENV_EXPORTS,
     ERROR_EXPORTS,
     EXEC_EXPORTS,
     FETCH_EXPORTS,
@@ -4585,6 +4584,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     METRICS_EXPORTS,
     OS_EXPORTS,
     OS_DIRS_EXPORTS,
+    ENV_EXPORTS,
     OS_KEYRING_EXPORTS,
     OS_PROC_EXPORTS,
     OS_RELEASE_EXPORTS,

@@ -1122,7 +1122,7 @@ pub(super) struct NodeCompatState {
     pub(super) sqlite: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) web_globals: Persistent<Value<'static>>,
     pub(super) get_builtin: Persistent<Function<'static>>,
-    /// Worker-owned environment store shared with `vael:env`; `None` on the main
+    /// Worker-owned environment store shared with `vael:os/env`; `None` on the main
     /// thread, where reads go to the live process environment.
     pub(super) worker_env: Option<Rc<RefCell<crate::vael::SharedEnvStore>>>,
     /// Worker-owned `process.env` fallback snapshot when `worker_env` is seeded
@@ -8547,6 +8547,10 @@ pub(super) fn install<'js>(
         crate::worker_threads::install_host(ctx, &host, install, reactor)?;
     }
 
+    // Snapshot the installed console before user code can replace it. The
+    // core factory reads this own property and must not touch the global.
+    let bootstrap_console = ctx.globals().get::<_, Value>("console")?;
+    host.set("bootstrapConsole", bootstrap_console)?;
     freeze_native(ctx, &host)?;
     let load_group = Function::new(
         ctx.clone(),

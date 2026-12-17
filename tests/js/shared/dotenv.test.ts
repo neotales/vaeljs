@@ -10,7 +10,7 @@ import {
     stringify,
     stringifyDocument,
 } from "vael:dotenv";
-import * as env from "vael:env";
+import * as env from "vael:os/env";
 
 function cleanupKeys(keys: string[]): void {
     for (const k of keys) {
@@ -124,7 +124,7 @@ test("DotenvDocument preserves structure, supports edits, remove, merge, and inv
     );
 });
 
-test("expand expands against data + vael:env without mutating process env unless := stores", () => {
+test("expand expands against data + vael:os/env without mutating process env unless := stores", () => {
     const hostKey = "VAEL_DOTENV_HOST_KEY";
     const fallbackKey = "VAEL_DOTENV_UNSET_FALLBACK";
     const assignKey = "VAEL_DOTENV_ASSIGNED";
@@ -157,7 +157,7 @@ test("expand expands against data + vael:env without mutating process env unless
     }
 });
 
-test("load parses, expands, and writes into vael:env respecting override", () => {
+test("load parses, expands, and writes into vael:os/env respecting override", () => {
     const kExisting = "VAEL_DOTENV_LOAD_EXISTING";
     const kNew = "VAEL_DOTENV_LOAD_NEW";
     const kRef = "VAEL_DOTENV_LOAD_REF";

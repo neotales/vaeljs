@@ -63,7 +63,7 @@ vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-
 # The `vael:dotenv` pure dotenv parser, document builder, and expansion module
 # backed by `vaeljs-std/dotenv`. Opt-outable with `--no-default-features`.
 vael-dotenv = ["vaeljs-std/dotenv", "dep:serde_json"]
-# The `vael:env` process/store environment, PATH, expansion, and shell diff
+# The `vael:os/env` process/store environment, PATH, expansion, and shell diff
 # module backed by `vaeljs-std/env`. Opt-outable with `--no-default-features`.
 vael-env = ["vaeljs-std/env", "dep:serde", "dep:serde_json"]
 # The shared `vael:error` tagged error and cause-chain module backed by `vaeljs-builtins/error`.

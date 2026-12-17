@@ -15,7 +15,7 @@ const LAYOUT_TEMPLATE = `{{define "layout"}}<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{block "title" .}}VaelJS Tasks{{end}}</title>
+  {{block "title" .}}<title>VaelJS Tasks</title>{{end}}
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
@@ -40,7 +40,7 @@ const TASK_ITEM_PARTIAL = `<li class="task-item{{if .done}} is-done{{end}}">
   </div>
 </li>`;
 
-const HOME_TEMPLATE = `{{define "title"}}{{.heading | default "vaeljs task board" | trim | title}} · VaelJS{{end}}
+const HOME_TEMPLATE = `{{define "title"}}<title>{{.heading | default "vaeljs task board" | trim | title}} · VaelJS</title>{{end}}
 {{define "content"}}
 <header class="page-header">
   <div>

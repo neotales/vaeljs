@@ -6787,6 +6787,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     const unrefOpPromise = Deno.core.unrefOpPromise;
     const isSab = Deno.core.isSharedArrayBuffer;
     const fnCallBind = Function.prototype.call.bind(Function.prototype.bind);
+    // Captured before user code can replace `Promise` or `Promise.reject`.
+    // Timer callback failures must reject through this primitive, not the live binding.
+    const __vaelBootPromise = Promise;
+    const __vaelBootReject = Function.prototype.call.bind(Promise.reject);
     const taProto = Object.getPrototypeOf(Uint8Array.prototype);
     const getTaBuffer = fnCallBind(
         Function.prototype.call,
@@ -6825,11 +6829,11 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         try {{
             holdId = ops.op_node_timer_create();
             const hold = ops.op_node_timer_wait(holdId, 0);
-            Promise.reject(err);
+            __vaelBootReject(__vaelBootPromise, err);
             reported = true;
             await hold;
         }} catch (_holdErr) {{
-            if (!reported) Promise.reject(err);
+            if (!reported) __vaelBootReject(__vaelBootPromise, err);
         }} finally {{
             if (holdId) ops.op_node_timer_cancel(holdId);
         }}
@@ -6860,8 +6864,8 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
                     }} catch (err) {{
                         // The wait op has already resolved, so eventLoopHasMoreWork()
                         // can report idle before V8 queues this rejection. Hold a
-                        // ref'd 0ms op across Promise.reject so vael:test settle
-                        // cannot return before the rejection is dispatched.
+                        // ref'd 0ms op across the bootstrap-captured reject so
+                        // vael:test settle cannot return before the rejection is dispatched.
                         await reportTimerCallbackFailure(err);
                         break;
                     }}
@@ -7498,6 +7502,9 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     // Keep optional extension points own and inert; consumers capture these
     // values during factory initialization rather than probing the record later.
     host.createRequire = undefined;
+    // Snapshot the installed console before user code can replace it. The
+    // core factory reads this own property and must not touch the global.
+    host.bootstrapConsole = globalThis.console;
     Object.freeze(host);
     const setReportExceptionCallback = typeof Deno.core.setReportExceptionCallback === "function"
         ? Deno.core.setReportExceptionCallback.bind(Deno.core)

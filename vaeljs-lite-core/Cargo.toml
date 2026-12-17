@@ -89,7 +89,7 @@ vael-darwin = ["vael-darwin-plist", "dep:vaeljs-std", "vaeljs-std/darwin", "dep:
 # expansion module backed by `vaeljs-std/dotenv`. `--no-default-features` keeps
 # it out.
 vael-dotenv = ["dep:vaeljs-std", "vaeljs-std/dotenv", "dep:serde_json"]
-# The shared `env` (`vael:env`) environment store, PATH, expansion, and shell
+# The shared `env` (`vael:os/env`) environment store, PATH, expansion, and shell
 # diff module backed by `vaeljs-std/env`. `--no-default-features` keeps it out.
 vael-env = ["dep:vaeljs-std", "vaeljs-std/env", "dep:serde_json"]
 # The shared `error` (`vael:error`) tagged error hierarchy, `Panic`, and

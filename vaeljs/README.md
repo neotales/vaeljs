@@ -152,7 +152,7 @@ console.log(res.status, res.json());
 | `vael-db-mssql` | No | Opt-in Microsoft SQL Server driver for `vael:db` and `vjs db migrate`. |
 | `vael-db-all` | No | Enables all four network SQL drivers alongside `vael-db`. |
 | `vael-dotenv` | Yes | `vael:dotenv` zero-I/O dotenv parser, document builder, and expansion. |
-| `vael-env` | Yes | `vael:env` process env store, `PATH` helpers, expansion, and `EnvDiff`. |
+| `vael-env` | Yes | `vael:os/env` process env store, `PATH` helpers, expansion, and `EnvDiff`. |
 | `vael-error` | Yes | `vael:error` tagged errors, `Panic`, cause chains, and formatting. |
 | `vael-exec` | Yes | `vael:exec` argv-only process execution, `which`, and file locking. |
 | `vael-fetch` | Yes | `vael:fetch` SSRF-guarded HTTP fetch and atomic streaming download (`allow_private_ips: false` default; global WHATWG `fetch` uses `node-compat` + `vael-fetch` and permits loopback/private IPs). |

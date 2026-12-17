@@ -3499,7 +3499,14 @@ try {
         const parityKeys = winProcess
             ? exported.filter((key) => !posixOnlyProcess.includes(key))
             : exported;
-        const ownKeys = Object.keys(ns.default).filter((k) => parityKeys.includes(k)).sort();
+        // `node:console` copies extra Node exports onto the installed console as
+        // non-enumerable own properties so `Object.keys(globalThis.console)` stays
+        // the five `vael:console` methods. Every other module's default export is
+        // a strict enumerable key set.
+        const defaultOwn = spec === "node:console"
+            ? Object.getOwnPropertyNames(ns.default)
+            : Object.keys(ns.default);
+        const ownKeys = defaultOwn.filter((k) => parityKeys.includes(k)).sort();
         if (parityKeys.length === 0 || parityKeys.join(",") !== ownKeys.join(",")) {
             throw new Error(`export parity mismatch for ${spec}`);
         }

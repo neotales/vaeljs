@@ -1,6 +1,6 @@
 /**
  * Pure, zero-I/O dotenv parsing, source-preserving `DotenvDocument` construction and
- * editing, expansion, and `vael:env` loading.
+ * editing, expansion, and `vael:os/env` loading.
  *
  * Available identically in `vjs` (`vaeljs`), `vjs-lite` (`vaeljs-lite`), and
  * `wasm32`.
@@ -96,7 +96,7 @@ declare module "vael:dotenv" {
    */
   export interface LoadOptions {
     /**
-     * Overwrite existing keys in `vael:env` when `true` (default: `false`).
+     * Overwrite existing keys in `vael:os/env` when `true` (default: `false`).
      *
      * @since 0.0.0-alpha.8
      */
@@ -110,7 +110,7 @@ declare module "vael:dotenv" {
      *
      * @since 0.0.0-alpha.8
      */
-    expand?: boolean | import("vael:env").ExpandOptions;
+    expand?: boolean | import("vael:os/env").ExpandOptions;
 
     /**
      * Optional allowlist of keys to load. When set, keys outside the list are
@@ -606,7 +606,7 @@ declare module "vael:dotenv" {
   export function stringifyDocument(doc: DotenvDocument): string;
 
   /**
-   * Expand interpolated variables in `data` against `data` and `vael:env`
+   * Expand interpolated variables in `data` against `data` and `vael:os/env`
    * without mutating the host environment unless `:=` / `=` explicitly stores.
    * References resolve transitively independent of key order, with cycle and
    * depth guards and bounded output.
@@ -616,7 +616,7 @@ declare module "vael:dotenv" {
    * @returns New expanded key-value record.
    * @throws {TypeError} on invalid `data` or `options`, invalid keys, or combining `commands.allowed` with `commands.shell: true`.
    * @throws {RangeError} when `commands.timeout` or `commands.maxSize` is out of range.
-   * @throws {Error} (`"VAEL_DOTENV_EXPAND_CYCLE"`, `"VAEL_DOTENV_EXPAND_DEPTH"`, `"VAEL_DOTENV_LIMIT"`, `"VAEL_ENV_SYNTAX"`, `"VAEL_ENV_REQUIRED"`, `"VAEL_ENV_UNPERMITTED_COMMAND"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_UNSUPPORTED_PLATFORM"`) on expansion failure or disabled `vael:env`.
+   * @throws {Error} (`"VAEL_DOTENV_EXPAND_CYCLE"`, `"VAEL_DOTENV_EXPAND_DEPTH"`, `"VAEL_DOTENV_LIMIT"`, `"VAEL_ENV_SYNTAX"`, `"VAEL_ENV_REQUIRED"`, `"VAEL_ENV_UNPERMITTED_COMMAND"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_UNSUPPORTED_PLATFORM"`) on expansion failure or disabled `vael:os/env`.
    * @example
    * ```ts
    * import { expand } from "vael:dotenv";
@@ -628,12 +628,12 @@ declare module "vael:dotenv" {
    */
   export function expand(
     data: Record<string, string>,
-    options?: import("vael:env").ExpandOptions,
+    options?: import("vael:os/env").ExpandOptions,
   ): Record<string, string>;
 
   /**
    * Parse (if string), expand (unless `expand: false`), and load variables into
-   * `vael:env`, respecting `override` (default `false`). Single- and backtick-
+   * `vael:os/env`, respecting `override` (default `false`). Single- and backtick-
    * quoted values stay literal; unquoted and double-quoted values expand.
    * Validation and key filtering happen before any environment write so a
    * refused key, invalid key, NUL value, or malformed strict line leaves the
@@ -647,7 +647,7 @@ declare module "vael:dotenv" {
    * @returns Parsed and expanded key-value record.
    * @throws {TypeError} on invalid `source`, `options`, or option types.
    * @throws {RangeError} when `commands.timeout` or `commands.maxSize` is out of range.
-   * @throws {Error} (`"VAEL_DOTENV_KEY_REFUSED"`, `"VAEL_DOTENV_COMMANDS_REQUIRE_ALLOWLIST"`, `"VAEL_DOTENV_SYNTAX"`, `"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`, `"VAEL_ENV_SYNTAX"`, `"VAEL_ENV_REQUIRED"`, `"VAEL_ENV_UNPERMITTED_COMMAND"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_UNSUPPORTED_PLATFORM"`) on refusal, expansion, or set failure, or disabled `vael:env`.
+   * @throws {Error} (`"VAEL_DOTENV_KEY_REFUSED"`, `"VAEL_DOTENV_COMMANDS_REQUIRE_ALLOWLIST"`, `"VAEL_DOTENV_SYNTAX"`, `"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`, `"VAEL_ENV_SYNTAX"`, `"VAEL_ENV_REQUIRED"`, `"VAEL_ENV_UNPERMITTED_COMMAND"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_UNSUPPORTED_PLATFORM"`) on refusal, expansion, or set failure, or disabled `vael:os/env`.
    * @example
    * ```ts
    * import { load } from "vael:dotenv";
