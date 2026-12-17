@@ -852,7 +852,7 @@ function createVaelTest(host, intrinsics) {
         }
     }
 
-    function testDrain(milliseconds, done, onError) {
+    function testDrain(milliseconds, done, onError, twoTick) {
         const finish = function () {
             if (typeof testFlushUnhandled === "function") testFlushUnhandled();
             done();
@@ -884,18 +884,69 @@ function createVaelTest(host, intrinsics) {
         const delay =
             milliseconds === undefined ? (isIdle ? 0 : 1) : milliseconds;
         let drainFailed = false;
+        // On V8 (`deno_core`, no flush hook) one timer is not enough:
+        // `poll_event_loop` runs Step 2b (timers + microtask checkpoint)
+        // BEFORE Step 2e (`dispatch_rejections`). If Timer #1 already
+        // expired before Tick #1 Step 2b (e.g. a busy loop after `run()`
+        // or Rosetta delay), a single timer would finish in that
+        // checkpoint, before Step 2e ever runs, snapshotting 0 unhandled.
+        // Chaining Timer #2 (delay 1) synchronously inside Timer #1's
+        // callback guarantees `expiry >= now + 1 > now` for the fixed
+        // `processTimers(now)` timestamp, so Tick #1 returns after the
+        // callback, Step 2e dispatches rejections, and only Tick #2
+        // fires Timer #2 -> `finish`. Hosts with a flush hook keep the
+        // existing single-timer fast path.
+        //
+        // Callers that already run a second host-timer turn after this
+        // drain (the `testSettle` idle probe below) pass
+        // `twoTick === false`, keeping the exact single 1 ms timer per
+        // settle round so the `settle.ms` budget is not widened; the
+        // probe then provides Timer #2 across Step 2e. Callers with no
+        // following turn pass `true`. Omitting the flag keeps the
+        // two-timer boundary.
+        const useTwoTimers =
+            twoTick !== false && typeof testFlushUnhandled !== "function";
         const waited = sealPromise(function (resolve) {
             try {
-                testCreateTimer(
-                    function () {
-                        resolve(undefined);
-                    },
-                    delay,
-                    undefined,
-                    false,
-                    true,
-                    false,
-                );
+                if (useTwoTimers) {
+                    testCreateTimer(
+                        function onFirstTick() {
+                            try {
+                                testCreateTimer(
+                                    function onSecondTick() {
+                                        resolve(undefined);
+                                    },
+                                    1,
+                                    undefined,
+                                    false,
+                                    true,
+                                    false,
+                                );
+                            } catch {
+                                drainFailed =
+                                    hasTimers &&
+                                    typeof testFlushUnhandled !== "function";
+                                resolve(undefined);
+                            }
+                        },
+                        delay,
+                        undefined,
+                        false,
+                        true,
+                        false,
+                    );
+                } else {
+                    testCreateTimer(
+                        function () {
+                            resolve(undefined);
+                        },
+                        delay,
+                        undefined,
+                        false,
+                        true,
+                        false,
+                    );
+                }
             } catch {
                 // Fail closed on hosts without a flush hook (V8): the
                 // microtask fallback below cannot dispatch queued
@@ -934,7 +985,9 @@ function createVaelTest(host, intrinsics) {
     function testSettle(budgetMs, done, onError) {
         const rounds = budgetMs === undefined ? TEST_SETTLE_ROUNDS : budgetMs;
         if (typeof testEventLoopHasMoreWork !== "function") {
-            testDrain(undefined, function () { done(true); }, onError);
+            // No idle probe follows this drain, so it must cross the
+            // dispatch boundary itself.
+            testDrain(undefined, function () { done(true); }, onError, true);
             return;
         }
         let round = 0;
@@ -989,7 +1042,7 @@ function createVaelTest(host, intrinsics) {
                 }
                 turn();
             };
-            if (hasTimers) testDrain(undefined, after, onError);
+            if (hasTimers) testDrain(undefined, after, onError, false);
             else yieldTurn(after);
         };
         turn();
@@ -1564,6 +1617,7 @@ function createVaelTest(host, intrinsics) {
                         function (error) {
                             finishError(error);
                         },
+                        true,
                     );
                 }
             }

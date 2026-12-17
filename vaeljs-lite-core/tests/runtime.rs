@@ -1059,11 +1059,18 @@ fn test_drain_failure_rejects_with_vael_test_drain_failed() {
     // is no `flushUnhandledRejections` hook to synchronously deliver
     // queued rejections, neither the `testDrain` path nor the
     // `testSettle` path may silently finish and report success. Both
-    // must reject with `VAEL_TEST_DRAIN_FAILED`. `settle: false` fails
-    // on the 1st `createTimer` call (inside `testDrain`); `settle: true`
-    // lets that call succeed and fails on the 2nd (inside `testSettle`'s
-    // idle probe), proving the settle guard itself is exercised rather
-    // than short-circuited by the drain.
+    // must reject with `VAEL_TEST_DRAIN_FAILED`. With no flush hook,
+    // the non-settle `testDrain` chains two timers: `settle: false`
+    // fails on the 1st `createTimer` call (Timer #1 in `testDrain`)
+    // and, separately, on the 2nd (Timer #2 scheduled synchronously
+    // inside Timer #1's callback). The settle path keeps its exact
+    // single 1 ms timer per round (`twoTick === false`): `settle: true`
+    // lets Timer #1 in the first settle round succeed and fails on
+    // the 2nd (inside `testSettle`'s idle probe, which already chains
+    // a second host-timer turn after that drain), proving the settle
+    // guard itself is exercised rather than short-circuited by the
+    // drain. The mock's `Promise.resolve().then(callback)` dispatch
+    // crosses both chained timers cleanly as microtasks.
     //
     // The mock host matches the exact contract used in
     // `vaeljs-core/src/builtins.rs` for `vael:test`: a frozen
@@ -1085,6 +1092,7 @@ function makeBag(src) {
 }
 function makeHarness(failOnCall) {
     let timerCalls = 0;
+    const delays = [];
     const host = makeBag({
         __proto__: null,
         isNativePromise: (value) => value instanceof Promise,
@@ -1092,8 +1100,9 @@ function makeHarness(failOnCall) {
             promise.then(onFulfilled, onRejected);
         },
         print: () => {},
-        createTimer: (callback) => {
+        createTimer: (callback, delay) => {
             timerCalls += 1;
+            delays.push(delay);
             if (timerCalls === failOnCall) {
                 throw new Error("simulated V8 timer failure");
             }
@@ -1108,9 +1117,10 @@ function makeHarness(failOnCall) {
     });
     const harness = factory(host, undefined);
     harness.timerCalls = () => timerCalls;
+    harness.timerDelays = () => delays.slice();
     return harness;
 }
-async function expectDrainFailed(settle, failOnCall, expectedTimerCalls) {
+async function expectDrainFailed(settle, failOnCall, expectedTimerCalls, expectedSecondDelay) {
     const harness = makeHarness(failOnCall);
     const mod = harness.module;
     mod.test("passes", () => {});
@@ -1133,9 +1143,15 @@ async function expectDrainFailed(settle, failOnCall, expectedTimerCalls) {
             `run({ settle: ${settle} }) made ${harness.timerCalls()} createTimer calls, expected ${expectedTimerCalls}`,
         );
     }
+    if (expectedSecondDelay !== undefined && harness.timerDelays()[1] !== expectedSecondDelay) {
+        throw new Error(
+            `run({ settle: ${settle} }) call #2 delay was ${harness.timerDelays()[1]}, expected ${expectedSecondDelay}`,
+        );
+    }
 }
 await expectDrainFailed(false, 1, 1);
-await expectDrainFailed(true, 2, 2);
+await expectDrainFailed(false, 2, 2, 1);
+await expectDrainFailed(true, 2, 2, 0);
 "#,
     );
     runtime

@@ -323,6 +323,37 @@ console.log("UNHANDLED=" + JSON.stringify({ count: report.unhandled, overflow: r
     assert.strictEquals(caughtParsed.overflow, 0);
 });
 
+test("audit 1C test runner counts rejections after a busy-loop delay before awaiting run", () => {
+    // Regression: a 10ms busy loop after `run()` expires the drain's
+    // Timer #1 before the first Tick Step 2b (`deno_core` timers +
+    // microtask checkpoint), which runs BEFORE Step 2e
+    // (`dispatch_rejections`). A single timer would finish there and
+    // snapshot 0; the chained second timer defers the finish to Tick
+    // #2, after Step 2e has dispatched all queued rejections.
+    const result = expectChildOk(`
+import test, { run } from "vael:test";
+test("many rejections delayed await", () => {
+    for (let i = 0; i < 700; i += 1) Promise.reject(new Error("reject " + i));
+});
+const p = run({ throwOnFailure: false });
+const t0 = Date.now(); while (Date.now() - t0 < 10) {}
+const report = await p;
+console.log("UNHANDLED=" + JSON.stringify({ count: report.unhandled, overflow: report.unhandledOverflow || 0 }));
+`);
+    const line = result.stdout.split("\n").find((entry) => entry.includes("UNHANDLED="));
+    const parsed = JSON.parse(line.slice(line.indexOf("UNHANDLED=") + 10));
+    if (Vael.engine === "vael-lite") {
+        assert.ok(
+            (parsed.overflow === 1 && parsed.count === 512) ||
+                (parsed.overflow === 0 && parsed.count === 700),
+            `vael-lite unhandled mismatch: ${JSON.stringify(parsed)}`,
+        );
+    } else {
+        assert.strictEquals(parsed.overflow, 0, `non-lite unhandled overflow mismatch: ${JSON.stringify(parsed)}`);
+        assert.strictEquals(parsed.count, 700, `non-lite unhandled count mismatch: ${JSON.stringify(parsed)}`);
+    }
+});
+
 test("audit 1C test runner captures intrinsics at bootstrap and keeps monotonic run numbering", () => {
     const result = expectChildOk(`
 Object.defineProperty = function () { return {}; };
