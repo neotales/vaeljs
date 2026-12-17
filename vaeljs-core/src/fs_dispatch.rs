@@ -52,6 +52,7 @@ pub(super) struct Request {
     pub gid: Option<u32>,
     pub len: u64,
     pub length: usize,
+    pub position: f64,
     pub atime: f64,
     pub mtime: f64,
     pub mask: Option<u32>,
@@ -73,17 +74,30 @@ impl Request {
     fn max_bytes(&self) -> Option<u64> {
         self.options["maxBytes"].as_u64()
     }
-    pub fn staged_bytes(&self, op: &str, token: u32, input_len: usize) -> usize {
+    pub fn staged(&self, op: &str, token: u32, input_len: usize) -> (usize, bool) {
         match (token, op) {
             (0, "readFile" | "readTextFile") => {
-                // Charge the entire budget for a read that could grow beyond
-                // it, excluding every other admitted nonempty buffer job.
-                let limit = STAGING_LIMIT as u64;
-                self.max_bytes().unwrap_or(limit).min(limit) as usize
+                // FS-06: reserve a zero floor and grow in the worker as bytes
+                // are read; multiple concurrent small reads no longer each
+                // pre-charge the full 32 MiB staging budget.
+                (0, true)
             }
-            (_, "read") => self.length,
-            _ => input_len,
+            (_, "read" | "readAt") => (self.length, self.length != 0),
+            _ => (input_len, input_len != 0),
         }
+    }
+    pub fn position(&self) -> Result<u64, FsError> {
+        let position = self.position;
+        if !position.is_finite()
+            || position.fract() != 0.0
+            || position < 0.0
+            || position > SAFE_INTEGER as f64
+        {
+            return Err(FsError::InvalidArgument {
+                reason: "position must be a non-negative safe integer",
+            });
+        }
+        Ok(position as u64)
     }
     fn open_options(&self) -> OpenHandleOptions {
         OpenHandleOptions {
@@ -116,13 +130,24 @@ struct Cursor {
     remaining: usize,
     _reservation: FileReservation,
 }
+
+struct WalkCursor {
+    walk: NativeWalk,
+    pending_error: Option<FsError>,
+    _reservation: FileReservation,
+}
+
 #[derive(Default)]
 struct State {
     next_token: u32,
+    next_walk: u32,
     ids: HashMap<u32, FileHandleId>,
     cursors: HashMap<u32, Cursor>,
+    walks: HashMap<u32, WalkCursor>,
     dispatches: usize,
+    buffer_jobs: usize,
     staged: usize,
+    exclusive: bool,
     cancellations: HashMap<u32, Arc<AtomicBool>>,
     shutdown: bool,
 }
@@ -146,7 +171,16 @@ impl Backend {
             flag.store(true, Ordering::Release);
         }
         state.cursors.clear();
+        state.walks.clear();
         self.table.close_all();
+    }
+    fn walk_token(&self) -> Result<u32, FsError> {
+        let mut state = lock(&self.state);
+        if state.shutdown {
+            return Err(FsError::BadResource);
+        }
+        state.next_walk = state.next_walk.checked_add(1).ok_or_else(too_large)?;
+        Ok(state.next_walk)
     }
     pub fn register_cancel(&self, id: u32, flag: Arc<AtomicBool>) {
         let mut state = lock(&self.state);
@@ -163,20 +197,30 @@ impl Backend {
             flag.store(true, Ordering::Release);
         }
     }
-    pub fn budget(self: &Arc<Self>, bytes: usize, queued: bool) -> Result<Permit, FsError> {
+    pub fn budget(
+        self: &Arc<Self>,
+        bytes: usize,
+        queued: bool,
+        buffered: bool,
+    ) -> Result<Permit, FsError> {
         let mut state = lock(&self.state);
         if state.shutdown {
             return Err(FsError::BadResource);
         }
-        if (queued && state.dispatches >= 256) || bytes > STAGING_LIMIT - state.staged {
+        if (queued && state.dispatches >= 256)
+            || (buffered && (state.exclusive || bytes > STAGING_LIMIT - state.staged))
+        {
             return Err(too_large());
         }
         state.dispatches += usize::from(queued);
+        state.buffer_jobs += usize::from(buffered);
         state.staged += bytes;
         Ok(Permit {
             backend: Arc::clone(self),
             bytes,
             queued,
+            buffered,
+            exclusive: false,
         })
     }
     fn token(&self) -> Result<u32, FsError> {
@@ -214,7 +258,13 @@ impl Backend {
             false,
         )
     }
-    pub fn dispatch(&self, op: &str, r: Request, cancel: &AtomicBool) -> Result<Output, FsError> {
+    pub fn dispatch(
+        &self,
+        op: &str,
+        r: Request,
+        cancel: &AtomicBool,
+        mut permit: Option<&mut Permit>,
+    ) -> Result<Output, FsError> {
         if cancel.load(Ordering::Acquire) {
             return Err(FsError::Aborted);
         }
@@ -248,13 +298,18 @@ impl Backend {
             "gid" => return Ok(Output::Json(json!(gid()))),
             "umask" => return Ok(Output::Json(self.context.umask(r.mask)?.into())),
             "readFile" | "readTextFile" => {
-                return Ok(Output::Bytes(read_file_cancellable(
+                let bytes = read_file_cancellable_with_budget(
                     path,
                     ReadOptions {
                         max_bytes: r.max_bytes(),
                     },
                     Some(cancel),
-                )?));
+                    |n| match permit.as_mut() {
+                        Some(p) => p.grow(n),
+                        None => Ok(()),
+                    },
+                )?;
+                return Ok(Output::Bytes(bytes));
             }
             "writeFile" | "writeTextFile" => {
                 write_file_cancellable(
@@ -389,6 +444,75 @@ impl Backend {
             "directoryClose" => {
                 lock(&self.state).cursors.remove(&r.cursor);
             }
+            "walkOpen" => {
+                validate_native_walk_path(path)?;
+                let reservation = self.table.reserve()?;
+                let max_depth = r.options["maxDepth"]
+                    .as_u64()
+                    .map_or(64usize, |v| usize::try_from(v).unwrap_or(usize::MAX))
+                    .min(64);
+                let options = NativeWalkOptions {
+                    max_depth,
+                    max_entries: 65_536,
+                    follow_symlinks: r.boolean("followSymlinks", false),
+                    canonicalize: r.boolean("canonicalize", true),
+                    include_files: r.boolean("includeFiles", true),
+                    include_dirs: r.boolean("includeDirs", true),
+                    include_symlinks: r.boolean("includeSymlinks", true),
+                };
+                let walk = NativeWalk::new(path, options)?;
+                let token = self.walk_token()?;
+                lock(&self.state).walks.insert(
+                    token,
+                    WalkCursor {
+                        walk,
+                        pending_error: None,
+                        _reservation: reservation,
+                    },
+                );
+                return Ok(Output::Json(token.into()));
+            }
+            "walkSkip" => {
+                let mut cursor = lock(&self.state)
+                    .walks
+                    .remove(&r.cursor)
+                    .ok_or(FsError::BadResource)?;
+                cursor.walk.skip_descendants();
+                lock(&self.state).walks.insert(r.cursor, cursor);
+            }
+            "walkRead" => {
+                let mut cursor = lock(&self.state)
+                    .walks
+                    .remove(&r.cursor)
+                    .ok_or(FsError::BadResource)?;
+                if let Some(error) = cursor.pending_error.take() {
+                    return Err(error);
+                }
+                let batch = cursor.walk.next_batch(r.limit.min(256));
+                let mut out = Vec::new();
+                for item in batch {
+                    match item {
+                        Ok(entry) => out.push(json!({
+                            "path": entry.path, "name": entry.name,
+                            "isFile": entry.is_file, "isDirectory": entry.is_directory,
+                            "isSymlink": entry.is_symlink,
+                        })),
+                        Err(error) => {
+                            if out.is_empty() {
+                                lock(&self.state).walks.insert(r.cursor, cursor);
+                                return Err(error.cause);
+                            }
+                            cursor.pending_error = Some(error.cause);
+                            break;
+                        }
+                    }
+                }
+                lock(&self.state).walks.insert(r.cursor, cursor);
+                return Ok(Output::Json(out.into()));
+            }
+            "walkClose" => {
+                lock(&self.state).walks.remove(&r.cursor);
+            }
             _ => {
                 return Err(FsError::InvalidArgument {
                     reason: "unknown operation",
@@ -403,13 +527,60 @@ pub(super) struct Permit {
     backend: Arc<Backend>,
     bytes: usize,
     queued: bool,
+    buffered: bool,
+    exclusive: bool,
+}
+impl Permit {
+    fn grow(&mut self, bytes: usize) -> Result<(), FsError> {
+        let mut state = lock(&self.backend.state);
+        if state.shutdown {
+            return Err(FsError::BadResource);
+        }
+        let total = state.staged.checked_add(bytes).ok_or_else(too_large)?;
+        // A lone exclusive read must not grow past the shared memory cap.
+        if self.bytes.saturating_add(bytes) > STAGING_LIMIT
+            || total > STAGING_LIMIT && self.exclusive
+        {
+            return Err(too_large());
+        }
+        if total > STAGING_LIMIT && !self.exclusive {
+            if state.buffer_jobs != 1 {
+                return Err(too_large());
+            }
+            state.exclusive = true;
+            self.exclusive = true;
+        }
+        state.staged = total;
+        self.bytes += bytes;
+        Ok(())
+    }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = lock(&self.backend.state);
         state.dispatches -= usize::from(self.queued);
+        state.buffer_jobs -= usize::from(self.buffered);
         state.staged -= self.bytes;
+        if self.exclusive {
+            state.exclusive = false;
+        }
     }
+}
+
+fn validate_native_walk_path(path: &str) -> Result<(), FsError> {
+    if path.is_empty() {
+        return Err(FsError::InvalidPath {
+            reason: "path must not be empty",
+            source: None,
+        });
+    }
+    if path.contains('\0') {
+        return Err(FsError::InvalidPath {
+            reason: "path must not contain a NUL byte",
+            source: None,
+        });
+    }
+    Ok(())
 }
 
 fn path_output(path: PathBuf) -> Result<Output, FsError> {
@@ -494,6 +665,17 @@ pub(super) fn resource(
                 None => Output::Json(Value::Null),
             });
         }
+        "seek" => {
+            let position = request.position()?;
+            return Ok(Output::Json(lease.seek(position)?.into()));
+        }
+        "readAt" => {
+            let position = request.position()?;
+            return Ok(match lease.read_at(request.length, position)? {
+                Some(bytes) => Output::Bytes(bytes),
+                None => Output::Json(Value::Null),
+            });
+        }
         "write" => return Ok(Output::Json(lease.write(&request.data)?.into())),
         "stat" => return metadata(lease.stat()?),
         "sync" => lease.sync()?,
@@ -521,23 +703,28 @@ mod tests {
     #[test]
     fn fs_dispatch_admission_caps_held_jobs_and_releases_on_drop() {
         let backend = Arc::new(Backend::new());
-        let permits: Vec<_> = (0..256).map(|_| backend.budget(0, true).unwrap()).collect();
+        let permits: Vec<_> = (0..256)
+            .map(|_| backend.budget(0, true, false).unwrap())
+            .collect();
         assert!(matches!(
-            backend.budget(0, true),
+            backend.budget(0, true, false),
             Err(FsError::TooLarge { .. })
         ));
-        assert!(backend.budget(0, false).is_ok(), "sync cleanup can run");
+        assert!(
+            backend.budget(0, false, false).is_ok(),
+            "sync cleanup can run"
+        );
         drop(permits);
-        let permit = backend.budget(STAGING_LIMIT, true).unwrap();
+        let permit = backend.budget(STAGING_LIMIT, true, true).unwrap();
         assert!(matches!(
-            backend.budget(1, false),
+            backend.budget(1, false, true),
             Err(FsError::TooLarge { .. })
         ));
         drop(permit);
-        assert!(backend.budget(1, false).is_ok());
+        assert!(backend.budget(1, false, true).is_ok());
         backend.shutdown();
         assert!(matches!(
-            backend.budget(0, false),
+            backend.budget(0, false, false),
             Err(FsError::BadResource)
         ));
     }
@@ -560,6 +747,7 @@ mod tests {
                     ..Request::default()
                 },
                 &cancel,
+                None,
             )
             .unwrap()
         else {
@@ -575,6 +763,7 @@ mod tests {
                 ..Request::default()
             },
             &cancel,
+            None,
         ) {
             Err(error) => error,
             Ok(_) => panic!("overflow must not return a truncated snapshot"),
@@ -588,6 +777,7 @@ mod tests {
                     ..Request::default()
                 },
                 &cancel,
+                None,
             )
             .unwrap();
         assert!(backend.table.is_empty());
@@ -601,6 +791,7 @@ mod tests {
                     ..Request::default()
                 },
                 &cancel,
+                None,
             )
             .unwrap()
         else {
@@ -614,7 +805,8 @@ mod tests {
                     limit: 0,
                     ..Request::default()
                 },
-                &cancel
+                &cancel,
+                None
             ),
             Err(FsError::TooLarge { .. })
         ));

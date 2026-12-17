@@ -153,14 +153,44 @@ pub fn read_file_cancellable(
     options: ReadOptions,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, FsError> {
+    read_file_cancellable_with_budget(path, options, cancel, |_| Ok(()))
+}
+
+/// Like [`read_file_cancellable`], reporting each appended chunk to `on_bytes`
+/// before allocating it so callers can enforce a shared staging budget.
+pub fn read_file_cancellable_with_budget<F>(
+    path: impl AsRef<Path>,
+    options: ReadOptions,
+    cancel: Option<&AtomicBool>,
+    mut on_bytes: F,
+) -> Result<Vec<u8>, FsError>
+where
+    F: FnMut(usize) -> Result<(), FsError>,
+{
     validate_path(path.as_ref())?;
     check_cancel(cancel)?;
-    let mut file =
-        File::open(path.as_ref()).map_err(|e| ops::map_open_file_error(path.as_ref(), e))?;
+    // FS-05: non-blocking open (Unix) + regular-file gate on the handle, so
+    // FIFOs/devices are refused promptly instead of blocking or reading
+    // without bound.
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let mut file = open_opts
+        .open(path.as_ref())
+        .map_err(|e| ops::map_open_file_error(path.as_ref(), e))?;
     check_cancel(cancel)?;
     let meta = file.metadata().map_err(map_io_error)?;
     if meta.is_dir() {
         return Err(map_io_error(io::ErrorKind::IsADirectory.into()));
+    }
+    if !meta.is_file() {
+        return Err(FsError::InvalidArgument {
+            reason: "target path must be a regular file",
+        });
     }
     if options.max_bytes.is_some_and(|max| meta.len() > max) {
         return Err(FsError::TooLarge {
@@ -190,6 +220,7 @@ pub fn read_file_cancellable(
                 actual: None,
             });
         }
+        on_bytes(n)?;
         result.try_reserve(n).map_err(|_| limit(usize::MAX))?;
         result.extend_from_slice(&scratch[..n]);
     }
@@ -242,18 +273,20 @@ pub fn write_file_cancellable(
     }
     check_cancel(cancel)?;
     let mut open = OpenOptions::new();
+    // Never truncate until the opened fd is known to be a regular file.
     open.write(true)
         .create(options.create)
         .create_new(options.create_new)
-        .append(options.append)
-        .truncate(!options.append && !options.create_new);
+        .append(options.append);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(options.mode.unwrap_or(0o666));
+        open.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     let mut file = ops::open_with_creation_gate(&open, path, options.create, options.create_new)
         .map_err(|e| ops::map_open_file_error(path, e))?;
+    ops::require_regular_then_prepare(&file, !options.append && !options.create_new)?;
     if let Some(mode) = options.mode {
         set_mode(&file, mode)?;
     }
@@ -417,11 +450,12 @@ pub fn write_file_atomic_cancellable(
     } else {
         publish_exclusive(&cleanup.0, path)?;
     }
+    // FS-10: with `sync: true` the parent-directory flush that makes the
+    // rename durable is part of the contract; surface its error.
     #[cfg(unix)]
-    if options.sync
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if options.sync {
+        let dir = File::open(parent).map_err(map_io_error)?;
+        dir.sync_all().map_err(map_io_error)?;
     }
     check_cancel(cancel)
 }
@@ -780,8 +814,17 @@ pub fn readdir_sorted(path: impl AsRef<Path>) -> Result<Vec<DirEntry>, FsError> 
     readdir_bounded(path.as_ref(), 65536)
 }
 pub(crate) fn readdir_bounded(path: &Path, cap: usize) -> Result<Vec<DirEntry>, FsError> {
+    readdir_bounded_budget(path, cap, None)
+}
+
+pub(crate) fn readdir_bounded_budget(
+    path: &Path,
+    cap: usize,
+    max_bytes: Option<usize>,
+) -> Result<Vec<DirEntry>, FsError> {
     validate_path(path)?;
     let mut result = Vec::new();
+    let mut used = 0usize;
     for item in fs::read_dir(path).map_err(map_io_error)? {
         if result.len() >= cap {
             return Err(limit(cap));
@@ -794,6 +837,13 @@ pub(crate) fn readdir_bounded(path: &Path, cap: usize) -> Result<Vec<DirEntry>, 
             .map_err(|_| FsError::InvalidUtf8 {
                 reason: "entry name is not UTF-8",
             })?;
+        if let Some(limit_bytes) = max_bytes {
+            let next = used.saturating_add(name.len());
+            if next > limit_bytes {
+                return Err(limit(limit_bytes));
+            }
+            used = next;
+        }
         result.try_reserve(1).map_err(|_| limit(cap))?;
         result.push(DirEntry {
             name,
@@ -925,6 +975,19 @@ fn copy_times(meta: &fs::Metadata, preserve: bool) -> Result<Option<fs::FileTime
     ))
 }
 
+/// Copy-destination permissions with setuid/setgid/sticky stripped (FS-01).
+#[cfg(unix)]
+fn stripped_copy_permissions(permissions: &fs::Permissions) -> fs::Permissions {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::Permissions::from_mode(permissions.mode() & 0o777)
+}
+
+/// Non-Unix copy permissions (no special bits in `Permissions` there).
+#[cfg(not(unix))]
+fn stripped_copy_permissions(permissions: &fs::Permissions) -> fs::Permissions {
+    permissions.clone()
+}
+
 #[cfg(unix)]
 fn copy_tree_at(
     (src_parent, source): (rustix::fd::BorrowedFd<'_>, &Path),
@@ -994,9 +1057,21 @@ fn copy_tree_at(
             if pinned::same_entry(&expected, &existing) {
                 return Err(invalid("copy onto same file"));
             }
-            if kind == FileType::Directory
-                && FileType::from_raw_mode(existing.st_mode) == FileType::Directory
-            {
+            // FS-08: `overwrite` merges same-kind entries; it must never
+            // recursively delete a directory to place a file (or vice versa).
+            // A symlink is replaced, not followed, even when it points at a directory.
+            let existing_kind = FileType::from_raw_mode(existing.st_mode);
+            let existing_is_link = existing_kind == FileType::Symlink;
+            let existing_is_dir = existing_kind == FileType::Directory;
+            if !existing_is_link {
+                if kind == FileType::Directory && !existing_is_dir {
+                    return Err(map_io_error(io::ErrorKind::NotADirectory.into()));
+                }
+                if kind != FileType::Directory && existing_is_dir {
+                    return Err(map_io_error(io::ErrorKind::IsADirectory.into()));
+                }
+            }
+            if kind == FileType::Directory && existing_is_dir {
                 Some(existing)
             } else {
                 pinned::remove(dst_parent, destination, 0)?;
@@ -1070,7 +1145,8 @@ fn copy_tree_at(
     if let Some(times) = times {
         dst.set_times(times).map_err(map_io_error)?;
     }
-    dst.set_permissions(permissions).map_err(map_io_error)
+    dst.set_permissions(stripped_copy_permissions(&permissions))
+        .map_err(map_io_error)
 }
 
 #[cfg(not(unix))]
@@ -1104,6 +1180,13 @@ fn copy_tree_by_path(
                 return Err(map_io_error(io::ErrorKind::AlreadyExists.into()));
             }
             reject_unknown_reparse(&m)?;
+            // FS-08: refuse file<->directory kind replacement on overwrite.
+            if meta.is_dir() && !m.is_dir() {
+                return Err(map_io_error(io::ErrorKind::NotADirectory.into()));
+            }
+            if !meta.is_dir() && m.is_dir() && !ops::is_symlink_or_reparse(&m) {
+                return Err(map_io_error(io::ErrorKind::IsADirectory.into()));
+            }
             if !(meta.is_dir() && m.is_dir() && !ops::is_symlink_or_reparse(&m)) {
                 rm(destination, RemoveOptions { recursive: true })?;
             }
@@ -1143,7 +1226,8 @@ fn copy_tree_by_path(
                 .set_times(times)
                 .map_err(map_io_error)?;
         }
-        fs::set_permissions(destination, meta.permissions()).map_err(map_io_error)?;
+        fs::set_permissions(destination, stripped_copy_permissions(&meta.permissions()))
+            .map_err(map_io_error)?;
     } else if meta.is_file() {
         copy_file(
             source,

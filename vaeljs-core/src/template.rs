@@ -9,15 +9,48 @@
 //! [`crate::builtins`].
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use deno_core::{OpState, Resource, ResourceId, op2, v8};
-use vaeljs_std::template::{CompiledTemplate, TemplateError, TemplateOptions, TemplateSet};
+use vaeljs_std::template::{
+    CompiledTemplate, MAX_DATA_BYTES, MAX_FUNCTION_CALLS_CEILING, MAX_ITERATIONS_CEILING,
+    MAX_NESTING_DEPTH, MAX_OUTPUT_LENGTH_CEILING, MAX_SOURCE_LENGTH_CEILING, MissingValue,
+    TemplateError, TemplateOptions, TemplateSet,
+};
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 const MAX_DATA_DEPTH: usize = 128;
 const MAX_DATA_NODES: usize = 100_000;
-const MAX_TEMPLATE_HANDLES: usize = 4_096;
+const MAX_TEMPLATE_HANDLES: usize = 4096;
+
+struct TemplateSlots(Rc<Cell<usize>>);
+
+struct TemplateSlot(Rc<Cell<usize>>);
+
+impl Drop for TemplateSlot {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+fn template_slots(state: &mut OpState) -> Rc<Cell<usize>> {
+    if !state.has::<TemplateSlots>() {
+        state.put(TemplateSlots(Rc::new(Cell::new(0))));
+    }
+    state.borrow::<TemplateSlots>().0.clone()
+}
+
+fn reserve_template_slot(state: &mut OpState) -> Result<TemplateSlot, BindingError> {
+    let slots = template_slots(state);
+    if slots.get() >= MAX_TEMPLATE_HANDLES {
+        return Err(BindingError::Template(TemplateError::LimitExceeded(
+            "compiled template handle count exceeds 4096".to_owned(),
+        )));
+    }
+    slots.set(slots.get() + 1);
+    Ok(TemplateSlot(slots))
+}
 
 #[derive(Debug)]
 enum BindingError {
@@ -44,15 +77,13 @@ fn template_error_code(err: &TemplateError) -> &'static str {
     }
 }
 
-#[derive(Default)]
-struct TemplateHandleCount(usize);
-
 struct DisallowedPrototypes {
     protos: Vec<v8::Global<v8::Value>>,
 }
 
 struct CompiledTemplateResource {
     template: CompiledTemplate,
+    _slot: TemplateSlot,
 }
 
 impl Resource for CompiledTemplateResource {
@@ -63,33 +94,12 @@ impl Resource for CompiledTemplateResource {
 
 struct TemplateSetResource {
     set: RefCell<TemplateSet>,
+    _slot: TemplateSlot,
 }
 
 impl Resource for TemplateSetResource {
     fn name(&self) -> Cow<'_, str> {
         "vael::template::TemplateSet".into()
-    }
-}
-
-fn acquire_handle_slot(state: &mut OpState) -> Result<(), BindingError> {
-    let count = if let Some(counter) = state.try_borrow::<TemplateHandleCount>() {
-        counter.0
-    } else {
-        state.put(TemplateHandleCount::default());
-        0
-    };
-    if count >= MAX_TEMPLATE_HANDLES {
-        return Err(BindingError::Template(TemplateError::LimitExceeded(
-            format!("open template handle count exceeds limit {MAX_TEMPLATE_HANDLES}"),
-        )));
-    }
-    state.borrow_mut::<TemplateHandleCount>().0 = count + 1;
-    Ok(())
-}
-
-fn release_handle_slot(state: &mut OpState) {
-    if let Some(counter) = state.try_borrow_mut::<TemplateHandleCount>() {
-        counter.0 = counter.0.saturating_sub(1);
     }
 }
 
@@ -172,6 +182,52 @@ fn outcome_unit<'s>(
         Err(error) => set_failure(scope, object, error),
     }
     object.into()
+}
+
+fn charge_data_bytes(bytes: &mut usize, add: usize) -> Result<(), BindingError> {
+    let Some(next) = bytes
+        .checked_add(add)
+        .filter(|total| *total <= MAX_DATA_BYTES)
+    else {
+        return Err(BindingError::Template(TemplateError::InvalidData(format!(
+            "template data cumulative string bytes exceed maximum {MAX_DATA_BYTES}"
+        ))));
+    };
+    *bytes = next;
+    Ok(())
+}
+
+/// Copies a V8 string only after its UTF-8 length fits in the data budget.
+fn read_budgeted_string(
+    scope: &v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    bytes: &mut usize,
+    code: &'static str,
+    type_msg: &'static str,
+    surrogate_err: fn(String) -> TemplateError,
+) -> Result<String, BindingError> {
+    if !value.is_string() {
+        return Err(BindingError::Type(code, type_msg));
+    }
+    let string =
+        v8::Local::<v8::String>::try_from(value).map_err(|_| BindingError::Type(code, type_msg))?;
+    charge_data_bytes(bytes, string.utf8_length(scope))?;
+    let length = string.utf8_length(scope);
+    let capacity = length
+        .checked_add(4)
+        .ok_or_else(|| TemplateError::LimitExceeded("string length overflow".to_owned()))?;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(capacity)
+        .map_err(|_| TemplateError::LimitExceeded("failed to allocate string buffer".to_owned()))?;
+    buffer.resize(capacity, 0);
+    let written = string.write_utf8_v2(scope, &mut buffer, v8::WriteFlags::default(), None);
+    buffer.truncate(written);
+    String::from_utf8(buffer).map_err(|_| {
+        BindingError::Template(surrogate_err(
+            "string contains an unpaired UTF-16 surrogate".to_owned(),
+        ))
+    })
 }
 
 fn read_strict_string(
@@ -392,36 +448,106 @@ fn parse_options(
                 &mut opts.html_escape,
                 "options.htmlEscape must be a boolean",
             )?,
-            "maxSourceLength" => opt_usize(
-                scope,
-                field,
-                &mut opts.max_source_length,
-                "options.maxSourceLength must be a non-negative safe integer",
-            )?,
-            "maxNestingDepth" => opt_usize(
-                scope,
-                field,
-                &mut opts.max_nesting_depth,
-                "options.maxNestingDepth must be a non-negative safe integer",
-            )?,
-            "maxOutputLength" => opt_usize(
-                scope,
-                field,
-                &mut opts.max_output_length,
-                "options.maxOutputLength must be a non-negative safe integer",
-            )?,
-            "maxIterations" => opt_usize(
-                scope,
-                field,
-                &mut opts.max_iterations,
-                "options.maxIterations must be a non-negative safe integer",
-            )?,
-            "maxFunctionCalls" => opt_usize(
-                scope,
-                field,
-                &mut opts.max_function_calls,
-                "options.maxFunctionCalls must be a non-negative safe integer",
-            )?,
+            "maxSourceLength" => {
+                opt_usize(
+                    scope,
+                    field,
+                    &mut opts.max_source_length,
+                    "options.maxSourceLength must be a non-negative safe integer",
+                )?;
+                if opts.max_source_length > MAX_SOURCE_LENGTH_CEILING {
+                    return Err(BindingError::Range(
+                        "INVALID_DATA",
+                        "options.maxSourceLength exceeds maximum allowed limit",
+                    ));
+                }
+            }
+            "maxNestingDepth" => {
+                opt_usize(
+                    scope,
+                    field,
+                    &mut opts.max_nesting_depth,
+                    "options.maxNestingDepth must be a non-negative safe integer",
+                )?;
+                if opts.max_nesting_depth > MAX_NESTING_DEPTH {
+                    return Err(BindingError::Range(
+                        "INVALID_DATA",
+                        "options.maxNestingDepth exceeds maximum allowed limit",
+                    ));
+                }
+            }
+            "maxOutputLength" => {
+                opt_usize(
+                    scope,
+                    field,
+                    &mut opts.max_output_length,
+                    "options.maxOutputLength must be a non-negative safe integer",
+                )?;
+                if opts.max_output_length > MAX_OUTPUT_LENGTH_CEILING {
+                    return Err(BindingError::Range(
+                        "INVALID_DATA",
+                        "options.maxOutputLength exceeds maximum allowed limit",
+                    ));
+                }
+            }
+            "maxIterations" => {
+                opt_usize(
+                    scope,
+                    field,
+                    &mut opts.max_iterations,
+                    "options.maxIterations must be a non-negative safe integer",
+                )?;
+                if opts.max_iterations > MAX_ITERATIONS_CEILING {
+                    return Err(BindingError::Range(
+                        "INVALID_DATA",
+                        "options.maxIterations exceeds maximum allowed limit",
+                    ));
+                }
+            }
+            "maxFunctionCalls" => {
+                opt_usize(
+                    scope,
+                    field,
+                    &mut opts.max_function_calls,
+                    "options.maxFunctionCalls must be a non-negative safe integer",
+                )?;
+                if opts.max_function_calls > MAX_FUNCTION_CALLS_CEILING {
+                    return Err(BindingError::Range(
+                        "INVALID_DATA",
+                        "options.maxFunctionCalls exceeds maximum allowed limit",
+                    ));
+                }
+            }
+            "missingValue" => {
+                // Explicit `undefined` is absent, matching ordinary JS options.
+                if field.is_undefined() || field.is_null() {
+                    continue;
+                }
+                if !field.is_string() {
+                    return Err(BindingError::Type(
+                        "INVALID_DATA",
+                        "options.missingValue must be \"error\" or \"null\"",
+                    ));
+                }
+                let text = v8::Local::<v8::String>::try_from(field)
+                    .map_err(|_| {
+                        BindingError::Type(
+                            "INVALID_DATA",
+                            "options.missingValue must be \"error\" or \"null\"",
+                        )
+                    })?
+                    .to_rust_string_lossy(scope);
+                opts.missing_value = match text.as_str() {
+                    "error" => MissingValue::Error,
+                    "null" => MissingValue::Null,
+                    _ => {
+                        return Err(BindingError::Type(
+                            "INVALID_DATA",
+                            "options.missingValue must be \"error\" or \"null\"",
+                        ));
+                    }
+                };
+            }
             _ => {
                 return Err(BindingError::Type(
                     "INVALID_DATA",
@@ -541,8 +667,17 @@ fn js_data_to_json<'s>(
         )));
     }
     let mut nodes = 0usize;
+    let mut bytes = 0usize;
     let mut ancestors = Vec::new();
-    js_value_to_json(scope, state, value, 0, &mut nodes, &mut ancestors)
+    js_value_to_json(
+        scope,
+        state,
+        value,
+        0,
+        &mut nodes,
+        &mut bytes,
+        &mut ancestors,
+    )
 }
 
 fn js_value_to_json<'s>(
@@ -551,6 +686,7 @@ fn js_value_to_json<'s>(
     value: v8::Local<'s, v8::Value>,
     depth: usize,
     nodes: &mut usize,
+    bytes: &mut usize,
     ancestors: &mut Vec<v8::Local<'s, v8::Object>>,
 ) -> Result<serde_json::Value, BindingError> {
     if depth > MAX_DATA_DEPTH {
@@ -595,9 +731,10 @@ fn js_value_to_json<'s>(
         return Ok(serde_json::Value::Number(number));
     }
     if value.is_string() {
-        let text = read_strict_string(
+        let text = read_budgeted_string(
             scope,
             value,
+            bytes,
             "INVALID_DATA",
             "template data string expected",
             TemplateError::InvalidData,
@@ -659,8 +796,15 @@ fn js_value_to_json<'s>(
                     }
                     match own_descriptor_field(scope, desc, "value")? {
                         Some(elem) if !elem.is_undefined() => {
-                            let converted =
-                                js_value_to_json(scope, state, elem, depth + 1, nodes, ancestors)?;
+                            let converted = js_value_to_json(
+                                scope,
+                                state,
+                                elem,
+                                depth + 1,
+                                nodes,
+                                bytes,
+                                ancestors,
+                            )?;
                             out.push(converted);
                         }
                         _ => {
@@ -756,14 +900,16 @@ fn js_value_to_json<'s>(
             if field.is_undefined() {
                 continue;
             }
-            let key = read_strict_string(
+            let key = read_budgeted_string(
                 scope,
                 name_value,
+                bytes,
                 "INVALID_DATA",
                 "template data key must be a string",
                 TemplateError::InvalidData,
             )?;
-            let converted = js_value_to_json(scope, state, field, depth + 1, nodes, ancestors)?;
+            let converted =
+                js_value_to_json(scope, state, field, depth + 1, nodes, bytes, ancestors)?;
             map.insert(key, converted);
         }
         ancestors.pop();
@@ -836,11 +982,15 @@ fn op_vael_template_compile<'s, 'i>(
             TemplateError::InvalidData,
         )?;
         let options = parse_options(scope, options)?;
-        let compiled = CompiledTemplate::compile(&source, &options)?;
-        acquire_handle_slot(state)?;
-        let rid = state
-            .resource_table
-            .add(CompiledTemplateResource { template: compiled });
+        let slot = reserve_template_slot(state)?;
+        let compiled = match CompiledTemplate::compile(&source, &options) {
+            Ok(compiled) => compiled,
+            Err(err) => return Err(err.into()),
+        };
+        let rid = state.resource_table.add(CompiledTemplateResource {
+            template: compiled,
+            _slot: slot,
+        });
         Ok(v8::Integer::new_from_unsigned(scope, rid).into())
     })();
     outcome_value(scope, result)
@@ -877,10 +1027,11 @@ fn op_vael_template_set_create<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let options = parse_options(scope, options)?;
+        let slot = reserve_template_slot(state)?;
         let set = TemplateSet::new(options);
-        acquire_handle_slot(state)?;
         let rid = state.resource_table.add(TemplateSetResource {
             set: RefCell::new(set),
+            _slot: slot,
         });
         Ok(v8::Integer::new_from_unsigned(scope, rid).into())
     })();
@@ -1001,20 +1152,12 @@ fn op_vael_template_escape_html<'s, 'i>(
 
 #[op2(fast)]
 fn op_vael_template_release(state: &mut OpState, #[smi] id: ResourceId) {
-    if state
-        .resource_table
-        .take::<CompiledTemplateResource>(id)
-        .is_ok()
-    {
-        release_handle_slot(state);
-    }
+    let _ = state.resource_table.take::<CompiledTemplateResource>(id);
 }
 
 #[op2(fast)]
 fn op_vael_template_set_release(state: &mut OpState, #[smi] id: ResourceId) {
-    if state.resource_table.take::<TemplateSetResource>(id).is_ok() {
-        release_handle_slot(state);
-    }
+    let _ = state.resource_table.take::<TemplateSetResource>(id);
 }
 
 deno_core::extension!(

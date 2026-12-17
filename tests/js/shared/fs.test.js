@@ -13,12 +13,13 @@ const EXPORTS = [
     "isAlreadyExistsError", "isDir", "isDirSync", "isFile", "isFileSync", "isNotFoundError",
     "isPermissionDeniedError", "link", "linkSync", "lstat", "lstatSync",
     "mkdir", "mkdirSync", "mkdtemp", "mkdtempSync", "mktemp", "mktempSync", "move",
-    "moveSync", "open", "openSync", "readFile", "readFileSync", "readTextFile",
-    "readTextFileSync", "readdir", "readdirSync", "readlink", "readlinkSync", "realpath",
+    "moveSync", "open", "openSync", "readFile", "readFileSync", "readJson", "readJsonSync",
+    "readTextFile", "readTextFileLines", "readTextFileLinesSync", "readTextFileSync",
+    "readdir", "readdirSync", "readlink", "readlinkSync", "realpath",
     "realpathSync", "rename", "renameSync", "rm", "rmSync", "stat", "statSync", "symlink",
     "symlinkSync", "truncate", "truncateSync", "uid", "umask", "utimes", "utimesSync", "walk",
     "walkSync", "writeFile", "writeFileAtomic", "writeFileAtomicSync", "writeFileSync",
-    "writeTextFile", "writeTextFileSync",
+    "writeJson", "writeJsonSync", "writeTextFile", "writeTextFileSync",
 ];
 
 const sep = platform === "windows" ? "\\" : "/";
@@ -36,7 +37,7 @@ async function withTempDir(fn) {
 test("vael:fs registry and module inventory", async () => {
     const registry = Vael.getBuiltInModule("vael:fs");
     const dynamic = await import("vael:fs");
-    assert.strictEquals(EXPORTS.length, 81);
+    assert.strictEquals(EXPORTS.length, 87);
     assert.equals(Object.keys(fs).sort(), EXPORTS);
     assert.equals(Object.keys(registry).sort(), EXPORTS);
     assert.strictEquals(Object.isFrozen(registry), true);

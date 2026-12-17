@@ -9,7 +9,9 @@ use crate::archive::error::{ArchiveError, map_io_error};
 use crate::archive::limits::{
     ArchiveEntryKind, ArchiveLimits, STREAM_CHUNK_BYTES, check_compression_ratio,
 };
-use crate::archive::path_guard::validate_and_normalize_archive_path;
+use crate::archive::path_guard::{
+    MetaBudget, charge_extract_bytes, duplicate_key, validate_and_normalize_archive_path,
+};
 
 const BLOCK_SIZE: usize = 512;
 const MAX_PAX_HEADER_BYTES: usize = 64 * 1024;
@@ -81,7 +83,13 @@ impl<R: Read> DecompressGuardReader<R> {
 
     fn read_checked(&mut self, buf: &mut [u8]) -> Result<usize, ArchiveError> {
         let n = self.inner.read(buf).map_err(|err| {
-            // Check if the error wraps one of our ArchiveErrors, otherwise InvalidArchive.
+            // ARCHIVE-23: gzip header-limit violations are limit errors, not
+            // malformed-archive errors (matching the TAR PAX cap).
+            if err.to_string().contains("exceeds 64 KiB limit") {
+                return ArchiveError::LimitExceeded {
+                    reason: "gzip header metadata exceeds 64 KiB limit".to_owned(),
+                };
+            }
             ArchiveError::InvalidArchive {
                 reason: format!("archive stream read error: {err}"),
             }
@@ -205,26 +213,50 @@ impl<R: Read> TarPayloadReader<'_, R> {
 pub(crate) fn read_tar_stream<R, F>(
     stream: &mut DecompressGuardReader<R>,
     limits: &ArchiveLimits,
+    on_entry: F,
+) -> Result<(), ArchiveError>
+where
+    R: Read,
+    F: FnMut(TarEntryMeta, &mut TarPayloadReader<'_, R>) -> Result<bool, ArchiveError>,
+{
+    let meta = MetaBudget::new();
+    read_tar_stream_budget(stream, limits, &Rc::new(Cell::new(0)), &meta, on_entry)
+}
+
+pub(crate) fn read_tar_stream_budget<R, F>(
+    stream: &mut DecompressGuardReader<R>,
+    limits: &ArchiveLimits,
+    total_bytes: &Cell<u64>,
+    meta: &MetaBudget,
     mut on_entry: F,
 ) -> Result<(), ArchiveError>
 where
     R: Read,
-    F: FnMut(TarEntryMeta, &mut TarPayloadReader<'_, R>) -> Result<(), ArchiveError>,
+    // Callback returns `Ok(false)` to stop scanning immediately (ARCHIVE-07).
+    F: FnMut(TarEntryMeta, &mut TarPayloadReader<'_, R>) -> Result<bool, ArchiveError>,
 {
     limits.validate()?;
 
     let mut header = [0u8; BLOCK_SIZE];
     let mut seen_paths = BTreeSet::new();
     let mut entry_count: usize = 0;
-    let mut total_payload_bytes: u64 = 0;
 
     let mut next_pax_path: Option<String> = None;
     let mut next_pax_size: Option<u64> = None;
+    let mut next_pax_mtime: Option<u64> = None;
     let mut next_gnu_longname: Option<String> = None;
+    // ARCHIVE-04: every 512-byte header (incl. x/g/L metadata) counts
+    // against a header budget derived from max_entries.
+    let mut header_count: usize = 0;
+    let max_headers = limits.max_entries.saturating_mul(8).saturating_add(16);
 
     loop {
         if !stream.read_exact_or_eof(&mut header)? {
-            if next_pax_path.is_some() || next_pax_size.is_some() || next_gnu_longname.is_some() {
+            if next_pax_path.is_some()
+                || next_pax_size.is_some()
+                || next_pax_mtime.is_some()
+                || next_gnu_longname.is_some()
+            {
                 return Err(ArchiveError::InvalidArchive {
                     reason: "dangling extended tar header at EOF".to_owned(),
                 });
@@ -233,7 +265,11 @@ where
         }
 
         if header.iter().all(|&b| b == 0) {
-            if next_pax_path.is_some() || next_pax_size.is_some() || next_gnu_longname.is_some() {
+            if next_pax_path.is_some()
+                || next_pax_size.is_some()
+                || next_pax_mtime.is_some()
+                || next_gnu_longname.is_some()
+            {
                 return Err(ArchiveError::InvalidArchive {
                     reason: "dangling extended tar header before EOF marker".to_owned(),
                 });
@@ -244,6 +280,14 @@ where
                     reason: "unexpected non-zero block after tar EOF marker".to_owned(),
                 });
             }
+            // ARCHIVE-22: any remaining bytes must be zero padding.
+            while stream.read_exact_or_eof(&mut header)? {
+                if !header.iter().all(|&b| b == 0) {
+                    return Err(ArchiveError::InvalidArchive {
+                        reason: "non-zero trailing data after tar EOF marker".to_owned(),
+                    });
+                }
+            }
             break;
         }
 
@@ -252,14 +296,31 @@ where
         let typeflag = header[156];
 
         match typeflag {
+            b'x' | b'g' | b'L' => {
+                header_count = header_count.saturating_add(1);
+                if header_count > max_headers {
+                    return Err(ArchiveError::LimitExceeded {
+                        reason: format!(
+                            "archive exceeds tar header limit of {max_headers} (from max_entries {})",
+                            limits.max_entries
+                        ),
+                    });
+                }
+            }
+            _ => {}
+        }
+        match typeflag {
             b'x' => {
                 let data = read_meta_payload(stream, header_size, MAX_PAX_HEADER_BYTES)?;
-                let (p, s) = parse_pax_records(&data)?;
+                let (p, s, m) = parse_pax_records(&data)?;
                 if p.is_some() {
                     next_pax_path = p;
                 }
                 if s.is_some() {
                     next_pax_size = s;
+                }
+                if m.is_some() {
+                    next_pax_mtime = m;
                 }
                 continue;
             }
@@ -282,6 +343,7 @@ where
                 let _ = (
                     next_pax_path.take(),
                     next_pax_size.take(),
+                    next_pax_mtime.take(),
                     next_gnu_longname.take(),
                 );
                 return Err(ArchiveError::UnsupportedEntryType {
@@ -335,9 +397,17 @@ where
             continue;
         };
 
-        if !limits.allow_duplicate_entries && !seen_paths.insert(norm_path.to_lowercase()) {
-            return Err(ArchiveError::DuplicateEntry);
+        if !limits.allow_duplicate_entries {
+            let key = duplicate_key(&norm_path);
+            let key_len = key.len();
+            if !seen_paths.insert(key) {
+                return Err(ArchiveError::DuplicateEntry);
+            }
+            meta.charge(key_len, limits, Some(total_bytes))?;
         }
+        // Retained even when `size` is zero, so empty entries cannot grow the
+        // path table without touching the metadata budget.
+        meta.charge(norm_path.len(), limits, Some(total_bytes))?;
 
         if size > limits.max_file_bytes {
             return Err(ArchiveError::LimitExceeded {
@@ -348,18 +418,12 @@ where
             });
         }
 
-        total_payload_bytes = total_payload_bytes
-            .checked_add(size)
-            .filter(|&tot| tot <= limits.max_total_bytes)
-            .ok_or_else(|| ArchiveError::LimitExceeded {
-                reason: format!(
-                    "total uncompressed size exceeds max_total_bytes limit of {}",
-                    limits.max_total_bytes
-                ),
-            })?;
+        charge_extract_bytes(total_bytes, size, limits)?;
 
         let mode = parse_octal(&header[100..108]).map(|m| (m & 0o7777) as u32);
-        let mtime = parse_octal(&header[136..148]);
+        let mtime = next_pax_mtime
+            .take()
+            .or_else(|| parse_octal(&header[136..148]));
         let meta = TarEntryMeta {
             path: norm_path,
             kind: if is_dir {
@@ -376,7 +440,11 @@ where
             stream,
             remaining: size,
         };
-        on_entry(meta, &mut payload_reader)?;
+        if !on_entry(meta, &mut payload_reader)? {
+            // ARCHIVE-07: caller found what it needed; stop without
+            // decompressing or scanning the rest of the archive.
+            return Ok(());
+        }
 
         // Drain any unconsumed payload bytes (e.g. during list_file / read_entry_file).
         let unconsumed = payload_reader.remaining();
@@ -474,10 +542,13 @@ fn read_meta_payload<R: Read>(
     Ok(buf)
 }
 
-fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), ArchiveError> {
+type PaxFields = (Option<String>, Option<u64>, Option<u64>);
+
+fn parse_pax_records(data: &[u8]) -> Result<PaxFields, ArchiveError> {
     let mut pos = 0;
     let mut path = None;
     let mut size = None;
+    let mut mtime = None;
     while pos < data.len() {
         let rest = &data[pos..];
         let Some(space_rel) = rest.iter().position(|&b| b == b' ') else {
@@ -514,11 +585,29 @@ fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Archi
                             reason: "invalid PAX size record".to_owned(),
                         })?,
                 );
+            } else if key == b"mtime" {
+                // ARCHIVE-21: PAX mtime may carry a fractional part; keep
+                // the whole-second prefix.
+                let whole = val.split('.').next().unwrap_or(val);
+                let secs = whole
+                    .parse::<u64>()
+                    .map_err(|_| ArchiveError::InvalidArchive {
+                        reason: "invalid PAX mtime record".to_owned(),
+                    })?;
+                if std::time::UNIX_EPOCH
+                    .checked_add(std::time::Duration::from_secs(secs))
+                    .is_none()
+                {
+                    return Err(ArchiveError::InvalidArchive {
+                        reason: "PAX mtime overflows SystemTime".to_owned(),
+                    });
+                }
+                mtime = Some(secs);
             }
         }
         pos += rec_len;
     }
-    Ok((path, size))
+    Ok((path, size, mtime))
 }
 
 fn parse_ustar_path(header: &[u8; BLOCK_SIZE]) -> Result<String, ArchiveError> {
@@ -633,14 +722,20 @@ impl<W: Write> TarWriter<W> {
 
         let (ustar_prefix, ustar_name, needs_pax_path) = split_ustar_path(&tar_path);
         let needs_pax_size = size > 0o77_777_777_777;
+        // ARCHIVE-21: mtimes beyond 11 octal digits (year 2242) go in PAX
+        // instead of silently wrapping in the octal field.
+        let needs_pax_mtime = mtime.is_some_and(|m| m > 0o77_777_777_777);
 
-        if needs_pax_path || needs_pax_size {
+        if needs_pax_path || needs_pax_size || needs_pax_mtime {
             let mut pax_body = Vec::new();
             if needs_pax_path {
                 append_pax_record(&mut pax_body, "path", &tar_path);
             }
             if needs_pax_size {
                 append_pax_record(&mut pax_body, "size", &size.to_string());
+            }
+            if needs_pax_mtime {
+                append_pax_record(&mut pax_body, "mtime", &mtime.unwrap_or(0).to_string());
             }
             let pax_name = format!("PaxHeader/{}", truncate_utf8(&tar_path, 85));
             let pax_header =

@@ -6,6 +6,29 @@
  * `TemplateSet` layouts (`define`/`block`/`template`), bounded execution
  * limits, and optional automatic HTML escaping.
  *
+ * @remarks
+ * **Template-language contract.** Sources use Go `text/template` syntax
+ * (`{{ .path }}`, `if`/`else`/`with`/`range`, pipelines, variables,
+ * `define`/`block`/`template`, and `len`/`index`). Limits are bounded: source
+ * length (default 1 MiB, ceiling 16 MiB on native), control nesting depth
+ * (default 100, hard ceiling 128), output length (default 4 MiB, ceiling
+ * 16 MiB), loop iterations and helper calls (default 100 000, ceiling 1 000 000
+ * each). JSON data is limited to 128 nesting depth, 100 000 nodes, and 8 MiB
+ * cumulative string bytes on native runtimes (1 MiB in `virtual-fs`/`wasm32`).
+ *
+ * Helpers include Go builtins plus the deterministic Sprig subset (unless
+ * `sprig: false`; `hermetic: true` omits clock helpers). Templating is hermetic
+ * with respect to the host environment: `env` and `expandenv` are
+ * intentionally not registered. `escapeHtml`/`htmlEscape` escape HTML text;
+ * `safeHtml` marks trusted markup for HTML text and quoted normal attributes
+ * only, while `safeUrl`, `safeJs`, and `safeCss` are explicit per-context
+ * opt-ins. `{{template}}`/`{{define}}`/`{{block}}` partials must end in HTML
+ * text context when `htmlEscape` is enabled.
+ *
+ * `htmlEscape` defaults to `false`: rendering is plain text by default and is
+ * **not** an XSS-safe default. Pass `htmlEscape: true` (or escape with
+ * `escapeHtml`) whenever output is emitted into an HTML page.
+ *
  * @example
  * ```ts
  * import { createTemplateSet, render } from "vael:template";
@@ -42,6 +65,13 @@ declare module "vael:template" {
   export interface TemplateOptions {
     /** Enable safe deterministic Sprig template helpers (default: `true`). @since 0.0.0-alpha.0 */
     sprig?: boolean;
+    /**
+     * How a missing final field is treated. `"null"` (default) evaluates it as
+     * nil so `if`/`with` can guard it. `"error"` fails the render. Explicit
+     * `undefined` is the same as omitting the option.
+     * @since 0.0.0-alpha.20
+     */
+    missingValue?: "error" | "null";
 
     /**
      * Restrict Sprig helpers to hermetic functions, omitting clock- and
@@ -52,26 +82,30 @@ declare module "vael:template" {
     hermetic?: boolean;
 
     /**
-     * Automatically HTML-escape interpolated values unless marked with `safeHtml`
-     * (default: `false`).
+     * Automatically HTML-escape interpolated values unless marked with
+     * `safeHtml` (default: `false` — plain text mode, **not HTML-safe**).
+     * Set `true` for any output rendered into HTML.
      *
      * @since 0.0.0-alpha.0
      */
     htmlEscape?: boolean;
 
-    /** Maximum template source length in UTF-8 bytes (default: `1_048_576`). @since 0.0.0-alpha.0 */
+    /** Missing final-field behavior: `"null"` renders Go's `<no value>` (default), `"error"` fails with `RENDER`. @since 0.0.0-alpha.15 */
+    missingValue?: "error" | "null";
+
+    /** Maximum template source length in UTF-8 bytes (default: `1_048_576`, hard max `16_777_216`). @since 0.0.0-alpha.0 */
     maxSourceLength?: number;
 
-    /** Maximum control-structure nesting depth (default: `100`). @since 0.0.0-alpha.0 */
+    /** Maximum control-structure nesting depth (default: `100`, hard max `128`). @since 0.0.0-alpha.0 */
     maxNestingDepth?: number;
 
-    /** Maximum rendered output length in UTF-8 bytes (default: `4_194_304`). @since 0.0.0-alpha.0 */
+    /** Maximum rendered output length in UTF-8 bytes (default: `4_194_304`, hard max `16_777_216`). @since 0.0.0-alpha.0 */
     maxOutputLength?: number;
 
-    /** Maximum `range` loop iterations per render (default: `100_000`). @since 0.0.0-alpha.0 */
+    /** Maximum `range` loop iterations per render (default: `100_000`, hard max `1_000_000`). @since 0.0.0-alpha.0 */
     maxIterations?: number;
 
-    /** Maximum helper function calls per render (default: `100_000`). @since 0.0.0-alpha.0 */
+    /** Maximum helper function calls per render (default: `100_000`, hard max `1_000_000`). @since 0.0.0-alpha.0 */
     maxFunctionCalls?: number;
   }
 
@@ -103,7 +137,7 @@ declare module "vael:template" {
      * ```
      * @since 0.0.0-alpha.0
      */
-    render(data?: unknown): string;
+    render(data?: { readonly [key: string]: unknown }): string;
   }
 
   /**
@@ -162,7 +196,7 @@ declare module "vael:template" {
      * ```
      * @since 0.0.0-alpha.0
      */
-    render(name: string, data?: unknown): string;
+    render(name: string, data?: { readonly [key: string]: unknown }): string;
 
     /**
      * Return the registered template names in sorted order.
@@ -184,6 +218,8 @@ declare module "vael:template" {
    * Compile and render a Go `text/template` once against optional JSON object
    * `data`.
    *
+   * @remarks Plain-text by default: `htmlEscape` defaults to `false`, so the
+   * output is **not HTML-safe** unless `options.htmlEscape` is `true`.
    * @param source Go `text/template` source text.
    * @param data Optional JSON object context (defaults to `{}`).
    * @param options Optional Sprig, HTML-escaping, and resource limit options.
@@ -210,13 +246,15 @@ declare module "vael:template" {
    */
   export function render(
     source: string,
-    data?: unknown,
+    data?: { readonly [key: string]: unknown },
     options?: TemplateOptions,
   ): string;
 
   /**
    * Compile a Go `text/template` once for repeated rendering.
    *
+   * @remarks Plain-text by default: pass `{ htmlEscape: true }` if rendered
+   * output is placed into HTML; `safeHtml` alone does not escape URLs/JS/CSS.
    * @param source Go `text/template` source text.
    * @param options Optional Sprig, HTML-escaping, and resource limit options.
    * @returns Pre-compiled `Template` handle.
@@ -239,6 +277,9 @@ declare module "vael:template" {
   /**
    * Create an empty `TemplateSet` for composing layouts and partials.
    *
+   * @remarks Inherits plain-text default (`htmlEscape: false`); set
+   * `{ htmlEscape: true }` for HTML layouts. Missing final fields render as
+   * `<no value>` unless `{ missingValue: "error" }` is set.
    * @param options Optional Sprig, HTML-escaping, and resource limit options.
    * @returns Empty `TemplateSet` instance.
    * @throws {Error} with `code` `"INVALID_DATA"` on invalid options.
@@ -257,6 +298,8 @@ declare module "vael:template" {
   /**
    * Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) in `input`.
    *
+   * @remarks Escapes for HTML text/quoted attribute content only; it is not a
+   * URL, JavaScript, or CSS sanitizer and does not carry a `safeHtml` marker.
    * @param input Plain text string to HTML-escape.
    * @returns HTML-escaped string.
    * @throws {Error} with `code` `"INVALID_DATA"` if `input` is not a string.
@@ -269,6 +312,13 @@ declare module "vael:template" {
    * @since 0.0.0-alpha.0
    */
   export function escapeHtml(input: string): string;
+  /**
+   * Context helpers available inside a template when `htmlEscape` is on.
+   * `safeHtml` is raw only in HTML text. `safeUrl`, `safeJs`, and `safeCss`
+   * skip their own language check and still receive HTML attribute escaping
+   * or raw-text close-tag checks. They are template functions, not module exports.
+   * @since 0.0.0-alpha.20
+   */
 
   /**
    * Default export mirroring the named `vael:template` exports.

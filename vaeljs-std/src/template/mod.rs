@@ -43,7 +43,12 @@ mod value;
 
 pub use error::TemplateError;
 pub use html::escape_html;
-pub use options::TemplateOptions;
+pub(crate) use options::rewritten_source_limit;
+pub use options::{
+    MAX_DATA_BYTES, MAX_DATA_BYTES_SANDBOXED, MAX_DATA_DEPTH, MAX_DATA_NODES,
+    MAX_FUNCTION_CALLS_CEILING, MAX_ITERATIONS_CEILING, MAX_NESTING_DEPTH,
+    MAX_OUTPUT_LENGTH_CEILING, MAX_SOURCE_LENGTH_CEILING, MissingValue, TemplateOptions,
+};
 pub use set::{MAX_SET_TEMPLATES, TemplateSet};
 pub use value::{json_to_template_value, sprig_call};
 
@@ -76,22 +81,36 @@ impl CompiledTemplate {
     /// nesting exceeds the configured bounds, or [`TemplateError::Parse`] if
     /// `source` contains invalid template syntax.
     pub fn compile(source: &str, options: &TemplateOptions) -> Result<Self, TemplateError> {
-        if source.len() > options.max_source_length {
+        if source.len() > options.effective_max_source_length() {
             return Err(TemplateError::LimitExceeded(format!(
                 "template source length {} exceeds limit {}",
                 source.len(),
-                options.max_source_length
+                options.effective_max_source_length()
             )));
         }
 
         let lowered = lower_standalone(source, options.effective_max_nesting_depth())?;
+        let lowered_actions = lowered.matches("{{").count();
         let effective = if options.html_escape {
             rewrite_html_escape(&lowered)?
         } else {
             lowered
         };
 
-        let parse_opts = options.to_parse_options(effective.len().max(options.max_source_length));
+        // TMPL-14: the parse bound accounts for rewrite expansion explicitly
+        // instead of silently widening to the rewritten length.
+        let parse_bound = options
+            .effective_max_source_length()
+            .saturating_add(lowered_actions.saturating_mul(128))
+            .saturating_add(64);
+        if effective.len() > parse_bound {
+            return Err(TemplateError::LimitExceeded(format!(
+                "rewritten template source length {} exceeds limit {} after HTML escape rewriting",
+                effective.len(),
+                parse_bound
+            )));
+        }
+        let parse_opts = options.to_parse_options(parse_bound);
         let functions = build_func_map(options);
         let inner = neotales_gotmpl::Template::parse_with_options(&effective, parse_opts)?
             .with_funcs(functions);

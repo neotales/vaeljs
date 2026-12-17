@@ -70,9 +70,10 @@ pub use metadata::{FsFileInfo, fstat_rich, lstat_rich, stat_rich};
 pub use parity::{
     AtomicFileOptions, CopyTreeOptions, MakeTempOptions, MoveOptions, WriteFileOptions, chown,
     copy_entry, empty_dir, ensure_dir, ensure_file, ensure_link, ensure_symlink, isdir, isfile,
-    link, mkdir_with_mode, mkdtemp, mktemp, move_entry, read_file_cancellable, readdir_sorted, rm,
-    utime, write_file_atomic_cancellable, write_file_atomic_with_options, write_file_cancellable,
-    write_file_with_options, write_text_file_with_options,
+    link, mkdir_with_mode, mkdtemp, mktemp, move_entry, read_file_cancellable,
+    read_file_cancellable_with_budget, readdir_sorted, rm, utime, write_file_atomic_cancellable,
+    write_file_atomic_with_options, write_file_cancellable, write_file_with_options,
+    write_text_file_with_options,
 };
 pub use process_ctx::{ProcessFsContext, creation_gate, cwd, gid, uid, umask};
 pub use resource::{

@@ -62,7 +62,10 @@ pub use limits::{
     ExtractOptions, ExtractResult, HARD_MAX_COMPRESSION_RATIO, HARD_MAX_DEPTH, HARD_MAX_ENTRIES,
     HARD_MAX_FILE_BYTES, HARD_MAX_PATH_LEN, HARD_MAX_TOTAL_BYTES, PackEntry, UnpackedEntry,
 };
-pub use ops::{create_file, extract_file, list_file, pack_bytes, read_entry_file, unpack_bytes};
+pub use ops::{
+    create_file, extract_file, list_file, pack_bytes, pack_bytes_with_limits, read_entry_file,
+    unpack_bytes,
+};
 
 /// The canonical `vael:archive` import specifier and module registry key.
 pub const SPECIFIER: &str = "vael:archive";

@@ -21,8 +21,11 @@ function installFs(host) {
     const NativeRegExp = RegExp;
     const NativePromise = Promise;
     const NativeSet = Set;
+    const NativeWeakSet = WeakSet;
     const NativeMap = Map;
     const NativeString = String;
+    const jsonParse = JSON.parse;
+    const jsonStringify = JSON.stringify;
     const minimum = Math.min;
     const absolute = Math.abs;
     const promiseThen = Function.prototype.call.bind(Promise.prototype.then);
@@ -41,6 +44,7 @@ function installFs(host) {
     const byteSet = Function.prototype.call.bind(Uint8Array.prototype.set);
     const weakHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakAdd = Function.prototype.call.bind(WeakSet.prototype.add);
+    const weakDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
     const weakGet = Function.prototype.call.bind(WeakMap.prototype.get);
     const weakSet = Function.prototype.call.bind(WeakMap.prototype.set);
     const setHas = Function.prototype.call.bind(Set.prototype.has);
@@ -55,6 +59,10 @@ function installFs(host) {
     const sort = Function.prototype.call.bind(Array.prototype.sort);
     const arraySome = Function.prototype.call.bind(Array.prototype.some);
     const arrayMap = Function.prototype.call.bind(Array.prototype.map);
+    const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
+    const objectToString = Function.prototype.call.bind(Object.prototype.toString);
+    const numberValueOf = Function.prototype.call.bind(Number.prototype.valueOf);
+    const booleanValueOf = Function.prototype.call.bind(Boolean.prototype.valueOf);
     const stringSlice = Function.prototype.call.bind(String.prototype.slice);
     const stringIncludes = Function.prototype.call.bind(String.prototype.includes);
     const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
@@ -67,6 +75,7 @@ function installFs(host) {
     const generatorReturn = Function.prototype.call.bind(generator.return);
     const iteratorSymbol = Symbol.iterator;
     const asyncIteratorSymbol = Symbol.asyncIterator;
+    const NativeFinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined;
     const decodeUri = decodeURIComponent;
     function record(value) { return setPrototype(value, null); }
     function list() { return record([]); }
@@ -109,6 +118,7 @@ function installFs(host) {
     const Readable = host.ReadableStream;
     const Writable = host.WritableStream;
     const dispose = host.disposeSymbol;
+    const asyncDispose = typeof host.asyncDisposeSymbol === "symbol" ? host.asyncDisposeSymbol : null;
 
     function object(value) {
         return value !== null && (typeof value === "object" || typeof value === "function");
@@ -616,13 +626,16 @@ function installFs(host) {
         return s;
     }
     function resourceRequest(op, args) {
-        if (op === "read" || op === "write") {
-            arity(args, 1);
+        if (op === "read" || op === "write" || op === "readAt") {
+            arity(args, op === "readAt" ? 2 : 1);
             let data = bytes(args[0], false);
             if (byteLength(data) > 1048576) throw failure("TOO_LARGE");
             if (op === "write") data = bytes(data);
-            return op === "read" ? { data, length: byteLength(data) } : { data };
+            if (op === "read") return { data, length: byteLength(data) };
+            if (op === "readAt") return { data, length: byteLength(data), position: integer(args[1]) };
+            return { data };
         }
+        if (op === "seek") { arity(args, 1); return { position: integer(args[0]) }; }
         if (op === "truncate") { arity(args, 0, 1); return { len: args[0] === undefined ? 0 : integer(args[0]) }; }
         if (op === "utimes") { arity(args, 2); return { atime: time(args[0]), mtime: time(args[1]) }; }
         if (op === "lock") { arity(args, 0, 1); return { exclusive: args[0] === undefined ? true : boolean(args[0]) }; }
@@ -640,10 +653,18 @@ function installFs(host) {
             byteSet(current, value);
             return byteLength(value);
         }
+        if (op === "readAt") {
+            const current = bytes(target, false);
+            if (byteLength(current) !== request.length) throw new NativeTypeError("Read buffer changed");
+            if (value === null) return 0;
+            if (byteLength(value) > byteLength(current)) throw failure("IO");
+            byteSet(current, value);
+            return byteLength(value);
+        }
         return value;
     }
     function resource(receiver, op, args, sync, internal = false) {
-        const direction = op === "read" ? "reading" : op === "write" ? "writing" : null;
+        const direction = op === "read" || op === "readAt" ? "reading" : op === "write" ? "writing" : null;
         const s = state(receiver, direction, internal);
         const request = resourceRequest(op, args);
         s.busy = true;
@@ -657,13 +678,74 @@ function installFs(host) {
             try {
                 return resourceResult(op, await host.resourceAsync(s.token, op, request, null), request, args[0]);
             } catch (error) { throw hostError(error); }
-            finally { s.busy = false; }
+            finally { s.busy = false; if (s.active === active) s.active = undefined; }
         })();
-        if (op === "read") s.activeRead = promiseThen(active, undefined, () => {});
+        s.active = active;
+        if (op === "read" || op === "readAt") s.activeRead = promiseThen(active, undefined, () => {});
         return active;
     }
+    function readAllSync(receiver) {
+        const chunks = list();
+        let total = 0;
+        for (;;) {
+            const chunk = new Uint8(65536);
+            const n = resource(receiver, "read", [chunk], true);
+            if (n === null || n === 0) break;
+            if (!safeInteger(n) || n < 0 || n > byteLength(chunk)) throw failure("IO");
+            total += n;
+            if (total > 33554432) throw failure("TOO_LARGE");
+            push(chunks, subarray(chunk, 0, n));
+        }
+        const out = new Uint8(total);
+        let offset = 0;
+        for (let i = 0; i < chunks.length; i++) {
+            const piece = chunks[i];
+            const view = nativeSubarray(out, offset, offset + byteLength(piece));
+            byteSet(view, piece);
+            offset += byteLength(piece);
+        }
+        return out;
+    }
+    async function readAllAsync(receiver) {
+        const chunks = list();
+        let total = 0;
+        for (;;) {
+            const chunk = new Uint8(65536);
+            const n = await resource(receiver, "read", [chunk], false);
+            if (n === null || n === 0) break;
+            if (!safeInteger(n) || n < 0 || n > byteLength(chunk)) throw failure("IO");
+            total += n;
+            if (total > 33554432) throw failure("TOO_LARGE");
+            push(chunks, subarray(chunk, 0, n));
+        }
+        const out = new Uint8(total);
+        let offset = 0;
+        for (let i = 0; i < chunks.length; i++) {
+            const piece = chunks[i];
+            const view = nativeSubarray(out, offset, offset + byteLength(piece));
+            byteSet(view, piece);
+            offset += byteLength(piece);
+        }
+        return out;
+    }
+    async function asyncDisposeFile() {
+        const initial = weakGet(files, this);
+        if (!initial) throw failure("BAD_RESOURCE");
+        for (;;) {
+            const s = weakGet(files, this);
+            if (!s || s.closed) return;
+            if (s.active) {
+                const active = s.active;
+                try { await active; } catch { /* disposal waits for settlement */ }
+                continue;
+            }
+            if (s.busy) throw failure("BAD_RESOURCE");
+            close.call(this);
+            return;
+        }
+    }
     const filePrototype = create(null);
-    for (const op of ["read", "write", "stat", "sync", "syncData", "truncate", "utimes", "lock", "unlock"]) {
+    for (const op of ["read", "write", "readAt", "seek", "stat", "sync", "syncData", "truncate", "utimes", "lock", "unlock"]) {
         defineProperty(filePrototype, op, { value: async function (...args) {
             return resource(this, op, args, false);
         } });
@@ -685,6 +767,8 @@ function installFs(host) {
     }
     defineProperties(filePrototype, {
         close: { value: close },
+        readAll: { value: function (...args) { arity(args, 0); return readAllAsync(this); } },
+        readAllSync: { value: function (...args) { arity(args, 0); return readAllSync(this); } },
         isTerminal: { value: function (...args) { return resource(this, "isTerminal", args, true); } },
         setRaw: { value: function (mode, opts) {
             state(this); arity(arguments, 1, 2); boolean(mode); options(opts, ["cbreak"]);
@@ -740,6 +824,7 @@ function installFs(host) {
         } },
     });
     if (typeof dispose === "symbol") defineProperty(filePrototype, dispose, { value: close });
+    if (asyncDispose !== null) defineProperty(filePrototype, asyncDispose, { value: asyncDisposeFile });
     freeze(filePrototype);
     function file(token, opts) {
         const receiver = create(filePrototype);
@@ -798,13 +883,50 @@ function installFs(host) {
         if (regexTest(host.isWindows ? /[/\\]$/ : /\/$/, parent)) return parent + name;
         return parent + (host.isWindows ? "\\" : "/") + name;
     }
-    function* walkEffects(root, opts, prune, budget = { count: 0 }, missing = false, initialMeta) {
-        const maxDepth = opts.maxDepth ?? 64;
+    function toSlashSeparators(value) {
+        if (!host.isWindows) return value;
+        let out = "";
+        let part = 0;
+        for (let i = 0; i < value.length; i++) {
+            if (charCodeAt(value, i) === 92) {
+                out += stringSlice(value, part, i) + "/";
+                part = i + 1;
+            }
+        }
+        return part === 0 ? value : out + stringSlice(value, part);
+    }
+    function fromSlashSeparators(value) {
+        if (!host.isWindows) return value;
+        let out = "";
+        let part = 0;
+        for (let i = 0; i < value.length; i++) {
+            if (charCodeAt(value, i) === 47) {
+                out += stringSlice(value, part, i) + "\\";
+                part = i + 1;
+            }
+        }
+        return part === 0 ? value : out + stringSlice(value, part);
+    }
+    function mappedNativePath(baseLookup, baseDisplay, rawPath, preserveParents) {
+        const sep = host.isWindows ? "\\" : "/";
+        const base = toSlashSeparators(baseLookup);
+        const raw = toSlashSeparators(rawPath);
+        if (raw === base) return baseDisplay;
+        const prefix = endsWith(base, "/") ? base : base + "/";
+        if (!startsWith(raw, prefix)) return undefined;
+        const suffixSlash = stringSlice(raw, prefix.length);
+        if (preserveParents) {
+            const suffix = host.isWindows ? fromSlashSeparators(suffixSlash) : suffixSlash;
+            return endsWith(baseDisplay, sep) ? baseDisplay + suffix : baseDisplay + sep + suffix;
+        }
+        return pathOps.join(baseDisplay, suffixSlash);
+    }
+    function* legacyWalkEffects(root, opts, prune, budget = { count: 0 }, missing = false, initialMeta) {
+        const maxDepth = minimum(opts.maxDepth ?? 64, 64);
         const canonicalize = opts.followSymlinks && opts.canonicalize !== false;
         const visited = new NativeSet();
         const emitted = new NativeSet();
         const emittedDirs = new NativeSet();
-        // Glob matching retains its lexical paths; walk preserves native traversal.
         const preserveParents = root.nativeLookup && hasParentSegment(root.path);
         const stack = record([{ path: root.path, lookup: root.lookup, depth: 0, canonicalPath: undefined }]);
         try {
@@ -829,8 +951,7 @@ function installFs(host) {
                     isFile: meta.isFile, isDirectory: meta.isDirectory, isSymlink: meta.isSymlink,
                 }, emittedPath);
                 if ((opts.skip && matchesRegex(opts.skip, emittedPath)) || (prune && prune(entry, current.path))) continue;
-                const hardDepth = current.depth === 64 && maxDepth > 64;
-                const descend = entry.isDirectory && (current.depth < minimum(maxDepth, 64) || hardDepth);
+                const descend = entry.isDirectory && current.depth < maxDepth;
                 let dirIdentity;
                 if (entry.isDirectory && opts.followSymlinks && (canonicalize || descend)) {
                     const d = descriptor(meta, "identity");
@@ -843,7 +964,6 @@ function installFs(host) {
                 const include = entry.isDirectory ? opts.includeDirs !== false : entry.isSymlink ? opts.includeSymlinks !== false : opts.includeFiles !== false;
                 const extension = !opts.exts || arraySome(opts.exts, ext => endsWith(emittedPath, startsWith(ext, ".") ? ext : "." + ext));
                 const match = !opts.match || matchesRegex(opts.match, emittedPath);
-                // A symlink in an ancestor can give the same directory two display paths.
                 const duplicateCanonical = canonicalize &&
                     (setHas(emitted, emittedPath) || (entry.isDirectory && setHas(emittedDirs, dirIdentity)));
                 if (include && extension && match && !duplicateCanonical) {
@@ -855,12 +975,6 @@ function installFs(host) {
                 if (opts.followSymlinks) {
                     if (setHas(visited, dirIdentity)) continue;
                     setAdd(visited, dirIdentity);
-                }
-                if (hardDepth) {
-                    // A zero-cap acquisition probes for a first child without
-                    // materializing descendants beyond the safety depth.
-                    yield* directory(current.lookup, 0);
-                    continue;
                 }
                 let children;
                 try { children = yield* directory(current.lookup, 65536 - budget.count); }
@@ -881,6 +995,97 @@ function installFs(host) {
             if (weakHas(walkErrors, error)) throw error;
             throw new WalkError(hostError(error), root.path);
         } finally { stack.length = 0; setClear(visited); setClear(emitted); setClear(emittedDirs); }
+    }
+    function* walkEffects(root, opts, prune, budget = { count: 0 }, missing = false, initialMeta) {
+        const maxDepth = minimum(opts.maxDepth ?? 64, 64);
+        let nativeCursor;
+        try {
+            nativeCursor = yield ["walkOpen", { path: root.lookup ?? root.path, options: record({
+                maxDepth,
+                followSymlinks: !!opts.followSymlinks,
+                canonicalize: !!opts.followSymlinks && opts.canonicalize !== false,
+                includeFiles: opts.includeFiles !== false,
+                // Directories are always visited so skip/glob can prune before
+                // descent. Output filtering happens after that decision.
+                includeDirs: true,
+                includeSymlinks: opts.includeSymlinks !== false,
+            }) }];
+        } catch (error) {
+            const message = error && error.message ? String(error.message) : "";
+            if (message.includes("Unexpected operation") || message.includes("unknown operation")) {
+                yield* legacyWalkEffects(root, record({ ...opts, maxDepth }), prune, budget, missing, initialMeta);
+                return;
+            }
+            throw error;
+        }
+        if (typeof nativeCursor !== "number") {
+            yield* legacyWalkEffects(root, record({ ...opts, maxDepth }), prune, budget, missing, initialMeta);
+            return;
+        }
+        const cursor = nativeCursor;
+        const followSymlinks = !!opts.followSymlinks;
+        const canonicalize = followSymlinks && opts.canonicalize !== false;
+        const baseLookup = root.lookup ?? root.path;
+        const baseDisplay = root.path;
+        const preserveParents = !!root.nativeLookup && hasParentSegment(baseDisplay);
+        let primary;
+        let closeFailed = false;
+        try {
+            for (;;) {
+                let batch;
+                try { batch = yield ["walkRead", { cursor, limit: 256 }]; }
+                catch (error) {
+                    if (missing && isNotFoundError(error)) break;
+                    throw error;
+                }
+                if (!batch.length) break;
+                if (batch.length > 256) throw failure("TOO_LARGE");
+                budget.count += batch.length;
+                if (budget.count > 65536) throw failure("TOO_LARGE");
+                for (let i = 0; i < batch.length; i++) {
+                    const item = batch[i];
+                    const rawPath = item.path;
+                    const mapped = mappedNativePath(baseLookup, baseDisplay, rawPath, preserveParents);
+                    const outPath = mapped === undefined ? rawPath : mapped;
+                    const entry = dirEntry({
+                        name: pathOps.basename(outPath) || outPath,
+                        isFile: item.isFile,
+                        isDirectory: item.isDirectory,
+                        isSymlink: item.isSymlink,
+                    }, outPath);
+                    if ((opts.skip && matchesRegex(opts.skip, outPath)) || (prune && prune(entry, outPath))) {
+                        if (entry.isDirectory) {
+                            // The native cursor stops after each directory so
+                            // walkSkip can prune before descent. Do not also
+                            // suppress later aliases by a prefix scan.
+                            yield ["walkSkip", { cursor, path: rawPath }];
+                        }
+                        continue;
+                    }
+                    const include = entry.isDirectory
+                        ? opts.includeDirs !== false
+                        : entry.isSymlink
+                            ? opts.includeSymlinks !== false
+                            : opts.includeFiles !== false;
+                    const extension = !opts.exts || arraySome(opts.exts, ext =>
+                        endsWith(outPath, startsWith(ext, ".") ? ext : "." + ext));
+                    const match = !opts.match || matchesRegex(opts.match, outPath);
+                    if (include && extension && match) yield { entry, logicalPath: outPath };
+                }
+            }
+        } catch (error) {
+            primary = weakHas(walkErrors, error) ? error : new WalkError(hostError(error), root.path);
+            throw primary;
+        } finally {
+            if (cursor !== undefined) {
+                try { yield ["walkClose", { cursor }]; }
+                catch (error) {
+                    closeFailed = true;
+                    if (primary === undefined) primary = hostError(error);
+                }
+            }
+        }
+        if (closeFailed || primary !== undefined) throw primary;
     }
     function* walkStart(args) {
         arity(args, 1, 2);
@@ -933,7 +1138,7 @@ function installFs(host) {
         if (!exists.isDirectory && !(exists.isSymlink && opts.followSymlinks) && search !== matcher.literal) {
             throw new WalkError(failure("NOT_A_DIRECTORY"), search);
         }
-        const walk = walkEffects({ path: search, lookup: search, nativeLookup: false }, record({ ...opts, maxDepth: Infinity, includeSymlinks: true }), prune, { count: search === root ? 0 : 1 }, true, exists);
+        const walk = walkEffects({ path: search, lookup: search, nativeLookup: false }, record({ ...opts, maxDepth: 64, includeSymlinks: true }), prune, { count: search === root ? 0 : 1 }, true, exists);
         let step = generatorNext(walk);
         try {
             while (!step.done) {
@@ -980,13 +1185,24 @@ function installFs(host) {
     function asyncIterator(effects) {
         let done = false;
         let queue = promiseResolve();
+        const held = record({ cursor: 0, open: false });
         async function advance(method) {
             if (done) return record({ value: undefined, done: true });
             let step = generatorStep(effects, method);
             for (;;) {
                 if (step.done) { done = true; return record({ value: step.value, done: true }); }
                 if (own(step.value, "entry")) return record({ value: step.value.entry, done: false });
-                try { step = generatorNext(effects, await callAsync(step.value[0], step.value[1], null)); }
+                const op = step.value[0];
+                try {
+                    const response = await callAsync(op, step.value[1], null);
+                    if (op === "walkOpen" && typeof response === "number") {
+                        held.cursor = response;
+                        held.open = true;
+                    } else if (op === "walkClose") {
+                        held.open = false;
+                    }
+                    step = generatorNext(effects, response);
+                }
                 catch (error) { step = generatorThrow(effects, error); }
             }
         }
@@ -995,12 +1211,20 @@ function installFs(host) {
             queue = promiseThen(result, undefined, () => {});
             return result;
         }
-        return {
+        const iterator = record({
             next() { return enqueue("next"); },
             return() { return enqueue("return"); },
             [asyncIteratorSymbol]() { return this; },
-        };
+        });
+        if (walkFinalizers) walkFinalizers.register(iterator, held);
+        return iterator;
     }
+    const walkFinalizers = NativeFinalizationRegistry ? new NativeFinalizationRegistry((token) => {
+        if (!token.open || !token.cursor) return;
+        try { callSync("walkClose", record({ cursor: token.cursor })); }
+        catch { /* abandoned cursor close is best-effort */ return; }
+        token.open = false;
+    }) : null;
     const api = { AlreadyExistsError, NotFoundError, SubdirectoryMoveError, WalkError };
     const operations = [
         "chmod", "chown", "copyFile", "cp", "create", "emptyDir", "ensureDir", "ensureFile",
@@ -1016,6 +1240,346 @@ function installFs(host) {
         api[name] = function (...args) { return asyncIterator(factory(args)); };
         api[name + "Sync"] = function (...args) { return syncIterator(factory(args)); };
     }
+    const MAX_TEXT_LINES = 1000000;
+    function splitLines(text) {
+        if (text.length === 0) return freeze(list());
+        let count = 1;
+        for (let i = 0; i < text.length; i++) {
+            if (charCodeAt(text, i) === 10) count++;
+        }
+        if (charCodeAt(text, text.length - 1) === 10) count--;
+        if (count > MAX_TEXT_LINES) {
+            throw dataError(new NativeRangeError("text exceeds 1000000 lines"), "RangeError", "VAEL_FS_TOO_LARGE");
+        }
+        const lines = list();
+        let start = 0;
+        for (let i = 0; i <= text.length; i++) {
+            if (i === text.length || charCodeAt(text, i) === 10) {
+                let end = i;
+                if (end > start && charCodeAt(text, end - 1) === 13) end--;
+                push(lines, stringSlice(text, start, end));
+                start = i + 1;
+            }
+        }
+        if (text.length > 0 && charCodeAt(text, text.length - 1) === 10) pop(lines);
+        return lines;
+    }
+    function readTextFileLinesSync(...args) {
+        return freeze(splitLines(invokeSync("readTextFile", args)));
+    }
+    function frozenDescriptor(value, enumerable) {
+        return record({
+            value, enumerable, writable: false, configurable: false,
+        });
+    }
+    const MAX_TEXT_BYTES = 32 * 1024 * 1024;
+    function boundedReadOptions(options) {
+        if (options === undefined) return record({ maxBytes: MAX_TEXT_BYTES });
+        const copy = record({ ...options });
+        const requested = copy.maxBytes;
+        copy.maxBytes = requested === undefined ? MAX_TEXT_BYTES : minimum(requested, MAX_TEXT_BYTES);
+        return copy;
+    }
+    function nextLine(text, index) {
+        if (index > text.length) return record({ done: true });
+        if (index === text.length) return record({ done: true });
+        let end = index;
+        while (end < text.length && charCodeAt(text, end) !== 10) end++;
+        if (end === text.length && text.length > 0 && charCodeAt(text, text.length - 1) === 10 && index === text.length) {
+            return record({ done: true });
+        }
+        let lineEnd = end;
+        if (lineEnd > index && charCodeAt(text, lineEnd - 1) === 13) lineEnd--;
+        if (end === text.length && index === end && text.length > 0 && charCodeAt(text, text.length - 1) === 10) {
+            return record({ done: true });
+        }
+        const value = stringSlice(text, index, lineEnd);
+        const next = end < text.length ? end + 1 : text.length + 1;
+        if (end === text.length - 1 && charCodeAt(text, end) === 10 && next > text.length && lineEnd === end && index === end) {
+            return record({ done: true, next });
+        }
+        return record({ value, next, done: false });
+    }
+    // Returns an async iterator directly so `for await` does not need `await`.
+    // The read starts on the first next(), not at iterator creation.
+    function readTextFileLines(path, options) {
+        let text = "";
+        let index = 0;
+        let loaded = false;
+        let closed = false;
+        let started = false;
+        let textPromise;
+        const iterator = record({});
+        const doneResult = () => {
+            releaseText();
+            index = 0;
+            return record({ value: undefined, done: true });
+        };
+        const produce = () => {
+            if (closed) return doneResult();
+            if (text.length > MAX_TEXT_BYTES) throw failure("TOO_LARGE");
+            const step = nextLine(text, index);
+            if (step.done) {
+                closed = true;
+                return doneResult();
+            }
+            index = step.next;
+            return record({ value: step.value, done: false });
+        };
+        function releaseText() {
+            text = null;
+            textPromise = null;
+        }
+        function startRead() {
+            if (started) return textPromise;
+            // Copy options before marking the iterator started. A throw here
+            // must leave a later next() able to retry.
+            const readOptions = boundedReadOptions(options);
+            started = true;
+            textPromise = invokeAsync("readTextFile", [path, readOptions]);
+            return textPromise;
+        }
+        defineProperty(iterator, asyncIteratorSymbol, frozenDescriptor(function () { return this; }, false));
+        defineProperty(iterator, "next", frozenDescriptor(function () {
+            if (closed) return promiseResolve(doneResult());
+            if (loaded) return promiseResolve(produce());
+            const pending = startRead();
+            return promiseThen(pending, full => {
+                textPromise = null;
+                if (closed) {
+                    text = null;
+                    return doneResult();
+                }
+                loaded = true;
+                text = full;
+                return produce();
+            }, error => {
+                textPromise = null;
+                text = null;
+                // A rejected read is terminal. Later next() must resolve done
+                // and must not pass the cleared promise to promiseThen.
+                if (closed) return doneResult();
+                closed = true;
+                throw error;
+            });
+        }, true));
+        defineProperty(iterator, "return", frozenDescriptor(function () {
+            closed = true;
+            index = 0;
+            const pending = textPromise;
+            releaseText();
+            if (started && pending) {
+                promiseThen(pending, () => { releaseText(); }, () => { releaseText(); });
+            }
+            return promiseResolve(record({ value: undefined, done: true }));
+        }, true));
+        return iterator;
+    }
+    function readJson(path, options) {
+        const promise = invokeAsync("readTextFile", [path, boundedReadOptions(options)]);
+        return promiseThen(promise, text => {
+            if (text.length > MAX_TEXT_BYTES) throw failure("TOO_LARGE");
+            return jsonParse(text);
+        });
+    }
+    function readJsonSync(path, options) {
+        const text = invokeSync("readTextFile", [path, boundedReadOptions(options)]);
+        if (text.length > MAX_TEXT_BYTES) throw failure("TOO_LARGE");
+        return jsonParse(text);
+    }
+    const MAX_WRITE_JSON_BYTES = 32 * 1024 * 1024;
+    const MAX_JSON_DEPTH = 64;
+    const MAX_JSON_NODES = 100000;
+    const JSON_HEX = "0123456789abcdef";
+    function jsonHex4(code) {
+        return JSON_HEX[(code >> 12) & 15] + JSON_HEX[(code >> 8) & 15] + JSON_HEX[(code >> 4) & 15] + JSON_HEX[code & 15];
+    }
+    function jsonGap(space) {
+        if (typeof space === "number") {
+            if (!finite(space) || space <= 0) return "";
+            const count = minimum(10, space | 0);
+            return stringSlice("          ", 0, count);
+        }
+        if (typeof space === "string") return space.length > 10 ? stringSlice(space, 0, 10) : space;
+        return "";
+    }
+    function jsonEmit(chunks, budget, text) {
+        let bytes = 0;
+        for (let i = 0; i < text.length; i++) {
+            const code = charCodeAt(text, i);
+            if (code < 0x80) bytes += 1;
+            else if (code < 0x800) bytes += 2;
+            else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+                const next = charCodeAt(text, i + 1);
+                if (next >= 0xDC00 && next <= 0xDFFF) { bytes += 4; i++; continue; }
+                bytes += 3;
+            } else bytes += 3;
+            if (budget.bytes + bytes > MAX_WRITE_JSON_BYTES) throw failure("TOO_LARGE");
+        }
+        budget.bytes += bytes;
+        push(chunks, text);
+    }
+    function jsonString(chunks, budget, value) {
+        jsonEmit(chunks, budget, "\"");
+        let start = 0;
+        for (let i = 0; i < value.length; i++) {
+            const code = charCodeAt(value, i);
+            let escape = "";
+            if (code === 0x22) escape = "\\\"";
+            else if (code === 0x5c) escape = "\\\\";
+            else if (code === 0x08) escape = "\\b";
+            else if (code === 0x09) escape = "\\t";
+            else if (code === 0x0a) escape = "\\n";
+            else if (code === 0x0c) escape = "\\f";
+            else if (code === 0x0d) escape = "\\r";
+            else if (code < 0x20) escape = "\\u00" + jsonHex4(code).slice(2);
+            else if (code >= 0xD800 && code <= 0xDFFF) {
+                const next = i + 1 < value.length ? charCodeAt(value, i + 1) : 0;
+                // A valid pair is one supplementary character. Consume both
+                // units here so the low surrogate is not escaped as unpaired.
+                if (code <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) {
+                    i += 1;
+                    continue;
+                }
+                escape = "\\u" + jsonHex4(code);
+            }
+            if (escape) {
+                if (i > start) jsonEmit(chunks, budget, stringSlice(value, start, i));
+                jsonEmit(chunks, budget, escape);
+                start = i + 1;
+            }
+        }
+        if (start < value.length) jsonEmit(chunks, budget, stringSlice(value, start));
+        jsonEmit(chunks, budget, "\"");
+    }
+    function jsonPrepare(value, key) {
+        if (value !== null && (typeof value === "object" || typeof value === "function")) {
+            const method = value.toJSON;
+            if (typeof method === "function") value = apply(method, value, [key]);
+        }
+        if (value !== null && typeof value === "object") {
+            const brand = apply(objectToString, value, []);
+            if (brand === "[object Number]") value = apply(numberValueOf, value, []);
+            else if (brand === "[object String]") value = NativeString(value);
+            else if (brand === "[object Boolean]") value = apply(booleanValueOf, value, []);
+        }
+        return value;
+    }
+    function jsonText(value, space) {
+        const gap = jsonGap(space);
+        const chunks = list();
+        const budget = { bytes: 0, nodes: 0 };
+        const stack = new NativeWeakSet();
+        function indent(level) {
+            if (!gap) return;
+            jsonEmit(chunks, budget, "\n");
+            for (let i = 0; i < level; i++) jsonEmit(chunks, budget, gap);
+        }
+        function chargeNode() {
+            if (budget.nodes >= MAX_JSON_NODES) throw failure("TOO_LARGE");
+            budget.nodes++;
+        }
+        function write(node, key, depth) {
+            if (depth > MAX_JSON_DEPTH || budget.nodes >= MAX_JSON_NODES) throw failure("TOO_LARGE");
+            budget.nodes++;
+            if (node === null) { jsonEmit(chunks, budget, "null"); return; }
+            const kind = typeof node;
+            if (kind === "string") { jsonString(chunks, budget, node); return; }
+            if (kind === "number") {
+                jsonEmit(chunks, budget, finite(node) ? NativeString(node) : "null");
+                return;
+            }
+            if (kind === "boolean") { jsonEmit(chunks, budget, node ? "true" : "false"); return; }
+            if (kind === "bigint") throw new NativeTypeError("Do not know how to serialize a BigInt");
+            if (kind === "undefined" || kind === "function" || kind === "symbol") {
+                throw new NativeTypeError("JSON value is not serializable");
+            }
+            if (kind !== "object") throw new NativeTypeError("JSON value is not serializable");
+            if (weakHas(stack, node)) throw new NativeTypeError("JSON value is not serializable");
+            weakAdd(stack, node);
+            if (arrayIsArray(node)) {
+                jsonEmit(chunks, budget, "[");
+                const length = node.length;
+                let emitted = 0;
+                for (let i = 0; i < length; i++) {
+                    if (emitted && !gap) jsonEmit(chunks, budget, ",");
+                    if (gap && emitted) jsonEmit(chunks, budget, ",");
+                    if (gap) indent(depth + 1);
+                    const prepared = jsonPrepare(node[i], NativeString(i));
+                    const childKind = typeof prepared;
+                    if (prepared === undefined || childKind === "function" || childKind === "symbol") {
+                        // Holes still cost a step, or a sparse array can do
+                        // unbounded work under the byte cap.
+                        chargeNode();
+                        jsonEmit(chunks, budget, "null");
+                    } else {
+                        write(prepared, NativeString(i), depth + 1);
+                    }
+                    emitted++;
+                }
+                if (gap && emitted) indent(depth);
+                jsonEmit(chunks, budget, "]");
+            } else {
+                jsonEmit(chunks, budget, "{");
+                const names = keys(node);
+                // Charge every own key, including symbols and non-enumerable
+                // names, before the loop can skip them.
+                if (budget.nodes + names.length > MAX_JSON_NODES) throw failure("TOO_LARGE");
+                budget.nodes += names.length;
+                let emitted = 0;
+                for (let i = 0; i < names.length; i++) {
+                    const name = names[i];
+                    if (typeof name !== "string") continue;
+                    const descriptorOf = descriptor(node, name);
+                    if (!descriptorOf || !descriptorOf.enumerable) continue;
+                    const child = node[name];
+                    const prepared = jsonPrepare(child, name);
+                    const childKind = typeof prepared;
+                    if (prepared === undefined || childKind === "function" || childKind === "symbol") {
+                        // Omitted values are still visits.
+                        chargeNode();
+                        continue;
+                    }
+                    if (emitted) jsonEmit(chunks, budget, ",");
+                    if (gap) indent(depth + 1);
+                    jsonString(chunks, budget, name);
+                    jsonEmit(chunks, budget, gap ? ": " : ":");
+                    write(prepared, name, depth + 1);
+                    emitted++;
+                }
+                if (gap && emitted) indent(depth);
+                jsonEmit(chunks, budget, "}");
+            }
+            weakDelete(stack, node);
+        }
+        try { write(jsonPrepare(value, ""), "", 0); }
+        catch (error) {
+            if (error instanceof NativeTypeError && error.message === "JSON value is not serializable" && (value === undefined || typeof value === "function" || typeof value === "symbol")) {
+                throw error;
+            }
+            throw error;
+        }
+        if (!chunks.length) throw new NativeTypeError("JSON value is not serializable");
+        return arrayJoin(chunks, "");
+    }
+    function writeJson(path, value, options) {
+        const text = jsonText(value);
+        return options === undefined
+            ? invokeAsync("writeFileAtomic", [path, text])
+            : invokeAsync("writeFileAtomic", [path, text, options]);
+    }
+    function writeJsonSync(path, value, options) {
+        const text = jsonText(value);
+        return options === undefined
+            ? invokeSync("writeFileAtomic", [path, text])
+            : invokeSync("writeFileAtomic", [path, text, options]);
+    }
+    api.readTextFileLines = readTextFileLines;
+    api.readTextFileLinesSync = readTextFileLinesSync;
+    api.readJson = readJson;
+    api.readJsonSync = readJsonSync;
+    api.writeJson = writeJson;
+    api.writeJsonSync = writeJsonSync;
     api.isNotFoundError = isNotFoundError;
     api.isAlreadyExistsError = isAlreadyExistsError;
     api.isPermissionDeniedError = isPermissionDeniedError;

@@ -140,7 +140,7 @@ fn rich_metadata_and_legacy_struct_literals() {
         verbatim_symlinks: false,
     };
     assert_eq!(EXPORTS, JS_EXPORTS);
-    assert_eq!(JS_EXPORTS.len(), 81);
+    assert_eq!(JS_EXPORTS.len(), 87);
     assert_eq!(TYPE_EXPORTS.len(), 24);
 }
 #[test]
@@ -916,8 +916,10 @@ fn walk_hard_depth_cap_and_batch_bound() {
         ensure_file(flat.path().join(index.to_string())).unwrap();
     }
     let mut walk = NativeWalk::new(flat.path(), NativeWalkOptions::default()).unwrap();
+    // The root directory ends the batch so a caller can prune before descent.
+    assert_eq!(walk.next_batch(1000).len(), 1);
     assert_eq!(walk.next_batch(1000).len(), 256);
-    assert_eq!(walk.next_batch(1000).len(), 45);
+    assert_eq!(walk.next_batch(1000).len(), 44);
     assert_eq!(walk.next_batch(1000).len(), 0);
 }
 
@@ -1003,7 +1005,7 @@ mod unix {
             }
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
-        let blocked = finished.recv_timeout(Duration::from_millis(100));
+        let blocked = finished.recv_timeout(Duration::from_secs(2));
         let (progress, progressed) = mpsc::channel();
         let creator = thread::spawn(move || {
             let result = ProcessFsContext::default()
@@ -1014,11 +1016,9 @@ mod unix {
         });
         let before_peer = progressed.recv_timeout(Duration::from_secs(2));
         let peer = openat(CWD, &fifo, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap();
-        assert!(matches!(blocked, Err(mpsc::RecvTimeoutError::Timeout)));
-        finished
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
+        // A nonblocking open must reject the FIFO instead of waiting for a peer.
+        let write_result = blocked.expect("FIFO write must fail without blocking");
+        assert!(write_result.is_err(), "{write_result:?}");
         writer.join().unwrap();
         drop(peer);
         creator.join().unwrap();

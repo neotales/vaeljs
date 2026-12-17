@@ -202,6 +202,73 @@ function fixture() {
         }
         return [key, entry];
     }
+    function buildWalk(rootKey, requestPath, options) {
+        const maxDepth = Math.min(Number(options.maxDepth ?? 64), 64);
+        const follow = !!options.followSymlinks;
+        const canonicalize = follow && options.canonicalize !== false;
+        const out = [];
+        let count = 0;
+        const prefixOf = parent => parent.endsWith("/") ? parent : parent + "/";
+        function visit(key, display, depth, seen) {
+            count += 1;
+            if (count > 65536) throw code("TOO_LARGE");
+            const entry = nodes.get(key);
+            if (!entry) return;
+            const isLink = entry.kind === "link";
+            const isDir = entry.kind === "dir";
+            out.push({
+                path: display,
+                name: posix.basename(display.replace(/\/+$/, "")) || display,
+                isFile: entry.kind === "file",
+                isDirectory: isDir,
+                isSymlink: isLink && !follow,
+            });
+            if (depth >= maxDepth) return;
+            if (isLink && follow) {
+                const targetKey = node(entry.target, true)[0];
+                if (seen.has(targetKey)) {
+                    if (!canonicalize) {
+                        out[out.length - 1] = {
+                            path: display,
+                            name: posix.basename(display) || display,
+                            isFile: false,
+                            isDirectory: false,
+                            isSymlink: true,
+                        };
+                    } else {
+                        out.pop();
+                    }
+                    return;
+                }
+                seen.add(targetKey);
+                if (canonicalize) out[out.length - 1].path = targetKey;
+                const target = nodes.get(targetKey);
+                if (target?.kind === "dir" && depth < maxDepth) {
+                    const children = [];
+                    for (const name of nodes.keys()) {
+                        if (posix.dirname(name) === targetKey) children.push(name);
+                    }
+                    children.sort();
+                    const childDisplay = canonicalize ? targetKey : display;
+                    for (const child of children) {
+                        visit(child, prefixOf(childDisplay) + posix.basename(child), depth + 1, seen);
+                    }
+                }
+                return;
+            }
+            if (!isDir) return;
+            const children = [];
+            for (const name of nodes.keys()) {
+                if (posix.dirname(name) === key) children.push(name);
+            }
+            children.sort();
+            for (const child of children) {
+                visit(child, prefixOf(display) + posix.basename(child), depth + 1, seen);
+            }
+        }
+        visit(rootKey, requestPath, 0, new Set());
+        return out;
+    }
     function sync(op, request) {
         effects.push([op, request]);
         if (op === "cwd") return "/root";
@@ -296,6 +363,7 @@ function fixture() {
         isWindows: false,
         path: { ...posix, resolve: normalize, stripTrailing: value => value === "/" ? value : value.replace(/\/+$/, "") },
         ReadableStream, WritableStream, disposeSymbol: Symbol.dispose,
+        asyncDisposeSymbol: typeof Symbol.asyncDispose === "symbol" ? Symbol.asyncDispose : null,
         urlParts(value) {
             try { return Object.fromEntries(Object.entries(urlGetters).map(([key, getter]) => [key, Reflect.apply(getter, value, [])])); }
             catch { return null; }
@@ -375,9 +443,9 @@ const collect = async iterable => { const result = []; for await (const value of
 const paths = entries => entries.map(entry => entry.path);
 const stream = chunks => new ReadableStream({ start(controller) { for (const chunk of chunks) controller.enqueue(chunk); controller.close(); } });
 
-test("inventory: 81 sorted frozen own values, 24 type-only names, ESM identity", async () => {
+test("inventory: 87 sorted frozen own values, 24 type-only names, ESM identity", async () => {
     const { fs } = fixture();
-    assert.equal(inventory.length, 81);
+    assert.equal(inventory.length, 87);
     assert.deepEqual(Object.keys(fs), inventory);
     assert.ok(Object.isFrozen(fs));
     for (const name of ["default", "FsFile", "exists", "existsSync", "remove", "readDir", "copy", "copySync", "utime", "utimeSync", "isdir", "isdirSync", "isfile", "isfileSync"]) assert.equal(name in fs, false);
@@ -823,7 +891,8 @@ test("walk: options snapshot at first next, early return and serialized async ne
 test("walk: hard depth and directory/global acquisition budgets before storage", () => {
     const f = fixture(); let path = "/root";
     for (let i = 0; i < 66; i++) { path += "/d"; f.dir(path); }
-    assert.throws(() => [...f.fs.walkSync("/root", { maxDepth: Infinity })], error => error instanceof f.fs.WalkError && error.code === "VAEL_FS_TOO_LARGE");
+    // FS-09: maxDepth above 64 is clamped, not a hard error.
+    assert.equal([...f.fs.walkSync("/root", { maxDepth: Infinity })].length, 65);
     assert.equal([...f.fs.walkSync("/root", { maxDepth: 2 })].length, 3);
     assert.equal(f.cursors.size, 0);
     const cycle = fixture(); let ancestor = "/root";

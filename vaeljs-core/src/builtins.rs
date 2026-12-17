@@ -519,7 +519,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-html")]
         "html" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:html\": (\n{HTML_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:html\": (\n{HTML_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, primordials, Error, TypeError, RangeError, String, Symbol, FinalizationRegistry }})) }});"
         ))),
         #[cfg(feature = "vael-http")]
         "http" => Some(cached_lazy_vael!(format!(

@@ -704,6 +704,11 @@ test("htmlEscape: true fail-closes EOF non-Text states, comment substates, UTF-8
         expectTemplateError(() => render(badUrlTpl, {}, opts), "PARSE");
     }
 
+    expectTemplateError(
+        () => render('<<textarea>{{ template "x" }}</textarea>', {}, opts),
+        "PARSE",
+    );
+
     // 7. RCDATA isolation
     assert.strictEquals(
         render("<textarea><script></textarea><a href={{.u}}>", { u: "javascript:alert(1)" }, opts),

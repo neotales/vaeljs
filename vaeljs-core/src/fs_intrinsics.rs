@@ -159,6 +159,7 @@ pub(crate) const HOST_JS: &str = r#"(() => {
         ReadableStream: function (...args) { return construct(Readable, args); },
         WritableStream: function (...args) { return construct(Writable, args); },
         disposeSymbol: Symbol.dispose,
+        asyncDisposeSymbol: typeof Symbol.asyncDispose === "symbol" ? Symbol.asyncDispose : null,
         isWindows,
         path: {
             __proto__: null,

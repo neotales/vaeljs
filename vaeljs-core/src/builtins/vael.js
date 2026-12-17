@@ -3327,7 +3327,7 @@
     });
     const NativeSymbolCtor = Symbol;
     const vaelSymbolFacade = (() => {
-        const sym = (...args) => Reflect.apply(NativeSymbolCtor, undefined, args);
+        const sym = (...args) => vaelReflectFacade.apply(NativeSymbolCtor, undefined, args);
         sym.asyncDispose = NativeSymbolCtor.asyncDispose;
         sym.asyncIterator = NativeSymbolCtor.asyncIterator;
         sym.dispose = NativeSymbolCtor.dispose;
@@ -3484,6 +3484,13 @@
         arrayMap: primUncurry(Array.prototype.map),
         arraySort: primUncurry(Array.prototype.sort),
         arrayJoin: primUncurry(Array.prototype.join),
+        arrayValues: primUncurry(Array.prototype.values),
+        finalizationRegister: typeof FinalizationRegistry === "function"
+            ? primUncurry(FinalizationRegistry.prototype.register)
+            : undefined,
+        finalizationUnregister: typeof FinalizationRegistry === "function"
+            ? primUncurry(FinalizationRegistry.prototype.unregister)
+            : undefined,
         arrayIncludes: primUncurry(Array.prototype.includes),
         arrayIndexOf: primUncurry(Array.prototype.indexOf),
         arrayFrom: Array.from,

@@ -18,8 +18,8 @@ use rquickjs::{
     qjs,
 };
 use vaeljs_std::html::{
-    DEFAULT_MAX_HTML_BYTES, DocId, HtmlError, HtmlStore, MAX_ALLOWED_HTML_BYTES, NodeId,
-    ParseOptions,
+    DEFAULT_MAX_HTML_BYTES, DocId, HtmlError, HtmlStore, MAX_ALLOWED_HTML_BYTES,
+    MAX_ALLOWED_HTML_DEPTH, MAX_ALLOWED_HTML_NODES, MAX_QUERY_RESULTS, NodeId, ParseOptions,
 };
 
 use crate::native::{freeze_native, parse_options, set_null_proto};
@@ -38,10 +38,27 @@ pub(super) const EXPORTS: &[&str] = &[
 ];
 
 const HTML_ERROR_CTOR_SOURCE: &str = r#"((makeError, makeTypeError, makeString, defineProperty, freeze) => {
+    function isHtmlErrorCode(code) {
+        switch (code) {
+            case "VAEL_HTML_DISPOSED":
+            case "VAEL_HTML_INVALID_DOCUMENT":
+            case "VAEL_HTML_INVALID_NODE":
+            case "VAEL_HTML_INVALID_SELECTOR":
+            case "VAEL_HTML_INVALID_URL":
+            case "VAEL_HTML_INVALID_OPTION":
+            case "VAEL_HTML_INVALID_ATTRIBUTE":
+            case "VAEL_HTML_TOO_LARGE":
+            case "VAEL_HTML_TOO_MANY_DOCUMENTS":
+            case "VAEL_HTML_LIMIT_EXCEEDED":
+                return true;
+            default:
+                return false;
+        }
+    }
     class HtmlError extends makeError {
         constructor(code, message) {
-            if (typeof code !== "string") {
-                throw new makeTypeError("HtmlError code must be a string");
+            if (typeof code !== "string" || !isHtmlErrorCode(code)) {
+                throw new makeTypeError("HtmlError code must be a valid VAEL_HTML_* code");
             }
             const msg = message === undefined
                 ? ""
@@ -212,13 +229,39 @@ fn throw_html_err(ctx: &Ctx<'_>, err: &HtmlError) -> rquickjs::Error {
 }
 
 fn read_strict_string(ctx: &Ctx<'_>, value: &Value<'_>, msg: &str) -> Result<String> {
+    // HTML-05: lone surrogates become U+FFFD, matching V8's lossy conversion.
+    read_limited_string(ctx, value, None, msg)
+}
+
+fn read_limited_string(
+    ctx: &Ctx<'_>,
+    value: &Value<'_>,
+    limit: Option<usize>,
+    msg: &str,
+) -> Result<String> {
     if !value.is_string() {
         return Err(Exception::throw_type(ctx, msg));
     }
-    value
-        .as_string()
-        .and_then(|s| s.to_string().ok())
-        .ok_or_else(|| Exception::throw_type(ctx, msg))
+    let Some(js_string) = value.as_string() else {
+        return Err(Exception::throw_type(ctx, msg));
+    };
+    // HTML-08: inspect the WTF-8 byte length before building a Rust `String`.
+    let cstring = js_string
+        .clone()
+        .to_cstring()
+        .map_err(|_| Exception::throw_type(ctx, msg))?;
+    if let Some(limit) = limit
+        && cstring.as_bytes().len() > limit
+    {
+        return Err(throw_html_err(
+            ctx,
+            &HtmlError::TooLarge {
+                bytes: cstring.as_bytes().len(),
+                limit,
+            },
+        ));
+    }
+    Ok(String::from_utf8_lossy(cstring.as_bytes()).into_owned())
 }
 
 fn read_arg_string(ctx: &Ctx<'_>, args: &[Value<'_>], idx: usize, msg: &str) -> Result<String> {
@@ -242,6 +285,7 @@ fn require_elem(ctx: &Ctx<'_>, this: &Value<'_>) -> Result<(DocId, NodeId)> {
         .and_then(Class::<HtmlElementHandle>::from_object)
         .ok_or_else(|| Exception::throw_type(ctx, "Invalid HtmlElement receiver"))?;
     let b = cls.borrow();
+    ensure_live(ctx, b.doc_id)?;
     Ok((b.doc_id, b.node_id))
 }
 
@@ -251,7 +295,18 @@ fn require_class_list(ctx: &Ctx<'_>, this: &Value<'_>) -> Result<(DocId, NodeId)
         .and_then(Class::<ClassListHandle>::from_object)
         .ok_or_else(|| Exception::throw_type(ctx, "Invalid ClassList receiver"))?;
     let b = cls.borrow();
+    ensure_live(ctx, b.doc_id)?;
     Ok((b.doc_id, b.node_id))
+}
+
+fn ensure_live(ctx: &Ctx<'_>, doc_id: DocId) -> Result<()> {
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    if state.html_store.borrow().is_disposed(doc_id) {
+        return Err(throw_html_err(ctx, &HtmlError::Disposed));
+    }
+    Ok(())
 }
 
 fn with_store<R>(
@@ -440,10 +495,81 @@ fn read_parse_options<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> Result
                 }
                 Ok(())
             }
+            "maxNodes" => {
+                opts.max_nodes = read_positive_option(
+                    ctx,
+                    v,
+                    "maxNodes",
+                    MAX_ALLOWED_HTML_NODES,
+                    "maxNodes exceeds MAX_ALLOWED_HTML_NODES (8000000)",
+                )?;
+                Ok(())
+            }
+            "maxDepth" => {
+                opts.max_depth = read_positive_option(
+                    ctx,
+                    v,
+                    "maxDepth",
+                    MAX_ALLOWED_HTML_DEPTH,
+                    "maxDepth exceeds MAX_ALLOWED_HTML_DEPTH (4096)",
+                )?;
+                Ok(())
+            }
+            "maxQueryResults" => {
+                opts.max_query_results = read_positive_option(
+                    ctx,
+                    v,
+                    "maxQueryResults",
+                    MAX_QUERY_RESULTS,
+                    "maxQueryResults exceeds MAX_QUERY_RESULTS (1000000)",
+                )?;
+                Ok(())
+            }
             _ => Err(Exception::throw_type(ctx, "unknown option in ParseOptions")),
         },
     )?;
     Ok(opts)
+}
+
+fn read_positive_option(
+    ctx: &Ctx<'_>,
+    v: &Value<'_>,
+    name: &str,
+    ceiling: usize,
+    ceiling_msg: &str,
+) -> Result<Option<usize>> {
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    if !v.is_number() {
+        return Err(Exception::throw_type(
+            ctx,
+            &format!("options.{name} must be a number"),
+        ));
+    }
+    let Some(n) = v.as_number() else {
+        return Err(Exception::throw_type(
+            ctx,
+            &format!("options.{name} must be a number"),
+        ));
+    };
+    if !n.is_finite() || n.fract() != 0.0 || n <= 0.0 {
+        return Err(throw_html_coded(
+            ctx,
+            "VAEL_HTML_INVALID_OPTION",
+            &format!("{name} must be a positive integer"),
+        ));
+    }
+    #[allow(clippy::cast_precision_loss)]
+    if n > ceiling as f64 {
+        return Err(throw_html_coded(
+            ctx,
+            "VAEL_HTML_INVALID_OPTION",
+            ceiling_msg,
+        ));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(Some(n as usize))
 }
 
 fn parse_impl<'js>(
@@ -460,16 +586,10 @@ fn parse_impl<'js>(
     }
     let opts = read_parse_options(&ctx, args.0.get(1))?;
     let limit = opts.max_bytes.unwrap_or(DEFAULT_MAX_HTML_BYTES);
-    let html = read_arg_string(&ctx, &args.0, 0, "html must be a string")?;
-    if html.len() > limit {
-        return Err(throw_html_err(
-            &ctx,
-            &HtmlError::TooLarge {
-                bytes: html.len(),
-                limit,
-            },
-        ));
-    }
+    let Some(html_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "html must be a string"));
+    };
+    let html = read_limited_string(&ctx, html_val, Some(limit), "html must be a string")?;
     let store = {
         let state = ctx
             .userdata::<super::vael::VaelState>()
@@ -574,6 +694,7 @@ fn doc_query_selector<'js>(
         ));
     }
     let doc_id = require_doc(&ctx, &this.0)?;
+    ensure_live(&ctx, doc_id)?;
     let sel = read_arg_string(&ctx, &args.0, 0, "selector must be a string")?;
     let node = with_store_mut(&ctx, |s| s.query_selector(doc_id, None, &sel))?;
     wrap_opt_elem(&ctx, doc_id, node)
@@ -591,6 +712,7 @@ fn doc_query_selector_all<'js>(
         ));
     }
     let doc_id = require_doc(&ctx, &this.0)?;
+    ensure_live(&ctx, doc_id)?;
     let sel = read_arg_string(&ctx, &args.0, 0, "selector must be a string")?;
     let nodes = with_store_mut(&ctx, |s| s.query_selector_all(doc_id, None, &sel))?;
     wrap_elems(&ctx, doc_id, &nodes)
@@ -608,6 +730,7 @@ fn doc_get_element_by_id<'js>(
         ));
     }
     let doc_id = require_doc(&ctx, &this.0)?;
+    ensure_live(&ctx, doc_id)?;
     let id = read_arg_string(&ctx, &args.0, 0, "id must be a string")?;
     let node = with_store_mut(&ctx, |s| s.get_element_by_id(doc_id, &id))?;
     wrap_opt_elem(&ctx, doc_id, node)
@@ -625,6 +748,7 @@ fn doc_get_elements_by_tag_name<'js>(
         ));
     }
     let doc_id = require_doc(&ctx, &this.0)?;
+    ensure_live(&ctx, doc_id)?;
     let tag = read_arg_string(&ctx, &args.0, 0, "tagName must be a string")?;
     let nodes = with_store_mut(&ctx, |s| s.get_elements_by_tag_name(doc_id, None, &tag))?;
     wrap_elems(&ctx, doc_id, &nodes)
@@ -642,6 +766,7 @@ fn doc_get_elements_by_class_name<'js>(
         ));
     }
     let doc_id = require_doc(&ctx, &this.0)?;
+    ensure_live(&ctx, doc_id)?;
     let names = read_arg_string(&ctx, &args.0, 0, "classNames must be a string")?;
     let nodes = with_store_mut(&ctx, |s| s.get_elements_by_class_name(doc_id, None, &names))?;
     wrap_elems(&ctx, doc_id, &nodes)
@@ -961,6 +1086,31 @@ fn el_matches<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>
     with_store(&ctx, |s| s.matches(d, n, &sel))
 }
 
+fn el_is_same_node<'js>(
+    ctx: Ctx<'js>,
+    this: This<Value<'js>>,
+    args: Rest<Value<'js>>,
+) -> Result<bool> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(&ctx, "isSameNode takes 1 argument"));
+    }
+    let (d, n) = require_elem(&ctx, &this.0)?;
+    let Some(other_val) = args.0.first() else {
+        return Ok(false);
+    };
+    if other_val.is_null() || other_val.is_undefined() {
+        return Ok(false);
+    }
+    let Some(other_obj) = other_val.as_object() else {
+        return Ok(false);
+    };
+    let Some(other_cls) = Class::<HtmlElementHandle>::from_object(other_obj) else {
+        return Ok(false);
+    };
+    let other_ref = other_cls.borrow();
+    Ok(other_ref.doc_id == d && other_ref.node_id == n)
+}
+
 fn el_remove<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>) -> Result<()> {
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "remove takes no arguments"));
@@ -978,7 +1128,13 @@ fn el_replace_with<'js>(
         return Err(Exception::throw_type(&ctx, "replaceWith takes 1 argument"));
     }
     let (d, n) = require_elem(&ctx, &this.0)?;
-    let html = read_arg_string(&ctx, &args.0, 0, "html must be a string")?;
+    with_store(&ctx, |s| s.require_live(d, n))?;
+    let html = read_limited_string(
+        &ctx,
+        &args.0[0],
+        Some(MAX_ALLOWED_HTML_BYTES),
+        "html must be a string",
+    )?;
     with_store_mut(&ctx, |s| s.replace_with(d, n, &html))
 }
 
@@ -987,7 +1143,13 @@ fn el_append<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>)
         return Err(Exception::throw_type(&ctx, "append takes 1 argument"));
     }
     let (d, n) = require_elem(&ctx, &this.0)?;
-    let html = read_arg_string(&ctx, &args.0, 0, "html must be a string")?;
+    with_store(&ctx, |s| s.require_live(d, n))?;
+    let html = read_limited_string(
+        &ctx,
+        &args.0[0],
+        Some(MAX_ALLOWED_HTML_BYTES),
+        "html must be a string",
+    )?;
     with_store_mut(&ctx, |s| s.append(d, n, &html))
 }
 
@@ -996,8 +1158,98 @@ fn el_prepend<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>
         return Err(Exception::throw_type(&ctx, "prepend takes 1 argument"));
     }
     let (d, n) = require_elem(&ctx, &this.0)?;
-    let html = read_arg_string(&ctx, &args.0, 0, "html must be a string")?;
+    with_store(&ctx, |s| s.require_live(d, n))?;
+    let html = read_limited_string(
+        &ctx,
+        &args.0[0],
+        Some(MAX_ALLOWED_HTML_BYTES),
+        "html must be a string",
+    )?;
     with_store_mut(&ctx, |s| s.prepend(d, n, &html))
+}
+
+fn el_append_text<'js>(
+    ctx: Ctx<'js>,
+    this: This<Value<'js>>,
+    args: Rest<Value<'js>>,
+) -> Result<()> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(&ctx, "appendText takes 1 argument"));
+    }
+    let (d, n) = require_elem(&ctx, &this.0)?;
+    with_store(&ctx, |s| s.require_live(d, n))?;
+    let text = read_limited_string(
+        &ctx,
+        &args.0[0],
+        Some(MAX_ALLOWED_HTML_BYTES),
+        "text must be a string",
+    )?;
+    with_store_mut(&ctx, |s| s.append_text(d, n, &text))
+}
+
+fn el_prepend_text<'js>(
+    ctx: Ctx<'js>,
+    this: This<Value<'js>>,
+    args: Rest<Value<'js>>,
+) -> Result<()> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(&ctx, "prependText takes 1 argument"));
+    }
+    let (d, n) = require_elem(&ctx, &this.0)?;
+    with_store(&ctx, |s| s.require_live(d, n))?;
+    let text = read_limited_string(
+        &ctx,
+        &args.0[0],
+        Some(MAX_ALLOWED_HTML_BYTES),
+        "text must be a string",
+    )?;
+    with_store_mut(&ctx, |s| s.prepend_text(d, n, &text))
+}
+
+fn el_set_text_content<'js>(
+    ctx: Ctx<'js>,
+    this: This<Value<'js>>,
+    args: Rest<Value<'js>>,
+) -> Result<()> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "setTextContent takes 1 argument",
+        ));
+    }
+    let (d, n) = require_elem(&ctx, &this.0)?;
+    with_store(&ctx, |s| s.require_live(d, n))?;
+    let text = read_limited_string(
+        &ctx,
+        &args.0[0],
+        Some(MAX_ALLOWED_HTML_BYTES),
+        "text must be a string",
+    )?;
+    with_store_mut(&ctx, |s| s.set_text_content(d, n, &text))
+}
+
+fn el_resolve_safe_url<'js>(
+    ctx: Ctx<'js>,
+    this: This<Value<'js>>,
+    args: Rest<Value<'js>>,
+) -> Result<Value<'js>> {
+    if args.0.len() > 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "resolveSafeUrl takes at most 1 argument",
+        ));
+    }
+    let (d, n) = require_elem(&ctx, &this.0)?;
+    let attr = match args.0.first() {
+        Some(v) if !v.is_undefined() => Some(read_strict_string(
+            &ctx,
+            v,
+            "attribute name must be a string",
+        )?),
+        _ => None,
+    };
+    let resolved = with_store(&ctx, |s| s.resolve_safe_url(d, n, attr.as_deref()))?;
+    opt_str_to_js(&ctx, resolved)
 }
 
 // -----------------------------------------------------------------------------
@@ -1012,8 +1264,10 @@ fn cl_length<'js>(ctx: Ctx<'js>, this: This<Value<'js>>) -> Result<f64> {
 }
 
 fn cl_value<'js>(ctx: Ctx<'js>, this: This<Value<'js>>) -> Result<String> {
+    // HTML-17: `value` is the normalized token list, matching `toString()`.
     let (d, n) = require_class_list(&ctx, &this.0)?;
-    with_store(&ctx, |s| s.class_name(d, n))
+    let tokens = with_store(&ctx, |s| s.class_list(d, n))?;
+    Ok(tokens.join(" "))
 }
 
 fn cl_contains<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>) -> Result<bool> {
@@ -1021,36 +1275,85 @@ fn cl_contains<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>
         return Err(Exception::throw_type(&ctx, "contains takes 1 argument"));
     }
     let (d, n) = require_class_list(&ctx, &this.0)?;
-    let tok = read_arg_string(&ctx, &args.0, 0, "token must be a string")?;
+    let mut budget = 0usize;
+    let tok = read_budgeted_token(&ctx, &args.0[0], &mut budget, "token must be a string")?;
     with_store(&ctx, |s| s.class_list_contains(d, n, &tok))
 }
 
 fn cl_add<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>) -> Result<()> {
     let (d, n) = require_class_list(&ctx, &this.0)?;
-    let mut owned = Vec::with_capacity(args.0.len());
-    for val in &args.0 {
-        owned.push(read_strict_string(
-            &ctx,
-            val,
-            "classList tokens must be strings",
-        )?);
-    }
+    let owned = read_class_tokens(&ctx, &args.0)?;
     let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
     with_store_mut(&ctx, |s| s.class_list_add(d, n, &refs))
 }
 
 fn cl_remove<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>) -> Result<()> {
     let (d, n) = require_class_list(&ctx, &this.0)?;
-    let mut owned = Vec::with_capacity(args.0.len());
-    for val in &args.0 {
-        owned.push(read_strict_string(
-            &ctx,
+    let owned = read_class_tokens(&ctx, &args.0)?;
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    with_store_mut(&ctx, |s| s.class_list_remove(d, n, &refs))
+}
+
+fn read_budgeted_token<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    budget: &mut usize,
+    msg: &str,
+) -> Result<String> {
+    let Some(js) = value.as_string() else {
+        return Err(Exception::throw_type(ctx, msg));
+    };
+    // Every UTF-16 code unit encodes to at least one UTF-8 byte. Reject before
+    // to_cstring allocates a buffer larger than the remaining budget.
+    let remaining = 1_048_576usize.saturating_sub(*budget);
+    let utf16_len = crate::native::js_string_utf16_len(ctx, value).unwrap_or(usize::MAX);
+    if utf16_len > remaining {
+        return Err(throw_html_err(
+            ctx,
+            &HtmlError::TooLarge {
+                bytes: budget.saturating_add(utf16_len),
+                limit: 1_048_576,
+            },
+        ));
+    }
+    let cstr = js.clone().to_cstring()?;
+    let next = budget.saturating_add(cstr.len());
+    if next > 1_048_576 {
+        return Err(throw_html_err(
+            ctx,
+            &HtmlError::TooLarge {
+                bytes: next,
+                limit: 1_048_576,
+            },
+        ));
+    }
+    *budget = next;
+    std::str::from_utf8(cstr.as_bytes())
+        .map(str::to_owned)
+        .map_err(|_| Exception::throw_type(ctx, msg))
+}
+
+fn read_class_tokens<'js>(ctx: &Ctx<'js>, args: &[Value<'js>]) -> Result<Vec<String>> {
+    if args.len() > 4_096 {
+        return Err(throw_html_err(
+            ctx,
+            &HtmlError::TooLarge {
+                bytes: args.len(),
+                limit: 4_096,
+            },
+        ));
+    }
+    let mut owned = Vec::with_capacity(args.len());
+    let mut bytes = 0usize;
+    for val in args {
+        owned.push(read_budgeted_token(
+            ctx,
             val,
+            &mut bytes,
             "classList tokens must be strings",
         )?);
     }
-    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-    with_store_mut(&ctx, |s| s.class_list_remove(d, n, &refs))
+    Ok(owned)
 }
 
 fn cl_toggle<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>) -> Result<bool> {
@@ -1058,7 +1361,8 @@ fn cl_toggle<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>)
         return Err(Exception::throw_type(&ctx, "toggle takes 1 or 2 arguments"));
     }
     let (d, n) = require_class_list(&ctx, &this.0)?;
-    let tok = read_arg_string(&ctx, &args.0, 0, "token must be a string")?;
+    let mut budget = 0usize;
+    let tok = read_budgeted_token(&ctx, &args.0[0], &mut budget, "token must be a string")?;
     let force = match args.0.get(1) {
         Some(v) if !v.is_undefined() => Some(
             v.as_bool()
@@ -1074,8 +1378,9 @@ fn cl_replace<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>
         return Err(Exception::throw_type(&ctx, "replace takes 2 arguments"));
     }
     let (d, n) = require_class_list(&ctx, &this.0)?;
-    let old_tok = read_arg_string(&ctx, &args.0, 0, "oldToken must be a string")?;
-    let new_tok = read_arg_string(&ctx, &args.0, 1, "newToken must be a string")?;
+    let mut budget = 0usize;
+    let old_tok = read_budgeted_token(&ctx, &args.0[0], &mut budget, "oldToken must be a string")?;
+    let new_tok = read_budgeted_token(&ctx, &args.0[1], &mut budget, "newToken must be a string")?;
     with_store_mut(&ctx, |s| s.class_list_replace(d, n, &old_tok, &new_tok))
 }
 
@@ -1296,10 +1601,15 @@ fn build_elem_proto<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
     define_proto_method(ctx, &proto, "closest", el_closest, 1)?;
     define_proto_method(ctx, &proto, "matches", el_matches, 1)?;
+    define_proto_method(ctx, &proto, "isSameNode", el_is_same_node, 1)?;
     define_proto_method(ctx, &proto, "remove", el_remove, 0)?;
     define_proto_method(ctx, &proto, "replaceWith", el_replace_with, 1)?;
     define_proto_method(ctx, &proto, "append", el_append, 1)?;
     define_proto_method(ctx, &proto, "prepend", el_prepend, 1)?;
+    define_proto_method(ctx, &proto, "appendText", el_append_text, 1)?;
+    define_proto_method(ctx, &proto, "prependText", el_prepend_text, 1)?;
+    define_proto_method(ctx, &proto, "setTextContent", el_set_text_content, 1)?;
+    define_proto_method(ctx, &proto, "resolveSafeUrl", el_resolve_safe_url, 0)?;
     Ok(proto)
 }
 

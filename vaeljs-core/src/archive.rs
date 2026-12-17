@@ -25,7 +25,7 @@ use vaeljs_std::archive::{
     ArchiveLimits, CreateOptions, CreateResult, CreateSource, DEFAULT_MAX_FILE_BYTES,
     DEFAULT_MAX_TOTAL_BYTES, ExtractOptions, ExtractResult, HARD_MAX_ENTRIES, PackEntry,
     UnpackedEntry, create_file, detect_format_from_bytes, detect_format_from_path, extract_file,
-    list_file, pack_bytes, read_entry_file, unpack_bytes,
+    list_file, pack_bytes_with_limits, read_entry_file, unpack_bytes,
 };
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
@@ -364,6 +364,7 @@ fn read_uint8_array(
     value: v8::Local<'_, v8::Value>,
     type_msg: &'static str,
     max_copy_len: Option<usize>,
+    reject_over_cap: bool,
 ) -> Result<Vec<u8>, ArchiveBindingError> {
     let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(value) else {
         return Err(ArchiveBindingError::Type(type_msg));
@@ -386,6 +387,14 @@ fn read_uint8_array(
         ));
     }
     let full_length = view.byte_length();
+    if reject_over_cap
+        && let Some(cap) = max_copy_len
+        && full_length > cap
+    {
+        return Err(ArchiveBindingError::Archive(ArchiveError::LimitExceeded {
+            reason: format!("archive input exceeds {cap}-byte limit"),
+        }));
+    }
     let length = match max_copy_len {
         Some(cap) => full_length.min(cap),
         None => full_length,
@@ -610,11 +619,12 @@ fn parse_format_opt(
 fn parse_limits(
     scope: &v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
-) -> Result<ArchiveLimits, ArchiveBindingError> {
+) -> Result<(ArchiveLimits, bool), ArchiveBindingError> {
     if value.is_undefined() {
-        return Ok(ArchiveLimits::default());
+        return Ok((ArchiveLimits::default(), false));
     }
     let mut limits = ArchiveLimits::default();
+    let mut dup_explicit = false;
     visit_plain_object_own(
         scope,
         value,
@@ -686,16 +696,21 @@ fn parse_limits(
                 }
                 Ok(())
             }
-            "allowDuplicateEntries" => opt_bool(
-                scope,
-                val,
-                &mut limits.allow_duplicate_entries,
-                "limits.allowDuplicateEntries must be a boolean",
-            ),
+            "allowDuplicateEntries" => {
+                if !val.is_undefined() {
+                    dup_explicit = true;
+                }
+                opt_bool(
+                    scope,
+                    val,
+                    &mut limits.allow_duplicate_entries,
+                    "limits.allowDuplicateEntries must be a boolean",
+                )
+            }
             _ => Err(ArchiveBindingError::Type("unknown limits option key")),
         },
     )?;
-    Ok(limits)
+    Ok((limits, dup_explicit))
 }
 
 #[derive(Default)]
@@ -712,6 +727,8 @@ fn parse_unpack_options(
         return Ok(UnpackOpts::default());
     }
     let mut opts = UnpackOpts::default();
+    let mut allow_dup_override: Option<bool> = None;
+    let mut limits_dup_explicit = false;
     visit_plain_object_own(
         scope,
         value,
@@ -721,19 +738,43 @@ fn parse_unpack_options(
                 opts.format = parse_format_opt(scope, val)?;
                 Ok(())
             }
+            "allowDuplicateEntries" => {
+                if !val.is_undefined() {
+                    let mut flag = false;
+                    opt_bool(
+                        scope,
+                        val,
+                        &mut flag,
+                        "options.allowDuplicateEntries must be a boolean",
+                    )?;
+                    allow_dup_override = Some(flag);
+                }
+                Ok(())
+            }
             "limits" => {
-                opts.limits = parse_limits(scope, val)?;
+                let (limits, explicit) = parse_limits(scope, val)?;
+                limits_dup_explicit = explicit;
+                opts.limits = limits;
                 Ok(())
             }
             _ => Err(ArchiveBindingError::Type("unknown option key")),
         },
     )?;
+    if let Some(flag) = allow_dup_override {
+        if limits_dup_explicit && opts.limits.allow_duplicate_entries != flag {
+            return Err(ArchiveBindingError::Type(
+                "specify allowDuplicateEntries either at the top level or in limits, not both with different values",
+            ));
+        }
+        opts.limits.allow_duplicate_entries = flag;
+    }
     Ok(opts)
 }
 
 struct PackOpts {
     format: ArchiveFormat,
     level: Option<i32>,
+    limits: ArchiveLimits,
 }
 
 fn parse_level(
@@ -769,6 +810,7 @@ fn parse_pack_options(
     }
     let mut format: Option<ArchiveFormat> = None;
     let mut level: Option<i32> = None;
+    let mut limits = ArchiveLimits::default();
     visit_plain_object_own(
         scope,
         value,
@@ -782,13 +824,21 @@ fn parse_pack_options(
                 level = parse_level(scope, val)?;
                 Ok(())
             }
+            "limits" => {
+                limits = parse_limits(scope, val)?.0;
+                Ok(())
+            }
             _ => Err(ArchiveBindingError::Type("unknown option key")),
         },
     )?;
     let Some(format) = format else {
         return Err(ArchiveBindingError::Type("options.format is required"));
     };
-    Ok(PackOpts { format, level })
+    Ok(PackOpts {
+        format,
+        level,
+        limits,
+    })
 }
 
 fn own_array_element<'s>(
@@ -936,6 +986,7 @@ fn parse_pack_entries(
                             val,
                             "entry.data must be a Uint8Array or string",
                             None,
+                            false,
                         )?;
                         data = Some(bytes);
                     }
@@ -996,6 +1047,7 @@ fn parse_extract_options(
     }
     let mut opts = ExtractOptions::default();
     let mut allow_dup_override: Option<bool> = None;
+    let mut limits_dup_explicit = false;
     visit_plain_object_own(
         scope,
         value,
@@ -1036,13 +1088,21 @@ fn parse_extract_options(
                 Ok(())
             }
             "limits" => {
-                opts.limits = parse_limits(scope, val)?;
+                let (limits, explicit) = parse_limits(scope, val)?;
+                limits_dup_explicit = explicit;
+                opts.limits = limits;
                 Ok(())
             }
             _ => Err(ArchiveBindingError::Type("unknown option key")),
         },
     )?;
     if let Some(flag) = allow_dup_override {
+        // Reject only when both sites were explicitly supplied with different values.
+        if limits_dup_explicit && opts.limits.allow_duplicate_entries != flag {
+            return Err(ArchiveBindingError::Type(
+                "specify allowDuplicateEntries either at the top level or in limits, not both with different values",
+            ));
+        }
         opts.limits.allow_duplicate_entries = flag;
     }
     Ok(opts)
@@ -1151,7 +1211,7 @@ fn parse_create_options(
                 "options.followSymlinks must be a boolean",
             ),
             "limits" => {
-                opts.limits = parse_limits(scope, val)?;
+                opts.limits = parse_limits(scope, val)?.0;
                 Ok(())
             }
             _ => Err(ArchiveBindingError::Type("unknown option key")),
@@ -1276,6 +1336,7 @@ fn op_vael_archive_detect_format<'s, 'i>(
                 input,
                 "input must be a string or Uint8Array",
                 Some(512),
+                false,
             )?;
             detect_format_from_bytes(&bytes)
         };
@@ -1304,7 +1365,7 @@ fn op_vael_archive_pack_bytes_sync<'s, 'i>(
         let entries = parse_pack_entries(scope, entries)?;
         let opts = parse_pack_options(scope, options)?;
         validate_level_for_format(opts.format, opts.level)?;
-        let bytes = pack_bytes(&entries, opts.format, opts.level)?;
+        let bytes = pack_bytes_with_limits(&entries, opts.format, opts.level, &opts.limits)?;
         bytes_to_v8(scope, bytes)
     })();
     outcome_value(scope, result)
@@ -1317,13 +1378,16 @@ fn op_vael_archive_unpack_bytes_sync<'s, 'i>(
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
+        let opts = parse_unpack_options(scope, options)?;
+        // Encoded-input ceiling is independent of `maxTotalBytes`. An empty
+        // archive must succeed even when the uncompressed cap is zero.
         let bytes = read_uint8_array(
             scope,
             archive_bytes,
             "archiveBytes must be a Uint8Array",
-            None,
+            Some(256 * 1024 * 1024),
+            true,
         )?;
-        let opts = parse_unpack_options(scope, options)?;
         let entries = unpack_bytes(&bytes, opts.format, &opts.limits)?;
         unpacked_entries_to_v8(scope, entries)
     })();

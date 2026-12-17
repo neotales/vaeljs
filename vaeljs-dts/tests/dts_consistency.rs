@@ -78,8 +78,8 @@ fn fs_callable_docs_have_contract_tags_and_nonstub_examples() {
         );
     }
     assert_eq!(
-        count, 103,
-        "77 functions, 22 FsFile methods, 4 constructors"
+        count, 116,
+        "83 functions, 29 FsFile methods, 4 constructors"
     );
 }
 
@@ -137,7 +137,11 @@ fn fs_parity_inventory_and_types() {
         "openSync",
         "readFile",
         "readFileSync",
+        "readJson",
+        "readJsonSync",
         "readTextFile",
+        "readTextFileLines",
+        "readTextFileLinesSync",
         "readTextFileSync",
         "readdir",
         "readdirSync",
@@ -165,6 +169,8 @@ fn fs_parity_inventory_and_types() {
         "writeFileAtomic",
         "writeFileAtomicSync",
         "writeFileSync",
+        "writeJson",
+        "writeJsonSync",
         "writeTextFile",
         "writeTextFileSync",
     ];
@@ -194,7 +200,7 @@ fn fs_parity_inventory_and_types() {
         "WriteFileOptions",
         "WriteOptions",
     ];
-    assert_eq!(runtime.len(), 81);
+    assert_eq!(runtime.len(), 87);
     assert!(runtime.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(types.len(), 24);
     for profile in [Profile::V8, Profile::Lite] {

@@ -23,6 +23,8 @@ const ESCAPED_HTML_MARKER_KEY: &str = "__vael_escaped_html";
 
 /// Internal auto-escape helper for HTML text and quoted normal attributes.
 pub(crate) const AUTO_ESCAPE_FN: &str = "__vael_auto_escape";
+/// HTML text only. `safeHtml` bypasses this helper and no other context.
+pub(crate) const AUTO_ESCAPE_TEXT_FN: &str = "__vael_auto_escape_text";
 /// Internal auto-escape helper for unquoted HTML attributes.
 pub(crate) const AUTO_ESCAPE_UNQUOTED_FN: &str = "__vael_auto_escape_unquoted";
 /// Internal auto-escape helper for the start of quoted URL attributes.
@@ -81,6 +83,13 @@ pub(crate) const AUTO_ESCAPE_COMMENT_FN: &str = "__vael_auto_escape_comment";
 /// ```
 #[must_use]
 pub fn escape_html(input: &str) -> String {
+    // TMPL-06 fast path: nothing to escape => a single copy, no per-char work.
+    if !input
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        return input.to_owned();
+    }
     let mut escaped = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -309,13 +318,27 @@ pub(crate) fn escape_comment(input: &str) -> String {
     out
 }
 
-/// Reports whether `value` carries the internal `safeHtml` marker.
-pub(crate) fn is_safe_html(value: &Value) -> bool {
+/// Internal marker key for `safeUrl` values (TMPL-02): bypasses only URL
+/// scheme validation in URL-attribute contexts.
+const SAFE_URL_MARKER_KEY: &str = "__vael_safe_url";
+/// Internal marker key for `safeJs` values (TMPL-02): bypasses only JS
+/// string/raw escaping in script and `on*` contexts.
+const SAFE_JS_MARKER_KEY: &str = "__vael_safe_js";
+/// Internal marker key for `safeCss` values (TMPL-02): bypasses only CSS
+/// value filtering in style contexts.
+const SAFE_CSS_MARKER_KEY: &str = "__vael_safe_css";
+
+fn has_marker(value: &Value, key: &str) -> bool {
     matches!(
         value,
         Value::Object { members, .. }
-            if members.get(SAFE_HTML_MARKER_KEY) == Some(&Value::Bool(true))
+            if members.get(key) == Some(&Value::Bool(true))
     )
+}
+
+/// Reports whether `value` carries the internal `safeHtml` marker.
+pub(crate) fn is_safe_html(value: &Value) -> bool {
+    has_marker(value, SAFE_HTML_MARKER_KEY)
 }
 
 /// Reports whether `value` carries the internal `escapeHtml` marker.
@@ -327,11 +350,17 @@ fn is_escaped_html(value: &Value) -> bool {
     )
 }
 
-/// Wraps `html` as a marked safe-HTML value that bypasses all auto-escaping.
+/// Wraps `html` as a marked safe-HTML value. TMPL-02: this marker bypasses
+/// only HTML-text and quoted-normal-attribute auto-escaping, never URL, JS,
+/// CSS, unquoted-attribute, or comment sanitisation.
 fn mark_safe_html(html: String) -> Value {
+    mark_with_key(html, SAFE_HTML_MARKER_KEY)
+}
+
+fn mark_with_key(html: String, key: &str) -> Value {
     Value::Object {
         display: html,
-        members: BTreeMap::from([(SAFE_HTML_MARKER_KEY.to_owned(), Value::Bool(true))]),
+        members: BTreeMap::from([(key.to_owned(), Value::Bool(true))]),
     }
 }
 
@@ -354,24 +383,80 @@ fn single_rendered_arg(name: &str, arguments: &[Value]) -> Result<String, Gotmpl
     Ok(arguments[0].render())
 }
 
-fn register_context_escape<F>(
+/// Borrows string values instead of cloning through `render()` (TMPL-06).
+fn rendered_cow(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        other => Cow::Owned(other.render()),
+    }
+}
+
+fn register_context_escape<F, G>(
     functions: &mut FuncMap,
     name: &str,
     allow_escaped_html_bypass: bool,
+    allow_safe_html_bypass: bool,
+    context_marker_key: Option<&'static str>,
     escape_fn: F,
+    trusted_boundary: G,
 ) where
     F: Fn(&Value) -> String + Send + Sync + 'static,
+    G: Fn(&str) -> String + Send + Sync + 'static,
 {
     functions.register(name, move |arguments: &[Value]| {
         let Some(value) = arguments.first() else {
             return Ok(Value::String(String::new()));
         };
-        if is_safe_html(value) || (allow_escaped_html_bypass && is_escaped_html(value)) {
-            Ok(value.clone())
-        } else {
-            Ok(Value::String(escape_fn(value)))
+        // `safeHtml` is raw only in HTML text. URL/JS/CSS trust skips that
+        // language's filter, then the enclosing HTML or raw-text boundary
+        // is still applied.
+        if allow_safe_html_bypass && is_safe_html(value) {
+            return Ok(value.clone());
         }
+        if allow_escaped_html_bypass && is_escaped_html(value) {
+            return Ok(value.clone());
+        }
+        if context_marker_key.is_some_and(|k| has_marker(value, k)) {
+            return Ok(Value::String(trusted_boundary(&rendered_cow(value))));
+        }
+        Ok(Value::String(escape_fn(value)))
     });
+}
+
+/// Rejects raw-text breakouts even when a fragment is trusted for JS or CSS.
+fn guard_raw_text(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let trailing_boundary = bytes.last() == Some(&b'<')
+        || bytes.ends_with(b"</")
+        || lower.ends_with('<')
+        || lower.ends_with("</");
+    let leading_close = lower.starts_with("/script>")
+        || lower.starts_with("script>")
+        || lower.starts_with("/style>")
+        || lower.starts_with("style>");
+    if lower.contains("</script")
+        || lower.contains("</style")
+        || input.contains("<!--")
+        || input.contains('<')
+        || trailing_boundary
+        || leading_close
+    {
+        let mut out = String::with_capacity(input.len());
+        if leading_close {
+            out.push_str("\\u0020");
+        }
+        for ch in input.chars() {
+            if ch == '<' {
+                out.push_str("\\u003c");
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        input.to_owned()
+    }
 }
 
 /// Registers `escapeHtml`, `htmlEscape`, `safeHtml`, and (when `html_escape`
@@ -396,78 +481,205 @@ pub(crate) fn register_html_helpers(functions: &mut FuncMap, html_escape: bool) 
         });
     }
 
-    functions.register("safeHtml", |arguments: &[Value]| {
-        if arguments.len() != 1 {
-            return Err(GotmplError::Function {
-                name: "safeHtml".to_owned(),
-                message: format!("safeHtml expects 1 argument, received {}", arguments.len()),
-            });
-        }
-        match &arguments[0] {
-            Value::Object { display, members }
-                if members.get(SAFE_HTML_MARKER_KEY) == Some(&Value::Bool(true)) =>
-            {
-                Ok(mark_safe_html(display.clone()))
+    // TMPL-02: `safeHtml` marks text/quoted-attribute trust only; `safeUrl`,
+    // `safeJs`, and `safeCss` are the separate per-context opt-ins.
+    for (name, key) in [
+        ("safeHtml", SAFE_HTML_MARKER_KEY),
+        ("safeUrl", SAFE_URL_MARKER_KEY),
+        ("safeJs", SAFE_JS_MARKER_KEY),
+        ("safeCss", SAFE_CSS_MARKER_KEY),
+    ] {
+        let owned = name.to_owned();
+        functions.register(name, move |arguments: &[Value]| {
+            if arguments.len() != 1 {
+                return Err(GotmplError::Function {
+                    name: owned.clone(),
+                    message: format!("{owned} expects 1 argument, received {}", arguments.len()),
+                });
             }
-            other => Ok(mark_safe_html(other.render())),
-        }
-    });
+            match &arguments[0] {
+                Value::Object { display, members }
+                    if members.get(key) == Some(&Value::Bool(true)) =>
+                {
+                    Ok(mark_with_key(display.clone(), key))
+                }
+                other => Ok(mark_with_key(other.render(), key)),
+            }
+        });
+    }
+    let _ = mark_safe_html; // retained for internal callers/tests
 
     if html_escape {
-        register_context_escape(functions, AUTO_ESCAPE_FN, true, |v| {
-            escape_html(&v.render())
-        });
-        register_context_escape(functions, AUTO_ESCAPE_UNQUOTED_FN, false, |v| {
-            escape_unquoted_attr(&v.render())
-        });
-        register_context_escape(functions, AUTO_ESCAPE_URL_START_FN, false, |v| {
-            escape_html(&sanitize_url(&v.render()))
-        });
-        register_context_escape(functions, AUTO_ESCAPE_URL_START_UNQUOTED_FN, false, |v| {
-            escape_unquoted_attr(&sanitize_url(&v.render()))
-        });
-        register_context_escape(functions, AUTO_ESCAPE_URL_CONT_NO_COLON_FN, false, |v| {
-            escape_html(&sanitize_url_no_colon(&v.render()))
-        });
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_FN,
+            true,
+            true,
+            None,
+            |v| escape_html(&rendered_cow(v)),
+            escape_html,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_TEXT_FN,
+            true,
+            false,
+            None,
+            |v| escape_html(&rendered_cow(v)),
+            escape_html,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_UNQUOTED_FN,
+            false,
+            false,
+            None,
+            |v| escape_unquoted_attr(&rendered_cow(v)),
+            escape_unquoted_attr,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_URL_START_FN,
+            false,
+            false,
+            Some(SAFE_URL_MARKER_KEY),
+            |v| escape_html(&sanitize_url(&rendered_cow(v))),
+            escape_html,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_URL_START_UNQUOTED_FN,
+            false,
+            false,
+            Some(SAFE_URL_MARKER_KEY),
+            |v| escape_unquoted_attr(&sanitize_url(&rendered_cow(v))),
+            escape_unquoted_attr,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_URL_CONT_NO_COLON_FN,
+            false,
+            false,
+            Some(SAFE_URL_MARKER_KEY),
+            |v| escape_html(&sanitize_url_no_colon(&rendered_cow(v))),
+            escape_html,
+        );
         register_context_escape(
             functions,
             AUTO_ESCAPE_URL_CONT_NO_COLON_UNQUOTED_FN,
             false,
-            |v| escape_unquoted_attr(&sanitize_url_no_colon(&v.render())),
+            false,
+            Some(SAFE_URL_MARKER_KEY),
+            |v| escape_unquoted_attr(&sanitize_url_no_colon(&rendered_cow(v))),
+            escape_unquoted_attr,
         );
-        register_context_escape(functions, AUTO_ESCAPE_JS_STR_FN, false, |v| {
-            escape_js_string(&v.render(), false)
-        });
-        register_context_escape(functions, AUTO_ESCAPE_JS_TPL_FN, false, |v| {
-            escape_js_string(&v.render(), true)
-        });
-        register_context_escape(functions, AUTO_ESCAPE_JS_RAW_FN, false, escape_js_raw_value);
-        register_context_escape(functions, AUTO_ESCAPE_JS_ATTR_STR_FN, false, |v| {
-            escape_html(&escape_js_string(&v.render(), false))
-        });
-        register_context_escape(functions, AUTO_ESCAPE_JS_ATTR_TPL_FN, false, |v| {
-            escape_html(&escape_js_string(&v.render(), true))
-        });
-        register_context_escape(functions, AUTO_ESCAPE_JS_ATTR_RAW_FN, false, |v| {
-            escape_html(&escape_js_raw_value(v))
-        });
-        register_context_escape(functions, AUTO_ESCAPE_JS_ATTR_STR_UNQUOTED_FN, false, |v| {
-            escape_unquoted_attr(&escape_js_string(&v.render(), false))
-        });
-        register_context_escape(functions, AUTO_ESCAPE_JS_ATTR_TPL_UNQUOTED_FN, false, |v| {
-            escape_unquoted_attr(&escape_js_string(&v.render(), true))
-        });
-        register_context_escape(functions, AUTO_ESCAPE_JS_ATTR_RAW_UNQUOTED_FN, false, |v| {
-            escape_unquoted_attr(&escape_js_raw_value(v))
-        });
-        register_context_escape(functions, AUTO_ESCAPE_CSS_FN, false, |v| {
-            escape_html(&escape_css_value(&v.render()))
-        });
-        register_context_escape(functions, AUTO_ESCAPE_CSS_UNQUOTED_FN, false, |v| {
-            escape_unquoted_attr(&escape_css_value(&v.render()))
-        });
-        register_context_escape(functions, AUTO_ESCAPE_COMMENT_FN, false, |v| {
-            escape_comment(&v.render())
-        });
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_JS_STR_FN,
+            false,
+            false,
+            Some(SAFE_JS_MARKER_KEY),
+            |v| escape_js_string(&rendered_cow(v), false),
+            guard_raw_text,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_JS_TPL_FN,
+            false,
+            false,
+            Some(SAFE_JS_MARKER_KEY),
+            |v| escape_js_string(&rendered_cow(v), true),
+            guard_raw_text,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_JS_RAW_FN,
+            false,
+            false,
+            Some(SAFE_JS_MARKER_KEY),
+            escape_js_raw_value,
+            guard_raw_text,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_JS_ATTR_STR_FN,
+            false,
+            false,
+            Some(SAFE_JS_MARKER_KEY),
+            |v| escape_html(&escape_js_string(&rendered_cow(v), false)),
+            escape_html,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_JS_ATTR_TPL_FN,
+            false,
+            false,
+            Some(SAFE_JS_MARKER_KEY),
+            |v| escape_html(&escape_js_string(&rendered_cow(v), true)),
+            escape_html,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_JS_ATTR_RAW_FN,
+            false,
+            false,
+            Some(SAFE_JS_MARKER_KEY),
+            |v| escape_html(&escape_js_raw_value(v)),
+            escape_html,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_JS_ATTR_STR_UNQUOTED_FN,
+            false,
+            false,
+            Some(SAFE_JS_MARKER_KEY),
+            |v| escape_unquoted_attr(&escape_js_string(&rendered_cow(v), false)),
+            escape_unquoted_attr,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_JS_ATTR_TPL_UNQUOTED_FN,
+            false,
+            false,
+            Some(SAFE_JS_MARKER_KEY),
+            |v| escape_unquoted_attr(&escape_js_string(&rendered_cow(v), true)),
+            escape_unquoted_attr,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_JS_ATTR_RAW_UNQUOTED_FN,
+            false,
+            false,
+            Some(SAFE_JS_MARKER_KEY),
+            |v| escape_unquoted_attr(&escape_js_raw_value(v)),
+            escape_unquoted_attr,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_CSS_FN,
+            false,
+            false,
+            Some(SAFE_CSS_MARKER_KEY),
+            |v| escape_html(&escape_css_value(&rendered_cow(v))),
+            |input| guard_raw_text(&escape_html(input)),
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_CSS_UNQUOTED_FN,
+            false,
+            false,
+            Some(SAFE_CSS_MARKER_KEY),
+            |v| escape_unquoted_attr(&escape_css_value(&rendered_cow(v))),
+            escape_unquoted_attr,
+        );
+        register_context_escape(
+            functions,
+            AUTO_ESCAPE_COMMENT_FN,
+            false,
+            false,
+            None,
+            |v| escape_comment(&rendered_cow(v)),
+            escape_comment,
+        );
     }
 }

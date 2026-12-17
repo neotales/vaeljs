@@ -23,11 +23,12 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
-    WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    OPEN_EXISTING, READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 
@@ -126,6 +127,64 @@ impl Drop for LocalFreeGuard {
             }
         }
     }
+}
+
+/// Set the read-only attribute on one no-follow handle.
+///
+/// The reparse check and the attribute write share that handle, so a pathname
+/// swap cannot retarget the mode change.
+#[allow(unsafe_code)]
+pub(crate) fn set_readonly_nofollow(path: &Path, readonly: bool) -> Result<(), AclError> {
+    let handle = open_security_handle(path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, false)?;
+    let mut info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: 0,
+    };
+    // SAFETY: `handle` is open and `info` is a writable FILE_BASIC_INFO.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        // SAFETY: reads the Win32 error set by GetFileInformationByHandleEx.
+        return Err(map_win32_error(unsafe { GetLastError() }));
+    }
+    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(AclError::symlink_refused(
+            "refusing to set mode through a reparse point",
+        ));
+    }
+    if readonly {
+        info.FileAttributes |= FILE_ATTRIBUTE_READONLY;
+    } else {
+        info.FileAttributes &= !FILE_ATTRIBUTE_READONLY;
+    }
+    // A zero attribute word is ignored by FileBasicInfo, so the read-only bit
+    // would survive. FILE_ATTRIBUTE_NORMAL is the documented empty mask.
+    if info.FileAttributes == 0 {
+        info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    }
+    // SAFETY: same handle, and `info` remains a valid FILE_BASIC_INFO.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FileBasicInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if set == 0 {
+        // SAFETY: reads the Win32 error set by SetFileInformationByHandle.
+        return Err(map_win32_error(unsafe { GetLastError() }));
+    }
+    Ok(())
 }
 
 fn to_wide_z(path: &Path) -> Vec<u16> {

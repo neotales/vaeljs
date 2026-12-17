@@ -85,21 +85,22 @@ declare module "vael:archive" {
 
     /**
      * Maximum allowed `decompressed / compressed` ratio once output exceeds
-     * 1 MiB (default `100`).
+     * 1 MiB (default `10_000`, hard max `10_000`). The ratio applies to bytes
+     * beyond the 1 MiB floor.
      *
      * @since 0.0.0-alpha.2
      */
     maxCompressionRatio?: number;
 
     /**
-     * Maximum normalized archive entry path length in bytes (default `1024`).
+     * Maximum normalized archive entry path length in bytes (default `1024`, hard max `4096`).
      *
      * @since 0.0.0-alpha.2
      */
     maxPathLen?: number;
 
     /**
-     * Maximum path segment depth (default `64`).
+     * Maximum path segment depth (default `64`, hard max `128`).
      *
      * @since 0.0.0-alpha.2
      */
@@ -177,6 +178,15 @@ declare module "vael:archive" {
      * @since 0.0.0-alpha.2
      */
     level?: number;
+
+    /**
+     * Resource limits applied while packing (same defaults and hard ceilings as
+     * `unpackBytesSync`), so in-memory packing can exceed the 64 MiB default
+     * per-entry cap up to the hard 1 GiB limit.
+     *
+     * @since 0.0.0-alpha.15
+     */
+    limits?: ArchiveLimits;
   }
 
   /**
@@ -482,14 +492,14 @@ declare module "vael:archive" {
      *
      * @since 0.0.0-alpha.2
      */
-    override name: "ArchiveError";
+    override readonly name: "ArchiveError";
 
     /**
      * Machine-readable `VAEL_ARCHIVE_*` error classification.
      *
      * @since 0.0.0-alpha.2
      */
-    code: ArchiveErrorCode;
+    readonly code: ArchiveErrorCode;
 
     /**
      * Construct an `ArchiveError`.
@@ -512,6 +522,9 @@ declare module "vael:archive" {
    * Detect an `ArchiveFormat` from leading archive magic bytes or a filename
    * extension (`.tar`, `.tar.gz`, `.tgz`, `.tar.zst`, `.tzst`, `.zip`).
    *
+   * @remarks Intentionally unprefixed despite being synchronous: it performs no
+   * filesystem I/O (only magic-byte/string inspection), and there is no async
+   * `detectFormat` counterpart. All disk-touching APIs use the `*Sync` suffix.
    * @param input Raw leading archive bytes or a file path/name string.
    * @returns Detected canonical `ArchiveFormat`, or `null` if unrecognized.
    * @throws {TypeError} when `input` is neither a `Uint8Array` nor a string.
@@ -531,10 +544,11 @@ declare module "vael:archive" {
    * `zip` byte buffer.
    *
    * Validates all entry paths, rejects traversal segments and duplicate paths,
-   * and enforces default archive limits.
+   * and enforces resource limits (defaults for `ArchiveLimits` below, or
+   * `options.limits`).
    *
    * @param entries Entries to pack into the archive.
-   * @param options Format and optional compression level.
+   * @param options Format, optional compression level, and optional limits.
    * @returns Encoded archive bytes.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on invalid format, unsafe path, duplicate entry, or limit exceeded.
@@ -559,6 +573,11 @@ declare module "vael:archive" {
    * Enforces path-traversal, forbidden-entry, duplicate-entry, size/count, and
    * compression-bomb (`VAEL_ARCHIVE_ZIP_BOMB`) protections.
    *
+   * @remarks `limits` bound the *decompressed* payload, not the input archive
+   * length: this in-memory API copies the archive bytes into native memory and
+   * materializes every entry, so peak memory is roughly input + 2–3× output
+   * (Lite copies each payload again when rebuilding JS `Uint8Array`s). Prefer
+   * `extract`/`extractSync`/`list` for large archives.
    * @param archiveBytes Raw archive container bytes.
    * @param options Optional format override and resource limits.
    * @returns Array of unpacked entries with payload bytes.

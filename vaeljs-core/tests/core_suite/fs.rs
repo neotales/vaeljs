@@ -761,7 +761,7 @@ await fs.writeFile(root + "/copied", streamInput.readable);
 streamInput.close();
 check(fs.readTextFileSync(root + "/copied") === "minimal");
 check(globalThis.ReadableStream === undefined && globalThis.WritableStream === undefined);
-check(Object.keys(fs).length === 81);
+check(Object.keys(fs).length === 87);
 "#,
         RuntimeOptions::new().with_node_compat(false),
     );

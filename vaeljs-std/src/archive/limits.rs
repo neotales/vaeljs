@@ -20,8 +20,11 @@ pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Hard ceiling for [`ArchiveLimits::max_total_bytes`] (`4 GiB`).
 pub const HARD_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Default maximum decompression ratio (`100`x) enforced above the 1 MiB floor.
-pub const DEFAULT_MAX_COMPRESSION_RATIO: u32 = 100;
+/// Default maximum decompression ratio (`10_000`x) enforced above the 1 MiB
+/// floor (ARCHIVE-14). Absolute `max_file_bytes`/`max_total_bytes` caps are
+/// the primary bomb defence; this default must not reject this module's own
+/// output for highly-compressible multi-MiB payloads.
+pub const DEFAULT_MAX_COMPRESSION_RATIO: u32 = 10_000;
 /// Hard ceiling for [`ArchiveLimits::max_compression_ratio`] (`10_000`x).
 pub const HARD_MAX_COMPRESSION_RATIO: u32 = 10_000;
 
@@ -50,7 +53,7 @@ pub struct ArchiveLimits {
     pub max_file_bytes: u64,
     /// Maximum total uncompressed bytes across all entries (default `256 MiB`, max `4 GiB`).
     pub max_total_bytes: u64,
-    /// Maximum allowed `decompressed / compressed` ratio once output exceeds 1 MiB (default `100`).
+    /// Maximum allowed `decompressed / compressed` ratio once output exceeds 1 MiB (default `10_000`, hard max `10_000`).
     pub max_compression_ratio: u32,
     /// Maximum normalized archive entry path length in bytes (default `1024`).
     pub max_path_len: usize,
@@ -127,8 +130,11 @@ pub(crate) fn check_compression_ratio(
         return Ok(());
     }
     let denom = compressed.max(1);
+    // ARCHIVE-14: ratio applies to output beyond the floor, so legitimately
+    // produced archives of compressible data are not rejected wholesale.
+    let excess = decompressed - COMPRESSION_RATIO_CHECK_FLOOR_BYTES;
     let max_allowed = denom.saturating_mul(u64::from(max_ratio));
-    if decompressed > max_allowed {
+    if excess > max_allowed {
         return Err(ArchiveError::ZipBombDetected {
             ratio: decompressed / denom,
             max_ratio,

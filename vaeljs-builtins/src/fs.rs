@@ -32,8 +32,9 @@
 //!   `releaseLock` methods. Reject proxies before branding.
 //! * `encode(string) -> Uint8Array`, `decode(Uint8Array) -> string`: UTF-8,
 //!   strict decode preserving BOM; malformed decode throws INVALID_UTF8.
-//! * `ReadableStream`, `WritableStream`, `disposeSymbol`: private intrinsic Web
-//!   constructors and Symbol.dispose, independent of Node/global installation.
+//! * `ReadableStream`, `WritableStream`, `disposeSymbol`, `asyncDisposeSymbol`:
+//!   private intrinsic Web constructors and Symbol.dispose/Symbol.asyncDispose,
+//!   independent of Node/global installation.
 //! * `isWindows: boolean`, `path: {resolve, normalize, stripTrailing, basename,
 //!   join, isAbsolute, parse}`: trusted lexical path functions using backend
 //!   dialect/cwd. `parse` returns `{root}` (additional fields ignored).
@@ -159,7 +160,11 @@ pub const JS_EXPORTS: &[&str] = &[
     "openSync",
     "readFile",
     "readFileSync",
+    "readJson",
+    "readJsonSync",
     "readTextFile",
+    "readTextFileLines",
+    "readTextFileLinesSync",
     "readTextFileSync",
     "readdir",
     "readdirSync",
@@ -187,6 +192,8 @@ pub const JS_EXPORTS: &[&str] = &[
     "writeFileAtomic",
     "writeFileAtomicSync",
     "writeFileSync",
+    "writeJson",
+    "writeJsonSync",
     "writeTextFile",
     "writeTextFileSync",
 ];
@@ -240,7 +247,7 @@ mod tests {
 
     #[test]
     fn inventories_are_sorted_disjoint_and_complete() {
-        assert_eq!(JS_EXPORTS.len(), 81);
+        assert_eq!(JS_EXPORTS.len(), 87);
         assert_eq!(TYPE_EXPORTS.len(), 24);
         assert!(JS_EXPORTS.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(TYPE_EXPORTS.windows(2).all(|pair| pair[0] < pair[1]));

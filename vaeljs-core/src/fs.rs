@@ -208,10 +208,11 @@ fn op_vael_fs_bytes<'s>(
     if copy {
         // This snapshot is handed back to V8, not retained by the backend.
         // Charge the copy before allocating, until the backing store transfers.
+        let len = view.byte_length();
         let _permit = state
             .borrow::<FsState>()
             .backend
-            .budget(view.byte_length(), false)
+            .budget(len, false, len != 0)
             .map_err(|_| JsErrorBox::from_err(FsAllocationError))?;
         let data = snapshot(view, buffer)?;
         Ok(bytes(scope, data))
@@ -235,7 +236,11 @@ fn op_vael_fs_encode<'s>(
     // Write without REPLACE_INVALID_UTF8: unpaired surrogates produce invalid
     // UTF-8, which is refused rather than silently changed to U+FFFD.
     let size = text.utf8_length(scope);
-    let _permit = match state.borrow::<FsState>().backend.budget(size, false) {
+    let _permit = match state
+        .borrow::<FsState>()
+        .backend
+        .budget(size, false, size != 0)
+    {
         Ok(permit) => permit,
         Err(error) => return Ok(outcome(scope, Err(error))),
     };
@@ -347,7 +352,7 @@ fn admit_request<'s>(
 ) -> Result<Result<(Request, Permit), FsError>, JsErrorBox> {
     let mut request: Request = deno_core::serde_v8::from_v8(scope, value)
         .map_err(|_| JsErrorBox::type_error("Invalid filesystem request"))?;
-    let input = if token != 0 && op == "read" {
+    let input = if token != 0 && (op == "read" || op == "readAt") {
         let (view, _) = checked_view(scope, data)?;
         if view.byte_length() != request.length {
             return Err(JsErrorBox::type_error("Read buffer changed"));
@@ -359,7 +364,15 @@ fn admit_request<'s>(
         Some(checked_view(scope, data)?)
     };
     let input_len = input.map_or(0, |(view, _)| view.byte_length());
-    let permit = match backend.budget(request.staged_bytes(op, token, input_len), queued) {
+    let (bytes, buffered) = request.staged(op, token, input_len);
+    // Close must succeed even when the async admission cap is full.
+    if op == "walkClose" || op == "directoryClose" {
+        return match backend.budget(0, false, false) {
+            Ok(permit) => Ok(Ok((request, permit))),
+            Err(error) => Ok(Err(error)),
+        };
+    }
+    let permit = match backend.budget(bytes, queued, buffered) {
         Ok(permit) => permit,
         Err(error) => return Ok(Err(error)),
     };
@@ -379,12 +392,18 @@ fn op_vael_fs_sync<'s>(
     #[smi] token: u32,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
     let backend = &state.borrow::<FsState>().backend;
-    let (request, _permit) = match admit_request(scope, backend, &op, token, value, data, false)? {
+    let (request, mut permit) = match admit_request(scope, backend, &op, token, value, data, false)?
+    {
         Ok(admitted) => admitted,
         Err(error) => return Ok(outcome(scope, Err(error))),
     };
     let result = if token == 0 {
-        backend.dispatch(&op, request, &std::sync::atomic::AtomicBool::new(false))
+        backend.dispatch(
+            &op,
+            request,
+            &std::sync::atomic::AtomicBool::new(false),
+            Some(&mut permit),
+        )
     } else {
         backend.resource_sync(token, &op, request)
     };
@@ -401,11 +420,11 @@ fn op_vael_fs_submit<'s>(
     #[smi] token: u32,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
     let fs = state.borrow_mut::<FsState>();
-    let (request, permit) = match admit_request(scope, &fs.backend, &op, token, value, data, true)?
-    {
-        Ok(admitted) => admitted,
-        Err(error) => return Ok(outcome(scope, Err(error))),
-    };
+    let (request, mut permit) =
+        match admit_request(scope, &fs.backend, &op, token, value, data, true)? {
+            Ok(admitted) => admitted,
+            Err(error) => return Ok(outcome(scope, Err(error))),
+        };
     let result = (|| {
         // Acquire on the V8 thread before the job can be queued.
         let lease = if token == 0 {
@@ -413,7 +432,7 @@ fn op_vael_fs_submit<'s>(
         } else {
             Some(fs.backend.acquire(token)?)
         };
-        let target = if token != 0 && op == "read" {
+        let target = if token != 0 && (op == "read" || op == "readAt") {
             let (view, buffer) = checked_view(scope, data).map_err(|_| FsError::BadResource)?;
             Some(ReadTarget {
                 view: v8::Global::new(scope, view),
@@ -441,7 +460,7 @@ fn op_vael_fs_submit<'s>(
             let result = if let Some(lease) = lease {
                 dispatch::resource(lease, &op, request, &work_cancel, true)
             } else {
-                backend.dispatch(&op, request, &work_cancel)
+                backend.dispatch(&op, request, &work_cancel, Some(&mut permit))
             };
             // The task owns admission even if its join future is cancelled.
             (result, permit)

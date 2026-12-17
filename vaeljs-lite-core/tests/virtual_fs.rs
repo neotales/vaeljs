@@ -18,8 +18,8 @@ fn virtual_fs_shared_surface_and_inode_lifetime() {
 import * as fs from "vael:fs";
 function check(ok) { if (!ok) throw new Error("VFS contract"); }
 const registry = Vael.getBuiltInModule("vael:fs");
-check(Object.keys(fs).length === 81 && Object.isFrozen(registry));
-const expected = "AlreadyExistsError NotFoundError SubdirectoryMoveError WalkError chmod chmodSync chown chownSync copyFile copyFileSync cp cpSync create createSync cwd emptyDir emptyDirSync ensureDir ensureDirSync ensureFile ensureFileSync ensureLink ensureLinkSync ensureSymlink ensureSymlinkSync expandGlob expandGlobSync gid isAlreadyExistsError isNotFoundError isPermissionDeniedError isDir isDirSync isFile isFileSync link linkSync lstat lstatSync mkdir mkdirSync mkdtemp mkdtempSync mktemp mktempSync move moveSync open openSync readFile readFileSync readTextFile readTextFileSync readdir readdirSync readlink readlinkSync realpath realpathSync rename renameSync rm rmSync stat statSync symlink symlinkSync truncate truncateSync uid umask utimes utimesSync walk walkSync writeFile writeFileAtomic writeFileAtomicSync writeFileSync writeTextFile writeTextFileSync".split(" ").sort();
+check(Object.keys(fs).length === 87 && Object.isFrozen(registry));
+const expected = "AlreadyExistsError NotFoundError SubdirectoryMoveError WalkError chmod chmodSync chown chownSync copyFile copyFileSync cp cpSync create createSync cwd emptyDir emptyDirSync ensureDir ensureDirSync ensureFile ensureFileSync ensureLink ensureLinkSync ensureSymlink ensureSymlinkSync expandGlob expandGlobSync gid isAlreadyExistsError isNotFoundError isPermissionDeniedError isDir isDirSync isFile isFileSync link linkSync lstat lstatSync mkdir mkdirSync mkdtemp mkdtempSync mktemp mktempSync move moveSync open openSync readFile readFileSync readJson readJsonSync readTextFile readTextFileLines readTextFileLinesSync readTextFileSync readdir readdirSync readlink readlinkSync realpath realpathSync rename renameSync rm rmSync stat statSync symlink symlinkSync truncate truncateSync uid umask utimes utimesSync walk walkSync writeFile writeFileAtomic writeFileAtomicSync writeFileSync writeJson writeJsonSync writeTextFile writeTextFileSync".split(" ").sort();
 check(JSON.stringify(Object.keys(fs).sort()) === JSON.stringify(expected));
 for (const name of Object.keys(fs)) check(fs[name] === registry[name]);
 for (const name of ["exists", "remove", "readDir", "copy", "copySync", "utime", "utimeSync", "isdir", "isdirSync", "isfile", "isfileSync"]) check(!(name in fs));
@@ -271,6 +271,9 @@ const sync = [...fs.walkSync("/tree")].map(e => e.path);
 const asyncEntries = [];
 for await (const entry of fs.walk("/tree")) asyncEntries.push(entry.path);
 check(JSON.stringify(sync) === JSON.stringify(asyncEntries) && sync.length === 3, "walk mismatch");
+const shallow = [...fs.walkSync("/tree", { maxDepth: 1 })].map(e => e.path);
+check(shallow.some(p => p === "/tree" || p.endsWith("/sub") || p === "/tree/sub"), "maxDepth 1 dropped immediate child");
+check(!shallow.some(p => p.includes("a.txt")), "maxDepth 1 returned a grandchild: " + shallow.join(","));
 for (const raw of ["/tree/../other", "tree/../other"]) {
     const invalidRoot = e => e instanceof fs.WalkError && e.root === raw && e.code === "VAEL_FS_INVALID_PATH";
     let rejected = false;
@@ -544,7 +547,7 @@ assert(Vael.getBuiltInModule("vael:fs/acl") === undefined);
 
 const reg = Vael.getBuiltInModule("vael:fs");
 assert(Object.isFrozen(reg));
-assert(Object.keys(reg).length === 81);
+assert(Object.keys(reg).length === 87);
 assert(JSON.stringify(Object.keys(reg).sort()) === JSON.stringify(Object.keys(fs).sort()));
 assert(reg.readTextFile === fs.readTextFile);
 assert(reg.lstat === fs.lstat);

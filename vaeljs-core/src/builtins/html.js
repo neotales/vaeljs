@@ -54,6 +54,10 @@ function createVaelHtml(deps) {
     const opElReplaceWith = ops.op_vael_html_el_replace_with;
     const opElAppend = ops.op_vael_html_el_append;
     const opElPrepend = ops.op_vael_html_el_prepend;
+    const opElAppendText = ops.op_vael_html_el_append_text;
+    const opElPrependText = ops.op_vael_html_el_prepend_text;
+    const opElSetTextContent = ops.op_vael_html_el_set_text_content;
+    const opElResolveSafeUrl = ops.op_vael_html_el_resolve_safe_url;
 
     const opClassList = ops.op_vael_html_class_list;
     const opClassListContains = ops.op_vael_html_class_list_contains;
@@ -62,33 +66,34 @@ function createVaelHtml(deps) {
     const opClassListToggle = ops.op_vael_html_class_list_toggle;
     const opClassListReplace = ops.op_vael_html_class_list_replace;
 
-    const makeError = Error;
-    const makeTypeError = TypeError;
-    const makeRangeError = RangeError;
-    const makeString = String;
-    const freeze = Object.freeze;
-    const defineProperty = Object.defineProperty;
-    const objectCreate = Object.create;
-    const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
-    const arrayValues = Function.prototype.call.bind(Array.prototype.values);
-    const numberIsInteger = Number.isInteger;
-    const disposeSymbol = typeof Symbol.dispose === "symbol" ? Symbol.dispose : null;
-    const iteratorSymbol = Symbol.iterator;
-    const docToken = Symbol("vaeljs.html.HtmlDocument");
-    const elemToken = Symbol("vaeljs.html.HtmlElement");
-    const classListToken = Symbol("vaeljs.html.ClassList");
+    const primordials = deps.primordials;
+    const makeError = deps.Error;
+    const makeTypeError = deps.TypeError;
+    const makeRangeError = deps.RangeError;
+    const makeString = deps.String;
+    const NativeSymbol = deps.Symbol;
+    const NativeFinalizationRegistry = deps.FinalizationRegistry;
+    const freeze = primordials.objectFreeze;
+    const defineProperty = primordials.objectDefineProperty;
+    const objectCreate = primordials.objectCreate;
+    const arrayJoin = primordials.arrayJoin;
+    const arrayValues = primordials.arrayValues;
+    const numberIsInteger = primordials.numberIsInteger;
+    const disposeSymbol = typeof NativeSymbol.dispose === "symbol" ? NativeSymbol.dispose : null;
+    const iteratorSymbol = NativeSymbol.iterator;
+    const docToken = NativeSymbol("vaeljs.html.HtmlDocument");
+    const elemToken = NativeSymbol("vaeljs.html.HtmlElement");
+    const classListToken = NativeSymbol("vaeljs.html.ClassList");
 
-    const finalizationRegister = Function.prototype.call.bind(
-        FinalizationRegistry.prototype.register,
-    );
-    const finalizationUnregister = Function.prototype.call.bind(
-        FinalizationRegistry.prototype.unregister,
-    );
-    const docRegistry = new FinalizationRegistry((docId) => {
-        try {
-            opDocDispose(docId);
-        } catch {}
-    });
+    const finalizationRegister = primordials.finalizationRegister;
+    const finalizationUnregister = primordials.finalizationUnregister;
+    const docRegistry = typeof NativeFinalizationRegistry === "function"
+        ? new NativeFinalizationRegistry((docId) => {
+            try {
+                opDocDispose(docId);
+            } catch {}
+        })
+        : null;
 
     function defineOwn(target, key, value, enumerable, writable) {
         defineProperty(target, key, {
@@ -113,10 +118,27 @@ function createVaelHtml(deps) {
      * Typed error thrown by `vael:html` parsing, selector, and DOM operations,
      * carrying a stable `VAEL_HTML_*` error code.
      */
+    function isHtmlErrorCode(code) {
+        switch (code) {
+            case "VAEL_HTML_DISPOSED":
+            case "VAEL_HTML_INVALID_DOCUMENT":
+            case "VAEL_HTML_INVALID_NODE":
+            case "VAEL_HTML_INVALID_SELECTOR":
+            case "VAEL_HTML_INVALID_URL":
+            case "VAEL_HTML_INVALID_OPTION":
+            case "VAEL_HTML_INVALID_ATTRIBUTE":
+            case "VAEL_HTML_TOO_LARGE":
+            case "VAEL_HTML_TOO_MANY_DOCUMENTS":
+            case "VAEL_HTML_LIMIT_EXCEEDED":
+                return true;
+            default:
+                return false;
+        }
+    }
     class HtmlError extends makeError {
         constructor(code, message) {
-            if (typeof code !== "string") {
-                throw new makeTypeError("HtmlError code must be a string");
+            if (typeof code !== "string" || !isHtmlErrorCode(code)) {
+                throw new makeTypeError("HtmlError code must be a valid VAEL_HTML_* code");
             }
             const msg = message === undefined
                 ? ""
@@ -193,7 +215,7 @@ function createVaelHtml(deps) {
             if (!(#docId in this)) {
                 throw new makeTypeError("Invalid ClassList receiver");
             }
-            return unwrapValue(opElClassName(this.#docId, this.#nodeId));
+            return arrayJoin(unwrapValue(opClassList(this.#docId, this.#nodeId)), " ");
         }
 
         contains(token) {
@@ -210,10 +232,8 @@ function createVaelHtml(deps) {
             if (!(#docId in this)) {
                 throw new makeTypeError("Invalid ClassList receiver");
             }
-            for (let i = 0; i < tokens.length; i += 1) {
-                if (typeof tokens[i] !== "string") {
-                    throw new makeTypeError("classList tokens must be strings");
-                }
+            if (opDocIsDisposed(this.#docId)) {
+                throw new HtmlError("VAEL_HTML_DISPOSED", "HTML document has been disposed");
             }
             unwrapUnit(opClassListAdd(this.#docId, this.#nodeId, tokens));
         }
@@ -222,10 +242,8 @@ function createVaelHtml(deps) {
             if (!(#docId in this)) {
                 throw new makeTypeError("Invalid ClassList receiver");
             }
-            for (let i = 0; i < tokens.length; i += 1) {
-                if (typeof tokens[i] !== "string") {
-                    throw new makeTypeError("classList tokens must be strings");
-                }
+            if (opDocIsDisposed(this.#docId)) {
+                throw new HtmlError("VAEL_HTML_DISPOSED", "HTML document has been disposed");
             }
             unwrapUnit(opClassListRemove(this.#docId, this.#nodeId, tokens));
         }
@@ -256,6 +274,9 @@ function createVaelHtml(deps) {
             }
             if (!(#docId in this)) {
                 throw new makeTypeError("Invalid ClassList receiver");
+            }
+            if (opDocIsDisposed(this.#docId)) {
+                throw new HtmlError("VAEL_HTML_DISPOSED", "HTML document has been disposed");
             }
             if (typeof index !== "number") {
                 throw new makeTypeError("index must be a number");
@@ -362,8 +383,9 @@ function createVaelHtml(deps) {
             if (!(#docId in this)) {
                 throw new makeTypeError("Invalid HtmlElement receiver");
             }
-            // Validate handle/document liveness on access or defer to operations?
-            // Deferring matches live ClassList view; operations throw VAEL_HTML_DISPOSED.
+            if (opDocIsDisposed(this.#docId)) {
+                throw new HtmlError("VAEL_HTML_DISPOSED", "HTML document has been disposed");
+            }
             return new ClassList(this.#docId, this.#nodeId, classListToken);
         }
 
@@ -596,6 +618,28 @@ function createVaelHtml(deps) {
             return unwrapValue(opElMatches(this.#docId, this.#nodeId, selector));
         }
 
+        isSameNode(other) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("isSameNode takes 1 argument");
+            }
+            if (!(#docId in this)) {
+                throw new makeTypeError("Invalid HtmlElement receiver");
+            }
+            if (opDocIsDisposed(this.#docId)) {
+                throw new HtmlError("VAEL_HTML_DISPOSED", "HTML document has been disposed");
+            }
+            if (other === null || (typeof other !== "object" && typeof other !== "function")) {
+                return false;
+            }
+            try {
+                return #docId in other &&
+                    this.#docId === other.#docId &&
+                    this.#nodeId === other.#nodeId;
+            } catch {
+                return false;
+            }
+        }
+
         remove() {
             if (arguments.length !== 0) {
                 throw new makeTypeError("remove takes no arguments");
@@ -635,6 +679,46 @@ function createVaelHtml(deps) {
             }
             unwrapUnit(opElPrepend(this.#docId, this.#nodeId, html));
         }
+
+        appendText(text) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("appendText takes 1 argument");
+            }
+            if (!(#docId in this)) {
+                throw new makeTypeError("Invalid HtmlElement receiver");
+            }
+            unwrapUnit(opElAppendText(this.#docId, this.#nodeId, text));
+        }
+
+        prependText(text) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("prependText takes 1 argument");
+            }
+            if (!(#docId in this)) {
+                throw new makeTypeError("Invalid HtmlElement receiver");
+            }
+            unwrapUnit(opElPrependText(this.#docId, this.#nodeId, text));
+        }
+
+        setTextContent(text) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("setTextContent takes 1 argument");
+            }
+            if (!(#docId in this)) {
+                throw new makeTypeError("Invalid HtmlElement receiver");
+            }
+            unwrapUnit(opElSetTextContent(this.#docId, this.#nodeId, text));
+        }
+
+        resolveSafeUrl(attr) {
+            if (arguments.length > 1) {
+                throw new makeTypeError("resolveSafeUrl takes at most 1 argument");
+            }
+            if (!(#docId in this)) {
+                throw new makeTypeError("Invalid HtmlElement receiver");
+            }
+            return unwrapValue(opElResolveSafeUrl(this.#docId, this.#nodeId, attr));
+        }
     }
     freeze(HtmlElement.prototype);
     freeze(HtmlElement);
@@ -655,7 +739,9 @@ function createVaelHtml(deps) {
             const docId = args[0];
             this.#docId = docId;
             this.#gcToken = objectCreate(null);
-            finalizationRegister(docRegistry, this, docId, this.#gcToken);
+            if (docRegistry !== null && typeof finalizationRegister === "function") {
+                finalizationRegister(docRegistry, this, docId, this.#gcToken);
+            }
             freeze(this);
         }
 
@@ -785,7 +871,9 @@ function createVaelHtml(deps) {
                 return;
             }
             this.#disposed = true;
-            finalizationUnregister(docRegistry, this.#gcToken);
+            if (docRegistry !== null && typeof finalizationUnregister === "function") {
+                finalizationUnregister(docRegistry, this.#gcToken);
+            }
             opDocDispose(this.#docId);
         }
     }

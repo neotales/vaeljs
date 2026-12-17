@@ -12,6 +12,7 @@ fuzz_target!(|data: &[u8]| {
     let opts = ParseOptions {
         base_url: Some("https://example.com/root/index.html".to_owned()),
         max_bytes: Some(64 * 1024),
+        ..ParseOptions::default()
     };
 
     for is_fragment in [false, true] {

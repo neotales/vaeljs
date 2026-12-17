@@ -1,5 +1,6 @@
 //! Bounded, zero-unsafe PKZIP reader and writer (Stored + Deflate + CRC-32).
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -11,7 +12,9 @@ use crate::archive::error::{ArchiveError, map_io_error};
 use crate::archive::limits::{
     ArchiveEntryKind, ArchiveLimits, HARD_MAX_PATH_LEN, STREAM_CHUNK_BYTES, check_compression_ratio,
 };
-use crate::archive::path_guard::validate_and_normalize_archive_path;
+use crate::archive::path_guard::{
+    MetaBudget, charge_extract_bytes, duplicate_key, validate_and_normalize_archive_path,
+};
 
 const LOCAL_HEADER_SIG: u32 = 0x0403_4b50;
 const CD_HEADER_SIG: u32 = 0x0201_4b50;
@@ -84,6 +87,16 @@ impl ZipBombTracker {
 pub(crate) fn read_zip_index<R: Read + Seek>(
     reader: &mut R,
     limits: &ArchiveLimits,
+) -> Result<ZipIndex, ArchiveError> {
+    let meta = MetaBudget::new();
+    read_zip_index_budget(reader, limits, &Cell::new(0), &meta)
+}
+
+pub(crate) fn read_zip_index_budget<R: Read + Seek>(
+    reader: &mut R,
+    limits: &ArchiveLimits,
+    total_bytes: &Cell<u64>,
+    meta: &MetaBudget,
 ) -> Result<ZipIndex, ArchiveError> {
     limits.validate()?;
 
@@ -192,7 +205,7 @@ pub(crate) fn read_zip_index<R: Read + Seek>(
 
     let mut entries = Vec::with_capacity((total_entries as usize).min(1024));
     let mut seen_paths = BTreeSet::new();
-    let mut total_uncompressed: u64 = 0;
+
     let mut cd_read: u64 = 0;
 
     for _ in 0..total_entries {
@@ -325,9 +338,16 @@ pub(crate) fn read_zip_index<R: Read + Seek>(
             continue;
         };
 
-        if !limits.allow_duplicate_entries && !seen_paths.insert(norm_path.to_lowercase()) {
-            return Err(ArchiveError::DuplicateEntry);
+        if !limits.allow_duplicate_entries {
+            let key = duplicate_key(&norm_path);
+            let key_len = key.len();
+            if !seen_paths.insert(key) {
+                return Err(ArchiveError::DuplicateEntry);
+            }
+            meta.charge(key_len, limits, Some(total_bytes))?;
         }
+        // The index retains `norm_path` even when the entry payload is empty.
+        meta.charge(norm_path.len(), limits, Some(total_bytes))?;
 
         if uncompressed_size > limits.max_file_bytes {
             return Err(ArchiveError::LimitExceeded {
@@ -338,15 +358,14 @@ pub(crate) fn read_zip_index<R: Read + Seek>(
             });
         }
 
-        total_uncompressed = total_uncompressed
-            .checked_add(uncompressed_size)
-            .filter(|&tot| tot <= limits.max_total_bytes)
-            .ok_or_else(|| ArchiveError::LimitExceeded {
+        charge_extract_bytes(total_bytes, uncompressed_size, limits).map_err(|_| {
+            ArchiveError::LimitExceeded {
                 reason: format!(
                     "ZIP total uncompressed size exceeds max_total_bytes limit of {}",
                     limits.max_total_bytes
                 ),
-            })?;
+            }
+        })?;
 
         if local_header_offset >= cd_offset {
             return Err(ArchiveError::InvalidArchive {
@@ -605,14 +624,27 @@ struct WrittenZipEntry {
 }
 
 /// Streaming PKZIP writer supporting Stored + Deflate + CRC-32 + Zip64 EOCD fallback.
-pub(crate) struct ZipWriter<W: Write + Seek> {
+pub(crate) struct ZipWriter<'a, W: Write + Seek> {
     writer: W,
     compression: Option<Compression>,
     entries: Vec<WrittenZipEntry>,
+    /// Operation-wide metadata budget. Central-directory paths share this with
+    /// collected source paths instead of a writer-local 64 MiB cap.
+    meta: &'a MetaBudget,
+    limits: ArchiveLimits,
 }
 
-impl<W: Write + Seek> ZipWriter<W> {
-    pub(crate) fn new(writer: W, level: Option<i32>) -> Self {
+impl<'a, W: Write + Seek> ZipWriter<'a, W> {
+    /// Starts a writer that charges central-directory paths against `meta`.
+    ///
+    /// `meta` is the single [`MetaBudget`] for this pack. Callers that already
+    /// charged source paths must pass that same budget.
+    pub(crate) fn new(
+        writer: W,
+        level: Option<i32>,
+        limits: &ArchiveLimits,
+        meta: &'a MetaBudget,
+    ) -> Self {
         let compression = match level {
             Some(0) => None,
             Some(lvl) => Some(Compression::new(lvl.clamp(1, 9) as u32)),
@@ -622,6 +654,8 @@ impl<W: Write + Seek> ZipWriter<W> {
             writer,
             compression,
             entries: Vec::new(),
+            meta,
+            limits: limits.clone(),
         }
     }
 
@@ -646,6 +680,13 @@ impl<W: Write + Seek> ZipWriter<W> {
         mode: Option<u32>,
         mtime: Option<u64>,
     ) -> Result<(), ArchiveError> {
+        let path_len = match kind {
+            ArchiveEntryKind::Directory => norm_path.len().saturating_add(1),
+            ArchiveEntryKind::File => norm_path.len(),
+        };
+        // Charge the retained central-directory path before it is stored, so a
+        // zero-payload ZIP cannot keep more than 64 MiB of entry paths.
+        self.meta.charge(path_len, &self.limits, None)?;
         let zip_path = match kind {
             ArchiveEntryKind::Directory => format!("{norm_path}/"),
             ArchiveEntryKind::File => norm_path.to_owned(),
@@ -733,6 +774,15 @@ impl<W: Write + Seek> ZipWriter<W> {
                     self.writer.write_all(&buf[..n]).map_err(map_io_error)?;
                 }
             }
+        }
+
+        // ARCHIVE-20: a source that shrank mid-read must fail loudly (as TAR
+        // does), never silently store a truncated entry.
+        if kind == ArchiveEntryKind::File && uncompressed_size != expected_size {
+            return Err(ArchiveError::Io {
+                reason: "source file changed size while archiving".to_owned(),
+                source: None,
+            });
         }
 
         let payload_end = self.writer.stream_position().map_err(map_io_error)?;
