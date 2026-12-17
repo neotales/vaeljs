@@ -46,9 +46,89 @@ Build & test speed and hardening highlights:
   incremental state the action enables (`MBX_EAGER_INCREMENTAL=1`) works with
   `0` (verified in mbx `docs/incremental.md` at `v2.2.0`). Non-mbx jobs keep
   Cargo incremental off via the same variable.
+- **Tier 1 sharding (22 jobs, coverage-neutral)**: the former serial
+  jobs are split into fixed independent lanes with `fail-fast: false`
+  and no `needs` build barrier — Linux V8 `test-v8` → `test-v8-default`,
+  `test-v8-features`, `test-v8-repl-solo`, `test-v8-db-messaging`,
+  `test-v8-embed`; Linux Lite `test-lite` → `test-lite-default`,
+  `test-lite-otel-manifest`, `test-lite-variants`, `test-lite-cli-solo`;
+  Linux Lite Tokio/DB → `test-lite-tokio-db` + `test-lite-embed-tokio`;
+  Windows `test-cross-os-v8` → `test-win-v8-default` + `test-win-v8-napi`
+  and `test-cross-os-lite` → `test-win-lite-shared` +
+  `test-win-lite-core` (dedicated `windows-latest` jobs, decoupled
+  from macOS); macOS stays as exactly two engine jobs,
+  `test-macos-v8` and `test-macos-lite` on `macos-15` (not fanned out
+  onto the starved `macos-15` pool, and never serialized with or ahead
+  of Windows). Unchanged: `fmt-and-lint`, `test-shared-crates`,
+  `test-playground-wasm`, `engine-isolation`, `size-gate`. Every
+  original checkout/toolchain/flag/retry/env/negative-test/`--locked`/
+  doctest/fuzz/native-fixture/`set -euo pipefail` command is preserved
+  1:1 (verified by a before/after command inventory against `569ce60`),
+  except two proven duplicates: the Lite REPL-only Clippy invocation
+  is owned solely by the Lite solo-feature loop (`test-lite-cli-solo`;
+  dropped from `fmt-and-lint`), and the Lite SBOM `--self-test` is
+  owned solely by `engine-isolation` (the graph job; dropped from
+  `fmt-and-lint`).
+- **`CI Gate` (`ci-summary`) aggregator**: a fail-closed aggregator job
+  (`name: CI Gate`, `if: always()`, `permissions: {}`, `runs-on:
+  ubuntu-24.04`, `timeout-minutes: 5`) that `needs` all 22 lanes above.
+  It receives the lane results only via `env: NEEDS_JSON:
+  ${{ toJSON(needs) }}` (never interpolated inside `run:`) and its
+  `python3` step prints a per-job result table and exits non-zero if
+  any expected job is missing or is not `success` (`failure`,
+  `cancelled`, and `skipped` all fail the gate), so green-by-omission
+  is impossible. Ruleset migration: add `CI Gate` as the required
+  status check for `dev`/`main` protection and remove the 22 individual
+  lane checks once the aggregator has passed on a push to the protected
+  branch, keeping a single required check whose successes imply every
+  lane succeeded.
+- **Per-lane `mbx` cache policy**: GitHub target caching is retained
+  only on the primary lanes `fmt-and-lint`, `test-v8-default`,
+  `test-shared-crates`, `test-lite-default`, `test-lite-tokio-db`, and
+  `test-playground-wasm`, each with a lane-specific `cache-generation`
+  (`v2-<lane>-<os>-<arch>-<profile/linker-epoch>`, e.g.
+  `v2-test-v8-default-linux-x86_64-debug0-mold3`) so the generated
+  fallback restore key (which omits the suffix) can never restore
+  another lane's multi-GB tree. Retained lanes also carry an explicit,
+  default-branch-independent write gate — `backend:
+  ${{ github.event_name == 'push' && github.ref != 'refs/heads/dev' && 'local' || 'github' }}`
+  with `empty-volume-fallback: "false"` — so pull requests restore
+  from the GitHub cache without saving, pushes to `refs/heads/dev`
+  use the GitHub backend (save-eligible, subject to mbx's save
+  policy), and a push to any other branch (e.g. `main`) uses `local`
+  even if the repository default branch changes. Every disposable shard
+  (`test-v8-features`, `test-v8-repl-solo`, `test-v8-db-messaging`,
+  `test-v8-embed`, `test-lite-otel-manifest`, `test-lite-variants`,
+  `test-lite-cli-solo`, `test-lite-embed-tokio`) and every oversized
+  Windows/macOS job (`test-win-*`, `test-macos-*`) uses pinned
+  `backend: local` with `empty-volume-fallback: "false"` — the same
+  verified `install-mbx` composite, SHA pins, and empty
+  `github-token: ""` are preserved, but no multi-GB GitHub cache is
+  transferred or saved. Every job whose CLI binary (`./target/debug/vjs*`)
+  or `gn_out` path depends on the standard target layout explicitly
+  exports `MBX_TARGET_VIEWS: "0"` and `MBX_SHARE_OUT_DIR: "0"` (the
+  values the pinned action sets for GitHub target mode), so local-mode
+  lanes still produce binaries at the paths the suites execute. No
+  `mbx` is added to `size-gate`, `engine-isolation` (graph), `security`,
+  `release`, or `publish`.
+- **Profile alignment**: non-privileged native build/test lanes —
+  including both standalone embed jobs (`test-v8-embed`,
+  `test-lite-embed-tokio`) — set job-scoped
+  `CARGO_PROFILE_DEV_DEBUG: "0"` and `CARGO_PROFILE_TEST_DEBUG: "0"`
+  consistently (their standalone workspaces do not inherit the root
+  dev profile). This is not set on `size-gate`,
+  `test-playground-wasm`, `engine-isolation`, `release`, or Security/
+  CodeQL, and no global `RUSTFLAGS` or `/DEBUG:NONE` is added.
+- **Windows MSVC ordering**: both Windows V8 jobs (`test-win-v8-default`
+  and `test-win-v8-napi`) load the MSVC x64 developer environment
+  (`vcvars64.bat` via `vswhere.exe`, verifying `cl.exe`, the Windows
+  SDK vars, and `link.exe`, keeping `MBX_LINKER=system`) once,
+  immediately after mbx setup and **before any Rust/Cargo
+  compilation**, so the linker/SDK environment never mutates mid-job.
 - **`mr-boxington` (`mbx` 2.2.0) on non-privileged jobs**: `fmt-and-lint`,
-  `test-v8`, `test-shared-crates`, `test-lite`, `test-lite-tokio-db`,
-  `test-playground-wasm`, `test-cross-os-v8`, and `test-cross-os-lite` use
+  the `test-v8-*`, `test-shared-crates`, `test-lite-*`,
+  `test-lite-tokio-db`, `test-lite-embed-tokio`, `test-playground-wasm`,
+  `test-win-*`, and `test-macos-*` jobs use
   `jdx/mr-boxington-action` (pinned above), preceded by the local
   `./.github/actions/install-mbx` composite (mbx 2.2.0 downloaded from the
   `jdx/mr-boxington` `v2.2.0` release, hardcoded per-OS/arch SHA-256
@@ -66,8 +146,11 @@ Build & test speed and hardening highlights:
   run `mbx setup` — so compile commands in mbx jobs invoke `mbx <command>`
   directly (`mbx build|check|test|clippy|doc|nextest`, all verified supported
   at `v2.2.0`). Metadata-only commands that compile nothing (`cargo fmt`,
-  `cargo tree`, `cargo fetch`) intentionally stay plain `cargo`. Saves are
-  default-branch pushes only: `save-on-pull-request: false` and
+  `cargo tree`, `cargo fetch`) intentionally stay plain `cargo`. GitHub-cache
+  saves on the retained lanes are gated to pushes to `refs/heads/dev`
+  only by the explicit backend expression above (pull requests use the
+  GitHub backend restore-only; non-`dev` pushes use `local`),
+  independent of the repository default branch: `save-on-pull-request: false` and
   `save-on-workflow-dispatch: false` are set explicitly, fork PRs never save,
   and no secret env vars are fed into cached steps. `size-gate` and
   `engine-isolation` stay completely mbx-free (exact release-binary size
@@ -84,8 +167,9 @@ Build & test speed and hardening highlights:
   `MBX_STATE`; there is no separate `post.ts`), and Windows searches the
   executable's own directory first, so a cached `VCRUNTIME140.dll` beside
   the staged copy must never shadow the system DLL.
-- **Fast linker**: Linux mbx jobs (`fmt-and-lint`, `test-v8`,
-  `test-shared-crates`, `test-lite`, `test-lite-tokio-db`) link with mold
+- **Fast linker**: Linux mbx jobs (`fmt-and-lint`, the `test-v8-*`,
+  `test-shared-crates`, `test-lite-*`, `test-lite-tokio-db`, and
+  `test-lite-embed-tokio` jobs) link with mold
   3.0.0 pre-installed by the local `./.github/actions/install-mbx`
   composite: it downloads the official `rui314/mold` v3.0.0 release asset
   (`mold-3.0.0-{x86_64,aarch64}-linux.tar.gz`, hardcoded per-arch SHA-256
@@ -117,22 +201,27 @@ Build & test speed and hardening highlights:
   on Windows (mold/wild are Linux-only and fail the build otherwise —
   verified in mbx `docs/linkers.md` at `v2.2.0`); with `system`, mbx
   preserves Cargo's own linker choice, including the
-  `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` the MSVC step exports for the
-  later `native-addons` steps in `test-cross-os-v8`.
-- **`librusty_v8` archive cache (kept, deliberately; write-restricted)**:
-  Non-release V8 jobs (`fmt-and-lint`, `test-v8`, `test-cross-os-v8`) still
+  `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` the MSVC step exports
+  before any compilation in `test-win-v8-default`/`test-win-v8-napi`.
+- **`librusty_v8` archive cache (kept, deliberately; single-writer)**:
+  Non-release V8 jobs (`fmt-and-lint`, every `test-v8-*`, both
+  `test-win-v8-*`, and `test-macos-v8`) still
   extract the pinned `v8` crate version from `Cargo.lock` and restore
   `target/debug/build/gn_out` via `actions/cache/restore` (`id: v8-cache`)
   **after** the mbx action and **before**
   `bash eng/prune-stale-v8-cache.sh`, under the key
   `rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}`
   — the same key the dispatch/scheduled workflows restore from, so they
-  warm-start from `dev` saves. The matching `actions/cache/save` runs only
+  warm-start from `dev` saves. Exactly **one writer per OS/arch/version**
+  may save: `test-v8-default` (Linux), `test-win-v8-default` (Windows),
+  and `test-macos-v8` (macOS); every other V8 job (including
+  `fmt-and-lint`) is restore-only. The matching `actions/cache/save` runs only
   at job end (after the V8 builds) and only when
   `github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.v8-cache.outputs.cache-hit != 'true'`:
   pull requests, `main` pushes, and every dispatch/scheduled run are
-  strictly restore-only and never write this cache. This composes with mbx: the action sets
-  `MBX_SHARE_OUT_DIR=0` so build-script output stays inside `target/` where
+  strictly restore-only and never write this cache. This composes with mbx: every
+  affected job explicitly exports `MBX_SHARE_OUT_DIR=0` (and
+  `MBX_TARGET_VIEWS=0`) so build-script output stays inside `target/` where
   the `target` payload carries it, and the separate `gn_out` cache remains as
   belt-and-suspenders if a pruned payload ever drops the archive (the prune
   script then invalidates stale `v8` state so `v8/build.rs` re-runs). We
@@ -151,27 +240,39 @@ Jobs:
 - **fmt-and-lint (`ubuntu-24.04`)**: Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`),
   checks `rustfmt` (workspace plus `vaeljs-playground-wasm`, `examples/embed-v8`, and
   `examples/embed-lite-tokio`), runs `python3 eng/version-consistency.py --verify`,
-  `python3 eng/package-preflight.py --self-test`,
-  `python3 eng/generate-lite-sbom-ws.py --self-test`, and
-  `python3 eng/build-npm-types.py --self-test`,
+  `python3 eng/package-preflight.py --self-test`, and
+  `python3 eng/build-npm-types.py --self-test` (the Lite SBOM self-test
+  is owned solely by `engine-isolation`),
   runs `clippy -D warnings` across the default workspace, standalone `vaeljs-core`,
   `vaeljs --no-default-features`, `vaeljs-builtins --all-features`,
   `vaeljs-module-policy --all-features`, `vaeljs-std --all-features` (plus
   `--no-default-features --features repl`), `vaeljs-remote --no-default-features`,
   `vaeljs-npm --all-features`, `vaeljs-lsp`, and `vaeljs-lite-core`/`vaeljs-lite`
-  feature combinations including solo `repl`; checks
+  feature combinations (the `vaeljs-lite-core` solo `repl` Clippy
+  iteration is owned solely by the `test-lite-cli-solo` loop); checks
   `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` across the documented
   engine-neutral/Lite crates; and runs `shellcheck` on `eng/size/*.sh`,
   `eng/publish-crates.sh`, and `eng/prune-stale-v8-cache.sh`.
-- **test-v8 (`ubuntu-24.04`)**: Runs `cargo nextest run --locked -p vaeljs-core -p vaeljs`
-  plus doctests, `--no-default-features`, `vael-db-all` (`db`, `db_query_builder`,
-  `db_migrate` + `vaeljs` CLI check), `vael-messaging` (`messaging`,
-  `core_suite -E 'test(/^(dts_drift|feature_flags)::/)'` + `vaeljs` CLI check),
-  solo-feature `clippy` across 17 `vaeljs-core` features, `vaeljs-core --features repl --lib`
-  plus no-default `repl` check, single-build `./target/debug/vjs`
-  execution of `tests/js/shared/*.test.{js,ts}`, `VJS_BIN=./target/debug/vjs ./target/debug/vjs tests/node_compat/run.mjs`
+- **test-v8-default (`ubuntu-24.04`, GitHub mbx cache, sole Linux
+  `gn_out` writer)**: `cargo nextest run --locked -p vaeljs-core -p vaeljs`
+  plus doctests, and the single-build `./target/debug/vjs` execution of
+  `tests/js/shared/*.test.{js,ts}`,
+  `VJS_BIN=./target/debug/vjs ./target/debug/vjs tests/node_compat/run.mjs`
   (which includes `wpt_url.test.js` and `policy_divergences.test.js`), and
-  `examples/webapp/app.test.ts`, plus standalone `examples/embed-v8` `clippy` and `test`.
+  `examples/webapp/app.test.ts`.
+- **test-v8-features (`ubuntu-24.04`, local mbx)**: `--features vael-otel`
+  filtered suite, `--no-default-features`, and the real Node-API shared
+  objects (`vaeljs-napi` + `native-addons` `napi`/`napi_cli`).
+- **test-v8-repl-solo (`ubuntu-24.04`, local mbx)**:
+  `vaeljs-core --features repl --lib` plus no-default `repl` check, and
+  solo-feature `clippy` across 17 `vaeljs-core` features.
+- **test-v8-db-messaging (`ubuntu-24.04`, local mbx)**: `vael-db-all`
+  (`db`, `db_query_builder`, `db_migrate` + `vaeljs` CLI check) and
+  `vael-messaging` (`messaging`,
+  `core_suite -E 'test(/^(dts_drift|feature_flags)::/)'` + `vaeljs` CLI check;
+  covers `vael-redis`/`vael-nats`/`vael-amqp`).
+- **test-v8-embed (`ubuntu-24.04`, local mbx)**: standalone
+  `examples/embed-v8` `clippy` and `test` (with `debug=0` profiles).
 - **test-shared-crates (`ubuntu-24.04`)**: Tests and doctests all shared/engine-neutral
   crates in parallel with Lite and V8: `vaeljs-builtins` (all + no-default),
   `vaeljs-std` (all + no-default + `repl` + solo-feature `clippy` including `repl`), `vaeljs-builtins` (`repl`), `vaeljs-module-policy` (`repl`), `vaeljs-remote` (no-default),
@@ -182,21 +283,29 @@ Jobs:
   harnesses (`fuzz_jsonc`, `fuzz_semver_exports`, `fuzz_npmrc`, `fuzz_jsr_url`,
   `fuzz_sql_rewriter`, `fuzz_archives`, `fuzz_http_router_cookies`, `fuzz_templates`,
   `fuzz_crypto_envelopes`), replacing the former standalone `fuzz-smoke` job.
-- **test-lite (`ubuntu-24.04`)**: Runs `cargo nextest run` + doctests for
-  `vaeljs-lite-core` + `vaeljs-lite` (including the shared REPL pipe/Unix PTY corpus),
-  explicit `vaeljs-lite-core --features repl` tests/check, `vaeljs-lite --no-default-features`,
-  `vaeljs-lite-core --no-default-features`, `vaeljs-lite-core --no-default-features --features node-compat`,
-  `vaeljs-lite-core --features manifest` (`manifest`, `embedder_host`, `remote_npm`),
-  solo-feature `clippy` across 22 `vaeljs-lite-core` features (including `repl`), without-`vael-archive`
-  (`feature_flags` + `runtime`), `virtual-fs` (`virtual_fs`), and single-build
+- **test-lite-default (`ubuntu-24.04`, GitHub mbx cache)**: `cargo nextest run`
+  + doctests for `vaeljs-lite-core` + `vaeljs-lite` (including the shared
+  REPL pipe/Unix PTY corpus) and `virtual-fs` (`virtual_fs`).
+- **test-lite-otel-manifest (`ubuntu-24.04`, local mbx)**: `--features vael-otel`
+  and `vaeljs-lite-core --features manifest` (`manifest`, `embedder_host`, `remote_npm`).
+- **test-lite-variants (`ubuntu-24.04`, local mbx)**: minimal
+  `vaeljs-lite --no-default-features`, `vaeljs-lite-core --no-default-features`,
+  `--no-default-features --features node-compat`, explicit
+  `vaeljs-lite-core --features repl` tests/check, and without-`vael-archive`
+  (`feature_flags` + `runtime`).
+- **test-lite-cli-solo (`ubuntu-24.04`, local mbx)**: solo-feature
+  `clippy` across 22 `vaeljs-lite-core` features (including the sole
+  authoritative `repl` iteration) and the single-build
   `./target/debug/vjs-lite` execution of `tests/js/shared/*.test.{js,ts}` and
   `VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs`.
-- **test-lite-tokio-db (`ubuntu-24.04`)**: Tests `vaeljs-lite-core --features tokio-reactor`
+- **test-lite-tokio-db (`ubuntu-24.04`, GitHub mbx cache)**: Tests
+  `vaeljs-lite-core --features tokio-reactor`
   (`embedder_host`, `async_std_parity`), `vaeljs-lite-core --features tokio-reactor,vael-db`
   (`db`, `embedder_host`, `async_std_parity`, `node_compat_tier1`, `dts_drift`,
-  `feature_flags`, `runtime`, `timers_and_modules`, `ssh`), checks `vael-db-all`
-  for `vaeljs-lite-core` and `vaeljs-lite`, and runs `clippy` + `test` on standalone
-  `examples/embed-lite-tokio`.
+  `feature_flags`, `runtime`, `timers_and_modules`, `ssh`), and checks
+  `vael-db-all` for `vaeljs-lite-core` and `vaeljs-lite`.
+- **test-lite-embed-tokio (`ubuntu-24.04`, local mbx)**: `clippy` + `test`
+  on standalone `examples/embed-lite-tokio` (with `debug=0` profiles).
 - **test-playground-wasm (`ubuntu-24.04`)**: mbx with
   `working-directory: vaeljs-playground-wasm` (its standalone `[workspace]`
   with its own `Cargo.lock`, so the `target` payload caches that workspace's
@@ -233,17 +342,40 @@ Jobs:
   (kept exact so release binary size tracking is never perturbed; this only
   tightens cache-write security, it adds no mbx/mold), populates metadata via
   `cargo fetch --locked`, and runs `bash eng/size/check.sh`.
-- **test-cross-os-v8 (`macos-15` & `windows-latest`, `fail-fast: false`, `shell: bash`)**:
-  Uses mbx (`cache-key-suffix: cross-os-v8`, `MBX_LINKER: "system"` on both
-  legs — see linker note above), `librusty_v8` archive cache,
-  `eng/prune-stale-v8-cache.sh`, and `mbx nextest run --locked --retries 1 -p vaeljs-core -p vaeljs`,
-  loads the MSVC x64 developer environment on Windows via built-in `vswhere.exe` + `vcvars64.bat`
-  before compiling/executing `vaeljs-napi` and `native-addons` tests,
-  then builds `vjs` once and runs `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js`.
-- **test-cross-os-lite (`macos-15` & `windows-latest`, `fail-fast: false`, `shell: bash`)**:
-  Uses mbx (`cache-key-suffix: cross-os-lite`, `MBX_LINKER: "system"`) and `mbx nextest run --locked --retries 1`
-  across shared crates (`--all-features` and engine-neutral crates) plus `vaeljs-lite-core` + `vaeljs-lite`,
-  then builds `vjs-lite` once and runs `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js`.
+- **test-win-v8-default (`windows-latest`, local mbx, sole Windows
+  `gn_out` writer, `shell: bash`)**: MSVC initialisation first (see
+  above), then `mbx nextest run --locked --retries 1 -p vaeljs-core -p vaeljs`,
+  then builds `vjs` once and runs `tests/js/shared/*.test.{js,ts}` plus
+  `tests/node_compat/wpt_url.test.js`.
+- **test-win-v8-napi (`windows-latest`, local mbx, `shell: bash`)**: MSVC
+  initialisation first, then the real Node-API shared objects
+  (`vaeljs-napi` + `native-addons` `napi`/`napi_cli`).
+- **test-win-lite-shared (`windows-latest`, local mbx, `shell: bash`)**:
+  `mbx nextest run --locked --retries 1` across shared crates
+  (`--all-features` and engine-neutral crates).
+- **test-win-lite-core (`windows-latest`, local mbx, `shell: bash`)**:
+  `vaeljs-lite-core` + `vaeljs-lite` (+ `vaeljs-ffi`), the explicit
+  fail-closed native rejection (`vaeljs-lite/tests/napi_cli.rs`), then
+  builds `vjs-lite` once and runs `tests/js/shared/*.test.{js,ts}` plus
+  `tests/node_compat/wpt_url.test.js`.
+- **test-macos-v8 (`macos-15`, local mbx, sole macOS `gn_out` writer,
+  `shell: bash`)**: the former `test-cross-os-v8` macOS leg verbatim —
+  default nextest (`--retries 1`), real Node-API fixtures, CLI build +
+  shared JS/WPT suites. Kept as one of only two macOS jobs.
+- **test-macos-lite (`macos-15`, local mbx, `shell: bash`)**: the former
+  `test-cross-os-lite` macOS leg verbatim — shared crates, Lite + FFI,
+  explicit native rejection, CLI build + shared JS/WPT suites.
+
+Invariant checklist for `ci.yml` (Tier 1): no test/lint/doctest/
+feature/platform/security coverage removed (see inventory note
+above); Wasm tests and both wasm32 Clippys, SBOM/graph isolation
+assertions, and the offline size ledger unchanged; no `mbx` in
+`size-gate`, `engine-isolation`, Security, `release`, or `publish`;
+40-char SHA pins, `contents: read`, `persist-credentials: false`,
+verified `install-mbx` on `PATH` with empty `github-token: ""`
+preserved; `gn_out` single-writer per OS/arch/version on trusted
+`push` to `dev` only; Windows/macOS decoupled (a `macos-15`
+capacity stall never delays Windows).
 
 ### Documented failure modes (`ci.yml`)
 - **Toolchain drift**: `eng/size/toolchain` was updated without updating
@@ -260,7 +392,8 @@ Jobs:
   documented crates fail `RUSTDOCFLAGS="-D warnings" cargo doc`.
 - **Stale `v8` partial cache (`could not find native static library 'rusty_v8'`)**:
   A pruned cache can drop `gn_out` while keeping `v8` build/fingerprint state.
-  Non-release V8 jobs (`fmt-and-lint`, `test-v8`, `test-cross-os-v8`) restore
+  Non-release V8 jobs (`fmt-and-lint`, every `test-v8-*`,
+  both `test-win-v8-*`, `test-macos-v8`) restore
   `target/debug/build/gn_out` via `actions/cache/restore` after the mbx action and
   **before** running `bash eng/prune-stale-v8-cache.sh` (saves are `dev`-push-only,
   see the cache bullet above); on a `gn_out` miss,
@@ -285,21 +418,26 @@ Jobs:
   compiles without mbx (no eager incremental state, no in-job dedup) even
   though the `target/` payload still caches the result. Use `mbx <command>`
   for compile commands; `cargo fmt|tree|fetch` (metadata only) may stay plain.
-- **Stale/corrupt mbx cache**: Bump `cache-generation` in `ci.yml` (the
-  dispatch/scheduled workflows pin `cache-generation: v1`; see the shared
-  restore-prefix note under `ci-targeted.yml` below) to start from an empty
-  cache namespace. On dispatch workflows, re-run with `skip_cache: true` for a
+- **Stale/corrupt mbx cache**: Bump that lane's `cache-generation`
+  in `ci.yml` (each retained GitHub-cache lane has its own
+  `v2-<lane>-…` generation; the dispatch/scheduled workflows pin
+  `cache-generation: v1`; see the restore-prefix note under
+  `ci-targeted.yml` below) to start from an empty cache namespace
+  for that lane only. Local-backend lanes have no GitHub cache to bump. On dispatch workflows, re-run with `skip_cache: true` for a
   100% cold run: `backend: local`, `compiler-warm: false`,
   `empty-volume-fallback: "false"`, and the `gn_out` restore is gated off
   (`if: ${{ !inputs.skip_cache }}`), so nothing is restored or saved
   (`cache-generation: v1` is unchanged but unused under the local backend).
   Restored debuginfo can retain the saving checkout's paths; this is cosmetic in CI.
-- **Windows `native-addons` missing `cl.exe` / Windows SDK**: `test-cross-os-v8`
-  runs under `shell: bash`, which does not inherit `vcvars64.bat` (`PATH`, `INCLUDE`,
+- **Windows `native-addons` missing `cl.exe` / Windows SDK**: both Windows
+  V8 jobs (`test-win-v8-default`, `test-win-v8-napi`)
+  run under `shell: bash`, which does not inherit `vcvars64.bat` (`PATH`, `INCLUDE`,
   `LIB`, `LIBPATH`, `WindowsSdkDir`, `VCToolsInstallDir`). The `pwsh` step
-  `Load MSVC developer environment (Windows)` locates `vcvars64.bat` via
-  `vswhere.exe`, exports the captured environment diff into `GITHUB_PATH`/`GITHUB_ENV`,
-  and verifies `cl.exe` before `Execute real Node-API shared objects (native-addons)` runs.
+  `Load MSVC developer environment (Windows)` — which runs once,
+  immediately after mbx setup and before any compilation — locates
+  `vcvars64.bat` via `vswhere.exe`, exports the captured environment
+  diff into `GITHUB_PATH`/`GITHUB_ENV`, and verifies `cl.exe` and
+  `link.exe` before any `mbx` compile/test step runs.
 
 ## `release.yml`
 
@@ -632,7 +770,9 @@ and `gh workflow run` examples.
 - **`eng/generate-lite-sbom-ws.py`**: Prepares and verifies the isolated temporary
   workspace used by `release.yml` to generate `vjs-lite-<tag>.cdx.json` without
   workspace feature unification pulling `deno_error/tokio` or V8/DB crates; also
-  exposes `--self-test`, run on every CI push/PR in `engine-isolation` and `fmt-and-lint`.
+  exposes `--self-test`, run on every CI push/PR solely in
+  `engine-isolation` (the duplicate `fmt-and-lint` invocation was
+  removed in Tier 1).
 - **`eng/build-npm-types.py`**: Python 3 stdlib CLI (`dist-tag`, `stage`,
   `check-registry`, `--self-test`) that generates `@vaeljs/types` from
   `vaeljs-dts`, filters `vael-only.d.ts` entry points without `node:*`, validates
@@ -659,11 +799,25 @@ it rejects target, filter and feature selections. Shared JS uses V8 for `v8` and
 node-compat builds V8 without the V8 archive cache. Cache scoping is
 deliberate and shared: `cache-key-suffix: targeted-<suite>` makes each targeted
 job's primary key distinct (`<os>-<arch>-mbx-v1-target-<toolchain>-<dependency/sha>-targeted-<suite>`),
-while `cache-generation: v1` — the `ci.yml` default — intentionally shares the
+while `cache-generation: v1` intentionally shares the
 generated restore prefix (`<os>-<arch>-mbx-v1-target-<toolchain>-`) across
-`ci.yml`, `ci-targeted.yml`, `nightly-smoke.yml`, and `npm-compat.yml` on the
-same OS/arch/toolchain, so a cold targeted job warm-starts from the newest
-compatible entry a `dev` push saved. Dispatch runs never save
+`ci-targeted.yml`, `nightly-smoke.yml`, and `npm-compat.yml` on the
+same OS/arch/toolchain. None of those three workflows has a `push`
+trigger — `ci-targeted.yml` and `npm-compat.yml` are
+`workflow_dispatch`-only and `nightly-smoke.yml` is `schedule` +
+`workflow_dispatch` — and all three set `save-on-pull-request: false`
+and `save-on-workflow-dispatch: false` (mbx's save policy also never
+saves on `schedule`), so all three are restore-only for the GitHub
+cache and none of them saves a `v1` entry on a `dev` push or any other
+event. The shared `v1` prefix therefore only lets a run restore a
+compatible `v1` entry if one already exists in the GitHub cache (for
+example a pre-Tier-1 `ci.yml` entry that has not yet expired);
+otherwise it builds cold. The `ci.yml`
+GitHub-cache lanes now use lane-specific `v2-<lane>-…` generations
+(see the Tier 1 cache policy above), so their generated fallback
+prefixes no longer coincide with this `v1` prefix; a targeted job
+therefore no longer warm-starts from a `ci.yml` lane entry.
+Dispatch runs never save
 (`save-on-workflow-dispatch: false`), so they only ever read that shared prefix;
 the `gn_out` restore likewise uses the exact
 `rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}`
