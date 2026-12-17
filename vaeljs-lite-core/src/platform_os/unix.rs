@@ -12,9 +12,9 @@ use vaeljs_std::unix::user::{self, GroupEntry, LookupKey, PasswdEntry};
 use vaeljs_std::unix::{UnixError, UnixErrorCode};
 
 use super::{
-    MAX_SAFE_INTEGER_F64, MAX_STRING_ARG_BYTES, define_method, define_prop, freeze_obj,
-    new_null_obj, read_int_range, read_strict_bool, read_strict_str, run_async, set_opt_str,
-    set_opt_u64, strings_to_frozen_array,
+    MAX_SAFE_INTEGER_F64, define_method, define_prop, freeze_obj, new_null_obj, read_int_range,
+    read_strict_bool, read_strict_str, run_async, set_opt_str, set_opt_u64,
+    strings_to_frozen_array,
 };
 use crate::native::{catch_to_rejected_promise, freeze_native, parse_options, throw_coded_error};
 
@@ -40,6 +40,7 @@ pub(crate) const SIGNALS_EXPORTS: &[&str] = &[
     "isAvailable",
     "listSignals",
     "signalNumber",
+    "signalName",
     "kill",
     "raise",
 ];
@@ -81,9 +82,12 @@ fn read_lookup_key<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<OwnedLookupK
             ctx,
             val,
             "idOrName must be a number or string",
-            MAX_STRING_ARG_BYTES,
-            UnixErrorCode::LimitExceeded.as_str(),
+            64,
+            UnixErrorCode::InvalidInput.as_str(),
         )?;
+        if s.len() > 64 {
+            return Err(Exception::throw_type(ctx, "name exceeds 64 bytes"));
+        }
         Ok(OwnedLookupKey::Name(s))
     } else {
         Err(Exception::throw_type(
@@ -145,6 +149,25 @@ fn rlimit_to_js<'js>(ctx: &Ctx<'js>, rl: RLimit) -> Result<Value<'js>> {
     freeze_obj(ctx, obj)
 }
 
+fn parse_signal_target<'js>(
+    ctx: &Ctx<'js>,
+    val: &Value<'js>,
+) -> Result<std::result::Result<Signal, i32>> {
+    if val.is_number() {
+        let num = val
+            .as_number()
+            .ok_or_else(|| Exception::throw_type(ctx, "signal must be a string or number"))?;
+        if !num.is_finite() || num.fract() != 0.0 || !(0.0..=64.0).contains(&num) {
+            return Err(Exception::throw_range(
+                ctx,
+                "signal number must be an integer in 0..=64",
+            ));
+        }
+        return Ok(Err(num as i32));
+    }
+    Ok(Ok(parse_signal(ctx, val)?))
+}
+
 fn parse_signal<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<Signal> {
     let name = read_strict_str(
         ctx,
@@ -154,7 +177,7 @@ fn parse_signal<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<Signal> {
         UnixErrorCode::InvalidInput.as_str(),
     )?;
     Signal::from_name(&name)
-        .ok_or_else(|| throw_unix_err(ctx, &UnixError::InvalidInput("unrecognized POSIX signal")))
+        .ok_or_else(|| throw_unix_err(ctx, &UnixError::InvalidInput(signals::UNRECOGNIZED_SIGNAL)))
 }
 
 fn parse_resource<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<Resource> {
@@ -241,7 +264,7 @@ pub(crate) fn user_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 }
                 run_async(
                     ctx,
-                    UnixErrorCode::System.as_str(),
+                    UnixErrorCode::NoRuntime.as_str(),
                     user::groups,
                     u32_vec_to_js,
                 )
@@ -270,10 +293,22 @@ pub(crate) fn user_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     return Err(Exception::throw_type(ctx, "getPasswd takes 1 argument"));
                 }
                 let key = read_lookup_key(ctx, &args.0[0])?;
+                if !super::try_acquire_nss() {
+                    return Err(crate::native::throw_coded_error(
+                        ctx,
+                        None,
+                        "VAEL_UNIX_BUSY",
+                        "too many concurrent user lookups",
+                    ));
+                }
+                let permit = super::NssPermit;
                 run_async(
                     ctx,
-                    UnixErrorCode::System.as_str(),
-                    move || user::get_passwd(key.as_ref()),
+                    UnixErrorCode::NoRuntime.as_str(),
+                    move || {
+                        let _permit = permit;
+                        user::get_passwd(key.as_ref())
+                    },
                     passwd_to_js,
                 )
             })
@@ -305,10 +340,22 @@ pub(crate) fn user_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     return Err(Exception::throw_type(ctx, "getGroup takes 1 argument"));
                 }
                 let key = read_lookup_key(ctx, &args.0[0])?;
+                if !super::try_acquire_nss() {
+                    return Err(crate::native::throw_coded_error(
+                        ctx,
+                        None,
+                        "VAEL_UNIX_BUSY",
+                        "too many concurrent group lookups",
+                    ));
+                }
+                let permit = super::NssPermit;
                 run_async(
                     ctx,
-                    UnixErrorCode::System.as_str(),
-                    move || user::get_group(key.as_ref()),
+                    UnixErrorCode::NoRuntime.as_str(),
+                    move || {
+                        let _permit = permit;
+                        user::get_group(key.as_ref())
+                    },
                     group_to_js,
                 )
             })
@@ -398,11 +445,16 @@ pub(crate) fn signals_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     "listSignals takes no arguments",
                 ));
             }
-            let names: Vec<String> = Signal::all()
-                .iter()
-                .map(|s| s.as_str().to_owned())
-                .collect();
-            strings_to_frozen_array(&ctx, &names)
+            fn cached_names() -> &'static [String] {
+                static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+                NAMES.get_or_init(|| {
+                    Signal::all()
+                        .iter()
+                        .map(|s| s.as_str().to_owned())
+                        .collect()
+                })
+            }
+            strings_to_frozen_array(&ctx, cached_names())
         },
     )?;
     define_method(&obj, "listSignals", list_signals, 0)?;
@@ -420,9 +472,45 @@ pub(crate) fn signals_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
     define_method(&obj, "signalNumber", signal_number, 1)?;
 
+    let signal_name = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
+            if args.0.len() != 1 {
+                return Err(Exception::throw_type(&ctx, "signalName takes 1 argument"));
+            }
+            if !args.0[0].is_number() {
+                return Err(Exception::throw_type(&ctx, "signal must be a number"));
+            }
+            let num = args.0[0].as_number().unwrap_or(f64::NAN);
+            if !num.is_finite() || num.fract() != 0.0 {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "signal number must be an integer",
+                ));
+            }
+            let num = num as i32;
+            match Signal::from_number(num) {
+                Some(sig) => Ok(rquickjs::String::from_str(ctx, sig.as_str())?.into_value()),
+                None => Ok(Value::new_null(ctx)),
+            }
+        },
+    )?;
+    define_method(&obj, "signalName", signal_name, 1)?;
+
     let kill = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
+            if ctx
+                .userdata::<crate::vael::VaelState>()
+                .is_some_and(|state| state.is_worker)
+            {
+                return Err(throw_coded_error(
+                    &ctx,
+                    None,
+                    "VAEL_UNIX_PERMISSION_DENIED",
+                    "workers cannot signal other processes",
+                ));
+            }
             if args.0.len() < 2 || args.0.len() > 3 {
                 return Err(Exception::throw_type(&ctx, "kill takes 2 or 3 arguments"));
             }
@@ -434,7 +522,7 @@ pub(crate) fn signals_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 "pidOrPgid must be a number",
                 "pidOrPgid must be a 32-bit signed integer",
             )? as i32;
-            let sig = parse_signal(&ctx, &args.0[1])?;
+            let sig = parse_signal_target(&ctx, &args.0[1])?;
             let mut opts = KillOptions::default();
             parse_options(
                 &ctx,
@@ -449,6 +537,14 @@ pub(crate) fn signals_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                             opts.allow_broadcast =
                                 read_strict_bool(ctx, v, "allowBroadcast must be a boolean")?;
                         }
+                        "allowProcessGroup" => {
+                            opts.allow_process_group =
+                                read_strict_bool(ctx, v, "allowProcessGroup must be a boolean")?;
+                        }
+                        "allowSelfUncatchable" => {
+                            opts.allow_self_uncatchable =
+                                read_strict_bool(ctx, v, "allowSelfUncatchable must be a boolean")?;
+                        }
                         _ => {
                             return Err(Exception::throw_type(
                                 ctx,
@@ -459,7 +555,13 @@ pub(crate) fn signals_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     Ok(())
                 },
             )?;
-            signals::kill_with_options(pid, sig, opts).map_err(|e| throw_unix_err(&ctx, &e))?;
+            match sig {
+                Ok(named) => signals::kill_with_options(pid, named, opts)
+                    .map_err(|e| throw_unix_err(&ctx, &e))?,
+                Err(num) => {
+                    signals::kill_number(pid, num, opts).map_err(|e| throw_unix_err(&ctx, &e))?
+                }
+            };
             Ok(Value::new_undefined(ctx))
         },
     )?;
@@ -468,11 +570,24 @@ pub(crate) fn signals_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let raise = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
+            if ctx
+                .userdata::<crate::vael::VaelState>()
+                .is_some_and(|state| state.is_worker)
+            {
+                return Err(throw_coded_error(
+                    &ctx,
+                    None,
+                    "VAEL_UNIX_PERMISSION_DENIED",
+                    "workers cannot raise process signals",
+                ));
+            }
             if args.0.len() != 1 {
                 return Err(Exception::throw_type(&ctx, "raise takes 1 argument"));
             }
-            let sig = parse_signal(&ctx, &args.0[0])?;
-            signals::raise(sig).map_err(|e| throw_unix_err(&ctx, &e))?;
+            match parse_signal_target(&ctx, &args.0[0])? {
+                Ok(sig) => signals::raise(sig).map_err(|e| throw_unix_err(&ctx, &e))?,
+                Err(num) => signals::raise_number(num).map_err(|e| throw_unix_err(&ctx, &e))?,
+            }
             Ok(Value::new_undefined(ctx))
         },
     )?;
@@ -521,7 +636,18 @@ pub(crate) fn rlimit_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             let res = parse_resource(&ctx, &args.0[0])?;
             let soft = read_opt_limit(&ctx, &args.0[1])?;
             let hard = read_opt_limit(&ctx, &args.0[2])?;
-            rlimit::set(res, soft, hard).map_err(|e| throw_unix_err(&ctx, &e))?;
+            let is_worker = ctx
+                .userdata::<crate::vael::VaelState>()
+                .map(|state| state.is_worker)
+                .unwrap_or(false);
+            rlimit::set_for_role(
+                is_worker,
+                res,
+                soft,
+                hard,
+                rlimit::RLimitSetOptions::default(),
+            )
+            .map_err(|e| throw_unix_err(&ctx, &e))?;
             Ok(Value::new_undefined(ctx))
         },
     )?;

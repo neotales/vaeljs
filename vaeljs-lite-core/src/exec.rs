@@ -11,19 +11,15 @@
 //! `import ... from "vael:exec"`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-#[cfg(unix)]
-use std::io::Read as _;
 use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -163,6 +159,156 @@ impl<'js> JsClass<'js> for FileLockBrand {
     }
 }
 
+/// Per-runtime table owning every live budgeted output buffer.
+///
+/// Entries are removed immediately when QuickJS frees the `ArrayBuffer`.
+/// `Runtime::drop` clears any leftovers after `JSRuntime` is dropped so a
+/// QuickJS `transfer()` OOM path that loses the backing store still releases
+/// the bytes and `PROCESS_OUTPUT_BUDGET` hold deterministically.
+pub(super) type ExecBudgetMap = Arc<Mutex<HashMap<u64, BudgetedBuffer>>>;
+
+/// Bytes plus the output-budget charges that must live until QuickJS collects
+/// the `ArrayBuffer`. There is no JavaScript property to delete.
+///
+/// The backing store uses 64-bit words so its address is always 8-byte aligned
+/// for aligned `Float64Array`/`BigInt64Array` loads built over the same buffer.
+pub(super) struct BudgetedBuffer {
+    words: Box<[u64]>,
+    holds: Vec<Arc<vaeljs_std::exec::OutputBudgetHold>>,
+}
+
+impl Drop for BudgetedBuffer {
+    fn drop(&mut self) {
+        self.words.fill(0);
+        self.holds.clear();
+    }
+}
+
+/// Frees a [`BudgetedBuffer`] when QuickJS collects its `ArrayBuffer`.
+///
+/// `size == 0` is the free call. `opaque` is the runtime budget table and
+/// `ptr` is the backing-store pointer used as the map key. Dropping the entry
+/// releases both the aligned words and the budget holds.
+#[allow(unsafe_code)]
+unsafe extern "C" fn free_budgeted_buf(
+    _rt: *mut qjs::JSRuntime,
+    opaque: *mut std::ffi::c_void,
+    ptr: *mut std::ffi::c_void,
+    size: qjs::size_t,
+) -> *mut std::ffi::c_void {
+    if size == 0 && !opaque.is_null() {
+        let table = unsafe { &*opaque.cast::<Mutex<HashMap<u64, BudgetedBuffer>>>() };
+        let id = ptr as usize as u64;
+        let mut guard = table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(buffer) = guard.remove(&id) {
+            drop(buffer);
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// Builds a `Uint8Array` whose `ArrayBuffer` owns `bytes` and `holds`.
+///
+/// The hold is released when QuickJS collects the `ArrayBuffer`, including
+/// after `output.stdout.buffer` is extracted and `output` itself is dropped.
+/// The `Uint8Array` view is created through QuickJS's intrinsic typed-array
+/// constructor so a mutable global `Uint8Array` cannot intercept it.
+#[allow(unsafe_code)]
+fn uint8_array_retaining_budget<'js>(
+    ctx: &Ctx<'js>,
+    bytes: Vec<u8>,
+    holds: Vec<Arc<vaeljs_std::exec::OutputBudgetHold>>,
+) -> Result<Value<'js>> {
+    if bytes.is_empty() {
+        drop(holds);
+        return Ok(TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value());
+    }
+    let table = {
+        let state = ctx
+            .userdata::<crate::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        Arc::clone(&state.exec_buffers)
+    };
+    let length = bytes.len();
+    let mut words = vec![0u64; length.div_ceil(8)].into_boxed_slice();
+    // SAFETY: `words` holds at least `length` contiguous bytes and is 8-byte
+    // aligned; `bytes` is a distinct live allocation of that length.
+    let data = words.as_mut_ptr().cast::<u8>();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, length) };
+    let id = data as usize as u64;
+    let opaque = Arc::as_ptr(&table).cast_mut().cast::<std::ffi::c_void>();
+    {
+        let mut guard = table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(id, BudgetedBuffer { words, holds });
+    }
+    // SAFETY: `data` points into the `BudgetedBuffer` stored in `table`, which
+    // stays alive for the lifetime of the QuickJS runtime. The free callback
+    // removes the entry by `data` and releases the aligned words and holds.
+    // `max_len == 0` marks the buffer non-resizable so QuickJS will not realloc.
+    let raw = unsafe {
+        qjs::JS_NewArrayBuffer(
+            ctx.as_raw().as_ptr(),
+            data,
+            length as qjs::size_t,
+            0,
+            Some(free_budgeted_buf),
+            opaque,
+            false,
+        )
+    };
+    if unsafe { qjs::JS_IsException(raw) } {
+        // Constructor failure before ownership transfer does not call the free
+        // callback. Remove the entry here so the hold is not leaked.
+        {
+            let mut guard = table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(&id);
+        }
+        let exception = ctx.catch();
+        return Err(ctx.throw(exception));
+    }
+    // SAFETY: `raw` is a newly created ArrayBuffer owned by this context.
+    let buffer = unsafe { Value::from_raw(ctx.clone(), raw) };
+    let mut argv = [buffer.as_raw()];
+    // SAFETY: `argv` is rooted below; `JS_NewTypedArray` consumes no argument
+    // and uses the intrinsic constructor rather than a mutable global lookup.
+    let raw_ta = unsafe {
+        qjs::JS_NewTypedArray(
+            ctx.as_raw().as_ptr(),
+            1,
+            argv.as_mut_ptr(),
+            qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+        )
+    };
+    if unsafe { qjs::JS_IsException(raw_ta) } {
+        if ctx.has_exception() {
+            let exception = ctx.catch();
+            return Err(ctx.throw(exception));
+        }
+        return Err(rquickjs::Error::Unknown);
+    }
+    Ok(unsafe { Value::from_raw(ctx.clone(), raw_ta) })
+}
+
+fn host_clone_budgeted_bytes<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    let Some(data_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "bytes must be a Uint8Array"));
+    };
+    let bytes = with_uint8_array_bytes(&ctx, data_val, "bytes must be a Uint8Array", |slice| {
+        Ok(slice.to_vec())
+    })?;
+    let hold = match vaeljs_std::exec::OutputBudgetHold::charge(bytes.len()) {
+        Ok(hold) => hold,
+        Err(err) => return Err(Exception::throw_message(&ctx, &err.to_string())),
+    };
+    uint8_array_retaining_budget(&ctx, bytes, vec![Arc::new(hold)])
+}
+
 struct ChildInner {
     max_output_bytes: usize,
     timeout: Option<Duration>,
@@ -174,12 +320,190 @@ struct ChildInner {
     stderr: Arc<Mutex<Option<ChildStderr>>>,
     stdin_closed: AtomicBool,
     disposed: AtomicBool,
+    aborted: AtomicBool,
+    /// Active per-operation cancel tokens. Removed when the op's guard drops.
+    io_slots: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    next_io: AtomicU64,
+    /// Stdin write tokens. `closeStdin` cancels these and does not signal waiters.
+    stdin_tokens: Mutex<Vec<Arc<AtomicBool>>>,
+}
+
+fn escalate_dispose(child: &mut SpawnedChild, signal: Signal, grace: Duration) {
+    let mut guard = child.begin_termination();
+    let child = guard.child();
+    if signal != Signal::SigKill && !grace.is_zero() {
+        let _ = child.kill(signal);
+        // Polling `try_wait` would reap the leader before the final group SIGKILL.
+        std::thread::sleep(grace);
+    }
+    let _ = child.kill(Signal::SigKill);
+    let _ = child.wait();
+    child.end_termination();
+}
+
+fn cancel_registered(tokens: &Mutex<Vec<Arc<AtomicBool>>>) {
+    if let Ok(guard) = tokens.lock() {
+        for token in guard.iter() {
+            token.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct IoTokenGuard {
+    inner: Arc<ChildInner>,
+    id: u64,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for IoTokenGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.io_slots.lock()
+            && guard
+                .get(&self.id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.token))
+        {
+            guard.remove(&self.id);
+        }
+        if let Ok(mut guard) = self.inner.stdin_tokens.lock() {
+            guard.retain(|existing| !Arc::ptr_eq(existing, &self.token));
+        }
+    }
+}
+
+fn cancel_all_slots(inner: &ChildInner) {
+    if let Ok(guard) = inner.io_slots.lock() {
+        for token in guard.values() {
+            token.store(true, Ordering::Release);
+        }
+    }
+    cancel_registered(&inner.stdin_tokens);
+}
+
+/// Registers a per-operation token. The guard removes it on drop so a completed
+/// op never cancels a later sibling that reused the same slot.
+fn begin_io_token(
+    inner: &Arc<ChildInner>,
+    stdin: bool,
+    op_id: u64,
+) -> (Arc<AtomicBool>, IoTokenGuard) {
+    let token = if op_id == 0 {
+        Arc::new(AtomicBool::new(inner.disposed.load(Ordering::Acquire)))
+    } else if let Ok(guard) = inner.io_slots.lock()
+        && let Some(existing) = guard.get(&op_id)
+    {
+        Arc::clone(existing)
+    } else {
+        Arc::new(AtomicBool::new(inner.disposed.load(Ordering::Acquire)))
+    };
+    let id = if op_id == 0 {
+        inner.next_io.fetch_add(1, Ordering::Relaxed)
+    } else {
+        op_id
+    };
+    if let Ok(mut guard) = inner.io_slots.lock() {
+        guard.insert(id, Arc::clone(&token));
+    }
+    if stdin && let Ok(mut guard) = inner.stdin_tokens.lock() {
+        guard.push(Arc::clone(&token));
+    }
+    let kept = Arc::clone(&token);
+    (
+        token,
+        IoTokenGuard {
+            inner: Arc::clone(inner),
+            id,
+            token: kept,
+        },
+    )
+}
+
+fn register_cancel_slot(inner: &ChildInner) -> u64 {
+    let id = inner.next_io.fetch_add(1, Ordering::Relaxed);
+    let token = Arc::new(AtomicBool::new(inner.disposed.load(Ordering::Acquire)));
+    if let Ok(mut guard) = inner.io_slots.lock() {
+        guard.insert(id, token);
+    }
+    id
+}
+
+fn cancel_slot(inner: &ChildInner, id: u64) {
+    if let Ok(guard) = inner.io_slots.lock()
+        && let Some(token) = guard.get(&id)
+    {
+        token.store(true, Ordering::Release);
+    }
+}
+
+/// Drops a pre-registered cancel slot that the operation never adopted.
+fn release_cancel_slot(inner: &ChildInner, id: u64) {
+    if id == 0 {
+        return;
+    }
+    if let Ok(mut guard) = inner.io_slots.lock() {
+        guard.remove(&id);
+    }
+}
+
+fn timeout_from_ms(timeout_ms: u32) -> Option<Instant> {
+    if timeout_ms == 0 {
+        return None;
+    }
+    Instant::now().checked_add(Duration::from_millis(u64::from(timeout_ms)))
+}
+
+fn spawn_deadline_of(inner: &ChildInner) -> Option<Instant> {
+    let guard = inner
+        .child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.as_ref().and_then(|child| {
+        child
+            .configured_timeout()
+            .and_then(|dur| child.spawned_at().checked_add(dur))
+    })
+}
+
+fn combined_deadline(inner: &ChildInner, op_deadline: Option<Instant>) -> Option<Instant> {
+    match (spawn_deadline_of(inner), op_deadline) {
+        (Some(spawn), Some(op)) => Some(spawn.min(op)),
+        (Some(spawn), None) => Some(spawn),
+        (None, op) => op,
+    }
+}
+
+/// Acquires `mutex` without waiting out an earlier in-flight read or write.
+fn lock_stream_cancellable<'a, T>(
+    mutex: &'a Mutex<T>,
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+) -> std::result::Result<std::sync::MutexGuard<'a, T>, ExecError> {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ExecError::Aborted);
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(ExecError::Timeout {
+                elapsed: Duration::from_millis(10),
+            });
+        }
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 }
 
 impl ChildInner {
     fn dispose_blocking(&self) {
         self.disposed.store(true, Ordering::Release);
         self.stdin_closed.store(true, Ordering::Release);
+        self.aborted.store(true, Ordering::Release);
+        cancel_all_slots(self);
         if let Ok(mut g) = self.stdin.try_lock() {
             drop(g.take());
         }
@@ -194,8 +518,7 @@ impl ChildInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(mut child) = guard.take() {
-            let _ = child.kill(Signal::SigKill);
-            let _ = child.wait();
+            escalate_dispose(&mut child, self.kill_signal, self.kill_grace);
         }
     }
 }
@@ -376,6 +699,34 @@ pub(super) fn object<'js>(
     define_own_method(
         ctx,
         &host,
+        "childCancel",
+        Function::new(ctx.clone(), host_child_cancel)?,
+        1,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
+        "childBeginCancel",
+        Function::new(ctx.clone(), host_child_begin_cancel)?,
+        1,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
+        "childCancelOp",
+        Function::new(ctx.clone(), host_child_cancel_op)?,
+        2,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
+        "childEndCancel",
+        Function::new(ctx.clone(), host_child_end_cancel)?,
+        2,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
         "childReadStdout",
         Function::new(ctx.clone(), host_child_read_stdout)?,
         2,
@@ -420,6 +771,13 @@ pub(super) fn object<'js>(
         &host,
         "childDispose",
         Function::new(ctx.clone(), host_child_dispose)?,
+        1,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
+        "cloneBudgetedBytes",
+        Function::new(ctx.clone(), host_clone_budgeted_bytes)?,
         1,
     )?;
     define_own_method(
@@ -527,12 +885,10 @@ pub(super) fn object<'js>(
         Function::new(ctx.clone(), host_platform)?,
         0,
     )?;
-    define_own_prop(
-        ctx,
-        &host,
-        "boot",
-        super::vael::captured_boot_intrinsics(ctx)?,
-    )?;
+    let boot = super::vael::captured_boot_intrinsics(ctx)?;
+    let math_floor: Value<'_> = boot.get("mathFloor")?;
+    define_own_prop(ctx, &host, "mathFloor", math_floor)?;
+    define_own_prop(ctx, &host, "boot", boot)?;
     freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
@@ -715,10 +1071,12 @@ fn parse_string_array_inner<'js>(
     Ok(Ok(out))
 }
 
+type EnvPairs = Vec<(String, Option<String>)>;
+
 fn parse_env_object_inner<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
-) -> Result<std::result::Result<Vec<(String, String)>, ExecError>> {
+) -> Result<std::result::Result<EnvPairs, ExecError>> {
     if value.is_undefined() {
         return Ok(Ok(Vec::new()));
     }
@@ -729,7 +1087,11 @@ fn parse_env_object_inner<'js>(
         Some(value),
         "env must be a plain object",
         |ctx, key, val| {
-            if err_out.is_some() || val.is_undefined() {
+            if err_out.is_some() {
+                return Ok(());
+            }
+            if val.is_undefined() {
+                pairs.push((key.to_owned(), None));
                 return Ok(());
             }
             if key.is_empty() || key.contains('=') || key.contains('\0') {
@@ -750,7 +1112,7 @@ fn parse_env_object_inner<'js>(
                             reason: "environment variable value must not contain a NUL byte",
                         });
                     } else {
-                        pairs.push((key.to_owned(), v));
+                        pairs.push((key.to_owned(), Some(v)));
                     }
                 }
                 Err(e) => err_out = Some(e),
@@ -852,7 +1214,10 @@ fn host_parse_env_object<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<O
     Ok(out)
 }
 
-fn pairs_to_js_array<'js>(ctx: &Ctx<'js>, pairs: Vec<(String, String)>) -> Result<Array<'js>> {
+fn pairs_to_js_array<'js>(
+    ctx: &Ctx<'js>,
+    pairs: Vec<(String, Option<String>)>,
+) -> Result<Array<'js>> {
     let arr = Array::new(ctx.clone())?;
     for (idx, (k, v)) in pairs.into_iter().enumerate() {
         let pair = Array::new(ctx.clone())?;
@@ -860,9 +1225,13 @@ fn pairs_to_js_array<'js>(ctx: &Ctx<'js>, pairs: Vec<(String, String)>) -> Resul
             0u32,
             Property::from(k).writable().enumerable().configurable(),
         )?;
+        let value = match v {
+            Some(v) => Value::from_string(JsString::from_str(ctx.clone(), &v)?),
+            None => Value::new_null(ctx.clone()),
+        };
         pair.as_object().prop(
             1u32,
-            Property::from(v).writable().enumerable().configurable(),
+            Property::from(value).writable().enumerable().configurable(),
         )?;
         arr.as_object().prop(
             idx as u32,
@@ -918,6 +1287,7 @@ fn host_parse_command_options<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Res
                 "killGraceMs" => fields.kill_grace_ms = Some(val.clone()),
                 "killGrace" => fields.kill_grace = Some(val.clone()),
                 "log" => fields.log = Some(val.clone()),
+                "signal" => {}
                 _ => unknown = true,
             }
             Ok(())
@@ -1042,7 +1412,7 @@ fn host_parse_command_options<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Res
             let s = match read_strict_string(
                 &ctx,
                 val,
-                "options.stdin must be a string or Uint8Array",
+                "options.stdin must be a mode, Uint8Array, or { data }",
                 "stdin string contains an unpaired UTF-16 surrogate",
             )? {
                 Ok(s) => s,
@@ -1054,6 +1424,58 @@ fn host_parse_command_options<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Res
                     Property::from(s).writable().enumerable().configurable(),
                 )?;
             } else {
+                return error_object(
+                    &ctx,
+                    &ExecError::InvalidArgument {
+                        reason: "stdin must be 'inherit', 'piped', 'null', a Uint8Array, or { data }",
+                    },
+                );
+            }
+        } else if TypedArray::<u8>::from_value(val.clone()).is_ok() {
+            let bytes = with_uint8_array_bytes(
+                &ctx,
+                val,
+                "options.stdin must be a string or Uint8Array",
+                |slice| Ok(slice.to_vec()),
+            )?;
+            let ta = TypedArray::<u8>::new(ctx.clone(), bytes)?;
+            stdin_obj.prop(
+                "kind",
+                Property::from("bytes")
+                    .writable()
+                    .enumerable()
+                    .configurable(),
+            )?;
+            stdin_obj.prop(
+                "data",
+                Property::from(ta).writable().enumerable().configurable(),
+            )?;
+        } else if val.is_object() && !val.is_array() {
+            let obj = val.as_object().ok_or(rquickjs::Error::Unknown)?;
+            let Some(data) = own_data_property(
+                &ctx,
+                obj.as_raw(),
+                c"data",
+                "stdin data must be an own data property",
+            )?
+            .filter(|v| !v.is_undefined()) else {
+                return error_object(
+                    &ctx,
+                    &ExecError::InvalidArgument {
+                        reason: "stdin data must be an own data property",
+                    },
+                );
+            };
+            if data.is_string() {
+                let s = match read_strict_string(
+                    &ctx,
+                    &data,
+                    "stdin data must be a string or Uint8Array",
+                    "stdin string contains an unpaired UTF-16 surrogate",
+                )? {
+                    Ok(s) => s,
+                    Err(e) => return error_object(&ctx, &e),
+                };
                 stdin_obj.prop(
                     "kind",
                     Property::from("text")
@@ -1064,6 +1486,25 @@ fn host_parse_command_options<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Res
                 stdin_obj.prop(
                     "data",
                     Property::from(s).writable().enumerable().configurable(),
+                )?;
+            } else {
+                let bytes = with_uint8_array_bytes(
+                    &ctx,
+                    &data,
+                    "stdin data must be a string or Uint8Array",
+                    |slice| Ok(slice.to_vec()),
+                )?;
+                let ta = TypedArray::<u8>::new(ctx.clone(), bytes)?;
+                stdin_obj.prop(
+                    "kind",
+                    Property::from("bytes")
+                        .writable()
+                        .enumerable()
+                        .configurable(),
+                )?;
+                stdin_obj.prop(
+                    "data",
+                    Property::from(ta).writable().enumerable().configurable(),
                 )?;
             }
         } else {
@@ -1736,8 +2177,9 @@ fn build_spec_from_js<'js>(
 }
 
 fn command_output_to_js<'js>(ctx: &Ctx<'js>, output: CommandOutput) -> Result<Object<'js>> {
-    let stdout_ta = TypedArray::<u8>::new(ctx.clone(), output.stdout)?;
-    let stderr_ta = TypedArray::<u8>::new(ctx.clone(), output.stderr)?;
+    let holds = output.budget;
+    let stdout_ta = uint8_array_retaining_budget(ctx, output.stdout, holds.clone())?;
+    let stderr_ta = uint8_array_retaining_budget(ctx, output.stderr, holds)?;
     let out = ok_object(ctx)?;
     out.prop(
         "stdoutBytes",
@@ -2092,6 +2534,10 @@ fn host_spawn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
         stderr: Arc::new(Mutex::new(stderr)),
         stdin_closed: AtomicBool::new(false),
         disposed: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
+        io_slots: Mutex::new(HashMap::new()),
+        next_io: AtomicU64::new(1),
+        stdin_tokens: Mutex::new(Vec::new()),
     });
 
     let (id, weak_table) = {
@@ -2144,6 +2590,10 @@ fn host_child_write_stdin<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
         let Some(data_val) = args.0.get(1) else {
             return Err(Exception::throw_type(ctx, "writeStdin requires data"));
         };
+        let timeout_ms = match parse_optional_timeout_ms(ctx, args.0.get(2))? {
+            Ok(n) => n,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
         let bytes = if data_val.is_string() {
             match read_strict_string(
                 ctx,
@@ -2178,14 +2628,15 @@ fn host_child_write_stdin<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
                 .into_value(),
             );
         }
+        let op_id = parse_op_id(args.0.get(3));
+        let (cancel, guard_token) = begin_io_token(&inner, true, op_id);
+        let deadline = combined_deadline(&inner, timeout_from_ms(timeout_ms));
         dispatch_exec_worker(
             ctx,
             None,
             move || {
-                let mut guard = inner
-                    .stdin
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _hold = guard_token;
+                let mut guard = lock_stream_cancellable(&inner.stdin, &cancel, deadline)?;
                 if inner.stdin_closed.load(Ordering::Acquire)
                     || inner.disposed.load(Ordering::Acquire)
                 {
@@ -2199,15 +2650,16 @@ fn host_child_write_stdin<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
                         reason: "child stdin is not piped or already closed",
                     });
                 };
-                let res = pipe
-                    .write_all(&bytes)
-                    .and_then(|()| pipe.flush())
-                    .map_err(|err| ExecError::Io {
-                        context: "write child stdin",
+                let res = vaeljs_std::exec::interruptible_io(&cancel, deadline, || {
+                    vaeljs_std::exec::write_cancellable(pipe, &bytes, &cancel, deadline)?;
+                    pipe.flush().map_err(|err| ExecError::Io {
+                        context: "flush child stdin",
                         source: err,
-                    });
+                    })
+                });
                 if inner.stdin_closed.load(Ordering::Acquire)
                     || inner.disposed.load(Ordering::Acquire)
+                    || cancel.load(Ordering::Acquire)
                 {
                     *guard = None;
                 }
@@ -2227,9 +2679,61 @@ fn host_child_close_stdin<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
     };
     if let Ok((_, inner)) = get_child_inner(&ctx, handle_val)? {
         inner.stdin_closed.store(true, Ordering::Release);
+        cancel_registered(&inner.stdin_tokens);
         if let Ok(mut guard) = inner.stdin.try_lock() {
             drop(guard.take());
         }
+    }
+    ok_object(&ctx)
+}
+
+fn host_child_cancel<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(handle_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "invalid ChildProcess handle"));
+    };
+    if let Ok((_, inner)) = get_child_inner(&ctx, handle_val)? {
+        cancel_all_slots(&inner);
+    }
+    ok_object(&ctx)
+}
+
+fn host_child_begin_cancel<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(handle_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "invalid ChildProcess handle"));
+    };
+    let (_, inner) = match get_child_inner(&ctx, handle_val)? {
+        Ok(pair) => pair,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let id = register_cancel_slot(&inner);
+    let out = ok_object(&ctx)?;
+    #[allow(clippy::cast_precision_loss)]
+    out.prop(
+        "id",
+        Property::from(id as f64)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    Ok(out)
+}
+
+fn host_child_cancel_op<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(handle_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "invalid ChildProcess handle"));
+    };
+    if let Ok((_, inner)) = get_child_inner(&ctx, handle_val)? {
+        cancel_slot(&inner, parse_op_id(args.0.get(1)));
+    }
+    ok_object(&ctx)
+}
+
+fn host_child_end_cancel<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(handle_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "invalid ChildProcess handle"));
+    };
+    if let Ok((_, inner)) = get_child_inner(&ctx, handle_val)? {
+        release_cancel_slot(&inner, parse_op_id(args.0.get(1)));
     }
     ok_object(&ctx)
 }
@@ -2256,29 +2760,107 @@ fn parse_read_max_bytes(
     Ok(Ok(num as usize))
 }
 
-fn read_pipe_chunk(
-    pipe: &mut impl io::Read,
+fn parse_op_id(val: Option<&Value<'_>>) -> u64 {
+    let Some(val) = val else {
+        return 0;
+    };
+    if !val.is_number() {
+        return 0;
+    }
+    let Some(num) = val.as_number() else {
+        return 0;
+    };
+    if !num.is_finite() || num < 1.0 || num.fract() != 0.0 || num > 9_007_199_254_740_991.0 {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        num as u64
+    }
+}
+
+fn parse_optional_timeout_ms(
+    ctx: &Ctx<'_>,
+    val: Option<&Value<'_>>,
+) -> Result<std::result::Result<u32, ExecError>> {
+    let Some(val) = val else {
+        return Ok(Ok(0));
+    };
+    if val.is_undefined() || val.is_null() {
+        return Ok(Ok(0));
+    }
+    let Some(num) = val.as_number().filter(|_| val.is_number()) else {
+        return Err(Exception::throw_type(ctx, "timeoutMs must be a number"));
+    };
+    if !num.is_finite() || num < 0.0 {
+        return Ok(Err(ExecError::InvalidArgument {
+            reason: "timeoutMs must be a non-negative finite number",
+        }));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(Ok(num.min(f64::from(u32::MAX)) as u32))
+}
+
+fn read_pipe_chunk_cancellable(
+    pipe: &mut impl CancellablePipe,
     max_bytes: usize,
+    cancel: &Arc<AtomicBool>,
+    deadline: Option<Instant>,
     context: &'static str,
 ) -> std::result::Result<Vec<u8>, ExecError> {
     if max_bytes == 0 {
         return Ok(Vec::new());
     }
     let mut buf = vec![0u8; max_bytes.min(DEFAULT_READ_CHUNK_BYTES)];
-    loop {
-        match pipe.read(&mut buf) {
-            Ok(n) => {
-                buf.truncate(n);
-                return Ok(buf);
+    let n = pipe
+        .read_cancel(buf.as_mut_slice(), cancel, deadline)
+        .map_err(|err| match err {
+            ExecError::Aborted | ExecError::Timeout { .. } | ExecError::InvalidArgument { .. } => {
+                err
             }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(ExecError::Io {
-                    context,
-                    source: err,
-                });
-            }
-        }
+            other => ExecError::Io {
+                context,
+                source: io::Error::other(other.to_string()),
+            },
+        })?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+trait CancellablePipe: io::Read {
+    fn read_cancel(
+        &mut self,
+        buf: &mut [u8],
+        cancel: &Arc<AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<usize, ExecError>;
+}
+
+#[cfg(unix)]
+impl<T: io::Read + std::os::fd::AsRawFd> CancellablePipe for T {
+    fn read_cancel(
+        &mut self,
+        buf: &mut [u8],
+        cancel: &Arc<AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<usize, ExecError> {
+        vaeljs_std::exec::interruptible_io(cancel, deadline, || {
+            vaeljs_std::exec::read_cancellable(self, buf, cancel, deadline)
+        })
+    }
+}
+
+#[cfg(not(unix))]
+impl<T: io::Read> CancellablePipe for T {
+    fn read_cancel(
+        &mut self,
+        buf: &mut [u8],
+        cancel: &Arc<AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<usize, ExecError> {
+        vaeljs_std::exec::interruptible_io(cancel, deadline, || {
+            vaeljs_std::exec::read_cancellable(self, buf, cancel, deadline)
+        })
     }
 }
 
@@ -2290,7 +2872,7 @@ fn read_child_pipe_async<'js, P>(
     context: &'static str,
 ) -> Result<Value<'js>>
 where
-    P: io::Read + Send + 'static,
+    P: CancellablePipe + Send + 'static,
 {
     let Some(handle_val) = args.0.first() else {
         return Err(Exception::throw_type(ctx, "invalid ChildProcess handle"));
@@ -2299,18 +2881,24 @@ where
         Ok(n) => n,
         Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
     };
+    let timeout_ms = match parse_optional_timeout_ms(ctx, args.0.get(2))? {
+        Ok(n) => n,
+        Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+    };
     let (_, inner) = match get_child_inner(ctx, handle_val)? {
         Ok(pair) => pair,
         Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
     };
     let pipe_arc = Arc::clone(select(&inner));
+    let op_id = parse_op_id(args.0.get(3));
+    let (cancel, guard) = begin_io_token(&inner, false, op_id);
+    let deadline = combined_deadline(&inner, timeout_from_ms(timeout_ms));
     dispatch_exec_worker(
         ctx,
         None,
         move || {
-            let mut guard = pipe_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = guard;
+            let mut guard = lock_stream_cancellable(&pipe_arc, &cancel, deadline)?;
             if inner.disposed.load(Ordering::Acquire) {
                 *guard = None;
                 return Err(disposed_child_error());
@@ -2320,8 +2908,8 @@ where
                     reason: missing_reason,
                 });
             };
-            let res = read_pipe_chunk(pipe, max_bytes, context);
-            if inner.disposed.load(Ordering::Acquire) {
+            let res = read_pipe_chunk_cancellable(pipe, max_bytes, &cancel, deadline, context);
+            if inner.disposed.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
                 *guard = None;
             }
             res
@@ -2391,6 +2979,7 @@ fn host_child_kill<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
         Ok(pair) => pair,
         Err(e) => return error_object(&ctx, &e),
     };
+    cancel_all_slots(&inner);
     let mut guard = inner
         .child
         .lock()
@@ -2419,7 +3008,19 @@ fn host_child_try_wait<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
     let Some(ref mut child) = *guard else {
         return error_object(&ctx, &disposed_child_error());
     };
+    if child.is_terminating() {
+        let out = ok_object(&ctx)?;
+        out.prop(
+            "status",
+            Property::from(Value::new_null(ctx.clone()))
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+        return Ok(out);
+    }
     match child.try_wait() {
+        // `try_wait` refuses to reap while the termination latch is set.
         Ok(Some(status)) => {
             let status_obj = command_status_to_js(&ctx, status)?;
             let out = ok_object(&ctx)?;
@@ -2447,20 +3048,81 @@ fn host_child_try_wait<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
     }
 }
 
+/// Clears the child's termination latch whenever the wait loop exits.
+struct TerminationLatchGuard<'a> {
+    child: &'a Mutex<Option<SpawnedChild>>,
+}
+
+impl Drop for TerminationLatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(child) = guard.as_mut() {
+            child.end_termination();
+        }
+    }
+}
+
 fn wait_with_optional_timeout(
     inner: &ChildInner,
     timeout_override: Option<Duration>,
     output_exceeded: Option<(&Arc<AtomicBool>, &Arc<AtomicBool>)>,
+    budget_exceeded: Option<&AtomicBool>,
+    cancel: Option<&AtomicBool>,
 ) -> std::result::Result<(CommandStatus, bool), ExecError> {
-    let deadline = timeout_override
-        .or(inner.timeout)
-        .and_then(|d| Instant::now().checked_add(d));
+    // The grace-period latch spans lock releases; clear it on every exit path.
+    let _termination_guard = TerminationLatchGuard {
+        child: &inner.child,
+    };
+    let spawned_at = {
+        let guard = inner
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map(vaeljs_std::exec::SpawnedChild::spawned_at)
+    };
+    let spawn_deadline =
+        spawned_at.and_then(|start| inner.timeout.and_then(|d| start.checked_add(d)));
+    let op_deadline = timeout_override.and_then(|d| Instant::now().checked_add(d));
+    let deadline = match (spawn_deadline, op_deadline) {
+        (Some(spawn), Some(op)) => Some(spawn.min(op)),
+        (Some(spawn), None) => Some(spawn),
+        (None, op) => op,
+    };
     let mut sleep_dur = Duration::from_millis(1);
     let mut timed_out = false;
     let mut escalated = false;
     let mut escalate_at: Option<Instant> = None;
 
     loop {
+        if budget_exceeded.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            let mut guard = inner
+                .child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref mut child) = *guard {
+                let _ = child.kill(Signal::SigKill);
+                let _ = child.wait();
+                child.end_termination();
+            }
+            return Err(ExecError::OutputBudgetExceeded);
+        }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || inner.aborted.load(Ordering::Acquire)
+        {
+            let mut guard = inner
+                .child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref mut child) = *guard {
+                escalate_dispose(child, inner.kill_signal, inner.kill_grace);
+            }
+            return Err(ExecError::Aborted);
+        }
         if inner.disposed.load(Ordering::Acquire) {
             return Err(disposed_child_error());
         }
@@ -2472,9 +3134,56 @@ fn wait_with_optional_timeout(
             let Some(ref mut child) = *guard else {
                 return Err(disposed_child_error());
             };
-            if child.try_wait()?.is_some() {
-                let mut status = child.wait()?;
-                if timed_out {
+            let now = Instant::now();
+            if !timed_out && deadline.is_some_and(|dl| now >= dl) {
+                timed_out = true;
+                if let Some(mut status) = child.cached_status() {
+                    child.mark_timed_out();
+                    status.timed_out = true;
+                    status.success = false;
+                    return Ok((status, true));
+                }
+                let _ = child.kill(inner.kill_signal);
+                if inner.kill_signal == Signal::SigKill || inner.kill_grace.is_zero() {
+                    if inner.kill_signal != Signal::SigKill {
+                        let _ = child.kill(Signal::SigKill);
+                    }
+                    escalated = true;
+                } else {
+                    child.latch_termination();
+                    escalate_at = now.checked_add(inner.kill_grace);
+                }
+            }
+            // During grace, do not reap. An exited leader still owns the group,
+            // so the final SIGKILL must be sent to `-pgid` before `wait`.
+            // `terminating` stays set across lock releases so a concurrent
+            // `tryWait` cannot reap the leader first.
+            if timed_out && !escalated {
+                if child.leader_exited_unreaped() {
+                    let _ = child.kill(Signal::SigKill);
+                    let status = child.wait();
+                    child.end_termination();
+                    let mut status = status?;
+                    child.mark_timed_out();
+                    status.timed_out = true;
+                    status.success = false;
+                    return Ok((status, true));
+                }
+                if let Some(ea) = escalate_at
+                    && now >= ea
+                {
+                    let _ = child.kill(Signal::SigKill);
+                    child.end_termination();
+                    escalated = true;
+                }
+            } else if child.poll_reap()?.is_some() {
+                let status = child.wait();
+                child.end_termination();
+                let mut status = status?;
+                if status.timed_out || timed_out || deadline.is_some_and(|dl| Instant::now() >= dl)
+                {
+                    timed_out = true;
+                    child.mark_timed_out();
                     status.timed_out = true;
                     status.success = false;
                 }
@@ -2484,36 +3193,15 @@ fn wait_with_optional_timeout(
                 && (out_ex.load(Ordering::Acquire) || err_ex.load(Ordering::Acquire))
             {
                 let _ = child.kill(Signal::SigKill);
-                let mut status = child.wait()?;
+                let status = child.wait();
+                child.end_termination();
+                let mut status = status?;
                 if timed_out {
+                    child.mark_timed_out();
                     status.timed_out = true;
                     status.success = false;
                 }
                 return Ok((status, timed_out));
-            }
-            let now = Instant::now();
-            if !timed_out
-                && let Some(dl) = deadline
-                && now >= dl
-            {
-                timed_out = true;
-                let _ = child.kill(inner.kill_signal);
-                if inner.kill_signal == Signal::SigKill || inner.kill_grace.is_zero() {
-                    if inner.kill_signal != Signal::SigKill {
-                        let _ = child.kill(Signal::SigKill);
-                    }
-                    escalated = true;
-                } else {
-                    escalate_at = now.checked_add(inner.kill_grace);
-                }
-            }
-            if timed_out
-                && !escalated
-                && let Some(ea) = escalate_at
-                && now >= ea
-            {
-                let _ = child.kill(Signal::SigKill);
-                escalated = true;
             }
         }
         std::thread::sleep(sleep_dur);
@@ -2526,16 +3214,34 @@ struct PipeDrainState {
     buf: Vec<u8>,
     done: bool,
     err: Option<io::Error>,
+    budget: Option<vaeljs_std::exec::OutputBudgetHold>,
+}
+
+fn park_drain_budget(
+    state: &mut PipeDrainState,
+    hold: &mut Option<vaeljs_std::exec::OutputBudgetHold>,
+) {
+    if state.budget.is_none() {
+        state.budget = hold.take();
+    }
 }
 
 struct PipeDrainHandle {
     signal: Arc<(Mutex<PipeDrainState>, Condvar)>,
     cancel: Arc<AtomicBool>,
+    thread_id: Arc<AtomicU32>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PipeDrainHandle {
-    fn collect(&self, deadline: Option<Instant>) -> (Vec<u8>, Option<io::Error>) {
+    fn collect(
+        &self,
+        deadline: Option<Instant>,
+    ) -> (
+        Vec<u8>,
+        Option<io::Error>,
+        Option<vaeljs_std::exec::OutputBudgetHold>,
+    ) {
         let (lock, cvar) = &*self.signal;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = match deadline {
@@ -2553,22 +3259,28 @@ impl PipeDrainHandle {
                 }
             }
         };
-        (std::mem::take(&mut state.buf), state.err.take())
+        (
+            std::mem::take(&mut state.buf),
+            state.err.take(),
+            state.budget.take(),
+        )
     }
 
     fn finish(self, force_stop: bool) {
-        if force_stop {
-            self.cancel.store(true, Ordering::Release);
-        }
         if let Some(join) = self.join {
-            #[cfg(unix)]
-            {
-                let _ = join.join();
+            if force_stop {
+                self.cancel.store(true, Ordering::Release);
+                let thread_id = self.thread_id.load(Ordering::Acquire);
+                loop {
+                    vaeljs_std::exec::cancel_thread_io(thread_id);
+                    if join.is_finished() {
+                        let _ = join.join();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
-            #[cfg(not(unix))]
-            if !force_stop {
-                let _ = join.join();
-            }
+            let _ = join.join();
         }
     }
 }
@@ -2578,27 +3290,36 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
     pipe: P,
     max_bytes: usize,
     exceeded: Arc<AtomicBool>,
+    budget_exceeded: Arc<AtomicBool>,
+    sibling_cancel: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
 ) -> PipeDrainHandle {
-    let mut stream = UnixStream::from(pipe.into());
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+    let mut stream = std::fs::File::from(pipe.into());
     let signal = Arc::new((Mutex::new(PipeDrainState::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
     let worker_cancel = Arc::clone(&cancel);
     let join = std::thread::spawn(move || {
         let mut scratch = [0u8; 64 * 1024];
+        let mut hold = vaeljs_std::exec::OutputBudgetHold::charge(0).ok();
         loop {
-            if worker_cancel.load(Ordering::Acquire) {
+            if worker_cancel.load(Ordering::Acquire) || sibling_cancel.load(Ordering::Acquire) {
                 let (lock, cvar) = &*worker_signal;
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                park_drain_budget(&mut state, &mut hold);
                 state.done = true;
                 cvar.notify_all();
                 break;
             }
-            match stream.read(&mut scratch) {
+            match vaeljs_std::exec::read_cancellable(
+                &mut stream,
+                &mut scratch,
+                &worker_cancel,
+                None,
+            ) {
                 Ok(0) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    park_drain_budget(&mut state, &mut hold);
                     state.done = true;
                     cvar.notify_all();
                     break;
@@ -2606,10 +3327,34 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
                 Ok(n) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if hold.is_none() {
+                        hold = state.budget.take();
+                    }
+                    if hold.is_none() {
+                        state.done = true;
+                        cvar.notify_all();
+                        break;
+                    }
                     let remaining = max_bytes.saturating_sub(state.buf.len());
+                    let take = n.min(remaining);
+                    if !vaeljs_std::exec::charge_captured_chunk(
+                        &mut hold,
+                        take,
+                        &budget_exceeded,
+                        &sibling_cancel,
+                    ) {
+                        vaeljs_std::exec::discard_uncharged_capture(&mut state.buf);
+                        state.budget = None;
+                        state.done = true;
+                        cvar.notify_all();
+                        drop(state);
+                        drop(stream);
+                        break;
+                    }
                     if n > remaining {
                         state.buf.extend_from_slice(&scratch[..remaining]);
                         exceeded.store(true, Ordering::Release);
+                        park_drain_budget(&mut state, &mut hold);
                         state.done = true;
                         cvar.notify_all();
                         drop(state);
@@ -2617,21 +3362,15 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
                         break;
                     }
                     state.buf.extend_from_slice(&scratch[..n]);
+                    park_drain_budget(&mut state, &mut hold);
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
+                Err(vaeljs_std::exec::ExecError::Aborted)
+                | Err(vaeljs_std::exec::ExecError::Timeout { .. }) => continue,
                 Err(err) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    state.err = Some(err);
+                    state.err = Some(io::Error::other(err.to_string()));
+                    park_drain_budget(&mut state, &mut hold);
                     state.done = true;
                     cvar.notify_all();
                     drop(state);
@@ -2644,6 +3383,7 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
     PipeDrainHandle {
         signal,
         cancel,
+        thread_id: Arc::new(AtomicU32::new(0)),
         join: Some(join),
     }
 }
@@ -2653,25 +3393,38 @@ fn spawn_generic_pipe_drain(
     mut pipe: impl io::Read + Send + 'static,
     max_bytes: usize,
     exceeded: Arc<AtomicBool>,
+    budget_exceeded: Arc<AtomicBool>,
+    sibling_cancel: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
 ) -> PipeDrainHandle {
     let signal = Arc::new((Mutex::new(PipeDrainState::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
     let worker_cancel = Arc::clone(&cancel);
+    let thread_id = Arc::new(AtomicU32::new(0));
+    let worker_tid = Arc::clone(&thread_id);
     let join = std::thread::spawn(move || {
+        worker_tid.store(
+            vaeljs_std::exec::current_exec_thread_id(),
+            Ordering::Release,
+        );
         let mut scratch = [0u8; 64 * 1024];
+        let mut hold = vaeljs_std::exec::OutputBudgetHold::charge(0).ok();
         loop {
-            if worker_cancel.load(Ordering::Acquire) {
+            if worker_cancel.load(Ordering::Acquire) || sibling_cancel.load(Ordering::Acquire) {
                 let (lock, cvar) = &*worker_signal;
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                park_drain_budget(&mut state, &mut hold);
                 state.done = true;
                 cvar.notify_all();
                 break;
             }
-            match pipe.read(&mut scratch) {
+            match vaeljs_std::exec::interruptible_io(&worker_cancel, None, || {
+                vaeljs_std::exec::read_cancellable(&mut pipe, &mut scratch, &worker_cancel, None)
+            }) {
                 Ok(0) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    park_drain_budget(&mut state, &mut hold);
                     state.done = true;
                     cvar.notify_all();
                     break;
@@ -2679,10 +3432,34 @@ fn spawn_generic_pipe_drain(
                 Ok(n) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if hold.is_none() {
+                        hold = state.budget.take();
+                    }
+                    if hold.is_none() {
+                        state.done = true;
+                        cvar.notify_all();
+                        break;
+                    }
                     let remaining = max_bytes.saturating_sub(state.buf.len());
+                    let take = n.min(remaining);
+                    if !vaeljs_std::exec::charge_captured_chunk(
+                        &mut hold,
+                        take,
+                        &budget_exceeded,
+                        &sibling_cancel,
+                    ) {
+                        vaeljs_std::exec::discard_uncharged_capture(&mut state.buf);
+                        state.budget = None;
+                        state.done = true;
+                        cvar.notify_all();
+                        drop(state);
+                        drop(pipe);
+                        break;
+                    }
                     if n > remaining {
                         state.buf.extend_from_slice(&scratch[..remaining]);
                         exceeded.store(true, Ordering::Release);
+                        park_drain_budget(&mut state, &mut hold);
                         state.done = true;
                         cvar.notify_all();
                         drop(state);
@@ -2690,12 +3467,15 @@ fn spawn_generic_pipe_drain(
                         break;
                     }
                     state.buf.extend_from_slice(&scratch[..n]);
+                    park_drain_budget(&mut state, &mut hold);
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(vaeljs_std::exec::ExecError::Aborted)
+                | Err(vaeljs_std::exec::ExecError::Timeout { .. }) => continue,
                 Err(err) => {
                     let (lock, cvar) = &*worker_signal;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    state.err = Some(err);
+                    state.err = Some(io::Error::other(err.to_string()));
+                    park_drain_budget(&mut state, &mut hold);
                     state.done = true;
                     cvar.notify_all();
                     break;
@@ -2706,6 +3486,7 @@ fn spawn_generic_pipe_drain(
     PipeDrainHandle {
         signal,
         cancel,
+        thread_id,
         join: Some(join),
     }
 }
@@ -2715,22 +3496,53 @@ fn host_child_wait<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
         let Some(handle_val) = args.0.first() else {
             return Err(Exception::throw_type(ctx, "invalid ChildProcess handle"));
         };
+        let timeout_ms = match parse_optional_timeout_ms(ctx, args.0.get(1))? {
+            Ok(n) => n,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
         let (_, inner) = match get_child_inner(ctx, handle_val)? {
             Ok(pair) => pair,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
+        let op_id = parse_op_id(args.0.get(2));
+        let (cancel_token, guard) = begin_io_token(&inner, false, op_id);
         #[cfg(not(target_arch = "wasm32"))]
         let cancel = Some(CancelHandle::Custom(Box::new({
-            let cancel_inner = Arc::clone(&inner);
-            move || cancel_inner.disposed.store(true, Ordering::Release)
+            let flag = Arc::clone(&cancel_token);
+            move || flag.store(true, Ordering::Release)
         })));
         #[cfg(target_arch = "wasm32")]
         let cancel = None;
+        let timeout_override = if timeout_ms == 0 {
+            None
+        } else {
+            Some(Duration::from_millis(u64::from(timeout_ms)))
+        };
 
         dispatch_exec_worker(
             ctx,
             cancel,
-            move || wait_with_optional_timeout(&inner, None, None).map(|(s, _)| s),
+            move || {
+                let _guard = guard;
+                if cancel_token.load(Ordering::Acquire) {
+                    let mut child_guard = inner
+                        .child
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(ref mut child) = *child_guard {
+                        escalate_dispose(child, inner.kill_signal, inner.kill_grace);
+                    }
+                    return Err(ExecError::Aborted);
+                }
+                wait_with_optional_timeout(
+                    &inner,
+                    timeout_override,
+                    None,
+                    None,
+                    Some(&cancel_token),
+                )
+                .map(|(s, _)| s)
+            },
             |ctx, res| match res {
                 Ok(status) => command_status_to_js(ctx, status),
                 Err(e) => error_object(ctx, &e),
@@ -2847,10 +3659,12 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
             );
         }
 
+        let op_id = parse_op_id(args.0.get(2));
+        let (cancel_token, guard) = begin_io_token(&inner, false, op_id);
         #[cfg(not(target_arch = "wasm32"))]
         let cancel = Some(CancelHandle::Custom(Box::new({
-            let cancel_inner = Arc::clone(&inner);
-            move || cancel_inner.disposed.store(true, Ordering::Release)
+            let flag = Arc::clone(&cancel_token);
+            move || flag.store(true, Ordering::Release)
         })));
         #[cfg(target_arch = "wasm32")]
         let cancel = None;
@@ -2859,13 +3673,15 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
             ctx,
             cancel,
             move || {
+                let _guard = guard;
                 let overall_deadline = timeout_override
                     .or(inner.timeout)
                     .and_then(|d| Instant::now().checked_add(d));
                 let max_bytes = max_output_bytes.unwrap_or(inner.max_output_bytes);
                 let out_exceeded = Arc::new(AtomicBool::new(false));
                 let err_exceeded = Arc::new(AtomicBool::new(false));
-                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let budget_exceeded = Arc::new(AtomicBool::new(false));
+                let sibling_cancel = Arc::new(AtomicBool::new(false));
 
                 #[cfg(unix)]
                 let out_handle = stdout_pipe.map(|p| {
@@ -2873,7 +3689,9 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
                         p,
                         max_bytes,
                         Arc::clone(&out_exceeded),
-                        Arc::clone(&cancel_flag),
+                        Arc::clone(&budget_exceeded),
+                        Arc::clone(&sibling_cancel),
+                        Arc::clone(&cancel_token),
                     )
                 });
                 #[cfg(not(unix))]
@@ -2882,7 +3700,9 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
                         p,
                         max_bytes,
                         Arc::clone(&out_exceeded),
-                        Arc::clone(&cancel_flag),
+                        Arc::clone(&budget_exceeded),
+                        Arc::clone(&sibling_cancel),
+                        Arc::clone(&cancel_token),
                     )
                 });
 
@@ -2892,7 +3712,9 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
                         p,
                         max_bytes,
                         Arc::clone(&err_exceeded),
-                        Arc::clone(&cancel_flag),
+                        Arc::clone(&budget_exceeded),
+                        Arc::clone(&sibling_cancel),
+                        Arc::clone(&cancel_token),
                     )
                 });
                 #[cfg(not(unix))]
@@ -2901,7 +3723,9 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
                         p,
                         max_bytes,
                         Arc::clone(&err_exceeded),
-                        Arc::clone(&cancel_flag),
+                        Arc::clone(&budget_exceeded),
+                        Arc::clone(&sibling_cancel),
+                        Arc::clone(&cancel_token),
                     )
                 });
 
@@ -2909,25 +3733,24 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
                     &inner,
                     timeout_override,
                     Some((&out_exceeded, &err_exceeded)),
+                    Some(&budget_exceeded),
+                    Some(&cancel_token),
                 );
                 let timed_out = wait_res.as_ref().is_ok_and(|(_, t)| *t);
                 let exceeded =
                     out_exceeded.load(Ordering::Acquire) || err_exceeded.load(Ordering::Acquire);
-                let drain_deadline = if timed_out || wait_res.is_err() || exceeded {
-                    Instant::now().checked_add(Duration::from_millis(75))
-                } else {
-                    overall_deadline
-                };
+                let _ = (timed_out, exceeded, overall_deadline);
+                let drain_deadline = Instant::now().checked_add(Duration::from_millis(250));
 
-                let (stdout, out_err) = out_handle
+                let (stdout, out_err, stdout_hold) = out_handle
                     .as_ref()
-                    .map_or((Vec::new(), None), |h| h.collect(drain_deadline));
-                let (stderr, err_err) = err_handle
+                    .map_or((Vec::new(), None, None), |h| h.collect(drain_deadline));
+                let (stderr, err_err, stderr_hold) = err_handle
                     .as_ref()
-                    .map_or((Vec::new(), None), |h| h.collect(drain_deadline));
+                    .map_or((Vec::new(), None, None), |h| h.collect(drain_deadline));
 
                 if drain_deadline.is_some() {
-                    cancel_flag.store(true, Ordering::Release);
+                    sibling_cancel.store(true, Ordering::Release);
                 }
                 if let Some(h) = out_handle {
                     h.finish(drain_deadline.is_some());
@@ -2936,17 +3759,31 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
                     h.finish(drain_deadline.is_some());
                 }
 
+                if budget_exceeded.load(Ordering::Acquire) {
+                    return Err(ExecError::OutputBudgetExceeded);
+                }
                 let (status, timed_out) = wait_res?;
+                if budget_exceeded.load(Ordering::Acquire) {
+                    return Err(ExecError::OutputBudgetExceeded);
+                }
                 if out_exceeded.load(Ordering::Acquire) {
                     return Err(ExecError::OutputTooLarge {
                         limit: max_bytes,
                         stream: "stdout",
+                        stdout,
+                        stderr,
+                        stdout_hold: stdout_hold.map(Arc::new),
+                        stderr_hold: stderr_hold.map(Arc::new),
                     });
                 }
                 if err_exceeded.load(Ordering::Acquire) {
                     return Err(ExecError::OutputTooLarge {
                         limit: max_bytes,
                         stream: "stderr",
+                        stdout,
+                        stderr,
+                        stdout_hold: stdout_hold.map(Arc::new),
+                        stderr_hold: stderr_hold.map(Arc::new),
                     });
                 }
                 if let Some(e) = out_err.or(err_err)
@@ -2958,6 +3795,13 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
                     });
                 }
 
+                let mut budget = Vec::new();
+                if let Some(hold) = stdout_hold {
+                    budget.push(Arc::new(hold));
+                }
+                if let Some(hold) = stderr_hold {
+                    budget.push(Arc::new(hold));
+                }
                 Ok(CommandOutput {
                     code: status.code,
                     signal: status.signal,
@@ -2966,6 +3810,7 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
                     stderr,
                     timed_out,
                     truncated: false,
+                    budget,
                 })
             },
             |ctx, res| match res {

@@ -2457,13 +2457,23 @@ const OS_RELEASE_EXPORTS: ModuleExports = ModuleExports {
 
 const OS_USER_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:os/user",
-    exports: &["current", "lookup", "lookupGroup", "groups", "isElevated"],
+    exports: &[
+        "current",
+        "currentAsync",
+        "lookup",
+        "lookupAsync",
+        "lookupGroup",
+        "lookupGroupAsync",
+        "groups",
+        "groupsAsync",
+        "isElevated",
+    ],
     has_default: false,
 };
 
 const OS_SIGNALS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:os/signals",
-    exports: &["SIGNALS", "on", "once", "off", "waitFor", "send"],
+    exports: &["SIGNALS", "on", "once", "off", "waitFor", "send", "raise"],
     has_default: false,
 };
 
@@ -2873,6 +2883,7 @@ const UNIX_SIGNALS_EXPORTS: ModuleExports = ModuleExports {
         "isAvailable",
         "listSignals",
         "signalNumber",
+        "signalName",
         "kill",
         "raise",
     ],
@@ -3112,6 +3123,8 @@ const OS_KEYRING_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:os/keyring",
     exports: &[
         "isAvailable",
+        "isAvailableAsync",
+        "wipeSecret",
         "getSecret",
         "getSecretSync",
         "getSecretString",

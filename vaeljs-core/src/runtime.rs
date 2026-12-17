@@ -17,6 +17,30 @@
 //! The type is not `Send` and must be used from the thread that created it.
 
 use std::cell::{Cell, RefCell};
+
+thread_local! {
+    static VAEL_IS_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Returns whether the current thread is a worker isolate.
+///
+/// Owned by the runtime, not by `node-compat`.
+pub(crate) fn is_worker() -> bool {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    if crate::worker_threads::is_worker() {
+        return true;
+    }
+    VAEL_IS_WORKER.with(|flag| flag.get())
+}
+
+/// Marks the current thread as a worker isolate.
+///
+/// Embeddings that grow a worker mechanism without `node-compat` call this
+/// before running worker code so `vael:unix` permission gates stay armed.
+#[allow(dead_code)]
+pub(crate) fn set_is_worker(value: bool) {
+    VAEL_IS_WORKER.with(|flag| flag.set(value));
+}
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -602,6 +626,17 @@ fn process_env_key_alias(key: &str) -> String {
     key.to_uppercase()
 }
 
+fn canonical_env_key(key: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    {
+        std::borrow::Cow::Owned(process_env_key_alias(key))
+    }
+    #[cfg(not(windows))]
+    {
+        std::borrow::Cow::Borrowed(key)
+    }
+}
+
 #[cfg(any(
     feature = "vael-env",
     feature = "node-compat",
@@ -684,16 +719,47 @@ fn process_env_map_insert(map: &mut HashMap<String, String>, key: &str, value: &
     if !process_env_snapshot_key_valid(key) || !process_env_value_valid(value) {
         return;
     }
+    let stored = canonical_env_key(key);
     if cfg!(windows)
         && let Some(actual) = map
             .keys()
             .find(|candidate| process_env_keys_equal(candidate, key))
             .cloned()
     {
-        map.insert(actual, value.to_owned());
+        if actual != stored.as_ref() {
+            map.remove(&actual);
+            map.insert(stored.into_owned(), value.to_owned());
+        } else {
+            map.insert(actual, value.to_owned());
+        }
         return;
     }
-    map.insert(key.to_owned(), value.to_owned());
+    map.insert(stored.into_owned(), value.to_owned());
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+#[cfg(feature = "vael-env")]
+fn admit_env_write(
+    data: &WorkerEnvData,
+    key: &str,
+    value: &str,
+) -> Result<(), vaeljs_std::env::StdEnvError> {
+    match data.check_entry(key, value) {
+        Ok(()) => Ok(()),
+        Err(ProcessEnvError::InvalidKey) => Err(vaeljs_std::env::StdEnvError::InvalidKey {
+            key: key.to_owned(),
+        }),
+        Err(ProcessEnvError::InvalidValue) => Err(vaeljs_std::env::StdEnvError::NulValue),
+        Err(_) => Err(vaeljs_std::env::StdEnvError::LimitExceeded),
+    }
 }
 
 #[cfg(any(
@@ -819,8 +885,41 @@ impl WorkerEnvStore {
         value: &str,
     ) -> Result<(), vaeljs_std::env::StdEnvError> {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        guard.memory.set(key, value)?;
-        process_env_map_remove(&mut guard.extra, key);
+        admit_env_write(&guard, key, value)?;
+        let stored = canonical_env_key(key);
+        guard.memory.set(stored.as_ref(), value)?;
+        process_env_map_remove(&mut guard.extra, stored.as_ref());
+        Ok(())
+    }
+
+    /// Applies a `PATH` mutation through the unified admission limit.
+    #[cfg(feature = "vael-env")]
+    pub(crate) fn vael_update_path(
+        &self,
+        mutate: impl FnOnce(
+            &mut vaeljs_std::env::MemoryEnvStore,
+        ) -> Result<(), vaeljs_std::env::StdEnvError>,
+    ) -> Result<(), vaeljs_std::env::StdEnvError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let path_key = guard.memory.platform().path_key();
+        let previous = if guard.memory.has(path_key) {
+            Some(guard.memory.get(path_key).unwrap_or_default())
+        } else {
+            None
+        };
+        let mut trial = guard.memory.clone();
+        mutate(&mut trial)?;
+        let new_present = trial.has(path_key);
+        let new = trial.get(path_key).unwrap_or_default();
+        if new_present {
+            admit_env_write(&guard, path_key, &new)?;
+        }
+        let changed = new_present != previous.is_some()
+            || new_present && previous.as_deref() != Some(new.as_str());
+        guard.memory = trial;
+        if changed {
+            process_env_map_remove(&mut guard.extra, path_key);
+        }
         Ok(())
     }
 
@@ -842,7 +941,7 @@ impl WorkerEnvStore {
         let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let mut out = guard.memory.to_object();
         for (k, v) in &guard.extra {
-            if !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.is_empty() {
+            if !k.is_empty() && !k.contains('=') && !k.contains('\0') {
                 out.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
@@ -858,8 +957,10 @@ impl WorkerEnvStore {
         for (key, val) in entries {
             match val {
                 Some(v) => {
-                    guard.memory.set(key, v)?;
-                    process_env_map_remove(&mut guard.extra, key);
+                    admit_env_write(&guard, key, v)?;
+                    let stored = canonical_env_key(key);
+                    guard.memory.set(stored.as_ref(), v)?;
+                    process_env_map_remove(&mut guard.extra, stored.as_ref());
                 }
                 None => {
                     guard.memory.remove(key)?;
@@ -878,14 +979,16 @@ impl WorkerEnvStore {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         for (key, val) in entries {
             if let Some(v) = val {
-                vaeljs_std::env::validate_key(key)?;
+                vaeljs_std::env::validate_store_key(key)?;
                 vaeljs_std::env::validate_value(v)?;
                 if !guard.memory.has(key) && process_env_map_get(&guard.extra, key).is_none() {
-                    guard.memory.set(key, v)?;
-                    process_env_map_remove(&mut guard.extra, key);
+                    admit_env_write(&guard, key, v)?;
+                    let stored = canonical_env_key(key);
+                    guard.memory.set(stored.as_ref(), v)?;
+                    process_env_map_remove(&mut guard.extra, stored.as_ref());
                 }
             } else {
-                vaeljs_std::env::validate_key(key)?;
+                vaeljs_std::env::validate_store_key(key)?;
             }
         }
         Ok(())
@@ -901,6 +1004,7 @@ impl WorkerEnvStore {
     }
 
     #[cfg(feature = "vael-env")]
+    #[allow(dead_code)]
     pub(crate) fn vael_with_memory_mut<R>(
         &self,
         f: impl FnOnce(&mut vaeljs_std::env::MemoryEnvStore) -> R,
@@ -1158,6 +1262,8 @@ impl WorkerEnvData {
         allow(dead_code)
     )]
     fn insert_host(&mut self, key: &str, value: &str) {
+        let stored = canonical_env_key(key);
+        let key = stored.as_ref();
         #[cfg(feature = "vael-env")]
         {
             if key.contains('=') {
@@ -1184,6 +1290,8 @@ impl WorkerEnvData {
     /// rejected by `MemoryEnvStore` for size/count/NUL reasons never fall back
     /// into the overlay map.
     fn insert_snapshot(&mut self, key: &str, value: &str) -> Result<(), ProcessEnvError> {
+        let stored = canonical_env_key(key);
+        let key = stored.as_ref();
         validate_process_env_entry(key, value)?;
         #[cfg(feature = "vael-env")]
         {

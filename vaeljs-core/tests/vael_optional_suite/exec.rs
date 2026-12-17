@@ -888,3 +888,46 @@ try {{
         "audit veto throw must prevent process spawn"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn dropping_the_runtime_releases_captured_output_budget() {
+    use vaeljs_std::exec::output_budget_in_use;
+
+    let before = output_budget_in_use();
+    let during = {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("budget.js");
+        fs::write(
+            &file,
+            r#"
+import { execSync } from "vael:exec";
+globalThis.held = execSync("/bin/sh", ["-c", "printf hello"]);
+if (globalThis.held.stdout.byteLength !== 5) {
+    throw new Error("expected 5 captured stdout bytes");
+}
+"#,
+        )
+        .expect("write source");
+        let mut runtime = Runtime::new().expect("runtime");
+        runtime.run_file(&file).expect("hold captured output");
+        let charged = output_budget_in_use();
+        assert!(
+            charged >= before + 5,
+            "JS output must retain the process output budget: before={before} charged={charged}"
+        );
+        charged
+    };
+    // Other tests in this binary exercise the process-wide budget concurrently.
+    // Wait for their transient charges to drain before checking ours was freed.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut after = output_budget_in_use();
+    while after + 5 > during && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        after = output_budget_in_use();
+    }
+    assert!(
+        after + 5 <= during,
+        "dropping JS output must restore the budget: during={during} after={after}"
+    );
+}

@@ -3192,6 +3192,10 @@
     const opOsUserLookupGroup = osOps.op_vael_os_user_lookup_group;
     const opOsUserGroups = osOps.op_vael_os_user_groups;
     const opOsUserIsElevated = osOps.op_vael_os_user_is_elevated;
+    const opOsUserCurrentAsync = osOps.op_vael_os_user_current_async;
+    const opOsUserLookupAsync = osOps.op_vael_os_user_lookup_async;
+    const opOsUserLookupGroupAsync = osOps.op_vael_os_user_lookup_group_async;
+    const opOsUserGroupsAsync = osOps.op_vael_os_user_groups_async;
     const opOsDirsHome = osOps.op_vael_os_dirs_home;
     const opOsDirsConfig = osOps.op_vael_os_dirs_config;
     const opOsDirsData = osOps.op_vael_os_dirs_data;
@@ -3214,6 +3218,7 @@
     const opOsSignalsWaitJoin = osOps.op_vael_os_signals_wait_join;
     const opOsSignalsWaitDispose = osOps.op_vael_os_signals_wait_dispose;
     const opOsSignalsSend = osOps.op_vael_os_signals_send;
+    const opOsSignalsRaise = osOps.op_vael_os_signals_raise;
     const opOsSysinfoHostname = osOps.op_vael_os_sysinfo_hostname;
     const opOsSysinfoUptime = osOps.op_vael_os_sysinfo_uptime;
     const opOsSysinfoCpus = osOps.op_vael_os_sysinfo_cpus;
@@ -3327,11 +3332,112 @@
         return unwrapOsOutcome(opOsUserIsElevated());
     }
 
+    const textSlice = Function.prototype.call.bind(String.prototype.slice);
+    const textStarts = Function.prototype.call.bind(String.prototype.startsWith);
+    const jsonParse = JSON.parse;
+    const objectKeys = Object.keys;
+    const arrayIsArray = Array.isArray;
+    const numberIsSafeInteger = Number.isSafeInteger;
+    function hydrateOsValue(value) {
+        if (value === null || typeof value !== "object") return value;
+        if (arrayIsArray(value)) {
+            const out = [];
+            for (let i = 0; i < value.length; i += 1) {
+                defineProperty(out, i, {
+                    __proto__: null,
+                    value: hydrateOsValue(value[i]),
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                });
+            }
+            return freeze(out);
+        }
+        const obj = objectCreate(null);
+        const keys = objectKeys(value);
+        for (let i = 0; i < keys.length; i += 1) {
+            const key = keys[i];
+            obj[key] = hydrateOsValue(value[key]);
+        }
+        return freeze(obj);
+    }
+
+    function rejectOsName(name, label) {
+        if (typeof name !== "string") {
+            throw new makeTypeError(label + " requires a string or safe uint32");
+        }
+        if (name.length === 0) {
+            throw new makeTypeError(label + " name must be a non-empty string");
+        }
+    }
+
+    function hydrateOsJson(text) {
+        if (text === "null") return null;
+        if (textStarts(text, "err:")) {
+            throw new makeError(textSlice(text, 4));
+        }
+        const raw = jsonParse(textStarts(text, "ok:") ? textSlice(text, 3) : text);
+        return hydrateOsValue(raw);
+    }
+
+    async function currentAsync() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("currentAsync takes no arguments");
+        }
+        return hydrateOsJson(await opOsUserCurrentAsync());
+    }
+
+    async function lookupAsync(nameOrId) {
+        if (arguments.length !== 1) {
+            throw new makeTypeError("lookupAsync takes exactly one argument");
+        }
+        if (typeof nameOrId === "number") {
+            if (!numberIsSafeInteger(nameOrId) || nameOrId < 0 || nameOrId > 0xffffffff) {
+                throw new makeTypeError("lookupAsync id must be a safe uint32");
+            }
+            return hydrateOsJson(await opOsUserLookupAsync(true, nameOrId, ""));
+        }
+        rejectOsName(nameOrId, "lookupAsync");
+        return hydrateOsJson(await opOsUserLookupAsync(false, 0, nameOrId));
+    }
+
+    async function lookupGroupAsync(nameOrId) {
+        if (arguments.length !== 1) {
+            throw new makeTypeError("lookupGroupAsync takes exactly one argument");
+        }
+        if (typeof nameOrId === "number") {
+            if (!numberIsSafeInteger(nameOrId) || nameOrId < 0 || nameOrId > 0xffffffff) {
+                throw new makeTypeError("lookupGroupAsync id must be a safe uint32");
+            }
+            return hydrateOsJson(await opOsUserLookupGroupAsync(true, nameOrId, ""));
+        }
+        rejectOsName(nameOrId, "lookupGroupAsync");
+        return hydrateOsJson(await opOsUserLookupGroupAsync(false, 0, nameOrId));
+    }
+
+    async function groupsAsync(username) {
+        if (arguments.length > 1) {
+            throw new makeTypeError("groupsAsync takes at most one argument");
+        }
+        if (username !== undefined) {
+            if (typeof username !== "string") {
+                throw new makeTypeError("groupsAsync username must be a string");
+            }
+        }
+        return hydrateOsJson(
+            await opOsUserGroupsAsync(username !== undefined, username === undefined ? "" : username),
+        );
+    }
+
     const osUser = Object.freeze({
         current,
+        currentAsync,
         lookup,
+        lookupAsync,
         lookupGroup,
+        lookupGroupAsync,
         groups,
+        groupsAsync,
         isElevated,
     });
 
@@ -3464,18 +3570,91 @@
         const sigDisposeSym =
             typeof Symbol.dispose === "symbol" ? Symbol.dispose : null;
         const SIGNALS = opOsSignalsMap();
-        const listeners = [];
+        const MAX_SIGNAL_LISTENERS = 1024;
+        const hubs = new Map();
+
+        function listenerCapError() {
+            const err = new makeError("signal listener cap exceeded");
+            defineProperty(err, "code", {
+                __proto__: null,
+                value: "VAEL_OS_SIGNAL_LISTENER_CAP",
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
+            return err;
+        }
+
+        function ensureHub(signal) {
+            let hub = mapGet(hubs, signal);
+            if (hub) return hub;
+            const rid = unwrapOsOutcome(opOsSignalsSubscribe(signal));
+            hub = {
+                __proto__: null,
+                signal,
+                rid,
+                handlers: [],
+                disposed: false,
+            };
+            mapSet(hubs, signal, hub);
+            pumpHub(hub);
+            return hub;
+        }
+
+        function disposeHub(hub) {
+            if (hub.disposed) return;
+            hub.disposed = true;
+            mapDelete(hubs, hub.signal);
+            opOsSignalsDispose(hub.rid);
+        }
+
+        async function pumpHub(hub) {
+            try {
+                while (!hub.disposed) {
+                    const delivered = await opOsSignalsNext(hub.rid);
+                    if (!delivered || hub.disposed) break;
+                    const snapshot = [];
+                    for (let i = 0; i < hub.handlers.length; i += 1) {
+                        defineProperty(snapshot, i, {
+                            __proto__: null,
+                            value: hub.handlers[i],
+                            writable: true,
+                            enumerable: true,
+                            configurable: true,
+                        });
+                    }
+                    for (let i = 0; i < snapshot.length; i += 1) {
+                        const entry = snapshot[i];
+                        if (entry.disposed) continue;
+                        if (entry.isOnce) entry.disposeFn();
+                        try {
+                            const fn = entry.handler;
+                            fn(hub.signal);
+                        } catch (err) {
+                            sigQueueMicrotask(() => {
+                                throw err;
+                            });
+                        }
+                    }
+                }
+            } finally {
+                disposeHub(hub);
+            }
+        }
 
         function registerListener(signal, handler, isOnce) {
             if (typeof handler !== "function") {
                 throw new makeTypeError("signal handler must be a function");
             }
-            const rid = unwrapOsOutcome(opOsSignalsSubscribe(signal));
+            const hub = ensureHub(signal);
+            if (hub.handlers.length >= MAX_SIGNAL_LISTENERS) {
+                throw listenerCapError();
+            }
             const entry = {
                 __proto__: null,
                 signal,
                 handler,
-                rid,
+                isOnce,
                 disposed: false,
                 disposeFn: null,
             };
@@ -3483,17 +3662,32 @@
             function dispose() {
                 if (entry.disposed) return;
                 entry.disposed = true;
-                opOsSignalsDispose(entry.rid);
-                for (let i = 0; i < listeners.length; i += 1) {
-                    if (listeners[i] === entry) {
-                        arraySplice(listeners, i, 1);
-                        break;
+                const next = [];
+                for (let i = 0; i < hub.handlers.length; i += 1) {
+                    if (hub.handlers[i] !== entry) {
+                        defineProperty(next, next.length, {
+                            __proto__: null,
+                            value: hub.handlers[i],
+                            writable: true,
+                            enumerable: true,
+                            configurable: true,
+                        });
                     }
+                }
+                hub.handlers = next;
+                if (hub.handlers.length === 0) {
+                    disposeHub(hub);
                 }
             }
 
             entry.disposeFn = dispose;
-            arrayPush(listeners, entry);
+            defineProperty(hub.handlers, hub.handlers.length, {
+                __proto__: null,
+                value: entry,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
 
             const subscription = {
                 __proto__: null,
@@ -3510,30 +3704,6 @@
                 });
             }
             freeze(subscription);
-
-            async function pump() {
-                try {
-                    while (!entry.disposed) {
-                        const delivered = await opOsSignalsNext(rid);
-                        if (!delivered || entry.disposed) break;
-                        if (isOnce) {
-                            dispose();
-                        }
-                        try {
-                            handler(signal);
-                        } catch (err) {
-                            sigQueueMicrotask(() => {
-                                throw err;
-                            });
-                        }
-                        if (isOnce) break;
-                    }
-                } finally {
-                    dispose();
-                }
-            }
-
-            pump();
             return subscription;
         }
 
@@ -3561,14 +3731,23 @@
             if (typeof handler !== "function") {
                 throw new makeTypeError("signal handler must be a function");
             }
-            for (let i = 0; i < listeners.length; i += 1) {
-                const entry = listeners[i];
-                if (entry.signal === signal && entry.handler === handler && !entry.disposed) {
+            const hub = mapGet(hubs, signal);
+            if (!hub) return false;
+            for (let i = 0; i < hub.handlers.length; i += 1) {
+                const entry = hub.handlers[i];
+                if (entry.handler === handler && !entry.disposed) {
                     entry.disposeFn();
                     return true;
                 }
             }
             return false;
+        }
+
+        function raise(signal) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("raise takes exactly one argument");
+            }
+            unwrapOsOutcome(opOsSignalsRaise(signal));
         }
 
         async function waitFor(signal, options) {
@@ -3615,6 +3794,7 @@
             off,
             waitFor,
             send,
+            raise,
         });
     })();
 
@@ -3687,18 +3867,18 @@
             return unwrapOsOutcome(opOsProcCurrent());
         }
 
-        function list() {
-            if (arguments.length !== 0) {
-                throw new makeTypeError("list takes no arguments");
+        function list(options) {
+            if (arguments.length > 1) {
+                throw new makeTypeError("list takes at most one argument");
             }
-            return unwrapOsOutcome(opOsProcList());
+            return unwrapOsOutcome(opOsProcList(options));
         }
 
-        function get(pid) {
-            if (arguments.length !== 1) {
-                throw new makeTypeError("get takes exactly one argument");
+        function get(pid, options) {
+            if (arguments.length < 1 || arguments.length > 2) {
+                throw new makeTypeError("get takes 1 or 2 arguments");
             }
-            return unwrapOsOutcome(opOsProcGet(pid));
+            return unwrapOsOutcome(opOsProcGet(pid, options));
         }
 
         function findByName(name, options) {
@@ -4371,11 +4551,15 @@
             typeof FinalizationRegistry === "function"
                 ? Function.prototype.call.bind(FinalizationRegistry.prototype.unregister)
                 : undefined,
+        Proxy,
+        RegExp,
         Number,
         String,
         promiseHooks,
         markExpandLimitError,
         isExpandLimitError,
+        arrayIsArray: primArrayIsArray,
+        numberIsSafeInteger: primNumberIsSafeInteger,
     });
 
     function ensureLazyGroup(group) {

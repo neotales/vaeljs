@@ -403,9 +403,9 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         promiseHooks,
         testIntrinsics,
         WeakMap, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
-        Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry,
+        Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry, Proxy, RegExp,
         functionCall, registryRegister, registryUnregister, Number, String,
-        markExpandLimitError, isExpandLimitError,
+        markExpandLimitError, isExpandLimitError, arrayIsArray, numberIsSafeInteger,
     }} = v;
     const makeBag = (src) => {{
         const out = Object.create(null);
@@ -481,7 +481,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-env")]
         "env" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:os/env\": (\n{ENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, markExpandLimitError }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:os/env\": (\n{ENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, markExpandLimitError, arrayIsArray, numberIsSafeInteger, Proxy, RegExp, FinalizationRegistry }})) }});"
         ))),
         #[cfg(feature = "vael-config")]
         "config" => Some(cached_lazy_vael!({
@@ -512,7 +512,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-exec")]
         "exec" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:exec\": (\n{EXEC_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:exec\": (\n{EXEC_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, FinalizationRegistry }})) }});"
         ))),
         #[cfg(feature = "vael-fetch")]
         "fetch" => Some(cached_lazy_vael!(format!(

@@ -40,9 +40,11 @@ pub use dirs::{
     xdg_dirs, xdg_dirs_with,
 };
 pub use proc::{
-    MAX_PROCESS_COUNT, ProcError, ProcessInfo, current as current_process,
-    find_by_name as find_processes_by_name, get as get_process, is_running as is_process_running,
-    list as list_processes, parse_macos_procargs2, parse_proc_cmdline, parse_proc_stat,
+    MAX_PROCESS_COUNT, MAX_TOTAL_BYTES, ProcError, ProcQuery, ProcessInfo,
+    current as current_process, find_by_name as find_processes_by_name,
+    find_by_name_with as find_processes_by_name_with, get as get_process,
+    get_with as get_process_with, is_running as is_process_running, list as list_processes,
+    list_with as list_processes_with, parse_macos_procargs2, parse_proc_cmdline, parse_proc_stat,
     parse_proc_status_uid,
 };
 pub use release::{
@@ -51,9 +53,10 @@ pub use release::{
     parse_macos_system_version_plist, parse_macos_system_version_plist_bytes, release,
 };
 pub use signals::{
-    MAX_WAIT_TIMEOUT_MS, Signal, SignalCallback, SignalError, SignalSendTarget, Subscription,
-    WaitCallback, WaitHandle, send as send_signal, subscribe as subscribe_signal,
-    supported_signals, wait_for as wait_for_signal,
+    MAX_SIGNAL_LISTENERS, MAX_WAIT_TIMEOUT_MS, Signal, SignalCallback, SignalError,
+    SignalSendTarget, Subscription, WaitCallback, WaitHandle, raise as raise_signal,
+    send as send_signal, subscribe as subscribe_signal, supported_signals,
+    wait_for as wait_for_signal,
 };
 pub use sysinfo::{
     CpuInfo, DiskUsage, IpFamily, MemoryInfo, NetworkInterfaceInfo, SysInfoError, cpus, disk_usage,

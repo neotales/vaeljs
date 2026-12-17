@@ -37,7 +37,7 @@ crypto = [
 # Pure, zero-I/O dotenv parsing, document editing, and expansion core for `vael:dotenv`.
 dotenv = ["dep:neotales-dotenv"]
 # Environment store, PATH manipulation, expansion, and shell diff core for `vael:os/env`.
-env = ["dep:indexmap", "dep:neotales-env", "dep:thiserror"]
+env = ["dep:indexmap", "dep:neotales-env", "dep:thiserror", "dep:libc"]
 # Argv-only synchronous process execution, PATH lookup, and advisory file locking core for `vael:exec`.
 exec = ["dep:libc", "dep:thiserror"]
 # Synchronous SSRF-guarded HTTP fetch and streaming atomic download core for `vael:fetch`.

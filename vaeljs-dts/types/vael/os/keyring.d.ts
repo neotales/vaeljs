@@ -113,6 +113,29 @@ declare module "vael:os/keyring" {
    * @since 0.0.0-alpha.8
    */
   export function isAvailable(): boolean;
+  /**
+   * Off-thread availability probe. The result is cached after the first call.
+   *
+   * @example
+   * ```ts
+   * import { isAvailableAsync } from "vael:os/keyring";
+   * console.log(await isAvailableAsync());
+   * ```
+   */
+  export function isAvailableAsync(): Promise<boolean>;
+  /**
+   * Zero `bytes`. Rejects SharedArrayBuffer views. JS-heap copies of secrets
+   * are not wiped by GC; call this when finished and do not assume the previous
+   * engine copy is gone.
+   *
+   * @example
+   * ```ts
+   * import { wipeSecret } from "vael:os/keyring";
+   * const bytes = new Uint8Array([1, 2, 3]);
+   * wipeSecret(bytes);
+   * ```
+   */
+  export function wipeSecret(bytes: Uint8Array): void;
 
   /**
    * Asynchronously retrieve raw secret bytes for `(service, account)`.

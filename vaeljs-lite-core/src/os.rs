@@ -77,8 +77,17 @@ pub(super) const USER_SPECIFIER: &str = "vael:os/user";
 
 /// Exact named exports of `vael:os/user`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) const USER_EXPORTS: &[&str] =
-    &["current", "lookup", "lookupGroup", "groups", "isElevated"];
+pub(super) const USER_EXPORTS: &[&str] = &[
+    "current",
+    "currentAsync",
+    "lookup",
+    "lookupAsync",
+    "lookupGroup",
+    "lookupGroupAsync",
+    "groups",
+    "groupsAsync",
+    "isElevated",
+];
 
 /// Canonical module specifier for `vael:os/signals`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -86,7 +95,8 @@ pub(super) const SIGNALS_SPECIFIER: &str = "vael:os/signals";
 
 /// Exact named exports of `vael:os/signals`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) const SIGNALS_EXPORTS: &[&str] = &["SIGNALS", "off", "on", "once", "send", "waitFor"];
+pub(super) const SIGNALS_EXPORTS: &[&str] =
+    &["SIGNALS", "off", "on", "once", "raise", "send", "waitFor"];
 
 /// Canonical module specifier for `vael:os/sysinfo`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -120,6 +130,7 @@ pub(super) struct SignalListenerEntry {
     pub(super) signal: os_core::Signal,
     pub(super) handler: Persistent<Function<'static>>,
     pub(super) disposed: Arc<AtomicBool>,
+    pub(super) once: bool,
 }
 
 fn define_prop<'js>(
@@ -285,9 +296,22 @@ fn read_strict_string<'js>(
     }
     let js_str =
         JsString::from_value(value.clone()).map_err(|_| Exception::throw_type(ctx, type_msg))?;
-    let text = js_str
-        .to_string()
-        .map_err(|_| Exception::throw_type(ctx, "string contains an unpaired UTF-16 surrogate"))?;
+    // UTF-16 code units are a lower bound on the UTF-8 byte length, so reject
+    // oversized strings before the full conversion.
+    let cstr = js_str
+        .to_cstring()
+        .map_err(|_| Exception::throw_type(ctx, type_msg))?;
+    if cstr.len() > max_bytes {
+        return Err(Exception::throw_range(
+            ctx,
+            "input exceeds maximum byte length",
+        ));
+    }
+    let text = cstr
+        .validate()
+        .map_err(|_| Exception::throw_type(ctx, "string contains an unpaired UTF-16 surrogate"))?
+        .as_str()
+        .to_owned();
     if text.len() > max_bytes {
         return Err(Exception::throw_range(
             ctx,
@@ -386,7 +410,16 @@ enum OwnedLookupKey {
 #[cfg(not(target_arch = "wasm32"))]
 fn parse_lookup_key<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<OwnedLookupKey> {
     if value.is_string() {
-        let s = read_strict_string(ctx, value, "nameOrId must be a string or number", 4096)?;
+        let s = read_strict_string(ctx, value, "nameOrId must be a string or number", 64)?;
+        if s.is_empty() {
+            return Err(Exception::throw_type(
+                ctx,
+                "name must be a non-empty string",
+            ));
+        }
+        if s.len() > 64 {
+            return Err(Exception::throw_type(ctx, "name exceeds 64 bytes"));
+        }
         Ok(OwnedLookupKey::Name(s))
     } else if value.is_number() {
         let num = value
@@ -473,7 +506,7 @@ fn user_groups_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'j
             &ctx,
             v,
             "username must be a string",
-            4096,
+            64,
         )?),
         _ => None,
     };
@@ -496,6 +529,145 @@ fn user_groups_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'j
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_arch = "wasm32"))]
+struct UserAsyncError(String);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::coded_job::IntoCodedError for UserAsyncError {
+    fn error_code(&self) -> &'static str {
+        "VAEL_OS_SYSTEM"
+    }
+    fn error_message(&self) -> String {
+        self.0.clone()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn user_async<'js, T, F, C>(ctx: &Ctx<'js>, work: F, convert: C) -> Result<Value<'js>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> std::result::Result<T, os_core::UserError> + Send + 'static,
+    C: for<'c> FnOnce(&Ctx<'c>, T) -> Result<Value<'c>> + Send + 'static,
+{
+    if !crate::nss_limit::try_acquire_nss() {
+        return Err(crate::native::throw_coded_error(
+            ctx,
+            None,
+            "VAEL_OS_BUSY",
+            "too many concurrent user lookups",
+        ));
+    }
+    let permit = crate::nss_limit::NssPermit;
+    crate::coded_job::run_async(
+        ctx,
+        "VAEL_OS_NO_RUNTIME",
+        move || {
+            let _permit = permit;
+            work().map_err(|err| UserAsyncError(err.to_string()))
+        },
+        convert,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn user_current_async_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if !args.0.is_empty() {
+        return Err(Exception::throw_type(
+            &ctx,
+            "currentAsync takes no arguments",
+        ));
+    }
+    user_async(&ctx, os_core::current_user, |ctx, user| {
+        Ok(os_user_to_js(ctx, &user)?.into_value())
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn user_lookup_async_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "lookupAsync takes exactly one argument",
+        ));
+    }
+    let key = parse_lookup_key(&ctx, &args.0[0])?;
+    user_async(
+        &ctx,
+        move || {
+            let borrowed = match &key {
+                OwnedLookupKey::Name(name) => os_core::LookupKey::Name(name),
+                OwnedLookupKey::Id(id) => os_core::LookupKey::Id(*id),
+            };
+            os_core::lookup_user(borrowed)
+        },
+        |ctx, user| match user {
+            Some(user) => Ok(os_user_to_js(ctx, &user)?.into_value()),
+            None => Ok(Value::new_null(ctx.clone())),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn user_lookup_group_async_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "lookupGroupAsync takes exactly one argument",
+        ));
+    }
+    let key = parse_lookup_key(&ctx, &args.0[0])?;
+    user_async(
+        &ctx,
+        move || {
+            let borrowed = match &key {
+                OwnedLookupKey::Name(name) => os_core::LookupKey::Name(name),
+                OwnedLookupKey::Id(id) => os_core::LookupKey::Id(*id),
+            };
+            os_core::lookup_group(borrowed)
+        },
+        |ctx, group| match group {
+            Some(group) => Ok(os_group_to_js(ctx, &group)?.into_value()),
+            None => Ok(Value::new_null(ctx.clone())),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn user_groups_async_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if args.0.len() > 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "groupsAsync takes at most one argument",
+        ));
+    }
+    let username = if args.0.is_empty() || args.0[0].is_undefined() {
+        None
+    } else {
+        Some(read_strict_string(
+            &ctx,
+            &args.0[0],
+            "username must be a string",
+            64,
+        )?)
+    };
+    user_async(
+        &ctx,
+        move || os_core::user_groups(username.as_deref()),
+        |ctx, groups| {
+            let array = Array::new(ctx.clone())?;
+            for (idx, group) in groups.iter().enumerate() {
+                let obj = os_group_to_js(ctx, group)?;
+                array.as_object().prop(
+                    idx as u32,
+                    Property::from(obj).writable().enumerable().configurable(),
+                )?;
+            }
+            freeze_native(ctx, array.as_object())?;
+            Ok(array.into_value())
+        },
+    )
+}
+
 fn user_is_elevated_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "isElevated takes no arguments"));
@@ -595,6 +767,12 @@ fn throw_signal_error(ctx: &Ctx<'_>, err: &os_core::SignalError) -> rquickjs::Er
                 Err(e) => e,
             }
         }
+        os_core::SignalError::ListenerCap => {
+            match make_coded_error(ctx, None, "VAEL_OS_SIGNAL_LISTENER_CAP", &err.to_string()) {
+                Ok(val) => ctx.throw(val),
+                Err(e) => e,
+            }
+        }
         os_core::SignalError::System(_) | os_core::SignalError::Unsupported => {
             Exception::throw_message(ctx, &err.to_string())
         }
@@ -625,6 +803,23 @@ unsafe extern "C" fn rethrow_signal_exc_job(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn worker_host_denied(ctx: &Ctx<'_>, message: &str) -> Option<rquickjs::Error> {
+    if ctx
+        .userdata::<crate::vael::VaelState>()
+        .is_some_and(|state| state.is_worker)
+    {
+        Some(
+            match make_coded_error(ctx, None, "VAEL_OS_PERMISSION_DENIED", message) {
+                Ok(val) => ctx.throw(val),
+                Err(err) => err,
+            },
+        )
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn register_signal_listener<'js>(
     ctx: Ctx<'js>,
     args: Rest<Value<'js>>,
@@ -635,6 +830,9 @@ fn register_signal_listener<'js>(
             &ctx,
             "vael:os/signals is unavailable in virtual-fs mode",
         ));
+    }
+    if let Some(err) = worker_host_denied(&ctx, "workers cannot subscribe to process signals") {
+        return Err(err);
     }
     let fn_name = if is_once { "once" } else { "on" };
     if args.0.len() != 2 {
@@ -660,82 +858,126 @@ fn register_signal_listener<'js>(
     };
 
     let disposed = Arc::new(AtomicBool::new(false));
-    let op_id = reactor
-        .borrow_mut()
-        .create_stream_op(&ctx, false, None, handler.clone())?;
-    let completions = reactor.borrow().completions_handle();
-    let disposed_cb = Arc::clone(&disposed);
-    let subscription = match os_core::subscribe_signal(
-        sig,
-        Arc::new(move |delivered_sig| {
-            if disposed_cb.load(Ordering::Acquire) {
-                return;
-            }
-            let disposed_stream = Arc::clone(&disposed_cb);
-            let sig_name = delivered_sig.as_str();
-            let _ = completions.push_stream(
-                op_id,
-                Box::new(move |ctx, cb| {
-                    if disposed_stream.load(Ordering::Acquire) {
-                        return Ok(false);
-                    }
-                    if is_once {
-                        disposed_stream.store(true, Ordering::Release);
-                        if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
-                            state
-                                .os_signal_listeners
-                                .borrow_mut()
-                                .retain(|entry| entry.id != listener_id);
-                        }
-                    }
-                    if let Err(err) = cb.call::<_, Value<'_>>((sig_name,)) {
-                        if matches!(err, rquickjs::Error::Exception) && ctx.has_exception() {
-                            let exc = ctx.catch();
-                            // SAFETY: `ctx` is active and `JS_EnqueueJob` duplicates `exc`.
-                            let rc = unsafe {
-                                rquickjs::qjs::JS_EnqueueJob(
-                                    ctx.as_raw().as_ptr(),
-                                    Some(rethrow_signal_exc_job),
-                                    1,
-                                    &mut exc.as_raw(),
-                                )
-                            };
-                            if rc < 0 {
-                                return Err(if ctx.has_exception() {
-                                    rquickjs::Error::Exception
-                                } else {
-                                    rquickjs::Error::Unknown
-                                });
-                            }
-                        } else {
-                            return Err(err);
-                        }
-                    }
-                    Ok(!is_once)
-                }),
-            );
-        }),
-    ) {
-        Ok(sub) => sub,
-        Err(err) => {
-            let _ = reactor.borrow_mut().cancel_op(op_id);
-            return Err(throw_signal_error(&ctx, &err));
+    let existing_op = ctx.userdata::<super::vael::VaelState>().and_then(|state| {
+        let listeners = state.os_signal_listeners.borrow();
+        let active = listeners
+            .iter()
+            .filter(|entry| entry.signal == sig && !entry.disposed.load(Ordering::Acquire))
+            .count();
+        if active >= 1024 {
+            return Some(Err(()));
         }
-    };
-
-    let sub_slot = std::sync::Mutex::new(Some(subscription));
-    let disposed_cancel = Arc::clone(&disposed);
-    reactor.borrow_mut().attach_cancel(
-        op_id,
-        crate::reactor::CancelHandle::Custom(Box::new(move || {
-            disposed_cancel.store(true, Ordering::Release);
-            if let Ok(mut guard) = sub_slot.lock()
-                && let Some(mut sub) = guard.take()
-            {
-                sub.dispose();
+        listeners
+            .iter()
+            .find(|entry| entry.signal == sig && !entry.disposed.load(Ordering::Acquire))
+            .map(|entry| Ok(entry.op_id))
+    });
+    if matches!(existing_op, Some(Err(()))) {
+        return Err(throw_signal_error(&ctx, &os_core::SignalError::ListenerCap));
+    }
+    let op_id = if let Some(Ok(shared)) = existing_op {
+        shared
+    } else {
+        let op_id = reactor
+            .borrow_mut()
+            .create_stream_op(&ctx, false, None, handler.clone())?;
+        let completions = reactor.borrow().completions_handle();
+        let subscription = match os_core::subscribe_signal(
+            sig,
+            Arc::new(move |delivered_sig| {
+                let sig_name = delivered_sig.as_str();
+                let _ = completions.push_stream(
+                    op_id,
+                    Box::new(move |ctx, _cb| {
+                        let Some(state) = ctx.userdata::<super::vael::VaelState>() else {
+                            return Ok(false);
+                        };
+                        let snapshot: Vec<(
+                            u64,
+                            bool,
+                            Persistent<Function<'static>>,
+                            Arc<AtomicBool>,
+                        )> = state
+                            .os_signal_listeners
+                            .borrow()
+                            .iter()
+                            .filter(|entry| {
+                                entry.signal == delivered_sig
+                                    && !entry.disposed.load(Ordering::Acquire)
+                            })
+                            .map(|entry| {
+                                (
+                                    entry.id,
+                                    entry.once,
+                                    entry.handler.clone(),
+                                    Arc::clone(&entry.disposed),
+                                )
+                            })
+                            .collect();
+                        for (id, once, saved, flag) in snapshot {
+                            if flag.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            if once {
+                                flag.store(true, Ordering::Release);
+                                state
+                                    .os_signal_listeners
+                                    .borrow_mut()
+                                    .retain(|entry| entry.id != id);
+                            }
+                            let handler = saved.restore(ctx)?;
+                            if let Err(err) = handler.call::<_, Value<'_>>((sig_name,)) {
+                                if matches!(err, rquickjs::Error::Exception) && ctx.has_exception()
+                                {
+                                    let exc = ctx.catch();
+                                    // SAFETY: `ctx` is active and `JS_EnqueueJob` duplicates `exc`.
+                                    let rc = unsafe {
+                                        rquickjs::qjs::JS_EnqueueJob(
+                                            ctx.as_raw().as_ptr(),
+                                            Some(rethrow_signal_exc_job),
+                                            1,
+                                            &mut exc.as_raw(),
+                                        )
+                                    };
+                                    if rc < 0 {
+                                        return Err(if ctx.has_exception() {
+                                            rquickjs::Error::Exception
+                                        } else {
+                                            rquickjs::Error::Unknown
+                                        });
+                                    }
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        let still = state.os_signal_listeners.borrow().iter().any(|entry| {
+                            entry.op_id == op_id && !entry.disposed.load(Ordering::Acquire)
+                        });
+                        Ok(still)
+                    }),
+                );
+            }),
+        ) {
+            Ok(sub) => sub,
+            Err(err) => {
+                let _ = reactor.borrow_mut().cancel_op(op_id);
+                return Err(throw_signal_error(&ctx, &err));
             }
-        })),
-    );
+        };
+        let sub_slot = std::sync::Mutex::new(Some(subscription));
+        reactor.borrow_mut().attach_cancel(
+            op_id,
+            crate::reactor::CancelHandle::Custom(Box::new(move || {
+                if let Ok(mut guard) = sub_slot.lock()
+                    && let Some(mut sub) = guard.take()
+                {
+                    sub.dispose();
+                }
+            })),
+        );
+        op_id
+    };
 
     if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
         state
@@ -747,6 +989,7 @@ fn register_signal_listener<'js>(
                 signal: sig,
                 handler: Persistent::save(&ctx, handler),
                 disposed: Arc::clone(&disposed),
+                once: is_once,
             });
     }
 
@@ -760,7 +1003,14 @@ fn register_signal_listener<'js>(
                 .os_signal_listeners
                 .borrow_mut()
                 .retain(|entry| entry.id != listener_id);
-            let _ = state.reactor.borrow_mut().cancel_op(op_id);
+            let still = state
+                .os_signal_listeners
+                .borrow()
+                .iter()
+                .any(|entry| entry.op_id == op_id && !entry.disposed.load(Ordering::Acquire));
+            if !still {
+                let _ = state.reactor.borrow_mut().cancel_op(op_id);
+            }
         }
         Ok(())
     })?
@@ -775,6 +1025,47 @@ fn register_signal_listener<'js>(
     sub_obj.prop(atom, Property::from(dispose_fn))?;
     freeze_native(&ctx, &sub_obj)?;
     Ok(sub_obj)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_arch = "wasm32"))]
+fn signals_raise_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if let Some(err) = worker_host_denied(&ctx, "workers cannot raise process signals") {
+        return Err(err);
+    }
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "raise takes exactly one argument",
+        ));
+    }
+    let signal = &args.0[0];
+    if signal.is_number() {
+        let num = signal
+            .as_number()
+            .ok_or_else(|| Exception::throw_type(&ctx, "signal must be a string or number"))?;
+        if !num.is_finite() || num.fract() != 0.0 || !(0.0..=64.0).contains(&num) {
+            return Err(Exception::throw_range(
+                &ctx,
+                "signal number must be an integer in 0..=64",
+            ));
+        }
+        os_core::send_signal(
+            std::process::id(),
+            os_core::SignalSendTarget::Number(num as i32),
+        )
+        .map_err(|err| throw_signal_error(&ctx, &err))?;
+        return Ok(Value::new_undefined(ctx));
+    }
+    let text = read_strict_string(&ctx, signal, "signal must be a string or number", 64)?;
+    let Some(sig) = os_core::Signal::from_name(&text) else {
+        return Err(Exception::throw_type(
+            &ctx,
+            &format!("unsupported signal: {text}"),
+        ));
+    };
+    os_core::raise_signal(sig).map_err(|err| throw_signal_error(&ctx, &err))?;
+    Ok(Value::new_undefined(ctx))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -841,12 +1132,17 @@ fn signals_off_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
         if let Some(idx) = match_idx {
             let entry = listeners.remove(idx);
             entry.disposed.store(true, Ordering::Release);
-            matched_op = Some(entry.op_id);
+            let still = listeners
+                .iter()
+                .any(|other| other.op_id == entry.op_id && !other.disposed.load(Ordering::Acquire));
+            if !still {
+                matched_op = Some(entry.op_id);
+            }
+            if let Some(op_id) = matched_op {
+                let _ = state.reactor.borrow_mut().cancel_op(op_id);
+            }
+            return Ok(true);
         }
-    }
-    if let Some(op_id) = matched_op {
-        let _ = state.reactor.borrow_mut().cancel_op(op_id);
-        return Ok(true);
     }
     Ok(false)
 }
@@ -859,6 +1155,9 @@ fn signals_wait_for_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Val
                 ctx,
                 "vael:os/signals is unavailable in virtual-fs mode",
             ));
+        }
+        if let Some(err) = worker_host_denied(ctx, "workers cannot wait for process signals") {
+            return Err(err);
         }
         if args.0.is_empty() || args.0.len() > 2 {
             return Err(Exception::throw_type(ctx, "waitFor takes 1 or 2 arguments"));
@@ -937,6 +1236,9 @@ fn signals_send_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
             &ctx,
             "vael:os/signals is unavailable in virtual-fs mode",
         ));
+    }
+    if let Some(err) = worker_host_denied(&ctx, "workers cannot signal other processes") {
+        return Err(err);
     }
     if args.0.is_empty() || args.0.len() > 2 {
         return Err(Exception::throw_type(&ctx, "send takes 1 or 2 arguments"));
@@ -1182,6 +1484,43 @@ fn process_info_to_js<'js>(ctx: &Ctx<'js>, info: &os_core::ProcessInfo) -> Resul
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn read_proc_query<'js>(
+    ctx: &Ctx<'js>,
+    value: Option<&Value<'js>>,
+    allow_case: bool,
+) -> Result<(os_core::ProcQuery, bool)> {
+    let mut query = os_core::ProcQuery::default();
+    let mut case_sensitive = !cfg!(target_os = "windows");
+    parse_options(ctx, value, "options must be an object", |ctx, key, val| {
+        if key == "maxProcesses" && !val.is_undefined() {
+            let num = val.as_number().ok_or_else(|| {
+                Exception::throw_type(ctx, "options.maxProcesses must be a number")
+            })?;
+            if !num.is_finite()
+                || num.fract() != 0.0
+                || num < 1.0
+                || num > (os_core::MAX_PROCESS_COUNT as f64)
+            {
+                return Err(Exception::throw_range(
+                    ctx,
+                    "options.maxProcesses must be a safe integer between 1 and 65536",
+                ));
+            }
+            query.max_processes = num as usize;
+        } else if key == "includeCmdline" && !val.is_undefined() {
+            query.include_cmdline = val.as_bool().ok_or_else(|| {
+                Exception::throw_type(ctx, "options.includeCmdline must be a boolean")
+            })?;
+        } else if allow_case && key == "caseSensitive" && !val.is_undefined() {
+            case_sensitive = val.as_bool().ok_or_else(|| {
+                Exception::throw_type(ctx, "options.caseSensitive must be a boolean")
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok((query, case_sensitive))
+}
+
 fn throw_proc_error(ctx: &Ctx<'_>, err: &os_core::ProcError) -> rquickjs::Error {
     match err {
         os_core::ProcError::InvalidInput(msg) => Exception::throw_type(ctx, msg),
@@ -1222,10 +1561,17 @@ fn proc_list_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>
             "vael:os/proc is unavailable in virtual-fs mode",
         ));
     }
-    if !args.0.is_empty() {
-        return Err(Exception::throw_type(&ctx, "list takes no arguments"));
+    if let Some(err) = worker_host_denied(&ctx, "workers cannot inspect other processes") {
+        return Err(err);
     }
-    let list = os_core::list_processes().map_err(|err| throw_proc_error(&ctx, &err))?;
+    if args.0.len() > 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "list takes at most one argument",
+        ));
+    }
+    let query = read_proc_query(&ctx, args.0.first(), false)?.0;
+    let list = os_core::list_processes_with(query).map_err(|err| throw_proc_error(&ctx, &err))?;
     let array = Array::new(ctx.clone())?;
     for (idx, info) in list.iter().enumerate() {
         let obj = process_info_to_js(&ctx, info)?;
@@ -1246,14 +1592,15 @@ fn proc_get_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
             "vael:os/proc is unavailable in virtual-fs mode",
         ));
     }
-    if args.0.len() != 1 {
-        return Err(Exception::throw_type(
-            &ctx,
-            "get takes exactly one argument",
-        ));
+    if let Some(err) = worker_host_denied(&ctx, "workers cannot inspect other processes") {
+        return Err(err);
+    }
+    if args.0.is_empty() || args.0.len() > 2 {
+        return Err(Exception::throw_type(&ctx, "get takes 1 or 2 arguments"));
     }
     let pid = read_strict_pid(&ctx, &args.0[0])?;
-    match os_core::get_process(pid) {
+    let query = read_proc_query(&ctx, args.0.get(1), false)?.0;
+    match os_core::get_process_with(pid, query) {
         Ok(Some(info)) => Ok(process_info_to_js(&ctx, &info)?.into_value()),
         Ok(None) => Ok(Value::new_null(ctx)),
         Err(err) => Err(throw_proc_error(&ctx, &err)),
@@ -1268,6 +1615,9 @@ fn proc_find_by_name_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ar
             "vael:os/proc is unavailable in virtual-fs mode",
         ));
     }
+    if let Some(err) = worker_host_denied(&ctx, "workers cannot inspect other processes") {
+        return Err(err);
+    }
     if args.0.is_empty() || args.0.len() > 2 {
         return Err(Exception::throw_type(
             &ctx,
@@ -1275,22 +1625,8 @@ fn proc_find_by_name_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ar
         ));
     }
     let name = read_strict_string(&ctx, &args.0[0], "name must be a string", 4096)?;
-    let default_cs = !cfg!(target_os = "windows");
-    let mut case_sensitive = default_cs;
-    parse_options(
-        &ctx,
-        args.0.get(1),
-        "options must be an object",
-        |ctx, key, cs_val| {
-            if key == "caseSensitive" && !cs_val.is_undefined() {
-                case_sensitive = cs_val.as_bool().ok_or_else(|| {
-                    Exception::throw_type(ctx, "options.caseSensitive must be a boolean")
-                })?;
-            }
-            Ok(())
-        },
-    )?;
-    let list = os_core::find_processes_by_name(&name, case_sensitive)
+    let (query, case_sensitive) = read_proc_query(&ctx, args.0.get(1), true)?;
+    let list = os_core::find_processes_by_name_with(&name, case_sensitive, query)
         .map_err(|err| throw_proc_error(&ctx, &err))?;
     let array = Array::new(ctx.clone())?;
     for (idx, info) in list.iter().enumerate() {
@@ -1340,14 +1676,14 @@ fn zero_arg_opt_dir<'js>(
     opt_path_to_js(&ctx, resolver())
 }
 
-fn temp_dir_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
+fn temp_dir_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "tempDir takes no arguments"));
     }
     if is_virtual_fs(&ctx) {
-        return Ok("/tmp".to_owned());
+        return Ok(Value::new_null(ctx));
     }
-    Ok(path_to_string(os_core::temp_dir()))
+    opt_path_to_js(&ctx, Some(os_core::temp_dir()))
 }
 
 fn special_folder_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
@@ -1363,6 +1699,17 @@ fn special_folder_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
     }
     let js_str = JsString::from_value(val.clone())
         .map_err(|_| Exception::throw_type(&ctx, "folder must be a string"))?;
+    if js_str
+        .clone()
+        .to_cstring()
+        .map(|cstr| cstr.len() > 128)
+        .unwrap_or(true)
+    {
+        return Err(Exception::throw_range(
+            &ctx,
+            "input exceeds maximum byte length",
+        ));
+    }
     let name = js_str
         .to_string()
         .map_err(|_| Exception::throw_type(&ctx, "folder must be a valid string"))?;
@@ -1491,7 +1838,7 @@ pub(super) fn release_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         &object,
         "parseOsRelease",
         Function::new(ctx.clone(), parse_os_release_fn)?,
-        1,
+        2,
     )?;
     define_method(
         &object,
@@ -1529,13 +1876,37 @@ pub(super) fn user_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         &object,
         "groups",
         Function::new(ctx.clone(), user_groups_fn)?,
-        0,
+        1,
     )?;
     define_method(
         &object,
         "isElevated",
         Function::new(ctx.clone(), user_is_elevated_fn)?,
         0,
+    )?;
+    define_method(
+        &object,
+        "currentAsync",
+        Function::new(ctx.clone(), user_current_async_fn)?,
+        0,
+    )?;
+    define_method(
+        &object,
+        "lookupAsync",
+        Function::new(ctx.clone(), user_lookup_async_fn)?,
+        1,
+    )?;
+    define_method(
+        &object,
+        "lookupGroupAsync",
+        Function::new(ctx.clone(), user_lookup_group_async_fn)?,
+        1,
+    )?;
+    define_method(
+        &object,
+        "groupsAsync",
+        Function::new(ctx.clone(), user_groups_async_fn)?,
+        1,
     )?;
     freeze_native(ctx, &object)?;
     Ok(object)
@@ -1569,12 +1940,18 @@ pub(super) fn signals_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         &object,
         "waitFor",
         Function::new(ctx.clone(), signals_wait_for_fn)?,
-        1,
+        2,
     )?;
     define_method(
         &object,
         "send",
         Function::new(ctx.clone(), signals_send_fn)?,
+        2,
+    )?;
+    define_method(
+        &object,
+        "raise",
+        Function::new(ctx.clone(), signals_raise_fn)?,
         1,
     )?;
     freeze_native(ctx, &object)?;
@@ -1652,7 +2029,7 @@ pub(super) fn proc_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         &object,
         "findByName",
         Function::new(ctx.clone(), proc_find_by_name_fn)?,
-        1,
+        2,
     )?;
     define_method(
         &object,

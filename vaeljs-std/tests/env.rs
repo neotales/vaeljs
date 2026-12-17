@@ -18,7 +18,8 @@ fn memory_store_respects_unix_and_windows_key_casing() {
     unix.set("EMPTY", "").unwrap();
     assert!(unix.has("EMPTY"));
     assert_eq!(unix.get("EMPTY").as_deref(), Some(""));
-    assert!(!unix.to_object().contains_key("EMPTY"));
+    assert!(unix.to_object().contains_key("EMPTY"));
+    assert_eq!(unix.to_object().get("EMPTY").map(String::as_str), Some(""));
 
     let mut win = MemoryEnvStore::new(Platform::Windows);
     win.set("Path", r"C:\Windows").unwrap();
@@ -101,6 +102,7 @@ fn expand_supports_all_bash_parameter_operators_and_escaping() {
             windows_variables: false,
             unix_assignment: true,
             commands: CommandSubstitutionOptions::default(),
+            max_output_size: vaeljs_std::env::DEFAULT_EXPAND_MAX_OUTPUT,
         };
         expand(tpl, &mut opts)
     };
@@ -349,6 +351,17 @@ fn process_env_writers_validate_before_host_mutation() {
     let nul_value = unsafe { vaeljs_std::env::process::set("GOOD_KEY", "x\0y") }
         .expect_err("NUL value must be rejected");
     assert_eq!(nul_value.code(), EnvErrorCode::NulValue);
+}
+
+#[test]
+fn memory_store_rejects_key_cap() {
+    let mut store = MemoryEnvStore::new(Platform::Unix);
+    for i in 0..8 {
+        store.set(&format!("K{i}"), "v").unwrap();
+    }
+    store
+        .set(&"K".repeat(vaeljs_std::env::MAX_ENV_BYTES), "v")
+        .unwrap_err();
 }
 
 #[test]

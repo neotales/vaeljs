@@ -37,8 +37,6 @@ use rquickjs::Array;
 use zeroize::Zeroizing;
 
 use crate::native::freeze_native;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::native::make_coded_error;
 #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
 use crate::native::parse_options;
 use crate::native::throw_coded_error;
@@ -78,6 +76,13 @@ pub(super) mod unix;
     )
 ))]
 pub(super) const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+#[cfg(any(
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
+    all(feature = "vael-linux", not(target_arch = "wasm32")),
+    all(feature = "vael-freebsd", not(target_arch = "wasm32")),
+    all(feature = "vael-os-facades", not(target_arch = "wasm32"))
+))]
 pub(super) const MAX_STRING_ARG_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(any(
     all(feature = "vael-linux", not(target_arch = "wasm32")),
@@ -331,11 +336,18 @@ pub(super) fn parse_required_options<'js>(
     parse_options(ctx, Some(val), type_msg, on_field)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) trait IntoCodedError: Send + 'static {
-    fn error_code(&self) -> &'static str;
-    fn error_message(&self) -> String;
-}
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        feature = "vael-os",
+        feature = "vael-unix",
+        feature = "vael-linux",
+        feature = "vael-darwin",
+        feature = "vael-freebsd",
+        feature = "vael-os-facades"
+    )
+))]
+pub(crate) use crate::coded_job::{IntoCodedError, run_async};
 
 #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
 impl IntoCodedError for vaeljs_std::unix::UnixError {
@@ -397,49 +409,8 @@ impl IntoCodedError for vaeljs_std::os_facades::service::ServiceError {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn run_async<'js, F, T, E>(
-    ctx: &Ctx<'js>,
-    system_code: &'static str,
-    work: F,
-    convert: impl for<'c> FnOnce(&Ctx<'c>, T) -> Result<Value<'c>> + Send + 'static,
-) -> Result<Value<'js>>
-where
-    F: FnOnce() -> std::result::Result<T, E> + Send + 'static,
-    T: Send + 'static,
-    E: IntoCodedError,
-{
-    let state = ctx
-        .userdata::<super::vael::VaelState>()
-        .ok_or(rquickjs::Error::Unknown)?;
-    let mut reactor = state.reactor.borrow_mut();
-    let completions = reactor.completions_handle();
-    let (op_id, promise) = reactor.create_promise(ctx, false, None)?;
-    let job = Box::new(move || {
-        let res = work();
-        completions.push_resolve(
-            op_id,
-            Box::new(move |ctx| match res {
-                Ok(val) => Ok(crate::reactor::JsOutcome::Resolve(convert(ctx, val)?)),
-                Err(err) => Ok(crate::reactor::JsOutcome::Reject(make_coded_error(
-                    ctx,
-                    None,
-                    err.error_code(),
-                    &err.error_message(),
-                )?)),
-            }),
-        );
-    });
-    if let Err(err) = reactor.spawn_worker(job) {
-        let _ = reactor.cancel_op(op_id);
-        let msg = match err {
-            crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
-            crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
-        };
-        return Err(throw_coded_error(ctx, None, system_code, msg));
-    }
-    Ok(promise.into_value())
-}
+#[cfg(all(not(target_arch = "wasm32"), feature = "vael-unix"))]
+pub(crate) use crate::nss_limit::{NssPermit, try_acquire_nss};
 
 #[cfg(all(
     not(target_arch = "wasm32"),

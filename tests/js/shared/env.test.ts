@@ -440,7 +440,7 @@ test("invalid keys, __proto__ safety, sparse joinPath, option bounds, error code
         assert.strictEquals(proxy["__proto__"], undefined);
         set("__proto__", "safe-value");
         const snap = toObject();
-        assert.strictEquals(Object.getPrototypeOf(snap), Object.prototype);
+        assert.strictEquals(Object.getPrototypeOf(snap), null);
         assert.strictEquals(Object.getOwnPropertyDescriptor(snap, "__proto__")?.value, "safe-value");
         assert.strictEquals((Object.prototype as Record<string, unknown>)["__proto__"] === "safe-value", false);
     } finally {

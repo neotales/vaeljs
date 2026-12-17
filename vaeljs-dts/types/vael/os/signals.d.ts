@@ -217,6 +217,9 @@ declare module "vael:os/signals" {
   /**
    * Send a signal to a single target PID (`pid >= 1`).
    *
+   * This is not limited to the caller or its children. Any task of the same
+   * UID can be signaled. `raise` delivers a signal to the caller.
+   *
    * Defaults to `"SIGTERM"`. Signal `0` performs a liveness/permission probe.
    * On Windows, supports `0`, `"SIGTERM"`, and `"SIGKILL"` via `OpenProcess`
    * and `TerminateProcess`.
@@ -238,4 +241,15 @@ declare module "vael:os/signals" {
    * @since 0.0.0-alpha.8
    */
   export function send(pid: number, signal?: SignalName | number): void;
+
+  /**
+   * Deliver `signal` to the caller.
+   *
+   * @example
+   * ```ts
+   * import { raise } from "vael:os/signals";
+   * raise("SIGCONT");
+   * ```
+   */
+  export function raise(signal: SignalName | number): void;
 }

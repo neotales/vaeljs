@@ -30,6 +30,11 @@ function createVaelExec(deps) {
     const opDecodeUtf8Lossy = ops.op_vael_exec_decode_utf8_lossy;
     const opSpawn = ops.op_vael_exec_spawn;
     const opChildWriteStdin = ops.op_vael_exec_child_write_stdin;
+    const opChildCancel = ops.op_vael_exec_child_cancel;
+    const opChildBeginCancel = ops.op_vael_exec_child_begin_cancel;
+    const opChildEndCancel = ops.op_vael_exec_child_end_cancel;
+    const opChildCancelOp = ops.op_vael_exec_child_cancel_op;
+    const opCloneBudgeted = ops.op_vael_exec_clone_budgeted_bytes;
     const opChildCloseStdin = ops.op_vael_exec_child_close_stdin;
     const opChildReadStdout = ops.op_vael_exec_child_read_stdout;
     const opChildReadStderr = ops.op_vael_exec_child_read_stderr;
@@ -63,8 +68,19 @@ function createVaelExec(deps) {
     const mapForEach = Function.prototype.call.bind(Map.prototype.forEach);
     const hasOwn = Object.hasOwn;
     const arrayIsArray = Array.isArray;
+    const mathFloor = Math.floor;
     const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
-    const arrayPush = Function.prototype.call.bind(Array.prototype.push);
+    function copyIndexed(src) {
+        const out = [];
+        const n = src.length;
+        for (let i = 0; i < n; i += 1) {
+            defineOwn(out, i, src[i], true, true);
+        }
+        return out;
+    }
+    function pushOwn(arr, value) {
+        defineOwn(arr, arr.length, value, true, true);
+    }
     const arrayPop = Function.prototype.call.bind(Array.prototype.pop);
     const stringSplit = Function.prototype.call.bind(String.prototype.split);
     const stringIncludes = Function.prototype.call.bind(String.prototype.includes);
@@ -182,11 +198,25 @@ function createVaelExec(deps) {
         if (outcome.name === "NotFoundOnPathError") {
             throw new NotFoundOnPathError(outcome.fileName, outcome.message);
         }
+        let output;
+        if (outcome.stdout !== undefined || outcome.stderr !== undefined) {
+            output = new Output(outputToken, {
+                __proto__: null,
+                code: outcome.exitCode === undefined ? -1 : outcome.exitCode,
+                signal: outcome.signal === undefined ? null : outcome.signal,
+                success: false,
+                stdout: outcome.stdout === undefined ? new makeUint8Array(0) : outcome.stdout,
+                stderr: outcome.stderr === undefined ? new makeUint8Array(0) : outcome.stderr,
+                timedOut: false,
+                truncated: false,
+            }, outcome.fileName);
+        }
         throw new CommandError(outcome.code, outcome.message, {
             __proto__: null,
             exitCode: outcome.exitCode,
             signal: outcome.signal,
             fileName: outcome.fileName,
+            output,
         });
     }
 
@@ -215,6 +245,8 @@ function createVaelExec(deps) {
         #success;
         #stdout;
         #stderr;
+        #stdoutCopy;
+        #stderrCopy;
         #timedOut;
         #truncated;
         #fileName;
@@ -247,11 +279,19 @@ function createVaelExec(deps) {
         }
 
         get stdout() {
-            return copyBytes(this.#stdout);
+            if (this.#stdoutCopy === undefined) {
+                const stdout = this.#stdout === undefined ? new makeUint8Array(0) : this.#stdout;
+                this.#stdoutCopy = opCloneBudgeted(stdout);
+            }
+            return this.#stdoutCopy;
         }
 
         get stderr() {
-            return copyBytes(this.#stderr);
+            if (this.#stderrCopy === undefined) {
+                const stderr = this.#stderr === undefined ? new makeUint8Array(0) : this.#stderr;
+                this.#stderrCopy = opCloneBudgeted(stderr);
+            }
+            return this.#stderrCopy;
         }
 
         get timedOut() {
@@ -267,7 +307,8 @@ function createVaelExec(deps) {
             if (arguments.length !== 0) {
                 throw new makeTypeError("text takes no arguments");
             }
-            return unwrapExec(opDecodeUtf8Lossy(this.#stdout));
+            const stdout = this.#stdout === undefined ? new makeUint8Array(0) : this.#stdout;
+            return unwrapExec(opDecodeUtf8Lossy(stdout));
         }
 
         /** Split decoded `stdout` into lines. */
@@ -291,7 +332,8 @@ function createVaelExec(deps) {
             if (arguments.length !== 0) {
                 throw new makeTypeError("errorText takes no arguments");
             }
-            return unwrapExec(opDecodeUtf8Lossy(this.#stderr));
+            const stderr = this.#stderr === undefined ? new makeUint8Array(0) : this.#stderr;
+            return unwrapExec(opDecodeUtf8Lossy(stderr));
         }
 
         /** Split decoded `stderr` into lines. */
@@ -365,7 +407,13 @@ function createVaelExec(deps) {
     freeze(Output.prototype);
     freeze(Output);
 
+    const FinalizationRegistryCtor = deps.FinalizationRegistry || FinalizationRegistry;
     const childDisposers = new WeakMap();
+    const childAbortUnbinds = new WeakMap();
+    const weakMapDelete = Function.prototype.call.bind(WeakMap.prototype.delete);
+    const childFinalizers = new FinalizationRegistryCtor((id) => {
+        opChildDispose(id);
+    });
     const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
     const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
 
@@ -374,6 +422,88 @@ function createVaelExec(deps) {
             __proto__: null,
             fileName,
         });
+    }
+
+    function abortedError(fileName) {
+        return new CommandError("VAEL_EXEC_ABORTED", "exec operation aborted", {
+            __proto__: null,
+            fileName,
+        });
+    }
+
+    function parseIoOptions(options, label) {
+        if (options === undefined) {
+            return { __proto__: null, signal: undefined, timeoutMs: 0 };
+        }
+        if (typeof options !== "object" || options === null || arrayIsArray(options)) {
+            throw new makeTypeError(`${label} options must be a plain object`);
+        }
+        let signal;
+        let timeoutMs = 0;
+        if (hasOwn(options, "signal") && options.signal !== undefined && options.signal !== null) {
+            signal = options.signal;
+            if (typeof signal !== "object" || typeof signal.addEventListener !== "function") {
+                throw new makeTypeError("signal must be an AbortSignal");
+            }
+        }
+        const rawTimeout = hasOwn(options, "timeoutMs") && options.timeoutMs !== undefined
+            ? options.timeoutMs
+            : hasOwn(options, "timeout")
+              ? options.timeout
+              : undefined;
+        if (rawTimeout !== undefined) {
+            if (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout <= 0) {
+                throw new makeTypeError("timeoutMs must be a positive number");
+            }
+            const clamped = rawTimeout < 1 ? 1 : mathFloor(rawTimeout);
+            timeoutMs = clamped > 0x7fffffff ? 0x7fffffff : clamped;
+        }
+        return { __proto__: null, signal, timeoutMs };
+    }
+
+    function bindAbort(signal, onAbort) {
+        if (signal === undefined) return function () {};
+        if (signal.aborted) {
+            onAbort();
+            return function () {};
+        }
+        const listener = function () {
+            onAbort();
+        };
+        signal.addEventListener("abort", listener, { once: true });
+        return function () {
+            if (typeof signal.removeEventListener === "function") {
+                signal.removeEventListener("abort", listener);
+            }
+        };
+    }
+
+    function clearCommandAbort(child) {
+        const unbind = weakMapGet(childAbortUnbinds, child);
+        if (typeof unbind === "function") {
+            weakMapDelete(childAbortUnbinds, child);
+            unbind();
+        }
+    }
+
+    async function withCancelSlot(id, signal, onAbort, body) {
+        let opId = 0;
+        let unbind = function () {};
+        try {
+            const begun = opChildBeginCancel(id);
+            opId = begun && begun.ok ? begun.id : 0;
+            unbind = bindAbort(signal, function () {
+                onAbort(opId);
+            });
+            return await body(opId);
+        } finally {
+            if (opId) opChildEndCancel(id, opId);
+            try {
+                unbind();
+            } catch {
+                // A throwing removeEventListener must not skip the slot release above.
+            }
+        }
     }
 
     /**
@@ -395,10 +525,17 @@ function createVaelExec(deps) {
             this.#id = id;
             this.#pid = pid;
             this.#fileName = fileName;
+            childFinalizers.register(this, id, this);
             weakMapSet(childDisposers, this, async () => {
                 if (this.#disposed) return;
                 this.#disposed = true;
+                childFinalizers.unregister(this);
                 const res = await opChildDispose(this.#id);
+                try {
+                    clearCommandAbort(this);
+                } catch {
+                    // Native disposal already ran. A throwing unbind must not skip it.
+                }
                 if (!res.ok) throwExec(res);
             });
             freeze(this);
@@ -408,13 +545,20 @@ function createVaelExec(deps) {
             return this.#pid;
         }
 
-        async writeStdin(data) {
-            if (arguments.length !== 1) {
-                throw new makeTypeError("writeStdin takes exactly one argument");
+        async writeStdin(data, options) {
+            if (arguments.length < 1 || arguments.length > 2) {
+                throw new makeTypeError("writeStdin takes one or two arguments");
             }
             if (this.#disposed) throw disposedChildError(this.#fileName);
-            const res = await opChildWriteStdin(this.#id, data);
-            if (!res.ok) throwExec(res);
+            const io = parseIoOptions(options, "writeStdin");
+            if (io.signal && io.signal.aborted) throw abortedError(this.#fileName);
+            const childId = this.#id;
+            await withCancelSlot(childId, io.signal, (opId) => {
+                opChildCancelOp(childId, opId);
+            }, async (opId) => {
+                const res = await opChildWriteStdin(childId, data, io.timeoutMs, opId);
+                if (!res.ok) throwExec(res);
+            });
         }
 
         closeStdin() {
@@ -426,20 +570,42 @@ function createVaelExec(deps) {
             if (!res.ok) throwExec(res);
         }
 
-        async readStdout(maxBytes) {
-            if (arguments.length > 1) {
-                throw new makeTypeError("readStdout takes zero or one argument");
+        async readStdout(maxBytes, options) {
+            if (arguments.length > 2) {
+                throw new makeTypeError("readStdout takes zero, one, or two arguments");
             }
             if (this.#disposed) throw disposedChildError(this.#fileName);
-            return unwrapExec(await opChildReadStdout(this.#id, maxBytes));
+            const io = parseIoOptions(
+                typeof maxBytes === "object" && maxBytes !== null ? maxBytes : options,
+                "readStdout",
+            );
+            const limit = typeof maxBytes === "number" || maxBytes === undefined ? maxBytes : undefined;
+            if (io.signal && io.signal.aborted) throw abortedError(this.#fileName);
+            const childId = this.#id;
+            return await withCancelSlot(childId, io.signal, (opId) => {
+                opChildCancelOp(childId, opId);
+            }, async (opId) => {
+                return unwrapExec(await opChildReadStdout(childId, limit, io.timeoutMs, opId));
+            });
         }
 
-        async readStderr(maxBytes) {
-            if (arguments.length > 1) {
-                throw new makeTypeError("readStderr takes zero or one argument");
+        async readStderr(maxBytes, options) {
+            if (arguments.length > 2) {
+                throw new makeTypeError("readStderr takes zero, one, or two arguments");
             }
             if (this.#disposed) throw disposedChildError(this.#fileName);
-            return unwrapExec(await opChildReadStderr(this.#id, maxBytes));
+            const io = parseIoOptions(
+                typeof maxBytes === "object" && maxBytes !== null ? maxBytes : options,
+                "readStderr",
+            );
+            const limit = typeof maxBytes === "number" || maxBytes === undefined ? maxBytes : undefined;
+            if (io.signal && io.signal.aborted) throw abortedError(this.#fileName);
+            const childId = this.#id;
+            return await withCancelSlot(childId, io.signal, (opId) => {
+                opChildCancelOp(childId, opId);
+            }, async (opId) => {
+                return unwrapExec(await opChildReadStderr(childId, limit, io.timeoutMs, opId));
+            });
         }
 
         kill(signal) {
@@ -457,15 +623,26 @@ function createVaelExec(deps) {
             }
             if (this.#disposed) throw disposedChildError(this.#fileName);
             const status = unwrapExec(opChildTryWait(this.#id));
+            if (status !== null) clearCommandAbort(this);
             return status === null ? null : freezeStatus(status);
         }
 
-        async wait() {
-            if (arguments.length !== 0) {
-                throw new makeTypeError("wait takes no arguments");
+        async wait(options) {
+            if (arguments.length > 1) {
+                throw new makeTypeError("wait takes zero or one argument");
             }
             if (this.#disposed) throw disposedChildError(this.#fileName);
-            return freezeStatus(unwrapExec(await opChildWait(this.#id)));
+            const io = parseIoOptions(options, "wait");
+            if (io.signal && io.signal.aborted) throw abortedError(this.#fileName);
+            const childId = this.#id;
+            const status = await withCancelSlot(childId, io.signal, (opId) => {
+                opChildCancelOp(childId, opId);
+                opChildKill(childId, "SIGKILL");
+            }, async (opId) => {
+                return freezeStatus(unwrapExec(await opChildWait(childId, io.timeoutMs, opId)));
+            });
+            clearCommandAbort(this);
+            return status;
         }
 
         async waitWithOutput(options) {
@@ -473,8 +650,38 @@ function createVaelExec(deps) {
                 throw new makeTypeError("waitWithOutput takes zero or one argument");
             }
             if (this.#disposed) throw disposedChildError(this.#fileName);
-            const raw = unwrapExec(await opChildOutput(this.#id, options));
-            return new Output(outputToken, raw, this.#fileName);
+            const io = parseIoOptions(options, "waitWithOutput");
+            if (io.signal && io.signal.aborted) throw abortedError(this.#fileName);
+            const childId = this.#id;
+            const fileName = this.#fileName;
+            const output = await withCancelSlot(childId, io.signal, (opId) => {
+                opChildCancelOp(childId, opId);
+            }, async (opId) => {
+                const nativeOpts = { __proto__: null };
+                if (options && hasOwn(options, "maxOutputBytes")) {
+                    nativeOpts.maxOutputBytes = options.maxOutputBytes;
+                }
+                if (io.timeoutMs > 0) nativeOpts.timeoutMs = io.timeoutMs;
+                try {
+                    const raw = unwrapExec(await opChildOutput(childId, nativeOpts, opId));
+                    return new Output(outputToken, raw, fileName);
+                } catch (err) {
+                    if (
+                        err &&
+                        (err.code === "VAEL_EXEC_OUTPUT_TOO_LARGE" ||
+                            err.code === "VAEL_EXEC_OUTPUT_BUDGET_EXCEEDED")
+                    ) {
+                        try {
+                            clearCommandAbort(this);
+                        } catch {
+                            // A throwing removeEventListener must not mask the original error.
+                        }
+                    }
+                    throw err;
+                }
+            });
+            clearCommandAbort(this);
+            return output;
         }
 
         async output() {
@@ -611,7 +818,7 @@ function createVaelExec(deps) {
     function appendActiveHandlers(registry, out) {
         mapForEach(registry, (entry) => {
             if (entry.active) {
-                arrayPush(out, entry.handler);
+                pushOwn(out, entry.handler);
             }
         });
     }
@@ -663,13 +870,13 @@ function createVaelExec(deps) {
             defineOwn(copy, "noCache", entry.noCache, true, true);
         }
         if (entry.windows !== undefined) {
-            defineOwn(copy, "windows", arraySlice(entry.windows), true, true);
+            defineOwn(copy, "windows", copyIndexed(entry.windows), true, true);
         }
         if (entry.linux !== undefined) {
-            defineOwn(copy, "linux", arraySlice(entry.linux), true, true);
+            defineOwn(copy, "linux", copyIndexed(entry.linux), true, true);
         }
         if (entry.darwin !== undefined) {
-            defineOwn(copy, "darwin", arraySlice(entry.darwin), true, true);
+            defineOwn(copy, "darwin", copyIndexed(entry.darwin), true, true);
         }
         return copy;
     }
@@ -699,11 +906,16 @@ function createVaelExec(deps) {
             const stored = { __proto__: null, name: parsed.name };
             if (parsed.executable !== undefined) stored.executable = parsed.executable;
             if (parsed.envVariable !== undefined) stored.envVariable = parsed.envVariable;
-            if (parsed.cached !== undefined) stored.cached = parsed.cached;
+            if (parsed.cached !== undefined) {
+                if (opIsExecutableFile(parsed.cached) !== true) {
+                    throw new makeTypeError("PathFinder cached path must be an executable file");
+                }
+                stored.cached = parsed.cached;
+            }
             if (parsed.noCache !== undefined) stored.noCache = parsed.noCache;
-            if (parsed.windows !== undefined) stored.windows = arraySlice(parsed.windows);
-            if (parsed.linux !== undefined) stored.linux = arraySlice(parsed.linux);
-            if (parsed.darwin !== undefined) stored.darwin = arraySlice(parsed.darwin);
+            if (parsed.windows !== undefined) stored.windows = copyIndexed(parsed.windows);
+            if (parsed.linux !== undefined) stored.linux = copyIndexed(parsed.linux);
+            if (parsed.darwin !== undefined) stored.darwin = copyIndexed(parsed.darwin);
             mapSet(this.#map, name, stored);
             return this;
         }
@@ -794,18 +1006,26 @@ function createVaelExec(deps) {
             return record;
         }
 
-        #resolveEnvOrCached(record) {
+        #remember(record, value, preview) {
+            if (record.noCache !== true && preview !== true) record.cached = value;
+            return value;
+        }
+
+        #resolveEnvOrCached(record, preview) {
             if (record.envVariable !== undefined && record.envVariable.length > 0) {
                 const rawEnv = opEnvVar(record.envVariable);
                 if (rawEnv !== null && rawEnv !== undefined && rawEnv.length > 0) {
                     const expanded = opExpandEnvPath(rawEnv);
                     if (expanded !== null && expanded !== undefined && expanded.length > 0) {
-                        if (record.noCache !== true && record.cached === expanded) {
+                        if (
+                            record.noCache !== true &&
+                            record.cached === expanded &&
+                            opIsExecutableFile(expanded)
+                        ) {
                             return expanded;
                         }
                         if (opIsExecutableFile(expanded)) {
-                            if (record.noCache !== true) record.cached = expanded;
-                            return expanded;
+                            return this.#remember(record, expanded, preview);
                         }
                     }
                 }
@@ -816,25 +1036,27 @@ function createVaelExec(deps) {
                 hasPathSeparator(record.executable) &&
                 opIsExecutableFile(record.executable)
             ) {
-                if (record.noCache !== true) record.cached = record.executable;
-                return record.executable;
+                return this.#remember(record, record.executable, preview);
             }
             if (record.noCache !== true && record.cached !== undefined && record.cached.length > 0) {
-                return record.cached;
+                if (opIsExecutableFile(record.cached) === true) {
+                    return record.cached;
+                }
+                record.cached = undefined;
             }
             return undefined;
         }
 
-        #resolveFallback(record) {
+        #resolveFallback(record, preview) {
             const os = opPlatform();
             const lists = [];
             if (os === "windows") {
-                if (record.windows !== undefined) arrayPush(lists, record.windows);
+                if (record.windows !== undefined) pushOwn(lists, record.windows);
             } else if (os === "darwin") {
-                if (record.darwin !== undefined) arrayPush(lists, record.darwin);
-                if (record.linux !== undefined) arrayPush(lists, record.linux);
+                if (record.darwin !== undefined) pushOwn(lists, record.darwin);
+                if (record.linux !== undefined) pushOwn(lists, record.linux);
             } else {
-                if (record.linux !== undefined) arrayPush(lists, record.linux);
+                if (record.linux !== undefined) pushOwn(lists, record.linux);
             }
             for (let li = 0; li < lists.length; li += 1) {
                 const candidates = lists[li];
@@ -846,46 +1068,43 @@ function createVaelExec(deps) {
                         expanded.length > 0 &&
                         opIsExecutableFile(expanded)
                     ) {
-                        if (record.noCache !== true) record.cached = expanded;
-                        return expanded;
+                        return this.#remember(record, expanded, preview);
                     }
                 }
             }
             return undefined;
         }
 
-        findExeSync(name) {
-            if (arguments.length !== 1) {
+        findExeSync(name, preview) {
+            if (arguments.length < 1 || arguments.length > 2) {
                 throw new makeTypeError("PathFinder.findExeSync takes exactly one argument");
             }
             const record = this.#ensureRecord(name);
-            const early = this.#resolveEnvOrCached(record);
+            const early = this.#resolveEnvOrCached(record, preview);
             if (early !== undefined) return early;
 
             const target = record.executable !== undefined ? record.executable : name;
             const onPath = whichSync(target);
             if (onPath !== null && onPath !== undefined) {
-                if (record.noCache !== true) record.cached = onPath;
-                return onPath;
+                return this.#remember(record, onPath, preview);
             }
-            return this.#resolveFallback(record);
+            return this.#resolveFallback(record, preview);
         }
 
-        async findExe(name) {
-            if (arguments.length !== 1) {
+        async findExe(name, preview) {
+            if (arguments.length < 1 || arguments.length > 2) {
                 throw new makeTypeError("PathFinder.findExe takes exactly one argument");
             }
             const record = this.#ensureRecord(name);
-            const early = this.#resolveEnvOrCached(record);
+            const early = this.#resolveEnvOrCached(record, preview);
             if (early !== undefined) return early;
 
             const target = record.executable !== undefined ? record.executable : name;
             const onPath = await whichFn(target);
             if (onPath !== null && onPath !== undefined) {
-                if (record.noCache !== true) record.cached = onPath;
-                return onPath;
+                return this.#remember(record, onPath, preview);
             }
-            return this.#resolveFallback(record);
+            return this.#resolveFallback(record, preview);
         }
     }
     freeze(PathFinder.prototype);
@@ -909,6 +1128,7 @@ function createVaelExec(deps) {
         #killSignal;
         #killGraceMs;
         #maxOutputBytes;
+        #signal;
         #logHandler = null;
         #loggers = new makeMap();
 
@@ -934,7 +1154,10 @@ function createVaelExec(deps) {
                     );
                 }
                 program = unwrapExec(opValidateProgram(validatedArgv[0]));
-                initialArgs = arraySlice(validatedArgv, 1);
+                initialArgs = [];
+                for (let i = 1; i < validatedArgv.length; i += 1) {
+                    defineOwn(initialArgs, i - 1, validatedArgv[i], true, true);
+                }
                 options = argsOrOptions;
             } else {
                 program = unwrapExec(opValidateProgram(programOrArgv));
@@ -953,13 +1176,29 @@ function createVaelExec(deps) {
             }
 
             const parsedOpts = unwrapExec(opParseCommandOptions(options));
+            if (
+                options !== undefined &&
+                options !== null &&
+                typeof options === "object" &&
+                hasOwn(options, "signal") &&
+                options.signal !== undefined &&
+                options.signal !== null
+            ) {
+                if (
+                    typeof options.signal !== "object" ||
+                    typeof options.signal.addEventListener !== "function"
+                ) {
+                    throw new makeTypeError("signal must be an AbortSignal");
+                }
+                this.#signal = options.signal;
+            }
             this.#program = program;
             for (let i = 0; i < initialArgs.length; i += 1) {
-                arrayPush(this.#args, initialArgs[i]);
+                defineOwn(this.#args, this.#args.length, initialArgs[i], true, true);
             }
             if (parsedOpts.args !== undefined) {
                 for (let i = 0; i < parsedOpts.args.length; i += 1) {
-                    arrayPush(this.#args, parsedOpts.args[i]);
+                    defineOwn(this.#args, this.#args.length, parsedOpts.args[i], true, true);
                 }
             }
             if (parsedOpts.cwd !== undefined) this.#cwd = parsedOpts.cwd;
@@ -967,12 +1206,16 @@ function createVaelExec(deps) {
             if (parsedOpts.env !== undefined) {
                 for (let i = 0; i < parsedOpts.env.length; i += 1) {
                     const pair = parsedOpts.env[i];
-                    arrayPush(this.#envOps, ["set", pair[0], pair[1]]);
+                    if (pair[1] === null) {
+                        pushOwn(this.#envOps, ["remove", pair[0]]);
+                    } else {
+                        pushOwn(this.#envOps, ["set", pair[0], pair[1]]);
+                    }
                 }
             }
             if (parsedOpts.envRemove !== undefined) {
                 for (let i = 0; i < parsedOpts.envRemove.length; i += 1) {
-                    arrayPush(this.#envOps, ["remove", parsedOpts.envRemove[i]]);
+                    pushOwn(this.#envOps, ["remove", parsedOpts.envRemove[i]]);
                 }
             }
             if (parsedOpts.stdin !== undefined) this.#stdin = parsedOpts.stdin;
@@ -993,9 +1236,9 @@ function createVaelExec(deps) {
             const spec = {
                 __proto__: null,
                 program: programOverride !== undefined ? programOverride : this.#program,
-                args: arraySlice(this.#args),
+                args: copyIndexed(this.#args),
                 clearEnv: this.#clearEnv,
-                envOps: arraySlice(this.#envOps),
+                envOps: copyIndexed(this.#envOps),
             };
             if (this.#cwd !== undefined) spec.cwd = this.#cwd;
             if (this.#stdin !== undefined) spec.stdin = this.#stdin;
@@ -1012,12 +1255,12 @@ function createVaelExec(deps) {
             const handlers = [];
             appendActiveHandlers(globalLoggers, handlers);
             if (this.#logHandler !== null) {
-                arrayPush(handlers, this.#logHandler);
+                pushOwn(handlers, this.#logHandler);
             }
             appendActiveHandlers(this.#loggers, handlers);
             if (handlers.length === 0) return;
 
-            const loggedArgs = freeze(arraySlice(this.#args));
+            const loggedArgs = freeze(copyIndexed(this.#args));
             const event = {
                 __proto__: null,
                 file: resolvedFile,
@@ -1033,30 +1276,51 @@ function createVaelExec(deps) {
             }
         }
 
-        #prepareSync(mode) {
-            let resolvedFile = this.#program;
-            if (pathFinder.find(this.#program) !== undefined) {
-                const found = pathFinder.findExeSync(this.#program);
-                if (found === undefined) {
-                    throw new NotFoundOnPathError(this.#program);
+        #skipPathFinder() {
+            if (this.#clearEnv) return true;
+            for (let i = 0; i < this.#envOps.length; i += 1) {
+                const op = this.#envOps[i];
+                if (op && (op[0] === "set" || op[0] === "remove")) {
+                    const key = typeof op[1] === "string" ? op[1] : "";
+                    if (key === "PATH" || stringToUpperCase(key) === "PATH") return true;
                 }
-                resolvedFile = found;
             }
-            this.#runLogHooks(resolvedFile, mode);
-            return this.#specObject(resolvedFile);
+            return false;
+        }
+
+        #resolveAliasSync(preview) {
+            if (this.#skipPathFinder() || pathFinder.find(this.#program) === undefined) {
+                return this.#program;
+            }
+            const found = pathFinder.findExeSync(this.#program, preview);
+            if (this.#skipPathFinder()) return this.#program;
+            if (found === undefined) {
+                throw new NotFoundOnPathError(this.#program);
+            }
+            return found;
+        }
+
+        async #resolveAliasAsync(preview) {
+            if (this.#skipPathFinder() || pathFinder.find(this.#program) === undefined) {
+                return this.#program;
+            }
+            const found = await pathFinder.findExe(this.#program, preview);
+            if (this.#skipPathFinder()) return this.#program;
+            if (found === undefined) {
+                throw new NotFoundOnPathError(this.#program);
+            }
+            return found;
+        }
+
+        #prepareSync(mode) {
+            this.#runLogHooks(this.#resolveAliasSync(true), mode);
+            return this.#specObject(this.#resolveAliasSync(false));
         }
 
         async #prepareAsync(mode) {
-            let resolvedFile = this.#program;
-            if (pathFinder.find(this.#program) !== undefined) {
-                const found = await pathFinder.findExe(this.#program);
-                if (found === undefined) {
-                    throw new NotFoundOnPathError(this.#program);
-                }
-                resolvedFile = found;
-            }
-            this.#runLogHooks(resolvedFile, mode);
-            return this.#specObject(resolvedFile);
+            const preview = await this.#resolveAliasAsync(true);
+            this.#runLogHooks(preview, mode);
+            return this.#specObject(await this.#resolveAliasAsync(false));
         }
 
         log(handler) {
@@ -1092,7 +1356,7 @@ function createVaelExec(deps) {
             }
             const res = opValidateArg(v);
             if (!res.ok) throwExec(res);
-            arrayPush(this.#args, v);
+            pushOwn(this.#args, v);
             return this;
         }
 
@@ -1102,7 +1366,7 @@ function createVaelExec(deps) {
             }
             const validated = unwrapExec(opValidateArgs(vs));
             for (let i = 0; i < validated.length; i += 1) {
-                arrayPush(this.#args, validated[i]);
+                pushOwn(this.#args, validated[i]);
             }
             return this;
         }
@@ -1123,7 +1387,7 @@ function createVaelExec(deps) {
             }
             const res = opValidateEnvEntry(k, v);
             if (!res.ok) throwExec(res);
-            arrayPush(this.#envOps, ["set", k, v]);
+            pushOwn(this.#envOps, ["set", k, v]);
             return this;
         }
 
@@ -1133,7 +1397,11 @@ function createVaelExec(deps) {
             }
             const pairs = unwrapExec(opValidateEnvs(obj));
             for (let i = 0; i < pairs.length; i += 1) {
-                arrayPush(this.#envOps, ["set", pairs[i][0], pairs[i][1]]);
+                if (pairs[i][1] === null) {
+                    pushOwn(this.#envOps, ["remove", pairs[i][0]]);
+                } else {
+                    pushOwn(this.#envOps, ["set", pairs[i][0], pairs[i][1]]);
+                }
             }
             return this;
         }
@@ -1144,7 +1412,7 @@ function createVaelExec(deps) {
             }
             const res = opValidateEnvRemove(k);
             if (!res.ok) throwExec(res);
-            arrayPush(this.#envOps, ["remove", k]);
+            pushOwn(this.#envOps, ["remove", k]);
             return this;
         }
 
@@ -1260,6 +1528,16 @@ function createVaelExec(deps) {
             if (arguments.length !== 0) {
                 throw new makeTypeError("output takes no arguments");
             }
+            if (this.#signal !== undefined) {
+                if (this.#signal.aborted) throw abortedError(this.#program);
+                const child = this.spawn();
+                try {
+                    return await child.waitWithOutput({ signal: this.#signal });
+                } finally {
+                    const dispose = child[asyncDisposeSymbol];
+                    if (typeof dispose === "function") await dispose.call(child);
+                }
+            }
             const spec = await this.#prepareAsync("exec");
             const raw = unwrapExec(await opOutputAsync(spec));
             return new Output(outputToken, raw, spec.program);
@@ -1276,6 +1554,16 @@ function createVaelExec(deps) {
             if (arguments.length !== 0) {
                 throw new makeTypeError("status takes no arguments");
             }
+            if (this.#signal !== undefined) {
+                if (this.#signal.aborted) throw abortedError(this.#program);
+                const child = this.#spawnPrepared(true);
+                try {
+                    return await child.wait({ signal: this.#signal });
+                } finally {
+                    const dispose = child[asyncDisposeSymbol];
+                    if (typeof dispose === "function") await dispose.call(child);
+                }
+            }
             const spec = await this.#prepareAsync("run");
             return freezeStatus(unwrapExec(await opStatusAsync(spec)));
         }
@@ -1287,14 +1575,35 @@ function createVaelExec(deps) {
             return await this.status();
         }
 
+        #spawnPrepared(inheritStdio) {
+            if (this.#signal !== undefined && this.#signal.aborted) {
+                throw abortedError(this.#program);
+            }
+            const spec = this.#prepareSync("spawn");
+            if (inheritStdio === true) {
+                if (spec.stdin === undefined) spec.stdin = "inherit";
+                if (spec.stdout === undefined) spec.stdout = "inherit";
+                if (spec.stderr === undefined) spec.stderr = "inherit";
+            }
+            const res = opSpawn(spec);
+            if (!res.ok) throwExec(res);
+            const child = new ChildProcess(childToken, res.id, res.pid, spec.program);
+            if (this.#signal !== undefined) {
+                const childId = res.id;
+                const unbind = bindAbort(this.#signal, () => {
+                    opChildCancel(childId);
+                    opChildKill(childId, "SIGKILL");
+                });
+                weakMapSet(childAbortUnbinds, child, unbind);
+            }
+            return child;
+        }
+
         spawn() {
             if (arguments.length !== 0) {
                 throw new makeTypeError("spawn takes no arguments");
             }
-            const spec = this.#prepareSync("spawn");
-            const res = opSpawn(spec);
-            if (!res.ok) throwExec(res);
-            return new ChildProcess(childToken, res.id, res.pid, spec.program);
+            return this.#spawnPrepared(false);
         }
 
         async text() {

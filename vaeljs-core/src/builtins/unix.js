@@ -140,11 +140,12 @@ function createVaelUnix(deps) {
         ["umask", syncOpt1(ops.op_vael_unix_user_umask, "umask")],
     ]);
 
+    const arrayPush = Function.prototype.call.bind(Array.prototype.push);
     const signalNames = unwrap(ops.op_vael_unix_signals_list());
     const signalPairs = [];
     for (let i = 0; i < signalNames.length; i += 1) {
         const s = signalNames[i];
-        signalPairs.push([s, s]);
+        arrayPush(signalPairs, [s, s]);
     }
     const unixSignalEnum = freezeNullMod(signalPairs);
 
@@ -153,6 +154,7 @@ function createVaelUnix(deps) {
         ["isAvailable", avail(ops.op_vael_unix_signals_is_available)],
         ["listSignals", sync0(ops.op_vael_unix_signals_list, "listSignals")],
         ["signalNumber", sync1(ops.op_vael_unix_signals_number, "signalNumber")],
+        ["signalName", sync1(ops.op_vael_unix_signals_name, "signalName")],
         ["kill", syncOpt3(ops.op_vael_unix_signals_kill, "kill")],
         ["raise", sync1(ops.op_vael_unix_signals_raise, "raise")],
     ]);

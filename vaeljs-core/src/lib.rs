@@ -433,6 +433,8 @@ mod env;
 mod error;
 #[cfg(feature = "vael-exec")]
 mod exec;
+#[cfg(feature = "vael-exec")]
+mod exec_budget;
 #[cfg(feature = "vael-fetch")]
 mod fetch;
 mod fs;
@@ -479,6 +481,7 @@ mod node_vm;
 mod npm_cjs;
 #[cfg(feature = "npm")]
 mod npm_loader;
+mod nss_limit;
 mod os;
 mod path;
 #[cfg(any(
@@ -493,6 +496,8 @@ mod remote_redact;
 #[cfg(feature = "vael-resilience")]
 mod resilience_clock;
 mod runtime;
+#[cfg(feature = "vael-os-facades")]
+mod secret_wipe;
 mod ssh;
 mod stdio;
 #[cfg(feature = "vael-strings")]

@@ -196,13 +196,37 @@ fn validate_identifier(value: &str) -> Result<(), KeyringError> {
     Ok(())
 }
 
-/// Returns `true` when at least one OS keyring backend is available on this
-/// host.
-#[must_use]
-pub fn is_available() -> bool {
+/// One process-wide lock so cold `is_available` and Linux auto-selection share
+/// a single blocking Secret Service probe.
+#[cfg(all(target_os = "linux", feature = "linux"))]
+pub(super) static LINUX_KEYRING_PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(target_os = "linux", feature = "linux"))]
+fn linux_secret_service_available() -> bool {
+    use std::time::{Duration, Instant};
+    struct Cache {
+        value: bool,
+        at: Instant,
+    }
+    static CACHED: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHED.lock()
+        && let Some(cached) = guard.as_ref()
+        && Instant::now().saturating_duration_since(cached.at) < Duration::from_secs(5)
+    {
+        return cached.value;
+    }
+    let value = crate::linux::libsecret::is_available();
+    let at = Instant::now();
+    if let Ok(mut guard) = CACHED.lock() {
+        *guard = Some(Cache { value, at });
+    }
+    value
+}
+
+fn probe_available() -> bool {
     #[cfg(all(target_os = "linux", feature = "linux"))]
     {
-        crate::linux::libsecret::is_available() || crate::linux::keyring::is_available()
+        linux_secret_service_available() || crate::linux::keyring::is_available()
     }
     #[cfg(all(target_os = "macos", feature = "darwin"))]
     {
@@ -220,6 +244,43 @@ pub fn is_available() -> bool {
     {
         false
     }
+}
+
+/// Returns `true` when at least one OS keyring backend is available on this
+/// host.
+///
+/// The probe is cached for the process lifetime so repeated `isAvailable()`
+/// calls do not repeat a blocking Secret Service / D-Bus round-trip.
+#[must_use]
+pub fn is_available() -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    struct Cache {
+        value: bool,
+        at: Instant,
+    }
+    static CACHED: Mutex<Option<Cache>> = Mutex::new(None);
+    #[cfg(all(target_os = "linux", feature = "linux"))]
+    let _probe = LINUX_KEYRING_PROBE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    #[cfg(not(all(target_os = "linux", feature = "linux")))]
+    let _probe = {
+        static PROBE: Mutex<()> = Mutex::new(());
+        PROBE.lock().unwrap_or_else(|err| err.into_inner())
+    };
+    if let Ok(guard) = CACHED.lock()
+        && let Some(cached) = guard.as_ref()
+        && Instant::now().saturating_duration_since(cached.at) < Duration::from_secs(5)
+    {
+        return cached.value;
+    }
+    let value = probe_available();
+    let at = Instant::now();
+    if let Ok(mut guard) = CACHED.lock() {
+        *guard = Some(Cache { value, at });
+    }
+    value
 }
 
 /// Retrieves secret bytes for `(service, account)`.
@@ -425,15 +486,46 @@ mod linux_backend {
         let req = options.map_or(KeyringBackend::Auto, |o| o.backend);
         match req {
             KeyringBackend::Auto => {
-                if libsecret::is_available() {
-                    Ok(KeyringBackend::Libsecret)
-                } else if kctl::is_available() {
-                    Ok(KeyringBackend::LinuxKernel)
-                } else {
-                    Err(KeyringError::Unavailable(
-                        "no Linux keyring backend (libsecret or keyctl) is available",
-                    ))
+                use std::sync::Mutex;
+                use std::time::{Duration, Instant};
+                struct Cache {
+                    value: Option<KeyringBackend>,
+                    at: Instant,
                 }
+                static CACHED: Mutex<Option<Cache>> = Mutex::new(None);
+                if let Ok(guard) = CACHED.lock()
+                    && let Some(cached) = guard.as_ref()
+                    && Instant::now().saturating_duration_since(cached.at) < Duration::from_secs(5)
+                {
+                    return cached.value.ok_or(KeyringError::Unavailable(
+                        "no Linux keyring backend (libsecret or keyctl) is available",
+                    ));
+                }
+                let _probe = super::LINUX_KEYRING_PROBE
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                if let Ok(guard) = CACHED.lock()
+                    && let Some(cached) = guard.as_ref()
+                    && Instant::now().saturating_duration_since(cached.at) < Duration::from_secs(5)
+                {
+                    return cached.value.ok_or(KeyringError::Unavailable(
+                        "no Linux keyring backend (libsecret or keyctl) is available",
+                    ));
+                }
+                let value = if super::linux_secret_service_available() {
+                    Some(KeyringBackend::Libsecret)
+                } else if kctl::is_available() {
+                    Some(KeyringBackend::LinuxKernel)
+                } else {
+                    None
+                };
+                let at = Instant::now();
+                if let Ok(mut guard) = CACHED.lock() {
+                    *guard = Some(Cache { value, at });
+                }
+                value.ok_or(KeyringError::Unavailable(
+                    "no Linux keyring backend (libsecret or keyctl) is available",
+                ))
             }
             KeyringBackend::Libsecret => Ok(KeyringBackend::Libsecret),
             KeyringBackend::LinuxKernel => Ok(KeyringBackend::LinuxKernel),

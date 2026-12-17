@@ -742,6 +742,32 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
     f(slice)
 }
 
+/// Zeroes the exact byte range of a non-shared `Uint8Array` without reading
+/// `.constructor` or `.buffer` and without calling `fill`.
+#[cfg(feature = "vael-os-facades")]
+pub(crate) fn wipe_uint8_array_secret<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<()> {
+    use zeroize::Zeroize as _;
+    let resolved =
+        resolve_uint8_array_buffer(ctx, value, "wipeSecret requires a Uint8Array", |ctx| {
+            Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds")
+        })?;
+    if resolved.is_shared {
+        return Err(Exception::throw_type(
+            ctx,
+            "SharedArrayBuffer-backed Uint8Array is not supported",
+        ));
+    }
+    // SAFETY: the resolved view keeps its non-shared backing buffer alive, the
+    // range is in bounds, and no JavaScript executes while the slice is alive.
+    let slice = unsafe {
+        &mut std::slice::from_raw_parts_mut(resolved.ptr, resolved.buf_size)
+            [resolved.offset..resolved.end]
+    };
+    slice.zeroize();
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
 /// Validates that `value` (when `Some` and not `undefined`) is a plain object
 /// with no proxies, symbols, non-enumerable properties, or accessors, and
 /// passes each own enumerable string property to `on_field`.
@@ -985,7 +1011,7 @@ fn raw_js_string_utf16_len(ctx: &Ctx<'_>, raw_val: qjs::JSValue) -> Option<usize
 /// UTF-16 code units, callers can reject oversized inputs before allocating a
 /// Rust `String`.
 #[allow(dead_code)]
-pub(super) fn js_string_utf16_len<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<usize> {
+pub(crate) fn js_string_utf16_len<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<usize> {
     raw_js_string_utf16_len(ctx, value.as_raw())
 }
 

@@ -225,6 +225,48 @@ declare module "vael:os/user" {
   export function groups(username?: string): OsGroup[];
 
   /**
+   * Off-thread variant of current. NSS lookups do not run on the JS thread.
+   *
+   * @example
+   * ```ts
+   * import { currentAsync } from "vael:os/user";
+   * console.log((await currentAsync()).username);
+   * ```
+   */
+  export function currentAsync(): Promise<OsUser>;
+  /**
+   * Off-thread variant of lookup. Windows numeric ids return null; use a name or SID.
+   *
+   * @example
+   * ```ts
+   * import { lookupAsync } from "vael:os/user";
+   * console.log(await lookupAsync("root"));
+   * ```
+   */
+  export function lookupAsync(nameOrId: string | number): Promise<OsUser | null>;
+  /**
+   * Off-thread variant of lookupGroup.
+   *
+   * @example
+   * ```ts
+   * import { lookupGroupAsync } from "vael:os/user";
+   * console.log(await lookupGroupAsync("wheel"));
+   * ```
+   */
+  export function lookupGroupAsync(nameOrId: string | number): Promise<OsGroup | null>;
+  /**
+   * Off-thread variant of groups. Returns OsGroup records, not the number[]
+   * from vael:unix/user.groups.
+   *
+   * @example
+   * ```ts
+   * import { groupsAsync } from "vael:os/user";
+   * console.log((await groupsAsync()).length);
+   * ```
+   */
+  export function groupsAsync(username?: string): Promise<OsGroup[]>;
+
+  /**
    * Return `true` when the caller is running with elevated privileges
    * (`geteuid() === 0` on Unix; `TokenElevation` on Windows).
    *

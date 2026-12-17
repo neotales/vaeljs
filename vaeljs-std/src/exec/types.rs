@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::exec::contain::OutputBudgetHold;
 use crate::exec::error::ExecError;
 
 /// Default maximum bytes captured per output stream (`16 MiB`).
@@ -100,7 +102,9 @@ impl fmt::Display for Signal {
 pub enum StdioMode {
     /// Inherit the parent process's standard stream descriptor.
     Inherit,
-    /// Connect an OS pipe between parent and child.
+    /// Connect a real OS pipe (`pipe2` / `CreatePipe`) between parent and child.
+    ///
+    /// On Unix the child's fd is a FIFO (`S_ISFIFO`), not a socketpair.
     Piped,
     /// Redirect to the platform null device (`/dev/null` or `NUL`).
     Null,
@@ -367,6 +371,11 @@ impl CommandSpec {
     /// Sets the maximum number of bytes captured per output stream (default
     /// [`DEFAULT_MAX_OUTPUT_BYTES`], max [`MAX_OUTPUT_BYTES`]).
     pub fn max_output_bytes(mut self, max_bytes: usize) -> Result<Self, ExecError> {
+        if max_bytes == 0 {
+            return Err(ExecError::InvalidArgument {
+                reason: "max_output_bytes must be greater than zero",
+            });
+        }
         if max_bytes > MAX_OUTPUT_BYTES {
             return Err(ExecError::InvalidArgument {
                 reason: "max_output_bytes exceeds hard limit of 64 MiB",
@@ -427,7 +436,7 @@ impl CommandSpec {
 
 /// Captured output and termination metadata from [`crate::exec::exec_sync`] or
 /// [`crate::exec::SpawnedChild::wait_with_output`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct CommandOutput {
     /// Exit status code (`128 + signo` if terminated by signal on Unix, `-1` if unavailable).
     pub code: i32,
@@ -441,9 +450,44 @@ pub struct CommandOutput {
     pub stderr: Vec<u8>,
     /// `true` when execution exceeded `timeout` and the child was terminated.
     pub timed_out: bool,
-    /// `true` when captured output was truncated at a byte boundary.
+    /// Always `false`. Overflow is reported as [`crate::exec::ExecError::OutputTooLarge`]
+    /// with the captured prefix attached; this field is retained so existing
+    /// callers keep a stable shape and is not a silent-truncation flag.
     pub truncated: bool,
+    /// Process-wide charges for captured `stdout` and `stderr`. Ignored by equality.
+    /// Shared by clones so the bytes stay inside the output budget until the
+    /// last clone, or the JavaScript buffer finalizer, drops.
+    pub budget: Vec<Arc<OutputBudgetHold>>,
 }
+
+impl Clone for CommandOutput {
+    fn clone(&self) -> Self {
+        Self {
+            code: self.code,
+            signal: self.signal.clone(),
+            success: self.success,
+            stdout: self.stdout.clone(),
+            stderr: self.stderr.clone(),
+            timed_out: self.timed_out,
+            truncated: self.truncated,
+            budget: self.budget.clone(),
+        }
+    }
+}
+
+impl PartialEq for CommandOutput {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.signal == other.signal
+            && self.success == other.success
+            && self.stdout == other.stdout
+            && self.stderr == other.stderr
+            && self.timed_out == other.timed_out
+            && self.truncated == other.truncated
+    }
+}
+
+impl Eq for CommandOutput {}
 
 impl CommandOutput {
     /// Decodes captured `stdout` as UTF-8 (replacing invalid sequences with `U+FFFD`).

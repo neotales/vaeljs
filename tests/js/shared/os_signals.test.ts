@@ -27,6 +27,7 @@ test("vael:os/signals registry, list, and module namespace share frozen identity
         "off",
         "on",
         "once",
+        "raise",
         "send",
         "waitFor",
     ]);

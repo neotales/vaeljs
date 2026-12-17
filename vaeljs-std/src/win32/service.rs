@@ -18,6 +18,60 @@ pub const MAX_ENUMERATED_SERVICES: usize = 65_536;
 /// Maximum timeout allowed in [`wait_for_state`] (`300_000 ms` = 5 minutes).
 pub const MAX_WAIT_TIMEOUT_MS: u32 = 300_000;
 
+/// Maximum concurrent synchronous service operations.
+pub const MAX_SYNC_SERVICE_HELPERS: usize = 16;
+
+static SYNC_SERVICE_HELPERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+std::thread_local! {
+    static SYNC_SERVICE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct SyncServiceGuard {
+    owns_slot: bool,
+}
+
+impl SyncServiceGuard {
+    fn enter() -> Result<Self, Win32Error> {
+        let depth = SYNC_SERVICE_DEPTH.with(std::cell::Cell::get);
+        if depth > 0 {
+            SYNC_SERVICE_DEPTH.with(|cell| cell.set(depth + 1));
+            return Ok(Self { owns_slot: false });
+        }
+        let mut current = SYNC_SERVICE_HELPERS.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current >= MAX_SYNC_SERVICE_HELPERS {
+                return Err(Win32Error::LimitExceeded(
+                    "too many concurrent service operations".to_owned(),
+                ));
+            }
+            match SYNC_SERVICE_HELPERS.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    SYNC_SERVICE_DEPTH.with(|cell| cell.set(1));
+                    return Ok(Self { owns_slot: true });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for SyncServiceGuard {
+    fn drop(&mut self) {
+        let depth = SYNC_SERVICE_DEPTH.with(std::cell::Cell::get);
+        SYNC_SERVICE_DEPTH.with(|cell| cell.set(depth.saturating_sub(1)));
+        if self.owns_slot {
+            SYNC_SERVICE_HELPERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 /// Current execution state of a Windows service (`SERVICE_STATUS_CURRENT_STATE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
@@ -246,6 +300,7 @@ pub fn validate_service_name(name: &str) -> Result<(), Win32Error> {
 /// Returns [`Win32Error::UnsupportedPlatform`] on non-Windows hosts or
 /// [`Win32Error`] on SCM error.
 pub fn list() -> Result<Vec<ServiceStatus>, Win32Error> {
+    let _slot = SyncServiceGuard::enter()?;
     #[cfg(target_os = "windows")]
     {
         win_impl::list()
@@ -263,6 +318,7 @@ pub fn list() -> Result<Vec<ServiceStatus>, Win32Error> {
 /// Returns [`Win32Error::UnsupportedPlatform`] on non-Windows hosts or
 /// [`Win32Error`] on validation/SCM error.
 pub fn status(name: &str) -> Result<ServiceStatus, Win32Error> {
+    let _slot = SyncServiceGuard::enter()?;
     validate_service_name(name)?;
     #[cfg(target_os = "windows")]
     {
@@ -282,6 +338,7 @@ pub fn status(name: &str) -> Result<ServiceStatus, Win32Error> {
 /// Returns [`Win32Error::UnsupportedPlatform`] on non-Windows hosts or
 /// [`Win32Error`] on validation/SCM error.
 pub fn config(name: &str) -> Result<ServiceConfig, Win32Error> {
+    let _slot = SyncServiceGuard::enter()?;
     validate_service_name(name)?;
     #[cfg(target_os = "windows")]
     {
@@ -301,6 +358,7 @@ pub fn config(name: &str) -> Result<ServiceConfig, Win32Error> {
 /// Returns [`Win32Error::UnsupportedPlatform`] on non-Windows hosts or
 /// [`Win32Error`] on validation/SCM error.
 pub fn start(name: &str, args: &[&str]) -> Result<(), Win32Error> {
+    let _slot = SyncServiceGuard::enter()?;
     validate_service_name(name)?;
     for arg in args {
         if arg.contains('\0') {
@@ -328,6 +386,7 @@ pub fn start(name: &str, args: &[&str]) -> Result<(), Win32Error> {
 /// Returns [`Win32Error::UnsupportedPlatform`] on non-Windows hosts or
 /// [`Win32Error`] on validation/SCM error.
 pub fn stop(name: &str) -> Result<ServiceStatus, Win32Error> {
+    let _slot = SyncServiceGuard::enter()?;
     validate_service_name(name)?;
     #[cfg(target_os = "windows")]
     {
@@ -349,17 +408,22 @@ pub fn stop(name: &str) -> Result<ServiceStatus, Win32Error> {
 /// [`Win32Error`] on validation/SCM/timeout error.
 pub fn restart(name: &str, timeout_ms: u32) -> Result<ServiceStatus, Win32Error> {
     validate_service_name(name)?;
-    let clamped = timeout_ms.clamp(100, MAX_WAIT_TIMEOUT_MS);
+    let _slot = SyncServiceGuard::enter()?;
+    let clamped = timeout_ms.min(MAX_WAIT_TIMEOUT_MS);
     if !is_available() {
         return Err(Win32Error::UnsupportedPlatform);
     }
+    let deadline = std::time::Instant::now() + Duration::from_millis(u64::from(clamped));
     let cur = status(name)?;
     if cur.state != ServiceState::Stopped {
-        let _ = stop(name)?;
-        let _ = wait_for_state(name, ServiceState::Stopped, clamped)?;
+        stop(name)?;
+        wait_until(name, ServiceState::Stopped, deadline)?;
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(Win32Error::Timeout);
     }
     start(name, &[])?;
-    wait_for_state(name, ServiceState::Running, clamped)
+    wait_until(name, ServiceState::Running, deadline)
 }
 
 /// Registers a new Win32 service via `CreateServiceW`.
@@ -369,6 +433,7 @@ pub fn restart(name: &str, timeout_ms: u32) -> Result<ServiceStatus, Win32Error>
 /// Returns [`Win32Error::UnsupportedPlatform`] on non-Windows hosts or
 /// [`Win32Error`] on validation/SCM error.
 pub fn create(opts: &CreateServiceOptions) -> Result<(), Win32Error> {
+    let _slot = SyncServiceGuard::enter()?;
     validate_service_name(&opts.name)?;
     if opts.binary_path.is_empty() || opts.binary_path.contains('\0') {
         return Err(Win32Error::InvalidArgument(
@@ -414,6 +479,7 @@ pub fn create(opts: &CreateServiceOptions) -> Result<(), Win32Error> {
 /// Returns [`Win32Error::UnsupportedPlatform`] on non-Windows hosts or
 /// [`Win32Error`] on validation/SCM error.
 pub fn delete(name: &str) -> Result<(), Win32Error> {
+    let _slot = SyncServiceGuard::enter()?;
     validate_service_name(name)?;
     #[cfg(target_os = "windows")]
     {
@@ -434,6 +500,7 @@ pub fn delete(name: &str) -> Result<(), Win32Error> {
 /// Returns [`Win32Error::UnsupportedPlatform`] on non-Windows hosts or
 /// [`Win32Error`] on validation/SCM error.
 pub fn set_start_type(name: &str, start_type: ServiceStartType) -> Result<(), Win32Error> {
+    let _slot = SyncServiceGuard::enter()?;
     validate_service_name(name)?;
     #[cfg(target_os = "windows")]
     {
@@ -443,6 +510,26 @@ pub fn set_start_type(name: &str, start_type: ServiceStartType) -> Result<(), Wi
     {
         let _ = (name, start_type);
         Err(Win32Error::UnsupportedPlatform)
+    }
+}
+
+fn wait_until(
+    name: &str,
+    target_state: ServiceState,
+    deadline: std::time::Instant,
+) -> Result<ServiceStatus, Win32Error> {
+    loop {
+        let st = status(name)?;
+        if st.state == target_state {
+            return Ok(st);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(Win32Error::Timeout);
+        }
+        let sleep_ms = st.wait_hint_ms.clamp(50, 500);
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(u64::from(sleep_ms))));
     }
 }
 
@@ -457,6 +544,7 @@ pub fn wait_for_state(
     target_state: ServiceState,
     timeout_ms: u32,
 ) -> Result<ServiceStatus, Win32Error> {
+    let _slot = SyncServiceGuard::enter()?;
     validate_service_name(name)?;
     if !is_available() {
         return Err(Win32Error::UnsupportedPlatform);

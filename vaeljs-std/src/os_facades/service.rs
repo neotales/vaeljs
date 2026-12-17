@@ -65,6 +65,8 @@ pub enum ServiceErrorCode {
     CommandFailed,
     /// Service manager subprocess timed out.
     Timeout,
+    /// Too many synchronous service helpers are already running.
+    Busy,
     /// Underlying system error.
     System,
 }
@@ -82,6 +84,7 @@ impl ServiceErrorCode {
             Self::LimitExceeded => "VAEL_SERVICE_LIMIT_EXCEEDED",
             Self::CommandFailed => "VAEL_SERVICE_COMMAND_FAILED",
             Self::Timeout => "VAEL_SERVICE_TIMEOUT",
+            Self::Busy => "VAEL_SERVICE_BUSY",
             Self::System => "VAEL_SERVICE_SYSTEM",
         }
     }
@@ -115,6 +118,9 @@ pub enum ServiceError {
     /// Command timed out.
     #[error("service command timed out")]
     Timeout,
+    /// Synchronous helper limit reached. The backend was not contacted.
+    #[error("too many synchronous service operations are already running")]
+    Busy,
     /// System I/O error.
     #[error("service system error: {0}")]
     System(#[from] io::Error),
@@ -133,6 +139,7 @@ impl ServiceError {
             Self::LimitExceeded => ServiceErrorCode::LimitExceeded,
             Self::CommandFailed(_) => ServiceErrorCode::CommandFailed,
             Self::Timeout => ServiceErrorCode::Timeout,
+            Self::Busy => ServiceErrorCode::Busy,
             Self::System(_) => ServiceErrorCode::System,
         }
     }
@@ -194,6 +201,100 @@ pub fn is_available() -> bool {
     )))]
     {
         false
+    }
+}
+
+/// Conservative timeout for synchronous service operations (`2_000` ms).
+pub const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_000);
+
+/// Maximum concurrent synchronous service helper threads.
+pub const MAX_SYNC_SERVICE_HELPERS: usize = 16;
+
+static SYNC_SERVICE_HELPERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct SyncHelperGuard;
+
+impl SyncHelperGuard {
+    fn try_acquire() -> Result<Self, ServiceError> {
+        let mut current = SYNC_SERVICE_HELPERS.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current >= MAX_SYNC_SERVICE_HELPERS {
+                return Err(ServiceError::Busy);
+            }
+            match SYNC_SERVICE_HELPERS.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for SyncHelperGuard {
+    fn drop(&mut self) {
+        SYNC_SERVICE_HELPERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+std::thread_local! {
+    static SYNC_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Remaining milliseconds of the current synchronous helper deadline, if any.
+#[cfg_attr(not(all(target_os = "windows", feature = "win32")), allow(dead_code))]
+pub(crate) fn remaining_sync_timeout_ms(default_ms: u32) -> u32 {
+    SYNC_DEADLINE.with(|slot| {
+        let Some(deadline) = slot.get() else {
+            return default_ms;
+        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        u32::try_from(left.as_millis())
+            .unwrap_or(u32::MAX)
+            .min(default_ms)
+    })
+}
+
+/// Runs `work` on a helper thread and returns [`ServiceError::Timeout`] if it
+/// does not finish within [`SYNC_TIMEOUT`].
+///
+/// A timeout stops waiting and leaves the backend service state indeterminate:
+/// the helper may still be applying the requested transition. At most
+/// [`MAX_SYNC_SERVICE_HELPERS`] helpers run at once; further sync callers
+/// receive [`ServiceError::Busy`] immediately and do not occupy another thread.
+///
+/// Async callers should keep calling the service functions directly so they
+/// retain the longer backend command timeout.
+pub fn run_sync<T, F>(work: F) -> Result<T, ServiceError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ServiceError> + Send + 'static,
+{
+    let slot = SyncHelperGuard::try_acquire()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+    if let Err(err) = std::thread::Builder::new()
+        .name("vael-service-sync".to_owned())
+        .spawn(move || {
+            let _slot = slot;
+            SYNC_DEADLINE.with(|cell| cell.set(Some(deadline)));
+            let result = work();
+            SYNC_DEADLINE.with(|cell| cell.set(None));
+            let _ = tx.send(result);
+        })
+    {
+        return Err(ServiceError::System(err));
+    }
+    match rx.recv_timeout(SYNC_TIMEOUT) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ServiceError::Timeout),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(ServiceError::System(
+            std::io::Error::other("service sync worker disconnected"),
+        )),
     }
 }
 
@@ -448,7 +549,11 @@ pub fn restart(scope: ServiceScope, name: &str) -> Result<(), ServiceError> {
     #[cfg(all(target_os = "windows", feature = "win32"))]
     {
         win32_backend::ensure_system(scope)?;
-        crate::win32::service::restart(name, 30_000)
+        let timeout_ms = remaining_sync_timeout_ms(30_000);
+        if timeout_ms == 0 {
+            return Err(ServiceError::Timeout);
+        }
+        crate::win32::service::restart(name, timeout_ms)
             .map(|_| ())
             .map_err(win32_backend::map_err)
     }
@@ -818,7 +923,7 @@ mod win32_backend {
             Win32Error::InvalidArgument(_) => {
                 ServiceError::InvalidInput("invalid windows service argument")
             }
-            Win32Error::LimitExceeded(_) => ServiceError::LimitExceeded,
+            Win32Error::LimitExceeded(_) => ServiceError::Busy,
             Win32Error::Timeout => ServiceError::Timeout,
             Win32Error::AlreadyExists => ServiceError::CommandFailed(None),
             Win32Error::System { code, .. } => {

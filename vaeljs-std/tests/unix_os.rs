@@ -103,7 +103,8 @@ fn unix_signals_table_and_validation() {
             i32::MIN,
             signals::Signal::SigTerm,
             signals::KillOptions {
-                allow_broadcast: true
+                allow_broadcast: true,
+                ..signals::KillOptions::default()
             }
         ),
         Err(UnixError::InvalidInput(_))
@@ -111,7 +112,14 @@ fn unix_signals_table_and_validation() {
 
     // Sending a benign signal (SIGCONT or SIGWINCH) to a non-existent pgid returns NotFound.
     if signals::is_available() {
-        let res = signals::kill(-999_999_123, signals::Signal::SigCont);
+        let res = signals::kill_with_options(
+            -999_999_123,
+            signals::Signal::SigCont,
+            signals::KillOptions {
+                allow_process_group: true,
+                ..signals::KillOptions::default()
+            },
+        );
         assert!(matches!(
             res,
             Err(UnixError::NotFound | UnixError::PermissionDenied(_))

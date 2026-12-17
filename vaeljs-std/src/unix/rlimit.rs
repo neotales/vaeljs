@@ -60,6 +60,9 @@ impl Resource {
     }
 }
 
+/// Largest finite `rlimit` that round-trips through a JavaScript safe integer.
+pub const MAX_SAFE_RLIMIT: u64 = (1u64 << 53) - 1;
+
 /// Soft and hard resource limits returned by [`get`] and applied by [`set`].
 ///
 /// `None` represents `RLIM_INFINITY` (unlimited).
@@ -86,13 +89,82 @@ pub const fn is_available() -> bool {
 pub fn get(resource: Resource) -> Result<RLimit, UnixError> {
     #[cfg(unix)]
     {
-        unix_impl::get(resource)
+        let limit = unix_impl::get(resource)?;
+        ensure_js_safe(limit)
     }
     #[cfg(not(unix))]
     {
         let _ = resource;
         Err(UnixError::UnsupportedPlatform)
     }
+}
+
+#[cfg(unix)]
+fn ensure_js_safe(limit: RLimit) -> Result<RLimit, UnixError> {
+    for value in [limit.soft, limit.hard].into_iter().flatten() {
+        if value > MAX_SAFE_RLIMIT {
+            return Err(UnixError::LimitExceeded);
+        }
+    }
+    Ok(limit)
+}
+
+/// Options for [`set_for_role`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RLimitSetOptions {
+    /// Permit lowering the hard limit. Hard-limit decreases are irreversible
+    /// for an unprivileged process.
+    pub allow_destructive: bool,
+}
+
+/// Updates a resource limit for a trusted host role.
+///
+/// Workers are refused (`VAEL_UNIX_PERMISSION_DENIED`). Lowering the hard
+/// limit requires [`RLimitSetOptions::allow_destructive`].
+pub fn set_for_role(
+    is_worker: bool,
+    resource: Resource,
+    soft: Option<u64>,
+    hard: Option<u64>,
+    options: RLimitSetOptions,
+) -> Result<(), UnixError> {
+    if is_worker {
+        return Err(UnixError::PermissionDenied(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "workers cannot change process resource limits",
+        )));
+    }
+    if !options.allow_destructive {
+        #[cfg(unix)]
+        {
+            let current = unix_impl::get_raw(resource).map_err(|err| {
+                UnixError::System(std::io::Error::other(format!(
+                    "cannot read hard limit before set: {err}"
+                )))
+            })?;
+            let lowers_hard = match hard {
+                Some(new_h) => {
+                    let Some(as_rlim) = libc::rlim_t::try_from(new_h).ok() else {
+                        return Err(UnixError::InvalidInput(
+                            "resource limit exceeds platform rlim_t range",
+                        ));
+                    };
+                    as_rlim < current.rlim_max
+                }
+                None => false,
+            };
+            if lowers_hard {
+                return Err(UnixError::InvalidInput(
+                    "lowering a hard resource limit requires allowDestructive: true",
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (resource, hard);
+        }
+    }
+    set(resource, soft, hard)
 }
 
 /// Updates the soft and hard limits for `resource` via `setrlimit(2)`.
@@ -173,6 +245,27 @@ mod unix_impl {
                 Ok(raw)
             }
         }
+    }
+
+    pub(super) fn get_raw(resource: Resource) -> Result<libc::rlimit, UnixError> {
+        let mut raw = MaybeUninit::<libc::rlimit>::uninit();
+        let rc = unsafe {
+            let res_id = match resource {
+                Resource::NoFile => libc::RLIMIT_NOFILE,
+                Resource::NProc => libc::RLIMIT_NPROC,
+                Resource::As => libc::RLIMIT_AS,
+                Resource::Core => libc::RLIMIT_CORE,
+                Resource::Cpu => libc::RLIMIT_CPU,
+                Resource::FSize => libc::RLIMIT_FSIZE,
+                Resource::MemLock => libc::RLIMIT_MEMLOCK,
+                Resource::Stack => libc::RLIMIT_STACK,
+            };
+            libc::getrlimit(res_id, raw.as_mut_ptr())
+        };
+        if rc != 0 {
+            return Err(map_io_error(io::Error::last_os_error()));
+        }
+        Ok(unsafe { raw.assume_init() })
     }
 
     pub(super) fn get(resource: Resource) -> Result<RLimit, UnixError> {

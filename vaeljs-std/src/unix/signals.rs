@@ -1,5 +1,9 @@
-//! Full POSIX signal table and process/process-group signaling
+//! Named POSIX signal table and process/process-group signaling
 //! (`vael:unix/signals`).
+//!
+//! The named set is the 27 signals in [`Signal::all`], not every kernel signal
+//! (`SIGSYS`, `SIGPOLL`/`SIGIO`, `SIGPWR`, and realtime signals are reached by
+//! numeric `kill`/`raise` instead).
 
 use super::UnixError;
 
@@ -207,6 +211,12 @@ pub struct KillOptions {
     /// Permit `pid_or_pgid == -1` (broadcast to all signalable processes).
     /// Defaults to `false` to prevent accidental system-wide signaling.
     pub allow_broadcast: bool,
+    /// Permit `0` (caller's process group) and negative process-group ids.
+    /// Defaults to `false`.
+    pub allow_process_group: bool,
+    /// Permit uncatchable `SIGKILL`/`SIGSTOP` directed at the caller (`0` or
+    /// the current pid). Defaults to `false`.
+    pub allow_self_uncatchable: bool,
 }
 
 /// Returns `true` when POSIX signal primitives are available on this host.
@@ -250,6 +260,19 @@ pub fn kill_with_options(
             "broadcast kill(-1) requires allow_broadcast = true",
         ));
     }
+    if (pid_or_pgid == 0 || pid_or_pgid < -1) && !options.allow_process_group {
+        return Err(UnixError::InvalidInput(
+            "process-group kill requires allowProcessGroup: true",
+        ));
+    }
+    if !options.allow_self_uncatchable
+        && matches!(signal, Signal::SigKill | Signal::SigStop)
+        && targets_self_or_own_group(pid_or_pgid)
+    {
+        return Err(UnixError::InvalidInput(
+            "uncatchable signal to self requires allowSelfUncatchable: true",
+        ));
+    }
 
     #[cfg(unix)]
     {
@@ -260,6 +283,124 @@ pub fn kill_with_options(
         let _ = signal;
         Err(UnixError::UnsupportedPlatform)
     }
+}
+
+/// Maximum accepted signal-name byte length. Shared by both runtimes.
+pub const MAX_SIGNAL_NAME_BYTES: usize = 64;
+
+/// Error text used by both runtimes when a signal name is not in the table.
+pub const UNRECOGNIZED_SIGNAL: &str = "unrecognized POSIX signal";
+
+/// Error text used by both runtimes when a signal name exceeds [`MAX_SIGNAL_NAME_BYTES`].
+pub const SIGNAL_NAME_TOO_LONG: &str = "string argument exceeds maximum byte limit";
+
+fn reject_target(
+    pid_or_pgid: i32,
+    options: KillOptions,
+    uncatchable: bool,
+) -> Result<(), UnixError> {
+    if pid_or_pgid == i32::MIN {
+        return Err(UnixError::InvalidInput("pid_or_pgid must not be i32::MIN"));
+    }
+    if pid_or_pgid == -1 && !options.allow_broadcast {
+        return Err(UnixError::InvalidInput(
+            "broadcast kill(-1) requires allow_broadcast = true",
+        ));
+    }
+    if (pid_or_pgid == 0 || pid_or_pgid < -1) && !options.allow_process_group {
+        return Err(UnixError::InvalidInput(
+            "process-group kill requires allowProcessGroup: true",
+        ));
+    }
+    if uncatchable && !options.allow_self_uncatchable && targets_self_or_own_group(pid_or_pgid) {
+        return Err(UnixError::InvalidInput(
+            "uncatchable signal to self requires allowSelfUncatchable: true",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn targets_self_or_own_group(pid_or_pgid: i32) -> bool {
+    if pid_or_pgid == 0 || pid_or_pgid == std::process::id() as i32 {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `getpgrp` takes no pointer and returns the caller process group.
+        let pgrp = unsafe { libc::getpgrp() };
+        if pid_or_pgid == -pgrp {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sends a numeric signal, including names outside the 27-signal table.
+///
+/// # Errors
+///
+/// Returns [`UnixError::InvalidInput`] when `number` is outside `0..=64` or a
+/// target rail is violated.
+pub fn kill_number(pid_or_pgid: i32, number: i32, options: KillOptions) -> Result<(), UnixError> {
+    if !(0..=64).contains(&number) {
+        return Err(UnixError::InvalidInput("signal number out of range"));
+    }
+    if let Some(sig) = Signal::from_number(number) {
+        return kill_with_options(pid_or_pgid, sig, options);
+    }
+    let uncatchable = cfg!(unix) && (number == libc_sigkill() || number == libc_sigstop());
+    reject_target(pid_or_pgid, options, uncatchable)?;
+    #[cfg(unix)]
+    {
+        unix_impl::kill_raw(pid_or_pgid, number)
+    }
+    #[cfg(not(unix))]
+    {
+        Err(UnixError::UnsupportedPlatform)
+    }
+}
+
+/// Raises a numeric signal in the calling process.
+///
+/// # Errors
+///
+/// Returns [`UnixError::InvalidInput`] when `number` is outside `0..=64`.
+pub fn raise_number(number: i32) -> Result<(), UnixError> {
+    if !(0..=64).contains(&number) {
+        return Err(UnixError::InvalidInput("signal number out of range"));
+    }
+    if let Some(sig) = Signal::from_number(number) {
+        return raise(sig);
+    }
+    #[cfg(unix)]
+    {
+        unix_impl::raise_raw(number)
+    }
+    #[cfg(not(unix))]
+    {
+        Err(UnixError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(unix)]
+fn libc_sigkill() -> i32 {
+    libc::SIGKILL
+}
+
+#[cfg(not(unix))]
+fn libc_sigkill() -> i32 {
+    9
+}
+
+#[cfg(unix)]
+fn libc_sigstop() -> i32 {
+    libc::SIGSTOP
+}
+
+#[cfg(not(unix))]
+fn libc_sigstop() -> i32 {
+    19
 }
 
 /// Sends `signal` to the calling process/thread via `raise(3)`.
@@ -325,7 +466,10 @@ mod unix_impl {
     }
 
     pub(super) fn kill(pid_or_pgid: i32, signal: Signal) -> Result<(), UnixError> {
-        let sig = to_raw(signal);
+        kill_raw(pid_or_pgid, to_raw(signal))
+    }
+
+    pub(super) fn kill_raw(pid_or_pgid: i32, sig: libc::c_int) -> Result<(), UnixError> {
         // SAFETY: `kill` validates the pid/pgid and signal inside the kernel.
         let rc = unsafe { libc::kill(pid_or_pgid as libc::pid_t, sig) };
         if rc == 0 {
@@ -339,7 +483,10 @@ mod unix_impl {
     }
 
     pub(super) fn raise(signal: Signal) -> Result<(), UnixError> {
-        let sig = to_raw(signal);
+        raise_raw(to_raw(signal))
+    }
+
+    pub(super) fn raise_raw(sig: libc::c_int) -> Result<(), UnixError> {
         // SAFETY: `raise` delivers `sig` to the calling thread.
         let rc = unsafe { libc::raise(sig) };
         if rc == 0 {
