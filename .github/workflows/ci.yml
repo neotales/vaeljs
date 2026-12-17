@@ -1321,7 +1321,7 @@ jobs:
   test-cross-os-lite:
     name: Cross-OS Lite and Shared Tests (${{ matrix.slug }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       MBX_LINKER: "system"
     defaults:

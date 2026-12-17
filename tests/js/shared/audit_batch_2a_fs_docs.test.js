@@ -4,6 +4,7 @@ import { parse, HtmlError } from "vael:html";
 import { render, compile } from "vael:template";
 import { packBytesSync, unpackBytesSync } from "vael:archive";
 import { mkdtempSync, writeTextFileSync, writeJsonSync, readJsonSync, readTextFileSync, walkSync, rmSync, readTextFileLines, mkdirSync } from "vael:fs";
+import { platform } from "vael:os";
 
 test("vael:html append keeps table rows and template contents", () => {
   const doc = parse(
@@ -79,13 +80,23 @@ test("vael:template rejects an unbounded nesting depth instead of aborting", () 
 });
 
 test("vael:archive round-trips a colon path on POSIX and an empty tar", () => {
-  const packed = packBytesSync(
-    [{ path: "logs/12:30.log", data: "x" }],
-    { format: "tar" },
-  );
-  const entries = unpackBytesSync(packed, { format: "tar" });
-  if (entries.length === 1) {
+  if (platform !== "windows") {
+    const packed = packBytesSync(
+      [{ path: "logs/12:30.log", data: "x" }],
+      { format: "tar" },
+    );
+    const entries = unpackBytesSync(packed, { format: "tar" });
+    assert.strictEquals(entries.length, 1);
     assert.strictEquals(entries[0].path, "logs/12:30.log");
+  } else {
+    let caught = false;
+    try {
+      packBytesSync([{ path: "logs/12:30.log", data: "x" }], { format: "tar" });
+    } catch (err) {
+      caught = true;
+      assert.strictEquals(err.code, "VAEL_ARCHIVE_UNSAFE_PATH");
+    }
+    assert.strictEquals(caught, true);
   }
   const empty = packBytesSync([], { format: "tar" });
   const unpacked = unpackBytesSync(empty, { format: "tar" });

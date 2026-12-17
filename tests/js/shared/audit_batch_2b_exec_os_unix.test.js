@@ -1,6 +1,9 @@
 import test from "vael:test";
 import assert from "vael:assert";
 import process from "node:process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { platform } from "vael:os";
 import { cmd, execSync, run, spawn } from "vael:exec";
 import { expand, get, remove, set, splitPath, joinPath, toObject } from "vael:os/env";
@@ -30,10 +33,21 @@ function echoCmd(text) {
         : shell(`printf %s ${JSON.stringify(text)}`);
 }
 
-function catCmd() {
-    return WINDOWS
-        ? [BIN, "-e", childScript("let d=''; process.stdin.on('data', (c) => { d += c; }); process.stdin.on('end', () => process.stdout.write(d));")]
-        : ["cat"];
+// Windows has no `cat`, and a `-e` child cannot read stdin in either engine
+// (`node:fs` rejects numeric fd `0` and `vael:stdio` stdin is only granted to
+// file inputs), so the Windows `cat` is a one-off script file read back
+// synchronously via `vael:stdio`. The temp directory is always removed in
+// `finally`, whether the callback passes or fails.
+function withCatCmd(fn) {
+    if (!WINDOWS) return fn(["cat"]);
+    const dir = mkdtempSync(join(tmpdir(), "vael-cat-"));
+    try {
+        const script = join(dir, "cat.mjs");
+        writeFileSync(script, 'import { stdin, stdout } from "vael:stdio"; stdout.writeSync(stdin.readAll());\n');
+        return fn([BIN, script]);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 }
 
 function assertCode(fn, code) {
@@ -92,7 +106,9 @@ test("maxOutputBytes 0 is rejected", () => {
 });
 
 test("stdin piped is rejected by execSync", () => {
-    assertCode(() => execSync(catCmd(), { stdin: "piped" }), "VAEL_EXEC_INVALID_ARGUMENT");
+    withCatCmd((cmdArgs) => {
+        assertCode(() => execSync(cmdArgs, { stdin: "piped" }), "VAEL_EXEC_INVALID_ARGUMENT");
+    });
 });
 
 test("splitPath preserves empty POSIX entries", () => {
@@ -117,9 +133,11 @@ test("spawn dispose reaps the child", async () => {
 });
 
 test("typo stdin mode is rejected and { data } is literal", () => {
-    assertCode(() => execSync(catCmd(), { stdin: "pipe" }), "VAEL_EXEC_INVALID_ARGUMENT");
-    const out = execSync(catCmd(), { stdin: { data: "literal" } });
-    assert.strictEquals(out.text(), "literal");
+    withCatCmd((cmdArgs) => {
+        assertCode(() => execSync(cmdArgs, { stdin: "pipe" }), "VAEL_EXEC_INVALID_ARGUMENT");
+        const out = execSync(cmdArgs, { stdin: { data: "literal" } });
+        assert.strictEquals(out.text(), "literal");
+    });
 });
 
 test("expand maxOutputSize rejects before a huge result", () => {
@@ -154,8 +172,12 @@ test("os and unix parity surfaces", async () => {
     assert.strictEquals(service.list.length, 1);
     assert.strictEquals(unixSignals.UnixSignal.SIGTERM, "SIGTERM");
     assert.strictEquals(typeof unixSignals.signalName, "function");
-    assert.strictEquals(unixSignals.signalName(unixSignals.signalNumber("SIGTERM")), "SIGTERM");
     assert.strictEquals(unixSignals.signalName(999), null);
+    if (!WINDOWS) {
+        assert.strictEquals(unixSignals.signalName(unixSignals.signalNumber("SIGTERM")), "SIGTERM");
+    } else {
+        assertCode(() => unixSignals.signalNumber("SIGTERM"), "VAEL_UNSUPPORTED_PLATFORM");
+    }
 
     const me = proc.current();
     const listed = proc.list({ maxProcesses: 2, includeCmdline: false });

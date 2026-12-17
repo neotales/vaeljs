@@ -635,26 +635,6 @@ fn process_env_key_alias(key: &str) -> String {
     feature = "vael-metrics",
     feature = "vael-trace"
 ))]
-fn canonical_env_key(key: &str) -> std::borrow::Cow<'_, str> {
-    #[cfg(windows)]
-    {
-        std::borrow::Cow::Owned(process_env_key_alias(key))
-    }
-    #[cfg(not(windows))]
-    {
-        std::borrow::Cow::Borrowed(key)
-    }
-}
-
-#[cfg(any(
-    feature = "vael-env",
-    feature = "node-compat",
-    feature = "vael-ansi",
-    feature = "vael-fmt",
-    feature = "vael-log",
-    feature = "vael-metrics",
-    feature = "vael-trace"
-))]
 fn process_env_keys_equal(candidate: &str, key: &str) -> bool {
     #[cfg(windows)]
     {
@@ -728,22 +708,16 @@ fn process_env_map_insert(map: &mut HashMap<String, String>, key: &str, value: &
     if !process_env_snapshot_key_valid(key) || !process_env_value_valid(value) {
         return;
     }
-    let stored = canonical_env_key(key);
     if cfg!(windows)
         && let Some(actual) = map
             .keys()
             .find(|candidate| process_env_keys_equal(candidate, key))
             .cloned()
     {
-        if actual != stored.as_ref() {
-            map.remove(&actual);
-            map.insert(stored.into_owned(), value.to_owned());
-        } else {
-            map.insert(actual, value.to_owned());
-        }
+        map.insert(actual, value.to_owned());
         return;
     }
-    map.insert(stored.into_owned(), value.to_owned());
+    map.insert(key.to_owned(), value.to_owned());
 }
 
 #[cfg(any(
@@ -895,9 +869,8 @@ impl WorkerEnvStore {
     ) -> Result<(), vaeljs_std::env::StdEnvError> {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         admit_env_write(&guard, key, value)?;
-        let stored = canonical_env_key(key);
-        guard.memory.set(stored.as_ref(), value)?;
-        process_env_map_remove(&mut guard.extra, stored.as_ref());
+        guard.memory.set(key, value)?;
+        process_env_map_remove(&mut guard.extra, key);
         Ok(())
     }
 
@@ -967,9 +940,8 @@ impl WorkerEnvStore {
             match val {
                 Some(v) => {
                     admit_env_write(&guard, key, v)?;
-                    let stored = canonical_env_key(key);
-                    guard.memory.set(stored.as_ref(), v)?;
-                    process_env_map_remove(&mut guard.extra, stored.as_ref());
+                    guard.memory.set(key, v)?;
+                    process_env_map_remove(&mut guard.extra, key);
                 }
                 None => {
                     guard.memory.remove(key)?;
@@ -992,9 +964,8 @@ impl WorkerEnvStore {
                 vaeljs_std::env::validate_value(v)?;
                 if !guard.memory.has(key) && process_env_map_get(&guard.extra, key).is_none() {
                     admit_env_write(&guard, key, v)?;
-                    let stored = canonical_env_key(key);
-                    guard.memory.set(stored.as_ref(), v)?;
-                    process_env_map_remove(&mut guard.extra, stored.as_ref());
+                    guard.memory.set(key, v)?;
+                    process_env_map_remove(&mut guard.extra, key);
                 }
             } else {
                 vaeljs_std::env::validate_store_key(key)?;
@@ -1186,19 +1157,19 @@ impl WorkerEnvData {
         not(all(feature = "node-compat", not(target_arch = "wasm32"))),
         allow(dead_code)
     )]
-    fn existing_value_bytes(&self, key: &str) -> Option<usize> {
+    fn existing_entry_bytes(&self, key: &str) -> Option<(usize, usize)> {
         #[cfg(feature = "vael-env")]
         {
             self.memory
                 .entries()
                 .iter()
                 .find(|(candidate, _)| process_env_keys_equal(candidate, key))
-                .map(|(_, value)| value.len())
+                .map(|(candidate, value)| (candidate.len(), value.len()))
                 .or_else(|| {
                     self.extra
                         .iter()
                         .find(|(candidate, _)| process_env_keys_equal(candidate, key))
-                        .map(|(_, value)| value.len())
+                        .map(|(candidate, value)| (candidate.len(), value.len()))
                 })
         }
         #[cfg(not(feature = "vael-env"))]
@@ -1206,7 +1177,7 @@ impl WorkerEnvData {
             self.vars
                 .iter()
                 .find(|(candidate, _)| process_env_keys_equal(candidate, key))
-                .map(|(_, value)| value.len())
+                .map(|(candidate, value)| (candidate.len(), value.len()))
         }
     }
 
@@ -1217,13 +1188,18 @@ impl WorkerEnvData {
     fn check_entry(&self, key: &str, value: &str) -> Result<(), ProcessEnvError> {
         validate_process_env_entry(key, value)?;
         let (entries, total_bytes) = self.current_usage();
-        match self.existing_value_bytes(key) {
-            Some(old_value_bytes) => {
-                // Updating an existing key keeps its stored spelling (including
-                // case-insensitive matches on Windows), so only the value length
-                // changes in the total-byte budget.
+        match self.existing_entry_bytes(key) {
+            Some((old_key_len, old_value_bytes)) => {
+                // An existing entry may stay under its stored spelling
+                // (case-insensitive matches on Windows in `memory`/`vars`) or
+                // move from `extra` to `memory` under the new spelling, which
+                // can be longer in UTF-8 (e.g. case folding). Account for both
+                // the old key and value being replaced, using the longer of
+                // the old and new key lengths, so the move can never exceed
+                // the total-byte budget.
                 let new_total = total_bytes
-                    .saturating_sub(old_value_bytes)
+                    .saturating_sub(old_key_len.saturating_add(old_value_bytes))
+                    .saturating_add(key.len().max(old_key_len))
                     .saturating_add(value.len());
                 if new_total > MAX_PROCESS_ENV_TOTAL_BYTES {
                     return Err(ProcessEnvError::TotalBytesExceeded);
@@ -1255,7 +1231,7 @@ impl WorkerEnvData {
         if !process_env_snapshot_key_valid(key) || !process_env_value_valid(value) {
             return Ok(());
         }
-        if key.contains('=') && self.existing_value_bytes(key).is_none() {
+        if key.contains('=') && self.existing_entry_bytes(key).is_none() {
             return Ok(());
         }
         self.check_entry(key, value)?;
@@ -1271,8 +1247,6 @@ impl WorkerEnvData {
         allow(dead_code)
     )]
     fn insert_host(&mut self, key: &str, value: &str) {
-        let stored = canonical_env_key(key);
-        let key = stored.as_ref();
         #[cfg(feature = "vael-env")]
         {
             if key.contains('=') {
@@ -1299,8 +1273,6 @@ impl WorkerEnvData {
     /// rejected by `MemoryEnvStore` for size/count/NUL reasons never fall back
     /// into the overlay map.
     fn insert_snapshot(&mut self, key: &str, value: &str) -> Result<(), ProcessEnvError> {
-        let stored = canonical_env_key(key);
-        let key = stored.as_ref();
         validate_process_env_entry(key, value)?;
         #[cfg(feature = "vael-env")]
         {
@@ -6695,5 +6667,53 @@ mod process_env_tests {
         assert_eq!(keys, vec!["PATH", "Path", "pAtH"]);
         assert_eq!(process_env_key_alias("Path"), "PATH");
         assert_eq!(process_env_key_alias("pAtH"), "PATH");
+    }
+
+    #[test]
+    fn worker_env_preserves_exact_key_casing() {
+        let store = WorkerEnvStore::default();
+        store.vael_set("__proto__", "safe-value").unwrap();
+        let entries = store.vael_to_object();
+        assert!(
+            entries
+                .iter()
+                .any(|(key, value)| key == "__proto__" && value == "safe-value")
+        );
+        assert!(!entries.iter().any(|(key, _)| key == "__PROTO__"));
+
+        let mut data = WorkerEnvData::default();
+        data.insert_snapshot("odd=key", "odd").unwrap();
+        assert_eq!(data.extra.get("odd=key").map(String::as_str), Some("odd"));
+        assert!(!data.extra.contains_key("ODD=KEY"));
+
+        #[cfg(windows)]
+        {
+            store.vael_set("__PROTO__", "updated").unwrap();
+            let entries = store.vael_to_object();
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|(key, _)| process_env_keys_equal(key, "__proto__"))
+                    .count(),
+                1
+            );
+            assert!(
+                entries
+                    .iter()
+                    .any(|(key, value)| key == "__proto__" && value == "updated")
+            );
+            data.insert_snapshot("ODD=KEY", "odd-updated").unwrap();
+            assert_eq!(data.extra.len(), 1);
+            assert_eq!(
+                data.extra.get("odd=key").map(String::as_str),
+                Some("odd-updated")
+            );
+            assert!(!data.extra.contains_key("ODD=KEY"));
+
+            store.vael_remove("__PROTO__").unwrap();
+            assert_eq!(store.vael_get("__proto__"), None);
+            process_env_map_remove(&mut data.extra, "ODD=KEY");
+            assert!(data.extra.is_empty());
+        }
     }
 }
