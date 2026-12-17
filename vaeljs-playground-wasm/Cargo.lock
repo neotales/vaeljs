@@ -2466,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.22"
+version = "0.0.0-alpha.23"
 dependencies = [
  "getrandom 0.4.4",
  "tracing",
@@ -2477,7 +2477,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.22"
+version = "0.0.0-alpha.23"
 dependencies = [
  "getrandom 0.4.4",
  "serde_json",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.22"
+version = "0.0.0-alpha.23"
 dependencies = [
  "deno_ast",
  "url",
@@ -2499,7 +2499,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-playground-wasm"
-version = "0.0.0-alpha.22"
+version = "0.0.0-alpha.23"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.22"
+version = "0.0.0-alpha.23"
 dependencies = [
  "aes",
  "aes-gcm",

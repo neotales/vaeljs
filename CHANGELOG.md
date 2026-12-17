@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.23] - 2026-12-17
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.23` supersedes [`0.0.0-alpha.22`](#000-alpha22---2026-12-17) and [`0.0.0-alpha.21`](#000-alpha21---2026-12-17) (which published all 18 crates to crates.io without GitHub Release binaries; `v0.0.0-alpha.22` passed 7/8 targets and caught a `macos-amd64` Rosetta V8 timer-vs-rejection-dispatch ordering race), delivering the full `v0.0.0-alpha.21`/`alpha.22` feature set and breaking changes together with the V8 `testDrain` two-tick fix. `latest.txt` remains at `v0.0.0-alpha.20` until the `v0.0.0-alpha.23` GitHub Release assets are live.
+
+### Fixed
+
+- **V8 `vael:test` drain ordering (`vaeljs-builtins/src/test.js`):** Chain two host timers in `testDrain` so `deno_core` dispatches unhandled rejections before the summary, preserving the exact `settle.ms` budget on `testSettle` polling rounds. Verified by the 10 ms busy-loop regression test (`tests/js/shared/audit_batch_1c_io_test_cron.test.js`) and timer-delay unit assertions (`vaeljs-lite-core/tests/runtime.rs`).
+
 ## [0.0.0-alpha.22] - 2026-12-17
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.22` supersedes `v0.0.0-alpha.21` (which published all 18 crates to crates.io without GitHub Release binaries after smoke tests caught three cross-platform issues), delivering the full `v0.0.0-alpha.21` feature set and breaking changes (`vael:env` → `vael:os/env`, `vaelworks/vaeljs` migration, `@vaeljs/types` rename with npm publish paused, `vael:otel`, interactive REPL, `Vael.permissions` Phase 1 policy/manifest infrastructure without CLI/runtime enforcement yet, and 598 hardening remediations) together with the three smoke fixes below. `latest.txt` remains at `v0.0.0-alpha.20` until the `v0.0.0-alpha.22` GitHub Release assets are live.
