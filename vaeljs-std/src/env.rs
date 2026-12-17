@@ -2245,10 +2245,27 @@ fn apply_sanitized_command_env(command: &mut Command) {
     command.env("PATH", "/usr/bin:/bin");
 }
 
+/// Verified executable plus the invocation identity (`argv[0]`) selected by
+/// the allowlisted resolution.
+///
+/// The canonical `executable` is what is actually executed, so a symlinked
+/// applet (BusyBox/toybox on Alpine, for example `/bin/echo -> /bin/busybox`)
+/// cannot redirect execution outside the verified target. The `arg0` keeps
+/// the originally selected path (fixed-directory candidate or the
+/// allowlisted absolute path) so multicall binaries dispatch on the applet
+/// name they were invoked as instead of the canonical multicall name.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug)]
+struct ResolvedAllowlistedProgram {
+    executable: std::path::PathBuf,
+    arg0: std::path::PathBuf,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_allowlisted_program(
     program: &std::ffi::OsStr,
-) -> Result<std::path::PathBuf, StdEnvError> {
+) -> Result<ResolvedAllowlistedProgram, StdEnvError> {
     let text = program.to_string_lossy();
     if text.is_empty() || text.contains('\0') || text.contains("..") {
         return Err(StdEnvError::UnpermittedCommand {
@@ -2256,14 +2273,57 @@ fn resolve_allowlisted_program(
         });
     }
     let path = std::path::PathBuf::from(program);
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(StdEnvError::UnpermittedCommand {
+            command: "command substitution".to_owned(),
+        });
+    }
     if path.is_absolute() {
-        return if path.is_file() {
-            Ok(std::fs::canonicalize(&path).unwrap_or(path))
-        } else {
-            Err(StdEnvError::UnpermittedCommand {
+        if !path.is_file() {
+            return Err(StdEnvError::UnpermittedCommand {
                 command: "command substitution".to_owned(),
-            })
+            });
+        }
+        // Fail closed: a canonicalization failure means the verified
+        // target cannot be established, so never fall back to the
+        // unresolved path.
+        let executable = match std::fs::canonicalize(&path) {
+            Ok(executable) => executable,
+            Err(_) => {
+                return Err(StdEnvError::UnpermittedCommand {
+                    command: "command substitution".to_owned(),
+                });
+            }
         };
+        if !executable.is_file() {
+            return Err(StdEnvError::UnpermittedCommand {
+                command: "command substitution".to_owned(),
+            });
+        }
+        return Ok(ResolvedAllowlistedProgram {
+            executable,
+            arg0: path,
+        });
+    }
+    // The fixed-directory search below joins `path` onto a trusted
+    // directory. That join is only safe for a bare program name: reject
+    // anything that is not exactly one `Normal` component (no `Prefix`
+    // such as `C:` in `C:echo`, no `RootDir` such as `\echo`, no
+    // `CurDir`/`ParentDir`, and no multi-segment relative path such as
+    // `sub/echo`), any of which could escape the trusted directory.
+    {
+        use std::path::Component;
+        let mut components = path.components();
+        let single_normal =
+            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+        if !single_normal {
+            return Err(StdEnvError::UnpermittedCommand {
+                command: "command substitution".to_owned(),
+            });
+        }
     }
     let dirs: &[&str] = if cfg!(windows) {
         &[r"C:\Windows\System32"]
@@ -2273,7 +2333,23 @@ fn resolve_allowlisted_program(
     for dir in dirs {
         let candidate = std::path::Path::new(dir).join(&path);
         if candidate.is_file() {
-            return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            let executable = match std::fs::canonicalize(&candidate) {
+                Ok(executable) => executable,
+                Err(_) => {
+                    return Err(StdEnvError::UnpermittedCommand {
+                        command: "command substitution".to_owned(),
+                    });
+                }
+            };
+            if !executable.is_file() {
+                return Err(StdEnvError::UnpermittedCommand {
+                    command: "command substitution".to_owned(),
+                });
+            }
+            return Ok(ResolvedAllowlistedProgram {
+                executable,
+                arg0: candidate,
+            });
         }
     }
     Err(StdEnvError::UnpermittedCommand {
@@ -2282,10 +2358,18 @@ fn resolve_allowlisted_program(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn rebuild_allowlisted_command(original: &Command, resolved: &std::path::Path) -> Command {
-    let mut cmd = Command::new(resolved);
+fn rebuild_allowlisted_command(
+    original: &Command,
+    resolved: &ResolvedAllowlistedProgram,
+) -> Command {
+    let mut cmd = Command::new(&resolved.executable);
     for arg in original.get_args() {
         cmd.arg(arg);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.arg0(&resolved.arg0);
     }
     cmd
 }
@@ -2662,4 +2746,162 @@ fn eval_nodes(
         }
     }
     Ok(out)
+}
+
+#[cfg(all(test, unix, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering as TestOrdering};
+
+    static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Option<Self> {
+            use std::os::unix::fs::DirBuilderExt;
+
+            // Atomically create a fresh private directory: `create`
+            // fails if the path already exists, so retry with a new
+            // unique name instead of ever reusing an existing path
+            // (`create_dir_all` would silently accept one).
+            for _ in 0..64 {
+                let seq = TEMP_SEQ.fetch_add(1, TestOrdering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos();
+                let path = std::env::temp_dir().join(format!(
+                    "vaeljs-env-arg0-{}-{seq}-{nanos}",
+                    std::process::id()
+                ));
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&path) {
+                    Ok(()) => return Some(Self { path }),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => return None,
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Builds `<tmp>/multicall-bin` (a copy of a real shell binary) and
+    /// `<tmp>/sh` as a symlink to it. The copy's basename must NOT be a
+    /// name BusyBox recognizes, and the symlink MUST be named `sh`: on
+    /// Alpine `/bin/sh` itself is BusyBox, so an arbitrarily named
+    /// symlink such as `my-applet` fails there with
+    /// `my-applet: applet not found` (exit 127), while a symlink named
+    /// `sh` dispatches to BusyBox's `sh` applet from `argv[0]` alone
+    /// (dash/bash/zsh behave the same way).
+    ///
+    /// Fails loudly on any fixture setup error: `/bin/sh` is
+    /// POSIX-guaranteed on Unix, and a silently skipped fixture would
+    /// let the caller pass vacuously.
+    fn make_applet() -> (TempDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let source = std::path::Path::new("/bin/sh");
+        assert!(
+            source.is_file(),
+            "/bin/sh must exist on Unix (POSIX-guaranteed shell)"
+        );
+        let dir = TempDir::new().expect("temp dir creation for applet fixture must succeed");
+        let target = dir.path.join("multicall-bin");
+        std::fs::copy(source, &target).expect("copying /bin/sh for applet fixture must succeed");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod of applet copy must succeed");
+        let applet = dir.path.join("sh");
+        symlink(&target, &applet).expect("creating sh symlink for applet fixture must succeed");
+        (dir, target, applet)
+    }
+
+    #[test]
+    fn allowlisted_symlink_preserves_applet_arg0() {
+        let (_dir, target, applet) = make_applet();
+        let applet_text = applet.to_string_lossy().into_owned();
+
+        // Resolution keeps the selected symlink path as argv[0] while the
+        // executable is the verified canonical target.
+        let resolved = resolve_allowlisted_program(std::ffi::OsStr::new(&applet_text))
+            .expect("allowlisted absolute symlink must resolve");
+        assert_eq!(resolved.arg0, applet);
+        assert_eq!(
+            resolved.executable,
+            std::fs::canonicalize(&target).expect("target canonicalizes")
+        );
+        assert!(resolved.executable.is_file());
+
+        let options = CommandSubstitutionOptions {
+            enabled: true,
+            allowed: Some(vec![AllowedCommand::Program(applet_text.clone())]),
+            ..CommandSubstitutionOptions::default()
+        };
+
+        // Direct command substitution: the copied shell must observe the
+        // symlink path as $0 (its argv[0]), not the canonical target path.
+        let argv = vec![
+            applet_text.clone(),
+            "-c".to_owned(),
+            "printf '%s' \"$0\"".to_owned(),
+        ];
+        let direct = execute_command_substitution(&argv, &applet_text, &options, &BTreeMap::new())
+            .expect("direct allowlisted substitution must succeed");
+        assert_eq!(direct, applet_text);
+
+        // Sync expansion goes through the same resolution/rebuild path.
+        let mut expand_options = ExpandOptions::with_get(|_| None);
+        expand_options.commands = options;
+        let template = format!("$({applet_text} -c 'printf %s \"$0\"')");
+        let expanded = expand(&template, &mut expand_options)
+            .expect("expand allowlisted substitution must succeed");
+        assert_eq!(expanded, applet_text);
+    }
+
+    #[test]
+    fn allowlisted_program_rejects_parent_dir_components() {
+        let err = resolve_allowlisted_program(std::ffi::OsStr::new("/tmp/../bin/echo"))
+            .expect_err("ParentDir components must be rejected");
+        assert!(matches!(err, StdEnvError::UnpermittedCommand { .. }));
+    }
+
+    #[test]
+    fn allowlisted_program_rejects_multi_component_and_missing_paths() {
+        // Multi-component relative paths and `./`/`../` forms must never
+        // reach the fixed-directory `Path::join`: they could escape
+        // `/usr/bin` or `/bin`.
+        for program in ["foo/echo", "sub/echo", "../echo", "./echo", "a/b/c"] {
+            let err = resolve_allowlisted_program(std::ffi::OsStr::new(program))
+                .expect_err("multi-component or relative path must be rejected");
+            assert!(
+                matches!(err, StdEnvError::UnpermittedCommand { .. }),
+                "{program} must be rejected as unpermitted"
+            );
+        }
+        // A bare name that exists in neither fixed directory, and an
+        // absolute path that does not exist (canonicalization cannot
+        // succeed), fail closed rather than falling back to the
+        // unresolved path.
+        for program in [
+            "vaeljs-definitely-not-a-real-program-name",
+            "/definitely/not/here/echo",
+        ] {
+            let err = resolve_allowlisted_program(std::ffi::OsStr::new(program))
+                .expect_err("nonexistent program must be rejected");
+            assert!(
+                matches!(err, StdEnvError::UnpermittedCommand { .. }),
+                "{program} must be rejected as unpermitted"
+            );
+        }
+    }
 }

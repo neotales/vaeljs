@@ -737,6 +737,37 @@ function createVaelTest(host, intrinsics) {
         );
     }
 
+    function testDrainError() {
+        return testError(
+            "VAEL_TEST_DRAIN_FAILED",
+            "cannot drain queued work: timer creation failed and the host has no flushUnhandledRejections hook, so unhandled rejections cannot be observed reliably",
+            "Error",
+        );
+    }
+
+    /**
+     * Fail closed when a drain timer cannot be created on a host without
+     * a synchronous unhandled-rejection flush hook: that drain cannot
+     * prove a zero unhandled count, so it must never silently finish and
+     * report success. Routes through `onError` when one is supplied;
+     * otherwise records a failure so the run cannot pass falsely.
+     * Returns whether `onError` handled the failure (callers must then
+     * not also invoke their done callback).
+     */
+    function testDrainFailClosed(onError) {
+        const error = testDrainError();
+        if (typeof onError === "function") {
+            onError(error);
+            return true;
+        }
+        testFailed += 1;
+        const detail = testDescribeError(error);
+        if (testRecordFailure(detail)) {
+            testPrintLine(`# ${detail}`);
+        }
+        return false;
+    }
+
     /**
      * Bound one assimilation chain by one timeout when host timers exist.
      *
@@ -821,7 +852,7 @@ function createVaelTest(host, intrinsics) {
         }
     }
 
-    function testDrain(milliseconds, done) {
+    function testDrain(milliseconds, done, onError) {
         const finish = function () {
             if (typeof testFlushUnhandled === "function") testFlushUnhandled();
             done();
@@ -830,14 +861,29 @@ function createVaelTest(host, intrinsics) {
             yieldTurn(finish);
             return;
         }
-        if (
+        const isIdle =
             typeof testEventLoopHasMoreWork === "function" &&
-            !testEventLoopHasMoreWork()
+            !testEventLoopHasMoreWork();
+        // The microtask-only shortcut is only safe when a host flush hook
+        // can synchronously deliver queued rejections (Lite/QuickJS). On V8
+        // (`deno_core`) `flushUnhandledRejections` is undefined and the
+        // host runs a microtask checkpoint *before* its separate
+        // rejection-dispatch phase, so finishing inside that checkpoint
+        // would snapshot a zero unhandled count for rejections that are
+        // already queued. Those hosts must cross a real event-loop turn
+        // (see the matching host-timer turn in `testSettle` below) so
+        // `dispatch_rejections` runs before the summary is built.
+        if (
+            isIdle &&
+            typeof testFlushUnhandled === "function" &&
+            typeof testEventLoopHasMoreWork === "function"
         ) {
             yieldTurn(finish);
             return;
         }
-        const delay = milliseconds === undefined ? 1 : milliseconds;
+        const delay =
+            milliseconds === undefined ? (isIdle ? 0 : 1) : milliseconds;
+        let drainFailed = false;
         const waited = sealPromise(function (resolve) {
             try {
                 testCreateTimer(
@@ -851,13 +897,31 @@ function createVaelTest(host, intrinsics) {
                     false,
                 );
             } catch {
+                // Fail closed on hosts without a flush hook (V8): the
+                // microtask fallback below cannot dispatch queued
+                // rejections, so finishing there would falsely report
+                // zero unhandled. Hosts with a flush hook can still
+                // deliver them synchronously in `finish`.
+                drainFailed =
+                    hasTimers && typeof testFlushUnhandled !== "function";
                 resolve(undefined);
             }
         });
+        // Yield one microtask after the timer turn so the probe timer op
+        // drops out of pending work before any subsequent
+        // `testEventLoopHasMoreWork()` check (e.g. in `testSettle`).
+        const finishAfterTurn = function () {
+            if (drainFailed && testDrainFailClosed(onError)) return;
+            yieldTurn(finish);
+        };
         try {
-            observePromiseOp(waited, function () { finish(); }, function () { finish(); });
+            observePromiseOp(
+                waited,
+                function () { finishAfterTurn(); },
+                function () { finishAfterTurn(); },
+            );
         } catch {
-            finish();
+            finishAfterTurn();
         }
     }
 
@@ -867,10 +931,10 @@ function createVaelTest(host, intrinsics) {
      * a detached timer, async op, dynamic import, or rejection event may
      * still change the result after the summary was built.
      */
-    function testSettle(budgetMs, done) {
+    function testSettle(budgetMs, done, onError) {
         const rounds = budgetMs === undefined ? TEST_SETTLE_ROUNDS : budgetMs;
         if (typeof testEventLoopHasMoreWork !== "function") {
-            testDrain(undefined, function () { done(true); });
+            testDrain(undefined, function () { done(true); }, onError);
             return;
         }
         let round = 0;
@@ -909,13 +973,23 @@ function createVaelTest(host, intrinsics) {
                     try {
                         testCreateTimer(finishIdle, 0, undefined, false, true, false);
                     } catch {
+                        // Same fail-closed rule as `testDrain`: without
+                        // a flush hook this probe cannot prove the run
+                        // idle, so route the failure instead of silently
+                        // continuing on a microtask.
+                        if (
+                            typeof testFlushUnhandled !== "function" &&
+                            testDrainFailClosed(onError)
+                        ) {
+                            return;
+                        }
                         yieldTurn(finishIdle);
                     }
                     return;
                 }
                 turn();
             };
-            if (hasTimers) testDrain(undefined, after);
+            if (hasTimers) testDrain(undefined, after, onError);
             else yieldTurn(after);
         };
         turn();
@@ -1471,14 +1545,26 @@ function createVaelTest(host, intrinsics) {
                 testQueueLength = 0;
                 testQueue.length = 0;
                 if (runOptions.settle) {
-                    testSettle(settleMs, function (settled) {
-                        noteUnsettled(settled);
-                        finishSuccess();
-                    });
+                    testSettle(
+                        settleMs,
+                        function (settled) {
+                            noteUnsettled(settled);
+                            finishSuccess();
+                        },
+                        function (error) {
+                            finishError(error);
+                        },
+                    );
                 } else {
-                    testDrain(undefined, function () {
-                        finishSuccess();
-                    });
+                    testDrain(
+                        undefined,
+                        function () {
+                            finishSuccess();
+                        },
+                        function (error) {
+                            finishError(error);
+                        },
+                    );
                 }
             }
             function afterEntry(entrySettle, beforeIds) {

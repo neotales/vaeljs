@@ -102,6 +102,38 @@ function destroySession(session) {
     return closed;
 }
 
+// Bounded cleanup for `finally` blocks: never hang the test (or replace
+// the original failure) if a close callback never fires, and clear the
+// timeout so no timer work leaks into the runner's unsettled check.
+function boundedWait(promise, ms = 500) {
+    let timer;
+    const timeout = new Promise((resolve) => {
+        timer = setTimeout(resolve, ms);
+    });
+    return Promise.race([Promise.resolve(promise).catch(() => {}), timeout])
+        .finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+        })
+        .catch(() => {});
+}
+
+async function destroySessionBounded(session) {
+    if (!session) return;
+    try {
+        if (session.destroyed || session.closed) return;
+    } catch {}
+    try {
+        await boundedWait(destroySession(session), 500);
+    } catch {}
+}
+
+async function closeServerBounded(server) {
+    if (!server) return;
+    try {
+        await boundedWait(closeServer(server), 500);
+    } catch {}
+}
+
 function ready(session) {
     if (!session.connecting) return Promise.resolve();
     return new Promise((resolve, reject) => {
@@ -126,11 +158,25 @@ function request(session, headers, body) {
 }
 
 test("node:http2 h2c multiplexing, streaming, trailers, helpers and state", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vaeljs-h2-"));
+    // Every handle is tracked outside the `try` so `finally` can destroy
+    // sessions, close servers, and remove `tmp` even when an assertion
+    // fails mid-test; cleanup is bounded and swallow-only so the original
+    // error is preserved and no handle leaks into the unsettled check.
+    let tmp;
+    let server;
+    let session;
+    let peer;
+    let peerSession;
+    let clientPeer;
+    let clientPeerServerSession;
+    let compatServer;
+    let compatSession;
+    try {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vaeljs-h2-"));
     const file = path.join(tmp, "payload.txt");
     fs.writeFileSync(file, "respond-with-file-body");
 
-    const server = http2.createServer({ settings: { enableConnectProtocol: true } });
+    server = http2.createServer({ settings: { enableConnectProtocol: true } });
     const closedStreams = [];
     server.on("session", (session) => {
         assert.equal(session.alpnProtocol, "h2c");
@@ -205,7 +251,7 @@ test("node:http2 h2c multiplexing, streaming, trailers, helpers and state", asyn
         stream.end();
     });
     const port = await listen(server);
-    const session = connect(`http://127.0.0.1:${port}`);
+    session = connect(`http://127.0.0.1:${port}`);
     await ready(session);
 
     // Multiplexed requests plus a 256 KiB echo to exercise flow control.
@@ -295,9 +341,9 @@ test("node:http2 h2c multiplexing, streaming, trailers, helpers and state", asyn
 
     // GOAWAY with a caller-selected code (server side is supported on both).
     const serverSession = once(server, "session").then(([value]) => value);
-    const peer = connect(`http://127.0.0.1:${port}`);
+    peer = connect(`http://127.0.0.1:${port}`);
     await ready(peer);
-    const peerSession = await serverSession;
+    peerSession = await serverSession;
     const goaway = once(peer, "goaway");
     peerSession.goaway(NGHTTP2_ENHANCE_YOUR_CALM);
     const [code] = await goaway;
@@ -307,9 +353,9 @@ test("node:http2 h2c multiplexing, streaming, trailers, helpers and state", asyn
     // Client-initiated GOAWAY: Lite carries a code and debug data; V8's
     // h2 0.4.21 client reports the honest ERR_NOT_IMPLEMENTED limitation.
     const clientPeerSession = once(server, "session").then(([value]) => value);
-    const clientPeer = connect(`http://127.0.0.1:${port}`);
+    clientPeer = connect(`http://127.0.0.1:${port}`);
     await ready(clientPeer);
-    const clientPeerServerSession = await clientPeerSession;
+    clientPeerServerSession = await clientPeerSession;
     const serverGoaway = once(clientPeerServerSession, "goaway");
     serverGoaway.catch(() => {});
     let clientGoaway = true;
@@ -330,7 +376,7 @@ test("node:http2 h2c multiplexing, streaming, trailers, helpers and state", asyn
 
     // Compat request/response helpers (appendHeader, flushHeaders,
     // setTrailer, sendDate) on a listener that uses only the (req, res) API.
-    const compatServer = http2.createServer((req, res) => {
+    compatServer = http2.createServer((req, res) => {
         res.setHeader("x-first", "1");
         res.appendHeader("x-first", "2");
         res.setTrailer("x-trailer", "compat");
@@ -340,7 +386,7 @@ test("node:http2 h2c multiplexing, streaming, trailers, helpers and state", asyn
         res.end();
     });
     const compatPort = await listen(compatServer);
-    const compatSession = connect(`http://127.0.0.1:${compatPort}`);
+    compatSession = connect(`http://127.0.0.1:${compatPort}`);
     await ready(compatSession);
     const compat = await request(compatSession, { ":path": "/compat/helpers", ":method": "GET" });
     assert.deepEqual(compat.headers["x-first"], ["1", "2"]);
@@ -352,10 +398,26 @@ test("node:http2 h2c multiplexing, streaming, trailers, helpers and state", asyn
 
     fs.rmSync(tmp, { recursive: true, force: true });
     assert.ok(closedStreams.length > 0);
+    } finally {
+        await destroySessionBounded(session);
+        await destroySessionBounded(peer);
+        await destroySessionBounded(clientPeer);
+        await destroySessionBounded(peerSession);
+        await destroySessionBounded(clientPeerServerSession);
+        await destroySessionBounded(compatSession);
+        await closeServerBounded(server);
+        await closeServerBounded(compatServer);
+        try {
+            if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+        } catch {}
+    }
 });
 
 test("node:http2 TLS ALPN and allowHTTP1 fallback", async () => {
-    const secure = http2.createSecureServer({
+    let secure;
+    let session;
+    try {
+    secure = http2.createSecureServer({
         key: KEY,
         cert: CERT,
         ca: CA,
@@ -374,7 +436,7 @@ test("node:http2 TLS ALPN and allowHTTP1 fallback", async () => {
     secure.on("tlsClientError", () => {});
     const port = await listen(secure);
 
-    const session = connect(`https://localhost:${port}`, { ca: CA, servername: "localhost" });
+    session = connect(`https://localhost:${port}`, { ca: CA, servername: "localhost" });
     await ready(session);
     assert.equal(session.encrypted, true);
     assert.equal(session.alpnProtocol, "h2");
@@ -404,4 +466,8 @@ test("node:http2 TLS ALPN and allowHTTP1 fallback", async () => {
     assert.equal(h1.body, "h1-1.1");
 
     await closeServer(secure);
+    } finally {
+        await destroySessionBounded(session);
+        await closeServerBounded(secure);
+    }
 });

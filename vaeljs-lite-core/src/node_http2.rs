@@ -65,6 +65,8 @@ const MAX_PENDING_HANDSHAKES: u32 = 64;
 const MAX_PENDING_ACCEPTS: u32 = 64;
 const MAX_HTTP1_FALLBACK_CONNECTIONS: usize = 128;
 const IO_TIMEOUT: Duration = Duration::from_millis(2);
+const CLOSE_DRAIN_BUDGET: Duration = Duration::from_millis(50);
+const CLOSE_DRAIN_MAX_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const TLS_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1414,6 +1416,18 @@ impl Transport {
     fn shutdown(&mut self) {
         let _ = self.tcp().shutdown(Shutdown::Both);
     }
+
+    fn shutdown_write(&mut self) {
+        let _ = self.tcp().shutdown(Shutdown::Write);
+    }
+
+    fn wants_write(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::TlsClient(stream) => stream.conn.wants_write(),
+            Self::TlsServer(stream) => stream.conn.wants_write(),
+        }
+    }
 }
 
 fn configure_socket(tcp: &TcpStream) {
@@ -1534,6 +1548,7 @@ struct Driver {
     close_ops: Vec<OpId>,
     close_deadline: Option<Instant>,
     destroyed: bool,
+    peer_goaway_no_error: bool,
 }
 
 impl Driver {
@@ -1740,6 +1755,9 @@ impl Driver {
                 OwnedEvent::GoAway {
                     last_stream, code, ..
                 } => {
+                    // A non-zero GOAWAY explicitly clears an earlier
+                    // clean GOAWAY so it cannot be masked.
+                    self.peer_goaway_no_error = code.0 == 0;
                     self.emit_session(json!({
                         "type": "goaway",
                         "code": code.0,
@@ -2595,6 +2613,13 @@ impl Driver {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) => {}
                 Err(error) => {
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) && self.reset_is_clean_close()
+                    {
+                        break;
+                    }
                     let error = io_error(&error, "HTTP/2 read failed");
                     self.fail_session(error);
                     break;
@@ -2612,6 +2637,196 @@ impl Driver {
             }
         }
         self.finish();
+    }
+
+    /// Whether a `ConnectionReset`/`ConnectionAborted` read error proves a
+    /// cleanly closing session rather than a genuine mid-stream reset.
+    ///
+    /// This is deliberately narrow: a destroyed session is always clean.
+    /// Otherwise every one of these must hold — the close is not ungraceful
+    /// (`!ungraceful`), no wire output is buffered (`out_buffer` fully
+    /// flushed and no unsent protocol frames in `connection.output()`),
+    /// no writes are pending and no write waiters remain, no streams or
+    /// commands remain, no PING is outstanding awaiting its PONG
+    /// (`self.ping.is_none()`), and no TLS ciphertext is queued in rustls
+    /// (`!self.transport.wants_write()`) — and the peer sent a clean GOAWAY(NO_ERROR)
+    /// (`peer_goaway_no_error`, cleared by any later non-zero GOAWAY) or
+    /// the protocol state itself wants close (`wants_close()`). A bare
+    /// local `close_requested` alone never qualifies: without a peer
+    /// clean GOAWAY or `wants_close()`, a reset during active work must
+    /// still fail the session with `ECONNRESET`.
+    fn reset_is_clean_close(&self) -> bool {
+        if self.destroyed {
+            return true;
+        }
+        if self.ungraceful {
+            return false;
+        }
+        if self.out_offset < self.out_buffer.len() {
+            return false;
+        }
+        if !self.connection.output().is_empty() {
+            return false;
+        }
+        if !self.pending.is_empty() || !self.write_waiters.is_empty() {
+            return false;
+        }
+        {
+            let state = self.session.lock();
+            if !state.streams.is_empty() || !state.commands.is_empty() {
+                return false;
+            }
+        }
+        if self.ping.is_some() {
+            return false;
+        }
+        if self.transport.wants_write() {
+            return false;
+        }
+        self.peer_goaway_no_error || self.connection.wants_close()
+    }
+
+    /// Graceful transport teardown for non-destroyed closes.
+    ///
+    /// Must be called after `flush_on_close()` has written any GOAWAY
+    /// frame. For TLS transports a `close_notify` alert is queued and
+    /// flushed first so the peer sees a clean TLS EOF instead of an
+    /// unclean one. Half-closing the write side then sends a TCP FIN
+    /// after those bytes; inbound bytes are drained for a short bounded
+    /// budget so the local kernel receive buffer is empty when the
+    /// socket is finally shut down in both directions. On Windows,
+    /// closing a socket (`Shutdown::Both`/`closesocket`) with unread
+    /// bytes queued made the kernel emit a RST that discarded the
+    /// just-sent GOAWAY frame in the peer's receive buffer
+    /// (`WSAECONNRESET 10054`); draining first closes cleanly with FIN
+    /// instead.
+    fn graceful_transport_close(&mut self) {
+        if self.transport.tcp().set_nonblocking(true).is_err() {
+            self.transport.shutdown_write();
+            self.transport.shutdown();
+            return;
+        }
+        let deadline = Instant::now() + CLOSE_DRAIN_BUDGET;
+        self.send_tls_close_notify(deadline);
+        self.transport.shutdown_write();
+        let _ = self.drain_raw_on_close(deadline);
+        self.transport.shutdown();
+    }
+
+    /// Queue and flush a TLS `close_notify` for TLS transports, bounded
+    /// by the shared close deadline. Plain transports have nothing to
+    /// send before the TCP FIN from `shutdown_write`.
+    fn send_tls_close_notify(&mut self, deadline: Instant) {
+        let session = Arc::clone(&self.session);
+        let state = Arc::clone(&self.state);
+        let stopped =
+            || session.stopped.load(Ordering::SeqCst) || state.stopped.load(Ordering::SeqCst);
+        match &mut self.transport {
+            Transport::Plain(_) => {}
+            Transport::TlsClient(stream) => {
+                stream.conn.send_close_notify();
+                loop {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if stopped() {
+                        break;
+                    }
+                    match stream.conn.write_tls(&mut stream.sock) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            thread::sleep(remaining.min(IO_TIMEOUT));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Transport::TlsServer(stream) => {
+                stream.conn.send_close_notify();
+                loop {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if stopped() {
+                        break;
+                    }
+                    match stream.conn.write_tls(&mut stream.sock) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            thread::sleep(remaining.min(IO_TIMEOUT));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drain inbound wire bytes from the raw underlying `TcpStream`
+    /// until EOF, the wall-clock `deadline`, the
+    /// `CLOSE_DRAIN_MAX_BYTES` wire cap, or a stop signal — whichever
+    /// comes first. Reading the raw socket (not `rustls::Stream::read`,
+    /// which can loop across multiple TCP reads internally) keeps the
+    /// byte cap exact. Returns the number of bytes drained.
+    fn drain_raw_on_close(&mut self, deadline: Instant) -> usize {
+        let mut drained = 0usize;
+        let mut buffer = [0u8; 4096];
+        loop {
+            if drained >= CLOSE_DRAIN_MAX_BYTES {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            if self.session.stopped.load(Ordering::SeqCst)
+                || self.state.stopped.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            let remaining_bytes = CLOSE_DRAIN_MAX_BYTES - drained;
+            let slice_len = remaining_bytes.min(buffer.len());
+            if Instant::now() >= deadline {
+                break;
+            }
+            match self.transport.tcp().read(&mut buffer[..slice_len]) {
+                Ok(0) => break,
+                Ok(read) => drained += read,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(remaining.min(IO_TIMEOUT));
+                }
+                Err(_) => break,
+            }
+        }
+        drained
     }
 
     /// Best-effort drain of the remaining output (GOAWAY/RST frames) within
@@ -2719,7 +2934,11 @@ impl Driver {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .drop_session(session_id);
-        self.transport.shutdown();
+        if !self.destroyed && !self.fatal_overflow && !self.ungraceful {
+            self.graceful_transport_close();
+        } else {
+            self.transport.shutdown();
+        }
         if !remaining_streams {
             self.state
                 .sessions
@@ -3011,6 +3230,7 @@ fn spawn_server_session(
         close_ops: Vec::new(),
         close_deadline: None,
         destroyed: false,
+        peer_goaway_no_error: false,
     };
     if thread::Builder::new()
         .name("lite-http2-session".into())
@@ -3400,6 +3620,7 @@ fn host_connect<'js>(
                     close_ops: Vec::new(),
                     close_deadline: None,
                     destroyed: false,
+                    peer_goaway_no_error: false,
                 }
                 .run();
             }
@@ -4845,5 +5066,482 @@ mod tests {
             assert!(!session.lock().streams.contains_key(&3));
         });
         reactor.borrow_mut().shutdown_and_clear();
+    }
+
+    fn test_session(id: u32) -> Arc<Session> {
+        Arc::new(Session {
+            id,
+            role: Role::Client,
+            server_id: None,
+            state: Mutex::new(SessionState::default()),
+            wake: Condvar::new(),
+            stopped: AtomicBool::new(false),
+            refed: AtomicBool::new(true),
+            authority: String::new(),
+            scheme: "http".to_owned(),
+        })
+    }
+
+    fn test_driver(session: Arc<Session>, transport: Transport) -> Driver {
+        Driver {
+            session,
+            state: Arc::new(State {
+                queue: Arc::new(CompletionQueue::new()),
+                cap: 1024 * 1024,
+                next_id: AtomicU32::new(0),
+                sessions: Mutex::new(HashMap::new()),
+                servers: Mutex::new(HashMap::new()),
+                budget: Mutex::new(Budget::new()),
+                stopped: AtomicBool::new(false),
+                pending_handshakes: AtomicU32::new(0),
+                pending_accepts: AtomicU32::new(0),
+            }),
+            connection: Connection::client(Config::default()),
+            transport,
+            started: Instant::now(),
+            pending: HashMap::new(),
+            received: HashMap::new(),
+            input: Vec::new(),
+            deferred: VecDeque::new(),
+            deferred_since: None,
+            ping: None,
+            write_waiters: VecDeque::new(),
+            out_buffer: Vec::new(),
+            out_offset: 0,
+            received_any: false,
+            ungraceful: false,
+            fatal_overflow: false,
+            settings_received: false,
+            close_ops: Vec::new(),
+            close_deadline: None,
+            destroyed: false,
+            peer_goaway_no_error: false,
+        }
+    }
+
+    fn loopback_pair() -> (Transport, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = TcpStream::connect(addr).unwrap();
+        configure_socket(&peer);
+        let (accepted, _) = listener.accept().unwrap();
+        configure_socket(&accepted);
+        (Transport::Plain(accepted), peer)
+    }
+
+    fn clear_connection_output(driver: &mut Driver) {
+        let pending = driver.connection.output().len();
+        driver.connection.advance_output(pending);
+    }
+
+    #[test]
+    fn reset_is_clean_close_requires_clean_close_proof() {
+        let (transport, _peer) = loopback_pair();
+        let session = test_session(41);
+        let mut driver = test_driver(Arc::clone(&session), transport);
+        clear_connection_output(&mut driver);
+        assert!(driver.connection.output().is_empty());
+        assert!(!driver.connection.wants_close());
+
+        // No GOAWAY/close handshake at all: a reset is genuine.
+        assert!(!driver.reset_is_clean_close());
+
+        // A peer GOAWAY(NO_ERROR) with nothing in flight proves clean
+        // teardown, so a trailing reset is swallowed...
+        driver.peer_goaway_no_error = true;
+        assert!(driver.reset_is_clean_close());
+
+        // ...but never while a stream is still active...
+        session.lock().streams.insert(1, StreamSlot::default());
+        assert!(
+            !driver.reset_is_clean_close(),
+            "reset with an active stream must fail the session"
+        );
+        session.lock().streams.remove(&1);
+
+        // ...never while writes are still pending...
+        driver.pending.insert(
+            1,
+            VecDeque::from([PendingWrite {
+                bytes: vec![1, 2, 3],
+                offset: 0,
+                end: false,
+                op: 999,
+                budget: 0,
+            }]),
+        );
+        assert!(
+            !driver.reset_is_clean_close(),
+            "reset with pending writes must fail the session"
+        );
+        driver.pending.clear();
+
+        // ...never while a write waiter remains...
+        driver.write_waiters.push_back((999, 1, 0));
+        assert!(
+            !driver.reset_is_clean_close(),
+            "reset with a write waiter must fail the session"
+        );
+        driver.write_waiters.clear();
+
+        // ...never while commands are still queued...
+        session.lock().commands.push_back(Command::Ping {
+            op: 999,
+            payload: [0; 8],
+        });
+        assert!(
+            !driver.reset_is_clean_close(),
+            "reset with queued commands must fail the session"
+        );
+        session.lock().commands.clear();
+
+        // ...never with unflushed wire output...
+        driver.out_buffer = vec![1, 2, 3];
+        driver.out_offset = 0;
+        assert!(
+            !driver.reset_is_clean_close(),
+            "reset with buffered output must fail the session"
+        );
+        driver.out_buffer.clear();
+        driver.out_offset = 0;
+
+        // ...never after an ungraceful close...
+        driver.ungraceful = true;
+        assert!(
+            !driver.reset_is_clean_close(),
+            "reset after an ungraceful close must fail the session"
+        );
+        driver.ungraceful = false;
+
+        // ...never while a PING is outstanding awaiting its PONG...
+        driver.ping = Some((999, [0; 8], Instant::now()));
+        assert!(
+            !driver.reset_is_clean_close(),
+            "reset with an outstanding PING (ping.is_some()) must fail the session"
+        );
+        driver.ping = None;
+        assert!(driver.reset_is_clean_close());
+
+        // A bare local close request alone does NOT prove a clean peer
+        // close: without a peer GOAWAY(NO_ERROR) or `wants_close()`, the
+        // reset is still genuine.
+        driver.peer_goaway_no_error = false;
+        session.lock().close_requested = true;
+        assert!(
+            !driver.reset_is_clean_close(),
+            "bare local close_requested must not swallow a reset"
+        );
+        session.lock().close_requested = false;
+
+        // A destroyed session is always a clean close.
+        driver.destroyed = true;
+        assert!(driver.reset_is_clean_close());
+        session.lock().streams.insert(3, StreamSlot::default());
+        assert!(
+            driver.reset_is_clean_close(),
+            "destroyed session must always report a clean close"
+        );
+    }
+
+    #[test]
+    fn mixed_goaway_clears_peer_goaway_no_error() {
+        let (transport, _peer) = loopback_pair();
+        let session = test_session(45);
+        let mut driver = test_driver(session, transport);
+        clear_connection_output(&mut driver);
+
+        driver.handle_events(vec![OwnedEvent::GoAway {
+            last_stream: 0,
+            code: ErrorCode::NO_ERROR,
+        }]);
+        assert!(driver.peer_goaway_no_error);
+        assert!(driver.reset_is_clean_close());
+
+        // A later non-zero GOAWAY must not be masked by the earlier
+        // clean one.
+        driver.handle_events(vec![OwnedEvent::GoAway {
+            last_stream: 0,
+            code: ErrorCode::ENHANCE_YOUR_CALM,
+        }]);
+        assert!(!driver.peer_goaway_no_error);
+        assert!(!driver.reset_is_clean_close());
+    }
+
+    #[test]
+    fn reset_is_clean_close_rejects_queued_tls_ciphertext() {
+        let (client_transport, _server_transport) = tls_loopback_pair();
+        let session = test_session(49);
+        let mut driver = test_driver(session, client_transport);
+        clear_connection_output(&mut driver);
+        driver.peer_goaway_no_error = true;
+
+        // Flush any handshake-adjacent ciphertext so the baseline is a
+        // clean close with nothing queued in rustls.
+        let flush_deadline = Instant::now() + Duration::from_secs(2);
+        while driver.transport.wants_write() {
+            assert!(
+                Instant::now() < flush_deadline,
+                "timed out flushing handshake TLS ciphertext"
+            );
+            match &mut driver.transport {
+                Transport::TlsClient(stream) => match stream.conn.write_tls(&mut stream.sock) {
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        thread::sleep(IO_TIMEOUT);
+                    }
+                    Err(error) => panic!("flushing handshake TLS failed: {error}"),
+                },
+                Transport::TlsServer(stream) => match stream.conn.write_tls(&mut stream.sock) {
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        thread::sleep(IO_TIMEOUT);
+                    }
+                    Err(error) => panic!("flushing handshake TLS failed: {error}"),
+                },
+                Transport::Plain(_) => break,
+            }
+        }
+        assert!(!driver.transport.wants_write());
+        assert!(
+            driver.reset_is_clean_close(),
+            "clean GOAWAY with no queued TLS ciphertext must be a clean close"
+        );
+
+        match &mut driver.transport {
+            Transport::TlsClient(stream) => {
+                stream
+                    .conn
+                    .writer()
+                    .write_all(b"queued-ciphertext")
+                    .expect("queueing TLS plaintext must succeed");
+            }
+            Transport::TlsServer(stream) => {
+                stream
+                    .conn
+                    .writer()
+                    .write_all(b"queued-ciphertext")
+                    .expect("queueing TLS plaintext must succeed");
+            }
+            Transport::Plain(_) => panic!("expected a TLS transport"),
+        }
+        assert!(
+            driver.transport.wants_write(),
+            "queued TLS plaintext must leave ciphertext pending (wants_write)"
+        );
+        assert!(
+            !driver.reset_is_clean_close(),
+            "reset with queued TLS ciphertext (wants_write) must fail the session"
+        );
+    }
+
+    #[test]
+    fn graceful_transport_close_drains_then_half_closes() {
+        let (transport, mut peer) = loopback_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let session = test_session(42);
+        let mut driver = test_driver(session, transport);
+
+        // Unread inbound bytes at close time are what made Windows emit a
+        // RST that clobbered a just-sent GOAWAY frame.
+        peer.write_all(b"peer-settings-ack-bytes").unwrap();
+        driver.graceful_transport_close();
+
+        // The peer must observe a clean EOF (FIN), not a reset error.
+        let mut buffer = [0u8; 64];
+        loop {
+            match peer.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => panic!("graceful close reset the peer connection: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn graceful_close_drain_stops_at_wire_byte_cap() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (transport, peer) = loopback_pair();
+        let session = test_session(43);
+        let mut driver = test_driver(session, transport);
+
+        // A peer that continuously writes: the drain must stop at the
+        // 64 KiB wire cap, not at however much the peer managed to send
+        // before the wall-clock deadline.
+        let written = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_written = Arc::clone(&written);
+        let writer_stop = Arc::clone(&stop);
+        let mut writer_peer = peer.try_clone().expect("clone peer socket");
+        let writer = thread::spawn(move || {
+            let chunk = [b'x'; 4096];
+            while !writer_stop.load(Ordering::SeqCst)
+                && writer_written.load(Ordering::SeqCst) < 256 * 1024
+            {
+                match writer_peer.write_all(&chunk) {
+                    Ok(()) => {
+                        writer_written.fetch_add(chunk.len(), Ordering::SeqCst);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        // Wait until more than the cap is queued in kernel buffers so
+        // the drain has data available immediately.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while written.load(Ordering::SeqCst) <= CLOSE_DRAIN_MAX_BYTES {
+            assert!(
+                Instant::now() < wait_deadline,
+                "peer writer did not fill the socket buffer in time"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let drained = driver.drain_raw_on_close(Instant::now() + CLOSE_DRAIN_BUDGET);
+        assert_eq!(
+            drained, CLOSE_DRAIN_MAX_BYTES,
+            "raw drain must stop exactly at the wire byte cap"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        drop(driver);
+        drop(peer);
+        let _ = writer.join();
+    }
+
+    // The test deliberately uses the already-locked ring provider,
+    // mirroring `node_net_tls_dns::tls::provider`.
+    #[allow(deprecated)]
+    fn tls_loopback_pair() -> (Transport, Transport) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _};
+
+        let mut ca_params = rcgen::CertificateParams::new(vec!["VaelJS HTTP/2 Test CA".to_owned()])
+            .expect("ca params");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().expect("ca key");
+        let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+        let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let srv_params =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("server params");
+        let srv_key = rcgen::KeyPair::generate().expect("server key");
+        let srv_cert = srv_params
+            .signed_by(&srv_key, &ca_issuer)
+            .expect("server cert");
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(srv_cert.pem().as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("server cert pem");
+        let key = PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes())
+            .expect("server key der");
+        let mut roots = rustls::RootCertStore::empty();
+        for ca in CertificateDer::pem_slice_iter(ca_cert.pem().as_bytes()) {
+            roots.add(ca.expect("ca cert pem")).expect("ca root");
+        }
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let versions: &[&rustls::SupportedProtocolVersion] =
+            &[&rustls::version::TLS13, &rustls::version::TLS12];
+        let mut server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(versions)
+            .expect("server versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server config");
+        server_config.alpn_protocols = vec![b"h2".to_vec()];
+        server_config.send_tls13_tickets = 0;
+        let mut client_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .expect("client versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_config.alpn_protocols = vec![b"h2".to_vec()];
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let client_tcp = TcpStream::connect(addr).expect("client connect");
+        configure_socket(&client_tcp);
+        let (server_tcp, _) = listener.accept().expect("server accept");
+        configure_socket(&server_tcp);
+        let server_name = ServerName::try_from("localhost".to_owned()).expect("server name");
+        let client_conn = rustls::ClientConnection::new(Arc::new(client_config), server_name)
+            .expect("client connection");
+        let server_conn =
+            rustls::ServerConnection::new(Arc::new(server_config)).expect("server connection");
+        let client_stream = rustls::StreamOwned::new(client_conn, client_tcp);
+        let server_stream = rustls::StreamOwned::new(server_conn, server_tcp);
+        let server_thread = thread::spawn(move || {
+            complete_tls_server(
+                server_stream,
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+            )
+        });
+        let client_stream = complete_tls_client(
+            client_stream,
+            Instant::now() + Duration::from_secs(5),
+            &|| false,
+        )
+        .expect("client handshake");
+        let server_stream = server_thread
+            .join()
+            .expect("server handshake thread")
+            .expect("server handshake");
+        (
+            Transport::TlsClient(Box::new(client_stream)),
+            Transport::TlsServer(Box::new(server_stream)),
+        )
+    }
+
+    fn expect_clean_tls_eof(transport: &mut Transport) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut buffer = [0u8; 64];
+        loop {
+            match transport.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(_) => panic!("unexpected plaintext after TLS close_notify"),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for a clean TLS EOF"
+                    );
+                    thread::sleep(IO_TIMEOUT);
+                }
+                Err(error) => panic!("unclean TLS EOF instead of close_notify: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tls_graceful_close_sends_close_notify() {
+        // Client-initiated close: the server peer must observe a clean
+        // TLS EOF (close_notify), not an unclean TCP EOF.
+        let (client_transport, mut server_transport) = tls_loopback_pair();
+        let session = test_session(44);
+        let mut driver = test_driver(session, client_transport);
+        driver.graceful_transport_close();
+        expect_clean_tls_eof(&mut server_transport);
+
+        // Server-initiated close: the client peer must observe the same
+        // clean TLS EOF.
+        let (mut client_transport, server_transport) = tls_loopback_pair();
+        let session = test_session(46);
+        let mut driver = test_driver(session, server_transport);
+        driver.graceful_transport_close();
+        expect_clean_tls_eof(&mut client_transport);
     }
 }

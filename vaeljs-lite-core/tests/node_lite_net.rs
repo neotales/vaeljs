@@ -1180,6 +1180,53 @@ export async function abruptClose() {
     );
 }
 
+#[cfg(feature = "node-http2")]
+#[test]
+fn lite_http2_goaway_delivered_without_spurious_reset() {
+    // Regression (Windows ARM64 smoke): a graceful GOAWAY must reach the
+    // peer as a goaway event, not be clobbered by a TCP RST from closing
+    // the sending socket with unread inbound bytes.
+    let mut runtime = Runtime::new().expect("runtime");
+    let loaded = runtime
+        .load_source(
+            "h2-goaway-delivery.mjs",
+            r#"
+import { once } from "node:events";
+import http2 from "node:http2";
+
+export async function goawayDelivery() {
+    const server = http2.createServer();
+    server.on("error", () => {});
+    server.on("sessionError", () => {});
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const errors = [];
+    const serverSession = once(server, "session").then(([value]) => value);
+    const session = http2.connect(`http://127.0.0.1:${server.address().port}`);
+    session.on("error", (error) => errors.push(String(error.code ?? error)));
+    await new Promise((resolve, reject) => {
+        session.once("connect", resolve);
+        session.once("error", reject);
+    });
+    const peerSession = await serverSession;
+    const goaway = once(session, "goaway");
+    peerSession.goaway(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
+    const [code] = await goaway;
+    session.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => server.close(resolve));
+    return errors.length === 0 ? `goaway:${code}` : `errors:${errors.join(",")},goaway:${code}`;
+}
+"#,
+        )
+        .expect("load HTTP/2 goaway delivery module");
+    assert_eq!(
+        runtime
+            .call_export(&loaded, "goawayDelivery", vec![])
+            .expect("goaway delivery"),
+        HostValue::String("goaway:11".to_owned())
+    );
+}
+
 #[cfg(feature = "virtual-fs")]
 #[test]
 fn virtual_filesystem_denies_network_work() {

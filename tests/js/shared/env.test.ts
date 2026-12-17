@@ -1,5 +1,8 @@
 import test from "vael:test";
 import assert from "vael:assert";
+import fs from "node:fs";
+import nodeOs from "node:os";
+import nodePath from "node:path";
 import * as envNs from "vael:os/env";
 import {
     EnvDiff,
@@ -531,5 +534,35 @@ test("invalid keys, __proto__ safety, sparse joinPath, option bounds, error code
         delete (Object.prototype as Record<string, unknown>).toJSON;
         delete (Object.prototype as Record<string, unknown>).get;
         cleanupKeys([kProto]);
+    }
+});
+
+test("allowlisted symlinked applet preserves argv[0] on Unix (sync and async)", async () => {
+    if (IS_WINDOWS) return;
+    const source = ["/bin/sh", "/usr/bin/sh", "/bin/dash", "/usr/bin/dash"].find((candidate) =>
+        fs.existsSync(candidate)
+    );
+    if (source === undefined) return;
+    const tmp = fs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "vaeljs-env-applet-"));
+    try {
+        // The copy's basename must NOT be a name BusyBox recognizes, and
+        // the symlink MUST be named "sh": on Alpine /bin/sh IS BusyBox,
+        // so an arbitrarily named symlink (e.g. "my-applet") fails there
+        // with "my-applet: applet not found" (exit 127), while a symlink
+        // named "sh" dispatches to BusyBox's sh applet from argv[0] alone
+        // (dash/bash/zsh on glibc and macOS behave the same way). The
+        // canonical target must be executed, but argv[0] must stay the
+        // applet symlink path.
+        const target = nodePath.join(tmp, "multicall-bin");
+        fs.copyFileSync(source, target);
+        fs.chmodSync(target, 0o755);
+        const applet = nodePath.join(tmp, "sh");
+        fs.symlinkSync(target, applet);
+        const commands = { enabled: true, allowed: [applet] };
+        const template = `$(${applet} -c 'printf %s "$0"')`;
+        assert.strictEquals(expand(template, { commands }), applet);
+        assert.strictEquals(await expandAsync(template, { commands }), applet);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
     }
 });

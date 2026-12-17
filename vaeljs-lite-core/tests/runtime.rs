@@ -1051,6 +1051,98 @@ test("unhandled", () => {
     );
 }
 
+#[cfg(feature = "vael-test")]
+#[test]
+fn test_drain_failure_rejects_with_vael_test_drain_failed() {
+    // Load-bearing regression test for the fail-closed drain: when the
+    // host timer creation fails (simulated V8 timer failure) and there
+    // is no `flushUnhandledRejections` hook to synchronously deliver
+    // queued rejections, neither the `testDrain` path nor the
+    // `testSettle` path may silently finish and report success. Both
+    // must reject with `VAEL_TEST_DRAIN_FAILED`. `settle: false` fails
+    // on the 1st `createTimer` call (inside `testDrain`); `settle: true`
+    // lets that call succeed and fails on the 2nd (inside `testSettle`'s
+    // idle probe), proving the settle guard itself is exercised rather
+    // than short-circuited by the drain.
+    //
+    // The mock host matches the exact contract used in
+    // `vaeljs-core/src/builtins.rs` for `vael:test`: a frozen
+    // null-prototype `makeBag` host carrying `isNativePromise`,
+    // `observePromise`, `print`, `createTimer`, `cancelTimer`,
+    // `setUnhandledRejectionHandler`, `eventLoopHasMoreWork`,
+    // `activeWorkIds`, and `flushUnhandledRejections: undefined`,
+    // plus a second `testIntrinsics` argument (here `undefined`, so the
+    // factory captures the realm globals through its fallback path).
+    let mut runtime = Runtime::new().expect("runtime");
+    let mut source = String::from("const factory = ");
+    source.push_str(vaeljs_builtins::test::FACTORY_SOURCE);
+    source.push_str(
+        r#";
+function makeBag(src) {
+    const out = Object.create(null);
+    for (const k of Object.keys(src)) out[k] = src[k];
+    return Object.freeze(out);
+}
+function makeHarness(failOnCall) {
+    let timerCalls = 0;
+    const host = makeBag({
+        __proto__: null,
+        isNativePromise: (value) => value instanceof Promise,
+        observePromise: (promise, onFulfilled, onRejected) => {
+            promise.then(onFulfilled, onRejected);
+        },
+        print: () => {},
+        createTimer: (callback) => {
+            timerCalls += 1;
+            if (timerCalls === failOnCall) {
+                throw new Error("simulated V8 timer failure");
+            }
+            Promise.resolve().then(callback);
+            return timerCalls;
+        },
+        cancelTimer: () => {},
+        setUnhandledRejectionHandler: () => {},
+        eventLoopHasMoreWork: () => false,
+        activeWorkIds: () => [],
+        flushUnhandledRejections: undefined,
+    });
+    const harness = factory(host, undefined);
+    harness.timerCalls = () => timerCalls;
+    return harness;
+}
+async function expectDrainFailed(settle, failOnCall, expectedTimerCalls) {
+    const harness = makeHarness(failOnCall);
+    const mod = harness.module;
+    mod.test("passes", () => {});
+    let caught;
+    try {
+        await mod.run({ throwOnFailure: false, settle });
+    } catch (error) {
+        caught = error;
+    }
+    if (caught === undefined) {
+        throw new Error(`run({ settle: ${settle} }) did not reject`);
+    }
+    if (caught.code !== "VAEL_TEST_DRAIN_FAILED") {
+        throw new Error(
+            `run({ settle: ${settle} }) rejected with ${caught && caught.code}: ${caught && caught.message}`,
+        );
+    }
+    if (harness.timerCalls() !== expectedTimerCalls) {
+        throw new Error(
+            `run({ settle: ${settle} }) made ${harness.timerCalls()} createTimer calls, expected ${expectedTimerCalls}`,
+        );
+    }
+}
+await expectDrainFailed(false, 1, 1);
+await expectDrainFailed(true, 2, 2);
+"#,
+    );
+    runtime
+        .run_source("memory.js", &source)
+        .expect("VAEL_TEST_DRAIN_FAILED regression");
+}
+
 #[cfg(all(feature = "vael-test", not(feature = "timers")))]
 #[test]
 fn run_tests_rejects_timeout_option_explicitly_without_timers() {

@@ -285,6 +285,44 @@ console.log("UNHANDLED=" + JSON.stringify({ count: report.unhandled, lines: repo
     assert.ok(parsed.lines <= 101, `unhandled failure lines were not capped: ${parsed.lines}`);
 });
 
+test("audit 1C test runner counts synchronous detached rejections on the non-settle path", () => {
+    // Regression: on V8 the non-settle drain must cross a host event-loop
+    // turn so `deno_core` dispatches queued rejections before the summary
+    // is snapshotted; a microtask-only drain reported 0 here.
+    const result = expectChildOk(`
+import test, { run } from "vael:test";
+test("detached sync rejections", () => {
+    for (let i = 0; i < 700; i += 1) Promise.reject(new Error("reject " + i));
+});
+const report = await run({ throwOnFailure: false });
+console.log("UNHANDLED=" + JSON.stringify({ count: report.unhandled, overflow: report.unhandledOverflow || 0 }));
+`);
+    const line = result.stdout.split("\n").find((entry) => entry.includes("UNHANDLED="));
+    const parsed = JSON.parse(line.slice(line.indexOf("UNHANDLED=") + 10));
+    if (parsed.overflow === 1) {
+        assert.strictEquals(parsed.count, 512);
+    } else {
+        assert.strictEquals(parsed.count, 700);
+    }
+
+    // A rejection caught synchronously on the same tick is handled and
+    // must NOT be reported as unhandled (late-handler semantics).
+    const caught = expectChildOk(`
+import test, { run } from "vael:test";
+test("caught sync rejections", () => {
+    for (let i = 0; i < 25; i += 1) Promise.reject(new Error("caught " + i)).catch(() => {});
+    const late = Promise.reject(new Error("late same tick"));
+    late.catch(() => {});
+});
+const report = await run({ throwOnFailure: false });
+console.log("UNHANDLED=" + JSON.stringify({ count: report.unhandled, overflow: report.unhandledOverflow || 0 }));
+`);
+    const caughtLine = caught.stdout.split("\n").find((entry) => entry.includes("UNHANDLED="));
+    const caughtParsed = JSON.parse(caughtLine.slice(caughtLine.indexOf("UNHANDLED=") + 10));
+    assert.strictEquals(caughtParsed.count, 0);
+    assert.strictEquals(caughtParsed.overflow, 0);
+});
+
 test("audit 1C test runner captures intrinsics at bootstrap and keeps monotonic run numbering", () => {
     const result = expectChildOk(`
 Object.defineProperty = function () { return {}; };
