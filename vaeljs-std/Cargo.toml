@@ -64,7 +64,7 @@ html = ["dep:dom_query", "dep:thiserror", "dep:url"]
 # Synchronous HTTP routing, static file resolution, cookie, and policy primitives for `vael:http`.
 http = ["dep:thiserror"]
 # Pure-Rust bounded XML and binary `bplist00` property list parser and serializer.
-darwin-plist = []
+darwin-plist = ["dep:thiserror", "dep:libc"]
 # macOS / Darwin Keychain, launchd, and property list cores (`vael:darwin/*`).
 darwin = ["darwin-plist", "dep:thiserror", "dep:zeroize"]
 # FreeBSD jail introspection and rc.d / sysrc cores (`vael:freebsd/*`).
@@ -76,7 +76,7 @@ platform-facades = ["dep:thiserror", "dep:zeroize"]
 # POSIX / Unix user/group/umask, signal table/signaling, and rlimit cores (`vael:unix/*`).
 unix = ["dep:libc", "dep:thiserror"]
 # Pure-Rust bounded PE `VS_VERSIONINFO` resource reader.
-win32-pe = []
+win32-pe = ["dep:thiserror", "dep:libc"]
 # Win32 host integration cores (Credential Manager, Registry, Env, PE Verify, Accounts, Shortcuts, SCM, Task Scheduler).
 win32 = ["win32-pe", "dep:thiserror", "dep:windows-sys", "dep:zeroize"]
 # OS release metadata, user/group identity, XDG Base Directory, and .NET SpecialFolder core.
@@ -192,6 +192,8 @@ windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_Security_Authorization",
     "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

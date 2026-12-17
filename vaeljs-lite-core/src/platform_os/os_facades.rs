@@ -17,10 +17,12 @@ use zeroize::Zeroizing;
 
 use super::{
     MAX_STRING_ARG_BYTES, define_method, define_prop, freeze_obj, new_null_obj, read_opt_str,
-    read_secret_bytes, read_strict_str, run_async, set_opt_str, set_opt_u64,
-    strings_to_frozen_array,
+    read_secret_bytes, read_strict_str, run_async, set_opt_str, set_opt_u64, shield_then_obj,
+    shield_then_value, strings_to_frozen_array,
 };
-use crate::native::{catch_to_rejected_promise, freeze_native, parse_options, throw_coded_error};
+use crate::native::{
+    catch_to_rejected_promise, freeze_native, parse_options_with_keys, throw_coded_error,
+};
 
 pub(crate) const KEYRING_SPECIFIER: &str = "vael:os/keyring";
 pub(crate) const KEYRING_EXPORTS: &[&str] = &[
@@ -96,47 +98,56 @@ fn read_service_str<'js>(ctx: &Ctx<'js>, val: &Value<'js>, type_msg: &str) -> Re
 
 fn parse_keyring_opts<'js>(ctx: &Ctx<'js>, val: Option<&Value<'js>>) -> Result<KeyringOptions> {
     let mut opts = KeyringOptions::default();
-    parse_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-        if v.is_undefined() {
-            return Ok(());
-        }
-        match k {
-            "backend" => {
-                let b = read_strict_str(
-                    ctx,
-                    v,
-                    "backend must be a string",
-                    64,
-                    KeyringErrorCode::InvalidInput.as_str(),
-                )?;
-                opts.backend = match b.as_str() {
-                    "auto" => KeyringBackend::Auto,
-                    "libsecret" => KeyringBackend::Libsecret,
-                    "linux-kernel" => KeyringBackend::LinuxKernel,
-                    "darwin-keychain" => KeyringBackend::DarwinKeychain,
-                    "win32-cred" => KeyringBackend::Win32Cred,
-                    _ => {
-                        return Err(throw_keyring_err(
-                            ctx,
-                            &KeyringError::InvalidInput("unknown keyring backend"),
-                        ));
-                    }
-                };
+    parse_options_with_keys(
+        ctx,
+        val,
+        "options must be a plain object",
+        &["backend", "label", "comment", "accessGroup"],
+        |ctx, k, v| {
+            if v.is_undefined() {
+                return Ok(());
             }
-            "label" => opts.label = Some(read_keyring_str(ctx, v, "label must be a string")?),
-            "comment" => opts.comment = Some(read_keyring_str(ctx, v, "comment must be a string")?),
-            "accessGroup" => {
-                opts.access_group = Some(read_keyring_str(ctx, v, "accessGroup must be a string")?)
+            match k {
+                "backend" => {
+                    let b = read_strict_str(
+                        ctx,
+                        v,
+                        "backend must be a string",
+                        64,
+                        KeyringErrorCode::InvalidInput.as_str(),
+                    )?;
+                    opts.backend = match b.as_str() {
+                        "auto" => KeyringBackend::Auto,
+                        "libsecret" => KeyringBackend::Libsecret,
+                        "linux-kernel" => KeyringBackend::LinuxKernel,
+                        "darwin-keychain" => KeyringBackend::DarwinKeychain,
+                        "win32-cred" => KeyringBackend::Win32Cred,
+                        _ => {
+                            return Err(throw_keyring_err(
+                                ctx,
+                                &KeyringError::InvalidInput("unknown keyring backend"),
+                            ));
+                        }
+                    };
+                }
+                "label" => opts.label = Some(read_keyring_str(ctx, v, "label must be a string")?),
+                "comment" => {
+                    opts.comment = Some(read_keyring_str(ctx, v, "comment must be a string")?)
+                }
+                "accessGroup" => {
+                    opts.access_group =
+                        Some(read_keyring_str(ctx, v, "accessGroup must be a string")?)
+                }
+                _ => {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "unknown property in KeyringOptions",
+                    ));
+                }
             }
-            _ => {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "unknown property in KeyringOptions",
-                ));
-            }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     Ok(opts)
 }
 
@@ -169,7 +180,11 @@ fn parse_opt_service_scope<'js>(ctx: &Ctx<'js>, val: Option<&Value<'js>>) -> Res
 fn opt_bytes_to_js<'js>(ctx: &Ctx<'js>, opt: Option<Zeroizing<Vec<u8>>>) -> Result<Value<'js>> {
     match opt {
         None => Ok(Value::new_null(ctx.clone())),
-        Some(bytes) => Ok(TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value()),
+        Some(bytes) => {
+            let val = TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value();
+            shield_then_value(ctx, &val)?;
+            Ok(val)
+        }
     }
 }
 
@@ -196,6 +211,7 @@ fn keyring_entries_to_js<'js>(ctx: &Ctx<'js>, entries: Vec<KeyringEntry>) -> Res
                 .configurable(),
         )?;
     }
+    shield_then_obj(ctx, arr.as_object())?;
     freeze_native(ctx, arr.as_object())?;
     Ok(arr.into_value())
 }
@@ -233,6 +249,7 @@ fn services_to_js<'js>(ctx: &Ctx<'js>, items: Vec<ServiceInfo>) -> Result<Value<
             Property::from(val).writable().enumerable().configurable(),
         )?;
     }
+    shield_then_obj(ctx, arr.as_object())?;
     freeze_native(ctx, arr.as_object())?;
     Ok(arr.into_value())
 }

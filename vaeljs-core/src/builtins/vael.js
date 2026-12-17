@@ -4501,6 +4501,8 @@
         activeWorkIds: coreActiveWorkIds,
         defineProperty,
         freeze,
+        objectCreate,
+        hasOwn: vaelHasOwn,
         makeError,
         makeRangeError,
         makeTypeError,

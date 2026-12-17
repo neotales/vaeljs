@@ -626,6 +626,16 @@ fn process_env_key_alias(key: &str) -> String {
     key.to_uppercase()
 }
 
+// Used by the metrics/trace-gated env helpers below.
+#[cfg_attr(
+    not(any(
+        feature = "vael-metrics",
+        feature = "vael-trace",
+        feature = "vael-fmt",
+        feature = "vael-log"
+    )),
+    allow(dead_code)
+)]
 fn canonical_env_key(key: &str) -> std::borrow::Cow<'_, str> {
     #[cfg(windows)]
     {
@@ -2960,12 +2970,16 @@ impl Runtime {
         extensions.push(crate::platform_os::linux::vaeljs_linux::init());
         #[cfg(feature = "vael-darwin")]
         extensions.push(crate::platform_os::darwin::vaeljs_darwin::init());
+        #[cfg(feature = "vael-darwin-plist")]
+        extensions.push(crate::platform_os::darwin_plist::vaeljs_darwin_plist::init());
         #[cfg(feature = "vael-freebsd")]
         extensions.push(crate::platform_os::freebsd::vaeljs_freebsd::init());
         #[cfg(feature = "vael-os-facades")]
         extensions.push(crate::platform_os::os_facades::vaeljs_os_facades::init());
         #[cfg(feature = "vael-win32")]
         extensions.push(crate::win32::vaeljs_win32::init());
+        #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+        extensions.push(crate::win32_pe::vaeljs_win32_pe::init());
         #[cfg(feature = "node-compat")]
         if node_compat {
             extensions.push(crate::node_compat::vaeljs_node_compat::init({

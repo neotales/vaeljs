@@ -13,7 +13,7 @@ use vaeljs_std::unix::{UnixError, UnixErrorCode};
 
 use super::{
     MAX_SAFE_INTEGER_F64, define_method, define_prop, freeze_obj, new_null_obj, read_int_range,
-    read_strict_bool, read_strict_str, run_async, set_opt_str, set_opt_u64,
+    read_strict_bool, read_strict_str, run_async, set_opt_str, set_opt_u64, shield_then_obj,
     strings_to_frozen_array,
 };
 use crate::native::{catch_to_rejected_promise, freeze_native, parse_options, throw_coded_error};
@@ -138,6 +138,7 @@ fn u32_vec_to_js<'js>(ctx: &Ctx<'js>, items: Vec<u32>) -> Result<Value<'js>> {
                 .configurable(),
         )?;
     }
+    shield_then_obj(ctx, arr.as_object())?;
     freeze_native(ctx, arr.as_object())?;
     Ok(arr.into_value())
 }

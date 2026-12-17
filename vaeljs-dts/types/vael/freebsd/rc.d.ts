@@ -2,9 +2,19 @@
  * FreeBSD `rc.d` (`service(8)`) and `sysrc(8)` service management.
  *
  * Available on native `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes
- * on FreeBSD hosts (pure parsers `parseServiceList()`, `parseServiceStatus()`,
- * and `parseRcvar()` work on all platforms). On non-FreeBSD hosts,
- * `isAvailable()` returns `false` and OS-bound operations reject/throw with
+ * on FreeBSD hosts. The whole specifier is native-only (including the
+ * pure parsers): it is not registered on `wasm32` or in Lite
+ * `--virtual-fs` mode. For portable service code, prefer the
+ * cross-platform `vael:os/service` facade, which is backed by this
+ * module on FreeBSD.
+ *
+ * Byte caps: service names 128 bytes, rcvar keys 128 bytes, rcvar
+ * values 1024 bytes (values over the cap reject with
+ * `"VAEL_FREEBSD_INVALID_INPUT"`). Identifiers are validated only
+ * on input: `list()` returns raw `service -l` names unfiltered, so
+ * a listed name outside `[A-Za-z0-9_-]` may be rejected by
+ * `status()`/`start()` etc. On non-FreeBSD hosts, `isAvailable()`
+ * returns `false` and OS-bound operations reject/throw with
  * `.code` `"VAEL_UNSUPPORTED_PLATFORM"`. Installs no globals.
  *
  * @example
@@ -35,11 +45,21 @@ declare module "vael:freebsd/rc" {
     readonly service: string;
 
     /**
-     * `true` when `service <name> status` exited `0`.
+     * `true` when `service <name> status` exited `0`. A broken
+     * `status` verb or config error also exits non-zero; check
+     * `exitCode` to distinguish a clean stop from a failed probe.
      *
      * @since 0.0.0-alpha.8
      */
     readonly running: boolean;
+
+    /**
+     * Exit code of the status invocation, or `null` when terminated
+     * by a signal.
+     *
+     * @since 0.0.0-alpha.8
+     */
+    readonly exitCode: number | null;
 
     /**
      * Parsed numeric PID when reported (`"is running as pid <N>."`), or `null`.
@@ -82,6 +102,42 @@ declare module "vael:freebsd/rc" {
      * @since 0.0.0-alpha.8
      */
     readonly defaultValue: string | null;
+  }
+
+  /**
+   * Options for `rc` action verbs (`start`/`stop`/`restart`/`reload`/
+   * `enable`/`disable` and their `*Sync` twins).
+   *
+   * On timeout the child group is SIGKILLed, which can leave
+   * the service in an indeterminate state; re-check with `status()`
+   * afterwards. `signal` is honored before dispatch and WHILE the
+   * command waits in the admission queue (aborting then cancels the
+   * queued waiter and the child is never spawned); a running
+   * subprocess cannot be cancelled mid-flight. Aborts reject with
+   * `.code` `"AbortError"`.
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export interface RcOptions {
+    /**
+     * Deadline in milliseconds (default 30000). `0` does NOT disable
+     * the deadline: it applies the bounded maximum ceiling of
+     * 24 hours (86_400_000 ms), matching `vaeljs-std` and both
+     * runtimes exactly. Queueing for an admission slot counts
+     * against this deadline.
+     *
+     * @since 0.0.0-alpha.8
+     */
+    timeoutMs?: number;
+
+    /**
+     * Caller `AbortSignal`; honored before dispatch and while the
+     * command waits in the admission queue. Once the subprocess is
+     * running it cannot be cancelled mid-flight.
+     *
+     * @since 0.0.0-alpha.8
+     */
+    signal?: AbortSignal;
   }
 
   /**
@@ -194,6 +250,92 @@ declare module "vael:freebsd/rc" {
   export function statusSync(service: string): RcServiceStatus;
 
   /**
+   * Asynchronously check whether `service` is currently running
+   * (`status().running`).
+   *
+   * @param service Service name.
+   * @returns Promise resolving to `true` if running.
+   * @throws {TypeError} when `service` is not a string.
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
+   *   `"VAEL_FREEBSD_INVALID_INPUT"`, `"VAEL_FREEBSD_NOT_FOUND"`,
+   *   `"VAEL_FREEBSD_TIMEOUT"`, or `"VAEL_FREEBSD_SYSTEM"`.
+   *
+   * @example
+   * ```ts
+   * import { isActive } from "vael:freebsd/rc";
+   *
+   * console.log(await isActive("sshd"));
+   * ```
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export function isActive(service: string): Promise<boolean>;
+
+  /**
+   * Synchronously check whether `service` is currently running.
+   *
+   * @param service Service name.
+   * @returns `true` if running.
+   * @throws {TypeError} when `service` is not a string.
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
+   *   `"VAEL_FREEBSD_INVALID_INPUT"`, `"VAEL_FREEBSD_NOT_FOUND"`,
+   *   `"VAEL_FREEBSD_TIMEOUT"`, or `"VAEL_FREEBSD_SYSTEM"`.
+   *
+   * @example
+   * ```ts
+   * import { isActiveSync } from "vael:freebsd/rc";
+   *
+   * console.log(isActiveSync("sshd"));
+   * ```
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export function isActiveSync(service: string): boolean;
+
+  /**
+   * Asynchronously check whether `service` is enabled in `rc.conf`
+   * (any `*_enable` rcvar equals `"YES"`).
+   *
+   * @param service Service name.
+   * @returns Promise resolving to `true` if enabled.
+   * @throws {TypeError} when `service` is not a string.
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
+   *   `"VAEL_FREEBSD_INVALID_INPUT"`, `"VAEL_FREEBSD_NOT_FOUND"`,
+   *   `"VAEL_FREEBSD_TIMEOUT"`, or `"VAEL_FREEBSD_SYSTEM"`.
+   *
+   * @example
+   * ```ts
+   * import { isEnabled } from "vael:freebsd/rc";
+   *
+   * console.log(await isEnabled("sshd"));
+   * ```
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export function isEnabled(service: string): Promise<boolean>;
+
+  /**
+   * Synchronously check whether `service` is enabled in `rc.conf`.
+   *
+   * @param service Service name.
+   * @returns `true` if enabled.
+   * @throws {TypeError} when `service` is not a string.
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
+   *   `"VAEL_FREEBSD_INVALID_INPUT"`, `"VAEL_FREEBSD_NOT_FOUND"`,
+   *   `"VAEL_FREEBSD_TIMEOUT"`, or `"VAEL_FREEBSD_SYSTEM"`.
+   *
+   * @example
+   * ```ts
+   * import { isEnabledSync } from "vael:freebsd/rc";
+   *
+   * console.log(isEnabledSync("sshd"));
+   * ```
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export function isEnabledSync(service: string): boolean;
+
+  /**
    * Asynchronously start `service` (`service <name> start`).
    *
    * @param service Validated service name.
@@ -215,7 +357,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function start(service: string): Promise<void>;
+  export function start(service: string, options?: RcOptions): Promise<void>;
 
   /**
    * Synchronously start `service` (`service <name> start`).
@@ -239,7 +381,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function startSync(service: string): void;
+  export function startSync(service: string, options?: RcOptions): void;
 
   /**
    * Asynchronously stop `service` (`service <name> stop`).
@@ -263,7 +405,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function stop(service: string): Promise<void>;
+  export function stop(service: string, options?: RcOptions): Promise<void>;
 
   /**
    * Synchronously stop `service` (`service <name> stop`).
@@ -287,7 +429,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function stopSync(service: string): void;
+  export function stopSync(service: string, options?: RcOptions): void;
 
   /**
    * Asynchronously restart `service` (`service <name> restart`).
@@ -311,7 +453,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function restart(service: string): Promise<void>;
+  export function restart(service: string, options?: RcOptions): Promise<void>;
 
   /**
    * Synchronously restart `service` (`service <name> restart`).
@@ -335,7 +477,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function restartSync(service: string): void;
+  export function restartSync(service: string, options?: RcOptions): void;
 
   /**
    * Asynchronously reload `service` (`service <name> reload`).
@@ -359,7 +501,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function reload(service: string): Promise<void>;
+  export function reload(service: string, options?: RcOptions): Promise<void>;
 
   /**
    * Synchronously reload `service` (`service <name> reload`).
@@ -383,7 +525,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function reloadSync(service: string): void;
+  export function reloadSync(service: string, options?: RcOptions): void;
 
   /**
    * Asynchronously enable `service` in `rc.conf` (`service <name> enable`).
@@ -407,7 +549,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function enable(service: string): Promise<void>;
+  export function enable(service: string, options?: RcOptions): Promise<void>;
 
   /**
    * Synchronously enable `service` in `rc.conf` (`service <name> enable`).
@@ -431,7 +573,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function enableSync(service: string): void;
+  export function enableSync(service: string, options?: RcOptions): void;
 
   /**
    * Asynchronously disable `service` in `rc.conf` (`service <name> disable`).
@@ -455,7 +597,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function disable(service: string): Promise<void>;
+  export function disable(service: string, options?: RcOptions): Promise<void>;
 
   /**
    * Synchronously disable `service` in `rc.conf` (`service <name> disable`).
@@ -479,7 +621,7 @@ declare module "vael:freebsd/rc" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function disableSync(service: string): void;
+  export function disableSync(service: string, options?: RcOptions): void;
 
   /**
    * Asynchronously query `rc.conf` variables for `service`
@@ -630,9 +772,11 @@ declare module "vael:freebsd/rc" {
   /**
    * Pure parser for `service -l` output.
    *
-   * @param text Raw `service -l` stdout text.
+   * @param text Raw `service -l` stdout text (at most `4 MiB`).
    * @returns Frozen array of service names.
    * @throws {TypeError} when `text` is not a string.
+   * @throws {Error} with `.code` `"VAEL_FREEBSD_LIMIT_EXCEEDED"`
+   *   (input exceeds `4 MiB`).
    *
    * @example
    * ```ts
@@ -647,6 +791,8 @@ declare module "vael:freebsd/rc" {
 
   /**
    * Pure parser for `service <name> status` output and exit code.
+   * Text arguments are capped at `4 MiB`
+   * (`"VAEL_FREEBSD_LIMIT_EXCEEDED"`).
    *
    * @param service Service name.
    * @param exitCode Process exit code.
@@ -681,6 +827,8 @@ declare module "vael:freebsd/rc" {
    * @param text Raw `service <name> rcvar` stdout text.
    * @returns Frozen array of `RcVarEntry` records.
    * @throws {TypeError} when `text` is not a string.
+   * @throws {Error} with `.code` `"VAEL_FREEBSD_LIMIT_EXCEEDED"`
+   *   (input exceeds `4 MiB`).
    *
    * @example
    * ```ts

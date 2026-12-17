@@ -21,14 +21,70 @@ use vaeljs_std::darwin::plist::{
 
 use super::{
     MAX_SAFE_INTEGER_F64, MAX_STRING_ARG_BYTES, define_method, freeze_obj, new_null_obj,
-    read_strict_str,
+    read_strict_str_with_invalid_code, shield_then_obj, shield_then_value,
 };
 use crate::native::{
-    catch_to_rejected_promise, is_date, is_plain_object_class, is_uint8_array, own_array_element,
-    parse_options, throw_coded_error, with_uint8_array_bytes_non_shared,
+    catch_to_rejected_promise, count_own_properties, is_date, is_own_non_enumerable_then_undefined,
+    is_plain_object_class, is_uint8_array, own_array_element, parse_options_with_key_limit,
+    throw_coded_error, with_uint8_array_bytes_non_shared,
 };
 
 const APPLE_EPOCH_UNIX_OFFSET_SECS: f64 = 978_307_200.0;
+
+/// Converts Apple-epoch seconds to JS Date epoch milliseconds using
+/// INTEGER arithmetic with millisecond ROUNDING: split the `f64`
+/// into whole seconds, round the fractional part to whole
+/// milliseconds (`(frac * 1000.0).round()`), then
+/// `(whole_secs + epoch_offset) * 1000 + ms_frac`, all in `i64`.
+/// Computing `(apple_secs + offset) * 1000.0` in `f64` loses up to
+/// 1ms to cancellation/rounding for sub-second dates at large
+/// magnitudes, and truncating a nanosecond count
+/// (`nanos / 1_000_000`) loses 1ms whenever the `f64` fraction sits
+/// just below an exact millisecond (e.g. `2026-01-02T03:04:05.002Z`
+/// at 2^29 seconds). Rounding the millisecond fraction is exact
+/// for every value in the supported plist date range and correct
+/// for negative pre-epoch dates too (floor split keeps the fraction
+/// in `[0, 1)`). Returns `None` for non-finite or out-of-`i64`
+/// inputs.
+fn apple_secs_to_js_ms(apple_secs: f64) -> Option<f64> {
+    if !apple_secs.is_finite() {
+        return None;
+    }
+    let whole = apple_secs.floor();
+    if whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
+        return None;
+    }
+    let mut whole_i64 = whole as i64;
+    let mut ms_frac = ((apple_secs - whole) * 1000.0).round() as i64;
+    if ms_frac >= 1000 {
+        whole_i64 = whole_i64.checked_add(1)?;
+        ms_frac = 0;
+    }
+    let ms = whole_i64
+        .checked_add(APPLE_EPOCH_UNIX_OFFSET_SECS as i64)?
+        .checked_mul(1000)?
+        .checked_add(ms_frac)?;
+    Some(ms as f64)
+}
+
+/// Converts a JS Date millisecond value to Apple-epoch seconds by
+/// integer-splitting the (integral, JS-range) millisecond count:
+/// `(whole_unix_secs - apple_epoch_offset) + ms_rem / 1000`.
+/// Returns `None` outside the exact `i64` millisecond range.
+fn js_ms_to_apple_secs(ms: f64) -> Option<f64> {
+    if !ms.is_finite() {
+        return None;
+    }
+    let rounded = ms.round();
+    if rounded < i64::MIN as f64 || rounded > i64::MAX as f64 {
+        return None;
+    }
+    let ms_i = rounded as i64;
+    let whole_unix_secs = ms_i.div_euclid(1000);
+    let rem_ms = ms_i.rem_euclid(1000);
+    let apple_whole = whole_unix_secs.checked_sub(APPLE_EPOCH_UNIX_OFFSET_SECS as i64)?;
+    Some(apple_whole as f64 + rem_ms as f64 / 1000.0)
+}
 
 pub(crate) const PLIST_SPECIFIER: &str = "vael:darwin/plist";
 pub(crate) const PLIST_EXPORTS: &[&str] = &[
@@ -142,13 +198,31 @@ fn new_js_date<'js>(ctx: &Ctx<'js>, ms: f64) -> Result<Value<'js>> {
     date_ctor.call((ms,))
 }
 
+fn charge_plist_bytes<'js>(
+    ctx: &Ctx<'js>,
+    budget: &std::cell::Cell<usize>,
+    additional: usize,
+) -> Result<()> {
+    budget.set(budget.get().saturating_add(additional));
+    if budget.get() > MAX_PLIST_BYTES {
+        return Err(throw_coded_error(
+            ctx,
+            None,
+            "VAEL_DARWIN_LIMIT_EXCEEDED",
+            "plist cumulative decoded bytes exceed MAX_PLIST_BYTES",
+        ));
+    }
+    Ok(())
+}
+
 fn js_to_plist_value<'js>(
     ctx: &Ctx<'js>,
     val: &Value<'js>,
     depth: usize,
     objects: &mut usize,
+    budget: &std::cell::Cell<usize>,
 ) -> Result<PlistValue> {
-    if depth > MAX_PLIST_DEPTH {
+    if depth >= MAX_PLIST_DEPTH {
         return Err(throw_coded_error(
             ctx,
             None,
@@ -165,15 +239,20 @@ fn js_to_plist_value<'js>(
             "plist object count exceeds MAX_PLIST_OBJECTS",
         ));
     }
+    // Per-object overhead charged too, so container entry storage
+    // cannot amplify past the cumulative cap.
+    charge_plist_bytes(ctx, budget, std::mem::size_of::<PlistValue>())?;
 
     if val.is_string() {
-        let s = read_strict_str(
+        let s = read_strict_str_with_invalid_code(
             ctx,
             val,
             "plist string must be a string",
             MAX_PLIST_BYTES,
             "VAEL_DARWIN_LIMIT_EXCEEDED",
+            "VAEL_DARWIN_INVALID_FORMAT",
         )?;
+        charge_plist_bytes(ctx, budget, s.len())?;
         return Ok(PlistValue::String(s));
     }
     if let Some(b) = val.as_bool() {
@@ -201,9 +280,11 @@ fn js_to_plist_value<'js>(
         if !ms.is_finite() {
             return Err(Exception::throw_type(ctx, "invalid Date in plist value"));
         }
-        return Ok(PlistValue::Date(
-            (ms / 1000.0) - APPLE_EPOCH_UNIX_OFFSET_SECS,
-        ));
+        // Integer-split conversion (see `js_ms_to_apple_secs`) so
+        // exact milliseconds do not drift through f64 division.
+        let apple_secs = js_ms_to_apple_secs(ms)
+            .ok_or_else(|| Exception::throw_type(ctx, "invalid Date in plist value"))?;
+        return Ok(PlistValue::Date(apple_secs));
     }
     if is_uint8_array(val) {
         let bytes = with_uint8_array_bytes_non_shared(
@@ -222,6 +303,7 @@ fn js_to_plist_value<'js>(
                 Ok(bytes.to_vec())
             },
         )?;
+        charge_plist_bytes(ctx, budget, bytes.len())?;
         return Ok(PlistValue::Data(bytes));
     }
     if val.is_array() {
@@ -243,6 +325,78 @@ fn js_to_plist_value<'js>(
                 "plist array exceeds MAX_PLIST_OBJECTS",
             ));
         }
+        // Reject ANY extra own properties beyond indices
+        // `0..len`, `"length"`, and the exact anti-thenable shield
+        // (`shield_then_obj`): an own NON-ENUMERABLE,
+        // NON-ACCESSOR `then` data property whose value is
+        // `undefined` (decoded plist arrays carry one — without
+        // this allowance `stringifyXml(parseXml(...))` broke on
+        // every array). ANY other own string/symbol property —
+        // enumerable or not, accessor or not — is rejected before
+        // converting elements (parity with the V8 binding): a named
+        // enumerable getter must never run and never be silently
+        // dropped. Nothing here reads a property VALUE by key, so
+        // no getter can run.
+        //
+        // Count gate (no key-string conversion): every JS `Array`
+        // always has its own `"length"` property, so once every
+        // index `0..len` is verified below to be an own data
+        // property (no holes, no accessors — descriptor reads only,
+        // preserving the sparse/accessor errors), a valid array has
+        // exactly `len + 1` own properties, or `len + 2` with the
+        // shield. `count_own_properties` counts string AND symbol
+        // keys via `JS_GetOwnPropertyNames` without converting any
+        // key to a JS value or Rust string — avoiding all Rust heap
+        // allocations and JS string/atom copies (unlike
+        // enumerating/converting property names) — and frees the
+        // enumeration immediately, so keys of ANY length/encoding
+        // (multibyte `"éééééé"`, huge 1 MiB keys) are rejected
+        // without any key-string copy. This is not allocation-free
+        // overall: QuickJS still allocates a temporary
+        // `JSPropertyEnum` table inside `JS_GetOwnPropertyNames`
+        // proportional to the own-property count, until
+        // `vaeljs-quickjs-sys` exposes a native property-count C API.
+        {
+            let arr_obj = arr.as_object();
+            for idx in 0..len {
+                if own_array_element(
+                    ctx,
+                    arr,
+                    idx as u32,
+                    "plist array must not contain accessor properties",
+                )?
+                .is_none()
+                {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "plist arrays must not be sparse",
+                    ));
+                }
+            }
+            let prop_count = count_own_properties(ctx, arr_obj)?;
+            let valid = if prop_count == len + 1 {
+                true
+            } else if prop_count == len + 2 {
+                // Allow ONLY the exact shield shape (own
+                // non-enumerable, non-accessor `then: undefined`);
+                // descriptor read never invokes a getter.
+                is_own_non_enumerable_then_undefined(ctx, arr_obj)?
+            } else {
+                false
+            };
+            if !valid {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "plist array must not contain extra properties",
+                ));
+            }
+        }
+        // Charge container entry overhead BEFORE pushing elements.
+        charge_plist_bytes(
+            ctx,
+            budget,
+            len.saturating_mul(std::mem::size_of::<PlistValue>()),
+        )?;
         let mut items = Vec::with_capacity(len);
         for idx in 0..len {
             let elem = own_array_element(
@@ -252,7 +406,7 @@ fn js_to_plist_value<'js>(
                 "plist array must not contain accessor properties",
             )?
             .ok_or_else(|| Exception::throw_type(ctx, "plist arrays must not be sparse"))?;
-            items.push(js_to_plist_value(ctx, &elem, depth + 1, objects)?);
+            items.push(js_to_plist_value(ctx, &elem, depth + 1, objects, budget)?);
         }
         return Ok(PlistValue::Array(items));
     }
@@ -264,12 +418,24 @@ fn js_to_plist_value<'js>(
             ));
         }
         let mut dict = BTreeMap::new();
-        parse_options(
+        // Keys are length-checked against the LIVE remaining budget
+        // (recomputed from the budget cell on every iteration,
+        // never snapshotted at dictionary entry) BEFORE conversion.
+        parse_options_with_key_limit(
             ctx,
             Some(val),
             "plist value contains an unsupported type",
+            || MAX_PLIST_BYTES.saturating_sub(budget.get()),
+            "VAEL_DARWIN_LIMIT_EXCEEDED",
             |ctx, k, v| {
-                let converted = js_to_plist_value(ctx, v, depth + 1, objects)?;
+                // Charge this key's bytes AND entry overhead BEFORE
+                // recursively converting its value.
+                charge_plist_bytes(
+                    ctx,
+                    budget,
+                    k.len().saturating_add(std::mem::size_of::<PlistValue>()),
+                )?;
+                let converted = js_to_plist_value(ctx, v, depth + 1, objects, budget)?;
                 dict.insert(k.to_owned(), converted);
                 Ok(())
             },
@@ -286,14 +452,27 @@ fn js_to_plist_value<'js>(
 fn plist_value_to_js<'js>(ctx: &Ctx<'js>, val: PlistValue) -> Result<Value<'js>> {
     match val {
         PlistValue::String(s) => Ok(rquickjs::String::from_str(ctx.clone(), &s)?.into_value()),
-        PlistValue::Integer(i) => Ok(Value::new_float(ctx.clone(), i as f64)),
+        PlistValue::Integer(i) => {
+            // Reject rather than silently round beyond 2^53-1 (DARWIN-21).
+            if i.unsigned_abs() > 9_007_199_254_740_991 {
+                return Err(throw_coded_error(
+                    ctx,
+                    None,
+                    "VAEL_DARWIN_INVALID_FORMAT",
+                    "plist integer exceeds Number.MAX_SAFE_INTEGER",
+                ));
+            }
+            Ok(Value::new_float(ctx.clone(), i as f64))
+        }
         PlistValue::Real(r) => Ok(Value::new_float(ctx.clone(), r)),
         PlistValue::Boolean(b) => Ok(Value::new_bool(ctx.clone(), b)),
         PlistValue::Data(bytes) => {
-            Ok(TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value())
+            let val = TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value();
+            shield_then_value(ctx, &val)?;
+            Ok(val)
         }
         PlistValue::Date(apple_secs) => {
-            let ms = (apple_secs + APPLE_EPOCH_UNIX_OFFSET_SECS) * 1000.0;
+            let ms = apple_secs_to_js_ms(apple_secs).unwrap_or(f64::NAN);
             if !ms.is_finite() || ms.abs() > 8.64e15 {
                 return Err(throw_coded_error(
                     ctx,
@@ -302,10 +481,15 @@ fn plist_value_to_js<'js>(ctx: &Ctx<'js>, val: PlistValue) -> Result<Value<'js>>
                     "plist date is out of JavaScript Date range",
                 ));
             }
-            new_js_date(ctx, ms)
+            let date_val = new_js_date(ctx, ms)?;
+            // Shield against inherited `then` assimilation at
+            // Promise resolution (see `shield_then_value`).
+            shield_then_value(ctx, &date_val)?;
+            Ok(date_val)
         }
         PlistValue::Array(items) => {
             let arr = Array::new(ctx.clone())?;
+            shield_then_obj(ctx, arr.as_object())?;
             for (idx, item) in items.into_iter().enumerate() {
                 let js_item = plist_value_to_js(ctx, item)?;
                 arr.as_object().prop(
@@ -319,7 +503,7 @@ fn plist_value_to_js<'js>(ctx: &Ctx<'js>, val: PlistValue) -> Result<Value<'js>>
             Ok(arr.into_value())
         }
         PlistValue::Dict(map) => {
-            let obj = Object::new(ctx.clone())?;
+            let obj = new_null_obj(ctx)?;
             for (k, v) in map {
                 let js_v = plist_value_to_js(ctx, v)?;
                 obj.prop(
@@ -333,12 +517,13 @@ fn plist_value_to_js<'js>(ctx: &Ctx<'js>, val: PlistValue) -> Result<Value<'js>>
 }
 
 fn read_plist_path<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<String> {
-    let p = read_strict_str(
+    let p = read_strict_str_with_invalid_code(
         ctx,
         val,
         "path must be a string",
         MAX_STRING_ARG_BYTES,
         "VAEL_DARWIN_LIMIT_EXCEEDED",
+        "VAEL_DARWIN_INVALID_FORMAT",
     )?;
     if p.contains('\0') {
         return Err(Exception::throw_type(
@@ -374,12 +559,13 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             }
             let input = &args.0[0];
             let decoded = if input.is_string() {
-                let s = read_strict_str(
+                let s = read_strict_str_with_invalid_code(
                     &ctx,
                     input,
                     "input must be a string or Uint8Array",
                     MAX_PLIST_BYTES,
                     "VAEL_DARWIN_LIMIT_EXCEEDED",
+                    "VAEL_DARWIN_INVALID_FORMAT",
                 )?;
                 plist::parse_plist(s.as_bytes()).map_err(|e| throw_plist_err(&ctx, &e))?
             } else {
@@ -411,12 +597,13 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             if args.0.len() != 1 {
                 return Err(Exception::throw_type(&ctx, "parseXml takes 1 argument"));
             }
-            let xml = read_strict_str(
+            let xml = read_strict_str_with_invalid_code(
                 &ctx,
                 &args.0[0],
                 "xml must be a string",
                 MAX_PLIST_BYTES,
                 "VAEL_DARWIN_LIMIT_EXCEEDED",
+                "VAEL_DARWIN_INVALID_FORMAT",
             )?;
             let decoded = plist::parse_xml_plist(&xml).map_err(|e| throw_plist_err(&ctx, &e))?;
             plist_value_to_js(&ctx, decoded)
@@ -458,7 +645,8 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 return Err(Exception::throw_type(&ctx, "stringifyXml takes 1 argument"));
             }
             let mut objects = 0usize;
-            let pv = js_to_plist_value(&ctx, &args.0[0], 0, &mut objects)?;
+            let budget = std::cell::Cell::new(0usize);
+            let pv = js_to_plist_value(&ctx, &args.0[0], 0, &mut objects, &budget)?;
             plist::to_xml(&pv).map_err(|e| throw_plist_err(&ctx, &e))
         },
     )?;
@@ -471,9 +659,12 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 return Err(Exception::throw_type(&ctx, "encodeBinary takes 1 argument"));
             }
             let mut objects = 0usize;
-            let pv = js_to_plist_value(&ctx, &args.0[0], 0, &mut objects)?;
+            let budget = std::cell::Cell::new(0usize);
+            let pv = js_to_plist_value(&ctx, &args.0[0], 0, &mut objects, &budget)?;
             let bytes = plist::to_binary(&pv).map_err(|e| throw_plist_err(&ctx, &e))?;
-            Ok(TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value())
+            let val = TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value();
+            shield_then_value(&ctx, &val)?;
+            Ok(val)
         },
     )?;
     define_method(&obj, "encodeBinary", encode_binary, 1)?;
@@ -563,7 +754,8 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 }
                 let path = read_plist_path(ctx, &args.0[0])?;
                 let mut objects = 0usize;
-                let val = js_to_plist_value(ctx, &args.0[1], 0, &mut objects)?;
+                let budget = std::cell::Cell::new(0usize);
+                let val = js_to_plist_value(ctx, &args.0[1], 0, &mut objects, &budget)?;
                 if !plist_fs_allowed(ctx) {
                     return Err(throw_coded_error(
                         ctx,
@@ -608,7 +800,8 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             }
             let path = read_plist_path(&ctx, &args.0[0])?;
             let mut objects = 0usize;
-            let val = js_to_plist_value(&ctx, &args.0[1], 0, &mut objects)?;
+            let budget = std::cell::Cell::new(0usize);
+            let val = js_to_plist_value(&ctx, &args.0[1], 0, &mut objects, &budget)?;
             if !plist_fs_allowed(&ctx) {
                 return Err(throw_coded_error(
                     &ctx,
@@ -649,7 +842,8 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 }
                 let path = read_plist_path(ctx, &args.0[0])?;
                 let mut objects = 0usize;
-                let val = js_to_plist_value(ctx, &args.0[1], 0, &mut objects)?;
+                let budget = std::cell::Cell::new(0usize);
+                let val = js_to_plist_value(ctx, &args.0[1], 0, &mut objects, &budget)?;
                 if !plist_fs_allowed(ctx) {
                     return Err(throw_coded_error(
                         ctx,
@@ -694,7 +888,8 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             }
             let path = read_plist_path(&ctx, &args.0[0])?;
             let mut objects = 0usize;
-            let val = js_to_plist_value(&ctx, &args.0[1], 0, &mut objects)?;
+            let budget = std::cell::Cell::new(0usize);
+            let val = js_to_plist_value(&ctx, &args.0[1], 0, &mut objects, &budget)?;
             if !plist_fs_allowed(&ctx) {
                 return Err(throw_coded_error(
                     &ctx,
@@ -739,5 +934,96 @@ impl ModuleDef for DarwinPlistModule {
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
         crate::vael::export_platform_builtin(ctx, exports, PLIST_SPECIFIER, PLIST_EXPORTS)
+    }
+}
+
+#[cfg(test)]
+mod apple_date_ms_tests {
+    use super::apple_secs_to_js_ms;
+    use vaeljs_std::darwin::plist::{PlistValue, parse_xml_plist};
+
+    fn xml_date_ms(text: &str) -> f64 {
+        let xml = format!("<plist version=\"1.0\"><date>{text}</date></plist>");
+        let PlistValue::Date(secs) = parse_xml_plist(&xml).expect("date plist must parse") else {
+            panic!("root must be a date");
+        };
+        apple_secs_to_js_ms(secs).expect("apple secs must convert")
+    }
+
+    #[test]
+    fn exact_millisecond_rounding_post_epoch() {
+        // Non-dyadic .002 at 2^29-second magnitude must not lose 1 ms.
+        assert_eq!(xml_date_ms("2026-01-02T03:04:05.002Z"), 1_767_323_045_002.0);
+        assert_eq!(
+            apple_secs_to_js_ms(789_015_845.002),
+            Some(1_767_323_045_002.0)
+        );
+    }
+
+    #[test]
+    fn exact_millisecond_rounding_pre_epoch() {
+        assert_eq!(xml_date_ms("1999-12-31T23:59:59.998Z"), 946_684_799_998.0);
+        assert_eq!(
+            apple_secs_to_js_ms(-31_622_400.002),
+            Some(946_684_799_998.0)
+        );
+    }
+}
+
+#[cfg(test)]
+mod plist_array_extra_property_tests {
+    /// R14: under a tight `with_memory_limit`, an array carrying a
+    /// multibyte extra key (`"éééééé"`: 6 UTF-16 units, 12 UTF-8
+    /// bytes) or a symbol extra key must be rejected cleanly with
+    /// the extra-properties `TypeError` — the no-key-conversion
+    /// `count_own_properties` gate converts no key string, hits no
+    /// OOM, and loses no pending exception (the context stays usable
+    /// for a subsequent valid call in the same run).
+    #[test]
+    fn multibyte_extra_property_rejected_under_tight_memory_limit() {
+        use crate::{Runtime, RuntimeOptions};
+
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::new().with_memory_limit(4 * 1024 * 1024))
+                .expect("runtime under tight memory limit");
+        runtime
+            .run_source(
+                "plist-extra-property.mjs",
+                r#"
+import { stringifyXml, encodeBinary } from "vael:darwin/plist";
+
+function expectExtraPropertiesRejection(label, attempt) {
+  try {
+    attempt();
+  } catch (err) {
+    if (!(err instanceof TypeError)) {
+      throw new Error(`${label}: expected TypeError, got ${String(err)}`);
+    }
+    if (!String(err.message).includes("extra properties")) {
+      throw new Error(`${label}: unexpected message: ${String(err.message)}`);
+    }
+    return;
+  }
+  throw new Error(`${label}: extra property must be rejected`);
+}
+
+const multibyte = [1];
+multibyte["éééééé"] = 1;
+expectExtraPropertiesRejection("multibyte stringifyXml", () => stringifyXml(multibyte));
+expectExtraPropertiesRejection("multibyte encodeBinary", () => encodeBinary(multibyte));
+
+const symbolKeyed = [1];
+symbolKeyed[Symbol("x")] = 1;
+expectExtraPropertiesRejection("symbol stringifyXml", () => stringifyXml(symbolKeyed));
+
+// The rejected exceptions above must not poison the context: a
+// subsequent valid conversion in the same run still succeeds.
+const xml = stringifyXml([1, 2]);
+if (!xml.includes("<integer>1</integer>") || !xml.includes("<integer>2</integer>")) {
+  throw new Error(`valid array must still convert after rejection: ${xml}`);
+}
+"#,
+            )
+            .expect("multibyte/symbol extra properties must reject cleanly under tight limit");
     }
 }

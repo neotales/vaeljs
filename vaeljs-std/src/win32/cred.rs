@@ -27,16 +27,21 @@ pub enum Persistence {
     LocalMachine,
     /// Persists across machines via roaming profile (`CRED_PERSIST_ENTERPRISE`).
     Enterprise,
+    /// Unrecognized persistence value reported by the OS, preserved
+    /// verbatim so it is never silently misreported as local-machine.
+    Unknown(u32),
 }
 
 impl Persistence {
-    /// Returns the lowercase string name (`"session"`, `"local-machine"`, `"enterprise"`).
+    /// Returns the lowercase string name (`"session"`, `"local-machine"`,
+    /// `"enterprise"`, or `"unknown(<raw>)"` for unrecognized values).
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> String {
         match self {
-            Self::Session => "session",
-            Self::LocalMachine => "local-machine",
-            Self::Enterprise => "enterprise",
+            Self::Session => "session".to_owned(),
+            Self::LocalMachine => "local-machine".to_owned(),
+            Self::Enterprise => "enterprise".to_owned(),
+            Self::Unknown(raw) => format!("unknown({raw})"),
         }
     }
 
@@ -48,6 +53,7 @@ impl Persistence {
                 windows_sys::Win32::Security::Credentials::CRED_PERSIST_LOCAL_MACHINE
             }
             Self::Enterprise => windows_sys::Win32::Security::Credentials::CRED_PERSIST_ENTERPRISE,
+            Self::Unknown(raw) => raw,
         }
     }
 
@@ -56,7 +62,10 @@ impl Persistence {
         match raw {
             windows_sys::Win32::Security::Credentials::CRED_PERSIST_SESSION => Self::Session,
             windows_sys::Win32::Security::Credentials::CRED_PERSIST_ENTERPRISE => Self::Enterprise,
-            _ => Self::LocalMachine,
+            windows_sys::Win32::Security::Credentials::CRED_PERSIST_LOCAL_MACHINE => {
+                Self::LocalMachine
+            }
+            other => Self::Unknown(other),
         }
     }
 }
@@ -408,8 +417,8 @@ mod win_impl {
     use zeroize::Zeroizing;
 
     use super::{
-        CredEntry, CredSecret, MAX_ENUMERATED_CREDENTIALS, MAX_TARGET_NAME_UNITS, Persistence,
-        SaveSecretOptions, split_target_name,
+        CredEntry, CredSecret, MAX_CREDENTIAL_BLOB_BYTES, MAX_ENUMERATED_CREDENTIALS,
+        MAX_TARGET_NAME_UNITS, Persistence, SaveSecretOptions, split_target_name,
     };
     use crate::win32::{
         Win32Error, filetime_to_unix_ms, from_wide_ptr, opt_from_wide_ptr, to_wide_nul,
@@ -458,6 +467,13 @@ mod win_impl {
         let user_name = unsafe { opt_from_wide_ptr(cred.UserName, 1024) };
         let comment = unsafe { opt_from_wide_ptr(cred.Comment, 1024) };
         let blob_len = usize::try_from(cred.CredentialBlobSize).unwrap_or(0);
+        // Bound before allocating: a hostile/corrupt blob size must not
+        // drive a multi-gigabyte zero-fill (write path caps at 2560).
+        if blob_len > MAX_CREDENTIAL_BLOB_BYTES {
+            return Err(Win32Error::LimitExceeded(format!(
+                "credential blob exceeds {MAX_CREDENTIAL_BLOB_BYTES} bytes"
+            )));
+        }
         let mut secret = Zeroizing::new(vec![0u8; blob_len]);
         if blob_len > 0 && !cred.CredentialBlob.is_null() {
             // SAFETY: `CredentialBlob` is valid for `CredentialBlobSize` bytes.

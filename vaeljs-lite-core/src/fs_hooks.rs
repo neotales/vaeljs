@@ -34,12 +34,30 @@ fn private_web<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let bridge: Function = ctx.eval(
         r#"(function(modules) {
         const hooks = Object.create(null), bag = Object.create(null);
-        bag.bindAbort = (_Signal, _Controller, add, remove) => {
+        bag.bindAbort = (Signal, _Controller, add, remove) => {
             const noop = () => {};
             hooks.signalBrand = value => {
                 const valid = add(value, noop);
                 if (valid) remove(value, noop);
                 return valid;
+            };
+            // Capture the pristine `aborted` getter NOW (bind time,
+            // before any user code can replace it in place on
+            // `AbortSignal.prototype`). `signalState` brand-checks
+            // via the sealed WeakMap (`add` returns false for
+            // unbranded receivers, including
+            // `Object.create(AbortSignal.prototype)`) and reads the
+            // aborted flag through the captured getter, which reads
+            // the same WeakMap state — immune to later prototype
+            // tampering.
+            const abortedDesc = Signal && Object.getOwnPropertyDescriptor(Signal.prototype, "aborted");
+            const abortedGet = abortedDesc && abortedDesc.get;
+            const abortedApply = Reflect.apply;
+            hooks.signalState = value => {
+                const valid = add(value, noop);
+                if (valid) remove(value, noop);
+                if (!valid || !abortedGet) return null;
+                return { aborted: abortedApply(abortedGet, value, []) === true };
             };
             hooks.signalSubscribe = (value, callback) => {
                 add(value, callback);

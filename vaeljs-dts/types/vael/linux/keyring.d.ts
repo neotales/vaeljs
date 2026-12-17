@@ -6,14 +6,27 @@
  * `isAvailable()` returns `false` and operations reject/throw with `.code`
  * `"VAEL_UNSUPPORTED_PLATFORM"`. Installs no globals.
  *
+ * Scope guarantees (all scopes support save/get/remove/timeout
+ * symmetrically):
+ *
+ * | Scope | Lifetime | Sharing | Typical availability |
+ * | --- | --- | --- | --- |
+ * | `"process"` | Dies with the owning program | Thread group only | Always; the portable default used below |
+ * | `"session"` | Dies with the session | Processes in the same session | Only when a session keyring was installed (e.g. by `pam_keyinit`); absent in many containers/systemd units, where session saves fail with `"VAEL_LINUX_UNAVAILABLE"` |
+ * | `"user"` | Persists until removed or reboot | All processes of the same UID | Always (kernel permitting) |
+ *
+ * Payloads are capped at 32 767 bytes by the kernel `"user"` key
+ * type; an empty payload is rejected with
+ * `"VAEL_LINUX_INVALID_INPUT"` (use `removeSecret` to delete).
+ *
  * @example
  * ```ts
  * import { getSecretString, isAvailable, removeSecret, saveSecret } from "vael:linux/keyring";
  *
  * if (isAvailable()) {
- *   await saveSecret("session", "my-app", "alice", "ephemeral-secret");
- *   console.log(await getSecretString("session", "my-app", "alice"));
- *   await removeSecret("session", "my-app", "alice");
+ *   await saveSecret("process", "my-app", "alice", "ephemeral-secret");
+ *   console.log(await getSecretString("process", "my-app", "alice"));
+ *   await removeSecret("process", "my-app", "alice");
  * }
  * ```
  *
@@ -21,7 +34,8 @@
  */
 declare module "vael:linux/keyring" {
   /**
-   * Target Linux kernel keyring scope.
+   * Target Linux kernel keyring scope. See the module header for
+   * per-scope lifetime/sharing/availability guarantees.
    *
    * @since 0.0.0-alpha.8
    */
@@ -77,14 +91,17 @@ declare module "vael:linux/keyring" {
     readonly description: string;
 
     /**
-     * Parsed service name when description follows `"{service}:{account}"`.
+     * Parsed service name. Descriptions written by this module use the
+     * unambiguous length-prefixed form
+     * `"vael:<service_len>:<service>:<account>"` (legacy
+     * `"{service}:{account}"` descriptions are also parsed).
      *
      * @since 0.0.0-alpha.8
      */
     readonly service: string | null;
 
     /**
-     * Parsed account name when description follows `"{service}:{account}"`.
+     * Parsed account name (see {@link KeyEntry.service}).
      *
      * @since 0.0.0-alpha.8
      */
@@ -120,7 +137,7 @@ declare module "vael:linux/keyring" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"` (kernel `keyctl` unavailable),
    *   `"VAEL_LINUX_INVALID_INPUT"`, `"VAEL_LINUX_PERMISSION_DENIED"`,
-   *   `"VAEL_LINUX_LIMIT_EXCEEDED"` (payload exceeds `1 MiB`),
+   *   `"VAEL_LINUX_LIMIT_EXCEEDED"` (payload exceeds 32 767 bytes),
    *   `"VAEL_LINUX_INVALID_FORMAT"`, or `"VAEL_LINUX_SYSTEM"`.
    *
    * @example
@@ -249,7 +266,8 @@ declare module "vael:linux/keyring" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
    *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (payload exceeds `1 MiB` or `EDQUOT`), `"VAEL_LINUX_INVALID_FORMAT"`, or
+   *   (payload exceeds 32 767 bytes, the kernel `"user"` key cap, or
+   *   `EDQUOT` quota), `"VAEL_LINUX_INVALID_FORMAT"`, or
    *   `"VAEL_LINUX_SYSTEM"`.
    *
    * @example
@@ -283,7 +301,8 @@ declare module "vael:linux/keyring" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
    *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (payload exceeds `1 MiB` or `EDQUOT`), `"VAEL_LINUX_INVALID_FORMAT"`, or
+   *   (payload exceeds 32 767 bytes, the kernel `"user"` key cap, or
+   *   `EDQUOT` quota), `"VAEL_LINUX_INVALID_FORMAT"`, or
    *   `"VAEL_LINUX_SYSTEM"`.
    *
    * @example

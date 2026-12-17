@@ -44,7 +44,7 @@ pub use pe::{
 const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 
 /// Unified error type returned by `vael:win32/*` operations.
-#[cfg(feature = "win32")]
+#[cfg(any(feature = "win32", feature = "win32-pe"))]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Win32Error {
     /// Operation requires a Windows host (`VAEL_UNSUPPORTED_PLATFORM`).
@@ -78,7 +78,7 @@ pub enum Win32Error {
     },
 }
 
-#[cfg(feature = "win32")]
+#[cfg(any(feature = "win32", feature = "win32-pe"))]
 impl Win32Error {
     /// Returns the stable machine-readable error code string.
     #[must_use]
@@ -177,7 +177,20 @@ pub(crate) fn decode_utf16_bytes_trimmed(bytes: &[u8]) -> Result<String, Win32Er
     Ok(String::from_utf16_lossy(&units))
 }
 
+/// Maximum elements decoded from a single `REG_MULTI_SZ` value.
+#[cfg(feature = "win32")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const MAX_MULTI_SZ_ELEMENTS: usize = 16_384;
+
 /// Decodes `REG_MULTI_SZ` little-endian UTF-16 bytes into a list of strings.
+///
+/// The decoded budget is charged INCREMENTALLY per element —
+/// each element's `String` descriptor (`size_of::<String>()`) plus
+/// its UTF-8 bytes plus terminator — BEFORE that element's string
+/// is allocated, against `MAX_REG_VALUE_BYTES`, and the element
+/// count is capped at [`MAX_MULTI_SZ_ELEMENTS`]. A payload of many
+/// tiny elements therefore cannot amplify past the cap through
+/// per-element allocation overhead.
 #[cfg(feature = "win32")]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn decode_multi_sz_bytes(bytes: &[u8]) -> Result<Vec<String>, Win32Error> {
@@ -192,20 +205,94 @@ pub(crate) fn decode_multi_sz_bytes(bytes: &[u8]) -> Result<Vec<String>, Win32Er
         .map(|pair| u16::from_le_bytes(*pair))
         .collect();
     let mut out = Vec::new();
+    let mut decoded_bytes: usize = 1; // final empty-string terminator
     let mut start = 0usize;
+    // Charges one element whose UTF-16 units are `units[start..end]`
+    // against the running decoded budget BEFORE allocating it:
+    // worst-case UTF-8 expansion is 3 bytes per UTF-16 unit.
+    let charge_element =
+        |decoded_bytes: &mut usize, out_len: usize, unit_count: usize| -> Result<(), Win32Error> {
+            if out_len >= MAX_MULTI_SZ_ELEMENTS {
+                return Err(Win32Error::LimitExceeded(
+                    "REG_MULTI_SZ element count exceeds limit".to_owned(),
+                ));
+            }
+            let worst_case = std::mem::size_of::<String>()
+                .saturating_add(unit_count.saturating_mul(3))
+                .saturating_add(1);
+            *decoded_bytes = decoded_bytes.saturating_add(worst_case);
+            if *decoded_bytes > crate::win32::registry::MAX_REG_VALUE_BYTES {
+                return Err(Win32Error::LimitExceeded(
+                    "REG_MULTI_SZ decoded size exceeds limit".to_owned(),
+                ));
+            }
+            Ok(())
+        };
     for (idx, &u) in units.iter().enumerate() {
         if u == 0 {
             if idx == start {
                 return Ok(out);
             }
+            charge_element(&mut decoded_bytes, out.len(), idx - start)?;
             out.push(String::from_utf16_lossy(&units[start..idx]));
             start = idx + 1;
         }
     }
     if start < units.len() {
+        charge_element(&mut decoded_bytes, out.len(), units.len() - start)?;
         out.push(String::from_utf16_lossy(&units[start..]));
     }
     Ok(out)
+}
+
+/// Decoded in-memory size charged for a decoded `REG_MULTI_SZ` list:
+/// per element, its `String` descriptor (`size_of::<String>()`)
+/// plus the UTF-8 length plus its NUL terminator, plus the final
+/// empty-string terminator. Listing budgets charge this decoded
+/// size, not the raw registry byte size, because UTF-8 expansion
+/// can make the Rust representation larger than the raw UTF-16
+/// payload and per-element descriptors dominate tiny-element lists.
+#[cfg(feature = "win32")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn decoded_multi_sz_utf8_len(items: &[String]) -> usize {
+    items.iter().fold(1usize, |acc, s| {
+        acc.saturating_add(std::mem::size_of::<String>())
+            .saturating_add(s.len().saturating_add(1))
+    })
+}
+
+/// Upper bound on the decoded size of one raw registry value,
+/// computed from the still-encoded bytes BEFORE decoding allocates
+/// anything: worst-case UTF-8 expansion of UTF-16 text (3 bytes per
+/// code unit), plus per-element `String` descriptors for
+/// `REG_MULTI_SZ` (counted from the raw NUL separators).
+#[cfg(all(feature = "win32", target_os = "windows"))]
+#[allow(dead_code)]
+pub(crate) fn decoded_len_upper_bound(raw_type: u32, bytes: &[u8]) -> usize {
+    // REG_SZ=1, REG_EXPAND_SZ=2, REG_MULTI_SZ=7 (winreg type ids).
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_MULTI_SZ: u32 = 7;
+    match raw_type {
+        REG_SZ | REG_EXPAND_SZ => bytes.len().saturating_mul(3) / 2,
+        REG_MULTI_SZ => {
+            let units = bytes.len() / 2;
+            let separators = bytes
+                .chunks_exact(2)
+                .filter(|pair| pair[0] == 0 && pair[1] == 0)
+                .count();
+            bytes
+                .len()
+                .saturating_mul(3)
+                .div_ceil(2)
+                .saturating_add(separators.saturating_mul(std::mem::size_of::<String>()))
+                .saturating_add(units)
+        }
+        3 => bytes.len(), // REG_BINARY: byte-exact
+        4 => 4,           // REG_DWORD
+        11 => 8,          // REG_QWORD
+        _ => bytes.len(),
+    }
 }
 
 /// Converts a Windows `FILETIME` pair (`dwLowDateTime`, `dwHighDateTime`) to

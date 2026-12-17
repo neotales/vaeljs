@@ -305,7 +305,7 @@ pub(super) struct VaelState {
     pub(super) fs: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(feature = "vael-fs")]
     pub(super) fs_state: std::sync::Arc<crate::fs::FsState>,
-    #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+    #[cfg(any(feature = "vael-fs", feature = "virtual-fs", feature = "node-compat"))]
     pub(super) fs_signal_hooks: RefCell<Option<Persistent<Object<'static>>>>,
     /// Frozen `vael:fs/acl` object, when `vael-fs` is enabled outside VFS mode.
     #[cfg(feature = "vael-fs")]
@@ -364,7 +364,39 @@ pub(super) struct VaelState {
     /// `vael:fs`, and `vael:ssh` to read the live byte length of
     /// length-tracking resizable-`ArrayBuffer` `Uint8Array` views without
     /// consulting mutable prototype properties.
+    #[allow(dead_code)]
+    // retained capture; live lengths now come from the `JS_GetTypedArrayBuffer` C out-param
     pub(super) typed_array_byte_length: Option<Persistent<Function<'static>>>,
+    /// Captured pristine `ArrayBuffer.prototype.resizable` getter.
+    ///
+    /// QuickJS exports no C API to query resizability
+    /// (`JS_GetArrayBufferMaxByteLength` / `JS_IsResizableArrayBuffer`
+    /// do not exist in `vaeljs-quickjs-sys`), so the bootstrap-captured
+    /// intrinsic getter (a C function reading the internal
+    /// `max_byte_length` slot, captured before any user code runs) is
+    /// the only non-`Object::get` way to classify a backing buffer.
+    /// It is invoked strictly BEFORE the raw `JS_GetArrayBuffer`
+    /// pointer is captured, so no user getter installed on
+    /// `ArrayBuffer.prototype` can detach/resize/spoof the buffer
+    /// while a Rust slice over it is alive.
+    pub(super) array_buffer_resizable: Option<Persistent<Function<'static>>>,
+    /// Captured pristine `ArrayBuffer.prototype.maxByteLength` getter
+    /// (see [`Self::array_buffer_resizable`] for the rationale).
+    pub(super) array_buffer_max_byte_length: Option<Persistent<Function<'static>>>,
+    /// Captured pristine `ArrayBuffer.prototype.byteLength` getter
+    /// (buffer length for the max-vs-current resizable comparison;
+    /// never the view length, which a zero-length view would
+    /// falsely flag).
+    pub(super) array_buffer_byte_length: Option<Persistent<Function<'static>>>,
+    /// JS-thread-only FreeBSD abort-unsubscribe handles keyed by
+    /// waiter id. QuickJS `Persistent` handles are NEVER sent across
+    /// threads: workers hold only the `u64` waiter id plus the shared
+    /// abort flag, and the unsubscribe function is restored/called
+    /// exclusively on the JS thread (completion conversion, or this
+    /// map's drop when `VaelState` drops on the JS thread).
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    pub(super) freebsd_unsubscribes:
+        RefCell<std::collections::HashMap<u64, Persistent<Function<'static>>>>,
     /// The frozen public `vael:os` object, when the feature is selected.
     #[cfg(feature = "vael-os")]
     pub(super) os: RefCell<Option<Persistent<Object<'static>>>>,
@@ -1088,6 +1120,24 @@ pub(super) fn install<'js>(
         let getter = super::native::own_getter(ctx, ta_proto.as_raw(), c"byteLength")?;
         Persistent::save(ctx, getter)
     };
+    let array_buffer_resizable: Persistent<Function<'static>> = {
+        let ab_ctor: Object<'js> = ctx.globals().get("ArrayBuffer")?;
+        let ab_proto: Object<'js> = ab_ctor.get("prototype")?;
+        let getter = super::native::own_getter(ctx, ab_proto.as_raw(), c"resizable")?;
+        Persistent::save(ctx, getter)
+    };
+    let array_buffer_max_byte_length: Persistent<Function<'static>> = {
+        let ab_ctor: Object<'js> = ctx.globals().get("ArrayBuffer")?;
+        let ab_proto: Object<'js> = ab_ctor.get("prototype")?;
+        let getter = super::native::own_getter(ctx, ab_proto.as_raw(), c"maxByteLength")?;
+        Persistent::save(ctx, getter)
+    };
+    let array_buffer_byte_length: Persistent<Function<'static>> = {
+        let ab_ctor: Object<'js> = ctx.globals().get("ArrayBuffer")?;
+        let ab_proto: Object<'js> = ab_ctor.get("prototype")?;
+        let getter = super::native::own_getter(ctx, ab_proto.as_raw(), c"byteLength")?;
+        Persistent::save(ctx, getter)
+    };
     #[cfg(feature = "vael-strings")]
     let slice: Persistent<Function<'static>> = {
         let constructor: Object<'js> = ctx.globals().get("String")?;
@@ -1321,7 +1371,7 @@ pub(super) fn install<'js>(
         fs: RefCell::new(None),
         #[cfg(feature = "vael-fs")]
         fs_state: std::sync::Arc::new(crate::fs::FsState::new(worker_env.is_some())),
-        #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+        #[cfg(any(feature = "vael-fs", feature = "virtual-fs", feature = "node-compat"))]
         fs_signal_hooks: RefCell::new(None),
         #[cfg(feature = "vael-fs")]
         fs_acl: RefCell::new(None),
@@ -1345,6 +1395,11 @@ pub(super) fn install<'js>(
         virtual_fs_obj: RefCell::new(None),
         in_virtual_fs,
         typed_array_byte_length: Some(typed_array_byte_length),
+        array_buffer_resizable: Some(array_buffer_resizable),
+        array_buffer_max_byte_length: Some(array_buffer_max_byte_length),
+        array_buffer_byte_length: Some(array_buffer_byte_length),
+        #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+        freebsd_unsubscribes: RefCell::new(std::collections::HashMap::new()),
         #[cfg(feature = "vael-os")]
         os: RefCell::new(None),
         #[cfg(feature = "vael-os")]

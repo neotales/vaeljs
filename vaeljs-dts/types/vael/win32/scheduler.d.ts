@@ -246,7 +246,10 @@ declare module "vael:win32/scheduler" {
    */
   export interface RegisterOptions {
     /**
-     * Replace an existing task with the same name when `true` (default: `true`).
+     * Replace an existing task with the same name when `true`
+     * (default: `false`; overwriting requires explicit opt-in,
+     * otherwise registration rejects with
+     * `"VAEL_WIN32_ALREADY_EXISTS"`).
      *
      * @since 0.0.0-alpha.8
      */
@@ -402,7 +405,7 @@ declare module "vael:win32/scheduler" {
    * Asynchronously register a scheduled task from structured options.
    *
    * @param options Task action, principal, and trigger configuration.
-   * @param registerOptions Overwrite behavior (`force`, default `true`).
+   * @param registerOptions Overwrite behavior (`force`, default `false`: registering over an existing task path rejects with `"VAEL_WIN32_ALREADY_EXISTS"` unless `force: true` is given explicitly).
    * @throws {TypeError} if argument types are invalid or an options object is a `Proxy`.
    * @throws {Error} with `code: "VAEL_UNSUPPORTED_PLATFORM"` on non-Windows hosts,
    *   `"VAEL_WIN32_INVALID_ARGUMENT"` on invalid task name or XML,
@@ -431,7 +434,7 @@ declare module "vael:win32/scheduler" {
    * Synchronously register a scheduled task from structured options.
    *
    * @param options Task action, principal, and trigger configuration.
-   * @param registerOptions Overwrite behavior (`force`, default `true`).
+   * @param registerOptions Overwrite behavior (`force`, default `false`: registering over an existing task path rejects with `"VAEL_WIN32_ALREADY_EXISTS"` unless `force: true` is given explicitly).
    * @throws {TypeError} if argument types are invalid or an options object is a `Proxy`.
    * @throws {Error} with `code: "VAEL_UNSUPPORTED_PLATFORM"` on non-Windows hosts,
    *   `"VAEL_WIN32_INVALID_ARGUMENT"` on invalid task name or XML,
@@ -461,7 +464,7 @@ declare module "vael:win32/scheduler" {
    *
    * @param name Task path/name.
    * @param xml Task Scheduler 1.2 XML string.
-   * @param registerOptions Overwrite behavior (`force`, default `true`).
+   * @param registerOptions Overwrite behavior (`force`, default `false`: registering over an existing task path rejects with `"VAEL_WIN32_ALREADY_EXISTS"` unless `force: true` is given explicitly).
    * @throws {TypeError} if argument types are invalid or an options object is a `Proxy`.
    * @throws {Error} with `code: "VAEL_UNSUPPORTED_PLATFORM"` on non-Windows hosts,
    *   `"VAEL_WIN32_INVALID_ARGUMENT"` on invalid task name or XML,
@@ -493,7 +496,7 @@ declare module "vael:win32/scheduler" {
    *
    * @param name Task path/name.
    * @param xml Task Scheduler 1.2 XML string.
-   * @param registerOptions Overwrite behavior (`force`, default `true`).
+   * @param registerOptions Overwrite behavior (`force`, default `false`: registering over an existing task path rejects with `"VAEL_WIN32_ALREADY_EXISTS"` unless `force: true` is given explicitly).
    * @throws {TypeError} if argument types are invalid or an options object is a `Proxy`.
    * @throws {Error} with `code: "VAEL_UNSUPPORTED_PLATFORM"` on non-Windows hosts,
    *   `"VAEL_WIN32_INVALID_ARGUMENT"` on invalid task name or XML,

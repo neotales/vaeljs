@@ -4,7 +4,9 @@
  *
  * Available on native `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes
  * on macOS hosts (`renderPlist()`, `parseLaunchctlList()`, and
- * `parseLaunchctlPrint()` work on all platforms). On non-macOS platforms,
+ * `parseLaunchctlPrint()` work on all platforms). `launchctl`
+ * failures surface as `"VAEL_DARWIN_COMMAND_FAILED"` with a bounded,
+ * sanitized stderr excerpt in the error message. On non-macOS platforms,
  * `isAvailable()` returns `false` and `launchctl` operations reject/throw with
  * `.code` `"VAEL_UNSUPPORTED_PLATFORM"`. Installs no globals.
  *
@@ -217,8 +219,9 @@ declare module "vael:darwin/launchd" {
    *
    * @param domain Optional `launchd` domain filter.
    * @returns Promise resolving to an array of `LaunchdJob` entries.
-   * @throws {TypeError} when `domain` is provided and is not a valid
-   *   `LaunchdDomain` string.
+   * @throws {TypeError} when `domain` is provided and is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_NOT_FOUND"`, `"VAEL_DARWIN_PERMISSION_DENIED"`,
    *   `"VAEL_DARWIN_LIMIT_EXCEEDED"`, `"VAEL_DARWIN_COMMAND_FAILED"`,
@@ -243,8 +246,9 @@ declare module "vael:darwin/launchd" {
    *
    * @param domain Optional `launchd` domain filter.
    * @returns Frozen array of `LaunchdJob` entries.
-   * @throws {TypeError} when `domain` is provided and is not a valid
-   *   `LaunchdDomain` string.
+   * @throws {TypeError} when `domain` is provided and is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_NOT_FOUND"`, `"VAEL_DARWIN_PERMISSION_DENIED"`,
    *   `"VAEL_DARWIN_LIMIT_EXCEEDED"`, `"VAEL_DARWIN_COMMAND_FAILED"`,
@@ -269,7 +273,9 @@ declare module "vael:darwin/launchd" {
    * @param domain Target domain (for example `"gui/501"` or `"system"`).
    * @param label Validated reverse-DNS job label.
    * @returns Promise resolving to `LaunchdStatus`.
-   * @throws {TypeError} when `domain` or `label` is not a valid string.
+   * @throws {TypeError} when `domain` or `label` is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
    *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
@@ -295,7 +301,9 @@ declare module "vael:darwin/launchd" {
    * @param domain Target domain.
    * @param label Validated reverse-DNS job label.
    * @returns `LaunchdStatus`.
-   * @throws {TypeError} when `domain` or `label` is not a valid string.
+   * @throws {TypeError} when `domain` or `label` is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
    *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
@@ -320,7 +328,9 @@ declare module "vael:darwin/launchd" {
    *
    * @param domain Target domain.
    * @param plistPath Path to the job `.plist` file.
-   * @throws {TypeError} when `domain` or `plistPath` is not a valid string.
+   * @throws {TypeError} when `domain` or `plistPath` is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
    *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
@@ -345,7 +355,9 @@ declare module "vael:darwin/launchd" {
    *
    * @param domain Target domain.
    * @param plistPath Path to the job `.plist` file.
-   * @throws {TypeError} when `domain` or `plistPath` is not a valid string.
+   * @throws {TypeError} when `domain` or `plistPath` is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
    *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
@@ -370,7 +382,9 @@ declare module "vael:darwin/launchd" {
    *
    * @param domain Target domain.
    * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a valid string.
+   * @throws {TypeError} when `domain` or `label` is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
    *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
@@ -395,7 +409,9 @@ declare module "vael:darwin/launchd" {
    *
    * @param domain Target domain.
    * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a valid string.
+   * @throws {TypeError} when `domain` or `label` is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
    *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
@@ -421,7 +437,7 @@ declare module "vael:darwin/launchd" {
    * @param domain Target domain.
    * @param label Validated reverse-DNS job label.
    * @param killExisting Pass `-k` to terminate an existing running instance first.
-   * @throws {TypeError} when `domain` or `label` is not a valid string, or
+   * @throws {TypeError} when `domain` or `label` is not a string, or
    *   `killExisting` is provided and not a boolean.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
@@ -452,7 +468,7 @@ declare module "vael:darwin/launchd" {
    * @param domain Target domain.
    * @param label Validated reverse-DNS job label.
    * @param killExisting Pass `-k` to terminate an existing running instance first.
-   * @throws {TypeError} when `domain` or `label` is not a valid string, or
+   * @throws {TypeError} when `domain` or `label` is not a string, or
    *   `killExisting` is provided and not a boolean.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
@@ -482,7 +498,9 @@ declare module "vael:darwin/launchd" {
    *
    * @param domain Target domain.
    * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a valid string.
+   * @throws {TypeError} when `domain` or `label` is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
    *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
@@ -507,7 +525,9 @@ declare module "vael:darwin/launchd" {
    *
    * @param domain Target domain.
    * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a valid string.
+   * @throws {TypeError} when `domain` or `label` is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
    *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
@@ -532,7 +552,9 @@ declare module "vael:darwin/launchd" {
    *
    * @param domain Target domain.
    * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a valid string.
+   * @throws {TypeError} when `domain` or `label` is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
    *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
@@ -557,7 +579,9 @@ declare module "vael:darwin/launchd" {
    *
    * @param domain Target domain.
    * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a valid string.
+   * @throws {TypeError} when `domain` or `label` is not a string.
+   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
+   *   `domain` is a malformed or overlong (>64 bytes) string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
    *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,

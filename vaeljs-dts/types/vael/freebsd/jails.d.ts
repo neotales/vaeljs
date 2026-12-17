@@ -2,9 +2,15 @@
  * FreeBSD jail introspection (`sysctlbyname` + `jls --libxo=json`).
  *
  * Available on native `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes
- * on FreeBSD hosts (`parseJlsJson()` works on all platforms). On non-FreeBSD
- * hosts, `isAvailable()` returns `false` and OS-bound operations reject/throw
- * with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`. Installs no globals.
+ * on FreeBSD hosts. The whole specifier (including the pure
+ * `parseJlsJson()` parser) is native-only: it is not registered on
+ * `wasm32` or in Lite `--virtual-fs` mode. On non-FreeBSD hosts,
+ * `isAvailable()` returns `false` and OS-bound operations
+ * reject/throw with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`.
+ * Jail identifiers are capped at 256 bytes. `list()` returns raw
+ * `jls` names unfiltered; `get()` validates its argument strictly
+ * (identifiers validated only on input), so a listed name outside
+ * `[A-Za-z0-9_.-]` may be rejected by `get()`. Installs no globals.
  *
  * @example
  * ```ts
@@ -75,7 +81,8 @@ declare module "vael:freebsd/jails" {
     readonly state: string | null;
 
     /**
-     * Flat string map of all parsed `jls` fields.
+     * Flat string map of all parsed `jls` fields. Nested arrays and
+     * objects are serialized as compact JSON (never a placeholder).
      *
      * @since 0.0.0-alpha.8
      */
@@ -241,8 +248,10 @@ declare module "vael:freebsd/jails" {
   export function getSync(jidOrName: number | string): JailInfo | null;
 
   /**
-   * Pure bounded parser for `jls --libxo=json -v` output (available on all
-   * platforms).
+   * Pure bounded parser for `jls --libxo=json -v` output (native-only
+   * specifier; see module header). Empty input and an empty `{}` root
+   * object both parse as an empty jail list. Address fields accept
+   * string, string-array, and object (`{"addr": ...}`) forms.
    *
    * @param text Raw JSON string emitted by `jls --libxo=json`.
    * @returns Frozen array of `JailInfo` records.

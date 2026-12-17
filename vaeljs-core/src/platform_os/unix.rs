@@ -110,6 +110,11 @@ impl ParseV8Input for KillOptionsArg {
             val,
             true,
             "options must be a plain object",
+            &[
+                "allowBroadcast",
+                "allowProcessGroup",
+                "allowSelfUncatchable",
+            ],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());

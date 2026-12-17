@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use super::{
     BindingError, JsInput, JsOutcome, MAX_STRING_ARG_BYTES, OptStrArg, ParseV8Input,
     PlatformOsState, SecretBytesArg, StrArg, ToV8Payload, freeze_val, null_obj, parse_options_v8,
-    read_str, run_blocking, set_opt_bool, set_opt_str, set_opt_u64_num, set_str,
+    read_str, run_blocking, set_opt_bool, set_opt_str, set_opt_u64_num, set_str, shield_then,
 };
 
 struct KeyringOptsArg(Result<KeyringOptions, KeyringError>);
@@ -34,6 +34,7 @@ impl ParseV8Input for KeyringOptsArg {
             val,
             true,
             "options must be a plain object",
+            &["backend", "label", "comment", "accessGroup"],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -142,6 +143,7 @@ impl ToV8Payload for Vec<KeyringEntry> {
             })
             .collect();
         let arr = v8::Array::new_with_elements(scope, &elems);
+        shield_then(scope, arr.into());
         let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
         Ok(arr.into())
     }
@@ -178,6 +180,7 @@ impl ToV8Payload for Vec<ServiceInfo> {
     ) -> Result<v8::Local<'a, v8::Value>, BindingError> {
         let elems: Vec<_> = self.iter().map(|i| service_info_to_v8(scope, i)).collect();
         let arr = v8::Array::new_with_elements(scope, &elems);
+        shield_then(scope, arr.into());
         let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
         Ok(arr.into())
     }

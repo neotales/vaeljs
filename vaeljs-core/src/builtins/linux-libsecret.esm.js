@@ -1,6 +1,8 @@
 const m = Vael.getBuiltInModule("vael:linux/libsecret");
 
 export const isAvailable = m.isAvailable;
+export const isAvailableAsync = m.isAvailableAsync;
+export const probe = m.probe;
 export const getSecret = m.getSecret;
 export const getSecretSync = m.getSecretSync;
 export const getSecretString = m.getSecretString;

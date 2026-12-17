@@ -1,6 +1,23 @@
 use std::path::{Path, PathBuf};
 
 use vaeljs_std::win32::{Win32Error, accounts, cred, env, registry, scheduler, service, shortcut};
+
+#[test]
+fn registry_multi_sz_rejects_empty_elements() {
+    // REG_MULTI_SZ terminates its list with an empty string, so an
+    // empty element cannot be represented and must be rejected.
+    assert!(registry::validate_multi_sz_items(&[]).is_ok());
+    assert!(registry::validate_multi_sz_items(&["a".into(), "b".into()]).is_ok());
+    assert!(matches!(
+        registry::validate_multi_sz_items(&["a".into(), "".into()]),
+        Err(Win32Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        registry::validate_multi_sz_items(&["".into()]),
+        Err(Win32Error::InvalidArgument(_))
+    ));
+    assert_eq!(registry::MAX_ENUM_NAME_BYTES, 4 * 1024 * 1024);
+}
 #[cfg(not(target_os = "windows"))]
 use zeroize::Zeroizing;
 

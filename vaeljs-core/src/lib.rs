@@ -488,6 +488,18 @@ mod path;
     feature = "vael-unix",
     feature = "vael-linux",
     feature = "vael-darwin",
+    feature = "vael-darwin-plist",
+    feature = "vael-freebsd",
+    feature = "vael-os-facades",
+    feature = "vael-win32",
+    feature = "vael-win32-pe"
+))]
+mod plain_object;
+#[cfg(any(
+    feature = "vael-unix",
+    feature = "vael-linux",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-freebsd",
     feature = "vael-os-facades"
 ))]
@@ -509,6 +521,8 @@ mod uuid;
 mod web_platform;
 #[cfg(feature = "vael-win32")]
 mod win32;
+#[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+mod win32_pe;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 pub mod worker_threads;
 

@@ -8751,10 +8751,14 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
         .ok_or(rquickjs::Error::Unknown)?;
     let root = Object::new(ctx.clone())?;
     root.set("__vaelWebGlobals", state.web_globals.clone().restore(ctx)?)?;
-    #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
     {
-        // Existing bindAbort seam gives the adapter intrinsic slot access
-        // without duck typing, public getters, or AbortSignal source duplication.
+        // The sealed signalState brand hook is stored on VaelState
+        // whenever `node-compat` is enabled — INDEPENDENT of
+        // `vael-fs`/`virtual-fs` — so Lite platform bindings (e.g.
+        // FreeBSD rc verbs) can brand-check AbortSignals without
+        // reading any mutable global. Existing bindAbort seam gives
+        // the adapter intrinsic slot access without duck typing,
+        // public getters, or AbortSignal source duplication.
         let bridge: Function = ctx.eval(
             r#"(bag => {
             const apply = Reflect.apply, create = Object.create;
@@ -8767,6 +8771,21 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
                     const valid = add(value, noop);
                     if (valid) remove(value, noop);
                     return valid;
+                };
+                // Capture the pristine `aborted` getter at bind
+                // time (before user code can replace it in place).
+                // `signalState` brand-checks via the sealed WeakMap
+                // (`add` is false for unbranded receivers, including
+                // `Object.create(AbortSignal.prototype)`) and reads
+                // `aborted` from that same WeakMap state through the
+                // captured getter.
+                const abortedDesc = Object.getOwnPropertyDescriptor(Signal.prototype, "aborted");
+                const abortedGet = abortedDesc && abortedDesc.get;
+                hooks.signalState = value => {
+                    const valid = add(value, noop);
+                    if (valid) remove(value, noop);
+                    if (!valid || !abortedGet) return null;
+                    return { aborted: apply(abortedGet, value, []) === true };
                 };
                 hooks.signalSubscribe = (value, callback) => {
                     add(value, callback);

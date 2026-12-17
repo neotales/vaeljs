@@ -21,20 +21,42 @@
  */
 declare module "vael:darwin/keychain" {
   /**
+   * Keychain accessibility class (`kSecAttrAccessible`), accepted by
+   * `saveSecret` via `KeychainOptions.accessible`.
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export type KeychainAccessible =
+    | "whenUnlocked"
+    | "whenUnlockedThisDeviceOnly"
+    | "afterFirstUnlock"
+    | "afterFirstUnlockThisDeviceOnly";
+
+  /**
    * Optional Keychain Services item attributes.
+   *
+   * `label` and `comment` are save-only: passing them to
+   * `getSecret*` / `removeSecret*` / `listSecrets*` /
+   * `listAccounts*` rejects with `"VAEL_DARWIN_INVALID_INPUT"`
+   * instead of being silently ignored. `accessGroup` is a lookup
+   * filter, and `accessible` is accepted on EVERY operation
+   * (`saveSecret*`, `getSecret*`, `removeSecret*`, `listSecrets*`,
+   * `listAccounts*`) as a Data Protection keychain selector, so
+   * the exact options used for save work symmetrically for
+   * get/remove/list.
    *
    * @since 0.0.0-alpha.8
    */
   export interface KeychainOptions {
     /**
-     * Human-readable item label (`kSecAttrLabel`).
+     * Human-readable item label (`kSecAttrLabel`). Save-only.
      *
      * @since 0.0.0-alpha.8
      */
     label?: string;
 
     /**
-     * Optional item comment (`kSecAttrComment`).
+     * Optional item comment (`kSecAttrComment`). Save-only.
      *
      * @since 0.0.0-alpha.8
      */
@@ -43,9 +65,48 @@ declare module "vael:darwin/keychain" {
     /**
      * Optional Keychain access group (`kSecAttrAccessGroup`).
      *
+     * Whenever `accessGroup` (or an explicit `accessible`) is present
+     * on ANY operation (`saveSecret*`, `getSecret*`, `removeSecret*`,
+     * `listSecrets*`, `listAccounts*`), the operation sets
+     * `kSecUseDataProtectionKeychain = true`: macOS silently strips
+     * `kSecAttrAccessGroup` on the legacy file-based keychain unless
+     * the data-protection keychain is selected, so an unscoped query
+     * could otherwise silently hit unscoped legacy items instead of
+     * the scoped ones. The data-protection keychain requires a
+     * code-signed entitlement on macOS; an unsigned CLI binary fails
+     * with `errSecMissingEntitlement` (`-34018`), surfaced as
+     * `"VAEL_DARWIN_PERMISSION_DENIED"`.
+     *
      * @since 0.0.0-alpha.8
      */
     accessGroup?: string;
+
+    /**
+     * Accessibility class (`kSecAttrAccessible`). Accepted on every
+     * operation: on save it sets the item's accessibility class
+     * (when omitted, `"whenUnlockedThisDeviceOnly"` is applied
+     * explicitly on add — device-bound, unlocked-only — and updates
+     * leave accessibility unchanged unless this is set; background
+     * agents that must read after reboot typically need
+     * `"afterFirstUnlockThisDeviceOnly"`); on `get`/`remove`/
+     * `list`/`list_accounts` it selects the Data Protection
+     * keychain exactly as on save, so symmetric options round-trip.
+     *
+     * When explicitly set, the operation also sets
+     * `kSecUseDataProtectionKeychain = true`, because macOS's legacy
+     * file-based keychain ignores accessibility classes entirely
+     * (and silently strips `accessGroup` — see `accessGroup`).
+     * The data-protection keychain requires a code-signed
+     * entitlement on macOS; an unsigned CLI binary fails with
+     * `errSecMissingEntitlement` (`-34018`), surfaced as
+     * `"VAEL_DARWIN_PERMISSION_DENIED"`. Omit `accessible` (the
+     * default, with no `accessGroup`) to stay on the legacy
+     * keychain, which works unsigned but does not enforce the
+     * accessibility class.
+     *
+     * @since 0.0.0-alpha.8
+     */
+    accessible?: KeychainAccessible;
   }
 
   /**
@@ -371,7 +432,7 @@ declare module "vael:darwin/keychain" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_PERMISSION_DENIED"`,
    *   `"VAEL_DARWIN_INTERACTION_REQUIRED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`
-   *   (listing exceeds `4096` entries), or `"VAEL_DARWIN_SYSTEM"`.
+   *   (listing exceeds `16_384` entries), or `"VAEL_DARWIN_SYSTEM"`.
    *
    * @example
    * ```ts
@@ -400,7 +461,7 @@ declare module "vael:darwin/keychain" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_PERMISSION_DENIED"`,
    *   `"VAEL_DARWIN_INTERACTION_REQUIRED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`
-   *   (listing exceeds `4096` entries), or `"VAEL_DARWIN_SYSTEM"`.
+   *   (listing exceeds `16_384` entries), or `"VAEL_DARWIN_SYSTEM"`.
    *
    * @example
    * ```ts

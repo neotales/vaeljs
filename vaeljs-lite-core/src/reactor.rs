@@ -941,7 +941,7 @@ pub(crate) enum WorkerDispatchError {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type WorkerJob = Box<dyn FnOnce() + Send>;
+pub(crate) type WorkerJob = Box<dyn FnOnce() + Send>;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -951,7 +951,7 @@ struct WorkerPoolQueue {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct WorkerPoolShared {
+pub(crate) struct WorkerPoolShared {
     queue: Mutex<WorkerPoolQueue>,
     condvar: Condvar,
 }
@@ -1097,6 +1097,35 @@ impl Drop for WorkerPool {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Submits `job` to a pool previously obtained via
+/// [`HostReactor::worker_pool_shared`], for chained work dispatched
+/// from completion/deadline callbacks that cannot borrow the reactor.
+#[cfg(all(
+    any(
+        feature = "vael-win32",
+        feature = "vael-freebsd",
+        feature = "vael-linux"
+    ),
+    not(target_arch = "wasm32")
+))]
+pub(crate) fn submit_worker_shared(
+    shared: &std::sync::Arc<WorkerPoolShared>,
+    max_queued: usize,
+    job: WorkerJob,
+) -> std::result::Result<(), WorkerDispatchError> {
+    let mut guard = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.closed {
+        return Err(WorkerDispatchError::Closed);
+    }
+    if guard.jobs.len() >= max_queued {
+        return Err(WorkerDispatchError::QueueFull);
+    }
+    guard.jobs.push_back(job);
+    drop(guard);
+    shared.condvar.notify_one();
+    Ok(())
 }
 
 /// Unified host event-loop reactor stored inside `Runtime` and `VaelState`.
@@ -1389,6 +1418,32 @@ impl HostReactor {
             self.in_flight_cancels.insert(op_id, handle);
         }
         Ok(op_id)
+    }
+
+    /// Ensures the worker pool exists (honoring `allow_host_workers`)
+    /// and returns a cloneable handle for chained submissions from
+    /// completion/deadline callbacks that cannot borrow the reactor.
+    #[cfg(all(
+        any(
+            feature = "vael-win32",
+            feature = "vael-freebsd",
+            feature = "vael-linux"
+        ),
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) fn worker_pool_shared(
+        &mut self,
+    ) -> Option<(std::sync::Arc<WorkerPoolShared>, usize)> {
+        if !self.allow_host_workers {
+            return None;
+        }
+        if self.workers.is_none() {
+            let pool = WorkerPool::spawn_pool().ok()?;
+            self.workers = Some(pool);
+        }
+        self.workers
+            .as_ref()
+            .map(|pool| (std::sync::Arc::clone(&pool.shared), pool.max_queued))
     }
 
     /// Submits a blocking job onto the lazily-initialized [`WorkerPool`].

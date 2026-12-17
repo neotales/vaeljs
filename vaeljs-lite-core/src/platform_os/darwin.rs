@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -10,18 +11,21 @@ use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result, TypedArray, Value, function::Rest,
     object::Property,
 };
-use vaeljs_std::darwin::keychain::{self, KeychainItem, KeychainOptions};
+use vaeljs_std::darwin::keychain::{self, KeychainAccessible, KeychainItem, KeychainOptions};
 use vaeljs_std::darwin::launchd::{self, Domain, LaunchdJob, LaunchdPlistSpec, LaunchdStatus};
 use vaeljs_std::darwin::{DarwinError, DarwinErrorCode};
 use zeroize::Zeroizing;
 
 use super::{
     MAX_STRING_ARG_BYTES, define_method, define_prop, freeze_obj, new_null_obj,
-    parse_required_options, read_opt_str, read_secret_bytes, read_strict_bool, read_strict_str,
-    run_async, set_opt_i64, set_opt_str, str_map_to_frozen_obj,
+    parse_required_options_with_key_limit, parse_required_options_with_keys,
+    read_opt_str_with_invalid_code, read_secret_bytes_with_invalid_code, read_strict_bool,
+    read_strict_str_with_invalid_code, run_async, set_opt_i64, set_opt_str, shield_then_obj,
+    shield_then_value, str_map_to_frozen_obj,
 };
 use crate::native::{
-    catch_to_rejected_promise, freeze_native, own_array_element, parse_options, throw_coded_error,
+    catch_to_rejected_promise, freeze_native, own_array_element, parse_options_with_keys,
+    throw_coded_error,
 };
 
 const MAX_LAUNCHD_ARGS: usize = 4_096;
@@ -70,36 +74,53 @@ fn throw_darwin_err(ctx: &Ctx<'_>, err: &DarwinError) -> rquickjs::Error {
 }
 
 fn read_darwin_str<'js>(ctx: &Ctx<'js>, val: &Value<'js>, type_msg: &str) -> Result<String> {
-    read_strict_str(
+    // Unpaired surrogates carry the Darwin-specific
+    // `VAEL_DARWIN_INVALID_INPUT` code, matching V8.
+    read_strict_str_with_invalid_code(
         ctx,
         val,
         type_msg,
         MAX_STRING_ARG_BYTES,
         DarwinErrorCode::LimitExceeded.as_str(),
+        DarwinErrorCode::InvalidInput.as_str(),
     )
 }
 
 fn parse_keychain_opts<'js>(ctx: &Ctx<'js>, val: Option<&Value<'js>>) -> Result<KeychainOptions> {
     let mut opts = KeychainOptions::default();
-    parse_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-        if v.is_undefined() {
-            return Ok(());
-        }
-        match k {
-            "label" => opts.label = Some(read_darwin_str(ctx, v, "label must be a string")?),
-            "comment" => opts.comment = Some(read_darwin_str(ctx, v, "comment must be a string")?),
-            "accessGroup" => {
-                opts.access_group = Some(read_darwin_str(ctx, v, "accessGroup must be a string")?)
+    parse_options_with_keys(
+        ctx,
+        val,
+        "options must be a plain object",
+        &["label", "comment", "accessGroup", "accessible"],
+        |ctx, k, v| {
+            if v.is_undefined() {
+                return Ok(());
             }
-            _ => {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "unknown property in KeychainOptions",
-                ));
+            match k {
+                "label" => opts.label = Some(read_darwin_str(ctx, v, "label must be a string")?),
+                "comment" => {
+                    opts.comment = Some(read_darwin_str(ctx, v, "comment must be a string")?)
+                }
+                "accessGroup" => {
+                    opts.access_group =
+                        Some(read_darwin_str(ctx, v, "accessGroup must be a string")?)
+                }
+                "accessible" => {
+                    let s = read_darwin_str(ctx, v, "accessible must be a string")?;
+                    opts.accessible =
+                        Some(KeychainAccessible::parse(&s).map_err(|e| throw_darwin_err(ctx, &e))?);
+                }
+                _ => {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "unknown property in KeychainOptions",
+                    ));
+                }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     Ok(opts)
 }
 
@@ -123,11 +144,12 @@ fn parse_domain_str(s: &str) -> std::result::Result<Domain, DarwinError> {
 }
 
 fn parse_domain<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<Domain> {
-    let s = read_strict_str(
+    let s = read_strict_str_with_invalid_code(
         ctx,
         val,
         "domain must be a string",
         64,
+        DarwinErrorCode::InvalidInput.as_str(),
         DarwinErrorCode::InvalidInput.as_str(),
     )?;
     parse_domain_str(&s).map_err(|e| throw_darwin_err(ctx, &e))
@@ -152,109 +174,161 @@ fn parse_launchd_spec<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<LaunchdPl
     let mut standard_error_path: Option<String> = None;
     let mut user_name: Option<String> = None;
     let mut group_name: Option<String> = None;
-
-    parse_required_options(ctx, val, "spec must be a plain object", |ctx, k, v| {
-        if v.is_undefined() {
-            return Ok(());
-        }
-        match k {
-            "label" => label = Some(read_darwin_str(ctx, v, "label must be a string")?),
-            "programArguments" => {
-                if v.is_proxy() {
-                    return Err(Exception::throw_type(
-                        ctx,
-                        "programArguments must be an array",
-                    ));
-                }
-                let arr = v.as_array().ok_or_else(|| {
-                    Exception::throw_type(ctx, "programArguments must be an array")
-                })?;
-                let len = arr.len();
-                if len > MAX_LAUNCHD_ARGS {
-                    return Err(throw_coded_error(
-                        ctx,
-                        None,
-                        DarwinErrorCode::LimitExceeded.as_str(),
-                        "programArguments exceeds maximum argument count",
-                    ));
-                }
-                let mut out = Vec::with_capacity(len);
-                for idx in 0..len {
-                    let elem = own_array_element(
-                        ctx,
-                        arr,
-                        idx as u32,
-                        "programArguments must not contain accessor properties",
-                    )?
-                    .ok_or_else(|| {
-                        Exception::throw_type(ctx, "programArguments must be a dense array")
-                    })?;
-                    out.push(read_darwin_str(
-                        ctx,
-                        &elem,
-                        "programArguments elements must be strings",
-                    )?);
-                }
-                program_arguments = Some(out);
-            }
-            "workingDirectory" => {
-                working_directory = Some(read_darwin_str(
-                    ctx,
-                    v,
-                    "workingDirectory must be a string",
-                )?);
-            }
-            "environmentVariables" => {
-                parse_required_options(
-                    ctx,
-                    v,
-                    "environmentVariables must be a plain object",
-                    |ctx, ek, ev| {
-                        if ev.is_undefined() {
-                            return Ok(());
-                        }
-                        let vs = read_darwin_str(
-                            ctx,
-                            ev,
-                            "environmentVariables values must be strings",
-                        )?;
-                        environment_variables.insert(ek.to_owned(), vs);
-                        Ok(())
-                    },
-                )?;
-            }
-            "runAtLoad" => {
-                run_at_load = Some(read_strict_bool(ctx, v, "runAtLoad must be a boolean")?);
-            }
-            "keepAlive" => {
-                keep_alive = Some(read_strict_bool(ctx, v, "keepAlive must be a boolean")?);
-            }
-            "standardOutPath" => {
-                standard_out_path =
-                    Some(read_darwin_str(ctx, v, "standardOutPath must be a string")?);
-            }
-            "standardErrorPath" => {
-                standard_error_path = Some(read_darwin_str(
-                    ctx,
-                    v,
-                    "standardErrorPath must be a string",
-                )?);
-            }
-            "userName" => {
-                user_name = Some(read_darwin_str(ctx, v, "userName must be a string")?);
-            }
-            "groupName" => {
-                group_name = Some(read_darwin_str(ctx, v, "groupName must be a string")?);
-            }
-            _ => {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "unknown property in LaunchdPlistSpec",
-                ));
-            }
+    // Cumulative aggregate cap across ALL rendered strings, charged
+    // before each field is retained.
+    let aggregate = Cell::new(0usize);
+    let charge = |ctx: &Ctx<'_>, additional: usize| -> Result<()> {
+        let total = aggregate.get().saturating_add(additional);
+        aggregate.set(total);
+        if total > vaeljs_std::darwin::plist::MAX_PLIST_BYTES {
+            return Err(throw_coded_error(
+                ctx,
+                None,
+                DarwinErrorCode::LimitExceeded.as_str(),
+                "launchd plist aggregate bytes exceed limit",
+            ));
         }
         Ok(())
-    })?;
+    };
+
+    parse_required_options_with_keys(
+        ctx,
+        val,
+        "spec must be a plain object",
+        &[
+            "label",
+            "programArguments",
+            "workingDirectory",
+            "environmentVariables",
+            "runAtLoad",
+            "keepAlive",
+            "standardOutPath",
+            "standardErrorPath",
+            "userName",
+            "groupName",
+        ],
+        |ctx, k, v| {
+            if v.is_undefined() {
+                return Ok(());
+            }
+            match k {
+                "label" => {
+                    let s = read_darwin_str(ctx, v, "label must be a string")?;
+                    charge(ctx, s.len())?;
+                    label = Some(s);
+                }
+                "programArguments" => {
+                    if v.is_proxy() {
+                        return Err(Exception::throw_type(
+                            ctx,
+                            "programArguments must be an array",
+                        ));
+                    }
+                    let arr = v.as_array().ok_or_else(|| {
+                        Exception::throw_type(ctx, "programArguments must be an array")
+                    })?;
+                    let len = arr.len();
+                    if len > MAX_LAUNCHD_ARGS {
+                        return Err(throw_coded_error(
+                            ctx,
+                            None,
+                            DarwinErrorCode::LimitExceeded.as_str(),
+                            "programArguments exceeds maximum argument count",
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(len);
+                    for idx in 0..len {
+                        let elem = own_array_element(
+                            ctx,
+                            arr,
+                            idx as u32,
+                            "programArguments must not contain accessor properties",
+                        )?
+                        .ok_or_else(|| {
+                            Exception::throw_type(ctx, "programArguments must be a dense array")
+                        })?;
+                        let arg = read_darwin_str(
+                            ctx,
+                            &elem,
+                            "programArguments elements must be strings",
+                        )?;
+                        charge(ctx, arg.len())?;
+                        out.push(arg);
+                    }
+                    program_arguments = Some(out);
+                }
+                "workingDirectory" => {
+                    let s = read_darwin_str(ctx, v, "workingDirectory must be a string")?;
+                    charge(ctx, s.len())?;
+                    working_directory = Some(s);
+                }
+                "environmentVariables" => {
+                    // Env-var keys are checked against the LIVE remaining
+                    // launchd aggregate budget (recomputed per key from
+                    // the aggregate cell) BEFORE conversion to Rust
+                    // strings, and each key is charged BEFORE its value
+                    // is read.
+                    parse_required_options_with_key_limit(
+                        ctx,
+                        v,
+                        "environmentVariables must be a plain object",
+                        || {
+                            vaeljs_std::darwin::plist::MAX_PLIST_BYTES
+                                .saturating_sub(aggregate.get())
+                        },
+                        DarwinErrorCode::LimitExceeded.as_str(),
+                        |ctx, ek, ev| {
+                            if ev.is_undefined() {
+                                return Ok(());
+                            }
+                            charge(ctx, ek.len())?;
+                            let vs = read_darwin_str(
+                                ctx,
+                                ev,
+                                "environmentVariables values must be strings",
+                            )?;
+                            charge(ctx, vs.len())?;
+                            environment_variables.insert(ek.to_owned(), vs);
+                            Ok(())
+                        },
+                    )?;
+                }
+                "runAtLoad" => {
+                    run_at_load = Some(read_strict_bool(ctx, v, "runAtLoad must be a boolean")?);
+                }
+                "keepAlive" => {
+                    keep_alive = Some(read_strict_bool(ctx, v, "keepAlive must be a boolean")?);
+                }
+                "standardOutPath" => {
+                    let s = read_darwin_str(ctx, v, "standardOutPath must be a string")?;
+                    charge(ctx, s.len())?;
+                    standard_out_path = Some(s);
+                }
+                "standardErrorPath" => {
+                    let s = read_darwin_str(ctx, v, "standardErrorPath must be a string")?;
+                    charge(ctx, s.len())?;
+                    standard_error_path = Some(s);
+                }
+                "userName" => {
+                    let s = read_darwin_str(ctx, v, "userName must be a string")?;
+                    charge(ctx, s.len())?;
+                    user_name = Some(s);
+                }
+                "groupName" => {
+                    let s = read_darwin_str(ctx, v, "groupName must be a string")?;
+                    charge(ctx, s.len())?;
+                    group_name = Some(s);
+                }
+                _ => {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "unknown property in LaunchdPlistSpec",
+                    ));
+                }
+            }
+            Ok(())
+        },
+    )?;
 
     let label = label.ok_or_else(|| Exception::throw_type(ctx, "spec.label must be a string"))?;
     let program_arguments = program_arguments
@@ -277,7 +351,11 @@ fn parse_launchd_spec<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<LaunchdPl
 fn opt_bytes_to_js<'js>(ctx: &Ctx<'js>, opt: Option<Zeroizing<Vec<u8>>>) -> Result<Value<'js>> {
     match opt {
         None => Ok(Value::new_null(ctx.clone())),
-        Some(bytes) => Ok(TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value()),
+        Some(bytes) => {
+            let val = TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value();
+            shield_then_value(ctx, &val)?;
+            Ok(val)
+        }
     }
 }
 
@@ -306,6 +384,7 @@ fn keychain_items_to_js<'js>(ctx: &Ctx<'js>, items: Vec<KeychainItem>) -> Result
                 .configurable(),
         )?;
     }
+    shield_then_obj(ctx, arr.as_object())?;
     freeze_native(ctx, arr.as_object())?;
     Ok(arr.into_value())
 }
@@ -329,6 +408,7 @@ fn launchd_jobs_to_js<'js>(ctx: &Ctx<'js>, jobs: Vec<LaunchdJob>) -> Result<Valu
                 .configurable(),
         )?;
     }
+    shield_then_obj(ctx, arr.as_object())?;
     freeze_native(ctx, arr.as_object())?;
     Ok(arr.into_value())
 }
@@ -464,8 +544,12 @@ pub(crate) fn keychain_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 }
                 let svc = read_darwin_str(ctx, &args.0[0], "service must be a string")?;
                 let acct = read_darwin_str(ctx, &args.0[1], "account must be a string")?;
-                let sec =
-                    read_secret_bytes(ctx, &args.0[2], DarwinErrorCode::LimitExceeded.as_str())?;
+                let sec = read_secret_bytes_with_invalid_code(
+                    ctx,
+                    &args.0[2],
+                    DarwinErrorCode::LimitExceeded.as_str(),
+                    DarwinErrorCode::InvalidInput.as_str(),
+                )?;
                 let opts = parse_keychain_opts(ctx, args.0.get(3))?;
                 run_async(
                     ctx,
@@ -489,7 +573,12 @@ pub(crate) fn keychain_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             }
             let svc = read_darwin_str(&ctx, &args.0[0], "service must be a string")?;
             let acct = read_darwin_str(&ctx, &args.0[1], "account must be a string")?;
-            let sec = read_secret_bytes(&ctx, &args.0[2], DarwinErrorCode::LimitExceeded.as_str())?;
+            let sec = read_secret_bytes_with_invalid_code(
+                &ctx,
+                &args.0[2],
+                DarwinErrorCode::LimitExceeded.as_str(),
+                DarwinErrorCode::InvalidInput.as_str(),
+            )?;
             let opts = parse_keychain_opts(&ctx, args.0.get(3))?;
             keychain::save_secret(&svc, &acct, &sec, Some(&opts))
                 .map_err(|e| throw_darwin_err(&ctx, &e))?;
@@ -550,12 +639,13 @@ pub(crate) fn keychain_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                         "listSecrets takes at most 2 arguments",
                     ));
                 }
-                let svc = read_opt_str(
+                let svc = read_opt_str_with_invalid_code(
                     ctx,
                     args.0.first(),
                     "service must be a string",
                     MAX_STRING_ARG_BYTES,
                     DarwinErrorCode::LimitExceeded.as_str(),
+                    DarwinErrorCode::InvalidInput.as_str(),
                 )?;
                 let opts = parse_keychain_opts(ctx, args.0.get(1))?;
                 run_async(
@@ -578,12 +668,13 @@ pub(crate) fn keychain_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     "listSecretsSync takes at most 2 arguments",
                 ));
             }
-            let svc = read_opt_str(
+            let svc = read_opt_str_with_invalid_code(
                 &ctx,
                 args.0.first(),
                 "service must be a string",
                 MAX_STRING_ARG_BYTES,
                 DarwinErrorCode::LimitExceeded.as_str(),
+                DarwinErrorCode::InvalidInput.as_str(),
             )?;
             let opts = parse_keychain_opts(&ctx, args.0.get(1))?;
             let items = keychain::list_secrets(svc.as_deref(), Some(&opts))
@@ -870,7 +961,9 @@ pub(crate) fn launchd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             }
             let spec = parse_launchd_spec(&ctx, &args.0[0])?;
             let bytes = launchd::render_plist(&spec).map_err(|e| throw_darwin_err(&ctx, &e))?;
-            Ok(TypedArray::<u8>::new_copy(ctx, &bytes)?.into_value())
+            let val = TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value();
+            shield_then_value(&ctx, &val)?;
+            Ok(val)
         },
     )?;
     define_method(&obj, "renderPlist", render_plist, 1)?;

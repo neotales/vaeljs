@@ -19,7 +19,7 @@ vaeljs-lite-core = { path = "../vaeljs-lite-core", default-features = false, fea
 vaeljs-manifest = { path = "../vaeljs-manifest" }
 vaeljs-npm = { path = "../vaeljs-npm" }
 vaeljs-remote = { path = "../vaeljs-remote", default-features = false }
-vaeljs-std = { path = "../vaeljs-std", default-features = false, features = ["archive", "crypto", "darwin-plist", "html", "http", "linux", "template", "win32-pe"] }
+vaeljs-std = { path = "../vaeljs-std", default-features = false, features = ["archive", "crypto", "darwin-plist", "freebsd", "html", "http", "linux", "template", "win32-pe"] }
 
 [[bin]]
 name = "jsonc"
@@ -101,6 +101,13 @@ bench = false
 [[bin]]
 name = "linux_mounts"
 path = "fuzz_targets/linux_mounts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "freebsd_jls_json"
+path = "fuzz_targets/freebsd_jls_json.rs"
 test = false
 doc = false
 bench = false

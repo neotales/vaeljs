@@ -12,14 +12,17 @@
 use std::cell::RefCell;
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
 use std::collections::BTreeMap;
-#[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+#[cfg(all(
+    any(feature = "vael-win32", feature = "vael-win32-pe"),
+    not(target_arch = "wasm32")
+))]
 use std::path::PathBuf;
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
 use std::rc::{Rc, Weak};
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use rquickjs::{
@@ -67,11 +70,13 @@ use vaeljs_std::win32::{Win32Error, accounts, cred, env, registry, scheduler, se
 use zeroize::Zeroizing;
 
 use crate::native::{
-    catch_to_rejected_promise, freeze_native, parse_options, throw_coded_error,
+    catch_to_rejected_promise, freeze_native, parse_options_with_keys, throw_coded_error,
     with_uint8_array_bytes_non_shared,
 };
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
-use crate::native::{make_coded_error, own_array_element, own_data_property_by_value};
+use crate::native::{
+    make_coded_error, own_array_element, own_data_property_by_value, parse_options,
+};
 
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
@@ -81,12 +86,18 @@ const MAX_STRING_ARG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REG_KEY_HANDLES: usize = 4_096;
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
 const MAX_SERVICE_ARGS: usize = 256;
+/// Maximum combined UTF-16 byte cost of all service arguments
+/// (matching the Win32 SCM argument limits), charged from each JS
+/// string's UTF-16 length BEFORE it is copied out.
+#[allow(dead_code)] // service-arg reader is vael-win32-gated
+const MAX_SERVICE_ARGS_TOTAL_BYTES: usize = 256 * 1024;
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
 const MAX_MULTI_SZ_ENTRIES: usize = 16_384;
 
 pub(super) const PE_SPECIFIER: &str = "vael:win32/pe";
 pub(super) const PE_EXPORTS: &[&str] = &[
     "isAvailable",
+    "canVerifySignature",
     "parseVersionInfo",
     "readVersionInfo",
     "readVersionInfoSync",
@@ -283,6 +294,7 @@ struct InsertedRegKey {
     id: u64,
     slot: RegKeySlot,
     keys: Weak<RefCell<RegKeyMap>>,
+    deferred: Weak<RefCell<Vec<u64>>>,
 }
 
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -290,6 +302,7 @@ struct RegKeyGuard {
     id: u64,
     slot: RegKeySlot,
     keys: Weak<RefCell<RegKeyMap>>,
+    deferred: Weak<RefCell<Vec<u64>>>,
 }
 
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -298,10 +311,18 @@ impl Drop for RegKeyGuard {
         if let Ok(mut guard) = self.slot.lock() {
             let _ = guard.take();
         }
-        if let Some(keys) = self.keys.upgrade()
-            && let Ok(mut map) = keys.try_borrow_mut()
-        {
-            map.remove(&self.id);
+        // The HKEY is always closed above. Bookkeeping removal can fail
+        // only if the table is borrowed at collection time; defer the id
+        // (drained by `insert` before any capacity check) instead of
+        // leaking the table slot forever (WIN32-07).
+        if let Some(keys) = self.keys.upgrade() {
+            if let Ok(mut map) = keys.try_borrow_mut() {
+                map.remove(&self.id);
+            } else if let Some(deferred) = self.deferred.upgrade()
+                && let Ok(mut queue) = deferred.try_borrow_mut()
+            {
+                queue.push(self.id);
+            }
         }
     }
 }
@@ -330,6 +351,7 @@ impl<'js> JsClass<'js> for RegKeyGuard {
 pub(super) struct RegKeyTable {
     next_id: AtomicU64,
     keys: Rc<RefCell<RegKeyMap>>,
+    deferred_drops: Rc<RefCell<Vec<u64>>>,
     dispose_symbol: Option<Persistent<Value<'static>>>,
     guard_symbol: Option<Persistent<Value<'static>>>,
 }
@@ -349,15 +371,38 @@ impl RegKeyTable {
         Ok(Self {
             next_id: AtomicU64::new(1),
             keys: Rc::new(RefCell::new(BTreeMap::new())),
+            deferred_drops: Rc::new(RefCell::new(Vec::new())),
             dispose_symbol,
             guard_symbol,
         })
     }
 
+    /// Drains deferred guard drops queued when the table was borrowed
+    /// at collection time. Called at the top of `insert` so dead
+    /// handles never consume capacity (WIN32-07).
+    fn drain_deferred(&self) {
+        let pending: Vec<u64> = std::mem::take(&mut *self.deferred_drops.borrow_mut());
+        if pending.is_empty() {
+            return;
+        }
+        match self.keys.try_borrow_mut() {
+            Ok(mut map) => {
+                for id in pending {
+                    map.remove(&id);
+                }
+            }
+            Err(_) => {
+                self.deferred_drops.borrow_mut().extend(pending);
+            }
+        }
+    }
+
     fn insert(&self, ctx: &Ctx<'_>, key: RegistryKey) -> Result<InsertedRegKey> {
+        self.drain_deferred();
         if self.keys.borrow().len() >= MAX_REG_KEY_HANDLES {
             // Reclaim any unreachable JS RegistryKey handles before failing.
             unsafe { qjs::JS_RunGC(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) };
+            self.drain_deferred();
             if self.keys.borrow().len() >= MAX_REG_KEY_HANDLES {
                 return Err(Exception::throw_range(
                     ctx,
@@ -372,6 +417,7 @@ impl RegKeyTable {
             id,
             slot,
             keys: Rc::downgrade(&self.keys),
+            deferred: Rc::downgrade(&self.deferred_drops),
         })
     }
 
@@ -380,6 +426,7 @@ impl RegKeyTable {
     }
 
     pub(super) fn clear(&mut self) {
+        self.deferred_drops.borrow_mut().clear();
         let taken = std::mem::take(&mut *self.keys.borrow_mut());
         for (_, slot) in taken {
             if let Ok(mut guard) = slot.lock() {
@@ -392,6 +439,7 @@ impl RegKeyTable {
 }
 
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+#[allow(dead_code)] // superseded by the keys variant for fixed-shape specs
 fn parse_required_options<'js>(
     ctx: &Ctx<'js>,
     val: &Value<'js>,
@@ -402,6 +450,20 @@ fn parse_required_options<'js>(
         return Err(Exception::throw_type(ctx, type_msg));
     }
     parse_options(ctx, Some(val), type_msg, on_field)
+}
+
+#[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+fn parse_required_options_with_keys<'js>(
+    ctx: &Ctx<'js>,
+    val: &Value<'js>,
+    type_msg: &str,
+    allowed_keys: &[&str],
+    on_field: impl FnMut(&Ctx<'js>, &str, &Value<'js>) -> Result<()>,
+) -> Result<()> {
+    if val.is_undefined() {
+        return Err(Exception::throw_type(ctx, type_msg));
+    }
+    parse_options_with_keys(ctx, Some(val), type_msg, allowed_keys, on_field)
 }
 
 fn define_prop<'js>(
@@ -429,7 +491,42 @@ fn new_null_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     crate::native::new_null_proto_object(ctx)
 }
 
+/// Own non-enumerable `then: undefined` shield (see
+/// `platform_os::shield_then_obj`): Promise resolution must never
+/// assimilate an inherited `Object.prototype.then`. Call BEFORE
+/// freezing. A REAL own `then` property is never overwritten.
+#[allow(unsafe_code)]
+fn shield_then_obj<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<()> {
+    // SAFETY: `obj` is built by these bindings (never a Proxy);
+    // `JS_GetOwnProperty` with a null descriptor reports presence
+    // without invoking accessors; the atom is freed exactly once.
+    let has_own_then = unsafe {
+        let raw = ctx.as_raw().as_ptr();
+        let atom = rquickjs::qjs::JS_NewAtom(raw, c"then".as_ptr());
+        if atom == rquickjs::qjs::JS_ATOM_NULL {
+            return Err(rquickjs::Error::Unknown);
+        }
+        let status =
+            rquickjs::qjs::JS_GetOwnProperty(raw, std::ptr::null_mut(), obj.as_raw(), atom);
+        rquickjs::qjs::JS_FreeAtom(raw, atom);
+        status > 0
+    };
+    if has_own_then {
+        return Ok(());
+    }
+    obj.prop("then", Property::from(Value::new_undefined(ctx.clone())))
+}
+
+#[allow(dead_code)] // unused in win32-pe-only builds
+fn shield_then_value<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<()> {
+    if let Ok(obj) = Object::from_value(val.clone()) {
+        shield_then_obj(ctx, &obj)?;
+    }
+    Ok(())
+}
+
 fn freeze_obj<'js>(ctx: &Ctx<'js>, obj: Object<'js>) -> Result<Value<'js>> {
+    shield_then_obj(ctx, &obj)?;
     freeze_native(ctx, &obj)?;
     Ok(obj.into_value())
 }
@@ -462,6 +559,7 @@ fn strings_to_frozen_array<'js>(ctx: &Ctx<'js>, items: &[String]) -> Result<Valu
                 .configurable(),
         )?;
     }
+    shield_then_obj(ctx, arr.as_object())?;
     freeze_native(ctx, arr.as_object())?;
     Ok(arr.into_value())
 }
@@ -475,10 +573,15 @@ fn read_strict_str<'js>(
     if !val.is_string() {
         return Err(Exception::throw_type(ctx, type_msg));
     }
-    let s = JsString::from_value(val.clone())
-        .and_then(|js| js.to_string())
-        .map_err(|_| Exception::throw_type(ctx, type_msg))?;
-    if s.len() > max_bytes {
+    // Pre-copy length check BEFORE transcoding into a Rust string:
+    // the UTF-16 code-unit length is obtained without copying, and
+    // since every UTF-8 encoding uses at least as many bytes as
+    // UTF-16 code units, `utf16_len > max_bytes` proves the UTF-8
+    // form exceeds the budget. When the pre-check passes, the copy
+    // is bounded by `3 * max_bytes` (worst-case UTF-8 expansion).
+    let utf16_len = crate::native::js_string_utf16_len(ctx, val)
+        .ok_or_else(|| Exception::throw_type(ctx, type_msg))?;
+    if utf16_len > max_bytes {
         return Err(throw_coded_error(
             ctx,
             None,
@@ -486,7 +589,63 @@ fn read_strict_str<'js>(
             "string argument exceeds maximum byte limit",
         ));
     }
-    Ok(s)
+    let js = JsString::from_value(val.clone()).map_err(|_| Exception::throw_type(ctx, type_msg))?;
+    let cstr = js
+        .to_cstring()
+        .map_err(|_| Exception::throw_type(ctx, type_msg))?;
+    if cstr.len() > max_bytes {
+        return Err(throw_coded_error(
+            ctx,
+            None,
+            "VAEL_WIN32_LIMIT_EXCEEDED",
+            "string argument exceeds maximum byte limit",
+        ));
+    }
+    // Unpaired UTF-16 surrogates fail UTF-8 validation; surface the same
+    // coded error as V8 instead of a generic TypeError (WIN32-13).
+    let validated = cstr.validate().map_err(|_| {
+        throw_coded_error(
+            ctx,
+            None,
+            "VAEL_WIN32_INVALID_ARGUMENT",
+            "string contains an unpaired UTF-16 surrogate",
+        )
+    })?;
+    Ok(validated.as_str().to_owned())
+}
+
+/// Reads a password string into a `Zeroizing<String>` without ever
+/// converting through an unwiped QuickJS UTF-8 `CString` (matching
+/// the Keychain/Credential Manager secret paths): transcodes
+/// UTF-16 -> `Zeroizing<String>` directly with a pre-copy length
+/// check against `MAX_STRING_ARG_BYTES`.
+#[cfg(feature = "vael-win32")]
+fn read_password_zeroizing<'js>(
+    ctx: &Ctx<'js>,
+    val: &Value<'js>,
+    type_msg: &str,
+) -> Result<Zeroizing<String>> {
+    if !val.is_string() {
+        return Err(Exception::throw_type(ctx, type_msg));
+    }
+    crate::native::js_string_to_zeroizing_utf8(ctx, val, MAX_STRING_ARG_BYTES).map_err(|err| {
+        match err {
+            crate::native::SecretStringError::TooLarge => throw_coded_error(
+                ctx,
+                None,
+                "VAEL_WIN32_LIMIT_EXCEEDED",
+                "string argument exceeds maximum byte limit",
+            ),
+            crate::native::SecretStringError::InvalidSurrogate => throw_coded_error(
+                ctx,
+                None,
+                "VAEL_WIN32_INVALID_ARGUMENT",
+                "string contains an unpaired UTF-16 surrogate",
+            ),
+            crate::native::SecretStringError::NotString
+            | crate::native::SecretStringError::Engine => Exception::throw_type(ctx, type_msg),
+        }
+    })
 }
 
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -553,12 +712,117 @@ fn read_string_array<'js>(
         ));
     }
     let mut out = Vec::with_capacity(len);
+    let mut total_arg_bytes: usize = 0;
     for idx in 0..len {
         let Some(elem) =
             own_array_element(ctx, arr, idx as u32, "array must not contain accessors")?
         else {
             return Err(Exception::throw_type(ctx, type_msg));
         };
+        // Charge the element's UTF-16 byte cost against the combined
+        // service-argument budget BEFORE copying it out of JS.
+        if elem.is_string() {
+            let utf16_len = crate::native::js_string_utf16_len(ctx, &elem)
+                .ok_or_else(|| Exception::throw_type(ctx, type_msg))?;
+            let cost = utf16_len
+                .checked_add(1)
+                .and_then(|units| units.checked_mul(2))
+                .ok_or_else(|| {
+                    throw_coded_error(
+                        ctx,
+                        None,
+                        "VAEL_WIN32_LIMIT_EXCEEDED",
+                        "service arguments exceed maximum total size",
+                    )
+                })?;
+            total_arg_bytes = total_arg_bytes.checked_add(cost).ok_or_else(|| {
+                throw_coded_error(
+                    ctx,
+                    None,
+                    "VAEL_WIN32_LIMIT_EXCEEDED",
+                    "service arguments exceed maximum total size",
+                )
+            })?;
+            if total_arg_bytes > MAX_SERVICE_ARGS_TOTAL_BYTES {
+                return Err(throw_coded_error(
+                    ctx,
+                    None,
+                    "VAEL_WIN32_LIMIT_EXCEEDED",
+                    "service arguments exceed maximum total size",
+                ));
+            }
+        }
+        out.push(read_strict_str(ctx, &elem, type_msg, MAX_STRING_ARG_BYTES)?);
+    }
+    Ok(out)
+}
+
+/// Reads a `REG_MULTI_SZ` array, charging each element's UTF-16 byte
+/// cost `(utf16_len + 1) * 2` (plus the final double-NUL terminator)
+/// against `MAX_REG_VALUE_BYTES` BEFORE copying that element into a
+/// Rust `String`, so an over-budget JS array is rejected with
+/// `VAEL_WIN32_LIMIT_EXCEEDED` without copying the whole array first.
+#[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+fn read_multi_sz_array<'js>(
+    ctx: &Ctx<'js>,
+    val: &Value<'js>,
+    type_msg: &str,
+) -> Result<Vec<String>> {
+    if val.is_proxy() {
+        return Err(Exception::throw_type(ctx, type_msg));
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(Exception::throw_type(ctx, type_msg));
+    };
+    let len = arr.len();
+    if len > MAX_MULTI_SZ_ENTRIES {
+        return Err(throw_coded_error(
+            ctx,
+            None,
+            "VAEL_WIN32_LIMIT_EXCEEDED",
+            "string array exceeds maximum entry limit",
+        ));
+    }
+    let mut total: usize = 2;
+    let mut out = Vec::with_capacity(len);
+    for idx in 0..len {
+        let Some(elem) =
+            own_array_element(ctx, arr, idx as u32, "array must not contain accessors")?
+        else {
+            return Err(Exception::throw_type(ctx, type_msg));
+        };
+        if !elem.is_string() {
+            return Err(Exception::throw_type(ctx, type_msg));
+        }
+        let utf16_len = crate::native::js_string_utf16_len(ctx, &elem)
+            .ok_or_else(|| Exception::throw_type(ctx, type_msg))?;
+        let cost = utf16_len
+            .checked_add(1)
+            .and_then(|units| units.checked_mul(2))
+            .ok_or_else(|| {
+                throw_coded_error(
+                    ctx,
+                    None,
+                    "VAEL_WIN32_LIMIT_EXCEEDED",
+                    "registry value exceeds 16 MiB limit",
+                )
+            })?;
+        total = total.checked_add(cost).ok_or_else(|| {
+            throw_coded_error(
+                ctx,
+                None,
+                "VAEL_WIN32_LIMIT_EXCEEDED",
+                "registry value exceeds 16 MiB limit",
+            )
+        })?;
+        if total > registry::MAX_REG_VALUE_BYTES {
+            return Err(throw_coded_error(
+                ctx,
+                None,
+                "VAEL_WIN32_LIMIT_EXCEEDED",
+                "registry value exceeds 16 MiB limit",
+            ));
+        }
         out.push(read_strict_str(ctx, &elem, type_msg, MAX_STRING_ARG_BYTES)?);
     }
     Ok(out)
@@ -612,9 +876,35 @@ where
         .ok_or(rquickjs::Error::Unknown)?;
     let mut reactor = state.reactor.borrow_mut();
     let completions = reactor.completions_handle();
-    let (op_id, promise) = reactor.create_promise(ctx, false, None)?;
+    // Cancellation flag for this queued operation: the reactor's
+    // per-op `CancelHandle::Flag` AND a completion-queue cancel hook
+    // both set it on runtime drop/cancel, so a still-queued mutation
+    // (service start/stop/create/delete/...) aborts BEFORE dispatch
+    // instead of executing after teardown was requested.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (op_id, promise) = reactor.create_promise(
+        ctx,
+        false,
+        Some(crate::reactor::CancelHandle::Flag(Arc::clone(&cancel))),
+    )?;
+    let cancel_hook = {
+        let hook_cancel = Arc::clone(&cancel);
+        completions.register_cancel_hook(Arc::new(move || {
+            hook_cancel.store(true, Ordering::Release);
+        }))
+    };
+    let job_cancel = Arc::clone(&cancel);
+    let job_completions = Arc::clone(&completions);
+    let err_completions = Arc::clone(&completions);
     let job = Box::new(move || {
-        let res = work();
+        let res = if job_cancel.load(Ordering::Acquire) {
+            Err(Win32Error::Timeout)
+        } else {
+            work()
+        };
+        if let Some(hook_id) = cancel_hook {
+            job_completions.unregister_cancel_hook(hook_id);
+        }
         completions.push_resolve(
             op_id,
             Box::new(move |ctx| match res {
@@ -626,6 +916,13 @@ where
         );
     });
     if let Err(err) = reactor.spawn_worker(job) {
+        // Submission rejected: the job closure (which would have
+        // unregistered the cancel hook when it ran) was dropped
+        // without running, so unregister the abort/cancel hook HERE
+        // — hooks must never leak past a rejected submission.
+        if let Some(hook_id) = cancel_hook {
+            err_completions.unregister_cancel_hook(hook_id);
+        }
         let _ = reactor.cancel_op(op_id);
         let msg = match err {
             crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
@@ -681,6 +978,7 @@ fn pe_version_to_js<'js>(ctx: &Ctx<'js>, info: &PeVersionInfo) -> Result<Value<'
                 .configurable(),
         )?;
     }
+    shield_then_obj(ctx, tables.as_object())?;
     freeze_native(ctx, tables.as_object())?;
     define_prop(&obj, "stringTables", tables.into_value())?;
     freeze_obj(ctx, obj)
@@ -700,35 +998,91 @@ fn signature_to_js<'js>(ctx: &Ctx<'js>, sig: &SignatureInfo) -> Result<Value<'js
 fn parse_verify_opts<'js>(ctx: &Ctx<'js>, val: Option<&Value<'js>>) -> Result<(bool, bool)> {
     let mut revocation_check = true;
     let mut disable_weak_hashes = true;
-    parse_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-        if v.is_undefined() {
-            return Ok(());
-        }
-        match k {
-            "revocationCheck" => {
-                revocation_check =
-                    read_strict_bool(ctx, v, "options.revocationCheck must be a boolean")?;
+    parse_options_with_keys(
+        ctx,
+        val,
+        "options must be a plain object",
+        &["revocationCheck", "disableWeakHashes"],
+        |ctx, k, v| {
+            if v.is_undefined() {
+                return Ok(());
             }
-            "disableWeakHashes" => {
-                disable_weak_hashes =
-                    read_strict_bool(ctx, v, "options.disableWeakHashes must be a boolean")?;
+            match k {
+                "revocationCheck" => {
+                    revocation_check =
+                        read_strict_bool(ctx, v, "options.revocationCheck must be a boolean")?;
+                }
+                "disableWeakHashes" => {
+                    disable_weak_hashes =
+                        read_strict_bool(ctx, v, "options.disableWeakHashes must be a boolean")?;
+                }
+                _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
             }
-            _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     Ok((revocation_check, disable_weak_hashes))
 }
 
-#[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+#[cfg(all(
+    any(feature = "vael-win32", feature = "vael-win32-pe"),
+    not(target_arch = "wasm32")
+))]
 fn pe_host_allowed(ctx: &Ctx<'_>) -> bool {
     ctx.userdata::<super::vael::VaelState>()
         .is_some_and(|s| !s.in_virtual_fs)
 }
 
-#[cfg(not(all(feature = "vael-win32", not(target_arch = "wasm32"))))]
+#[cfg(not(all(
+    any(feature = "vael-win32", feature = "vael-win32-pe"),
+    not(target_arch = "wasm32")
+)))]
 fn pe_host_allowed(_ctx: &Ctx<'_>) -> bool {
     false
+}
+
+/// PE file-read runner for `readVersionInfo`: pure portable reads
+/// (no native Windows bindings), available in `vael-win32-pe`-only
+/// builds as well as full `vael-win32` builds.
+#[cfg(all(
+    any(feature = "vael-win32", feature = "vael-win32-pe"),
+    not(target_arch = "wasm32")
+))]
+fn run_async_pe<'js>(
+    ctx: &Ctx<'js>,
+    work: impl FnOnce() -> std::result::Result<PeVersionInfo, vaeljs_std::win32::Win32Error>
+    + Send
+    + 'static,
+) -> Result<Value<'js>> {
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut reactor = state.reactor.borrow_mut();
+    let completions = reactor.completions_handle();
+    let (op_id, promise) = reactor.create_promise(ctx, false, None)?;
+    let job = Box::new(move || {
+        let res = work();
+        completions.push_resolve(
+            op_id,
+            Box::new(move |ctx| match res {
+                Ok(info) => Ok(crate::reactor::JsOutcome::Resolve(pe_version_to_js(
+                    ctx, &info,
+                )?)),
+                Err(err) => Ok(crate::reactor::JsOutcome::Reject(
+                    crate::native::make_coded_error(ctx, None, err.code_str(), &err.to_string())?,
+                )),
+            }),
+        );
+    });
+    if let Err(err) = reactor.spawn_worker(job) {
+        let _ = reactor.cancel_op(op_id);
+        let msg = match err {
+            crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
+            crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+        };
+        return Err(throw_coded_error(ctx, None, "VAEL_WIN32_SYSTEM", msg));
+    }
+    Ok(promise.into_value())
 }
 
 pub(super) fn pe_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
@@ -754,6 +1108,27 @@ pub(super) fn pe_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         },
     )?;
     define_method(&obj, "isAvailable", is_available, 0)?;
+
+    let can_verify_signature = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<bool> {
+            if !args.0.is_empty() {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    "canVerifySignature takes no arguments",
+                ));
+            }
+            #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+            {
+                Ok(pe_host_allowed(&ctx) && pe::can_verify_signature())
+            }
+            #[cfg(not(all(feature = "vael-win32", not(target_arch = "wasm32"))))]
+            {
+                Ok(false)
+            }
+        },
+    )?;
+    define_method(&obj, "canVerifySignature", can_verify_signature, 0)?;
 
     let parse_version_info = Function::new(
         ctx.clone(),
@@ -789,15 +1164,19 @@ pub(super) fn pe_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 if !pe_host_allowed(ctx) {
                     return Err(throw_unsupported(ctx));
                 }
-                #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+                #[cfg(all(
+                    any(feature = "vael-win32", feature = "vael-win32-pe"),
+                    not(target_arch = "wasm32")
+                ))]
                 {
-                    run_async(
-                        ctx,
-                        move || pe::read_version_info(PathBuf::from(path).as_path()),
-                        |ctx, info| pe_version_to_js(ctx, &info),
-                    )
+                    run_async_pe(ctx, move || {
+                        pe::read_version_info(PathBuf::from(path).as_path())
+                    })
                 }
-                #[cfg(not(all(feature = "vael-win32", not(target_arch = "wasm32"))))]
+                #[cfg(not(all(
+                    any(feature = "vael-win32", feature = "vael-win32-pe"),
+                    not(target_arch = "wasm32")
+                )))]
                 {
                     let _ = path;
                     Err(throw_unsupported(ctx))
@@ -820,13 +1199,19 @@ pub(super) fn pe_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             if !pe_host_allowed(&ctx) {
                 return Err(throw_unsupported(&ctx));
             }
-            #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                any(feature = "vael-win32", feature = "vael-win32-pe"),
+                not(target_arch = "wasm32")
+            ))]
             {
                 let info = pe::read_version_info(PathBuf::from(path).as_path())
-                    .map_err(|e| throw_win32_err(&ctx, &e))?;
+                    .map_err(|e| throw_coded_error(&ctx, None, e.code_str(), &e.to_string()))?;
                 pe_version_to_js(&ctx, &info)
             }
-            #[cfg(not(all(feature = "vael-win32", not(target_arch = "wasm32"))))]
+            #[cfg(not(all(
+                any(feature = "vael-win32", feature = "vael-win32-pe"),
+                not(target_arch = "wasm32")
+            )))]
             {
                 let _ = path;
                 Err(throw_unsupported(&ctx))
@@ -919,143 +1304,187 @@ mod host_modules {
 
     fn parse_cred_query<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<CredQuery> {
         let mut q = CredQuery::default();
-        parse_required_options(ctx, val, "target must be a plain object", |ctx, k, v| {
-            if v.is_undefined() {
-                return Ok(());
-            }
-            match k {
-                "targetName" => {
-                    q.target_name = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "targetName must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+        parse_required_options_with_keys(
+            ctx,
+            val,
+            "target must be a plain object",
+            &["targetName", "service", "account"],
+            |ctx, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
                 }
-                "service" => {
-                    q.service = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "service must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+                match k {
+                    "targetName" => {
+                        q.target_name = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "targetName must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "service" => {
+                        q.service = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "service must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "account" => {
+                        q.account = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "account must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in target")),
                 }
-                "account" => {
-                    q.account = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "account must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                _ => return Err(Exception::throw_type(ctx, "unknown property in target")),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(q)
     }
 
     fn parse_save_secret_opts<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<SaveSecretOptions> {
         let mut opts = SaveSecretOptions::default();
-        parse_required_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-            if v.is_undefined() {
-                return Ok(());
-            }
-            match k {
-                "targetName" => {
-                    opts.target_name = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "targetName must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+        parse_required_options_with_keys(
+            ctx,
+            val,
+            "options must be a plain object",
+            &[
+                "targetName",
+                "service",
+                "account",
+                "userName",
+                "comment",
+                "persistence",
+            ],
+            |ctx, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
                 }
-                "service" => {
-                    opts.service = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "service must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+                match k {
+                    "targetName" => {
+                        opts.target_name = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "targetName must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "service" => {
+                        opts.service = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "service must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "account" => {
+                        opts.account = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "account must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "userName" => {
+                        opts.user_name = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "userName must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "comment" => {
+                        opts.comment = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "comment must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "persistence" => {
+                        let s = read_strict_str(ctx, v, "persistence must be a string", 64)?;
+                        opts.persistence = match s.as_str() {
+                            "session" => Persistence::Session,
+                            "local-machine" => Persistence::LocalMachine,
+                            "enterprise" => Persistence::Enterprise,
+                            other => {
+                                let unknown = other
+                                    .strip_prefix("unknown(")
+                                    .and_then(|rest| rest.strip_suffix(")"))
+                                    .and_then(|digits| digits.parse::<u32>().ok())
+                                    .map(Persistence::Unknown);
+                                match unknown {
+                                    Some(p) => p,
+                                    None => {
+                                        return Err(throw_coded_error(
+                                            ctx,
+                                            None,
+                                            "VAEL_WIN32_INVALID_ARGUMENT",
+                                            "persistence must be 'session', 'local-machine', 'enterprise', or 'unknown(<u32>)'",
+                                        ));
+                                    }
+                                }
+                            }
+                        };
+                    }
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
                 }
-                "account" => {
-                    opts.account = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "account must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "userName" => {
-                    opts.user_name = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "userName must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "comment" => {
-                    opts.comment = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "comment must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "persistence" => {
-                    let s = read_strict_str(ctx, v, "persistence must be a string", 64)?;
-                    opts.persistence = match s.as_str() {
-                        "session" => Persistence::Session,
-                        "local-machine" => Persistence::LocalMachine,
-                        "enterprise" => Persistence::Enterprise,
-                        _ => {
-                            return Err(throw_coded_error(
-                                ctx,
-                                None,
-                                "VAEL_WIN32_INVALID_ARGUMENT",
-                                "persistence must be 'session', 'local-machine', or 'enterprise'",
-                            ));
-                        }
-                    };
-                }
-                _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(opts)
     }
 
     fn read_secret_bytes<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<Zeroizing<Vec<u8>>> {
-        let bytes = if val.is_string() {
-            read_strict_str(
-                ctx,
-                val,
-                "secret must be a string or Uint8Array",
-                MAX_CREDENTIAL_BLOB_BYTES + 1,
-            )?
-            .into_bytes()
-        } else {
-            with_uint8_array_bytes_non_shared(
-                ctx,
-                val,
-                "secret must be a string or Uint8Array",
-                |b| {
-                    if b.len() > MAX_CREDENTIAL_BLOB_BYTES {
-                        return Err(Exception::throw_range(
+        // Exact MAX_CREDENTIAL_BLOB_BYTES checked BEFORE any copy;
+        // every copied slice is wrapped in Zeroizing immediately.
+        if val.is_string() {
+            // Secret extraction never goes through `js.to_cstring()`
+            // (an unwiped QuickJS UTF-8 buffer on non-ASCII
+            // strings): transcode UTF-16 -> Zeroizing<String>
+            // directly (UTF-16 length pre-checked against the cap
+            // before copying, incremental per-char length checks,
+            // wiped on drop on every path including errors).
+            let text =
+                crate::native::js_string_to_zeroizing_utf8(ctx, val, MAX_CREDENTIAL_BLOB_BYTES)
+                    .map_err(|err| match err {
+                        crate::native::SecretStringError::TooLarge => throw_coded_error(
                             ctx,
+                            None,
+                            "VAEL_WIN32_LIMIT_EXCEEDED",
                             "secret exceeds 2560 byte Credential Manager limit",
-                        ));
-                    }
-                    Ok(b.to_vec())
-                },
-            )?
-        };
-        if bytes.len() > MAX_CREDENTIAL_BLOB_BYTES {
-            return Err(Exception::throw_range(
-                ctx,
-                "secret exceeds 2560 byte Credential Manager limit",
-            ));
+                        ),
+                        crate::native::SecretStringError::InvalidSurrogate => throw_coded_error(
+                            ctx,
+                            None,
+                            "VAEL_WIN32_INVALID_ARGUMENT",
+                            "string contains an unpaired UTF-16 surrogate",
+                        ),
+                        crate::native::SecretStringError::NotString
+                        | crate::native::SecretStringError::Engine => {
+                            Exception::throw_type(ctx, "secret must be a string or Uint8Array")
+                        }
+                    })?;
+            return Ok(Zeroizing::new(text.as_bytes().to_vec()));
         }
+        let bytes = with_uint8_array_bytes_non_shared(
+            ctx,
+            val,
+            "secret must be a string or Uint8Array",
+            |b| {
+                if b.len() > MAX_CREDENTIAL_BLOB_BYTES {
+                    return Err(Exception::throw_range(
+                        ctx,
+                        "secret exceeds 2560 byte Credential Manager limit",
+                    ));
+                }
+                Ok(b.to_vec())
+            },
+        )?;
         Ok(Zeroizing::new(bytes))
     }
 
@@ -1083,7 +1512,9 @@ mod host_modules {
         set_opt_str(ctx, &obj, "comment", s.comment.as_deref())?;
         define_prop(&obj, "persistence", s.persistence.as_str())?;
         let arr = TypedArray::<u8>::new_copy(ctx.clone(), s.secret.as_slice())?;
-        define_prop(&obj, "secret", arr.into_value())?;
+        let secret_val = arr.into_value();
+        shield_then_value(ctx, &secret_val)?;
+        define_prop(&obj, "secret", secret_val)?;
         set_opt_u64(ctx, &obj, "lastWrittenUnixMs", s.last_written_unix_ms)?;
         freeze_obj(ctx, obj)
     }
@@ -1307,6 +1738,7 @@ mod host_modules {
                                             .configurable(),
                                     )?;
                                 }
+                                shield_then_obj(ctx, arr.as_object())?;
                                 freeze_native(ctx, arr.as_object())?;
                                 Ok(arr.into_value())
                             },
@@ -1346,6 +1778,7 @@ mod host_modules {
                                 .configurable(),
                         )?;
                     }
+                    shield_then_obj(&ctx, arr.as_object())?;
                     freeze_native(&ctx, arr.as_object())?;
                     Ok(arr.into_value())
                 },
@@ -1433,16 +1866,22 @@ mod host_modules {
 
     fn parse_reg_view<'js>(ctx: &Ctx<'js>, val: Option<&Value<'js>>) -> Result<Wow64View> {
         let mut view = Wow64View::Default;
-        parse_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-            if v.is_undefined() {
-                return Ok(());
-            }
-            match k {
-                "view" => view = parse_wow64(ctx, v)?,
-                _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
-            }
-            Ok(())
-        })?;
+        parse_options_with_keys(
+            ctx,
+            val,
+            "options must be a plain object",
+            &["view"],
+            |ctx, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
+                }
+                match k {
+                    "view" => view = parse_wow64(ctx, v)?,
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
+                }
+                Ok(())
+            },
+        )?;
         Ok(view)
     }
 
@@ -1450,51 +1889,75 @@ mod host_modules {
         ctx: &Ctx<'js>,
         val: Option<&Value<'js>>,
     ) -> Result<(Rights, Wow64View)> {
-        let mut rights = Rights::Read;
+        parse_open_key_opts_with_default(ctx, val, Rights::Read)
+    }
+
+    fn parse_create_key_opts<'js>(
+        ctx: &Ctx<'js>,
+        val: Option<&Value<'js>>,
+    ) -> Result<(Rights, Wow64View)> {
+        // `createKey` defaults to write rights: a read-only handle
+        // cannot `setValue` or create subkeys (WIN32-17).
+        parse_open_key_opts_with_default(ctx, val, Rights::Write)
+    }
+
+    fn parse_open_key_opts_with_default<'js>(
+        ctx: &Ctx<'js>,
+        val: Option<&Value<'js>>,
+        default_rights: Rights,
+    ) -> Result<(Rights, Wow64View)> {
+        let mut rights = default_rights;
         let mut view = Wow64View::Default;
-        parse_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-            if v.is_undefined() {
-                return Ok(());
-            }
-            match k {
-                "view" => view = parse_wow64(ctx, v)?,
-                "rights" => {
-                    if v.is_string() {
-                        let s = read_strict_str(ctx, v, "rights must be a string or integer", 32)?;
-                        rights = match s.as_str() {
-                            "read" => Rights::Read,
-                            "write" => Rights::Write,
-                            "all-access" => Rights::AllAccess,
-                            _ => {
-                                return Err(throw_coded_error(
-                                    ctx,
-                                    None,
-                                    "VAEL_WIN32_INVALID_ARGUMENT",
-                                    "invalid rights",
-                                ));
-                            }
-                        };
-                    } else if v.is_number() {
-                        let n = read_int_range(
-                            ctx,
-                            v,
-                            0,
-                            i64::from(u32::MAX),
-                            "rights must be a string or integer",
-                            "rights mask must be u32",
-                        )?;
-                        rights = Rights::Raw(n as u32);
-                    } else {
-                        return Err(Exception::throw_type(
-                            ctx,
-                            "rights must be a string or integer",
-                        ));
-                    }
+        parse_options_with_keys(
+            ctx,
+            val,
+            "options must be a plain object",
+            &["view", "rights"],
+            |ctx, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
                 }
-                _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
-            }
-            Ok(())
-        })?;
+                match k {
+                    "view" => view = parse_wow64(ctx, v)?,
+                    "rights" => {
+                        if v.is_string() {
+                            let s =
+                                read_strict_str(ctx, v, "rights must be a string or integer", 32)?;
+                            rights = match s.as_str() {
+                                "read" => Rights::Read,
+                                "write" => Rights::Write,
+                                "all-access" => Rights::AllAccess,
+                                _ => {
+                                    return Err(throw_coded_error(
+                                        ctx,
+                                        None,
+                                        "VAEL_WIN32_INVALID_ARGUMENT",
+                                        "invalid rights",
+                                    ));
+                                }
+                            };
+                        } else if v.is_number() {
+                            let n = read_int_range(
+                                ctx,
+                                v,
+                                0,
+                                i64::from(u32::MAX),
+                                "rights must be a string or integer",
+                                "rights mask must be u32",
+                            )?;
+                            rights = Rights::Raw(n as u32);
+                        } else {
+                            return Err(Exception::throw_type(
+                                ctx,
+                                "rights must be a string or integer",
+                            ));
+                        }
+                    }
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
+                }
+                Ok(())
+            },
+        )?;
         Ok((rights, view))
     }
 
@@ -1533,14 +1996,33 @@ mod host_modules {
     fn parse_reg_value<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<RegValue> {
         let mut kind: Option<String> = None;
         let mut payload: Option<Value<'js>> = None;
-        parse_required_options(ctx, val, "value must be a plain object", |ctx, k, v| {
-            match k {
-                "type" => kind = Some(read_strict_str(ctx, v, "value.type must be a string", 32)?),
-                "value" => payload = Some(v.clone()),
-                _ => return Err(Exception::throw_type(ctx, "unknown property in RegValue")),
-            }
-            Ok(())
-        })?;
+        let mut raw_type: Option<u32> = None;
+        parse_required_options_with_keys(
+            ctx,
+            val,
+            "value must be a plain object",
+            &["type", "value", "rawType"],
+            |ctx, k, v| {
+                match k {
+                    "type" => {
+                        kind = Some(read_strict_str(ctx, v, "value.type must be a string", 32)?)
+                    }
+                    "value" => payload = Some(v.clone()),
+                    "rawType" => {
+                        raw_type = Some(read_int_range(
+                            ctx,
+                            v,
+                            0,
+                            i64::from(u32::MAX),
+                            "RegValue.rawType must be a number",
+                            "rawType must be u32",
+                        )? as u32);
+                    }
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in RegValue")),
+                }
+                Ok(())
+            },
+        )?;
         let kind = kind.ok_or_else(|| Exception::throw_type(ctx, "RegValue.type is required"))?;
         let payload =
             payload.ok_or_else(|| Exception::throw_type(ctx, "RegValue.value is required"))?;
@@ -1557,12 +2039,14 @@ mod host_modules {
                 "RegValue.value must be a string",
                 MAX_STRING_ARG_BYTES,
             )?)),
-            "multi-sz" => Ok(RegValue::MultiSz(read_string_array(
-                ctx,
-                &payload,
-                "RegValue.value must be an array of strings",
-                MAX_MULTI_SZ_ENTRIES,
-            )?)),
+            "multi-sz" => {
+                let items = read_multi_sz_array(
+                    ctx,
+                    &payload,
+                    "RegValue.value must be an array of strings",
+                )?;
+                Ok(RegValue::MultiSz(items))
+            }
             "binary" => with_uint8_array_bytes_non_shared(
                 ctx,
                 &payload,
@@ -1588,6 +2072,30 @@ mod host_modules {
                 "dword value must be u32",
             )? as u32)),
             "qword" => Ok(RegValue::Qword(read_u64_bigint(ctx, &payload)?)),
+            "raw" => {
+                let raw_type = raw_type.ok_or_else(|| {
+                    Exception::throw_type(ctx, "RegValue.rawType is required for type 'raw'")
+                })?;
+                with_uint8_array_bytes_non_shared(
+                    ctx,
+                    &payload,
+                    "RegValue.value must be a Uint8Array",
+                    |b| {
+                        if b.len() > registry::MAX_REG_VALUE_BYTES {
+                            return Err(throw_coded_error(
+                                ctx,
+                                None,
+                                "VAEL_WIN32_LIMIT_EXCEEDED",
+                                "raw value exceeds 16 MiB limit",
+                            ));
+                        }
+                        Ok(RegValue::Raw {
+                            raw_type,
+                            bytes: b.to_vec(),
+                        })
+                    },
+                )
+            }
             _ => Err(throw_coded_error(
                 ctx,
                 None,
@@ -1615,7 +2123,9 @@ mod host_modules {
             RegValue::Binary(bytes) => {
                 define_prop(&obj, "type", "binary")?;
                 let arr = TypedArray::<u8>::new_copy(ctx.clone(), bytes)?;
-                define_prop(&obj, "value", arr.into_value())?;
+                let bytes_val = arr.into_value();
+                shield_then_value(ctx, &bytes_val)?;
+                define_prop(&obj, "value", bytes_val)?;
             }
             RegValue::Dword(n) => {
                 define_prop(&obj, "type", "dword")?;
@@ -1624,6 +2134,14 @@ mod host_modules {
             RegValue::Qword(n) => {
                 define_prop(&obj, "type", "qword")?;
                 define_prop(&obj, "value", u64_to_bigint(ctx, *n)?)?;
+            }
+            RegValue::Raw { raw_type, bytes } => {
+                define_prop(&obj, "type", "raw")?;
+                define_prop(&obj, "rawType", f64::from(*raw_type))?;
+                let arr = TypedArray::<u8>::new_copy(ctx.clone(), bytes)?;
+                let bytes_val = arr.into_value();
+                shield_then_value(ctx, &bytes_val)?;
+                define_prop(&obj, "value", bytes_val)?;
             }
         }
         freeze_obj(ctx, obj)
@@ -1646,6 +2164,7 @@ mod host_modules {
                     .configurable(),
             )?;
         }
+        shield_then_obj(ctx, arr.as_object())?;
         freeze_native(ctx, arr.as_object())?;
         Ok(arr.into_value())
     }
@@ -1725,6 +2244,16 @@ mod host_modules {
     }
 
     fn register_reg_key<'js>(ctx: &Ctx<'js>, key: RegistryKey) -> Result<Value<'js>> {
+        Ok(register_reg_key_tracked(ctx, key)?.0)
+    }
+
+    /// Like `register_reg_key` but also returns the slot id and slot
+    /// so callers building a wrapper object around the key can free
+    /// the native handle if their own construction then fails.
+    fn register_reg_key_tracked<'js>(
+        ctx: &Ctx<'js>,
+        key: RegistryKey,
+    ) -> Result<(Value<'js>, u64, RegKeySlot)> {
         let (inserted, dispose_sym, guard_sym) = {
             let state = ctx
                 .userdata::<crate::vael::VaelState>()
@@ -1747,409 +2276,471 @@ mod host_modules {
             id,
             slot,
             keys: weak_keys,
+            deferred: weak_deferred,
         } = inserted;
-        let obj = new_null_obj(ctx)?;
+        // Guard the native handle slot until wrapper construction
+        // succeeds: any failure below frees the native key and
+        // removes the slot instead of leaking it.
+        let build = |ctx: &Ctx<'js>| -> Result<Value<'js>> {
+            let obj = new_null_obj(ctx)?;
 
-        let closed_slot = Arc::clone(&slot);
-        obj.prop(
-            "closed",
-            rquickjs::object::Accessor::from(move |_ctx: Ctx<'_>| -> bool {
-                closed_slot.lock().map_or(true, |g| g.is_none())
-            })
-            .enumerable()
-            .configurable(),
-        )?;
+            let closed_slot = Arc::clone(&slot);
+            obj.prop(
+                "closed",
+                rquickjs::object::Accessor::from(move |_ctx: Ctx<'_>| -> bool {
+                    closed_slot.lock().map_or(true, |g| g.is_none())
+                })
+                .enumerable()
+                .configurable(),
+            )?;
 
-        let close_slot = Arc::clone(&slot);
-        let close_fn = Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, this: This<Value<'js>>, a: Rest<Value<'js>>| -> Result<()> {
-                if !a.0.is_empty() {
-                    return Err(Exception::throw_type(&ctx, "close takes no arguments"));
-                }
-                require_reg_key_receiver(&ctx, &this.0, id)?;
-                if let Ok(mut guard) = close_slot.lock() {
-                    let _ = guard.take();
-                }
-                if let Some(st) = ctx.userdata::<crate::vael::VaelState>() {
-                    st.win32_reg_keys.borrow().remove(id);
-                }
-                Ok(())
-            },
-        )?;
-        define_method(&obj, "close", close_fn.clone(), 0)?;
-        if let Some(dispose_sym) = dispose_sym {
-            let atom = rquickjs::Atom::from_value(ctx.clone(), &dispose_sym)?;
-            obj.prop(atom, Property::from(close_fn))?;
-        }
-        if let Some(guard_sym) = guard_sym {
-            let guard = Class::instance(
+            let close_slot = Arc::clone(&slot);
+            let close_fn = Function::new(
                 ctx.clone(),
-                RegKeyGuard {
-                    id,
-                    slot: Arc::clone(&slot),
-                    keys: weak_keys,
+                move |ctx: Ctx<'js>, this: This<Value<'js>>, a: Rest<Value<'js>>| -> Result<()> {
+                    if !a.0.is_empty() {
+                        return Err(Exception::throw_type(&ctx, "close takes no arguments"));
+                    }
+                    require_reg_key_receiver(&ctx, &this.0, id)?;
+                    if let Ok(mut guard) = close_slot.lock() {
+                        let _ = guard.take();
+                    }
+                    if let Some(st) = ctx.userdata::<crate::vael::VaelState>() {
+                        st.win32_reg_keys.borrow().remove(id);
+                    }
+                    Ok(())
                 },
             )?;
-            let atom = rquickjs::Atom::from_value(ctx.clone(), &guard_sym)?;
-            obj.prop(atom, Property::from(guard))?;
-        }
+            define_method(&obj, "close", close_fn.clone(), 0)?;
+            if let Some(dispose_sym) = dispose_sym {
+                let atom = rquickjs::Atom::from_value(ctx.clone(), &dispose_sym)?;
+                obj.prop(atom, Property::from(close_fn))?;
+            }
+            if let Some(guard_sym) = guard_sym {
+                let guard = Class::instance(
+                    ctx.clone(),
+                    RegKeyGuard {
+                        id,
+                        slot: Arc::clone(&slot),
+                        keys: weak_keys,
+                        deferred: weak_deferred,
+                    },
+                )?;
+                let atom = rquickjs::Atom::from_value(ctx.clone(), &guard_sym)?;
+                obj.prop(atom, Property::from(guard))?;
+            }
 
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "getValue",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      this: This<Value<'js>>,
-                      a: Rest<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    let slot = Arc::clone(&s);
-                    catch_to_rejected_promise(&ctx, |ctx| {
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "getValue",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<Value<'js>> {
+                        let slot = Arc::clone(&s);
+                        catch_to_rejected_promise(&ctx, |ctx| {
+                            if a.0.len() > 1 {
+                                return Err(Exception::throw_type(
+                                    ctx,
+                                    "getValue takes at most 1 argument",
+                                ));
+                            }
+                            require_reg_key_receiver(ctx, &this.0, id)?;
+                            let name = read_opt_str(
+                                ctx,
+                                a.0.first(),
+                                "name must be a string",
+                                MAX_STRING_ARG_BYTES,
+                            )?;
+                            run_async(
+                                ctx,
+                                move || with_reg_slot(&slot, |k| k.get_value(name.as_deref())),
+                                |ctx, o| match o {
+                                    Some(v) => reg_value_to_js(ctx, &v),
+                                    None => Ok(Value::new_null(ctx.clone())),
+                                },
+                            )
+                        })
+                    },
+                )?,
+                1,
+            )?;
+
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "getValueSync",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<Value<'js>> {
                         if a.0.len() > 1 {
                             return Err(Exception::throw_type(
-                                ctx,
-                                "getValue takes at most 1 argument",
+                                &ctx,
+                                "getValueSync takes at most 1 argument",
                             ));
                         }
-                        require_reg_key_receiver(ctx, &this.0, id)?;
+                        require_reg_key_receiver(&ctx, &this.0, id)?;
                         let name = read_opt_str(
-                            ctx,
+                            &ctx,
                             a.0.first(),
                             "name must be a string",
                             MAX_STRING_ARG_BYTES,
                         )?;
-                        run_async(
-                            ctx,
-                            move || with_reg_slot(&slot, |k| k.get_value(name.as_deref())),
-                            |ctx, o| match o {
-                                Some(v) => reg_value_to_js(ctx, &v),
-                                None => Ok(Value::new_null(ctx.clone())),
-                            },
-                        )
-                    })
-                },
-            )?,
-            1,
-        )?;
-
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "getValueSync",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      this: This<Value<'js>>,
-                      a: Rest<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    if a.0.len() > 1 {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            "getValueSync takes at most 1 argument",
-                        ));
-                    }
-                    require_reg_key_receiver(&ctx, &this.0, id)?;
-                    let name = read_opt_str(
-                        &ctx,
-                        a.0.first(),
-                        "name must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?;
-                    match with_reg_slot(&s, |k| k.get_value(name.as_deref()))
-                        .map_err(|e| throw_win32_err(&ctx, &e))?
-                    {
-                        Some(v) => reg_value_to_js(&ctx, &v),
-                        None => Ok(Value::new_null(ctx.clone())),
-                    }
-                },
-            )?,
-            1,
-        )?;
-
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "setValue",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      this: This<Value<'js>>,
-                      a: Rest<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    let slot = Arc::clone(&s);
-                    catch_to_rejected_promise(&ctx, |ctx| {
-                        if a.0.len() != 2 {
-                            return Err(Exception::throw_type(ctx, "setValue takes 2 arguments"));
+                        match with_reg_slot(&s, |k| k.get_value(name.as_deref()))
+                            .map_err(|e| throw_win32_err(&ctx, &e))?
+                        {
+                            Some(v) => reg_value_to_js(&ctx, &v),
+                            None => Ok(Value::new_null(ctx.clone())),
                         }
-                        require_reg_key_receiver(ctx, &this.0, id)?;
+                    },
+                )?,
+                1,
+            )?;
+
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "setValue",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<Value<'js>> {
+                        let slot = Arc::clone(&s);
+                        catch_to_rejected_promise(&ctx, |ctx| {
+                            if a.0.len() != 2 {
+                                return Err(Exception::throw_type(
+                                    ctx,
+                                    "setValue takes 2 arguments",
+                                ));
+                            }
+                            require_reg_key_receiver(ctx, &this.0, id)?;
+                            let name = read_opt_str(
+                                ctx,
+                                Some(&a.0[0]),
+                                "name must be a string",
+                                MAX_STRING_ARG_BYTES,
+                            )?;
+                            let val = parse_reg_value(ctx, &a.0[1])?;
+                            run_async(
+                                ctx,
+                                move || {
+                                    with_reg_slot(&slot, |k| k.set_value(name.as_deref(), &val))
+                                },
+                                |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
+                            )
+                        })
+                    },
+                )?,
+                2,
+            )?;
+
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "setValueSync",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<()> {
+                        if a.0.len() != 2 {
+                            return Err(Exception::throw_type(
+                                &ctx,
+                                "setValueSync takes 2 arguments",
+                            ));
+                        }
+                        require_reg_key_receiver(&ctx, &this.0, id)?;
                         let name = read_opt_str(
-                            ctx,
+                            &ctx,
                             Some(&a.0[0]),
                             "name must be a string",
                             MAX_STRING_ARG_BYTES,
                         )?;
-                        let val = parse_reg_value(ctx, &a.0[1])?;
-                        run_async(
-                            ctx,
-                            move || with_reg_slot(&slot, |k| k.set_value(name.as_deref(), &val)),
-                            |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
-                        )
-                    })
-                },
-            )?,
-            2,
-        )?;
+                        let val = parse_reg_value(&ctx, &a.0[1])?;
+                        with_reg_slot(&s, |k| k.set_value(name.as_deref(), &val))
+                            .map_err(|e| throw_win32_err(&ctx, &e))
+                    },
+                )?,
+                2,
+            )?;
 
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "setValueSync",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, this: This<Value<'js>>, a: Rest<Value<'js>>| -> Result<()> {
-                    if a.0.len() != 2 {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            "setValueSync takes 2 arguments",
-                        ));
-                    }
-                    require_reg_key_receiver(&ctx, &this.0, id)?;
-                    let name = read_opt_str(
-                        &ctx,
-                        Some(&a.0[0]),
-                        "name must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?;
-                    let val = parse_reg_value(&ctx, &a.0[1])?;
-                    with_reg_slot(&s, |k| k.set_value(name.as_deref(), &val))
-                        .map_err(|e| throw_win32_err(&ctx, &e))
-                },
-            )?,
-            2,
-        )?;
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "deleteValue",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<Value<'js>> {
+                        let slot = Arc::clone(&s);
+                        catch_to_rejected_promise(&ctx, |ctx| {
+                            if a.0.len() > 1 {
+                                return Err(Exception::throw_type(
+                                    ctx,
+                                    "deleteValue takes at most 1 argument",
+                                ));
+                            }
+                            require_reg_key_receiver(ctx, &this.0, id)?;
+                            let name = read_opt_str(
+                                ctx,
+                                a.0.first(),
+                                "name must be a string",
+                                MAX_STRING_ARG_BYTES,
+                            )?;
+                            run_async(
+                                ctx,
+                                move || with_reg_slot(&slot, |k| k.delete_value(name.as_deref())),
+                                |ctx, b| Ok(Value::new_bool(ctx.clone(), b)),
+                            )
+                        })
+                    },
+                )?,
+                1,
+            )?;
 
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "deleteValue",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      this: This<Value<'js>>,
-                      a: Rest<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    let slot = Arc::clone(&s);
-                    catch_to_rejected_promise(&ctx, |ctx| {
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "deleteValueSync",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<bool> {
                         if a.0.len() > 1 {
                             return Err(Exception::throw_type(
-                                ctx,
-                                "deleteValue takes at most 1 argument",
+                                &ctx,
+                                "deleteValueSync takes at most 1 argument",
                             ));
                         }
-                        require_reg_key_receiver(ctx, &this.0, id)?;
+                        require_reg_key_receiver(&ctx, &this.0, id)?;
                         let name = read_opt_str(
-                            ctx,
+                            &ctx,
                             a.0.first(),
                             "name must be a string",
                             MAX_STRING_ARG_BYTES,
                         )?;
-                        run_async(
-                            ctx,
-                            move || with_reg_slot(&slot, |k| k.delete_value(name.as_deref())),
-                            |ctx, b| Ok(Value::new_bool(ctx.clone(), b)),
-                        )
-                    })
-                },
-            )?,
-            1,
-        )?;
+                        with_reg_slot(&s, |k| k.delete_value(name.as_deref()))
+                            .map_err(|e| throw_win32_err(&ctx, &e))
+                    },
+                )?,
+                1,
+            )?;
 
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "deleteValueSync",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, this: This<Value<'js>>, a: Rest<Value<'js>>| -> Result<bool> {
-                    if a.0.len() > 1 {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            "deleteValueSync takes at most 1 argument",
-                        ));
-                    }
-                    require_reg_key_receiver(&ctx, &this.0, id)?;
-                    let name = read_opt_str(
-                        &ctx,
-                        a.0.first(),
-                        "name must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?;
-                    with_reg_slot(&s, |k| k.delete_value(name.as_deref()))
-                        .map_err(|e| throw_win32_err(&ctx, &e))
-                },
-            )?,
-            1,
-        )?;
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "listKeys",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<Value<'js>> {
+                        let slot = Arc::clone(&s);
+                        catch_to_rejected_promise(&ctx, |ctx| {
+                            if !a.0.is_empty() {
+                                return Err(Exception::throw_type(
+                                    ctx,
+                                    "listKeys takes no arguments",
+                                ));
+                            }
+                            require_reg_key_receiver(ctx, &this.0, id)?;
+                            run_async(
+                                ctx,
+                                move || with_reg_slot(&slot, RegistryKey::list_keys),
+                                |ctx, items| strings_to_frozen_array(ctx, &items),
+                            )
+                        })
+                    },
+                )?,
+                0,
+            )?;
 
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "listKeys",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      this: This<Value<'js>>,
-                      a: Rest<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    let slot = Arc::clone(&s);
-                    catch_to_rejected_promise(&ctx, |ctx| {
-                        if !a.0.is_empty() {
-                            return Err(Exception::throw_type(ctx, "listKeys takes no arguments"));
-                        }
-                        require_reg_key_receiver(ctx, &this.0, id)?;
-                        run_async(
-                            ctx,
-                            move || with_reg_slot(&slot, RegistryKey::list_keys),
-                            |ctx, items| strings_to_frozen_array(ctx, &items),
-                        )
-                    })
-                },
-            )?,
-            0,
-        )?;
-
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "listKeysSync",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      this: This<Value<'js>>,
-                      a: Rest<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    if !a.0.is_empty() {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            "listKeysSync takes no arguments",
-                        ));
-                    }
-                    require_reg_key_receiver(&ctx, &this.0, id)?;
-                    let items = with_reg_slot(&s, RegistryKey::list_keys)
-                        .map_err(|e| throw_win32_err(&ctx, &e))?;
-                    strings_to_frozen_array(&ctx, &items)
-                },
-            )?,
-            0,
-        )?;
-
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "listValues",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      this: This<Value<'js>>,
-                      a: Rest<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    let slot = Arc::clone(&s);
-                    catch_to_rejected_promise(&ctx, |ctx| {
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "listKeysSync",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<Value<'js>> {
                         if !a.0.is_empty() {
                             return Err(Exception::throw_type(
-                                ctx,
-                                "listValues takes no arguments",
+                                &ctx,
+                                "listKeysSync takes no arguments",
                             ));
                         }
-                        require_reg_key_receiver(ctx, &this.0, id)?;
-                        run_async(
-                            ctx,
-                            move || with_reg_slot(&slot, RegistryKey::list_values),
-                            |ctx, items| named_reg_values_to_js(ctx, &items),
-                        )
-                    })
-                },
-            )?,
-            0,
-        )?;
+                        require_reg_key_receiver(&ctx, &this.0, id)?;
+                        let items = with_reg_slot(&s, RegistryKey::list_keys)
+                            .map_err(|e| throw_win32_err(&ctx, &e))?;
+                        strings_to_frozen_array(&ctx, &items)
+                    },
+                )?,
+                0,
+            )?;
 
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "listValuesSync",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      this: This<Value<'js>>,
-                      a: Rest<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    if !a.0.is_empty() {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            "listValuesSync takes no arguments",
-                        ));
-                    }
-                    require_reg_key_receiver(&ctx, &this.0, id)?;
-                    let items = with_reg_slot(&s, RegistryKey::list_values)
-                        .map_err(|e| throw_win32_err(&ctx, &e))?;
-                    named_reg_values_to_js(&ctx, &items)
-                },
-            )?,
-            0,
-        )?;
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "listValues",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<Value<'js>> {
+                        let slot = Arc::clone(&s);
+                        catch_to_rejected_promise(&ctx, |ctx| {
+                            if !a.0.is_empty() {
+                                return Err(Exception::throw_type(
+                                    ctx,
+                                    "listValues takes no arguments",
+                                ));
+                            }
+                            require_reg_key_receiver(ctx, &this.0, id)?;
+                            run_async(
+                                ctx,
+                                move || with_reg_slot(&slot, RegistryKey::list_values),
+                                |ctx, items| named_reg_values_to_js(ctx, &items),
+                            )
+                        })
+                    },
+                )?,
+                0,
+            )?;
 
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "stat",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      this: This<Value<'js>>,
-                      a: Rest<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    let slot = Arc::clone(&s);
-                    catch_to_rejected_promise(&ctx, |ctx| {
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "listValuesSync",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<Value<'js>> {
                         if !a.0.is_empty() {
-                            return Err(Exception::throw_type(ctx, "stat takes no arguments"));
+                            return Err(Exception::throw_type(
+                                &ctx,
+                                "listValuesSync takes no arguments",
+                            ));
                         }
-                        require_reg_key_receiver(ctx, &this.0, id)?;
-                        run_async(
-                            ctx,
-                            move || with_reg_slot(&slot, RegistryKey::stat),
-                            |ctx, st| key_stat_to_js(ctx, &st),
-                        )
-                    })
-                },
-            )?,
-            0,
-        )?;
+                        require_reg_key_receiver(&ctx, &this.0, id)?;
+                        let items = with_reg_slot(&s, RegistryKey::list_values)
+                            .map_err(|e| throw_win32_err(&ctx, &e))?;
+                        named_reg_values_to_js(&ctx, &items)
+                    },
+                )?,
+                0,
+            )?;
 
-        let s = Arc::clone(&slot);
-        define_method(
-            &obj,
-            "statSync",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      this: This<Value<'js>>,
-                      a: Rest<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    if !a.0.is_empty() {
-                        return Err(Exception::throw_type(&ctx, "statSync takes no arguments"));
-                    }
-                    require_reg_key_receiver(&ctx, &this.0, id)?;
-                    let st = with_reg_slot(&s, RegistryKey::stat)
-                        .map_err(|e| throw_win32_err(&ctx, &e))?;
-                    key_stat_to_js(&ctx, &st)
-                },
-            )?,
-            0,
-        )?;
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "stat",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<Value<'js>> {
+                        let slot = Arc::clone(&s);
+                        catch_to_rejected_promise(&ctx, |ctx| {
+                            if !a.0.is_empty() {
+                                return Err(Exception::throw_type(ctx, "stat takes no arguments"));
+                            }
+                            require_reg_key_receiver(ctx, &this.0, id)?;
+                            run_async(
+                                ctx,
+                                move || with_reg_slot(&slot, RegistryKey::stat),
+                                |ctx, st| key_stat_to_js(ctx, &st),
+                            )
+                        })
+                    },
+                )?,
+                0,
+            )?;
 
-        freeze_obj(ctx, obj)
+            let s = Arc::clone(&slot);
+            define_method(
+                &obj,
+                "statSync",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          this: This<Value<'js>>,
+                          a: Rest<Value<'js>>|
+                          -> Result<Value<'js>> {
+                        if !a.0.is_empty() {
+                            return Err(Exception::throw_type(&ctx, "statSync takes no arguments"));
+                        }
+                        require_reg_key_receiver(&ctx, &this.0, id)?;
+                        let st = with_reg_slot(&s, RegistryKey::stat)
+                            .map_err(|e| throw_win32_err(&ctx, &e))?;
+                        key_stat_to_js(&ctx, &st)
+                    },
+                )?,
+                0,
+            )?;
+
+            freeze_obj(ctx, obj)
+        };
+        match build(ctx) {
+            Ok(v) => Ok((v, id, Arc::clone(&slot))),
+            Err(e) => {
+                if let Ok(mut guard) = slot.lock() {
+                    let _ = guard.take();
+                }
+                if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+                    state.win32_reg_keys.borrow().remove(id);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Builds the `{ key, created }` result, freeing the native
+    /// registry handle if wrapper construction fails after the key
+    /// was registered.
+    fn finish_create_key_result<'js>(
+        ctx: &Ctx<'js>,
+        key: RegistryKey,
+        created: bool,
+    ) -> Result<Value<'js>> {
+        let (key_js, id, slot) = register_reg_key_tracked(ctx, key)?;
+        let build = || -> Result<Value<'js>> {
+            let res = new_null_obj(ctx)?;
+            define_prop(&res, "key", key_js.clone())?;
+            define_prop(&res, "created", created)?;
+            freeze_obj(ctx, res)
+        };
+        match build() {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if let Ok(mut guard) = slot.lock() {
+                    let _ = guard.take();
+                }
+                if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+                    state.win32_reg_keys.borrow().remove(id);
+                }
+                Err(e)
+            }
+        }
     }
 
     pub(in super::super) fn registry_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
@@ -2776,16 +3367,11 @@ mod host_modules {
                             "subkey must be a string",
                             MAX_STRING_ARG_BYTES,
                         )?;
-                        let (rights, view) = parse_open_key_opts(ctx, a.0.get(2))?;
+                        let (rights, view) = parse_create_key_opts(ctx, a.0.get(2))?;
                         run_async(
                             ctx,
                             move || registry::create_key(root, &sub, rights, view),
-                            |ctx, (key, created)| {
-                                let res = new_null_obj(ctx)?;
-                                define_prop(&res, "key", register_reg_key(ctx, key)?)?;
-                                define_prop(&res, "created", created)?;
-                                freeze_obj(ctx, res)
-                            },
+                            |ctx, (key, created)| finish_create_key_result(ctx, key, created),
                         )
                     })
                 },
@@ -2811,13 +3397,10 @@ mod host_modules {
                         "subkey must be a string",
                         MAX_STRING_ARG_BYTES,
                     )?;
-                    let (rights, view) = parse_open_key_opts(&ctx, a.0.get(2))?;
+                    let (rights, view) = parse_create_key_opts(&ctx, a.0.get(2))?;
                     let (key, created) = registry::create_key(root, &sub, rights, view)
                         .map_err(|e| throw_win32_err(&ctx, &e))?;
-                    let res = new_null_obj(&ctx)?;
-                    define_prop(&res, "key", register_reg_key(&ctx, key)?)?;
-                    define_prop(&res, "created", created)?;
-                    freeze_obj(&ctx, res)
+                    finish_create_key_result(&ctx, key, created)
                 },
             )?,
             3,
@@ -3423,60 +4006,75 @@ mod host_modules {
         let mut home_dir: Option<String> = None;
         let mut disabled = false;
         let mut dont_expire_password = false;
-        parse_required_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-            if v.is_undefined() {
-                return Ok(());
-            }
-            match k {
-                "name" => {
-                    name = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "name must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+        parse_required_options_with_keys(
+            ctx,
+            val,
+            "options must be a plain object",
+            &[
+                "name",
+                "password",
+                "fullName",
+                "comment",
+                "homeDir",
+                "disabled",
+                "dontExpirePassword",
+            ],
+            |ctx, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
                 }
-                "password" => {
-                    password = Some(Zeroizing::new(read_strict_str(
-                        ctx,
-                        v,
-                        "password must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?))
+                match k {
+                    "name" => {
+                        name = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "name must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "password" => {
+                        password = Some(read_password_zeroizing(
+                            ctx,
+                            v,
+                            "password must be a string",
+                        )?)
+                    }
+                    "fullName" => {
+                        full_name = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "fullName must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "comment" => {
+                        comment = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "comment must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "homeDir" => {
+                        home_dir = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "homeDir must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "disabled" => {
+                        disabled = read_strict_bool(ctx, v, "disabled must be a boolean")?
+                    }
+                    "dontExpirePassword" => {
+                        dont_expire_password =
+                            read_strict_bool(ctx, v, "dontExpirePassword must be a boolean")?
+                    }
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
                 }
-                "fullName" => {
-                    full_name = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "fullName must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "comment" => {
-                    comment = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "comment must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "homeDir" => {
-                    home_dir = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "homeDir must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "disabled" => disabled = read_strict_bool(ctx, v, "disabled must be a boolean")?,
-                "dontExpirePassword" => {
-                    dont_expire_password =
-                        read_strict_bool(ctx, v, "dontExpirePassword must be a boolean")?
-                }
-                _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(CreateUserOptions {
             name: name.ok_or_else(|| Exception::throw_type(ctx, "options.name is required"))?,
             password: password
@@ -3491,42 +4089,48 @@ mod host_modules {
 
     fn parse_update_user_opts<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<UpdateUserOptions> {
         let mut opts = UpdateUserOptions::default();
-        parse_required_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-            if v.is_undefined() {
-                return Ok(());
-            }
-            match k {
-                "password" => {
-                    opts.password = Some(Zeroizing::new(read_strict_str(
-                        ctx,
-                        v,
-                        "password must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?))
+        parse_required_options_with_keys(
+            ctx,
+            val,
+            "options must be a plain object",
+            &["password", "comment", "homeDir", "disabled"],
+            |ctx, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
                 }
-                "comment" => {
-                    opts.comment = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "comment must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+                match k {
+                    "password" => {
+                        opts.password = Some(read_password_zeroizing(
+                            ctx,
+                            v,
+                            "password must be a string",
+                        )?)
+                    }
+                    "comment" => {
+                        opts.comment = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "comment must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "homeDir" => {
+                        opts.home_dir = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "homeDir must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "disabled" => {
+                        opts.disabled =
+                            Some(read_strict_bool(ctx, v, "disabled must be a boolean")?)
+                    }
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
                 }
-                "homeDir" => {
-                    opts.home_dir = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "homeDir must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "disabled" => {
-                    opts.disabled = Some(read_strict_bool(ctx, v, "disabled must be a boolean")?)
-                }
-                _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(opts)
     }
 
@@ -3550,6 +4154,7 @@ mod host_modules {
                     .configurable(),
             )?;
         }
+        shield_then_obj(ctx, arr.as_object())?;
         freeze_native(ctx, arr.as_object())?;
         Ok(arr.into_value())
     }
@@ -3594,6 +4199,7 @@ mod host_modules {
                                         .configurable(),
                                 )?;
                             }
+                            shield_then_obj(ctx, arr.as_object())?;
                             freeze_native(ctx, arr.as_object())?;
                             Ok(arr.into_value())
                         })
@@ -3625,6 +4231,7 @@ mod host_modules {
                                 .configurable(),
                         )?;
                     }
+                    shield_then_obj(&ctx, arr.as_object())?;
                     freeze_native(&ctx, arr.as_object())?;
                     Ok(arr.into_value())
                 },
@@ -3846,6 +4453,7 @@ mod host_modules {
                                         .configurable(),
                                 )?;
                             }
+                            shield_then_obj(ctx, arr.as_object())?;
                             freeze_native(ctx, arr.as_object())?;
                             Ok(arr.into_value())
                         })
@@ -3877,6 +4485,7 @@ mod host_modules {
                                 .configurable(),
                         )?;
                     }
+                    shield_then_obj(&ctx, arr.as_object())?;
                     freeze_native(&ctx, arr.as_object())?;
                     Ok(arr.into_value())
                 },
@@ -4250,99 +4859,116 @@ mod host_modules {
         let mut icon_index = 0i32;
         let mut hotkey = 0u16;
         let mut show_cmd = ShortcutShowCmd::Normal;
-        parse_required_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-            if v.is_undefined() {
-                return Ok(());
-            }
-            match k {
-                "lnkPath" => {
-                    lnk_path = Some(PathBuf::from(read_strict_str(
-                        ctx,
-                        v,
-                        "lnkPath must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?))
+        parse_required_options_with_keys(
+            ctx,
+            val,
+            "options must be a plain object",
+            &[
+                "lnkPath",
+                "target",
+                "arguments",
+                "workingDir",
+                "description",
+                "iconLocation",
+                "iconIndex",
+                "hotkey",
+                "showCmd",
+            ],
+            |ctx, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
                 }
-                "target" => {
-                    target = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "target must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+                match k {
+                    "lnkPath" => {
+                        lnk_path = Some(PathBuf::from(read_strict_str(
+                            ctx,
+                            v,
+                            "lnkPath must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?))
+                    }
+                    "target" => {
+                        target = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "target must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "arguments" => {
+                        arguments = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "arguments must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "workingDir" => {
+                        working_dir = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "workingDir must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "description" => {
+                        description = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "description must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "iconLocation" => {
+                        icon_location = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "iconLocation must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "iconIndex" => {
+                        icon_index = read_int_range(
+                            ctx,
+                            v,
+                            i64::from(i32::MIN),
+                            i64::from(i32::MAX),
+                            "iconIndex must be a number",
+                            "iconIndex out of i32 range",
+                        )? as i32
+                    }
+                    "hotkey" => {
+                        hotkey = read_int_range(
+                            ctx,
+                            v,
+                            0,
+                            i64::from(u16::MAX),
+                            "hotkey must be a number",
+                            "hotkey must be u16",
+                        )? as u16
+                    }
+                    "showCmd" => {
+                        let s = read_strict_str(ctx, v, "showCmd must be a string", 32)?;
+                        show_cmd = match s.as_str() {
+                            "normal" => ShortcutShowCmd::Normal,
+                            "maximized" => ShortcutShowCmd::Maximized,
+                            "minimized" => ShortcutShowCmd::Minimized,
+                            "minimized-active" => ShortcutShowCmd::MinimizedActive,
+                            _ => {
+                                return Err(throw_coded_error(
+                                    ctx,
+                                    None,
+                                    "VAEL_WIN32_INVALID_ARGUMENT",
+                                    "showCmd must be 'normal', 'maximized', 'minimized', or 'minimized-active'",
+                                ));
+                            }
+                        };
+                    }
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
                 }
-                "arguments" => {
-                    arguments = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "arguments must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "workingDir" => {
-                    working_dir = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "workingDir must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "description" => {
-                    description = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "description must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "iconLocation" => {
-                    icon_location = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "iconLocation must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "iconIndex" => {
-                    icon_index = read_int_range(
-                        ctx,
-                        v,
-                        i64::from(i32::MIN),
-                        i64::from(i32::MAX),
-                        "iconIndex must be a number",
-                        "iconIndex out of i32 range",
-                    )? as i32
-                }
-                "hotkey" => {
-                    hotkey = read_int_range(
-                        ctx,
-                        v,
-                        0,
-                        i64::from(u16::MAX),
-                        "hotkey must be a number",
-                        "hotkey must be u16",
-                    )? as u16
-                }
-                "showCmd" => {
-                    let s = read_strict_str(ctx, v, "showCmd must be a string", 32)?;
-                    show_cmd = match s.as_str() {
-                        "normal" => ShortcutShowCmd::Normal,
-                        "maximized" => ShortcutShowCmd::Maximized,
-                        "minimized" => ShortcutShowCmd::Minimized,
-                        _ => {
-                            return Err(throw_coded_error(
-                                ctx,
-                                None,
-                                "VAEL_WIN32_INVALID_ARGUMENT",
-                                "showCmd must be 'normal', 'maximized', or 'minimized'",
-                            ));
-                        }
-                    };
-                }
-                _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(CreateShortcutOptions {
             lnk_path: lnk_path
                 .ok_or_else(|| Exception::throw_type(ctx, "options.lnkPath is required"))?,
@@ -4372,6 +4998,7 @@ mod host_modules {
             ShortcutShowCmd::Normal => "normal",
             ShortcutShowCmd::Maximized => "maximized",
             ShortcutShowCmd::Minimized => "minimized",
+            ShortcutShowCmd::MinimizedActive => "minimized-active",
         };
         define_prop(&obj, "showCmd", cmd)?;
         freeze_obj(ctx, obj)
@@ -4532,56 +5159,68 @@ mod host_modules {
         let mut start_type = ServiceStartType::Demand;
         let mut account: Option<String> = None;
         let mut password: Option<Zeroizing<String>> = None;
-        parse_required_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-            if v.is_undefined() {
-                return Ok(());
-            }
-            match k {
-                "name" => {
-                    name = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "name must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+        parse_required_options_with_keys(
+            ctx,
+            val,
+            "options must be a plain object",
+            &[
+                "name",
+                "displayName",
+                "binaryPath",
+                "startType",
+                "account",
+                "password",
+            ],
+            |ctx, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
                 }
-                "displayName" => {
-                    display_name = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "displayName must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+                match k {
+                    "name" => {
+                        name = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "name must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "displayName" => {
+                        display_name = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "displayName must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "binaryPath" => {
+                        binary_path = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "binaryPath must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "startType" => start_type = parse_start_type(ctx, v)?,
+                    "account" => {
+                        account = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "account must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "password" => {
+                        password = Some(read_password_zeroizing(
+                            ctx,
+                            v,
+                            "password must be a string",
+                        )?)
+                    }
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
                 }
-                "binaryPath" => {
-                    binary_path = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "binaryPath must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "startType" => start_type = parse_start_type(ctx, v)?,
-                "account" => {
-                    account = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "account must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "password" => {
-                    password = Some(Zeroizing::new(read_strict_str(
-                        ctx,
-                        v,
-                        "password must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?))
-                }
-                _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(CreateServiceOptions {
             name: name.ok_or_else(|| Exception::throw_type(ctx, "options.name is required"))?,
             display_name,
@@ -4619,6 +5258,524 @@ mod host_modules {
         set_opt_str(ctx, &obj, "loadOrderGroup", cfg.load_order_group.as_deref())?;
         set_opt_str(ctx, &obj, "account", cfg.account.as_deref())?;
         freeze_obj(ctx, obj)
+    }
+
+    // ---- Async service wait polling (WIN32-04) ----
+    //
+    // Each poll is a single short SCM status check on the worker pool;
+    // the wait between polls is an unrefed reactor deadline callback,
+    // so no worker thread is pinned for the duration of the wait.
+    // Poll results arrive as non-terminal stream events whose handler
+    // (on the JS thread) decides the next step.
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WaitPhase {
+        Simple,
+        RestartStopCheck,
+        RestartWaitStopped,
+        RestartStart,
+        RestartWaitRunning,
+    }
+
+    struct ServiceWaitShared {
+        name: String,
+        completions: std::sync::Arc<crate::reactor::CompletionQueue>,
+        pool_shared: std::sync::Arc<crate::reactor::WorkerPoolShared>,
+        max_queued: usize,
+        op_id: crate::reactor::OpId,
+        deadline: std::time::Instant,
+        target: ServiceState,
+        phase: std::sync::Mutex<WaitPhase>,
+        /// Set once the promise settles (or is rolled back): no
+        /// further poll/mutation may be dispatched afterwards.
+        settled: std::sync::atomic::AtomicBool,
+        /// Reactor cancellation flag: set by the per-op
+        /// `CancelHandle::Flag` and by a completion-queue cancel
+        /// hook on runtime drop/cancel. Checked before every poll
+        /// and mutation dispatch (and inside the bounded SCM calls)
+        /// so queued work aborts immediately on teardown.
+        cancel: Arc<AtomicBool>,
+        cancel_hook_id: Option<u64>,
+        /// Registration id of the settle-at-deadline timer callback
+        /// (stored right after registration); cancelled on every
+        /// exit path so no dead deadline callbacks linger.
+        deadline_cb_id: std::sync::Mutex<Option<u64>>,
+        /// Registration id of the latest scheduled poll-wake timer
+        /// callback; likewise cancelled on every exit path.
+        poll_cb_id: std::sync::Mutex<Option<u64>>,
+    }
+
+    /// Unregisters this wait's deadline timer and poll-wake timer
+    /// from the reactor. Idempotent and safe from any thread;
+    /// cancelling an already-fired callback id is a no-op.
+    fn wait_cancel_timers(shared: &ServiceWaitShared) {
+        if let Some(id) = shared
+            .deadline_cb_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            shared.completions.cancel_deadline_callback(id);
+        }
+        if let Some(id) = shared
+            .poll_cb_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            shared.completions.cancel_deadline_callback(id);
+        }
+    }
+
+    /// Full exit cleanup for a settled wait: unregister the cancel
+    /// hook AND cancel both outstanding timers. Called on EVERY
+    /// settle path (resolve, reject, rollback).
+    fn wait_cleanup(shared: &ServiceWaitShared) {
+        if let Some(hook_id) = shared.cancel_hook_id {
+            shared.completions.unregister_cancel_hook(hook_id);
+        }
+        wait_cancel_timers(shared);
+    }
+
+    fn wait_expired(shared: &ServiceWaitShared) -> bool {
+        shared.settled.load(std::sync::atomic::Ordering::Acquire)
+            || shared.cancel.load(std::sync::atomic::Ordering::Acquire)
+            || std::time::Instant::now() >= shared.deadline
+    }
+
+    fn wait_reject(shared: &ServiceWaitShared, err: Win32Error) {
+        if shared
+            .settled
+            .swap(true, std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        wait_cleanup(shared);
+        let completions = std::sync::Arc::clone(&shared.completions);
+        let op_id = shared.op_id;
+        completions.push_resolve(
+            op_id,
+            Box::new(move |ctx| {
+                Ok(crate::reactor::JsOutcome::Reject(make_win32_err(
+                    ctx, &err,
+                )?))
+            }),
+        );
+    }
+
+    fn wait_resolve(shared: &ServiceWaitShared, status: ServiceStatus) {
+        // Late-success guard: a state observed at/after the deadline
+        // (or after cancellation) is a Timeout, never a resolve.
+        if std::time::Instant::now() >= shared.deadline
+            || shared.cancel.load(std::sync::atomic::Ordering::Acquire)
+        {
+            wait_reject(shared, Win32Error::Timeout);
+            return;
+        }
+        if shared
+            .settled
+            .swap(true, std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        wait_cleanup(shared);
+        let completions = std::sync::Arc::clone(&shared.completions);
+        let op_id = shared.op_id;
+        completions.push_resolve(
+            op_id,
+            Box::new(move |ctx| {
+                Ok(crate::reactor::JsOutcome::Resolve(service_status_to_js(
+                    ctx, &status,
+                )?))
+            }),
+        );
+    }
+
+    fn spawn_status_job(
+        shared: std::sync::Arc<ServiceWaitShared>,
+    ) -> std::result::Result<(), crate::reactor::WorkerDispatchError> {
+        let job_shared = std::sync::Arc::clone(&shared);
+        crate::reactor::submit_worker_shared(
+            &shared.pool_shared,
+            shared.max_queued,
+            Box::new(move || {
+                // Never dispatch a poll after deadline/cancellation;
+                // the handler rejects with Timeout in that case.
+                let res = if wait_expired(&job_shared) {
+                    Err(Win32Error::Timeout)
+                } else {
+                    service::status(&job_shared.name)
+                };
+                // Late-success rejection: if the in-flight SCM call
+                // returned at/after the deadline (or after
+                // cancellation), its result is discarded as Timeout
+                // here, before any handler can accept it.
+                let res = if res.is_ok()
+                    && (job_shared.cancel.load(std::sync::atomic::Ordering::Acquire)
+                        || std::time::Instant::now() >= job_shared.deadline)
+                {
+                    Err(Win32Error::Timeout)
+                } else {
+                    res
+                };
+                let handler_shared = std::sync::Arc::clone(&job_shared);
+                job_shared.completions.push_stream(
+                    job_shared.op_id,
+                    Box::new(move |ctx, _cb| {
+                        wait_poll_handle(ctx, &handler_shared, res)?;
+                        Ok(true)
+                    }),
+                );
+            }),
+        )
+    }
+
+    fn spawn_action_job(
+        shared: std::sync::Arc<ServiceWaitShared>,
+        start: bool,
+    ) -> std::result::Result<(), crate::reactor::WorkerDispatchError> {
+        let job_shared = std::sync::Arc::clone(&shared);
+        crate::reactor::submit_worker_shared(
+            &shared.pool_shared,
+            shared.max_queued,
+            Box::new(move || {
+                // Never dispatch start/stop after expiry/cancellation.
+                // The bounded SCM calls additionally re-check
+                // deadline+cancel after acquiring their handles,
+                // immediately before `StartServiceW`/`ControlService`.
+                let res: std::result::Result<(), Win32Error> = if wait_expired(&job_shared) {
+                    Err(Win32Error::Timeout)
+                } else if start {
+                    service::start_bounded(
+                        &job_shared.name,
+                        &[],
+                        job_shared.deadline,
+                        &job_shared.cancel,
+                    )
+                } else {
+                    service::stop_bounded(&job_shared.name, job_shared.deadline, &job_shared.cancel)
+                        .map(|_| ())
+                };
+                let res = if res.is_ok()
+                    && (job_shared.cancel.load(std::sync::atomic::Ordering::Acquire)
+                        || std::time::Instant::now() >= job_shared.deadline)
+                {
+                    Err(Win32Error::Timeout)
+                } else {
+                    res
+                };
+                let handler_shared = std::sync::Arc::clone(&job_shared);
+                job_shared.completions.push_stream(
+                    job_shared.op_id,
+                    Box::new(move |ctx, _cb| {
+                        wait_action_handle(ctx, &handler_shared, start, res)?;
+                        Ok(true)
+                    }),
+                );
+            }),
+        )
+    }
+
+    fn schedule_next_poll(shared: &std::sync::Arc<ServiceWaitShared>, sleep: std::time::Duration) {
+        let s2 = std::sync::Arc::clone(shared);
+        let wake = std::time::Instant::now() + sleep;
+        let poll_id = shared.completions.register_deadline_callback(
+            wake,
+            Box::new(move || {
+                if wait_expired(&s2) {
+                    wait_reject(&s2, Win32Error::Timeout);
+                } else if spawn_status_job(std::sync::Arc::clone(&s2)).is_err() {
+                    wait_reject(
+                        &s2,
+                        Win32Error::System {
+                            code: 0,
+                            message: "worker pool queue is full".to_owned(),
+                        },
+                    );
+                }
+            }),
+        );
+        // Track the poll timer so settle paths can cancel it instead
+        // of leaving a dead callback registered in the reactor.
+        *shared
+            .poll_cb_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = poll_id;
+    }
+
+    fn wait_poll_handle<'js>(
+        _ctx: &Ctx<'js>,
+        shared: &std::sync::Arc<ServiceWaitShared>,
+        res: std::result::Result<ServiceStatus, Win32Error>,
+    ) -> Result<()> {
+        if shared.settled.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        // In-flight poll returned at/after expiry (or after reactor
+        // cancellation): reject Timeout regardless of the observed
+        // state — a late-arriving target state is never accepted.
+        // (The worker closure applies the same check; this handler
+        // check covers the queueing delay before it runs.)
+        if shared.cancel.load(std::sync::atomic::Ordering::Acquire)
+            || std::time::Instant::now() >= shared.deadline
+        {
+            wait_reject(shared, Win32Error::Timeout);
+            return Ok(());
+        }
+        let phase = *shared.phase.lock().unwrap_or_else(|e| e.into_inner());
+        let status = match res {
+            Err(e) => {
+                wait_reject(shared, e);
+                return Ok(());
+            }
+            Ok(s) => s,
+        };
+        match phase {
+            WaitPhase::RestartStopCheck => {
+                if wait_expired(shared) {
+                    wait_reject(shared, Win32Error::Timeout);
+                    return Ok(());
+                }
+                if status.state == ServiceState::Stopped {
+                    *shared.phase.lock().unwrap_or_else(|e| e.into_inner()) =
+                        WaitPhase::RestartStart;
+                    if spawn_action_job(std::sync::Arc::clone(shared), true).is_err() {
+                        wait_reject(
+                            shared,
+                            Win32Error::System {
+                                code: 0,
+                                message: "worker pool queue is full".to_owned(),
+                            },
+                        );
+                    }
+                } else if let Err(e) = spawn_action_job(std::sync::Arc::clone(shared), false) {
+                    let _ = e;
+                    wait_reject(
+                        shared,
+                        Win32Error::System {
+                            code: 0,
+                            message: "worker pool queue is full".to_owned(),
+                        },
+                    );
+                } else {
+                    *shared.phase.lock().unwrap_or_else(|e| e.into_inner()) =
+                        WaitPhase::RestartWaitStopped;
+                }
+                Ok(())
+            }
+            _ => {
+                let wanted = match phase {
+                    WaitPhase::RestartWaitStopped => ServiceState::Stopped,
+                    WaitPhase::RestartWaitRunning => ServiceState::Running,
+                    _ => shared.target,
+                };
+                if status.state == wanted {
+                    match phase {
+                        WaitPhase::RestartWaitStopped => {
+                            if wait_expired(shared) {
+                                wait_reject(shared, Win32Error::Timeout);
+                                return Ok(());
+                            }
+                            *shared.phase.lock().unwrap_or_else(|e| e.into_inner()) =
+                                WaitPhase::RestartStart;
+                            if spawn_action_job(std::sync::Arc::clone(shared), true).is_err() {
+                                wait_reject(
+                                    shared,
+                                    Win32Error::System {
+                                        code: 0,
+                                        message: "worker pool queue is full".to_owned(),
+                                    },
+                                );
+                            }
+                        }
+                        _ => wait_resolve(shared, status),
+                    }
+                    return Ok(());
+                }
+                let now = std::time::Instant::now();
+                if now >= shared.deadline {
+                    wait_reject(shared, Win32Error::Timeout);
+                    return Ok(());
+                }
+                let sleep_ms = u64::from(status.wait_hint_ms.clamp(50, 500));
+                let remaining = shared.deadline.saturating_duration_since(now);
+                schedule_next_poll(
+                    shared,
+                    remaining.min(std::time::Duration::from_millis(sleep_ms)),
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn wait_action_handle<'js>(
+        _ctx: &Ctx<'js>,
+        shared: &std::sync::Arc<ServiceWaitShared>,
+        start: bool,
+        res: std::result::Result<(), Win32Error>,
+    ) -> Result<()> {
+        // Late action completion at/after expiry (or after reactor
+        // cancellation) settles as Timeout and dispatches nothing
+        // further, even if the SCM mutation itself succeeded.
+        if shared.cancel.load(std::sync::atomic::Ordering::Acquire)
+            || std::time::Instant::now() >= shared.deadline
+        {
+            wait_reject(shared, Win32Error::Timeout);
+            return Ok(());
+        }
+        match res {
+            Err(e) => {
+                wait_reject(shared, e);
+            }
+            Ok(()) => {
+                {
+                    let mut phase = shared.phase.lock().unwrap_or_else(|e| e.into_inner());
+                    *phase = if start {
+                        WaitPhase::RestartWaitRunning
+                    } else {
+                        WaitPhase::RestartWaitStopped
+                    };
+                }
+                if wait_expired(shared) {
+                    wait_reject(shared, Win32Error::Timeout);
+                    return Ok(());
+                }
+                // `target` is recomputed from the phase on each poll via
+                // the phase match in `wait_poll_handle`; keep the stored
+                // target in sync for the simple-wait path.
+                if spawn_status_job(std::sync::Arc::clone(shared)).is_err() {
+                    wait_reject(
+                        shared,
+                        Win32Error::System {
+                            code: 0,
+                            message: "worker pool queue is full".to_owned(),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn start_service_wait<'js>(
+        ctx: &Ctx<'js>,
+        name: String,
+        target: ServiceState,
+        timeout_ms: u32,
+        restart: bool,
+    ) -> Result<Value<'js>> {
+        let state = ctx
+            .userdata::<crate::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let mut reactor = state.reactor.borrow_mut();
+        let completions = reactor.completions_handle();
+        // Shared cancellation flag for this wait/restart operation:
+        // wired into BOTH the reactor per-op `CancelHandle::Flag`
+        // and a completion-queue cancel hook (registered below), so
+        // runtime drop/cancel immediately aborts queued polls and
+        // mutations instead of letting them dispatch afterwards.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (op_id, promise) = reactor.create_promise(
+            ctx,
+            false,
+            Some(crate::reactor::CancelHandle::Flag(Arc::clone(&cancel))),
+        )?;
+        let dummy = match Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, _: Rest<Value<'js>>| -> Result<Value<'js>> {
+                Ok(Value::new_undefined(ctx))
+            },
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                // Roll back the already-rooted promise (and its
+                // `in_flight_refed` count) before propagating, so a
+                // stream-callback allocation failure never strands
+                // a dangling in-flight op in the reactor.
+                let _ = reactor.cancel_op(op_id);
+                return Err(e);
+            }
+        };
+        reactor.register_stream(ctx, op_id, dummy);
+        let Some((pool_shared, max_queued)) = reactor.worker_pool_shared() else {
+            // Roll back promise + stream (decrementing in_flight_refed)
+            // before returning so the reactor is never stranded.
+            let _ = reactor.cancel_op(op_id);
+            drop(reactor);
+            return Err(throw_coded_error(
+                ctx,
+                None,
+                "VAEL_WIN32_SYSTEM",
+                "runtime is shutting down",
+            ));
+        };
+        let cancel_hook_id = {
+            let hook_cancel = Arc::clone(&cancel);
+            completions.register_cancel_hook(Arc::new(move || {
+                hook_cancel.store(true, Ordering::Release);
+            }))
+        };
+        drop(reactor);
+        let clamped = timeout_ms.min(MAX_WAIT_TIMEOUT_MS);
+        let shared = std::sync::Arc::new(ServiceWaitShared {
+            name,
+            completions,
+            pool_shared,
+            max_queued,
+            op_id,
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_millis(u64::from(clamped)),
+            target,
+            phase: std::sync::Mutex::new(if restart {
+                WaitPhase::RestartStopCheck
+            } else {
+                WaitPhase::Simple
+            }),
+            settled: std::sync::atomic::AtomicBool::new(false),
+            cancel,
+            cancel_hook_id,
+            deadline_cb_id: std::sync::Mutex::new(None),
+            poll_cb_id: std::sync::Mutex::new(None),
+        });
+        // Deadline settle: the reactor itself settles this wait at
+        // its deadline even if an SCM poll is still in flight, so an
+        // expired poll can never succeed late (its handler observes
+        // `settled` and stands down; `wait_reject` is single-shot).
+        {
+            let deadline_shared = std::sync::Arc::clone(&shared);
+            let deadline_id = shared.completions.register_deadline_callback(
+                shared.deadline,
+                Box::new(move || {
+                    wait_reject(&deadline_shared, Win32Error::Timeout);
+                }),
+            );
+            // Track the deadline timer so EVERY exit path (success,
+            // early completion, error, abort/rollback) cancels it.
+            *shared
+                .deadline_cb_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = deadline_id;
+        }
+        if spawn_status_job(std::sync::Arc::clone(&shared)).is_err() {
+            // Roll back the rooted promise + stream so the reactor is
+            // never stranded with a dangling in-flight op.
+            shared
+                .settled
+                .store(true, std::sync::atomic::Ordering::Release);
+            // Rollback exit path: same full cleanup as settle paths —
+            // cancel hook AND both timers, nothing left registered.
+            wait_cleanup(&shared);
+            if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+                let _ = state.reactor.borrow_mut().cancel_op(op_id);
+            }
+            return Err(throw_coded_error(
+                ctx,
+                None,
+                "VAEL_WIN32_SYSTEM",
+                "worker pool queue is full",
+            ));
+        }
+        Ok(promise.into_value())
     }
 
     pub(in super::super) fn service_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
@@ -4661,6 +5818,7 @@ mod host_modules {
                                         .configurable(),
                                 )?;
                             }
+                            shield_then_obj(ctx, arr.as_object())?;
                             freeze_native(ctx, arr.as_object())?;
                             Ok(arr.into_value())
                         })
@@ -4689,6 +5847,7 @@ mod host_modules {
                                 .configurable(),
                         )?;
                     }
+                    shield_then_obj(&ctx, arr.as_object())?;
                     freeze_native(&ctx, arr.as_object())?;
                     Ok(arr.into_value())
                 },
@@ -4937,11 +6096,7 @@ mod host_modules {
                             )? as u32,
                             _ => 30_000,
                         };
-                        run_async(
-                            ctx,
-                            move || service::restart(&name, ms),
-                            |ctx, s| service_status_to_js(ctx, &s),
-                        )
+                        start_service_wait(ctx, name, ServiceState::Stopped, ms, true)
                     })
                 },
             )?,
@@ -5155,11 +6310,7 @@ mod host_modules {
                             )? as u32,
                             _ => 30_000,
                         };
-                        run_async(
-                            ctx,
-                            move || service::wait_for_state(&name, st, ms),
-                            |ctx, s| service_status_to_js(ctx, &s),
-                        )
+                        start_service_wait(ctx, name, st, ms, false)
                     })
                 },
             )?,
@@ -5214,59 +6365,71 @@ mod host_modules {
         let mut interval_days: Option<u32> = None;
         let mut weeks_interval: Option<u32> = None;
         let mut user_id: Option<String> = None;
-        parse_required_options(ctx, val, "trigger must be a plain object", |ctx, k, v| {
-            if v.is_undefined() {
-                return Ok(());
-            }
-            match k {
-                "kind" => {
-                    kind = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "trigger.kind must be a string",
-                        32,
-                    )?)
+        parse_required_options_with_keys(
+            ctx,
+            val,
+            "trigger must be a plain object",
+            &[
+                "kind",
+                "startBoundary",
+                "intervalDays",
+                "weeksInterval",
+                "userId",
+            ],
+            |ctx, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
                 }
-                "startBoundary" => {
-                    start_boundary = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "trigger.startBoundary must be a string",
-                        128,
-                    )?)
+                match k {
+                    "kind" => {
+                        kind = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "trigger.kind must be a string",
+                            32,
+                        )?)
+                    }
+                    "startBoundary" => {
+                        start_boundary = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "trigger.startBoundary must be a string",
+                            128,
+                        )?)
+                    }
+                    "intervalDays" => {
+                        interval_days = Some(read_int_range(
+                            ctx,
+                            v,
+                            1,
+                            i64::from(u32::MAX),
+                            "trigger.intervalDays must be a number",
+                            "intervalDays must be >= 1",
+                        )? as u32)
+                    }
+                    "weeksInterval" => {
+                        weeks_interval = Some(read_int_range(
+                            ctx,
+                            v,
+                            1,
+                            i64::from(u32::MAX),
+                            "trigger.weeksInterval must be a number",
+                            "weeksInterval must be >= 1",
+                        )? as u32)
+                    }
+                    "userId" => {
+                        user_id = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "trigger.userId must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in trigger")),
                 }
-                "intervalDays" => {
-                    interval_days = Some(read_int_range(
-                        ctx,
-                        v,
-                        1,
-                        i64::from(u32::MAX),
-                        "trigger.intervalDays must be a number",
-                        "intervalDays must be >= 1",
-                    )? as u32)
-                }
-                "weeksInterval" => {
-                    weeks_interval = Some(read_int_range(
-                        ctx,
-                        v,
-                        1,
-                        i64::from(u32::MAX),
-                        "trigger.weeksInterval must be a number",
-                        "weeksInterval must be >= 1",
-                    )? as u32)
-                }
-                "userId" => {
-                    user_id = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "trigger.userId must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                _ => return Err(Exception::throw_type(ctx, "unknown property in trigger")),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         match kind.as_deref() {
             Some("once") => Ok(TaskTrigger::Once {
                 start_boundary: start_boundary.ok_or_else(|| {
@@ -5310,77 +6473,94 @@ mod host_modules {
         let mut run_level_highest = false;
         let mut enabled = true;
         let mut trigger: Option<TaskTrigger> = None;
-        parse_required_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-            if v.is_undefined() {
-                return Ok(());
-            }
-            match k {
-                "name" => {
-                    name = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "name must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+        parse_required_options_with_keys(
+            ctx,
+            val,
+            "options must be a plain object",
+            &[
+                "name",
+                "command",
+                "arguments",
+                "workingDir",
+                "description",
+                "author",
+                "userId",
+                "runLevelHighest",
+                "enabled",
+                "trigger",
+            ],
+            |ctx, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
                 }
-                "command" => {
-                    command = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "command must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
+                match k {
+                    "name" => {
+                        name = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "name must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "command" => {
+                        command = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "command must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "arguments" => {
+                        arguments = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "arguments must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "workingDir" => {
+                        working_dir = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "workingDir must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "description" => {
+                        description = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "description must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "author" => {
+                        author = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "author must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "userId" => {
+                        user_id = Some(read_strict_str(
+                            ctx,
+                            v,
+                            "userId must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?)
+                    }
+                    "runLevelHighest" => {
+                        run_level_highest =
+                            read_strict_bool(ctx, v, "runLevelHighest must be a boolean")?
+                    }
+                    "enabled" => enabled = read_strict_bool(ctx, v, "enabled must be a boolean")?,
+                    "trigger" => trigger = Some(parse_trigger(ctx, v)?),
+                    _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
                 }
-                "arguments" => {
-                    arguments = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "arguments must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "workingDir" => {
-                    working_dir = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "workingDir must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "description" => {
-                    description = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "description must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "author" => {
-                    author = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "author must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "userId" => {
-                    user_id = Some(read_strict_str(
-                        ctx,
-                        v,
-                        "userId must be a string",
-                        MAX_STRING_ARG_BYTES,
-                    )?)
-                }
-                "runLevelHighest" => {
-                    run_level_highest =
-                        read_strict_bool(ctx, v, "runLevelHighest must be a boolean")?
-                }
-                "enabled" => enabled = read_strict_bool(ctx, v, "enabled must be a boolean")?,
-                "trigger" => trigger = Some(parse_trigger(ctx, v)?),
-                _ => return Err(Exception::throw_type(ctx, "unknown property in options")),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(RegisterTaskOptions {
             name: name.ok_or_else(|| Exception::throw_type(ctx, "options.name is required"))?,
             command: command
@@ -5398,11 +6578,13 @@ mod host_modules {
     }
 
     fn parse_register_force<'js>(ctx: &Ctx<'js>, val: Option<&Value<'js>>) -> Result<bool> {
-        let mut force = true;
-        parse_options(
+        // Fail-closed default: overwriting requires explicit `{ force: true }` (WIN32-18).
+        let mut force = false;
+        parse_options_with_keys(
             ctx,
             val,
             "registerOptions must be a plain object",
+            &["force"],
             |ctx, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -5442,6 +6624,7 @@ mod host_modules {
                     .configurable(),
             )?;
         }
+        shield_then_obj(ctx, arr.as_object())?;
         freeze_native(ctx, arr.as_object())?;
         Ok(arr.into_value())
     }

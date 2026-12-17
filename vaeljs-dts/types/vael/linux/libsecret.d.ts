@@ -31,18 +31,58 @@ declare module "vael:linux/libsecret" {
    */
   export interface LibsecretOptions {
     /**
-     * Human-readable label shown in keyring managers.
+     * Human-readable label shown in keyring managers. Labels are
+     * display strings, not identifiers: spaces are allowed and `""`
+     * means "no label".
      *
      * @since 0.0.0-alpha.8
      */
     label?: string;
 
     /**
-     * Target Secret Service collection alias or D-Bus path.
+     * Target Secret Service collection: `"default"`, `"session"`, or an
+     * explicit `"/org/freedesktop/secrets/collection/<name>"` D-Bus path.
+     * Other values throw `"VAEL_LINUX_INVALID_INPUT"`.
      *
      * @since 0.0.0-alpha.8
      */
     collection?: string;
+
+    /**
+     * Per-call timeout in milliseconds driving `GCancellable`
+     * cancellation (default 5000; `0` disables the deadline).
+     * Expiry surfaces as `"VAEL_LINUX_TIMEOUT"`.
+     *
+     * @since 0.0.0-alpha.8
+     */
+    timeoutMs?: number;
+  }
+
+  /**
+   * Options for collection-scoped lookup operations
+   * (`getSecret*` / `removeSecret*` / `listSecrets*` / `listAccounts*`),
+   * symmetric with the `collection` accepted by `saveSecret`.
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export interface LibsecretLookupOptions {
+    /**
+     * Restrict the operation to a single collection: `"default"`,
+     * `"session"`, or an explicit
+     * `"/org/freedesktop/secrets/collection/<name>"` D-Bus path.
+     * Omit to search across all collections. Other values throw
+     * `"VAEL_LINUX_INVALID_INPUT"`.
+     *
+     * @since 0.0.0-alpha.8
+     */
+    collection?: string;
+
+    /**
+     * Per-call timeout in milliseconds (default 5000; `0` disables).
+     *
+     * @since 0.0.0-alpha.8
+     */
+    timeoutMs?: number;
   }
 
   /**
@@ -89,10 +129,16 @@ declare module "vael:linux/libsecret" {
   }
 
   /**
-   * Return `true` when `libsecret-1.so.0`, `libglib-2.0.so.0`, and an active
-   * D-Bus Secret Service session are available on this Linux host.
+   * Return `true` when `libsecret-1.so.0`, `libglib-2.0.so.0`, and a
+   * D-Bus session bus are present on this Linux host.
    *
-   * @returns `true` if Secret Service is reachable, `false` otherwise.
+   * This is a cheap, non-blocking capability check (libraries load +
+   * session-bus presence). It performs no D-Bus round trip, so it
+   * cannot prove the daemon responds or that a writable collection
+   * exists. Use `probe()` / `isAvailableAsync()` for a live check.
+   *
+   * @returns `true` if the libraries and session bus are present,
+   *   `false` otherwise.
    *
    * @example
    * ```ts
@@ -106,6 +152,38 @@ declare module "vael:linux/libsecret" {
   export function isAvailable(): boolean;
 
   /**
+   * Asynchronously perform a live Secret Service round trip and
+   * resolve `true` only when the daemon responds (bounded by the
+   * default 5 s cancellable deadline).
+   *
+   * @example
+   * ```ts
+   * import { isAvailableAsync } from "vael:linux/libsecret";
+   *
+   * console.log(await isAvailableAsync());
+   * ```
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export function isAvailableAsync(): Promise<boolean>;
+
+  /**
+   * Synchronously perform a live Secret Service round trip (bounded
+   * by the default 5 s cancellable deadline). Prefer
+   * `isAvailableAsync()` in event-loop-sensitive code.
+   *
+   * @example
+   * ```ts
+   * import { probe } from "vael:linux/libsecret";
+   *
+   * console.log(probe());
+   * ```
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export function probe(): boolean;
+
+  /**
    * Asynchronously read raw secret bytes for `(service, account)`.
    *
    * @param service Service identifier.
@@ -115,7 +193,8 @@ declare module "vael:linux/libsecret" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
    *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (payload exceeds `1 MiB`), or `"VAEL_LINUX_SYSTEM"`.
+   *   (payload exceeds `1 MiB`), `"VAEL_LINUX_TIMEOUT"` (deadline
+   *   expiry, default 5 s), or `"VAEL_LINUX_SYSTEM"`.
    *
    * @example
    * ```ts
@@ -129,7 +208,7 @@ declare module "vael:linux/libsecret" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function getSecret(service: string, account: string): Promise<Uint8Array | null>;
+  export function getSecret(service: string, account: string, options?: LibsecretLookupOptions): Promise<Uint8Array | null>;
 
   /**
    * Synchronously read raw secret bytes for `(service, account)`.
@@ -141,7 +220,8 @@ declare module "vael:linux/libsecret" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
    *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (payload exceeds `1 MiB`), or `"VAEL_LINUX_SYSTEM"`.
+   *   (payload exceeds `1 MiB`), `"VAEL_LINUX_TIMEOUT"` (deadline
+   *   expiry, default 5 s), or `"VAEL_LINUX_SYSTEM"`.
    *
    * @example
    * ```ts
@@ -154,7 +234,7 @@ declare module "vael:linux/libsecret" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function getSecretSync(service: string, account: string): Uint8Array | null;
+  export function getSecretSync(service: string, account: string, options?: LibsecretLookupOptions): Uint8Array | null;
 
   /**
    * Asynchronously read a UTF-8 secret string for `(service, account)`.
@@ -181,7 +261,7 @@ declare module "vael:linux/libsecret" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function getSecretString(service: string, account: string): Promise<string | null>;
+  export function getSecretString(service: string, account: string, options?: LibsecretLookupOptions): Promise<string | null>;
 
   /**
    * Synchronously read a UTF-8 secret string for `(service, account)`.
@@ -207,7 +287,7 @@ declare module "vael:linux/libsecret" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function getSecretStringSync(service: string, account: string): string | null;
+  export function getSecretStringSync(service: string, account: string, options?: LibsecretLookupOptions): string | null;
 
   /**
    * Asynchronously store or replace secret bytes/string for `(service, account)`.
@@ -221,7 +301,8 @@ declare module "vael:linux/libsecret" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
    *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (payload exceeds `1 MiB`), or `"VAEL_LINUX_SYSTEM"`.
+   *   (payload exceeds `1 MiB`), `"VAEL_LINUX_TIMEOUT"` (deadline
+   *   expiry, default 5 s), or `"VAEL_LINUX_SYSTEM"`.
    *
    * @example
    * ```ts
@@ -253,7 +334,8 @@ declare module "vael:linux/libsecret" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
    *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (payload exceeds `1 MiB`), or `"VAEL_LINUX_SYSTEM"`.
+   *   (payload exceeds `1 MiB`), `"VAEL_LINUX_TIMEOUT"` (deadline
+   *   expiry, default 5 s), or `"VAEL_LINUX_SYSTEM"`.
    *
    * @example
    * ```ts
@@ -282,7 +364,8 @@ declare module "vael:linux/libsecret" {
    * @throws {TypeError} when `service` or `account` is not a string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
-   *   `"VAEL_LINUX_PERMISSION_DENIED"`, or `"VAEL_LINUX_SYSTEM"`.
+   *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_TIMEOUT"`, or
+   *   `"VAEL_LINUX_SYSTEM"`.
    *
    * @example
    * ```ts
@@ -295,7 +378,7 @@ declare module "vael:linux/libsecret" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function removeSecret(service: string, account: string): Promise<boolean>;
+  export function removeSecret(service: string, account: string, options?: LibsecretLookupOptions): Promise<boolean>;
 
   /**
    * Synchronously delete any stored secret for `(service, account)`.
@@ -306,7 +389,8 @@ declare module "vael:linux/libsecret" {
    * @throws {TypeError} when `service` or `account` is not a string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
-   *   `"VAEL_LINUX_PERMISSION_DENIED"`, or `"VAEL_LINUX_SYSTEM"`.
+   *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_TIMEOUT"`, or
+   *   `"VAEL_LINUX_SYSTEM"`.
    *
    * @example
    * ```ts
@@ -319,7 +403,7 @@ declare module "vael:linux/libsecret" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function removeSecretSync(service: string, account: string): boolean;
+  export function removeSecretSync(service: string, account: string, options?: LibsecretLookupOptions): boolean;
 
   /**
    * Asynchronously list stored generic secret metadata, optionally filtered by
@@ -331,7 +415,7 @@ declare module "vael:linux/libsecret" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
    *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (listing exceeds `4096` entries), or `"VAEL_LINUX_SYSTEM"`.
+   *   (listing exceeds `16_384` entries), or `"VAEL_LINUX_SYSTEM"`.
    *
    * @example
    * ```ts
@@ -344,7 +428,7 @@ declare module "vael:linux/libsecret" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function listSecrets(service?: string): Promise<readonly LibsecretEntry[]>;
+  export function listSecrets(service?: string, options?: LibsecretLookupOptions): Promise<readonly LibsecretEntry[]>;
 
   /**
    * Synchronously list stored generic secret metadata, optionally filtered by
@@ -356,7 +440,7 @@ declare module "vael:linux/libsecret" {
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
    *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
    *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (listing exceeds `4096` entries), or `"VAEL_LINUX_SYSTEM"`.
+   *   (listing exceeds `16_384` entries), or `"VAEL_LINUX_SYSTEM"`.
    *
    * @example
    * ```ts
@@ -369,7 +453,7 @@ declare module "vael:linux/libsecret" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function listSecretsSync(service?: string): readonly LibsecretEntry[];
+  export function listSecretsSync(service?: string, options?: LibsecretLookupOptions): readonly LibsecretEntry[];
 
   /**
    * Asynchronously list distinct account names stored under `service`.
@@ -393,7 +477,7 @@ declare module "vael:linux/libsecret" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function listAccounts(service: string): Promise<readonly string[]>;
+  export function listAccounts(service: string, options?: LibsecretLookupOptions): Promise<readonly string[]>;
 
   /**
    * Synchronously list distinct account names stored under `service`.
@@ -417,5 +501,5 @@ declare module "vael:linux/libsecret" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function listAccountsSync(service: string): readonly string[];
+  export function listAccountsSync(service: string, options?: LibsecretLookupOptions): readonly string[];
 }

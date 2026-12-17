@@ -26,7 +26,6 @@ use vaeljs_std::win32::cred::{
     CredEntry, CredQuery, CredSecret, MAX_CREDENTIAL_BLOB_BYTES, Persistence, SaveSecretOptions,
 };
 use vaeljs_std::win32::env::EnvScope;
-use vaeljs_std::win32::pe::{PeError, PeVersionInfo, SignatureInfo, VerifySignatureOptions};
 use vaeljs_std::win32::registry::{
     KeyStat, RegValue, RegistryKey, RegistryPath, Rights, RootKey, Wow64View,
 };
@@ -38,15 +37,19 @@ use vaeljs_std::win32::service::{
     ServiceStatus,
 };
 use vaeljs_std::win32::shortcut::{CreateShortcutOptions, ShortcutInfo, ShortcutShowCmd};
-use vaeljs_std::win32::{
-    Win32Error, accounts, cred, env, pe, registry, scheduler, service, shortcut,
-};
+use vaeljs_std::win32::{Win32Error, accounts, cred, env, registry, scheduler, service, shortcut};
 use zeroize::Zeroizing;
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 const MAX_STRING_ARG_BYTES: usize = 2 * 1024 * 1024;
+/// Cumulative options-key byte budget, checked BEFORE any key copy.
+const MAX_OPTIONS_KEY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REG_KEY_HANDLES: usize = 4_096;
 const MAX_SERVICE_ARGS: usize = 256;
+/// Maximum combined UTF-16 byte cost of all service arguments
+/// (matching the Win32 SCM argument limits), charged from each JS
+/// string's UTF-16 length BEFORE it is copied out.
+const MAX_SERVICE_ARGS_TOTAL_BYTES: usize = 256 * 1024;
 const MAX_MULTI_SZ_ENTRIES: usize = 16_384;
 
 pub(crate) struct Win32State {
@@ -79,7 +82,6 @@ enum Win32BindingError {
     Type(&'static str),
     Range(&'static str),
     Win32(Win32Error),
-    Pe(PeError),
 }
 
 impl From<Win32Error> for Win32BindingError {
@@ -88,9 +90,10 @@ impl From<Win32Error> for Win32BindingError {
     }
 }
 
-impl From<PeError> for Win32BindingError {
-    fn from(err: PeError) -> Self {
-        Self::Pe(err)
+impl std::fmt::Display for Win32BindingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (_, _, msg) = self.error_parts();
+        f.write_str(&msg)
     }
 }
 
@@ -100,16 +103,6 @@ impl Win32BindingError {
             Self::Type(msg) => ("TypeError", None, (*msg).to_owned()),
             Self::Range(msg) => ("RangeError", None, (*msg).to_owned()),
             Self::Win32(err) => ("Error", Some(err.code_str()), err.to_string()),
-            Self::Pe(err) => {
-                let code = match err {
-                    PeError::TooLarge(_) => "VAEL_WIN32_LIMIT_EXCEEDED",
-                    PeError::MissingVersionResource => "VAEL_WIN32_NOT_FOUND",
-                    PeError::InvalidHeader(_) | PeError::InvalidVersionResource(_) => {
-                        "VAEL_WIN32_INVALID_ARGUMENT"
-                    }
-                };
-                ("Error", Some(code), err.to_string())
-            }
         }
     }
 }
@@ -160,6 +153,84 @@ fn release_reg_key_slot(state: &mut OpState) {
     }
 }
 
+/// RAII handle-slot reservation for async `openKey`/`createKey`.
+///
+/// Acquired before the `await`; released on drop unless `disarm()`ed
+/// after the resource is inserted into the table (ownership then
+/// transfers to the close/finalizer path). A dropped or cancelled
+/// future therefore never leaks a slot (WIN32-08).
+struct RegKeySlotGuard {
+    state: Rc<RefCell<OpState>>,
+    armed: bool,
+}
+
+impl RegKeySlotGuard {
+    fn acquire(state: &Rc<RefCell<OpState>>) -> Result<Self, Win32BindingError> {
+        acquire_reg_key_slot(&mut state.borrow_mut())?;
+        Ok(Self {
+            state: Rc::clone(state),
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RegKeySlotGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut state) = self.state.try_borrow_mut()
+        {
+            release_reg_key_slot(&mut state);
+        }
+    }
+}
+
+/// RAII cleanup guard over a freshly inserted registry-key resource,
+/// carried inside the [`Win32Payload`] and ONLY disarmed after V8
+/// marshaling of the outcome returns `Ok(...)` (see `ToV8 for
+/// Win32Outcome`). If marshaling fails, the JS side never receives
+/// the resource id, so dropping the guard removes the resource from
+/// the table (closing the native handle) and releases its slot —
+/// the handle cannot leak into an exhausted slot count. On success
+/// `disarm()` transfers ownership to the normal close path.
+struct RegKeyCleanupGuard {
+    state: Rc<RefCell<OpState>>,
+    rid: ResourceId,
+    armed: bool,
+}
+
+impl RegKeyCleanupGuard {
+    fn new(state: Rc<RefCell<OpState>>, rid: ResourceId) -> Self {
+        Self {
+            state,
+            rid,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RegKeyCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut state) = self.state.try_borrow_mut()
+        {
+            if let Ok(res) = state.resource_table.take::<RegistryKeyResource>(self.rid)
+                && let Ok(mut inner) = res.inner.lock()
+            {
+                let _ = inner.take();
+            }
+            release_reg_key_slot(&mut state);
+        }
+    }
+}
+
 fn null_obj<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
     let proto = v8::null(scope);
     v8::Object::with_prototype_and_properties(scope, proto.into(), &[], &[])
@@ -170,10 +241,25 @@ fn set_prop<'s>(
     obj: v8::Local<'s, v8::Object>,
     key: &str,
     val: v8::Local<'s, v8::Value>,
-) {
-    if let Some(k) = v8::String::new(scope, key) {
-        obj.create_data_property(scope, k.into(), val);
+) -> Result<(), Win32BindingError> {
+    // Key allocation and insertion failures are explicit errors,
+    // never silently discarded (WIN32-15).
+    let k = v8::String::new(scope, key).ok_or_else(|| {
+        Win32BindingError::Win32(Win32Error::System {
+            code: 0,
+            message: "failed to allocate property key".to_owned(),
+        })
+    })?;
+    if !obj
+        .create_data_property(scope, k.into(), val)
+        .unwrap_or(false)
+    {
+        return Err(Win32BindingError::Win32(Win32Error::System {
+            code: 0,
+            message: "failed to create data property".to_owned(),
+        }));
     }
+    Ok(())
 }
 
 fn set_str<'s>(
@@ -181,10 +267,17 @@ fn set_str<'s>(
     obj: v8::Local<'s, v8::Object>,
     key: &str,
     val: &str,
-) {
-    if let Some(v) = v8::String::new(scope, val) {
-        set_prop(scope, obj, key, v.into());
-    }
+) -> Result<(), Win32BindingError> {
+    // Allocation failure must surface as an error, never a silently
+    // missing property (WIN32-15).
+    let v = v8::String::new(scope, val).ok_or_else(|| {
+        Win32BindingError::Win32(Win32Error::System {
+            code: 0,
+            message: "failed to allocate string".to_owned(),
+        })
+    })?;
+    set_prop(scope, obj, key, v.into())?;
+    Ok(())
 }
 
 fn set_opt_str<'s>(
@@ -192,12 +285,13 @@ fn set_opt_str<'s>(
     obj: v8::Local<'s, v8::Object>,
     key: &str,
     val: Option<&str>,
-) {
+) -> Result<(), Win32BindingError> {
     match val {
         Some(s) => set_str(scope, obj, key, s),
         None => {
             let null = v8::null(scope).into();
-            set_prop(scope, obj, key, null);
+            set_prop(scope, obj, key, null)?;
+            Ok(())
         }
     }
 }
@@ -207,9 +301,9 @@ fn set_bool<'s>(
     obj: v8::Local<'s, v8::Object>,
     key: &str,
     val: bool,
-) {
+) -> Result<(), Win32BindingError> {
     let v = v8::Boolean::new(scope, val).into();
-    set_prop(scope, obj, key, v);
+    set_prop(scope, obj, key, v)
 }
 
 fn set_u64_num<'s>(
@@ -217,9 +311,9 @@ fn set_u64_num<'s>(
     obj: v8::Local<'s, v8::Object>,
     key: &str,
     val: u64,
-) {
+) -> Result<(), Win32BindingError> {
     let v = v8::Number::new(scope, val as f64).into();
-    set_prop(scope, obj, key, v);
+    set_prop(scope, obj, key, v)
 }
 
 fn set_opt_u64_num<'s>(
@@ -227,12 +321,12 @@ fn set_opt_u64_num<'s>(
     obj: v8::Local<'s, v8::Object>,
     key: &str,
     val: Option<u64>,
-) {
+) -> Result<(), Win32BindingError> {
     match val {
         Some(n) => set_u64_num(scope, obj, key, n),
         None => {
             let null = v8::null(scope).into();
-            set_prop(scope, obj, key, null);
+            set_prop(scope, obj, key, null)
         }
     }
 }
@@ -240,25 +334,59 @@ fn set_opt_u64_num<'s>(
 fn freeze_val<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: v8::Local<'s, v8::Object>,
-) -> v8::Local<'s, v8::Value> {
-    let _ = obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
-    obj.into()
+) -> Result<v8::Local<'s, v8::Value>, Win32BindingError> {
+    if obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+        return Err(Win32BindingError::Win32(Win32Error::System {
+            code: 0,
+            message: "failed to freeze object".to_owned(),
+        }));
+    }
+    Ok(obj.into())
+}
+
+/// Defines an own non-enumerable `then: undefined` so Promise
+/// resolution never assimilates an inherited `Object.prototype.then`.
+/// Call BEFORE freezing.
+fn shield_then<'s>(scope: &v8::PinScope<'s, '_>, val: v8::Local<'s, v8::Value>) {
+    let Ok(obj) = v8::Local::<v8::Object>::try_from(val) else {
+        return;
+    };
+    if let Some(key) = v8::String::new(scope, "then") {
+        obj.define_own_property(
+            scope,
+            key.into(),
+            v8::undefined(scope).into(),
+            v8::PropertyAttribute::DONT_ENUM,
+        );
+    }
 }
 
 fn freeze_str_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     items: &[String],
-) -> v8::Local<'s, v8::Value> {
+) -> Result<v8::Local<'s, v8::Value>, Win32BindingError> {
     let mut elems = Vec::with_capacity(items.len());
     for item in items {
+        // Never substitute "" on allocation failure (WIN32-15).
         let s = v8::String::new(scope, item)
             .map(Into::into)
-            .unwrap_or_else(|| v8::String::empty(scope).into());
+            .ok_or_else(|| {
+                Win32BindingError::Win32(Win32Error::System {
+                    code: 0,
+                    message: "failed to allocate string array element".to_owned(),
+                })
+            })?;
         elems.push(s);
     }
     let arr = v8::Array::new_with_elements(scope, &elems);
-    let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
-    arr.into()
+    shield_then(scope, arr.into());
+    if arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+        return Err(Win32BindingError::Win32(Win32Error::System {
+            code: 0,
+            message: "failed to freeze array".to_owned(),
+        }));
+    }
+    Ok(arr.into())
 }
 
 fn bytes_to_v8<'s>(
@@ -275,19 +403,15 @@ fn bytes_to_v8<'s>(
         let buf = v8::ArrayBuffer::with_backing_store(scope, &shared);
         v8::Uint8Array::new(scope, buf, 0, len)
     };
-    arr.map(Into::into)
-        .ok_or(Win32BindingError::Win32(Win32Error::System {
-            code: 0,
-            message: "failed to allocate Uint8Array".to_owned(),
-        }))
-}
-
-fn plain_object_prototype<'s>(
-    scope: &v8::PinScope<'s, '_>,
-) -> Result<v8::Local<'s, v8::Value>, Win32BindingError> {
-    let obj = v8::Object::new(scope);
-    obj.get_prototype(scope)
-        .ok_or(Win32BindingError::Type("options must be a plain object"))
+    arr.map(|arr| {
+        let val: v8::Local<'s, v8::Value> = arr.into();
+        shield_then(scope, val);
+        val
+    })
+    .ok_or(Win32BindingError::Win32(Win32Error::System {
+        code: 0,
+        message: "failed to allocate Uint8Array".to_owned(),
+    }))
 }
 
 fn own_descriptor_bool(
@@ -328,6 +452,7 @@ fn parse_options_v8<'s>(
     value: v8::Local<'s, v8::Value>,
     allow_undefined: bool,
     type_msg: &'static str,
+    allowed_keys: &[&str],
     mut on_field: impl FnMut(
         &v8::PinScope<'s, '_>,
         &str,
@@ -344,15 +469,14 @@ fn parse_options_v8<'s>(
     if !value.is_object() || value.is_proxy() || value.is_array() || value.is_function() {
         return Err(Win32BindingError::Type(type_msg));
     }
+    // Reject exotic objects outright via the ONE shared plain-object
+    // brand check (see `plain_object::is_plain_object_v8`).
+    if !crate::plain_object::is_plain_object_v8(scope, value) {
+        return Err(Win32BindingError::Type(type_msg));
+    }
     let Ok(obj) = v8::Local::<v8::Object>::try_from(value) else {
         return Err(Win32BindingError::Type(type_msg));
     };
-    let Some(proto) = obj.get_prototype(scope) else {
-        return Err(Win32BindingError::Type(type_msg));
-    };
-    if !proto.is_null() && proto != plain_object_prototype(scope)? {
-        return Err(Win32BindingError::Type(type_msg));
-    }
     let args = v8::GetPropertyNamesArgs {
         mode: v8::KeyCollectionMode::OwnOnly,
         property_filter: v8::PropertyFilter::ALL_PROPERTIES,
@@ -362,6 +486,12 @@ fn parse_options_v8<'s>(
     let Some(names) = obj.get_own_property_names(scope, args) else {
         return Err(Win32BindingError::Type(type_msg));
     };
+    if names.length() as usize > 256 {
+        return Err(Win32BindingError::Win32(Win32Error::LimitExceeded(
+            "options exceed maximum property count".to_owned(),
+        )));
+    }
+    let mut cumulative_key_bytes: usize = 0;
     for i in 0..names.length() {
         let Some(name_val) = names.get_index(scope, i) else {
             return Err(Win32BindingError::Type(type_msg));
@@ -394,8 +524,44 @@ fn parse_options_v8<'s>(
         }
         let field_val = own_descriptor_field(scope, desc, "value")?
             .unwrap_or_else(|| v8::undefined(scope).into());
-        let key = name.to_rust_string_lossy(scope);
+        // Pre-check the key's byte length against the cumulative
+        // budget BEFORE copying it (matching `platform_os/mod.rs`
+        // and Lite): `utf8_length` reads V8's cached length with
+        // no allocation, and the lossy fallback conversion is
+        // removed entirely so an over-budget key is never copied.
+        let Ok(key_str) = v8::Local::<v8::String>::try_from(name_val) else {
+            return Err(Win32BindingError::Type("options key must be a string"));
+        };
+        let utf8_len = key_str.utf8_length(scope);
+        cumulative_key_bytes = cumulative_key_bytes.saturating_add(utf8_len);
+        if cumulative_key_bytes > MAX_OPTIONS_KEY_BYTES {
+            return Err(Win32BindingError::Win32(Win32Error::LimitExceeded(
+                "options key exceeds maximum length".to_owned(),
+            )));
+        }
+        let cap = utf8_len.checked_add(4).ok_or_else(|| {
+            Win32BindingError::Win32(Win32Error::LimitExceeded(
+                "options key length overflow".to_owned(),
+            ))
+        })?;
+        let mut buf = vec![0u8; cap];
+        let written = key_str.write_utf8_v2(scope, &mut buf, v8::WriteFlags::default(), None);
+        buf.truncate(written);
+        let key = std::str::from_utf8(&buf)
+            .map_err(|_| {
+                Win32BindingError::Type("options key contains an unpaired UTF-16 surrogate")
+            })?
+            .to_owned();
+        if !allowed_keys.contains(&key.as_str()) {
+            return Err(Win32BindingError::Type("unknown property in options"));
+        }
         on_field(scope, &key, field_val)?;
+    }
+    // Post-validation serializer brand probe (see
+    // `plain_object::is_plain_object_post_validate_v8`): only after
+    // prototype/brand/allowlist/accessor checks passed.
+    if !crate::plain_object::is_plain_object_post_validate_v8(scope, obj) {
+        return Err(Win32BindingError::Type(type_msg));
     }
     Ok(())
 }
@@ -420,17 +586,61 @@ fn read_str(
     let cap = len
         .checked_add(4)
         .ok_or(Win32BindingError::Range("string length overflow"))?;
-    let mut buf = Vec::new();
+    // The conversion buffer is `Zeroizing` from the start, so a
+    // rejected (unpaired-surrogate) input is scrubbed on the error
+    // drop instead of leaking (potentially secret) bytes in a plain
+    // `Vec` — credential strings pass through this reader.
+    let mut buf = Zeroizing::new(Vec::new());
     buf.try_reserve_exact(cap)
         .map_err(|_| Win32BindingError::Range("string buffer allocation failed"))?;
     buf.resize(cap, 0);
     let written = s.write_utf8_v2(scope, &mut buf, v8::WriteFlags::default(), None);
     buf.truncate(written);
-    String::from_utf8(buf).map_err(|_| {
+    std::str::from_utf8(&buf)
+        .map(|text| text.to_owned())
+        .map_err(|_| {
+            Win32BindingError::Win32(Win32Error::InvalidArgument(
+                "string contains an unpaired UTF-16 surrogate".to_owned(),
+            ))
+        })
+}
+
+/// Reads a credential secret string directly into a `Zeroizing` byte
+/// buffer (exact UTF-8 length checked via `utf8_length()` BEFORE any
+/// copy), used by `SecretBytesArg` so no plain `String` intermediate
+/// ever holds secret bytes and rejected buffers are scrubbed.
+fn read_secret_str_bytes(
+    scope: &v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+    type_msg: &'static str,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, Win32BindingError> {
+    if !val.is_string() {
+        return Err(Win32BindingError::Type(type_msg));
+    }
+    let s =
+        v8::Local::<v8::String>::try_from(val).map_err(|_| Win32BindingError::Type(type_msg))?;
+    let len = s.utf8_length(scope);
+    if len > max_bytes {
+        return Err(Win32BindingError::Win32(Win32Error::LimitExceeded(
+            "string argument exceeds maximum byte limit".to_owned(),
+        )));
+    }
+    let cap = len
+        .checked_add(4)
+        .ok_or(Win32BindingError::Range("string length overflow"))?;
+    let mut buf = Zeroizing::new(Vec::new());
+    buf.try_reserve_exact(cap)
+        .map_err(|_| Win32BindingError::Range("string buffer allocation failed"))?;
+    buf.resize(cap, 0);
+    let written = s.write_utf8_v2(scope, &mut buf, v8::WriteFlags::default(), None);
+    buf.truncate(written);
+    std::str::from_utf8(&buf).map_err(|_| {
         Win32BindingError::Win32(Win32Error::InvalidArgument(
             "string contains an unpaired UTF-16 surrogate".to_owned(),
         ))
-    })
+    })?;
+    Ok(buf)
 }
 
 fn read_opt_str(
@@ -545,6 +755,7 @@ fn read_string_array(
         )));
     }
     let mut out = Vec::with_capacity(len);
+    let mut total_arg_bytes: usize = 0;
     for idx in 0..arr.length() {
         let Some(key) = v8::Integer::new_from_unsigned(scope, idx).to_string(scope) else {
             return Err(Win32BindingError::Type(type_msg));
@@ -568,6 +779,115 @@ fn read_string_array(
         }
         let elem = own_descriptor_field(scope, desc, "value")?
             .unwrap_or_else(|| v8::undefined(scope).into());
+        // Charge the element's UTF-16 byte cost against the combined
+        // service-argument budget BEFORE copying it out of JS, so
+        // repeated references to one large JS string cannot allocate
+        // hundreds of MiB of Rust Strings.
+        if elem.is_string()
+            && let Ok(elem_str) = v8::Local::<v8::String>::try_from(elem)
+        {
+            let cost = elem_str
+                .length()
+                .checked_add(1)
+                .and_then(|units| units.checked_mul(2))
+                .ok_or_else(|| {
+                    Win32BindingError::Win32(Win32Error::LimitExceeded(
+                        "service arguments exceed maximum total size".to_owned(),
+                    ))
+                })?;
+            total_arg_bytes = total_arg_bytes.checked_add(cost).ok_or_else(|| {
+                Win32BindingError::Win32(Win32Error::LimitExceeded(
+                    "service arguments exceed maximum total size".to_owned(),
+                ))
+            })?;
+            if total_arg_bytes > MAX_SERVICE_ARGS_TOTAL_BYTES {
+                return Err(Win32BindingError::Win32(Win32Error::LimitExceeded(
+                    "service arguments exceed maximum total size".to_owned(),
+                )));
+            }
+        }
+        out.push(read_str(scope, elem, type_msg, MAX_STRING_ARG_BYTES)?);
+    }
+    Ok(out)
+}
+
+/// Reads a `REG_MULTI_SZ` string array, charging each element's
+/// UTF-16 byte cost `(utf16_len + 1) * 2` (plus the final double-NUL
+/// terminator) against `MAX_REG_VALUE_BYTES` BEFORE copying that
+/// element into a Rust `String`. The cumulative byte cap therefore
+/// bounds total copied memory even though the JS array itself is
+/// unbounded — an over-budget array is rejected with
+/// `LimitExceeded` without ever copying the whole array first.
+fn read_multi_sz_array(
+    scope: &v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+    type_msg: &'static str,
+) -> Result<Vec<String>, Win32BindingError> {
+    if !val.is_array() || val.is_proxy() {
+        return Err(Win32BindingError::Type(type_msg));
+    }
+    let Ok(arr) = v8::Local::<v8::Array>::try_from(val) else {
+        return Err(Win32BindingError::Type(type_msg));
+    };
+    let len = arr.length() as usize;
+    if len > MAX_MULTI_SZ_ENTRIES {
+        return Err(Win32BindingError::Win32(Win32Error::LimitExceeded(
+            "string array exceeds maximum entry limit".to_owned(),
+        )));
+    }
+    let mut total: usize = 2;
+    let mut out = Vec::with_capacity(len);
+    for idx in 0..arr.length() {
+        let Some(key) = v8::Integer::new_from_unsigned(scope, idx).to_string(scope) else {
+            return Err(Win32BindingError::Type(type_msg));
+        };
+        let key_name: v8::Local<'_, v8::Name> = key.into();
+        if !arr.has_own_property(scope, key_name).unwrap_or(false) {
+            return Err(Win32BindingError::Type(type_msg));
+        }
+        let Some(desc_val) = arr.get_own_property_descriptor(scope, key_name) else {
+            return Err(Win32BindingError::Type(type_msg));
+        };
+        let Ok(desc) = v8::Local::<v8::Object>::try_from(desc_val) else {
+            return Err(Win32BindingError::Type(type_msg));
+        };
+        if own_descriptor_field(scope, desc, "get")?.is_some()
+            || own_descriptor_field(scope, desc, "set")?.is_some()
+        {
+            return Err(Win32BindingError::Type(
+                "array must not contain accessor properties",
+            ));
+        }
+        let elem = own_descriptor_field(scope, desc, "value")?
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        // Pre-copy byte-budget check from the JS string's UTF-16
+        // length: reject as soon as the cumulative encoded size
+        // would exceed the cap, BEFORE allocating/copying this
+        // element. `length()` is the UTF-16 code-unit count.
+        if !elem.is_string() {
+            return Err(Win32BindingError::Type(type_msg));
+        }
+        let elem_str = v8::Local::<v8::String>::try_from(elem)
+            .map_err(|_| Win32BindingError::Type(type_msg))?;
+        let cost = elem_str
+            .length()
+            .checked_add(1)
+            .and_then(|units| units.checked_mul(2))
+            .ok_or_else(|| {
+                Win32BindingError::Win32(Win32Error::LimitExceeded(
+                    "registry value exceeds 16 MiB".to_owned(),
+                ))
+            })?;
+        total = total.checked_add(cost).ok_or_else(|| {
+            Win32BindingError::Win32(Win32Error::LimitExceeded(
+                "registry value exceeds 16 MiB".to_owned(),
+            ))
+        })?;
+        if total > registry::MAX_REG_VALUE_BYTES {
+            return Err(Win32BindingError::Win32(Win32Error::LimitExceeded(
+                "registry value exceeds 16 MiB".to_owned(),
+            )));
+        }
         out.push(read_str(scope, elem, type_msg, MAX_STRING_ARG_BYTES)?);
     }
     Ok(out)
@@ -643,23 +963,6 @@ impl ParseV8Input for BoolArg {
     }
 }
 
-struct PeBytesArg(Vec<u8>);
-impl ParseV8Input for PeBytesArg {
-    fn parse_v8<'s>(
-        scope: &mut v8::PinScope<'s, '_>,
-        val: v8::Local<'s, v8::Value>,
-    ) -> Result<Self, Win32BindingError> {
-        // Allow slightly over MAX_PE_BYTES to preserve exact PeError::TooLarge code.
-        read_uint8_array(
-            scope,
-            val,
-            "bytes must be a Uint8Array",
-            pe::MAX_PE_BYTES + 1,
-        )
-        .map(Self)
-    }
-}
-
 struct CredQueryArg(CredQuery);
 impl ParseV8Input for CredQueryArg {
     fn parse_v8<'s>(
@@ -672,6 +975,7 @@ impl ParseV8Input for CredQueryArg {
             val,
             false,
             "target must be a plain object",
+            &["targetName", "service", "account"],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -722,6 +1026,14 @@ impl ParseV8Input for SaveSecretOptsArg {
             val,
             false,
             "options must be a plain object",
+            &[
+                "targetName",
+                "service",
+                "account",
+                "userName",
+                "comment",
+                "persistence",
+            ],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -773,11 +1085,23 @@ impl ParseV8Input for SaveSecretOptsArg {
                             "session" => Persistence::Session,
                             "local-machine" => Persistence::LocalMachine,
                             "enterprise" => Persistence::Enterprise,
-                            _ => {
-                                return Err(Win32BindingError::Win32(Win32Error::InvalidArgument(
-                                "persistence must be 'session', 'local-machine', or 'enterprise'"
-                                    .to_owned(),
-                            )));
+                            other => {
+                                let unknown = other
+                                    .strip_prefix("unknown(")
+                                    .and_then(|rest| rest.strip_suffix(")"))
+                                    .and_then(|digits| digits.parse::<u32>().ok())
+                                    .map(Persistence::Unknown);
+                                match unknown {
+                                    Some(p) => p,
+                                    None => {
+                                        return Err(Win32BindingError::Win32(
+                                            Win32Error::InvalidArgument(
+                                                "persistence must be 'session', 'local-machine', 'enterprise', or 'unknown(<u32>)'"
+                                                    .to_owned(),
+                                            ),
+                                        ));
+                                    }
+                                }
                             }
                         };
                     }
@@ -796,28 +1120,25 @@ impl ParseV8Input for SecretBytesArg {
         scope: &mut v8::PinScope<'s, '_>,
         val: v8::Local<'s, v8::Value>,
     ) -> Result<Self, Win32BindingError> {
-        let bytes = if val.is_string() {
-            read_str(
+        // Exact limit checked by the readers BEFORE copying bytes
+        // out of the JS value; the copy is wrapped in `Zeroizing`
+        // immediately.
+        let bytes: Zeroizing<Vec<u8>> = if val.is_string() {
+            read_secret_str_bytes(
                 scope,
                 val,
                 "secret must be a string or Uint8Array",
-                MAX_CREDENTIAL_BLOB_BYTES + 1,
+                MAX_CREDENTIAL_BLOB_BYTES,
             )?
-            .into_bytes()
         } else {
-            read_uint8_array(
+            Zeroizing::new(read_uint8_array(
                 scope,
                 val,
                 "secret must be a string or Uint8Array",
-                MAX_CREDENTIAL_BLOB_BYTES + 1,
-            )?
+                MAX_CREDENTIAL_BLOB_BYTES,
+            )?)
         };
-        if bytes.len() > MAX_CREDENTIAL_BLOB_BYTES {
-            return Err(Win32BindingError::Range(
-                "secret exceeds 2560 byte Credential Manager limit",
-            ));
-        }
-        Ok(Self(Zeroizing::new(bytes)))
+        Ok(Self(bytes))
     }
 }
 
@@ -859,6 +1180,7 @@ impl ParseV8Input for RegViewArg {
             val,
             true,
             "options must be a plain object",
+            &["view"],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -878,18 +1200,29 @@ struct OpenKeyOptsArg {
     rights: Rights,
     view: Wow64View,
 }
-impl ParseV8Input for OpenKeyOptsArg {
-    fn parse_v8<'s>(
-        scope: &mut v8::PinScope<'s, '_>,
-        val: v8::Local<'s, v8::Value>,
-    ) -> Result<Self, Win32BindingError> {
-        let mut rights = Rights::Read;
+
+/// `createKey` options: identical shape to [`OpenKeyOptsArg`] but the
+/// default rights are `Write` (create-for-write is the only sensible
+/// intent; a read-only handle cannot `setValue` or create subkeys).
+struct CreateKeyOptsArg {
+    rights: Rights,
+    view: Wow64View,
+}
+
+fn parse_open_key_opts(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+    default_rights: Rights,
+) -> Result<(Rights, Wow64View), Win32BindingError> {
+    {
+        let mut rights = default_rights;
         let mut view = Wow64View::Default;
         parse_options_v8(
             scope,
             val,
             true,
             "options must be a plain object",
+            &["view", "rights"],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -931,6 +1264,26 @@ impl ParseV8Input for OpenKeyOptsArg {
                 Ok(())
             },
         )?;
+        Ok((rights, view))
+    }
+}
+
+impl ParseV8Input for OpenKeyOptsArg {
+    fn parse_v8<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        val: v8::Local<'s, v8::Value>,
+    ) -> Result<Self, Win32BindingError> {
+        let (rights, view) = parse_open_key_opts(scope, val, Rights::Read)?;
+        Ok(Self { rights, view })
+    }
+}
+
+impl ParseV8Input for CreateKeyOptsArg {
+    fn parse_v8<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        val: v8::Local<'s, v8::Value>,
+    ) -> Result<Self, Win32BindingError> {
+        let (rights, view) = parse_open_key_opts(scope, val, Rights::Write)?;
         Ok(Self { rights, view })
     }
 }
@@ -943,17 +1296,30 @@ impl ParseV8Input for RegValueArg {
     ) -> Result<Self, Win32BindingError> {
         let mut kind: Option<String> = None;
         let mut payload: Option<v8::Local<'_, v8::Value>> = None;
+        let mut raw_type: Option<u32> = None;
         parse_options_v8(
             scope,
             val,
             false,
             "value must be a plain object",
+            &["type", "value", "rawType"],
             |scope, k, v| {
                 match k {
                     "type" => {
                         kind = Some(read_str(scope, v, "value.type must be a string", 32)?);
                     }
                     "value" => payload = Some(v),
+                    "rawType" => {
+                        let n = read_int_range(
+                            scope,
+                            v,
+                            0,
+                            i64::from(u32::MAX),
+                            "RegValue.rawType must be a number",
+                            "rawType must be an unsigned 32-bit integer",
+                        )?;
+                        raw_type = Some(n as u32);
+                    }
                     _ => return Err(Win32BindingError::Type("unknown property in RegValue")),
                 }
                 Ok(())
@@ -974,12 +1340,17 @@ impl ParseV8Input for RegValueArg {
                 "RegValue.value must be a string",
                 MAX_STRING_ARG_BYTES,
             )?),
-            "multi-sz" => RegValue::MultiSz(read_string_array(
-                scope,
-                payload,
-                "RegValue.value must be an array of strings",
-                MAX_MULTI_SZ_ENTRIES,
-            )?),
+            "multi-sz" => {
+                // Pre-copy cumulative UTF-16 byte cap: each element's
+                // cost is charged from its JS UTF-16 length before
+                // that element is copied (see `read_multi_sz_array`).
+                let items = read_multi_sz_array(
+                    scope,
+                    payload,
+                    "RegValue.value must be an array of strings",
+                )?;
+                RegValue::MultiSz(items)
+            }
             "binary" => RegValue::Binary(read_uint8_array(
                 scope,
                 payload,
@@ -1014,9 +1385,23 @@ impl ParseV8Input for RegValueArg {
                 }
                 RegValue::Qword(v)
             }
+            "raw" => {
+                let raw_type = raw_type.ok_or(Win32BindingError::Type(
+                    "RegValue.rawType is required for type 'raw'",
+                ))?;
+                RegValue::Raw {
+                    raw_type,
+                    bytes: read_uint8_array(
+                        scope,
+                        payload,
+                        "RegValue.value must be a Uint8Array",
+                        registry::MAX_REG_VALUE_BYTES,
+                    )?,
+                }
+            }
             _ => {
                 return Err(Win32BindingError::Win32(Win32Error::InvalidArgument(
-                    "RegValue.type must be 'sz', 'expand-sz', 'multi-sz', 'binary', 'dword', or 'qword'"
+                    "RegValue.type must be 'sz', 'expand-sz', 'multi-sz', 'binary', 'dword', 'qword', or 'raw'"
                         .to_owned(),
                 )));
             }
@@ -1063,40 +1448,6 @@ impl ParseV8Input for BroadcastTimeoutArg {
     }
 }
 
-struct VerifySigOptsArg(VerifySignatureOptions);
-impl ParseV8Input for VerifySigOptsArg {
-    fn parse_v8<'s>(
-        scope: &mut v8::PinScope<'s, '_>,
-        val: v8::Local<'s, v8::Value>,
-    ) -> Result<Self, Win32BindingError> {
-        let mut opts = VerifySignatureOptions::default();
-        parse_options_v8(
-            scope,
-            val,
-            true,
-            "options must be a plain object",
-            |scope, k, v| {
-                if v.is_undefined() {
-                    return Ok(());
-                }
-                match k {
-                    "revocationCheck" => {
-                        opts.revocation_check =
-                            read_bool(scope, v, "options.revocationCheck must be a boolean")?;
-                    }
-                    "disableWeakHashes" => {
-                        opts.disable_weak_hashes =
-                            read_bool(scope, v, "options.disableWeakHashes must be a boolean")?;
-                    }
-                    _ => return Err(Win32BindingError::Type("unknown property in options")),
-                }
-                Ok(())
-            },
-        )?;
-        Ok(Self(opts))
-    }
-}
-
 struct CreateUserOptsArg(CreateUserOptions);
 impl ParseV8Input for CreateUserOptsArg {
     fn parse_v8<'s>(
@@ -1116,6 +1467,15 @@ impl ParseV8Input for CreateUserOptsArg {
             val,
             false,
             "options must be a plain object",
+            &[
+                "name",
+                "password",
+                "fullName",
+                "comment",
+                "homeDir",
+                "disabled",
+                "dontExpirePassword",
+            ],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -1196,6 +1556,7 @@ impl ParseV8Input for UpdateUserOptsArg {
             val,
             false,
             "options must be a plain object",
+            &["password", "comment", "homeDir", "disabled"],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -1258,6 +1619,17 @@ impl ParseV8Input for CreateShortcutOptsArg {
             val,
             false,
             "options must be a plain object",
+            &[
+                "lnkPath",
+                "target",
+                "arguments",
+                "workingDir",
+                "description",
+                "iconLocation",
+                "iconIndex",
+                "hotkey",
+                "showCmd",
+            ],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -1339,9 +1711,10 @@ impl ParseV8Input for CreateShortcutOptsArg {
                             "normal" => ShortcutShowCmd::Normal,
                             "maximized" => ShortcutShowCmd::Maximized,
                             "minimized" => ShortcutShowCmd::Minimized,
+                            "minimized-active" => ShortcutShowCmd::MinimizedActive,
                             _ => {
                                 return Err(Win32BindingError::Win32(Win32Error::InvalidArgument(
-                                    "showCmd must be 'normal', 'maximized', or 'minimized'"
+                                    "showCmd must be 'normal', 'maximized', 'minimized', or 'minimized-active'"
                                         .to_owned(),
                                 )));
                             }
@@ -1477,6 +1850,14 @@ impl ParseV8Input for CreateServiceOptsArg {
             val,
             false,
             "options must be a plain object",
+            &[
+                "name",
+                "displayName",
+                "binaryPath",
+                "startType",
+                "account",
+                "password",
+            ],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -1556,6 +1937,13 @@ fn parse_task_trigger(
         val,
         false,
         "trigger must be a plain object",
+        &[
+            "kind",
+            "startBoundary",
+            "intervalDays",
+            "weeksInterval",
+            "userId",
+        ],
         |scope, k, v| {
             if v.is_undefined() {
                 return Ok(());
@@ -1652,6 +2040,18 @@ impl ParseV8Input for RegisterTaskOptsArg {
             val,
             false,
             "options must be a plain object",
+            &[
+                "name",
+                "command",
+                "arguments",
+                "workingDir",
+                "description",
+                "author",
+                "userId",
+                "runLevelHighest",
+                "enabled",
+                "trigger",
+            ],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -1746,12 +2146,15 @@ impl ParseV8Input for RegisterOptsForceArg {
         scope: &mut v8::PinScope<'s, '_>,
         val: v8::Local<'s, v8::Value>,
     ) -> Result<Self, Win32BindingError> {
-        let mut force = true;
+        // Default is fail-closed: overwriting an existing task requires
+        // an explicit `{ force: true }` (WIN32-18).
+        let mut force = false;
         parse_options_v8(
             scope,
             val,
             true,
             "registerOptions must be a plain object",
+            &["force"],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
@@ -1788,11 +2191,13 @@ enum Win32Payload {
     OptRegValue(Option<RegValue>),
     NamedRegValues(Vec<(String, RegValue)>),
     KeyStat(KeyStat),
-    RegKeyRid(ResourceId),
-    CreateKey { rid: ResourceId, created: bool },
+    RegKeyRid(ResourceId, Option<RegKeyCleanupGuard>),
+    CreateKey {
+        rid: ResourceId,
+        created: bool,
+        cleanup_guard: Option<RegKeyCleanupGuard>,
+    },
     EnvMap(BTreeMap<String, String>),
-    PeVersion(PeVersionInfo),
-    Signature(SignatureInfo),
     Users(Vec<LocalUserInfo>),
     OptUser(Option<LocalUserInfo>),
     Groups(Vec<LocalGroupInfo>),
@@ -1817,6 +2222,18 @@ impl Win32Outcome {
     }
 }
 
+fn str_payload<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    s: &str,
+) -> Result<v8::Local<'s, v8::Value>, Win32BindingError> {
+    v8::String::new(scope, s).map(Into::into).ok_or_else(|| {
+        Win32BindingError::Win32(Win32Error::System {
+            code: 0,
+            message: "failed to allocate string".to_owned(),
+        })
+    })
+}
+
 fn reg_value_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: RegValue,
@@ -1824,164 +2241,123 @@ fn reg_value_to_v8<'s>(
     let obj = null_obj(scope);
     match val {
         RegValue::Sz(s) => {
-            set_str(scope, obj, "type", "sz");
-            set_str(scope, obj, "value", &s);
+            set_str(scope, obj, "type", "sz")?;
+            set_str(scope, obj, "value", &s)?;
         }
         RegValue::ExpandSz(s) => {
-            set_str(scope, obj, "type", "expand-sz");
-            set_str(scope, obj, "value", &s);
+            set_str(scope, obj, "type", "expand-sz")?;
+            set_str(scope, obj, "value", &s)?;
         }
         RegValue::MultiSz(list) => {
-            set_str(scope, obj, "type", "multi-sz");
-            let arr = freeze_str_array(scope, &list);
-            set_prop(scope, obj, "value", arr);
+            set_str(scope, obj, "type", "multi-sz")?;
+            let arr = freeze_str_array(scope, &list)?;
+            set_prop(scope, obj, "value", arr)?;
         }
         RegValue::Binary(bytes) => {
-            set_str(scope, obj, "type", "binary");
+            set_str(scope, obj, "type", "binary")?;
             let u8arr = bytes_to_v8(scope, bytes)?;
-            set_prop(scope, obj, "value", u8arr);
+            set_prop(scope, obj, "value", u8arr)?;
         }
         RegValue::Dword(n) => {
-            set_str(scope, obj, "type", "dword");
-            set_u64_num(scope, obj, "value", u64::from(n));
+            set_str(scope, obj, "type", "dword")?;
+            set_u64_num(scope, obj, "value", u64::from(n))?;
         }
         RegValue::Qword(n) => {
-            set_str(scope, obj, "type", "qword");
+            set_str(scope, obj, "type", "qword")?;
             let bi = v8::BigInt::new_from_u64(scope, n);
-            set_prop(scope, obj, "value", bi.into());
+            set_prop(scope, obj, "value", bi.into())?;
+        }
+        RegValue::Raw { raw_type, bytes } => {
+            set_str(scope, obj, "type", "raw")?;
+            set_u64_num(scope, obj, "rawType", u64::from(raw_type))?;
+            let u8arr = bytes_to_v8(scope, bytes)?;
+            set_prop(scope, obj, "value", u8arr)?;
         }
     }
-    Ok(freeze_val(scope, obj))
+    freeze_val(scope, obj)
 }
 
 fn cred_entry_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     e: &CredEntry,
-) -> v8::Local<'s, v8::Value> {
+) -> Result<v8::Local<'s, v8::Value>, Win32BindingError> {
     let obj = null_obj(scope);
-    set_str(scope, obj, "targetName", &e.target_name);
-    set_opt_str(scope, obj, "service", e.service.as_deref());
-    set_opt_str(scope, obj, "account", e.account.as_deref());
-    set_opt_str(scope, obj, "userName", e.user_name.as_deref());
-    set_opt_str(scope, obj, "comment", e.comment.as_deref());
-    set_str(scope, obj, "persistence", e.persistence.as_str());
-    set_opt_u64_num(scope, obj, "lastWrittenUnixMs", e.last_written_unix_ms);
+    set_str(scope, obj, "targetName", &e.target_name)?;
+    set_opt_str(scope, obj, "service", e.service.as_deref())?;
+    set_opt_str(scope, obj, "account", e.account.as_deref())?;
+    set_opt_str(scope, obj, "userName", e.user_name.as_deref())?;
+    set_opt_str(scope, obj, "comment", e.comment.as_deref())?;
+    set_str(scope, obj, "persistence", &e.persistence.as_str())?;
+    set_opt_u64_num(scope, obj, "lastWrittenUnixMs", e.last_written_unix_ms)?;
     freeze_val(scope, obj)
 }
 
-fn user_to_v8<'s>(scope: &mut v8::PinScope<'s, '_>, u: &LocalUserInfo) -> v8::Local<'s, v8::Value> {
+fn user_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    u: &LocalUserInfo,
+) -> Result<v8::Local<'s, v8::Value>, Win32BindingError> {
     let obj = null_obj(scope);
-    set_str(scope, obj, "name", &u.name);
-    set_opt_str(scope, obj, "fullName", u.full_name.as_deref());
-    set_opt_str(scope, obj, "comment", u.comment.as_deref());
-    set_opt_str(scope, obj, "homeDir", u.home_dir.as_deref());
-    set_bool(scope, obj, "disabled", u.disabled);
-    set_bool(scope, obj, "passwordCantChange", u.password_cant_change);
-    set_bool(scope, obj, "dontExpirePassword", u.dont_expire_password);
-    set_bool(scope, obj, "lockout", u.lockout);
+    set_str(scope, obj, "name", &u.name)?;
+    set_opt_str(scope, obj, "fullName", u.full_name.as_deref())?;
+    set_opt_str(scope, obj, "comment", u.comment.as_deref())?;
+    set_opt_str(scope, obj, "homeDir", u.home_dir.as_deref())?;
+    set_bool(scope, obj, "disabled", u.disabled)?;
+    set_bool(scope, obj, "passwordCantChange", u.password_cant_change)?;
+    set_bool(scope, obj, "dontExpirePassword", u.dont_expire_password)?;
+    set_bool(scope, obj, "lockout", u.lockout)?;
     set_u64_num(
         scope,
         obj,
         "passwordAgeSecs",
         u64::from(u.password_age_secs),
-    );
-    set_u64_num(scope, obj, "privilege", u64::from(u.privilege));
+    )?;
+    set_u64_num(scope, obj, "privilege", u64::from(u.privilege))?;
     freeze_val(scope, obj)
 }
 
 fn service_status_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     s: &ServiceStatus,
-) -> v8::Local<'s, v8::Value> {
+) -> Result<v8::Local<'s, v8::Value>, Win32BindingError> {
     let obj = null_obj(scope);
-    set_str(scope, obj, "name", &s.name);
-    set_opt_str(scope, obj, "displayName", s.display_name.as_deref());
-    set_str(scope, obj, "state", s.state.as_str());
-    set_u64_num(scope, obj, "serviceType", u64::from(s.service_type));
+    set_str(scope, obj, "name", &s.name)?;
+    set_opt_str(scope, obj, "displayName", s.display_name.as_deref())?;
+    set_str(scope, obj, "state", s.state.as_str())?;
+    set_u64_num(scope, obj, "serviceType", u64::from(s.service_type))?;
     set_u64_num(
         scope,
         obj,
         "controlsAccepted",
         u64::from(s.controls_accepted),
-    );
-    set_u64_num(scope, obj, "win32ExitCode", u64::from(s.win32_exit_code));
+    )?;
+    set_u64_num(scope, obj, "win32ExitCode", u64::from(s.win32_exit_code))?;
     set_u64_num(
         scope,
         obj,
         "serviceExitCode",
         u64::from(s.service_exit_code),
-    );
-    set_u64_num(scope, obj, "checkPoint", u64::from(s.check_point));
-    set_u64_num(scope, obj, "waitHintMs", u64::from(s.wait_hint_ms));
-    set_opt_u64_num(scope, obj, "pid", s.pid.map(u64::from));
+    )?;
+    set_u64_num(scope, obj, "checkPoint", u64::from(s.check_point))?;
+    set_u64_num(scope, obj, "waitHintMs", u64::from(s.wait_hint_ms))?;
+    set_opt_u64_num(scope, obj, "pid", s.pid.map(u64::from))?;
     freeze_val(scope, obj)
 }
 
 fn task_info_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     t: &ScheduledTaskInfo,
-) -> v8::Local<'s, v8::Value> {
+) -> Result<v8::Local<'s, v8::Value>, Win32BindingError> {
     let obj = null_obj(scope);
-    set_str(scope, obj, "name", &t.name);
-    set_opt_str(scope, obj, "command", t.command.as_deref());
-    set_opt_str(scope, obj, "arguments", t.arguments.as_deref());
-    set_opt_str(scope, obj, "workingDir", t.working_dir.as_deref());
-    set_opt_str(scope, obj, "description", t.description.as_deref());
-    set_opt_str(scope, obj, "author", t.author.as_deref());
-    set_opt_str(scope, obj, "userId", t.user_id.as_deref());
-    set_bool(scope, obj, "enabled", t.enabled);
-    set_bool(scope, obj, "runLevelHighest", t.run_level_highest);
-    set_str(scope, obj, "rawXml", &t.raw_xml);
-    freeze_val(scope, obj)
-}
-
-fn pe_version_to_v8<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    info: &PeVersionInfo,
-) -> v8::Local<'s, v8::Value> {
-    let obj = null_obj(scope);
-    set_u64_num(scope, obj, "machine", u64::from(info.machine));
-    set_str(scope, obj, "machineArch", info.machine_arch);
-    set_u64_num(scope, obj, "subsystem", u64::from(info.subsystem));
-    match &info.fixed {
-        Some(f) => {
-            let fixed = null_obj(scope);
-            set_str(scope, fixed, "fileVersion", &f.file_version_string());
-            set_str(scope, fixed, "productVersion", &f.product_version_string());
-            set_u64_num(scope, fixed, "fileFlags", u64::from(f.file_flags));
-            set_u64_num(scope, fixed, "fileOs", u64::from(f.file_os));
-            set_u64_num(scope, fixed, "fileType", u64::from(f.file_type));
-            set_u64_num(scope, fixed, "fileSubtype", u64::from(f.file_subtype));
-            let fval = freeze_val(scope, fixed);
-            set_prop(scope, obj, "fixed", fval);
-        }
-        None => {
-            let null = v8::null(scope).into();
-            set_prop(scope, obj, "fixed", null);
-        }
-    }
-    let strings = null_obj(scope);
-    for (k, v) in &info.strings {
-        set_str(scope, strings, k, v);
-    }
-    let strings_val = freeze_val(scope, strings);
-    set_prop(scope, obj, "strings", strings_val);
-
-    let mut tables = Vec::with_capacity(info.string_tables.len());
-    for tbl in &info.string_tables {
-        let tobj = null_obj(scope);
-        set_str(scope, tobj, "languageCodepage", &tbl.language_codepage);
-        let entries = null_obj(scope);
-        for (k, v) in &tbl.entries {
-            set_str(scope, entries, k, v);
-        }
-        let entries_val = freeze_val(scope, entries);
-        set_prop(scope, tobj, "entries", entries_val);
-        tables.push(freeze_val(scope, tobj));
-    }
-    let tables_arr = v8::Array::new_with_elements(scope, &tables);
-    let _ = tables_arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
-    set_prop(scope, obj, "stringTables", tables_arr.into());
+    set_str(scope, obj, "name", &t.name)?;
+    set_opt_str(scope, obj, "command", t.command.as_deref())?;
+    set_opt_str(scope, obj, "arguments", t.arguments.as_deref())?;
+    set_opt_str(scope, obj, "workingDir", t.working_dir.as_deref())?;
+    set_opt_str(scope, obj, "description", t.description.as_deref())?;
+    set_opt_str(scope, obj, "author", t.author.as_deref())?;
+    set_opt_str(scope, obj, "userId", t.user_id.as_deref())?;
+    set_bool(scope, obj, "enabled", t.enabled)?;
+    set_bool(scope, obj, "runLevelHighest", t.run_level_highest)?;
+    set_str(scope, obj, "rawXml", &t.raw_xml)?;
     freeze_val(scope, obj)
 }
 
@@ -1997,62 +2373,91 @@ impl<'a> ToV8<'a> for Win32Outcome {
             Ok(p) => p,
             Err(err) => {
                 let (name, code, msg) = err.error_parts();
-                set_bool(scope, out, "ok", false);
-                set_str(scope, out, "name", name);
+                set_bool(scope, out, "ok", false)
+                    .map_err(|e| JsErrorBox::generic(e.to_string()))?;
+                set_str(scope, out, "name", name)
+                    .map_err(|e| JsErrorBox::generic(e.to_string()))?;
                 if let Some(code) = code {
-                    set_str(scope, out, "code", code);
+                    set_str(scope, out, "code", code)
+                        .map_err(|e| JsErrorBox::generic(e.to_string()))?;
                 }
-                set_str(scope, out, "message", &msg);
+                set_str(scope, out, "message", &msg)
+                    .map_err(|e| JsErrorBox::generic(e.to_string()))?;
                 return Ok(out.into());
             }
+        };
+
+        // Extract any registry cleanup guard BEFORE marshaling so it
+        // outlives the payload match: it is disarmed only after the
+        // full outcome marshaling below returns Ok, and dropped
+        // armed (removing the resource + releasing its slot) if
+        // marshaling fails and the JS side never sees the rid.
+        let (payload, mut reg_cleanup_guard) = match payload {
+            Win32Payload::RegKeyRid(rid, guard) => (Win32Payload::RegKeyRid(rid, None), guard),
+            Win32Payload::CreateKey {
+                rid,
+                created,
+                cleanup_guard,
+            } => (
+                Win32Payload::CreateKey {
+                    rid,
+                    created,
+                    cleanup_guard: None,
+                },
+                cleanup_guard,
+            ),
+            other => (other, None),
         };
 
         let val_res: Result<v8::Local<'a, v8::Value>, Win32BindingError> = (|| match payload {
             Win32Payload::Unit => Ok(v8::undefined(scope).into()),
             Win32Payload::Bool(b) => Ok(v8::Boolean::new(scope, b).into()),
-            Win32Payload::Str(s) => Ok(v8::String::new(scope, &s)
-                .map(Into::into)
-                .unwrap_or_else(|| v8::String::empty(scope).into())),
-            Win32Payload::OptStr(opt) => Ok(match opt {
-                Some(s) => v8::String::new(scope, &s)
-                    .map(Into::into)
-                    .unwrap_or_else(|| v8::String::empty(scope).into()),
-                None => v8::null(scope).into(),
-            }),
-            Win32Payload::OptSecretStr(opt) => Ok(match opt {
-                Some(s) => v8::String::new(scope, &s)
-                    .map(Into::into)
-                    .unwrap_or_else(|| v8::String::empty(scope).into()),
-                None => v8::null(scope).into(),
-            }),
-            Win32Payload::StrList(items) => Ok(freeze_str_array(scope, &items)),
+            Win32Payload::Str(s) => str_payload(scope, &s),
+            Win32Payload::OptStr(opt) => match opt {
+                Some(s) => str_payload(scope, &s),
+                None => Ok(v8::null(scope).into()),
+            },
+            Win32Payload::OptSecretStr(opt) => match opt {
+                Some(s) => str_payload(scope, &s),
+                None => Ok(v8::null(scope).into()),
+            },
+            Win32Payload::StrList(items) => freeze_str_array(scope, &items),
             Win32Payload::CredSecret(opt) => match opt {
                 None => Ok(v8::null(scope).into()),
                 Some(sec) => {
                     let obj = null_obj(scope);
-                    set_str(scope, obj, "targetName", &sec.target_name);
-                    set_opt_str(scope, obj, "service", sec.service.as_deref());
-                    set_opt_str(scope, obj, "account", sec.account.as_deref());
-                    set_opt_str(scope, obj, "userName", sec.user_name.as_deref());
-                    set_opt_str(scope, obj, "comment", sec.comment.as_deref());
-                    set_str(scope, obj, "persistence", sec.persistence.as_str());
+                    set_str(scope, obj, "targetName", &sec.target_name)?;
+                    set_opt_str(scope, obj, "service", sec.service.as_deref())?;
+                    set_opt_str(scope, obj, "account", sec.account.as_deref())?;
+                    set_opt_str(scope, obj, "userName", sec.user_name.as_deref())?;
+                    set_opt_str(scope, obj, "comment", sec.comment.as_deref())?;
+                    set_str(scope, obj, "persistence", &sec.persistence.as_str())?;
                     let bytes = bytes_to_v8(scope, sec.secret.to_vec())?;
-                    set_prop(scope, obj, "secret", bytes);
-                    set_opt_u64_num(scope, obj, "lastWrittenUnixMs", sec.last_written_unix_ms);
-                    Ok(freeze_val(scope, obj))
+                    set_prop(scope, obj, "secret", bytes)?;
+                    set_opt_u64_num(scope, obj, "lastWrittenUnixMs", sec.last_written_unix_ms)?;
+                    freeze_val(scope, obj)
                 }
             },
             Win32Payload::CredEntries(entries) => {
-                let elems: Vec<_> = entries.iter().map(|e| cred_entry_to_v8(scope, e)).collect();
+                let mut elems = Vec::with_capacity(entries.len());
+                for e in &entries {
+                    elems.push(cred_entry_to_v8(scope, e)?);
+                }
                 let arr = v8::Array::new_with_elements(scope, &elems);
-                let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                shield_then(scope, arr.into());
+                if arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+                    return Err(Win32BindingError::Win32(Win32Error::System {
+                        code: 0,
+                        message: "failed to freeze array".to_owned(),
+                    }));
+                }
                 Ok(arr.into())
             }
             Win32Payload::RegPath(p) => {
                 let obj = null_obj(scope);
-                set_str(scope, obj, "root", p.root.as_str());
-                set_str(scope, obj, "subkey", &p.subkey);
-                Ok(freeze_val(scope, obj))
+                set_str(scope, obj, "root", p.root.as_str())?;
+                set_str(scope, obj, "subkey", &p.subkey)?;
+                freeze_val(scope, obj)
             }
             Win32Payload::OptRegValue(opt) => match opt {
                 None => Ok(v8::null(scope).into()),
@@ -2062,186 +2467,229 @@ impl<'a> ToV8<'a> for Win32Outcome {
                 let mut elems = Vec::with_capacity(items.len());
                 for (name, data) in items {
                     let item = null_obj(scope);
-                    set_str(scope, item, "name", &name);
+                    set_str(scope, item, "name", &name)?;
                     let d = reg_value_to_v8(scope, data)?;
-                    set_prop(scope, item, "data", d);
-                    elems.push(freeze_val(scope, item));
+                    set_prop(scope, item, "data", d)?;
+                    elems.push(freeze_val(scope, item)?);
                 }
                 let arr = v8::Array::new_with_elements(scope, &elems);
-                let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                shield_then(scope, arr.into());
+                if arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+                    return Err(Win32BindingError::Win32(Win32Error::System {
+                        code: 0,
+                        message: "failed to freeze array".to_owned(),
+                    }));
+                }
                 Ok(arr.into())
             }
             Win32Payload::KeyStat(st) => {
                 let obj = null_obj(scope);
-                set_u64_num(scope, obj, "subkeyCount", u64::from(st.subkey_count));
-                set_u64_num(scope, obj, "valueCount", u64::from(st.value_count));
-                set_u64_num(scope, obj, "maxSubkeyLen", u64::from(st.max_subkey_len));
+                set_u64_num(scope, obj, "subkeyCount", u64::from(st.subkey_count))?;
+                set_u64_num(scope, obj, "valueCount", u64::from(st.value_count))?;
+                set_u64_num(scope, obj, "maxSubkeyLen", u64::from(st.max_subkey_len))?;
                 set_u64_num(
                     scope,
                     obj,
                     "maxValueNameLen",
                     u64::from(st.max_value_name_len),
-                );
-                set_u64_num(scope, obj, "maxValueLen", u64::from(st.max_value_len));
-                set_opt_u64_num(scope, obj, "lastWrittenUnixMs", st.last_written_unix_ms);
-                Ok(freeze_val(scope, obj))
+                )?;
+                set_u64_num(scope, obj, "maxValueLen", u64::from(st.max_value_len))?;
+                set_opt_u64_num(scope, obj, "lastWrittenUnixMs", st.last_written_unix_ms)?;
+                freeze_val(scope, obj)
             }
-            Win32Payload::RegKeyRid(rid) => Ok(v8::Integer::new_from_unsigned(scope, rid).into()),
-            Win32Payload::CreateKey { rid, created } => {
+            Win32Payload::RegKeyRid(rid, _) => {
+                Ok(v8::Integer::new_from_unsigned(scope, rid).into())
+            }
+            Win32Payload::CreateKey {
+                rid,
+                created,
+                cleanup_guard: _,
+            } => {
                 let obj = null_obj(scope);
                 set_prop(
                     scope,
                     obj,
                     "rid",
                     v8::Integer::new_from_unsigned(scope, rid).into(),
-                );
-                set_bool(scope, obj, "created", created);
+                )?;
+                set_bool(scope, obj, "created", created)?;
                 Ok(obj.into())
             }
             Win32Payload::EnvMap(map) => {
                 let obj = null_obj(scope);
                 for (k, v) in map {
-                    set_str(scope, obj, &k, &v);
+                    set_str(scope, obj, &k, &v)?;
                 }
-                Ok(freeze_val(scope, obj))
-            }
-            Win32Payload::PeVersion(info) => Ok(pe_version_to_v8(scope, &info)),
-            Win32Payload::Signature(sig) => {
-                let obj = null_obj(scope);
-                set_bool(scope, obj, "valid", sig.valid);
-                set_prop(
-                    scope,
-                    obj,
-                    "statusCode",
-                    v8::Number::new(scope, f64::from(sig.status_code)).into(),
-                );
-                set_opt_str(scope, obj, "subject", sig.subject.as_deref());
-                set_opt_str(scope, obj, "issuer", sig.issuer.as_deref());
-                set_opt_str(scope, obj, "thumbprintSha1", sig.thumbprint_sha1.as_deref());
-                Ok(freeze_val(scope, obj))
+                freeze_val(scope, obj)
             }
             Win32Payload::Users(users) => {
-                let elems: Vec<_> = users.iter().map(|u| user_to_v8(scope, u)).collect();
+                let mut elems = Vec::with_capacity(users.len());
+                for u in &users {
+                    elems.push(user_to_v8(scope, u)?);
+                }
                 let arr = v8::Array::new_with_elements(scope, &elems);
-                let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                shield_then(scope, arr.into());
+                if arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+                    return Err(Win32BindingError::Win32(Win32Error::System {
+                        code: 0,
+                        message: "failed to freeze array".to_owned(),
+                    }));
+                }
                 Ok(arr.into())
             }
-            Win32Payload::OptUser(opt) => Ok(match opt {
-                None => v8::null(scope).into(),
+            Win32Payload::OptUser(opt) => match opt {
+                None => Ok(v8::null(scope).into()),
                 Some(u) => user_to_v8(scope, &u),
-            }),
+            },
             Win32Payload::Groups(groups) => {
                 let mut elems = Vec::with_capacity(groups.len());
                 for g in groups {
                     let obj = null_obj(scope);
-                    set_str(scope, obj, "name", &g.name);
-                    set_opt_str(scope, obj, "comment", g.comment.as_deref());
-                    elems.push(freeze_val(scope, obj));
+                    set_str(scope, obj, "name", &g.name)?;
+                    set_opt_str(scope, obj, "comment", g.comment.as_deref())?;
+                    elems.push(freeze_val(scope, obj)?);
                 }
                 let arr = v8::Array::new_with_elements(scope, &elems);
-                let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                shield_then(scope, arr.into());
+                if arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+                    return Err(Win32BindingError::Win32(Win32Error::System {
+                        code: 0,
+                        message: "failed to freeze array".to_owned(),
+                    }));
+                }
                 Ok(arr.into())
             }
-            Win32Payload::OptGroup(opt) => Ok(match opt {
-                None => v8::null(scope).into(),
+            Win32Payload::OptGroup(opt) => match opt {
+                None => Ok(v8::null(scope).into()),
                 Some(g) => {
                     let obj = null_obj(scope);
-                    set_str(scope, obj, "name", &g.name);
-                    set_opt_str(scope, obj, "comment", g.comment.as_deref());
+                    set_str(scope, obj, "name", &g.name)?;
+                    set_opt_str(scope, obj, "comment", g.comment.as_deref())?;
                     freeze_val(scope, obj)
                 }
-            }),
+            },
             Win32Payload::GroupMembers(members) => {
                 let mut elems = Vec::with_capacity(members.len());
                 for m in members {
                     let obj = null_obj(scope);
-                    set_str(scope, obj, "domainAndName", &m.domain_and_name);
-                    elems.push(freeze_val(scope, obj));
+                    set_str(scope, obj, "domainAndName", &m.domain_and_name)?;
+                    elems.push(freeze_val(scope, obj)?);
                 }
                 let arr = v8::Array::new_with_elements(scope, &elems);
-                let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                shield_then(scope, arr.into());
+                if arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+                    return Err(Win32BindingError::Win32(Win32Error::System {
+                        code: 0,
+                        message: "failed to freeze array".to_owned(),
+                    }));
+                }
                 Ok(arr.into())
             }
             Win32Payload::Shortcut(s) => {
                 let obj = null_obj(scope);
-                set_str(scope, obj, "path", &s.path);
-                set_str(scope, obj, "target", &s.target);
-                set_str(scope, obj, "arguments", &s.arguments);
-                set_str(scope, obj, "workingDir", &s.working_dir);
-                set_str(scope, obj, "description", &s.description);
-                set_str(scope, obj, "iconLocation", &s.icon_location);
+                set_str(scope, obj, "path", &s.path)?;
+                set_str(scope, obj, "target", &s.target)?;
+                set_str(scope, obj, "arguments", &s.arguments)?;
+                set_str(scope, obj, "workingDir", &s.working_dir)?;
+                set_str(scope, obj, "description", &s.description)?;
+                set_str(scope, obj, "iconLocation", &s.icon_location)?;
                 set_prop(
                     scope,
                     obj,
                     "iconIndex",
                     v8::Number::new(scope, f64::from(s.icon_index)).into(),
-                );
-                set_u64_num(scope, obj, "hotkey", u64::from(s.hotkey));
+                )?;
+                set_u64_num(scope, obj, "hotkey", u64::from(s.hotkey))?;
                 let cmd = match s.show_cmd {
                     ShortcutShowCmd::Normal => "normal",
                     ShortcutShowCmd::Maximized => "maximized",
                     ShortcutShowCmd::Minimized => "minimized",
+                    ShortcutShowCmd::MinimizedActive => "minimized-active",
                 };
-                set_str(scope, obj, "showCmd", cmd);
-                Ok(freeze_val(scope, obj))
+                set_str(scope, obj, "showCmd", cmd)?;
+                freeze_val(scope, obj)
             }
             Win32Payload::ServiceList(list) => {
-                let elems: Vec<_> = list
-                    .iter()
-                    .map(|s| service_status_to_v8(scope, s))
-                    .collect();
+                let mut elems = Vec::with_capacity(list.len());
+                for s in &list {
+                    elems.push(service_status_to_v8(scope, s)?);
+                }
                 let arr = v8::Array::new_with_elements(scope, &elems);
-                let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                shield_then(scope, arr.into());
+                if arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+                    return Err(Win32BindingError::Win32(Win32Error::System {
+                        code: 0,
+                        message: "failed to freeze array".to_owned(),
+                    }));
+                }
                 Ok(arr.into())
             }
-            Win32Payload::ServiceStatus(st) => Ok(service_status_to_v8(scope, &st)),
+            Win32Payload::ServiceStatus(st) => service_status_to_v8(scope, &st),
             Win32Payload::ServiceConfig(cfg) => {
                 let obj = null_obj(scope);
-                set_str(scope, obj, "name", &cfg.name);
-                set_str(scope, obj, "displayName", &cfg.display_name);
-                set_str(scope, obj, "binaryPath", &cfg.binary_path);
-                set_str(scope, obj, "startType", cfg.start_type.as_str());
-                set_u64_num(scope, obj, "errorControl", u64::from(cfg.error_control));
-                set_u64_num(scope, obj, "serviceType", u64::from(cfg.service_type));
+                set_str(scope, obj, "name", &cfg.name)?;
+                set_str(scope, obj, "displayName", &cfg.display_name)?;
+                set_str(scope, obj, "binaryPath", &cfg.binary_path)?;
+                set_str(scope, obj, "startType", cfg.start_type.as_str())?;
+                set_u64_num(scope, obj, "errorControl", u64::from(cfg.error_control))?;
+                set_u64_num(scope, obj, "serviceType", u64::from(cfg.service_type))?;
                 set_opt_str(
                     scope,
                     obj,
                     "loadOrderGroup",
                     cfg.load_order_group.as_deref(),
-                );
-                set_opt_str(scope, obj, "account", cfg.account.as_deref());
-                Ok(freeze_val(scope, obj))
+                )?;
+                set_opt_str(scope, obj, "account", cfg.account.as_deref())?;
+                freeze_val(scope, obj)
             }
             Win32Payload::TaskList(list) => {
                 let mut elems = Vec::with_capacity(list.len());
                 for t in list {
                     let obj = null_obj(scope);
-                    set_str(scope, obj, "name", &t.name);
-                    set_opt_str(scope, obj, "nextRunTime", t.next_run_time.as_deref());
-                    set_opt_str(scope, obj, "status", t.status.as_deref());
-                    elems.push(freeze_val(scope, obj));
+                    set_str(scope, obj, "name", &t.name)?;
+                    set_opt_str(scope, obj, "nextRunTime", t.next_run_time.as_deref())?;
+                    set_opt_str(scope, obj, "status", t.status.as_deref())?;
+                    elems.push(freeze_val(scope, obj)?);
                 }
                 let arr = v8::Array::new_with_elements(scope, &elems);
-                let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                shield_then(scope, arr.into());
+                if arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+                    return Err(Win32BindingError::Win32(Win32Error::System {
+                        code: 0,
+                        message: "failed to freeze array".to_owned(),
+                    }));
+                }
                 Ok(arr.into())
             }
-            Win32Payload::TaskInfo(info) => Ok(task_info_to_v8(scope, &info)),
+            Win32Payload::TaskInfo(info) => task_info_to_v8(scope, &info),
         })();
 
+        let marshaled_ok = val_res.is_ok();
         match val_res {
             Ok(v) => {
-                set_bool(scope, out, "ok", true);
-                set_prop(scope, out, "value", v);
+                set_bool(scope, out, "ok", true).map_err(|e| JsErrorBox::generic(e.to_string()))?;
+                set_prop(scope, out, "value", v).map_err(|e| JsErrorBox::generic(e.to_string()))?;
             }
             Err(err) => {
                 let (name, code, msg) = err.error_parts();
-                set_bool(scope, out, "ok", false);
-                set_str(scope, out, "name", name);
+                set_bool(scope, out, "ok", false)
+                    .map_err(|e| JsErrorBox::generic(e.to_string()))?;
+                set_str(scope, out, "name", name)
+                    .map_err(|e| JsErrorBox::generic(e.to_string()))?;
                 if let Some(code) = code {
-                    set_str(scope, out, "code", code);
+                    set_str(scope, out, "code", code)
+                        .map_err(|e| JsErrorBox::generic(e.to_string()))?;
                 }
-                set_str(scope, out, "message", &msg);
+                set_str(scope, out, "message", &msg)
+                    .map_err(|e| JsErrorBox::generic(e.to_string()))?;
             }
+        }
+        // Marshaling succeeded: disarm the registry cleanup guard so
+        // ownership of the handle transfers to the JS-visible rid.
+        // (On any earlier `?` exit or a marshaling error above, the
+        // guard instead drops armed at scope exit and cleans up.)
+        if marshaled_ok && let Some(mut guard) = reg_cleanup_guard.take() {
+            guard.disarm();
         }
         Ok(out.into())
     }
@@ -2266,6 +2714,154 @@ where
                 message: format!("worker panicked: {join_err}"),
             }))),
         },
+    }
+}
+
+/// Cancellation token for async service wait/restart sequences.
+/// Dropping the guard (op future cancelled/timed out) flips the flag
+/// so queued blocking closures skip their SCM call entirely.
+struct ServiceWaitCancelGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ServiceWaitCancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn service_wait_expired(
+    deadline: tokio::time::Instant,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> bool {
+    cancel.load(std::sync::atomic::Ordering::Acquire) || tokio::time::Instant::now() >= deadline
+}
+
+/// Runs one short blocking SCM call bounded by `deadline`:
+/// expiry/cancellation is checked BEFORE dispatch and again inside
+/// the blocking closure right before the Win32 call, and
+/// `tokio::time::timeout_at` settles promptly at the deadline even
+/// if the blocking work is still queued.
+async fn blocking_res_bounded<F>(
+    state: &Rc<RefCell<OpState>>,
+    deadline: tokio::time::Instant,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    work: F,
+) -> Result<ServiceStatus, Win32BindingError>
+where
+    F: FnOnce() -> Result<ServiceStatus, Win32Error> + Send + 'static,
+{
+    if service_wait_expired(deadline, &cancel) {
+        return Err(Win32BindingError::Win32(Win32Error::Timeout));
+    }
+    let std_deadline =
+        std::time::Instant::now() + deadline.saturating_duration_since(tokio::time::Instant::now());
+    let cancel_inner = std::sync::Arc::clone(&cancel);
+    let handle = spawn_blocking_win32(state, move || {
+        if cancel_inner.load(std::sync::atomic::Ordering::Acquire)
+            || std::time::Instant::now() >= std_deadline
+        {
+            return Err(Win32Error::Timeout);
+        }
+        work()
+    })?;
+    match tokio::time::timeout_at(deadline, handle).await {
+        Ok(Ok(Ok(v))) => {
+            // The blocking call may have returned its result after
+            // the deadline crossed while it was in flight; a result
+            // observed strictly after expiry is a Timeout, never a
+            // late success.
+            if service_wait_expired(deadline, &cancel) {
+                Err(Win32BindingError::Win32(Win32Error::Timeout))
+            } else {
+                Ok(v)
+            }
+        }
+        Ok(Ok(Err(e))) => Err(e.into()),
+        Ok(Err(join_err)) => Err(Win32BindingError::Win32(Win32Error::System {
+            code: 0,
+            message: format!("worker panicked: {join_err}"),
+        })),
+        Err(_) => Err(Win32BindingError::Win32(Win32Error::Timeout)),
+    }
+}
+
+/// Like [`blocking_res_bounded`] for `()`-returning SCM mutations
+/// (`start`/`stop`): never dispatched after expiry/cancellation.
+async fn blocking_unit_bounded<F>(
+    state: &Rc<RefCell<OpState>>,
+    deadline: tokio::time::Instant,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    work: F,
+) -> Result<(), Win32BindingError>
+where
+    F: FnOnce() -> Result<(), Win32Error> + Send + 'static,
+{
+    if service_wait_expired(deadline, &cancel) {
+        return Err(Win32BindingError::Win32(Win32Error::Timeout));
+    }
+    let std_deadline =
+        std::time::Instant::now() + deadline.saturating_duration_since(tokio::time::Instant::now());
+    let cancel_inner = std::sync::Arc::clone(&cancel);
+    let handle = spawn_blocking_win32(state, move || {
+        if cancel_inner.load(std::sync::atomic::Ordering::Acquire)
+            || std::time::Instant::now() >= std_deadline
+        {
+            return Err(Win32Error::Timeout);
+        }
+        work()
+    })?;
+    match tokio::time::timeout_at(deadline, handle).await {
+        Ok(Ok(Ok(()))) => {
+            if service_wait_expired(deadline, &cancel) {
+                Err(Win32BindingError::Win32(Win32Error::Timeout))
+            } else {
+                Ok(())
+            }
+        }
+        Ok(Ok(Err(e))) => Err(e.into()),
+        Ok(Err(join_err)) => Err(Win32BindingError::Win32(Win32Error::System {
+            code: 0,
+            message: format!("worker panicked: {join_err}"),
+        })),
+        Err(_) => Err(Win32BindingError::Win32(Win32Error::Timeout)),
+    }
+}
+
+/// Async timer-poll wait (WIN32-04): each iteration dispatches only a
+/// single short SCM status check to the blocking pool and sleeps on
+/// the async timer in between, instead of pinning a shared worker
+/// thread for the whole wait (up to 300 s). Deadline and
+/// cancellation are enforced before every poll dispatch and inside
+/// the blocking closure.
+async fn wait_until_async(
+    state: &Rc<RefCell<OpState>>,
+    name: &str,
+    target: ServiceState,
+    deadline: tokio::time::Instant,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<ServiceStatus, Win32BindingError> {
+    loop {
+        if service_wait_expired(deadline, &cancel) {
+            return Err(Win32BindingError::Win32(Win32Error::Timeout));
+        }
+        let n = name.to_owned();
+        let c = std::sync::Arc::clone(&cancel);
+        let st = blocking_res_bounded(state, deadline, c, move || service::status(&n)).await?;
+        // Deadline/cancellation re-checked AFTER the poll returns:
+        // a target state observed strictly after expiry is a
+        // Timeout, never a success.
+        if service_wait_expired(deadline, &cancel) {
+            return Err(Win32BindingError::Win32(Win32Error::Timeout));
+        }
+        if st.state == target {
+            return Ok(st);
+        }
+        let now = tokio::time::Instant::now();
+        if service_wait_expired(deadline, &cancel) {
+            return Err(Win32BindingError::Win32(Win32Error::Timeout));
+        }
+        let sleep_ms = u64::from(st.wait_hint_ms.clamp(50, 500));
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(sleep_ms))).await;
     }
 }
 
@@ -2312,10 +2908,6 @@ fn op_vael_win32_reg_is_available() -> bool {
 #[op2(fast)]
 fn op_vael_win32_env_is_available() -> bool {
     env::is_available()
-}
-#[op2(fast)]
-fn op_vael_win32_pe_is_available() -> bool {
-    pe::is_available()
 }
 #[op2(fast)]
 fn op_vael_win32_acct_is_available() -> bool {
@@ -2879,25 +3471,28 @@ async fn op_vael_win32_reg_stat_key(
 #[op2]
 #[scoped]
 fn op_vael_win32_reg_open_key_sync(
-    state: &mut OpState,
+    state: Rc<RefCell<OpState>>,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<OpenKeyOptsArg>,
 ) -> Win32Outcome {
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(OpenKeyOptsArg { rights, view })) => {
-            if let Err(e) = acquire_reg_key_slot(state) {
+            if let Err(e) = acquire_reg_key_slot(&mut state.borrow_mut()) {
                 return Win32Outcome(Err(e));
             }
             match registry::open_key(r, &s, rights, view) {
                 Ok(key) => {
-                    let rid = state.resource_table.add(RegistryKeyResource {
+                    let rid = state.borrow_mut().resource_table.add(RegistryKeyResource {
                         inner: Arc::new(Mutex::new(Some(key))),
                     });
-                    Win32Outcome(Ok(Win32Payload::RegKeyRid(rid)))
+                    Win32Outcome(Ok(Win32Payload::RegKeyRid(
+                        rid,
+                        Some(RegKeyCleanupGuard::new(Rc::clone(&state), rid)),
+                    )))
                 }
                 Err(e) => {
-                    release_reg_key_slot(state);
+                    release_reg_key_slot(&mut state.borrow_mut());
                     Win32Outcome(Err(e.into()))
                 }
             }
@@ -2915,36 +3510,34 @@ async fn op_vael_win32_reg_open_key(
 ) -> Win32Outcome {
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(OpenKeyOptsArg { rights, view })) => {
-            if let Err(e) = acquire_reg_key_slot(&mut state.borrow_mut()) {
-                return Win32Outcome(Err(e));
-            }
+            let mut slot_guard = match RegKeySlotGuard::acquire(&state) {
+                Ok(g) => g,
+                Err(e) => return Win32Outcome(Err(e)),
+            };
             let handle =
                 match spawn_blocking_win32(&state, move || registry::open_key(r, &s, rights, view))
                 {
                     Ok(h) => h,
-                    Err(e) => {
-                        release_reg_key_slot(&mut state.borrow_mut());
-                        return Win32Outcome(Err(e));
-                    }
+                    Err(e) => return Win32Outcome(Err(e)),
                 };
             match handle.await {
                 Ok(Ok(key)) => {
                     let rid = state.borrow_mut().resource_table.add(RegistryKeyResource {
                         inner: Arc::new(Mutex::new(Some(key))),
                     });
-                    Win32Outcome(Ok(Win32Payload::RegKeyRid(rid)))
+                    // Slot ownership transfers to the cleanup guard,
+                    // which disarms only after V8 marshaling succeeds.
+                    slot_guard.disarm();
+                    Win32Outcome(Ok(Win32Payload::RegKeyRid(
+                        rid,
+                        Some(RegKeyCleanupGuard::new(Rc::clone(&state), rid)),
+                    )))
                 }
-                Ok(Err(e)) => {
-                    release_reg_key_slot(&mut state.borrow_mut());
-                    Win32Outcome(Err(e.into()))
-                }
-                Err(join_err) => {
-                    release_reg_key_slot(&mut state.borrow_mut());
-                    Win32Outcome(Err(Win32BindingError::Win32(Win32Error::System {
-                        code: 0,
-                        message: format!("worker panicked: {join_err}"),
-                    })))
-                }
+                Ok(Err(e)) => Win32Outcome(Err(e.into())),
+                Err(join_err) => Win32Outcome(Err(Win32BindingError::Win32(Win32Error::System {
+                    code: 0,
+                    message: format!("worker panicked: {join_err}"),
+                }))),
             }
         }
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Win32Outcome(Err(e)),
@@ -2954,25 +3547,29 @@ async fn op_vael_win32_reg_open_key(
 #[op2]
 #[scoped]
 fn op_vael_win32_reg_create_key_sync(
-    state: &mut OpState,
+    state: Rc<RefCell<OpState>>,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
-    #[scoped] opts: Win32Input<OpenKeyOptsArg>,
+    #[scoped] opts: Win32Input<CreateKeyOptsArg>,
 ) -> Win32Outcome {
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
-        (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(OpenKeyOptsArg { rights, view })) => {
-            if let Err(e) = acquire_reg_key_slot(state) {
+        (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(CreateKeyOptsArg { rights, view })) => {
+            if let Err(e) = acquire_reg_key_slot(&mut state.borrow_mut()) {
                 return Win32Outcome(Err(e));
             }
             match registry::create_key(r, &s, rights, view) {
                 Ok((key, created)) => {
-                    let rid = state.resource_table.add(RegistryKeyResource {
+                    let rid = state.borrow_mut().resource_table.add(RegistryKeyResource {
                         inner: Arc::new(Mutex::new(Some(key))),
                     });
-                    Win32Outcome(Ok(Win32Payload::CreateKey { rid, created }))
+                    Win32Outcome(Ok(Win32Payload::CreateKey {
+                        rid,
+                        created,
+                        cleanup_guard: Some(RegKeyCleanupGuard::new(Rc::clone(&state), rid)),
+                    }))
                 }
                 Err(e) => {
-                    release_reg_key_slot(state);
+                    release_reg_key_slot(&mut state.borrow_mut());
                     Win32Outcome(Err(e.into()))
                 }
             }
@@ -2986,40 +3583,37 @@ async fn op_vael_win32_reg_create_key(
     state: Rc<RefCell<OpState>>,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
-    #[scoped] opts: Win32Input<OpenKeyOptsArg>,
+    #[scoped] opts: Win32Input<CreateKeyOptsArg>,
 ) -> Win32Outcome {
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
-        (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(OpenKeyOptsArg { rights, view })) => {
-            if let Err(e) = acquire_reg_key_slot(&mut state.borrow_mut()) {
-                return Win32Outcome(Err(e));
-            }
+        (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(CreateKeyOptsArg { rights, view })) => {
+            let mut slot_guard = match RegKeySlotGuard::acquire(&state) {
+                Ok(g) => g,
+                Err(e) => return Win32Outcome(Err(e)),
+            };
             let handle = match spawn_blocking_win32(&state, move || {
                 registry::create_key(r, &s, rights, view)
             }) {
                 Ok(h) => h,
-                Err(e) => {
-                    release_reg_key_slot(&mut state.borrow_mut());
-                    return Win32Outcome(Err(e));
-                }
+                Err(e) => return Win32Outcome(Err(e)),
             };
             match handle.await {
                 Ok(Ok((key, created))) => {
                     let rid = state.borrow_mut().resource_table.add(RegistryKeyResource {
                         inner: Arc::new(Mutex::new(Some(key))),
                     });
-                    Win32Outcome(Ok(Win32Payload::CreateKey { rid, created }))
+                    slot_guard.disarm();
+                    Win32Outcome(Ok(Win32Payload::CreateKey {
+                        rid,
+                        created,
+                        cleanup_guard: Some(RegKeyCleanupGuard::new(Rc::clone(&state), rid)),
+                    }))
                 }
-                Ok(Err(e)) => {
-                    release_reg_key_slot(&mut state.borrow_mut());
-                    Win32Outcome(Err(e.into()))
-                }
-                Err(join_err) => {
-                    release_reg_key_slot(&mut state.borrow_mut());
-                    Win32Outcome(Err(Win32BindingError::Win32(Win32Error::System {
-                        code: 0,
-                        message: format!("worker panicked: {join_err}"),
-                    })))
-                }
+                Ok(Err(e)) => Win32Outcome(Err(e.into())),
+                Err(join_err) => Win32Outcome(Err(Win32BindingError::Win32(Win32Error::System {
+                    code: 0,
+                    message: format!("worker panicked: {join_err}"),
+                }))),
             }
         }
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Win32Outcome(Err(e)),
@@ -3560,83 +4154,6 @@ async fn op_vael_win32_env_broadcast(
     }
 }
 
-// ---------- vael:win32/pe ----------
-
-#[op2]
-#[scoped]
-fn op_vael_win32_pe_parse(#[scoped] bytes: Win32Input<PeBytesArg>) -> Win32Outcome {
-    match bytes.into_result() {
-        Err(e) => Win32Outcome(Err(e)),
-        Ok(PeBytesArg(b)) => {
-            Win32Outcome::from_res(pe::parse_pe_version(&b), Win32Payload::PeVersion)
-        }
-    }
-}
-
-#[op2]
-#[scoped]
-fn op_vael_win32_pe_read_sync(#[scoped] path: Win32Input<StrArg>) -> Win32Outcome {
-    match path.into_result() {
-        Err(e) => Win32Outcome(Err(e)),
-        Ok(StrArg(p)) => Win32Outcome::from_res(
-            pe::read_version_info(PathBuf::from(p).as_path()),
-            Win32Payload::PeVersion,
-        ),
-    }
-}
-
-#[op2]
-async fn op_vael_win32_pe_read(
-    state: Rc<RefCell<OpState>>,
-    #[scoped] path: Win32Input<StrArg>,
-) -> Win32Outcome {
-    match path.into_result() {
-        Err(e) => Win32Outcome(Err(e)),
-        Ok(StrArg(p)) => {
-            run_blocking(
-                state,
-                move || pe::read_version_info(PathBuf::from(p).as_path()),
-                Win32Payload::PeVersion,
-            )
-            .await
-        }
-    }
-}
-
-#[op2]
-#[scoped]
-fn op_vael_win32_pe_verify_sync(
-    #[scoped] path: Win32Input<StrArg>,
-    #[scoped] opts: Win32Input<VerifySigOptsArg>,
-) -> Win32Outcome {
-    match (path.into_result(), opts.into_result()) {
-        (Ok(StrArg(p)), Ok(VerifySigOptsArg(o))) => Win32Outcome::from_res(
-            pe::verify_signature(PathBuf::from(p).as_path(), o),
-            Win32Payload::Signature,
-        ),
-        (Err(e), _) | (_, Err(e)) => Win32Outcome(Err(e)),
-    }
-}
-
-#[op2]
-async fn op_vael_win32_pe_verify(
-    state: Rc<RefCell<OpState>>,
-    #[scoped] path: Win32Input<StrArg>,
-    #[scoped] opts: Win32Input<VerifySigOptsArg>,
-) -> Win32Outcome {
-    match (path.into_result(), opts.into_result()) {
-        (Ok(StrArg(p)), Ok(VerifySigOptsArg(o))) => {
-            run_blocking(
-                state,
-                move || pe::verify_signature(PathBuf::from(p).as_path(), o),
-                Win32Payload::Signature,
-            )
-            .await
-        }
-        (Err(e), _) | (_, Err(e)) => Win32Outcome(Err(e)),
-    }
-}
-
 // ---------- vael:win32/accounts ----------
 
 #[op2]
@@ -4146,12 +4663,76 @@ async fn op_vael_win32_svc_restart(
 ) -> Win32Outcome {
     match (name.into_result(), timeout_ms.into_result()) {
         (Ok(StrArg(n)), Ok(ServiceTimeoutArg(ms))) => {
-            run_blocking(
-                state,
-                move || service::restart(&n, ms),
-                Win32Payload::ServiceStatus,
-            )
-            .await
+            // Async sequence (WIN32-04): short blocking SCM calls plus
+            // timer-poll waits; no worker is pinned across the waits.
+            let clamped = ms.min(MAX_WAIT_TIMEOUT_MS);
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(u64::from(clamped));
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_guard = ServiceWaitCancelGuard(std::sync::Arc::clone(&cancel));
+            let step = async {
+                if service_wait_expired(deadline, &cancel) {
+                    return Err(Win32BindingError::Win32(Win32Error::Timeout));
+                }
+                let cur_name = n.clone();
+                let c = std::sync::Arc::clone(&cancel);
+                let cur =
+                    blocking_res_bounded(&state, deadline, c, move || service::status(&cur_name))
+                        .await?;
+                if cur.state != ServiceState::Stopped {
+                    if service_wait_expired(deadline, &cancel) {
+                        return Err(Win32BindingError::Win32(Win32Error::Timeout));
+                    }
+                    let stop_name = n.clone();
+                    let c = std::sync::Arc::clone(&cancel);
+                    let c_bounded = std::sync::Arc::clone(&cancel);
+                    blocking_unit_bounded(&state, deadline, c, move || {
+                        // Bounded mutation: deadline+cancel are
+                        // re-checked inside `stop_bounded` after the
+                        // SCM/service handles are acquired, right
+                        // before `ControlService(STOP)`.
+                        let std_deadline = std::time::Instant::now()
+                            + deadline.saturating_duration_since(tokio::time::Instant::now());
+                        service::stop_bounded(&stop_name, std_deadline, &c_bounded).map(|_| ())
+                    })
+                    .await?;
+                    wait_until_async(
+                        &state,
+                        &n,
+                        ServiceState::Stopped,
+                        deadline,
+                        std::sync::Arc::clone(&cancel),
+                    )
+                    .await?;
+                }
+                if service_wait_expired(deadline, &cancel) {
+                    return Err(Win32BindingError::Win32(Win32Error::Timeout));
+                }
+                let start_name = n.clone();
+                let c = std::sync::Arc::clone(&cancel);
+                let c_bounded = std::sync::Arc::clone(&cancel);
+                blocking_unit_bounded(&state, deadline, c, move || {
+                    // Bounded mutation: re-checked inside
+                    // `start_bounded` after handle acquisition,
+                    // right before `StartServiceW`.
+                    let std_deadline = std::time::Instant::now()
+                        + deadline.saturating_duration_since(tokio::time::Instant::now());
+                    service::start_bounded(&start_name, &[], std_deadline, &c_bounded)
+                })
+                .await?;
+                wait_until_async(
+                    &state,
+                    &n,
+                    ServiceState::Running,
+                    deadline,
+                    std::sync::Arc::clone(&cancel),
+                )
+                .await
+            };
+            match step.await {
+                Ok(st) => Win32Outcome(Ok(Win32Payload::ServiceStatus(st))),
+                Err(e) => Win32Outcome(Err(e)),
+            }
         }
         (Err(e), _) | (_, Err(e)) => Win32Outcome(Err(e)),
     }
@@ -4267,12 +4848,15 @@ async fn op_vael_win32_svc_wait_for_state(
         timeout_ms.into_result(),
     ) {
         (Ok(StrArg(n)), Ok(ServiceStateArg(st)), Ok(ServiceTimeoutArg(ms))) => {
-            run_blocking(
-                state,
-                move || service::wait_for_state(&n, st, ms),
-                Win32Payload::ServiceStatus,
-            )
-            .await
+            let clamped = ms.min(MAX_WAIT_TIMEOUT_MS);
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(u64::from(clamped));
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_guard = ServiceWaitCancelGuard(std::sync::Arc::clone(&cancel));
+            match wait_until_async(&state, &n, st, deadline, cancel).await {
+                Ok(status) => Win32Outcome(Ok(Win32Payload::ServiceStatus(status))),
+                Err(e) => Win32Outcome(Err(e)),
+            }
         }
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Win32Outcome(Err(e)),
     }
@@ -4582,12 +5166,6 @@ deno_core::extension!(
         op_vael_win32_env_remove_path_sync,
         op_vael_win32_env_broadcast,
         op_vael_win32_env_broadcast_sync,
-        op_vael_win32_pe_is_available,
-        op_vael_win32_pe_parse,
-        op_vael_win32_pe_read,
-        op_vael_win32_pe_read_sync,
-        op_vael_win32_pe_verify,
-        op_vael_win32_pe_verify_sync,
         op_vael_win32_acct_is_available,
         op_vael_win32_acct_list_users,
         op_vael_win32_acct_list_users_sync,

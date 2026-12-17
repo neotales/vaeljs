@@ -520,7 +520,9 @@ mod win_impl {
                 let arr = buf.cast::<USER_INFO_2>();
                 for i in 0..count {
                     if out.len() >= MAX_ENUMERATED_ACCOUNTS {
-                        return Ok(out);
+                        return Err(Win32Error::LimitExceeded(format!(
+                            "account enumeration exceeds {MAX_ENUMERATED_ACCOUNTS} entries"
+                        )));
                     }
                     // SAFETY: `i < entries_read` within NetAPI buffer.
                     let item = unsafe { ptr::read_unaligned(arr.add(i)) };
@@ -733,7 +735,9 @@ mod win_impl {
                 let arr = buf.cast::<LOCALGROUP_INFO_1>();
                 for i in 0..count {
                     if out.len() >= MAX_ENUMERATED_ACCOUNTS {
-                        return Ok(out);
+                        return Err(Win32Error::LimitExceeded(format!(
+                            "account enumeration exceeds {MAX_ENUMERATED_ACCOUNTS} entries"
+                        )));
                     }
                     // SAFETY: `i < entries_read` within NetAPI buffer.
                     let item = unsafe { ptr::read_unaligned(arr.add(i)) };
@@ -838,7 +842,9 @@ mod win_impl {
                 let arr = buf.cast::<LOCALGROUP_MEMBERS_INFO_3>();
                 for i in 0..count {
                     if out.len() >= MAX_ENUMERATED_ACCOUNTS {
-                        return Ok(out);
+                        return Err(Win32Error::LimitExceeded(format!(
+                            "account enumeration exceeds {MAX_ENUMERATED_ACCOUNTS} entries"
+                        )));
                     }
                     // SAFETY: `i < entries_read`.
                     let item = unsafe { ptr::read_unaligned(arr.add(i)) };

@@ -129,6 +129,7 @@ test("vael:win32/pe module surface and parseVersionInfo work on all OSes", async
     assert.ok(reg !== undefined && Object.isFrozen(reg));
     assert.strictEquals(Object.isExtensible(pe), false);
     assert.equals(Object.keys(pe).sort(), [
+        "canVerifySignature",
         "isAvailable",
         "parseVersionInfo",
         "readVersionInfo",
@@ -137,6 +138,7 @@ test("vael:win32/pe module surface and parseVersionInfo work on all OSes", async
         "verifySignatureSync",
     ]);
     assert.strictEquals(pe.isAvailable(), WINDOWS);
+    assert.strictEquals(pe.canVerifySignature(), WINDOWS);
 
     const bytes = buildMinimalPe({
         ProductVersion: "2.5.6.7-rc1",

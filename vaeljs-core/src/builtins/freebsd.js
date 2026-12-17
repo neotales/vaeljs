@@ -116,6 +116,24 @@ function createVaelFreeBsd(deps) {
         };
     }
 
+    function syncOpt2(op, name) {
+        return function (a, b) {
+            if (arguments.length < 1 || arguments.length > 2) {
+                throw new makeTypeError(name + " takes 1 or 2 arguments");
+            }
+            return unwrap(op(a, b));
+        };
+    }
+
+    function asyncOpt2(op, name) {
+        return async function (a, b) {
+            if (arguments.length < 1 || arguments.length > 2) {
+                throw new makeTypeError(name + " takes 1 or 2 arguments");
+            }
+            return unwrap(await op(a, b));
+        };
+    }
+
     function sync4(op, name) {
         return function (a, b, c, d) {
             if (arguments.length !== 4) {
@@ -142,18 +160,22 @@ function createVaelFreeBsd(deps) {
         ["listSync", sync0(ops.op_vael_freebsd_rc_list_sync, "listSync")],
         ["status", async1(ops.op_vael_freebsd_rc_status, "status")],
         ["statusSync", sync1(ops.op_vael_freebsd_rc_status_sync, "statusSync")],
-        ["start", async1(ops.op_vael_freebsd_rc_start, "start")],
-        ["startSync", sync1(ops.op_vael_freebsd_rc_start_sync, "startSync")],
-        ["stop", async1(ops.op_vael_freebsd_rc_stop, "stop")],
-        ["stopSync", sync1(ops.op_vael_freebsd_rc_stop_sync, "stopSync")],
-        ["restart", async1(ops.op_vael_freebsd_rc_restart, "restart")],
-        ["restartSync", sync1(ops.op_vael_freebsd_rc_restart_sync, "restartSync")],
-        ["reload", async1(ops.op_vael_freebsd_rc_reload, "reload")],
-        ["reloadSync", sync1(ops.op_vael_freebsd_rc_reload_sync, "reloadSync")],
-        ["enable", async1(ops.op_vael_freebsd_rc_enable, "enable")],
-        ["enableSync", sync1(ops.op_vael_freebsd_rc_enable_sync, "enableSync")],
-        ["disable", async1(ops.op_vael_freebsd_rc_disable, "disable")],
-        ["disableSync", sync1(ops.op_vael_freebsd_rc_disable_sync, "disableSync")],
+        ["isActive", async1(ops.op_vael_freebsd_rc_is_active, "isActive")],
+        ["isActiveSync", sync1(ops.op_vael_freebsd_rc_is_active_sync, "isActiveSync")],
+        ["isEnabled", async1(ops.op_vael_freebsd_rc_is_enabled, "isEnabled")],
+        ["isEnabledSync", sync1(ops.op_vael_freebsd_rc_is_enabled_sync, "isEnabledSync")],
+        ["start", asyncOpt2(ops.op_vael_freebsd_rc_start, "start")],
+        ["startSync", syncOpt2(ops.op_vael_freebsd_rc_start_sync, "startSync")],
+        ["stop", asyncOpt2(ops.op_vael_freebsd_rc_stop, "stop")],
+        ["stopSync", syncOpt2(ops.op_vael_freebsd_rc_stop_sync, "stopSync")],
+        ["restart", asyncOpt2(ops.op_vael_freebsd_rc_restart, "restart")],
+        ["restartSync", syncOpt2(ops.op_vael_freebsd_rc_restart_sync, "restartSync")],
+        ["reload", asyncOpt2(ops.op_vael_freebsd_rc_reload, "reload")],
+        ["reloadSync", syncOpt2(ops.op_vael_freebsd_rc_reload_sync, "reloadSync")],
+        ["enable", asyncOpt2(ops.op_vael_freebsd_rc_enable, "enable")],
+        ["enableSync", syncOpt2(ops.op_vael_freebsd_rc_enable_sync, "enableSync")],
+        ["disable", asyncOpt2(ops.op_vael_freebsd_rc_disable, "disable")],
+        ["disableSync", syncOpt2(ops.op_vael_freebsd_rc_disable_sync, "disableSync")],
         ["rcvar", async1(ops.op_vael_freebsd_rc_rcvar, "rcvar")],
         ["rcvarSync", sync1(ops.op_vael_freebsd_rc_rcvar_sync, "rcvarSync")],
         ["getSysrc", async1(ops.op_vael_freebsd_rc_get_sysrc, "getSysrc")],

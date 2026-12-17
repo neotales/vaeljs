@@ -128,6 +128,7 @@ mod chars;
         feature = "vael-unix",
         feature = "vael-linux",
         feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-freebsd",
         feature = "vael-os-facades"
     )

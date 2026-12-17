@@ -24,7 +24,7 @@ native-addons = ["node-compat", "dep:vaeljs-napi"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "vael-log", "vael-trace", "vael-metrics", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-darwin", "vael-darwin-plist", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "vael-win32-pe", "vael-log", "vael-trace", "vael-metrics", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -107,7 +107,8 @@ vael-template = ["vaeljs-std/template", "dep:serde_json"]
 vael-s3 = ["vaeljs-std/s3", "dep:serde_json"]
 # The 3 `vael:darwin/*` macOS Keychain, `launchd`, and pure-Rust property list
 # modules backed by `vaeljs-std/darwin`. Opt-outable with `--no-default-features`.
-vael-darwin = ["vaeljs-std/darwin"]
+vael-darwin-plist = ["vaeljs-std/darwin-plist"]
+vael-darwin = ["vael-darwin-plist", "vaeljs-std/darwin"]
 # The 2 `vael:freebsd/*` FreeBSD jail and `rc.d`/`sysrc` modules backed by
 # `vaeljs-std/freebsd`. Opt-outable with `--no-default-features`.
 vael-freebsd = ["vaeljs-std/freebsd"]
@@ -122,7 +123,8 @@ vael-os-facades = ["vaeljs-std/platform-facades"]
 vael-unix = ["vaeljs-std/unix"]
 # The 8 `vael:win32/*` host integration and PE metadata modules backed by
 # `vaeljs-std/win32`. Opt-outable with `--no-default-features`.
-vael-win32 = ["vaeljs-std/win32"]
+vael-win32-pe = ["vaeljs-std/win32-pe"]
+vael-win32 = ["vael-win32-pe", "vaeljs-std/win32"]
 # The shared `vael:log` structured logger backed by `vaeljs-builtins` telemetry.
 vael-log = ["vaeljs-builtins/vael-log"]
 # The shared `vael:trace` spans module backed by `vaeljs-builtins` telemetry

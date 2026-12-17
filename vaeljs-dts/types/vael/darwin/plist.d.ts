@@ -2,6 +2,17 @@
  * Pure-Rust bounded Apple Property List (`XML` and binary `bplist00`) codec
  * plus bounded filesystem helpers.
  *
+ * Safety bounds: at most `16 MiB` input/output, depth `64`, `65_536`
+ * objects, and a cumulative `16 MiB` budget across all decoded
+ * string/data payloads (shared JS references cannot amplify into
+ * unbounded Rust allocations). Serializers cap output at `16 MiB`
+ * so encoder output is always re-parseable. `<integer>` values
+ * outside `Number.MAX_SAFE_INTEGER` are rejected on conversion to
+ * JS instead of being silently rounded. Non-finite reals
+ * (`NaN`/`Infinity`) are rejected by both parsers and both
+ * serializers. `<date>` validates calendar days (including leap
+ * years) and accepts optional fractional seconds.
+ *
  * Byte codecs (`parse`, `parseXml`, `parseBinary`, `stringifyXml`,
  * `encodeBinary`) run identically on all operating systems and `wasm32`
  * (`isAvailable()` always returns `true`). File helpers (`readFile`,
@@ -25,7 +36,9 @@ declare module "vael:darwin/plist" {
    * Supported JavaScript representation of an Apple Property List value.
    *
    * `<data>` maps to `Uint8Array`, `<date>` maps to `Date`, `<integer>` /
-   * `<real>` map to `number`, `<true/>` / `<false/>` map to `boolean`,
+   * `<real>` map to `number` (integers beyond
+   * `Number.MAX_SAFE_INTEGER` are rejected, never rounded),
+   * `<true/>` / `<false/>` map to `boolean`,
    * `<string>` maps to `string`, `<array>` maps to `PlistValue[]`, and
    * `<dict>` maps to `{ [key: string]: PlistValue }`.
    *
