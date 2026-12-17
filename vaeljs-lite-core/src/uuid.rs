@@ -107,11 +107,11 @@ fn v7<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
     let result = wasm_now_ms().and_then(|ms| {
         #[cfg(feature = "test-support")]
         {
-            logic::v7_with_entropy(ms, fill_random_or_inject)
+            logic::v7_monotonic_with_entropy(ms, fill_random_or_inject)
         }
         #[cfg(not(feature = "test-support"))]
         {
-            logic::v7_at_ms(ms)
+            logic::v7_at_ms_monotonic(ms)
         }
     });
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

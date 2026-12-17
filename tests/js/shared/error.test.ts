@@ -215,7 +215,7 @@ test("Panic, panic(), and isPanic() maintain unforgeable defect semantics", () =
 
   assert.strictEquals(p instanceof Error, true);
   assert.strictEquals(p instanceof Panic, true);
-  assert.strictEquals(p instanceof VaelError, false);
+  assert.strictEquals(p instanceof VaelError, true);
   assert.strictEquals(p.name, "Panic");
   assert.strictEquals(p._tag, "Panic");
   assert.strictEquals(p.code, "VAEL_ERROR_PANIC");

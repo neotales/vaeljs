@@ -125,6 +125,51 @@ test("v7 embeds the 48-bit Unix millisecond timestamp and orders across millisec
     assert.ok(earlier < later, `expected ${earlier} < ${later} across millisecond boundary`);
 });
 
+test("v4 and v7 stay safe under hostile Error/Object prototypes", () => {
+    let setterCalls = 0;
+    const originalMessage = Object.getOwnPropertyDescriptor(Error.prototype, "message");
+    const originalCode = Object.getOwnPropertyDescriptor(Object.prototype, "code");
+    try {
+        Object.defineProperty(Error.prototype, "message", {
+            configurable: true,
+            get() {
+                setterCalls += 1;
+                return "polluted-message";
+            },
+            set() {
+                setterCalls += 1;
+            },
+        });
+        Object.defineProperty(Object.prototype, "code", {
+            configurable: true,
+            get() {
+                setterCalls += 1;
+                return "POLLUTED";
+            },
+            set() {
+                setterCalls += 1;
+            },
+        });
+        assert.strictEquals(typeof v4(), "string");
+        assert.strictEquals(typeof v7(), "string");
+        const error = assert.throws(() => v4(1), TypeError);
+        assert.strictEquals(error instanceof Error, true);
+        assert.strictEquals(setterCalls, 0);
+        assert.strictEquals(Object.getOwnPropertyDescriptor(error, "code"), undefined);
+    } finally {
+        if (originalMessage !== undefined) {
+            Object.defineProperty(Error.prototype, "message", originalMessage);
+        } else {
+            delete Error.prototype.message;
+        }
+        if (originalCode !== undefined) {
+            Object.defineProperty(Object.prototype, "code", originalCode);
+        } else {
+            delete Object.prototype.code;
+        }
+    }
+});
+
 test("v4 and v7 enforce zero-argument arity and frozen modules resist replacement", async () => {
     let called = false;
     for (const value of [undefined, null, 0, "", "v4", {}, [], () => { called = true; }]) {

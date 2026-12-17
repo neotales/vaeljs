@@ -4,6 +4,12 @@
  * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes.
  * Exports a callable default `assert` function with assertion methods attached.
  *
+ * Strict contract (not a Node `node:assert` drop-in): assertions take
+ * `(actual, expected, message?)` with `message` as a string, enforce exact
+ * argument arity with `TypeError`, and accept only an error constructor or a
+ * `RegExp` as `expected` (`throws(fn, string)` is rejected — pass the message
+ * third). `assert` requires at least one argument.
+ *
  * @example
  * ```ts
  * import assert from "vael:assert";
@@ -24,6 +30,13 @@ declare module "vael:assert" {
    * @since 0.0.0-alpha.0
    */
   export interface AssertionErrorOptions {
+    /**
+     * Optional failure message when using the Node-style single-options form.
+     *
+     * @since 0.0.0-alpha.0
+     */
+    message?: string;
+
     /**
      * Assertion operator name (defaults to `"assert"`).
      *
@@ -76,6 +89,14 @@ declare module "vael:assert" {
     operator: string;
 
     /**
+     * Discriminant tag (`"AssertionError"`), branded as a `TaggedError` so
+     * `isTaggedError`, `matchError`, `findCause`, and `formatError` accept it.
+     *
+     * @since 0.0.0-alpha.0
+     */
+    readonly _tag: "AssertionError";
+
+    /**
      * Observed value, if applicable.
      *
      * @since 0.0.0-alpha.0
@@ -108,7 +129,23 @@ declare module "vael:assert" {
      * @since 0.0.0-alpha.0
      */
     constructor(message?: string, options?: AssertionErrorOptions);
+
+    /**
+     * Node-style options-object constructor form.
+     *
+     * @param options Failure message and comparison metadata.
+     * @since 0.0.0-alpha.0
+     */
+    constructor(options?: AssertionErrorOptions);
   }
+
+  /**
+   * Callback that must not return a `PromiseLike`; async functions are rejected
+   * at the type level for synchronous assertions.
+   *
+   * @since 0.0.0-alpha.0
+   */
+  export type SyncCallback<T = unknown> = () => T extends PromiseLike<unknown> ? never : T;
 
   /**
    * Callable `assert` object exposing all assertion helpers as properties.
@@ -314,7 +351,7 @@ declare module "vael:assert" {
    * @since 0.0.0-alpha.0
    */
   export function throws<E>(
-    callback: () => unknown,
+    callback: SyncCallback,
     expected: abstract new (...args: any[]) => E,
     message?: string,
   ): E;
@@ -332,7 +369,7 @@ declare module "vael:assert" {
    * @since 0.0.0-alpha.0
    */
   export function throws(
-    callback: () => unknown,
+    callback: SyncCallback,
     expected?: RegExp | null,
     message?: string,
   ): unknown;
@@ -357,7 +394,7 @@ declare module "vael:assert" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function doesNotThrow<T>(callback: () => T, message?: string): T;
+  export function doesNotThrow<T>(callback: SyncCallback<T>, message?: string): T;
 
   /**
    * Assert that `callback` rejects (or throws synchronously) with an instance of
@@ -366,9 +403,8 @@ declare module "vael:assert" {
    * @param callback Function returning a Promise/thenable expected to reject.
    * @param expected Constructor function or class the rejection reason must match via `instanceof`.
    * @param message Optional failure message.
-   * @returns Promise resolving to the rejection reason.
-   * @throws {TypeError} when arguments are invalid.
-   * @throws {AssertionError} (`code = "VAEL_ASSERT"`) when `callback` fulfills, returns non-thenable, or mismatches.
+   * @returns Promise resolving to the rejection reason; rejects with `TypeError` when arguments are invalid.
+   * @returns Rejects with `AssertionError` (`code = "VAEL_ASSERT"`) when `callback` fulfills, returns non-thenable, or mismatches.
    * @example
    * ```ts
    * import { rejects } from "vael:assert";
@@ -398,9 +434,8 @@ declare module "vael:assert" {
    * @param callback Function returning a Promise/thenable expected to reject.
    * @param expected Optional `RegExp` matched against the rejection reason.
    * @param message Optional failure message.
-   * @returns Promise resolving to the rejection reason.
-   * @throws {TypeError} when arguments are invalid.
-   * @throws {AssertionError} (`code = "VAEL_ASSERT"`) when `callback` fulfills, returns non-thenable, or mismatches.
+   * @returns Promise resolving to the rejection reason; rejects with `TypeError` when arguments are invalid.
+   * @returns Rejects with `AssertionError` (`code = "VAEL_ASSERT"`) when `callback` fulfills, returns non-thenable, or mismatches.
    * @since 0.0.0-alpha.0
    */
   export function rejects(
@@ -415,9 +450,8 @@ declare module "vael:assert" {
    *
    * @param callback Function returning a Promise/thenable expected to fulfill.
    * @param message Optional failure message.
-   * @returns Promise resolving to the fulfillment value of `callback`.
-   * @throws {TypeError} when arguments are invalid.
-   * @throws {AssertionError} (`code = "VAEL_ASSERT"`) when `callback` throws, rejects, or returns non-thenable.
+   * @returns Promise resolving to the fulfillment value of `callback`; rejects with `TypeError` when arguments are invalid.
+   * @returns Rejects with `AssertionError` (`code = "VAEL_ASSERT"`) when `callback` throws, rejects, or returns non-thenable.
    * @example
    * ```ts
    * import { doesNotReject } from "vael:assert";

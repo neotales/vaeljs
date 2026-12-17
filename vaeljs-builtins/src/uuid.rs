@@ -19,6 +19,15 @@
 //! constructors `Uuid::new_v4` and `Uuid::now_v7` are deliberately not used:
 //! they read entropy through a helper that panics if `getrandom` fails.
 //!
+//! # Version 7 privacy and ordering
+//!
+//! A version 7 UUID embeds the Unix millisecond creation time in its first 48
+//! bits, so anyone holding the ID can read that timestamp. Use [`v4`] for
+//! identifiers exposed to untrusted parties. `v7()` maintains a monotonic
+//! 12-bit counter within each millisecond (RFC 9562 §6.2 Method 1) so IDs
+//! produced in the same millisecond sort in generation order; the counter
+//! never makes a value's timestamp lower than the previous call.
+//!
 //! # Version 7 clock bounds
 //!
 //! The 48-bit timestamp is a format limit. A current time before the Unix
@@ -28,9 +37,10 @@
 //! unrepresentable time costs no entropy.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use uuid::Builder;
+use uuid::{Builder, Uuid};
 
 /// The canonical `vael:uuid` module specifier and registry key.
 pub const SPECIFIER: &str = "vael:uuid";
@@ -55,6 +65,10 @@ pub const MAX_UNIX_MILLIS: u64 = (1 << 48) - 1;
 
 /// Bytes of random payload a version 7 UUID uses after its timestamp.
 pub const V7_RANDOM_BYTES: usize = 10;
+
+const V7_INIT_BIT: u64 = 1 << 63;
+const V7_COUNTER_MASK: u64 = 0x0fff;
+static V7_STATE: AtomicU64 = AtomicU64::new(0);
 
 /// The shared module descriptor for `vael:uuid`.
 pub const MODULE: crate::BuiltinModule = crate::BuiltinModule {
@@ -276,6 +290,17 @@ pub fn v7_from(
     )
 }
 
+fn v7_from_counter_parts(millis: u64, counter: u16, rand8: &[u8; 8]) -> String {
+    let mut bytes = [0u8; 16];
+    let millis_bytes = millis.to_be_bytes();
+    bytes[0..6].copy_from_slice(&millis_bytes[2..8]);
+    bytes[6] = 0x70 | (((counter >> 8) & 0x0f) as u8);
+    bytes[7] = (counter & 0xff) as u8;
+    bytes[8] = 0x80 | (rand8[0] & 0x3f);
+    bytes[9..16].copy_from_slice(&rand8[1..8]);
+    Uuid::from_bytes(bytes).hyphenated().to_string()
+}
+
 /// Computes a version 7 UUID at `millis` with a caller-supplied entropy source.
 ///
 /// The clock value is checked before any bytes are requested. The public path
@@ -292,13 +317,79 @@ pub fn v7_with_entropy(
     v7_from(millis, bytes)
 }
 
+/// Computes a monotonic version 7 UUID at `millis` with a caller-supplied
+/// entropy source, sharing the per-millisecond 12-bit sequence state machine
+/// used by [`v7_now_with_entropy`].
+///
+/// This is the injectable-clock counterpart used by engines that supply their
+/// own clock (such as wasm32), so successive calls at equal or decreasing
+/// timestamps still sort in generation order per RFC 9562 §6.2 Method 1.
+pub fn v7_monotonic_with_entropy(
+    millis: u64,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), UuidError>,
+) -> Result<String, UuidError> {
+    if millis > MAX_UNIX_MILLIS {
+        return Err(UuidError::clock());
+    }
+    let mut bytes = [0u8; V7_RANDOM_BYTES];
+    fill(&mut bytes)?;
+    let seed = (((bytes[0] & 0x0f) as u16) << 8) | (bytes[1] as u16);
+    let rand8 = <[u8; 8]>::try_from(&bytes[2..10]).expect("8 bytes");
+    let mut current = V7_STATE.load(Ordering::Relaxed);
+    loop {
+        let (next_state, chosen_millis, counter) = if current == 0 {
+            let counter = seed & (V7_COUNTER_MASK as u16);
+            (
+                V7_INIT_BIT | (millis << 12) | u64::from(counter),
+                millis,
+                counter,
+            )
+        } else {
+            let prev_millis = (current & !V7_INIT_BIT) >> 12;
+            let prev_counter = (current & V7_COUNTER_MASK) as u16;
+            if millis > prev_millis {
+                let counter = seed & (V7_COUNTER_MASK as u16);
+                (
+                    V7_INIT_BIT | (millis << 12) | u64::from(counter),
+                    millis,
+                    counter,
+                )
+            } else {
+                let next_counter = (prev_counter + 1) & (V7_COUNTER_MASK as u16);
+                let mut next_millis = prev_millis;
+                if next_counter == 0 {
+                    next_millis = next_millis.checked_add(1).ok_or_else(UuidError::clock)?;
+                    if next_millis > MAX_UNIX_MILLIS {
+                        return Err(UuidError::clock());
+                    }
+                }
+                (
+                    V7_INIT_BIT | (next_millis << 12) | u64::from(next_counter),
+                    next_millis,
+                    next_counter,
+                )
+            }
+        };
+        match V7_STATE.compare_exchange_weak(
+            current,
+            next_state,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Ok(v7_from_counter_parts(chosen_millis, counter, &rand8)),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// Computes a version 7 UUID using the current system clock and a
-/// caller-supplied entropy source.
+/// caller-supplied entropy source, maintaining a monotonic per-millisecond
+/// 12-bit sequence counter (RFC 9562 §6.2 Method 1).
 pub fn v7_now_with_entropy(
     fill: impl FnOnce(&mut [u8]) -> Result<(), UuidError>,
 ) -> Result<String, UuidError> {
     let millis = unix_millis(SystemTime::now())?;
-    v7_with_entropy(millis, fill)
+    v7_monotonic_with_entropy(millis, fill)
 }
 
 /// Returns a new version 7 UUID in canonical lowercase text form.
@@ -314,6 +405,12 @@ pub fn v7() -> Result<String, UuidError> {
 /// if `millis` is out of range, or [`UuidErrorCode::Random`] if the CSPRNG fails.
 pub fn v7_at_ms(millis: u64) -> Result<String, UuidError> {
     v7_with_entropy(millis, fill_random)
+}
+
+/// Returns a monotonic version 7 UUID at the provided Unix epoch `millis`
+/// using OS CSPRNG entropy.
+pub fn v7_at_ms_monotonic(millis: u64) -> Result<String, UuidError> {
+    v7_monotonic_with_entropy(millis, fill_random)
 }
 
 #[cfg(test)]
@@ -339,18 +436,18 @@ mod tests {
         decode_hex(value).try_into().expect("10 bytes")
     }
 
-    /// The RFC 9562 Appendix A.4 example value, reproduced byte for byte from
-    /// its random payload.
+    /// The RFC 9562 Appendix A.3 (Figure 21) example value, reproduced from the
+    /// RFC's drawn random payload before the version/variant overwrite.
     #[test]
     fn v4_matches_the_rfc_9562_example() {
-        let random = bytes16("919108f752d143209bacf847db4148a8");
+        let random = bytes16("919108f752d133205bacf847db4148a8");
         assert_eq!(
             v4_from_random(random),
             "919108f7-52d1-4320-9bac-f847db4148a8"
         );
     }
 
-    /// The RFC 9562 Appendix A.7 example value.
+    /// The RFC 9562 Appendix A.6 (Figure 26) example value.
     #[test]
     fn v7_matches_the_rfc_9562_example() {
         let millis = 0x017f_22e2_79b0;
@@ -493,6 +590,54 @@ mod tests {
         assert_eq!(parsed.get_version(), Some(Version::SortRand));
         assert_eq!(parsed.get_variant(), Variant::RFC4122);
         assert_eq!(v7_at_ms(MAX_UNIX_MILLIS + 1), Err(UuidError::clock()));
+    }
+
+    #[test]
+    fn v7_generation_is_monotonic_within_a_millisecond() {
+        let first = v7().unwrap();
+        let second = v7().unwrap();
+        assert!(
+            second > first,
+            "v7 values must sort in generation order: {first} < {second}"
+        );
+        let parsed = Uuid::parse_str(&second).unwrap();
+        assert_eq!(parsed.get_version(), Some(Version::SortRand));
+        assert_eq!(parsed.get_variant(), Variant::RFC4122);
+    }
+
+    #[test]
+    fn injected_timestamp_v7_is_monotonic_for_wasm32_clocks() {
+        let ms = 1_700_000_000_000;
+        let first = v7_monotonic_with_entropy(ms, |bytes| {
+            bytes.fill(7);
+            Ok(())
+        })
+        .unwrap();
+        let second = v7_monotonic_with_entropy(ms, |bytes| {
+            bytes.fill(7);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            second > first,
+            "same-millisecond injected clock must sort: {first} < {second}"
+        );
+        let decreasing = v7_monotonic_with_entropy(ms - 1000, |bytes| {
+            bytes.fill(7);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            decreasing > second,
+            "backward injected clock must stay monotonic: {second} < {decreasing}"
+        );
+        let parsed = Uuid::parse_str(&decreasing).unwrap();
+        assert_eq!(parsed.get_version(), Some(Version::SortRand));
+        assert_eq!(parsed.get_variant(), Variant::RFC4122);
+        assert_eq!(
+            v7_monotonic_with_entropy(MAX_UNIX_MILLIS + 1, |_| Ok(())),
+            Err(UuidError::clock())
+        );
     }
 
     #[test]

@@ -22,7 +22,11 @@ declare module "vael:uuid/v7" {
    *
    * @returns Canonical 36-character lowercase RFC 9562 UUIDv7 string.
    * @throws {TypeError} when any argument is supplied.
-   * @throws {Error} with `code` `"VAEL_UUID_CLOCK"` or `"VAEL_UUID_RANDOM"`.
+   * @throws {import("vael:uuid").UuidError} with `code` `"VAEL_UUID_CLOCK"` or `"VAEL_UUID_RANDOM"`.
+   *
+   * The creation time is readable by anyone holding the ID; use `v4` for
+   * identifiers exposed to untrusted parties. Within one millisecond, a
+   * monotonic 12-bit counter keeps generation order (RFC 9562 §6.2 Method 1).
    * @example
    * ```ts
    * import { v7 } from "vael:uuid/v7";
@@ -32,6 +36,11 @@ declare module "vael:uuid/v7" {
    * @since 0.0.0-alpha.0
    */
   export function v7(): string;
+
+  /** Re-export of `UuidErrorCode` from `"vael:uuid"`. @since 0.0.0-alpha.0 */
+  export type { UuidErrorCode } from "vael:uuid";
+  /** Re-export of `UuidError` from `"vael:uuid"`. @since 0.0.0-alpha.0 */
+  export type { UuidError } from "vael:uuid";
 
   /**
    * Default export: identical to `v7`.

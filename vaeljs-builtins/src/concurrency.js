@@ -22,6 +22,7 @@ function installVaelConcurrency(host) {
     const arrayPush = Function.prototype.call.bind(Array.prototype.push);
     const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
     const arraySplice = Function.prototype.call.bind(Array.prototype.splice);
+    const arrayIsArray = Array.isArray;
     const makeWeakSet = WeakSet;
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
@@ -36,6 +37,7 @@ function installVaelConcurrency(host) {
     const setForEach = Function.prototype.call.bind(NativeSet.prototype.forEach);
     const NativeMap = Map;
     const mapSet = Function.prototype.call.bind(NativeMap.prototype.set);
+    const mapGet = Function.prototype.call.bind(NativeMap.prototype.get);
     const mapDelete = Function.prototype.call.bind(NativeMap.prototype.delete);
     const mapHas = Function.prototype.call.bind(NativeMap.prototype.has);
     const mapClear = Function.prototype.call.bind(NativeMap.prototype.clear);
@@ -44,6 +46,7 @@ function installVaelConcurrency(host) {
     const numberIsInteger = Number.isInteger;
     const numberIsFinite = Number.isFinite;
     const mathMin = Math.min;
+    const mathMax = Math.max;
     const promiseResolve = NativePromise.resolve.bind(NativePromise);
     const promiseReject = NativePromise.reject.bind(NativePromise);
     const promiseAllSettled = NativePromise.allSettled.bind(NativePromise);
@@ -56,6 +59,9 @@ function installVaelConcurrency(host) {
         typeof NativeSymbol.dispose === "symbol" ? NativeSymbol.dispose : null;
     const symbolAsyncDispose =
         typeof NativeSymbol.asyncDispose === "symbol" ? NativeSymbol.asyncDispose : null;
+    const uncurry = Function.prototype.call.bind(Function.prototype.call);
+    const toBoolean = Boolean;
+    const NativeWeakRef = typeof WeakRef === "function" ? WeakRef : null;
 
     if (!host || typeof host !== "object") {
         throw new NativeTypeError("vael:concurrency host must be an object");
@@ -84,6 +90,7 @@ function installVaelConcurrency(host) {
     const CancelledError = errMod.CancelledError;
     const TimeoutError = errMod.TimeoutError;
     const isCancelledError = CancelledError.is.bind(CancelledError);
+    const TaggedError = typeof errMod.TaggedError === "function" ? errMod.TaggedError : null;
 
     let resMod = null;
     if (typeof host.results === "object" && host.results !== null) {
@@ -108,6 +115,7 @@ function installVaelConcurrency(host) {
     const hasTimers = hostCreateTimer !== null && hostCancelTimer !== null;
 
     const MAX_TIMER_MS = 2147483647;
+    const DEFAULT_MAX_WAITERS = 65536;
     const SIGNAL_TOKEN = NativeSymbol("vael.concurrency.signal");
     const closeCancelErrors = new makeWeakSet();
     const cascadeCancelErrors = new makeWeakSet();
@@ -135,6 +143,128 @@ function installVaelConcurrency(host) {
 
     function readOwn(obj, key) {
         return hasOwn(obj, key) ? obj[key] : undefined;
+    }
+
+    function createWaiterRing() {
+        return { __proto__: null, head: null, tail: null, count: 0 };
+    }
+    function ringPush(list, waiter) {
+        waiter.prev = list.tail;
+        waiter.next = null;
+        waiter.linked = true;
+        if (list.tail !== null) list.tail.next = waiter;
+        else list.head = waiter;
+        list.tail = waiter;
+        list.count += 1;
+    }
+    function ringPeek(list) {
+        return list.head;
+    }
+    function ringUnlink(list, waiter) {
+        if (!waiter.linked) return false;
+        waiter.linked = false;
+        const prev = waiter.prev;
+        const next = waiter.next;
+        if (prev !== null) prev.next = next;
+        else list.head = next;
+        if (next !== null) next.prev = prev;
+        else list.tail = prev;
+        waiter.prev = null;
+        waiter.next = null;
+        list.count -= 1;
+        return true;
+    }
+    function ringShift(list) {
+        const waiter = list.head;
+        if (waiter === null) return null;
+        ringUnlink(list, waiter);
+        return waiter;
+    }
+    function ringRemove(list, waiter) {
+        return ringUnlink(list, waiter);
+    }
+    function ringClear(list) {
+        const out = [];
+        let current = list.head;
+        list.head = null;
+        list.tail = null;
+        list.count = 0;
+        while (current !== null) {
+            const next = current.next;
+            current.prev = null;
+            current.next = null;
+            current.linked = false;
+            arrayPush(out, current);
+            current = next;
+        }
+        return out;
+    }
+    function validateMaxWaiters(raw, callerName) {
+        if (raw === undefined) return DEFAULT_MAX_WAITERS;
+        if (raw === Infinity) return Infinity;
+        if (typeof raw !== "number" || !numberIsInteger(raw) || raw < 1) {
+            throw new ConcurrencyError(
+                "VAEL_CONCURRENCY_INVALID_ARGUMENT",
+                callerName + " maxWaiters must be a positive integer",
+            );
+        }
+        return raw;
+    }
+    function parseWaitTimeout(options, callerName) {
+        const raw = options != null ? readOwn(options, "timeoutMs") : undefined;
+        if (raw === undefined) return undefined;
+        return validateTimeoutRange(raw, callerName + " timeoutMs");
+    }
+    function probeThenable(value) {
+        if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+            return { state: 0 };
+        }
+        let thenFn;
+        try {
+            thenFn = value.then;
+        } catch (error) {
+            return { state: 2, error };
+        }
+        if (typeof thenFn === "function") return { state: 1, thenFn };
+        return { state: 0 };
+    }
+    function assimilateThenable(value, thenFn) {
+        return new NativePromise((resolve, reject) => {
+            try {
+                uncurry(thenFn, value, resolve, reject);
+            } catch (err) {
+                reject(err);
+            }
+        });
+    }
+    function armWaitTimeout(timeoutMs, onFire) {
+        if (timeoutMs === undefined) return noop;
+        if (!hasTimers) {
+            throw new ConcurrencyError(
+                "VAEL_CONCURRENCY_NO_TIMER",
+                "Timers are not available in this runtime",
+            );
+        }
+        let fired = false;
+        let handle = null;
+        try {
+            handle = hostCreateTimer(timeoutMs, () => {
+                if (fired) return;
+                fired = true;
+                onFire();
+            });
+        } catch (err) {
+            throw new ConcurrencyError(
+                "VAEL_CONCURRENCY_NO_TIMER",
+                "Could not create timeout timer",
+                { __proto__: null, cause: err },
+            );
+        }
+        return () => {
+            if (fired) return;
+            fired = true;
+            safeCancelTimer(handle);
+        };
     }
 
     function assertOptionalOptions(options, name) {
@@ -187,7 +317,11 @@ function installVaelConcurrency(host) {
      * Error raised by `vael:concurrency` primitives for invalid arguments, closed
      * queues/scopes, or unavailable host timers.
      */
-    class ConcurrencyError extends NativeError {
+    const ConcurrencyErrorBase =
+        TaggedError !== null
+            ? TaggedError("ConcurrencyError", { code: "VAEL_CONCURRENCY_INVALID_ARGUMENT" })
+            : NativeError;
+    class ConcurrencyError extends ConcurrencyErrorBase {
         constructor(code, message, options) {
             if (typeof code !== "string" || code.length === 0) {
                 throw new NativeTypeError("ConcurrencyError code must be a non-empty string");
@@ -195,15 +329,19 @@ function installVaelConcurrency(host) {
             assertOptionalOptions(options, "ConcurrencyError");
             const msg = message === undefined ? code : toNativeString(message);
             const hasCause = options != null && hasOwn(options, "cause");
-            super(msg, hasCause ? { __proto__: null, cause: options.cause } : undefined);
-
-            defineOwnData(this, "name", "ConcurrencyError", false, false);
-            defineOwnData(this, "code", code, true, false, false);
-
-            if (typeof captureStackTrace === "function" && new.target !== undefined) {
-                captureStackTrace(this, new.target);
+            if (TaggedError !== null) {
+                const props = { __proto__: null, message: msg, code };
+                if (hasCause) props.cause = options.cause;
+                super(props);
+            } else {
+                super(msg, hasCause ? { __proto__: null, cause: options.cause } : undefined);
+                defineOwnData(this, "name", "ConcurrencyError", false, false, false);
+                defineOwnData(this, "code", code, true, false, false);
+                if (typeof captureStackTrace === "function" && new.target !== undefined) {
+                    captureStackTrace(this, new.target);
+                }
+                setPrototypeOf(this, new.target.prototype);
             }
-            setPrototypeOf(this, new.target.prototype);
             weakSetAdd(concurrencyErrors, this);
         }
     }
@@ -224,13 +362,35 @@ function installVaelConcurrency(host) {
     }
 
     function toCancelError(reason) {
-        if (reason instanceof NativeError) {
-            return reason;
-        }
-        if (reason === undefined) {
+        try {
+            if (reason instanceof NativeError) {
+                return reason;
+            }
+            if (reason === undefined) {
+                return new CancelledError();
+            }
+            return new CancelledError({ __proto__: null, reason });
+        } catch {
             return new CancelledError();
         }
-        return new CancelledError({ __proto__: null, reason });
+    }
+
+    function cancelErrorFromSignal(signal) {
+        try {
+            return toCancelError(signal.reason);
+        } catch {
+            return new CancelledError();
+        }
+    }
+
+    function preAbortRejection(signal) {
+        if (signal === undefined) return null;
+        try {
+            if (signal.aborted) return promiseReject(cancelErrorFromSignal(signal));
+        } catch (err) {
+            return promiseReject(err);
+        }
+        return null;
     }
 
     function validatePositiveLimit(value, name, allowInfinity) {
@@ -306,15 +466,24 @@ function installVaelConcurrency(host) {
             return this.#state.reason;
         }
 
-        addEventListener(type, listener, options) {
-            if (type !== "abort" || typeof listener !== "function") return;
+        addEventListener(type, listener, _options) {
+            if (type !== "abort") return;
+            if (
+                typeof listener !== "function" &&
+                !(
+                    listener !== null &&
+                    typeof listener === "object" &&
+                    typeof listener.handleEvent === "function"
+                )
+            ) {
+                throw new NativeTypeError(
+                    "abort listener must be a function or { handleEvent } object",
+                );
+            }
             const state = this.#state;
             if (state.aborted) return;
             if (mapHas(state.abortListeners, listener)) return;
-            mapSet(state.abortListeners, listener, {
-                listener,
-                once: Boolean(options && options.once),
-            });
+            mapSet(state.abortListeners, listener, { listener });
         }
 
         removeEventListener(type, listener) {
@@ -355,7 +524,21 @@ function installVaelConcurrency(host) {
 
         /** Create a `CancellationSignal` that aborts when any input signal aborts. */
         static any(signals) {
-            return linkSignals(signals).signal;
+            const source = linkSignals(signals);
+            const signal = source.signal;
+            const dispose = function dispose() {
+                source.cancel(
+                    new CancelledError({
+                        __proto__: null,
+                        message: "Composite cancellation signal disposed",
+                    }),
+                );
+            };
+            defineOwnData(signal, "dispose", dispose, false, true);
+            if (symbolDispose !== null) {
+                defineOwnData(signal, symbolDispose, dispose, false, true);
+            }
+            return signal;
         }
 
         /** Create a `CancellationSignal` that aborts with `TimeoutError` after `ms`. */
@@ -368,18 +551,54 @@ function installVaelConcurrency(host) {
                 );
             }
             const source = new CancellationSource();
-            hostCreateTimer(
-                ms,
-                () => {
-                    try {
-                        source.cancel(new TimeoutError({ __proto__: null, timeoutMs: ms }));
-                    } catch {
-                        // Ignore listener errors on timer expiry.
-                    }
-                },
-                true,
-            );
-            return source.signal;
+            let timerHandle = null;
+            let fired = false;
+            let disposeFn = noop;
+            try {
+                timerHandle = hostCreateTimer(
+                    ms,
+                    () => {
+                        if (fired) return;
+                        fired = true;
+                        timerHandle = null;
+                        try {
+                            source.cancel(new TimeoutError({ __proto__: null, timeoutMs: ms }));
+                        } catch {
+                            // Ignore listener errors on timer expiry.
+                        }
+                    },
+                    true,
+                );
+            } catch (err) {
+                throw new ConcurrencyError(
+                    "VAEL_CONCURRENCY_NO_TIMER",
+                    "Could not create timeout timer",
+                    { __proto__: null, cause: err },
+                );
+            }
+            const signal = source.signal;
+            disposeFn = () => {
+                if (fired) return;
+                fired = true;
+                safeCancelTimer(timerHandle);
+                timerHandle = null;
+                try {
+                    source.cancel(
+                        new CancelledError({
+                            __proto__: null,
+                            message: "Timeout signal disposed",
+                        }),
+                    );
+                } catch {
+                    // Ignore listener errors during disposal.
+                }
+            };
+            defineOwnData(signal, "dispose", disposeFn, false, true);
+            if (symbolDispose !== null) {
+                defineOwnData(signal, symbolDispose, disposeFn, false, true);
+            }
+            void ms;
+            return signal;
         }
     }
     freeze(CancellationSignal.prototype);
@@ -435,6 +654,8 @@ function installVaelConcurrency(host) {
                             ? parentSignal.reason
                             : new CancelledError();
                 } else {
+                    let registered = false;
+                    let unlinked = false;
                     const onParentAbort = () => {
                         const reason =
                             parentSignal.reason !== undefined
@@ -442,15 +663,44 @@ function installVaelConcurrency(host) {
                                 : new CancelledError();
                         this.cancel(reason);
                     };
-                    arrayPush(this.#unlinkFns, () => {
-                        if (typeof parentSignal.removeEventListener === "function") {
-                            parentSignal.removeEventListener("abort", onParentAbort);
+                    const detachParent = () => {
+                        try {
+                            const rm = parentSignal.removeEventListener;
+                            if (typeof rm === "function") {
+                                uncurry(rm, parentSignal, "abort", onParentAbort);
+                            }
+                        } catch {
+                            // Ignore removal errors during teardown.
                         }
-                    });
-                    parentSignal.addEventListener("abort", onParentAbort, {
-                        __proto__: null,
-                        once: true,
-                    });
+                    };
+                    const unlinkParent = () => {
+                        if (unlinked) return;
+                        unlinked = true;
+                        if (registered) {
+                            registered = false;
+                            detachParent();
+                        }
+                    };
+                    arrayPush(this.#unlinkFns, unlinkParent);
+                    try {
+                        parentSignal.addEventListener("abort", onParentAbort, {
+                            __proto__: null,
+                            once: true,
+                        });
+                        registered = true;
+                    } catch (err) {
+                        unlinked = true;
+                        detachParent();
+                        this.#unlinkFns.length = 0;
+                        throw err;
+                    }
+                    if (state.aborted || unlinked) {
+                        if (registered) {
+                            registered = false;
+                            detachParent();
+                        }
+                        unlinked = true;
+                    }
                 }
             }
         }
@@ -470,18 +720,32 @@ function installVaelConcurrency(host) {
                 if (unlinker) unlinker.unlinkAll();
             } finally {
                 const thrown = [];
-                const abortSnapshot = [];
-                mapForEach(state.abortListeners, (entry) => {
-                    arrayPush(abortSnapshot, entry);
+                const abortKeys = [];
+                mapForEach(state.abortListeners, (_entry, listenerKey) => {
+                    arrayPush(abortKeys, listenerKey);
                 });
-                mapClear(state.abortListeners);
-                for (let i = 0; i < abortSnapshot.length; i++) {
+                const event = {
+                    __proto__: null,
+                    type: "abort",
+                    target: this.#signal,
+                    currentTarget: this.#signal,
+                };
+                for (let i = 0; i < abortKeys.length; i++) {
+                    const key = abortKeys[i];
+                    if (!mapHas(state.abortListeners, key)) continue;
+                    const entry = mapGet(state.abortListeners, key);
+                    mapDelete(state.abortListeners, key);
                     try {
-                        abortSnapshot[i].listener();
+                        if (typeof entry.listener === "function") {
+                            uncurry(entry.listener, this.#signal, event);
+                        } else {
+                            uncurry(entry.listener.handleEvent, entry.listener, event);
+                        }
                     } catch (err) {
                         arrayPush(thrown, err);
                     }
                 }
+                mapClear(state.abortListeners);
                 const cancelSnapshot = [];
                 setForEach(state.cancelListeners, (entry) => {
                     arrayPush(cancelSnapshot, entry);
@@ -554,17 +818,58 @@ function installVaelConcurrency(host) {
         const unlinker = weakMapGet(sourceUnlinkers, source);
         for (let i = 0; i < list.length; i++) {
             const sig = list[i];
+            let registered = false;
+            let fired = false;
+            let removed = false;
             const onAbort = () => {
+                if (fired) return;
+                fired = true;
                 source.cancel(
                     sig.reason !== undefined ? sig.reason : new CancelledError(),
                 );
             };
-            unlinker.addUnlink(() => {
-                if (typeof sig.removeEventListener === "function") {
-                    sig.removeEventListener("abort", onAbort);
+            const detach = () => {
+                try {
+                    const rm = sig.removeEventListener;
+                    if (typeof rm === "function") {
+                        uncurry(rm, sig, "abort", onAbort);
+                    }
+                } catch {
+                    // Ignore removal errors during teardown.
                 }
-            });
-            sig.addEventListener("abort", onAbort, { __proto__: null, once: true });
+            };
+            const removeListener = () => {
+                if (removed) return;
+                removed = true;
+                if (registered) {
+                    registered = false;
+                    detach();
+                }
+            };
+            unlinker.addUnlink(removeListener);
+            try {
+                sig.addEventListener("abort", onAbort, {
+                    __proto__: null,
+                    once: true,
+                });
+                registered = true;
+            } catch (err) {
+                removed = true;
+                detach();
+                unlinker.unlinkAll();
+                throw err;
+            }
+            if (source.signal.aborted || removed) {
+                if (registered) {
+                    registered = false;
+                    detach();
+                }
+                removed = true;
+                if (source.signal.aborted) {
+                    unlinker.unlinkAll();
+                    return source;
+                }
+            }
         }
         return source;
     }
@@ -652,13 +957,53 @@ function installVaelConcurrency(host) {
 
     function subscribeAbortOnce(signal, onAbort) {
         if (signal === undefined) return noop;
-        const handler = () => onAbort();
-        signal.addEventListener("abort", handler, { __proto__: null, once: true });
-        return () => {
-            if (typeof signal.removeEventListener === "function") {
-                signal.removeEventListener("abort", handler);
+        let registered = false;
+        let closed = false;
+        const detach = () => {
+            try {
+                const rm = signal.removeEventListener;
+                if (typeof rm === "function") {
+                    uncurry(rm, signal, "abort", handler);
+                }
+            } catch {
+                // Isolate listener removal errors from primary outcomes.
             }
         };
+        const remove = () => {
+            if (!registered) return;
+            registered = false;
+            detach();
+        };
+        const unsubscribe = () => {
+            if (closed) return;
+            closed = true;
+            remove();
+        };
+        const handler = () => {
+            if (closed) return;
+            closed = true;
+            try {
+                onAbort();
+            } finally {
+                remove();
+            }
+        };
+        try {
+            signal.addEventListener("abort", handler, {
+                __proto__: null,
+                once: true,
+            });
+            registered = true;
+        } catch (err) {
+            closed = true;
+            detach();
+            throw err;
+        }
+        if (closed) {
+            remove();
+            return noop;
+        }
+        return unsubscribe;
     }
 
     /**
@@ -669,16 +1014,35 @@ function installVaelConcurrency(host) {
         #maxPermits;
         #available;
         #waiters;
+        #maxWaiters;
 
-        constructor(maxPermits) {
+        constructor(maxPermitsOrOptions, maybeOptions) {
+            let maxPermits = maxPermitsOrOptions;
+            let options = maybeOptions;
+            if (
+                maxPermitsOrOptions !== null &&
+                typeof maxPermitsOrOptions === "object"
+            ) {
+                options = maxPermitsOrOptions;
+                maxPermits = readOwn(options, "maxPermits");
+            }
+            assertOptionalOptions(options, "Semaphore");
             validatePositiveLimit(maxPermits, "Semaphore maxPermits", false);
             this.#maxPermits = maxPermits;
             this.#available = maxPermits;
-            this.#waiters = [];
+            this.#waiters = createWaiterRing();
+            this.#maxWaiters = validateMaxWaiters(
+                options != null ? readOwn(options, "maxWaiters") : undefined,
+                "Semaphore",
+            );
         }
 
         get maxPermits() {
             return this.#maxPermits;
+        }
+
+        get maxWaiters() {
+            return this.#maxWaiters;
         }
 
         get available() {
@@ -686,7 +1050,7 @@ function installVaelConcurrency(host) {
         }
 
         get waiting() {
-            return this.#waiters.length;
+            return this.#waiters.count;
         }
 
         #validatePermits(permits) {
@@ -711,21 +1075,25 @@ function installVaelConcurrency(host) {
         }
 
         #drainWaiters() {
-            while (
-                this.#waiters.length > 0 &&
-                this.#available >= this.#waiters[0].permits
-            ) {
-                const waiter = this.#waiters[0];
-                arraySplice(this.#waiters, 0, 1);
+            while (this.#waiters.count > 0) {
+                const waiter = ringPeek(this.#waiters);
+                if (waiter === null || this.#available < waiter.permits) break;
+                ringShift(this.#waiters);
+                waiter.done = true;
                 this.#available -= waiter.permits;
-                waiter.unsub();
+                try {
+                    waiter.unsub();
+                } catch {
+                    // Ignore abort listener removal errors on grant.
+                }
+                waiter.cancelTimeout();
                 waiter.resolve(new Permit(() => this.#releasePermits(waiter.permits)));
             }
         }
 
         tryAcquire(permits) {
             const count = this.#validatePermits(permits);
-            if (this.#waiters.length === 0 && this.#available >= count) {
+            if (this.#waiters.count === 0 && this.#available >= count) {
                 this.#available -= count;
                 return new Permit(() => this.#releasePermits(count));
             }
@@ -735,6 +1103,7 @@ function installVaelConcurrency(host) {
         acquire(options) {
             let count;
             let signal;
+            let timeoutMs;
             try {
                 assertOptionalOptions(options, "Semaphore.acquire");
                 count = this.#validatePermits(
@@ -744,17 +1113,25 @@ function installVaelConcurrency(host) {
                 if (signal !== undefined) {
                     validateAbortSignal(signal);
                 }
+                timeoutMs = parseWaitTimeout(options, "Semaphore.acquire");
             } catch (err) {
                 return promiseReject(err);
             }
 
-            if (signal !== undefined && signal.aborted) {
-                return promiseReject(toCancelError(signal.reason));
-            }
+            const preAborted = preAbortRejection(signal);
+            if (preAborted !== null) return preAborted;
 
-            if (this.#waiters.length === 0 && this.#available >= count) {
+            if (this.#waiters.count === 0 && this.#available >= count) {
                 this.#available -= count;
                 return promiseResolve(new Permit(() => this.#releasePermits(count)));
+            }
+            if (this.#waiters.count >= this.#maxWaiters) {
+                return promiseReject(
+                    new ConcurrencyError(
+                        "VAEL_CONCURRENCY_TOO_MANY_WAITERS",
+                        "Semaphore waiter limit exceeded",
+                    ),
+                );
             }
 
             return new NativePromise((resolve, reject) => {
@@ -763,20 +1140,57 @@ function installVaelConcurrency(host) {
                     resolve,
                     reject,
                     unsub: noop,
+                    cancelTimeout: noop,
+                    prev: null,
+                    next: null,
+                    linked: false,
+                    done: false,
                 };
-                arrayPush(this.#waiters, waiter);
+                ringPush(this.#waiters, waiter);
+                const failWaiter = (err) => {
+                    if (waiter.done) return;
+                    waiter.done = true;
+                    ringRemove(this.#waiters, waiter);
+                    try {
+                        waiter.unsub();
+                    } catch {
+                        // Ignore removal errors.
+                    }
+                    waiter.cancelTimeout();
+                    waiter.unsub = noop;
+                    waiter.cancelTimeout = noop;
+                    this.#drainWaiters();
+                    reject(err);
+                };
                 if (signal !== undefined) {
-                    waiter.unsub = subscribeAbortOnce(signal, () => {
-                        for (let i = 0; i < this.#waiters.length; i++) {
-                            if (this.#waiters[i] === waiter) {
-                                arraySplice(this.#waiters, i, 1);
-                                break;
-                            }
+                    let unsub;
+                    try {
+                        unsub = subscribeAbortOnce(signal, () => {
+                            failWaiter(cancelErrorFromSignal(signal));
+                            this.#drainWaiters();
+                        });
+                    } catch (err) {
+                        failWaiter(err);
+                        return;
+                    }
+                    waiter.unsub = unsub;
+                    if (waiter.done) {
+                        try {
+                            unsub();
+                        } catch {
+                            // Ignore abort listener removal errors.
                         }
                         waiter.unsub = noop;
-                        reject(toCancelError(signal.reason));
+                        return;
+                    }
+                }
+                try {
+                    waiter.cancelTimeout = armWaitTimeout(timeoutMs, () => {
+                        failWaiter(new TimeoutError({ __proto__: null, timeoutMs }));
                         this.#drainWaiters();
                     });
+                } catch (err) {
+                    failWaiter(err);
                 }
             });
         }
@@ -818,8 +1232,16 @@ function installVaelConcurrency(host) {
                 return promiseReject(err);
             }
             const signal = options != null ? readOwn(options, "signal") : undefined;
+            const timeoutMs = options != null ? readOwn(options, "timeoutMs") : undefined;
             return this.#sem.acquire(
-                signal !== undefined ? { __proto__: null, permits: 1, signal } : undefined,
+                signal !== undefined || timeoutMs !== undefined
+                    ? {
+                          __proto__: null,
+                          permits: 1,
+                          signal,
+                          timeoutMs,
+                      }
+                    : undefined,
             );
         }
 
@@ -829,8 +1251,11 @@ function installVaelConcurrency(host) {
             }
             assertOptionalOptions(options, "Mutex.withLock");
             const signal = options != null ? readOwn(options, "signal") : undefined;
+            const timeoutMs = options != null ? readOwn(options, "timeoutMs") : undefined;
             const permit = await this.acquire(
-                signal !== undefined ? { __proto__: null, signal } : undefined,
+                signal !== undefined || timeoutMs !== undefined
+                    ? { __proto__: null, signal, timeoutMs }
+                    : undefined,
             );
             try {
                 return await fn();
@@ -845,17 +1270,37 @@ function installVaelConcurrency(host) {
     class Latch {
         #isOpen;
         #waiters;
+        #maxWaiters;
 
-        constructor(initialOpen) {
+        constructor(initialOpen, options) {
+            let isOpenArg = initialOpen;
+            let opts = options;
             if (initialOpen !== undefined && typeof initialOpen !== "boolean") {
+                if (initialOpen !== null && typeof initialOpen === "object") {
+                    opts = initialOpen;
+                    isOpenArg = readOwn(opts, "initialOpen");
+                } else {
+                    throw new NativeTypeError("Latch initialOpen must be a boolean");
+                }
+            }
+            if (isOpenArg !== undefined && typeof isOpenArg !== "boolean") {
                 throw new NativeTypeError("Latch initialOpen must be a boolean");
             }
-            this.#isOpen = Boolean(initialOpen);
-            this.#waiters = [];
+            assertOptionalOptions(opts, "Latch");
+            this.#isOpen = toBoolean(isOpenArg);
+            this.#waiters = createWaiterRing();
+            this.#maxWaiters = validateMaxWaiters(
+                opts != null ? readOwn(opts, "maxWaiters") : undefined,
+                "Latch",
+            );
         }
 
         get isOpen() {
             return this.#isOpen;
+        }
+
+        get maxWaiters() {
+            return this.#maxWaiters;
         }
 
         open() {
@@ -869,48 +1314,102 @@ function installVaelConcurrency(host) {
         }
 
         release() {
-            if (this.#waiters.length === 0) return;
-            const snapshot = arraySlice(this.#waiters);
-            this.#waiters.length = 0;
+            if (this.#waiters.count === 0) return;
+            const snapshot = ringClear(this.#waiters);
             for (let i = 0; i < snapshot.length; i++) {
-                snapshot[i].unsub();
-                snapshot[i].resolve(undefined);
+                const waiter = snapshot[i];
+                waiter.done = true;
+                try {
+                    waiter.unsub();
+                } catch {
+                    // Ignore abort listener removal errors.
+                }
+                waiter.cancelTimeout();
+                waiter.resolve(undefined);
             }
         }
 
         wait(options) {
             let signal;
+            let timeoutMs;
             try {
                 assertOptionalOptions(options, "Latch.wait");
                 signal = options != null ? readOwn(options, "signal") : undefined;
                 if (signal !== undefined) {
                     validateAbortSignal(signal);
                 }
+                timeoutMs = parseWaitTimeout(options, "Latch.wait");
             } catch (err) {
                 return promiseReject(err);
             }
 
-            if (signal !== undefined && signal.aborted) {
-                return promiseReject(toCancelError(signal.reason));
-            }
+            const preAborted = preAbortRejection(signal);
+            if (preAborted !== null) return preAborted;
             if (this.#isOpen) {
                 return promiseResolve(undefined);
             }
+            if (this.#waiters.count >= this.#maxWaiters) {
+                return promiseReject(
+                    new ConcurrencyError(
+                        "VAEL_CONCURRENCY_TOO_MANY_WAITERS",
+                        "Latch waiter limit exceeded",
+                    ),
+                );
+            }
 
             return new NativePromise((resolve, reject) => {
-                const waiter = { resolve, reject, unsub: noop };
-                arrayPush(this.#waiters, waiter);
+                const waiter = {
+                    resolve,
+                    reject,
+                    unsub: noop,
+                    cancelTimeout: noop,
+                    prev: null,
+                    next: null,
+                    linked: false,
+                    done: false,
+                };
+                ringPush(this.#waiters, waiter);
+                const failWaiter = (err) => {
+                    if (waiter.done) return;
+                    waiter.done = true;
+                    ringRemove(this.#waiters, waiter);
+                    try {
+                        waiter.unsub();
+                    } catch {
+                        // Ignore removal errors.
+                    }
+                    waiter.cancelTimeout();
+                    waiter.unsub = noop;
+                    waiter.cancelTimeout = noop;
+                    reject(err);
+                };
                 if (signal !== undefined) {
-                    waiter.unsub = subscribeAbortOnce(signal, () => {
-                        for (let i = 0; i < this.#waiters.length; i++) {
-                            if (this.#waiters[i] === waiter) {
-                                arraySplice(this.#waiters, i, 1);
-                                break;
-                            }
+                    let unsub;
+                    try {
+                        unsub = subscribeAbortOnce(signal, () => {
+                            failWaiter(cancelErrorFromSignal(signal));
+                        });
+                    } catch (err) {
+                        failWaiter(err);
+                        return;
+                    }
+                    waiter.unsub = unsub;
+                    if (waiter.done) {
+                        try {
+                            unsub();
+                        } catch {
+                            // Ignore abort listener removal errors.
                         }
                         waiter.unsub = noop;
-                        reject(toCancelError(signal.reason));
+                        return;
+                    }
+                }
+                try {
+                    waiter.cancelTimeout = armWaitTimeout(timeoutMs, () => {
+                        failWaiter(new TimeoutError({ __proto__: null, timeoutMs }));
                     });
+                } catch (err) {
+                    failWaiter(err);
                 }
             });
         }
@@ -929,6 +1428,7 @@ function installVaelConcurrency(host) {
         #head;
         #pushWaiters;
         #takeWaiters;
+        #maxWaiters;
         #closed;
         #failed;
         #failError;
@@ -961,8 +1461,12 @@ function installVaelConcurrency(host) {
             this.#overflow = overflow;
             this.#items = [];
             this.#head = 0;
-            this.#pushWaiters = [];
-            this.#takeWaiters = [];
+            this.#pushWaiters = createWaiterRing();
+            this.#takeWaiters = createWaiterRing();
+            this.#maxWaiters = validateMaxWaiters(
+                options != null ? readOwn(options, "maxWaiters") : undefined,
+                "Queue",
+            );
             this.#closed = false;
             this.#failed = false;
             this.#failError = undefined;
@@ -970,6 +1474,10 @@ function installVaelConcurrency(host) {
 
         get capacity() {
             return this.#capacity;
+        }
+
+        get maxWaiters() {
+            return this.#maxWaiters;
         }
 
         get size() {
@@ -995,6 +1503,50 @@ function installVaelConcurrency(host) {
             return val;
         }
 
+        #resolveTakeWaiter(waiter, value) {
+            waiter.cancelTimeout();
+            waiter.resolve({ __proto__: null, value });
+            try {
+                waiter.unsub();
+            } catch {
+                // Ignore abort listener removal errors.
+            }
+        }
+
+        #popTakeWaiterFor(value) {
+            if (this.#takeWaiters.count === 0) return false;
+            let waiter = ringPeek(this.#takeWaiters);
+            while (waiter !== null && waiter.done) {
+                ringShift(this.#takeWaiters);
+                waiter = ringPeek(this.#takeWaiters);
+            }
+            if (waiter === null) return false;
+            ringShift(this.#takeWaiters);
+            waiter.done = true;
+            this.#resolveTakeWaiter(waiter, value);
+            return true;
+        }
+
+        #popPushWaiterForSpace() {
+            if (this.#pushWaiters.count === 0) return;
+            let waiter = ringPeek(this.#pushWaiters);
+            while (waiter !== null && waiter.done) {
+                ringShift(this.#pushWaiters);
+                waiter = ringPeek(this.#pushWaiters);
+            }
+            if (waiter === null) return;
+            ringShift(this.#pushWaiters);
+            waiter.done = true;
+            waiter.cancelTimeout();
+            this.#enqueueItem(waiter.value);
+            waiter.resolve(true);
+            try {
+                waiter.unsub();
+            } catch {
+                // Ignore abort listener removal errors.
+            }
+        }
+
         tryPush(value) {
             if (this.#closed || this.#failed) {
                 throw new ConcurrencyError(
@@ -1002,11 +1554,7 @@ function installVaelConcurrency(host) {
                     "Cannot push to a closed Queue",
                 );
             }
-            if (this.#takeWaiters.length > 0) {
-                const waiter = this.#takeWaiters[0];
-                arraySplice(this.#takeWaiters, 0, 1);
-                waiter.unsub();
-                waiter.resolve(value);
+            if (this.#popTakeWaiterFor(value)) {
                 return true;
             }
             if (this.size < this.#capacity) {
@@ -1023,19 +1571,20 @@ function installVaelConcurrency(host) {
 
         push(value, options) {
             let signal;
+            let timeoutMs;
             try {
                 assertOptionalOptions(options, "Queue.push");
                 signal = options != null ? readOwn(options, "signal") : undefined;
                 if (signal !== undefined) {
                     validateAbortSignal(signal);
                 }
+                timeoutMs = parseWaitTimeout(options, "Queue.push");
             } catch (err) {
                 return promiseReject(err);
             }
 
-            if (signal !== undefined && signal.aborted) {
-                return promiseReject(toCancelError(signal.reason));
-            }
+            const preAborted = preAbortRejection(signal);
+            if (preAborted !== null) return preAborted;
             if (this.#closed || this.#failed) {
                 return promiseReject(
                     new ConcurrencyError(
@@ -1044,11 +1593,7 @@ function installVaelConcurrency(host) {
                     ),
                 );
             }
-            if (this.#takeWaiters.length > 0) {
-                const waiter = this.#takeWaiters[0];
-                arraySplice(this.#takeWaiters, 0, 1);
-                waiter.unsub();
-                waiter.resolve(value);
+            if (this.#popTakeWaiterFor(value)) {
                 return promiseResolve(true);
             }
             if (this.size < this.#capacity) {
@@ -1066,26 +1611,77 @@ function installVaelConcurrency(host) {
             if (this.#overflow === "reject") {
                 return promiseReject(
                     new ConcurrencyError(
-                        "VAEL_CONCURRENCY_INVALID_ARGUMENT",
+                        "VAEL_CONCURRENCY_FULL",
                         "Queue is full",
+                    ),
+                );
+            }
+            if (
+                this.#pushWaiters.count + this.#takeWaiters.count >=
+                this.#maxWaiters
+            ) {
+                return promiseReject(
+                    new ConcurrencyError(
+                        "VAEL_CONCURRENCY_TOO_MANY_WAITERS",
+                        "Queue waiter limit exceeded",
                     ),
                 );
             }
 
             return new NativePromise((resolve, reject) => {
-                const waiter = { value, resolve, reject, unsub: noop };
-                arrayPush(this.#pushWaiters, waiter);
+                const waiter = {
+                    value,
+                    resolve,
+                    reject,
+                    unsub: noop,
+                    cancelTimeout: noop,
+                    prev: null,
+                    next: null,
+                    linked: false,
+                    done: false,
+                };
+                ringPush(this.#pushWaiters, waiter);
+                const failWaiter = (err) => {
+                    if (waiter.done) return;
+                    waiter.done = true;
+                    ringRemove(this.#pushWaiters, waiter);
+                    try {
+                        waiter.unsub();
+                    } catch {
+                        // Ignore removal errors.
+                    }
+                    waiter.cancelTimeout();
+                    waiter.unsub = noop;
+                    waiter.cancelTimeout = noop;
+                    reject(err);
+                };
                 if (signal !== undefined) {
-                    waiter.unsub = subscribeAbortOnce(signal, () => {
-                        for (let i = 0; i < this.#pushWaiters.length; i++) {
-                            if (this.#pushWaiters[i] === waiter) {
-                                arraySplice(this.#pushWaiters, i, 1);
-                                break;
-                            }
+                    let unsub;
+                    try {
+                        unsub = subscribeAbortOnce(signal, () => {
+                            failWaiter(cancelErrorFromSignal(signal));
+                        });
+                    } catch (err) {
+                        failWaiter(err);
+                        return;
+                    }
+                    waiter.unsub = unsub;
+                    if (waiter.done) {
+                        try {
+                            unsub();
+                        } catch {
+                            // Ignore abort listener removal errors.
                         }
                         waiter.unsub = noop;
-                        reject(toCancelError(signal.reason));
+                        return;
+                    }
+                }
+                try {
+                    waiter.cancelTimeout = armWaitTimeout(timeoutMs, () => {
+                        failWaiter(new TimeoutError({ __proto__: null, timeoutMs }));
                     });
+                } catch (err) {
+                    failWaiter(err);
                 }
             });
         }
@@ -1093,13 +1689,7 @@ function installVaelConcurrency(host) {
         tryTake() {
             if (this.size > 0) {
                 const value = this.#dequeueItem();
-                if (this.#pushWaiters.length > 0) {
-                    const waiter = this.#pushWaiters[0];
-                    arraySplice(this.#pushWaiters, 0, 1);
-                    waiter.unsub();
-                    this.#enqueueItem(waiter.value);
-                    waiter.resolve(true);
-                }
+                this.#popPushWaiterForSpace();
                 return { ok: true, value };
             }
             if (this.#failed) {
@@ -1108,31 +1698,26 @@ function installVaelConcurrency(host) {
             return { ok: false };
         }
 
-        take(options) {
+        #takeEnvelope(options, callerName) {
             let signal;
+            let timeoutMs;
             try {
-                assertOptionalOptions(options, "Queue.take");
+                assertOptionalOptions(options, callerName);
                 signal = options != null ? readOwn(options, "signal") : undefined;
                 if (signal !== undefined) {
                     validateAbortSignal(signal);
                 }
+                timeoutMs = parseWaitTimeout(options, callerName);
             } catch (err) {
                 return promiseReject(err);
             }
 
-            if (signal !== undefined && signal.aborted) {
-                return promiseReject(toCancelError(signal.reason));
-            }
+            const preAborted = preAbortRejection(signal);
+            if (preAborted !== null) return preAborted;
             if (this.size > 0) {
                 const value = this.#dequeueItem();
-                if (this.#pushWaiters.length > 0) {
-                    const waiter = this.#pushWaiters[0];
-                    arraySplice(this.#pushWaiters, 0, 1);
-                    waiter.unsub();
-                    this.#enqueueItem(waiter.value);
-                    waiter.resolve(true);
-                }
-                return promiseResolve(value);
+                this.#popPushWaiterForSpace();
+                return promiseResolve({ __proto__: null, value });
             }
             if (this.#failed) {
                 return promiseReject(this.#failError);
@@ -1145,67 +1730,174 @@ function installVaelConcurrency(host) {
                     ),
                 );
             }
+            if (
+                this.#pushWaiters.count + this.#takeWaiters.count >=
+                this.#maxWaiters
+            ) {
+                return promiseReject(
+                    new ConcurrencyError(
+                        "VAEL_CONCURRENCY_TOO_MANY_WAITERS",
+                        "Queue waiter limit exceeded",
+                    ),
+                );
+            }
 
             return new NativePromise((resolve, reject) => {
-                const waiter = { resolve, reject, unsub: noop };
-                arrayPush(this.#takeWaiters, waiter);
+                const waiter = {
+                    resolve,
+                    reject,
+                    unsub: noop,
+                    cancelTimeout: noop,
+                    prev: null,
+                    next: null,
+                    linked: false,
+                    done: false,
+                };
+                ringPush(this.#takeWaiters, waiter);
+                const failWaiter = (err) => {
+                    if (waiter.done) return;
+                    waiter.done = true;
+                    ringRemove(this.#takeWaiters, waiter);
+                    try {
+                        waiter.unsub();
+                    } catch {
+                        // Ignore removal errors.
+                    }
+                    waiter.cancelTimeout();
+                    waiter.unsub = noop;
+                    waiter.cancelTimeout = noop;
+                    reject(err);
+                };
                 if (signal !== undefined) {
-                    waiter.unsub = subscribeAbortOnce(signal, () => {
-                        for (let i = 0; i < this.#takeWaiters.length; i++) {
-                            if (this.#takeWaiters[i] === waiter) {
-                                arraySplice(this.#takeWaiters, i, 1);
-                                break;
-                            }
+                    let unsub;
+                    try {
+                        unsub = subscribeAbortOnce(signal, () => {
+                            failWaiter(cancelErrorFromSignal(signal));
+                        });
+                    } catch (err) {
+                        failWaiter(err);
+                        return;
+                    }
+                    waiter.unsub = unsub;
+                    if (waiter.done) {
+                        try {
+                            unsub();
+                        } catch {
+                            // Ignore abort listener removal errors.
                         }
                         waiter.unsub = noop;
-                        reject(toCancelError(signal.reason));
+                        return;
+                    }
+                }
+                try {
+                    waiter.cancelTimeout = armWaitTimeout(timeoutMs, () => {
+                        failWaiter(new TimeoutError({ __proto__: null, timeoutMs }));
                     });
+                } catch (err) {
+                    failWaiter(err);
                 }
             });
+        }
+
+        /**
+         * Dequeue the next item as a raw `{ value }` envelope, waiting until
+         * available or rejecting on close/fail/cancel.
+         *
+         * The returned Promise always resolves with a null-prototype envelope
+         * object, so the payload is never assimilated even when
+         * `Object.prototype.then` is poisoned or `value` itself is thenable.
+         *
+         * @param {object} [options]
+         * @returns {Promise<{ readonly value: T }>}
+         */
+        takeEnvelope(options) {
+            return this.#takeEnvelope(options, "Queue.takeEnvelope");
+        }
+
+        /**
+         * Dequeue the next item, waiting until available or rejecting on
+         * close/fail/cancel.
+         *
+         * Native Promise resolution is used, so a thenable payload is
+         * assimilated by the returned Promise. Use `takeEnvelope()` to retrieve
+         * the raw value without Promise assimilation.
+         *
+         * @param {object} [options]
+         * @returns {Promise<T>}
+         */
+        take(options) {
+            return promiseThen(
+                this.#takeEnvelope(options, "Queue.take"),
+                (envelope) => envelope.value,
+            );
         }
 
         close() {
             if (this.#closed) return;
             this.#closed = true;
-            const pushes = arraySlice(this.#pushWaiters);
-            this.#pushWaiters.length = 0;
+            const pushes = ringClear(this.#pushWaiters);
             for (let i = 0; i < pushes.length; i++) {
-                pushes[i].unsub();
-                pushes[i].reject(
+                const waiter = pushes[i];
+                waiter.done = true;
+                try {
+                    waiter.unsub();
+                } catch {
+                    // Ignore removal errors.
+                }
+                waiter.cancelTimeout();
+                waiter.reject(
                     new ConcurrencyError("VAEL_CONCURRENCY_CLOSED", "Queue closed"),
                 );
             }
-            const takes = arraySlice(this.#takeWaiters);
-            this.#takeWaiters.length = 0;
+            const takes = ringClear(this.#takeWaiters);
             for (let i = 0; i < takes.length; i++) {
-                takes[i].unsub();
-                takes[i].reject(
+                const waiter = takes[i];
+                waiter.done = true;
+                try {
+                    waiter.unsub();
+                } catch {
+                    // Ignore removal errors.
+                }
+                waiter.cancelTimeout();
+                waiter.reject(
                     new ConcurrencyError("VAEL_CONCURRENCY_CLOSED", "Queue closed"),
                 );
             }
         }
 
         fail(error) {
-            if (this.#closed) return;
+            if (this.#failed) return;
             this.#closed = true;
             this.#failed = true;
             this.#failError = error;
-            const pushes = arraySlice(this.#pushWaiters);
-            this.#pushWaiters.length = 0;
+            const pushes = ringClear(this.#pushWaiters);
             for (let i = 0; i < pushes.length; i++) {
-                pushes[i].unsub();
-                pushes[i].reject(
+                const waiter = pushes[i];
+                waiter.done = true;
+                try {
+                    waiter.unsub();
+                } catch {
+                    // Ignore removal errors.
+                }
+                waiter.cancelTimeout();
+                waiter.reject(
                     new ConcurrencyError("VAEL_CONCURRENCY_CLOSED", "Queue failed", {
                         __proto__: null,
                         cause: error,
                     }),
                 );
             }
-            const takes = arraySlice(this.#takeWaiters);
-            this.#takeWaiters.length = 0;
+            const takes = ringClear(this.#takeWaiters);
             for (let i = 0; i < takes.length; i++) {
-                takes[i].unsub();
-                takes[i].reject(error);
+                const waiter = takes[i];
+                waiter.done = true;
+                try {
+                    waiter.unsub();
+                } catch {
+                    // Ignore removal errors.
+                }
+                waiter.cancelTimeout();
+                waiter.reject(error);
             }
         }
 
@@ -1669,10 +2361,10 @@ function installVaelConcurrency(host) {
                 task,
                 "result",
                 function result() {
+                    const r = requireResultsMod("Task.result");
                     observed = true;
                     failureHandled = true;
                     if (settled) removeRecord();
-                    const r = requireResultsMod("Task.result");
                     return promiseThen(
                         execPromise,
                         (val) => r.ok(val),
@@ -1761,22 +2453,21 @@ function installVaelConcurrency(host) {
                     "Scope.use expected a Disposable or AsyncDisposable resource",
                 );
             }
-            const hasAsync =
-                symbolAsyncDispose !== null &&
-                typeof resource[symbolAsyncDispose] === "function";
-            const hasSync =
-                symbolDispose !== null && typeof resource[symbolDispose] === "function";
-            if (!hasAsync && !hasSync) {
+            let disposeFn = null;
+            if (symbolAsyncDispose !== null) {
+                const candidate = resource[symbolAsyncDispose];
+                if (typeof candidate === "function") disposeFn = candidate;
+            }
+            if (disposeFn === null && symbolDispose !== null) {
+                const candidate = resource[symbolDispose];
+                if (typeof candidate === "function") disposeFn = candidate;
+            }
+            if (disposeFn === null) {
                 throw new NativeTypeError(
                     "Scope.use expected a resource with [Symbol.dispose] or [Symbol.asyncDispose]",
                 );
             }
-            arrayPush(this.#cleanups, () => {
-                if (hasAsync) {
-                    return resource[symbolAsyncDispose]();
-                }
-                return resource[symbolDispose]();
-            });
+            arrayPush(this.#cleanups, () => uncurry(disposeFn, resource));
             return resource;
         }
 
@@ -1848,6 +2539,7 @@ function installVaelConcurrency(host) {
                         arrayPush(taskErrors, entry.reason);
                     }
 
+                    const hasPrimary = taskErrors.length > 0;
                     const primary =
                         taskErrors.length === 1
                             ? taskErrors[0]
@@ -1856,6 +2548,7 @@ function installVaelConcurrency(host) {
                               : undefined;
 
                     const cleanupErrors = this.#cleanupErrors;
+                    const hasCleanupErr = cleanupErrors.length > 0;
                     const cleanupErr =
                         cleanupErrors.length === 1
                             ? cleanupErrors[0]
@@ -1864,13 +2557,13 @@ function installVaelConcurrency(host) {
                               : undefined;
                     this.#cleanupErrors.length = 0;
 
-                    if (primary !== undefined && cleanupErr !== undefined) {
+                    if (hasPrimary && hasCleanupErr) {
                         throw combineErrors(primary, cleanupErr);
                     }
-                    if (primary !== undefined) {
+                    if (hasPrimary) {
                         throw primary;
                     }
-                    if (cleanupErr !== undefined) {
+                    if (hasCleanupErr) {
                         throw cleanupErr;
                     }
                 })(),
@@ -1957,20 +2650,51 @@ function installVaelConcurrency(host) {
                 callerName + " expected an iterable of task functions",
             );
         }
+        let iterator;
+        try {
+            iterator = uncurry(tasks[symbolIterator], tasks);
+        } catch (err) {
+            if (weakSetHas(concurrencyErrors, err)) throw err;
+            throw new ConcurrencyError(
+                "VAEL_CONCURRENCY_INVALID_ARGUMENT",
+                callerName + " expected an iterable of task functions",
+            );
+        }
         const list = [];
-        for (const task of tasks) {
-            if (typeof task !== "function") {
-                throw new ConcurrencyError(
-                    "VAEL_CONCURRENCY_INVALID_ARGUMENT",
-                    callerName + " expected every element to be a function",
-                );
+        try {
+            while (true) {
+                const step = uncurry(iterator.next, iterator);
+                if (!step || step.done) break;
+                const task = step.value;
+                if (typeof task !== "function") {
+                    throw new ConcurrencyError(
+                        "VAEL_CONCURRENCY_INVALID_ARGUMENT",
+                        callerName + " expected every element to be a function",
+                    );
+                }
+                arrayPush(list, task);
             }
-            arrayPush(list, task);
+        } catch (err) {
+            if (iterator !== null && typeof iterator === "object") {
+                try {
+                    const returnFn = iterator.return;
+                    if (typeof returnFn === "function") uncurry(returnFn, iterator);
+                } catch {
+                    // Preserve the primary error when iterator closing throws.
+                }
+            }
+            throw err;
         }
         return list;
     }
 
-    function parseCombinatorOptions(options, defaultConcurrency, allowConcurrency, callerName) {
+    function parseCombinatorOptions(
+        options,
+        defaultConcurrency,
+        allowConcurrency,
+        callerName,
+        defaultAwaitLosers = true,
+    ) {
         assertOptionalOptions(options, callerName);
         const signal = options != null ? readOwn(options, "signal") : undefined;
         if (signal !== undefined) {
@@ -1988,32 +2712,88 @@ function installVaelConcurrency(host) {
                 );
             }
         }
-        return { concurrency, signal };
+        let awaitLosers = defaultAwaitLosers;
+        const rawAwait = options != null ? readOwn(options, "awaitLosers") : undefined;
+        if (rawAwait !== undefined) {
+            if (typeof rawAwait !== "boolean") {
+                throw new NativeTypeError(callerName + " awaitLosers must be a boolean");
+            }
+            awaitLosers = rawAwait;
+        }
+        return { concurrency, signal, awaitLosers };
     }
 
-    async function runFailFastBatch(taskFns, concurrency, extSignal) {
-        const n = taskFns.length;
-        if (extSignal !== undefined && extSignal.aborted) {
-            throw toCancelError(extSignal.reason);
+    async function runFailFastLazy(taskSource, concurrency, extSignal, awaitLosers) {
+        let hasFailure = false;
+        let inNext = false;
+        let pendingClose = false;
+        let pendingPrimaryError;
+        let pendingHasFailure = false;
+        function performClose(primaryError, hadFailure) {
+            if (typeof taskSource.close !== "function") return;
+            try {
+                taskSource.close(primaryError, hadFailure);
+            } catch (err) {
+                if (!hadFailure) throw err;
+            }
         }
-        if (n === 0) {
-            return [];
+        function flushPendingClose() {
+            if (!pendingClose) return;
+            pendingClose = false;
+            const primaryError = pendingPrimaryError;
+            const hadFailure = pendingHasFailure;
+            pendingPrimaryError = undefined;
+            pendingHasFailure = false;
+            performClose(primaryError, hadFailure);
         }
-
-        const source = new CancellationSource(
-            extSignal !== undefined ? { __proto__: null, signal: extSignal } : undefined,
-        );
+        function closeSource(primaryError, hadFailure) {
+            if (inNext) {
+                pendingClose = true;
+                pendingPrimaryError = primaryError;
+                pendingHasFailure = hadFailure;
+                return;
+            }
+            performClose(primaryError, hadFailure);
+        }
+        let source;
+        let cancelledBeforeStart = false;
+        let cancelError;
+        try {
+            if (extSignal !== undefined && extSignal.aborted) {
+                hasFailure = true;
+                cancelError = toCancelError(extSignal.reason);
+                cancelledBeforeStart = true;
+            }
+            if (!cancelledBeforeStart) {
+                source = new CancellationSource(
+                    extSignal !== undefined
+                        ? { __proto__: null, signal: extSignal }
+                        : undefined,
+                );
+            }
+        } catch (err) {
+            try {
+                closeSource(err, true);
+            } catch {
+                // Preserve the cancellation-source setup error.
+            }
+            throw err;
+        }
+        if (cancelledBeforeStart) {
+            closeSource(cancelError, hasFailure);
+            throw cancelError;
+        }
         const unlinker = weakMapGet(sourceUnlinkers, source);
 
-        const limit = concurrency === Infinity ? n : mathMin(concurrency, n);
-        const results = new NativeArray(n);
-        const startedPromises = [];
-
+        const limit =
+            concurrency === Infinity ? Infinity : mathMax(1, concurrency);
+        const results = [];
         let failed = false;
         let firstError;
         let completed = 0;
         let active = 0;
-        let nextIdx = 0;
+        let started = 0;
+        let done = false;
 
         await new NativePromise((resolveDone) => {
             let unsubCancel = noop;
@@ -2021,7 +2801,16 @@ function installVaelConcurrency(host) {
 
             function maybeResolve() {
                 if (resolvedDone) return;
-                if (active === 0 && (failed || source.signal.aborted || nextIdx >= n)) {
+                const fatal = failed || source.signal.aborted;
+                if (fatal) {
+                    if (!awaitLosers || active === 0) {
+                        resolvedDone = true;
+                        unsubCancel();
+                        resolveDone();
+                    }
+                    return;
+                }
+                if (done && active === 0) {
                     resolvedDone = true;
                     unsubCancel();
                     resolveDone();
@@ -2032,7 +2821,9 @@ function installVaelConcurrency(host) {
                 unsubCancel = source.signal.onCancel((reason) => {
                     if (!failed) {
                         failed = true;
+                        hasFailure = true;
                         firstError = toCancelError(reason);
+                        closeSource(firstError, hasFailure);
                     }
                     maybeResolve();
                 });
@@ -2041,7 +2832,9 @@ function installVaelConcurrency(host) {
             function triggerFailure(err) {
                 if (!failed) {
                     failed = true;
+                    hasFailure = true;
                     firstError = err;
+                    closeSource(err, hasFailure);
                     try {
                         source.cancel(
                             new CancelledError({
@@ -2058,20 +2851,69 @@ function installVaelConcurrency(host) {
             }
 
             function pump() {
-                while (!failed && !source.signal.aborted && active < limit && nextIdx < n) {
-                    const idx = nextIdx;
-                    nextIdx += 1;
+                while (
+                    !failed &&
+                    !source.signal.aborted &&
+                    !done &&
+                    active < limit
+                ) {
+                    let step;
+                    let nextThrew = false;
+                    let nextError;
+                    inNext = true;
+                    try {
+                        step = taskSource.next();
+                    } catch (err) {
+                        nextThrew = true;
+                        nextError = err;
+                    }
+                    inNext = false;
+                    if (pendingClose) {
+                        try {
+                            flushPendingClose();
+                        } catch (closeErr) {
+                            if (!nextThrew) {
+                                nextThrew = true;
+                                nextError = closeErr;
+                            }
+                        }
+                    }
+                    if (nextThrew) {
+                        done = true;
+                        triggerFailure(nextError);
+                        return;
+                    }
+                    if (failed || source.signal.aborted) {
+                        maybeResolve();
+                        return;
+                    }
+                    if (!step || step.done) {
+                        done = true;
+                        break;
+                    }
+                    const task = step.value;
+                    if (typeof task !== "function") {
+                        done = true;
+                        triggerFailure(
+                            new ConcurrencyError(
+                                "VAEL_CONCURRENCY_INVALID_ARGUMENT",
+                                taskSource.callerName +
+                                    " expected every element to be a function",
+                            ),
+                        );
+                        return;
+                    }
+                    const idx = started;
+                    started += 1;
                     active += 1;
                     let p;
                     try {
-                        p = promiseResolve(taskFns[idx](source.signal));
+                        p = promiseResolve(task(source.signal));
                     } catch (err) {
                         active -= 1;
                         triggerFailure(err);
                         return;
                     }
-                    promiseThen(p, noop, noop);
-                    arrayPush(startedPromises, p);
                     promiseThen(
                         p,
                         (val) => {
@@ -2080,14 +2922,10 @@ function installVaelConcurrency(host) {
                                 results[idx] = val;
                                 completed += 1;
                             }
-                            if (completed === n) {
-                                maybeResolve();
-                            } else if (!failed && !source.signal.aborted) {
+                            if (!failed && !source.signal.aborted) {
                                 pump();
-                                maybeResolve();
-                            } else {
-                                maybeResolve();
                             }
+                            maybeResolve();
                         },
                         (err) => {
                             active -= 1;
@@ -2101,18 +2939,90 @@ function installVaelConcurrency(host) {
             pump();
         });
 
-        if (startedPromises.length > 0) {
-            await promiseAllSettled(startedPromises);
-        }
         if (unlinker) unlinker.unlinkAll();
-
-        if (failed) {
-            throw firstError;
-        }
-        if (source.signal.aborted) {
-            throw toCancelError(source.signal.reason);
-        }
+        if (failed) throw firstError;
+        if (source.signal.aborted) throw toCancelError(source.signal.reason);
+        void completed;
         return results;
+    }
+
+    async function runFailFastBatch(taskFns, concurrency, extSignal, awaitLosers) {
+        const n = taskFns.length;
+        let index = 0;
+        const taskSource = {
+            callerName: "all",
+            next() {
+                if (index >= n) return { done: true, value: undefined };
+                const value = taskFns[index];
+                index += 1;
+                return { done: false, value };
+            },
+        };
+        return runFailFastLazy(taskSource, concurrency, extSignal, awaitLosers);
+    }
+
+    function makeIterableTaskSource(tasks, callerName, mapper) {
+        let iter = null;
+        try {
+            if (
+                tasks === null ||
+                tasks === undefined ||
+                typeof tasks[symbolIterator] !== "function"
+            ) {
+                throw new ConcurrencyError(
+                    "VAEL_CONCURRENCY_INVALID_ARGUMENT",
+                    callerName + " expected an iterable of task functions",
+                );
+            }
+            iter = uncurry(tasks[symbolIterator], tasks);
+        } catch (err) {
+            if (weakSetHas(concurrencyErrors, err)) throw err;
+            throw new ConcurrencyError(
+                "VAEL_CONCURRENCY_INVALID_ARGUMENT",
+                callerName + " expected an iterable of task functions",
+            );
+        }
+        let itemIndex = 0;
+        let closed = false;
+        return {
+            callerName,
+            next() {
+                if (closed) return { done: true, value: undefined };
+                const stepResult = uncurry(iter.next, iter);
+                if (!stepResult || stepResult.done) {
+                    closed = true;
+                    return { done: true, value: undefined };
+                }
+                const index = itemIndex;
+                itemIndex += 1;
+                if (mapper !== undefined) {
+                    const item = stepResult.value;
+                    return {
+                        done: false,
+                        value: (sig) => mapper(item, index, sig),
+                    };
+                }
+                return { done: false, value: stepResult.value };
+            },
+            close(primaryError, hasFailure) {
+                if (closed) return;
+                closed = true;
+                if (iter === null) return;
+                let returnFn;
+                try {
+                    returnFn = iter.return;
+                } catch (err) {
+                    if (!hasFailure) throw err;
+                    return;
+                }
+                if (typeof returnFn !== "function") return;
+                try {
+                    uncurry(returnFn, iter);
+                } catch (err) {
+                    if (!hasFailure) throw err;
+                }
+            },
+        };
     }
 
     /**
@@ -2120,14 +3030,24 @@ function installVaelConcurrency(host) {
      * fail-fast sibling cancellation) and return results in input order.
      */
     async function all(tasks, options) {
-        const list = collectTasks(tasks, "all");
-        const { concurrency, signal } = parseCombinatorOptions(
+        const { concurrency, signal, awaitLosers } = parseCombinatorOptions(
             options,
             Infinity,
             true,
             "all",
         );
-        return runFailFastBatch(list, concurrency, signal);
+        let arrayTasks = false;
+        try {
+            arrayTasks = arrayIsArray(tasks);
+        } catch {
+            arrayTasks = false;
+        }
+        if (arrayTasks) {
+            const list = collectTasks(tasks, "all");
+            return runFailFastBatch(list, concurrency, signal, awaitLosers);
+        }
+        const source = makeIterableTaskSource(tasks, "all", undefined);
+        return runFailFastLazy(source, concurrency, signal, awaitLosers);
     }
 
     /**
@@ -2135,33 +3055,17 @@ function installVaelConcurrency(host) {
      * concurrency (default `16`) and fail-fast sibling cancellation.
      */
     async function map(items, fn, options) {
-        if (
-            items === null ||
-            items === undefined ||
-            typeof items[symbolIterator] !== "function"
-        ) {
-            throw new ConcurrencyError(
-                "VAEL_CONCURRENCY_INVALID_ARGUMENT",
-                "map expected an iterable of items",
-            );
-        }
         if (typeof fn !== "function") {
             throw new NativeTypeError("map expected a mapper function");
         }
-        const { concurrency, signal } = parseCombinatorOptions(
+        const { concurrency, signal, awaitLosers } = parseCombinatorOptions(
             options,
             16,
             true,
             "map",
         );
-        const taskFns = [];
-        let index = 0;
-        for (const item of items) {
-            const idx = index;
-            index += 1;
-            arrayPush(taskFns, (sig) => fn(item, idx, sig));
-        }
-        return runFailFastBatch(taskFns, concurrency, signal);
+        const source = makeIterableTaskSource(items, "map", fn);
+        return runFailFastLazy(source, concurrency, signal, awaitLosers);
     }
 
     /**
@@ -2171,7 +3075,7 @@ function installVaelConcurrency(host) {
     async function allSettled(tasks, options) {
         const r = requireResultsMod("allSettled");
         const taskFns = collectTasks(tasks, "allSettled");
-        const { concurrency, signal } = parseCombinatorOptions(
+        const { concurrency, signal, awaitLosers } = parseCombinatorOptions(
             options,
             Infinity,
             true,
@@ -2192,7 +3096,6 @@ function installVaelConcurrency(host) {
 
         const limit = concurrency === Infinity ? n : mathMin(concurrency, n);
         const results = new NativeArray(n);
-        const startedPromises = [];
         let aborted = false;
         let abortError;
         let completed = 0;
@@ -2205,7 +3108,15 @@ function installVaelConcurrency(host) {
 
             function maybeResolve() {
                 if (resolvedDone) return;
-                if (active === 0 && (aborted || nextIdx >= n)) {
+                if (aborted) {
+                    if (!awaitLosers || active === 0) {
+                        resolvedDone = true;
+                        unsubCancel();
+                        resolveDone();
+                    }
+                    return;
+                }
+                if (active === 0 && nextIdx >= n) {
                     resolvedDone = true;
                     unsubCancel();
                     resolveDone();
@@ -2234,35 +3145,21 @@ function installVaelConcurrency(host) {
                         active -= 1;
                         continue;
                     }
-                    promiseThen(p, noop, noop);
-                    arrayPush(startedPromises, p);
                     promiseThen(
                         p,
                         (val) => {
                             results[idx] = r.ok(val);
                             completed += 1;
                             active -= 1;
-                            if (completed === n) {
-                                maybeResolve();
-                            } else if (!aborted) {
-                                pump();
-                                maybeResolve();
-                            } else {
-                                maybeResolve();
-                            }
+                            if (!aborted) pump();
+                            maybeResolve();
                         },
                         (err) => {
                             results[idx] = r.failFrom(err);
                             completed += 1;
                             active -= 1;
-                            if (completed === n) {
-                                maybeResolve();
-                            } else if (!aborted) {
-                                pump();
-                                maybeResolve();
-                            } else {
-                                maybeResolve();
-                            }
+                            if (!aborted) pump();
+                            maybeResolve();
                         },
                     );
                 }
@@ -2272,14 +3169,12 @@ function installVaelConcurrency(host) {
             pump();
         });
 
-        if (startedPromises.length > 0) {
-            await promiseAllSettled(startedPromises);
-        }
         if (unlinker) unlinker.unlinkAll();
 
         if (aborted) {
             throw abortError;
         }
+        void completed;
         return results;
     }
 
@@ -2289,7 +3184,13 @@ function installVaelConcurrency(host) {
      */
     async function race(tasks, options) {
         const list = collectTasks(tasks, "race");
-        const { signal } = parseCombinatorOptions(options, Infinity, false, "race");
+        const { signal, awaitLosers } = parseCombinatorOptions(
+            options,
+            Infinity,
+            false,
+            "race",
+            false,
+        );
         if (list.length === 0) {
             throw new ConcurrencyError(
                 "VAEL_CONCURRENCY_INVALID_ARGUMENT",
@@ -2305,7 +3206,7 @@ function installVaelConcurrency(host) {
         );
         const unlinker = weakMapGet(sourceUnlinkers, source);
 
-        const startedPromises = [];
+        const startedPromises = awaitLosers ? [] : null;
         let won = false;
         let winStatus;
         let winValue;
@@ -2346,8 +3247,7 @@ function installVaelConcurrency(host) {
                     finish("rejected", err);
                     break;
                 }
-                promiseThen(p, noop, noop);
-                arrayPush(startedPromises, p);
+                if (startedPromises !== null) arrayPush(startedPromises, p);
                 promiseThen(
                     p,
                     (val) => finish("fulfilled", val),
@@ -2356,7 +3256,7 @@ function installVaelConcurrency(host) {
             }
         });
 
-        if (startedPromises.length > 0) {
+        if (startedPromises !== null && startedPromises.length > 0) {
             await promiseAllSettled(startedPromises);
         }
         if (unlinker) unlinker.unlinkAll();
@@ -2373,7 +3273,13 @@ function installVaelConcurrency(host) {
      */
     async function raceOk(tasks, options) {
         const list = collectTasks(tasks, "raceOk");
-        const { signal } = parseCombinatorOptions(options, Infinity, false, "raceOk");
+        const { signal, awaitLosers } = parseCombinatorOptions(
+            options,
+            Infinity,
+            false,
+            "raceOk",
+            false,
+        );
         const n = list.length;
         if (n === 0) {
             throw new ConcurrencyError(
@@ -2390,7 +3296,7 @@ function installVaelConcurrency(host) {
         );
         const unlinker = weakMapGet(sourceUnlinkers, source);
 
-        const startedPromises = [];
+        const startedPromises = awaitLosers ? [] : null;
         const errors = new NativeArray(n);
         let rejectedCount = 0;
         let settled = false;
@@ -2441,8 +3347,7 @@ function installVaelConcurrency(host) {
                     }
                     continue;
                 }
-                promiseThen(p, noop, noop);
-                arrayPush(startedPromises, p);
+                if (startedPromises !== null) arrayPush(startedPromises, p);
                 promiseThen(
                     p,
                     (val) => finish("fulfilled", val),
@@ -2461,7 +3366,7 @@ function installVaelConcurrency(host) {
             }
         });
 
-        if (startedPromises.length > 0) {
+        if (startedPromises !== null && startedPromises.length > 0) {
             await promiseAllSettled(startedPromises);
         }
         if (unlinker) unlinker.unlinkAll();
@@ -2494,7 +3399,8 @@ function installVaelConcurrency(host) {
 
         if (typeof ms !== "number" || !numberIsFinite(ms) || ms < 0 || ms > MAX_TIMER_MS) {
             return promiseReject(
-                new NativeRangeError(
+                new ConcurrencyError(
+                    "VAEL_CONCURRENCY_INVALID_ARGUMENT",
                     "sleep ms must be a finite number between 0 and " + MAX_TIMER_MS,
                 ),
             );
@@ -2550,23 +3456,33 @@ function installVaelConcurrency(host) {
      */
     function timeout(taskOrPromise, ms, options) {
         const isFn = typeof taskOrPromise === "function";
-        const isProm =
-            !isFn && (hostIsNativePromise(taskOrPromise) || isPromiseLike(taskOrPromise));
-
-        if (isProm) {
-            try {
-                if (hostIsNativePromise(taskOrPromise)) {
-                    promiseThen(taskOrPromise, noop, noop);
-                } else {
-                    promiseThen(promiseResolve(taskOrPromise), noop, noop);
+        let opPromise = null;
+        if (!isFn) {
+            if (hostIsNativePromise(taskOrPromise)) {
+                opPromise = taskOrPromise;
+            } else {
+                const probe = probeThenable(taskOrPromise);
+                if (probe.state === 1) {
+                    opPromise = assimilateThenable(taskOrPromise, probe.thenFn);
                 }
-            } catch {
-                // Ignore pathological thenable observation errors.
             }
         }
+        const isProm = !isFn && opPromise !== null;
+
+        const rejectObserved = (err) => {
+            if (opPromise !== null) {
+                try {
+                    promiseThen(opPromise, noop, noop);
+                } catch {
+                    // Ignore observation errors.
+                }
+            }
+            return promiseReject(err);
+        };
 
         let signal;
         let customMessage;
+        let timeoutMs;
         try {
             if (!isFn && !isProm) {
                 throw new ConcurrencyError(
@@ -2585,15 +3501,16 @@ function installVaelConcurrency(host) {
                 customMessage = toNativeString(rawMsg);
             }
         } catch (err) {
-            return promiseReject(err);
+            return rejectObserved(err);
         }
+        timeoutMs = ms;
 
         if (signal !== undefined && signal.aborted) {
-            return promiseReject(toCancelError(signal.reason));
+            return rejectObserved(toCancelError(signal.reason));
         }
 
         if (!hasTimers) {
-            return promiseReject(
+            return rejectObserved(
                 new ConcurrencyError(
                     "VAEL_CONCURRENCY_NO_TIMER",
                     "Timers are not available in this runtime",
@@ -2601,9 +3518,14 @@ function installVaelConcurrency(host) {
             );
         }
 
-        const childSource = new CancellationSource(
-            signal !== undefined ? { __proto__: null, signal } : undefined,
-        );
+        let childSource;
+        try {
+            childSource = new CancellationSource(
+                signal !== undefined ? { __proto__: null, signal } : undefined,
+            );
+        } catch (err) {
+            return rejectObserved(err);
+        }
         const childUnlinker = weakMapGet(sourceUnlinkers, childSource);
 
         return new NativePromise((resolve, reject) => {
@@ -2627,14 +3549,14 @@ function installVaelConcurrency(host) {
             if (settled) return;
 
             try {
-                timerHandle = hostCreateTimer(ms, () => {
+                timerHandle = hostCreateTimer(timeoutMs, () => {
                     if (settled) return;
                     settled = true;
                     unsubCancel();
                     const timeoutErr = new TimeoutError(
                         customMessage !== undefined
-                            ? { __proto__: null, timeoutMs: ms, message: customMessage }
-                            : { __proto__: null, timeoutMs: ms },
+                            ? { __proto__: null, timeoutMs, message: customMessage }
+                            : { __proto__: null, timeoutMs },
                     );
                     try {
                         childSource.cancel(timeoutErr);
@@ -2652,10 +3574,10 @@ function installVaelConcurrency(host) {
                 return;
             }
 
-            let opPromise;
+            let resultPromise;
             if (isFn) {
                 try {
-                    opPromise = promiseResolve(taskOrPromise(childSource.signal));
+                    resultPromise = promiseResolve(taskOrPromise(childSource.signal));
                 } catch (err) {
                     if (!settled) {
                         settled = true;
@@ -2665,12 +3587,11 @@ function installVaelConcurrency(host) {
                     return;
                 }
             } else {
-                opPromise = promiseResolve(taskOrPromise);
+                resultPromise = opPromise;
             }
 
-            promiseThen(opPromise, noop, noop);
             promiseThen(
-                opPromise,
+                resultPromise,
                 (val) => {
                     if (settled) return;
                     settled = true;

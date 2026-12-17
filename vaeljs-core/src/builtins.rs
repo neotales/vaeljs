@@ -600,7 +600,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-resilience")]
         "resilience" => Some(cached_lazy_vael!(format!(
-            "return makeBag((\n{}\n)(makeBag({{ __proto__: null, error: getBuiltIn(\"vael:error\"), results: getBuiltIn(\"vael:results\"), concurrency: getBuiltIn(\"vael:concurrency\"), getModule: undefined, nowMs: ops.op_vael_monotonic_now_ms }})));",
+            "return makeBag((\n{}\n)(makeBag({{ __proto__: null, error: getBuiltIn(\"vael:error\"), results: getBuiltIn(\"vael:results\"), concurrency: getBuiltIn(\"vael:concurrency\"), getModule: undefined, isNativePromise: coreIsPromise, observePromise, nowMs: ops.op_vael_monotonic_now_ms }})));",
             vaeljs_builtins::resilience::INSTALLER_SOURCE
         ))),
         _ => None,

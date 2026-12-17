@@ -4,6 +4,7 @@ function installVaelResults(host) {
     const NativeError = Error;
     const NativeTypeError = TypeError;
     const NativeRangeError = RangeError;
+    const NativeObject = Object;
     const NativeArray = Array;
     const NativePromise = Promise;
     const NativeSymbol = Symbol;
@@ -16,6 +17,7 @@ function installVaelResults(host) {
     const objectKeys = Object.keys;
     const freeze = Object.freeze;
     const objectToString = Function.prototype.call.bind(Object.prototype.toString);
+    const uncurry = Function.prototype.call.bind(Function.prototype.call);
     const isArray = Array.isArray;
     const hasOwn =
         typeof Object.hasOwn === "function"
@@ -81,13 +83,10 @@ function installVaelResults(host) {
     const isPanic = errMod.isPanic;
     const isTaggedError = errMod.isTaggedError;
     const formatError = errMod.formatError;
+    const TaggedError = typeof errMod.TaggedError === "function" ? errMod.TaggedError : null;
 
     const hostIsNativePromise =
         typeof host.isNativePromise === "function" ? host.isNativePromise : () => false;
-    const hostCreateCancellationSource =
-        typeof host.createCancellationSource === "function"
-            ? host.createCancellationSource
-            : null;
 
     const GEN_FAIL = NativeSymbol("vael.results.genFail");
 
@@ -119,27 +118,49 @@ function installVaelResults(host) {
         return hasOwn(obj, key) ? obj[key] : undefined;
     }
 
-    function isPromiseLike(value) {
+    function probeThenable(value) {
         if (
             value === null ||
             (typeof value !== "object" && typeof value !== "function") ||
             isResult(value)
         ) {
-            return false;
+            return { state: 0 };
         }
+        let thenFn;
         try {
-            return typeof value.then === "function";
-        } catch {
-            return false;
+            thenFn = value.then;
+        } catch (error) {
+            return { state: 2, error };
         }
+        if (typeof thenFn === "function") {
+            return { state: 1, thenFn };
+        }
+        return { state: 0 };
+    }
+
+    function isPromiseLike(value) {
+        return probeThenable(value).state === 1;
+    }
+
+    function assimilateThenable(value, thenFn) {
+        return new NativePromise((resolve, reject) => {
+            try {
+                uncurry(thenFn, value, resolve, reject);
+            } catch (err) {
+                reject(err);
+            }
+        });
     }
 
     function observePromiseItem(item) {
         try {
             if (hostIsNativePromise(item)) {
                 promiseThen(item, noop, noop);
-            } else if (isPromiseLike(item)) {
-                promiseThen(promiseResolve(item), noop, noop);
+                return;
+            }
+            const probe = probeThenable(item);
+            if (probe.state === 1) {
+                promiseThen(assimilateThenable(item, probe.thenFn), noop, noop);
             }
         } catch {
             // Ignore pathological thenable observation errors.
@@ -148,10 +169,20 @@ function installVaelResults(host) {
 
     function toDefect(err) {
         if (isPanic(err)) return err;
-        const msg =
-            err instanceof NativeError && typeof err.message === "string" && err.message
-                ? err.message
-                : formatError(err);
+        let msg;
+        try {
+            if (
+                err instanceof NativeError &&
+                typeof err.message === "string" &&
+                err.message
+            ) {
+                msg = err.message;
+            } else {
+                msg = formatError(err);
+            }
+        } catch {
+            msg = "Unexpected defect";
+        }
         return new Panic(msg || "Unexpected defect", { __proto__: null, cause: err });
     }
 
@@ -166,35 +197,47 @@ function installVaelResults(host) {
     }
 
     function toCancelError(reason) {
-        if (reason instanceof NativeError) {
-            return reason;
-        }
-        if (reason === undefined) {
+        try {
+            if (reason instanceof NativeError) {
+                return reason;
+            }
+            if (reason === undefined) {
+                return new CancelledError();
+            }
+            return new CancelledError({ __proto__: null, reason });
+        } catch {
             return new CancelledError();
         }
-        return new CancelledError({ __proto__: null, reason });
     }
 
     /**
      * Error thrown when unwrapping a failed `Result` carrying a non-`Error`
      * payload or when `.valueOrThrow("message")` fails.
      */
-    class ResultError extends NativeError {
+    const ResultErrorBase =
+        TaggedError !== null
+            ? TaggedError("ResultError", { code: "VAEL_RESULTS_FAILED" })
+            : NativeError;
+    class ResultError extends ResultErrorBase {
         constructor(message, options) {
             if (options !== undefined && options !== null && typeof options !== "object") {
                 throw new NativeTypeError("ResultError options must be an object");
             }
             const msg = message === undefined ? "Result failed" : toNativeString(message);
             const hasCause = options != null && hasOwn(options, "cause");
-            super(msg, hasCause ? { __proto__: null, cause: options.cause } : undefined);
-
-            defineOwnData(this, "name", "ResultError", false, false);
-            defineOwnData(this, "code", "VAEL_RESULTS_FAILED", true, false, false);
-
-            if (typeof captureStackTrace === "function" && new.target !== undefined) {
-                captureStackTrace(this, new.target);
+            if (TaggedError !== null) {
+                const props = { __proto__: null, message: msg };
+                if (hasCause) props.cause = options.cause;
+                super(props);
+            } else {
+                super(msg, hasCause ? { __proto__: null, cause: options.cause } : undefined);
+                defineOwnData(this, "name", "ResultError", false, false);
+                defineOwnData(this, "code", "VAEL_RESULTS_FAILED", true, false, false);
+                if (typeof captureStackTrace === "function" && new.target !== undefined) {
+                    captureStackTrace(this, new.target);
+                }
+                setPrototypeOf(this, new.target.prototype);
             }
-            setPrototypeOf(this, new.target.prototype);
         }
     }
     freeze(ResultError.prototype);
@@ -240,20 +283,27 @@ function installVaelResults(host) {
         if (
             handlers === null ||
             handlers === undefined ||
-            typeof handlers !== "object" ||
-            typeof handlers.ok !== "function" ||
-            typeof handlers.fail !== "function"
+            typeof handlers !== "object"
         ) {
             throw new NativeTypeError(
                 callerName + " expected { ok, fail } handler functions",
             );
         }
+        const okFn = handlers.ok;
+        const failFn = handlers.fail;
+        if (typeof okFn !== "function" || typeof failFn !== "function") {
+            throw new NativeTypeError(
+                callerName + " expected { ok, fail } handler functions",
+            );
+        }
+        return { ok: okFn, fail: failFn };
     }
 
     /**
      * Base runtime identity for `Result` (`Ok | Fail`). Supports `x instanceof Result`
      * via `[Symbol.hasInstance]` and exposes `Result.isResult`.
-     * Deliberately defines no `.then` property so `Result` is never a Thenable.
+     * Deliberately defines no inherited `.then` property (`typeof result.then === "undefined"`
+     * and `"then" in result === false` even if `Object.prototype.then` is poisoned).
      */
     class ResultBase {
         constructor() {
@@ -276,6 +326,7 @@ function installVaelResults(host) {
     /** Successful `Result` variant holding a value of type `T`. */
     class Ok extends ResultBase {
         #value;
+        #tuple;
 
         static [symbolHasInstance](value) {
             return isOk(value);
@@ -284,6 +335,7 @@ function installVaelResults(host) {
         constructor(value) {
             super();
             this.#value = value;
+            this.#tuple = freeze([null, value]);
             weakSetAdd(okInstances, this);
             freeze(this);
         }
@@ -309,7 +361,7 @@ function installVaelResults(host) {
         }
 
         get tuple() {
-            return freeze([null, this.#value]);
+            return this.#tuple;
         }
 
         [symbolIterator]() {
@@ -399,9 +451,9 @@ function installVaelResults(host) {
         }
 
         match(handlers) {
-            validateHandlers(handlers, "Ok.match");
+            const captured = validateHandlers(handlers, "Ok.match");
             try {
-                return handlers.ok(this.#value);
+                return captured.ok(this.#value);
             } catch (err) {
                 throw toDefect(err);
             }
@@ -438,6 +490,7 @@ function installVaelResults(host) {
     /** Failed `Result` variant holding a non-nullish error of type `E`. */
     class Fail extends ResultBase {
         #error;
+        #tuple;
 
         static [symbolHasInstance](value) {
             return isFail(value);
@@ -451,6 +504,7 @@ function installVaelResults(host) {
             }
             super();
             this.#error = error;
+            this.#tuple = freeze([error, undefined]);
             weakSetAdd(failInstances, this);
             freeze(this);
         }
@@ -476,7 +530,7 @@ function installVaelResults(host) {
         }
 
         get tuple() {
-            return freeze([this.#error, undefined]);
+            return this.#tuple;
         }
 
         [symbolIterator]() {
@@ -593,9 +647,9 @@ function installVaelResults(host) {
         }
 
         match(handlers) {
-            validateHandlers(handlers, "Fail.match");
+            const captured = validateHandlers(handlers, "Fail.match");
             try {
-                return handlers.fail(this.#error);
+                return captured.fail(this.#error);
             } catch (err) {
                 throw toDefect(err);
             }
@@ -625,6 +679,19 @@ function installVaelResults(host) {
         }
 
         toJSON() {
+            if (this.#error instanceof NativeError) {
+                let serialized;
+                try {
+                    const ownToJSON = this.#error.toJSON;
+                    serialized =
+                        typeof ownToJSON === "function"
+                            ? uncurry(ownToJSON, this.#error)
+                            : formatError(this.#error);
+                } catch {
+                    serialized = formatError(this.#error);
+                }
+                return { ok: false, error: serialized };
+            }
             return { ok: false, error: this.#error };
         }
     }
@@ -684,7 +751,13 @@ function installVaelResults(host) {
             throw new NativeTypeError("fromNullable expected an onNull function");
         }
         if (value === null || value === undefined) {
-            return new Fail(onNull());
+            let produced;
+            try {
+                produced = onNull();
+            } catch (err) {
+                throw toDefect(err);
+            }
+            return new Fail(produced);
         }
         return new Ok(value);
     }
@@ -697,10 +770,22 @@ function installVaelResults(host) {
         if (typeof onFalse !== "function") {
             throw new NativeTypeError("fromPredicate expected an onFalse function");
         }
-        if (predicate(value)) {
+        let matched;
+        try {
+            matched = predicate(value);
+        } catch (err) {
+            throw toDefect(err);
+        }
+        if (matched) {
             return new Ok(value);
         }
-        return new Fail(onFalse(value));
+        let produced;
+        try {
+            produced = onFalse(value);
+        } catch (err) {
+            throw toDefect(err);
+        }
+        return new Fail(produced);
     }
 
     /** Exhaustively pattern-match a `Result` with `{ ok, fail }` handlers. */
@@ -712,19 +797,50 @@ function installVaelResults(host) {
     }
 
     /**
-     * Async-first error boundary: executes `fn()`, awaits any returned `PromiseLike`,
-     * and converts throws/rejections into `Fail` (via `mapError` or `UnhandledError`).
+     * Async-first error boundary: executes `fn(signal)` (optional `{ signal }`
+     * options overload), awaits any returned `PromiseLike`, and converts
+     * throws/rejections into `Fail` (via `mapError` or `UnhandledError`).
      * `Panic` defects and `mapError` throws propagate as rejected `Panic`.
+     * A `Result` returned by `fn` is wrapped as a value (`Ok<Result<...>>`),
+     * not flattened; use `flatMap`/`flatMapAsync` to chain.
      */
-    async function tryCatch(fn, mapError) {
+    async function tryCatch(fn, mapErrorOrOptions, maybeOptions) {
         if (typeof fn !== "function") {
             throw new NativeTypeError("tryCatch expected a function");
         }
-        if (mapError !== undefined && typeof mapError !== "function") {
-            throw new NativeTypeError("tryCatch mapError must be a function");
+        let mapError;
+        let optionsObject;
+        if (typeof mapErrorOrOptions === "function") {
+            mapError = mapErrorOrOptions;
+            optionsObject = maybeOptions;
+        } else if (mapErrorOrOptions === undefined) {
+            mapError = undefined;
+            optionsObject = maybeOptions;
+        } else if (
+            mapErrorOrOptions === null ||
+            typeof mapErrorOrOptions !== "object"
+        ) {
+            throw new NativeTypeError("tryCatch mapError must be a function or options object");
+        } else {
+            const rawMapError = readOwn(mapErrorOrOptions, "mapError");
+            if (rawMapError !== undefined && typeof rawMapError !== "function") {
+                throw new NativeTypeError("tryCatch mapError must be a function");
+            }
+            mapError = rawMapError;
+            optionsObject = mapErrorOrOptions;
+        }
+        let signal;
+        if (optionsObject !== undefined && optionsObject !== null) {
+            if (typeof optionsObject !== "object") {
+                throw new NativeTypeError("tryCatch options must be an object");
+            }
+            signal = readOwn(optionsObject, "signal");
+            if (signal !== undefined) {
+                validateAbortSignal(signal);
+            }
         }
         try {
-            const value = await fn();
+            const value = await fn(signal);
             return new Ok(value);
         } catch (thrown) {
             if (isPanic(thrown)) {
@@ -745,7 +861,8 @@ function installVaelResults(host) {
 
     /**
      * Synchronous counterpart to `tryCatch`: executes `fn()` synchronously and
-     * rejects `PromiseLike` return values with `Panic`.
+     * rejects `PromiseLike` return values with `Panic`. A `Result` returned by
+     * `fn` is wrapped as a value (`Ok<Result<...>>`), not flattened.
      */
     function tryCatchSync(fn, mapError) {
         if (typeof fn !== "function") {
@@ -772,11 +889,24 @@ function installVaelResults(host) {
             }
             return new Fail(mapped);
         }
-        if (hostIsNativePromise(value) || isPromiseLike(value)) {
+        if (hostIsNativePromise(value)) {
             observePromiseItem(value);
             throw new Panic(
-                "tryCatchSync callback returned a Promise or PromiseLike; use tryCatch() instead",
+                "tryCatchSync callback returned a Promise; use tryCatch() instead",
             );
+        }
+        const probe = probeThenable(value);
+        if (probe.state === 1) {
+            promiseThen(assimilateThenable(value, probe.thenFn), noop, noop);
+            throw new Panic(
+                "tryCatchSync callback returned a PromiseLike; use tryCatch() instead",
+            );
+        }
+        if (probe.state === 2) {
+            throw new Panic("then accessor threw; use tryCatch()", {
+                __proto__: null,
+                cause: probe.error,
+            });
         }
         return new Ok(value);
     }
@@ -792,66 +922,68 @@ function installVaelResults(host) {
     }
 
     function makeSyncResultIterable(res) {
-        return {
-            [symbolIterator]() {
-                if (isOk(res)) {
-                    const val = res.value;
-                    return {
-                        next() {
-                            return { done: true, value: val };
-                        },
-                    };
+        const okResult = isOk(res);
+        const value = okResult ? res.value : undefined;
+        let yielded = false;
+        const iterator = {
+            next() {
+                if (okResult) {
+                    return { done: true, value };
                 }
-                let yielded = false;
-                return {
-                    next() {
-                        if (!yielded) {
-                            yielded = true;
-                            return { done: false, value: makeYieldToken(res) };
-                        }
-                        throw new Panic("Generator resumed after Result short-circuit");
-                    },
-                };
+                if (!yielded) {
+                    yielded = true;
+                    return { done: false, value: makeYieldToken(res) };
+                }
+                throw new Panic("Generator resumed after Result short-circuit");
+            },
+            [symbolIterator]() {
+                return this;
             },
         };
+        return iterator;
     }
 
     function makeAsyncResultIterable(promise) {
-        return {
+        let yielded = false;
+        const iterator = {
+            async next() {
+                if (yielded) {
+                    throw new Panic(
+                        "AsyncGenerator resumed after Result short-circuit",
+                    );
+                }
+                let resolved;
+                try {
+                    resolved = await promise;
+                } catch (err) {
+                    if (isPanic(err)) throw err;
+                    throw new Panic(
+                        "step($) awaited a rejected Promise; wrap throwing async operations with tryCatch()",
+                        { __proto__: null, cause: err },
+                    );
+                }
+                if (!isResult(resolved)) {
+                    throw new Panic(
+                        "step($) expected Promise to resolve to a Result",
+                        { __proto__: null, cause: resolved },
+                    );
+                }
+                if (isOk(resolved)) {
+                    return { done: true, value: resolved.value };
+                }
+                yielded = true;
+                return { done: false, value: makeYieldToken(resolved) };
+            },
             [symbolAsyncIterator]() {
-                let yielded = false;
-                return {
-                    async next() {
-                        if (yielded) {
-                            throw new Panic(
-                                "AsyncGenerator resumed after Result short-circuit",
-                            );
-                        }
-                        let resolved;
-                        try {
-                            resolved = await promise;
-                        } catch (err) {
-                            if (isPanic(err)) throw err;
-                            throw new Panic(
-                                "step($) awaited a rejected Promise; wrap throwing async operations with tryCatch()",
-                                { __proto__: null, cause: err },
-                            );
-                        }
-                        if (!isResult(resolved)) {
-                            throw new Panic(
-                                "step($) expected Promise to resolve to a Result",
-                                { __proto__: null, cause: resolved },
-                            );
-                        }
-                        if (isOk(resolved)) {
-                            return { done: true, value: resolved.value };
-                        }
-                        yielded = true;
-                        return { done: false, value: makeYieldToken(resolved) };
-                    },
-                };
+                return this;
+            },
+            [symbolIterator]() {
+                throw new Panic(
+                    "gen(function* ...) cannot step a Promise<Result>; use gen(async function* ...)",
+                );
             },
         };
+        return iterator;
     }
 
     /**
@@ -865,8 +997,18 @@ function installVaelResults(host) {
         if (isTaggedError(input)) {
             return makeSyncResultIterable(new Fail(input));
         }
-        if (hostIsNativePromise(input) || isPromiseLike(input)) {
+        if (hostIsNativePromise(input)) {
             return makeAsyncResultIterable(input);
+        }
+        const probe = probeThenable(input);
+        if (probe.state === 1) {
+            return makeAsyncResultIterable(assimilateThenable(input, probe.thenFn));
+        }
+        if (probe.state === 2) {
+            throw new Panic("step($) then accessor threw", {
+                __proto__: null,
+                cause: probe.error,
+            });
         }
         throw new Panic(
             "step($) expected a Result, Promise<Result>, or TaggedError",
@@ -912,23 +1054,37 @@ function installVaelResults(host) {
         const failResult = yielded[GEN_FAIL];
         if (typeof iter.return === "function") {
             let returnResult;
+            let attempts = 0;
+            while (attempts < 8) {
+                try {
+                    returnResult = iter.return();
+                } catch (cleanupErr) {
+                    throw new Panic(
+                        "Cleanup threw while unwinding Result failure in gen",
+                        {
+                            __proto__: null,
+                            cause: cleanupErr,
+                            suppressed: failResult.error,
+                        },
+                    );
+                }
+                attempts += 1;
+                if (!returnResult || returnResult.done !== false) {
+                    return failResult;
+                }
+            }
             try {
-                returnResult = iter.return();
-            } catch (cleanupErr) {
-                throw new Panic(
-                    "Cleanup threw while unwinding Result failure in gen",
-                    {
-                        __proto__: null,
-                        cause: cleanupErr,
-                        suppressed: failResult.error,
-                    },
-                );
+                if (typeof iter.throw === "function") {
+                    iter.throw(
+                        new Panic("Unexpected yield inside finally block during gen unwind"),
+                    );
+                }
+            } catch {
+                // Force-unwind is best-effort before reporting the panic.
             }
-            if (returnResult && returnResult.done === false) {
-                throw new Panic(
-                    "Unexpected yield inside finally block during gen unwind",
-                );
-            }
+            throw new Panic(
+                "Unexpected yield inside finally block during gen unwind",
+            );
         }
         return failResult;
     }
@@ -972,23 +1128,37 @@ function installVaelResults(host) {
         const failResult = yielded[GEN_FAIL];
         if (typeof iter.return === "function") {
             let returnResult;
+            let attempts = 0;
+            while (attempts < 8) {
+                try {
+                    returnResult = await iter.return();
+                } catch (cleanupErr) {
+                    throw new Panic(
+                        "Cleanup threw while unwinding Result failure in gen",
+                        {
+                            __proto__: null,
+                            cause: cleanupErr,
+                            suppressed: failResult.error,
+                        },
+                    );
+                }
+                attempts += 1;
+                if (!returnResult || returnResult.done !== false) {
+                    return failResult;
+                }
+            }
             try {
-                returnResult = await iter.return();
-            } catch (cleanupErr) {
-                throw new Panic(
-                    "Cleanup threw while unwinding Result failure in gen",
-                    {
-                        __proto__: null,
-                        cause: cleanupErr,
-                        suppressed: failResult.error,
-                    },
-                );
+                if (typeof iter.throw === "function") {
+                    await iter.throw(
+                        new Panic("Unexpected yield inside finally block during gen unwind"),
+                    );
+                }
+            } catch {
+                // Force-unwind is best-effort before reporting the panic.
             }
-            if (returnResult && returnResult.done === false) {
-                throw new Panic(
-                    "Unexpected yield inside finally block during gen unwind",
-                );
-            }
+            throw new Panic(
+                "Unexpected yield inside finally block during gen unwind",
+            );
         }
         return failResult;
     }
@@ -996,7 +1166,9 @@ function installVaelResults(host) {
     /**
      * Run a generator (`function* ($)`) or async generator (`async function* ($)`)
      * with deterministic short-circuiting and resource cleanup (`finally`, `using`,
-     * `await using`).
+     * `await using`). Each `yield* $(...)` step allocates a small forward-only
+     * iterable (plus a promise hop for async steps); hot loops should prefer
+     * direct `Result` plumbing where possible.
      */
     function gen(body) {
         if (typeof body !== "function") {
@@ -1047,10 +1219,6 @@ function installVaelResults(host) {
         if (parentSignal !== undefined) {
             validateAbortSignal(parentSignal);
         }
-        if (hostCreateCancellationSource !== null) {
-            return hostCreateCancellationSource(parentSignal);
-        }
-
         let aborted = false;
         let cancelReason;
         const abortListeners = new NativeMap();
@@ -1068,10 +1236,7 @@ function installVaelResults(host) {
                 if (type !== "abort" || typeof listener !== "function") return;
                 if (aborted) return;
                 if (mapHas(abortListeners, listener)) return;
-                mapSet(abortListeners, listener, {
-                    listener,
-                    once: Boolean(options && options.once),
-                });
+                mapSet(abortListeners, listener, { listener });
             },
             removeEventListener(type, listener) {
                 if (type !== "abort") return;
@@ -1163,6 +1328,8 @@ function installVaelResults(host) {
                         ? parentSignal.reason
                         : new CancelledError();
             } else {
+                let parentRegistered = false;
+                let parentClosed = false;
                 const onParentAbort = () => {
                     const reason =
                         parentSignal.reason !== undefined
@@ -1170,15 +1337,44 @@ function installVaelResults(host) {
                             : new CancelledError();
                     cancel(reason);
                 };
-                unlinkParent = () => {
-                    if (typeof parentSignal.removeEventListener === "function") {
-                        parentSignal.removeEventListener("abort", onParentAbort);
+                const detachParent = () => {
+                    try {
+                        const rm = parentSignal.removeEventListener;
+                        if (typeof rm === "function") {
+                            uncurry(rm, parentSignal, "abort", onParentAbort);
+                        }
+                    } catch {
+                        // Listener removal is best-effort during teardown.
                     }
                 };
-                parentSignal.addEventListener("abort", onParentAbort, {
-                    __proto__: null,
-                    once: true,
-                });
+                unlinkParent = () => {
+                    if (parentClosed) return;
+                    parentClosed = true;
+                    if (parentRegistered) {
+                        parentRegistered = false;
+                        detachParent();
+                    }
+                };
+                try {
+                    parentSignal.addEventListener("abort", onParentAbort, {
+                        __proto__: null,
+                        once: true,
+                    });
+                    parentRegistered = true;
+                } catch (err) {
+                    parentClosed = true;
+                    detachParent();
+                    unlinkParent = null;
+                    throw err;
+                }
+                if (aborted || parentClosed) {
+                    if (parentRegistered) {
+                        parentRegistered = false;
+                        detachParent();
+                    }
+                    parentClosed = true;
+                    unlinkParent = null;
+                }
             }
         }
 
@@ -1207,7 +1403,26 @@ function installVaelResults(host) {
     function isPlainRecord(value) {
         if (value === null || typeof value !== "object" || isArray(value)) return false;
         const proto = getPrototypeOf(value);
-        return proto === Object.prototype || proto === null;
+        return proto === NativeObject.prototype || proto === null;
+    }
+
+    function requireIterable(results, message) {
+        if (
+            results === null ||
+            results === undefined ||
+            (typeof results !== "object" && typeof results !== "function")
+        ) {
+            throw new NativeTypeError(message);
+        }
+        let iter;
+        try {
+            iter = results[symbolIterator];
+        } catch {
+            throw new NativeTypeError(message);
+        }
+        if (typeof iter !== "function") {
+            throw new NativeTypeError(message);
+        }
     }
 
     /**
@@ -1220,7 +1435,15 @@ function installVaelResults(host) {
                 "allSync expected an array, iterable, or record of Result values",
             );
         }
-        if (typeof results[symbolIterator] === "function") {
+        let iterable = false;
+        try {
+            iterable = typeof results[symbolIterator] === "function";
+        } catch {
+            throw new NativeTypeError(
+                "allSync expected an iterable or plain record of Result values",
+            );
+        }
+        if (iterable) {
             const out = [];
             for (const item of results) {
                 if (!isResult(item)) {
@@ -1235,17 +1458,36 @@ function installVaelResults(host) {
             }
             return new Ok(out);
         }
-        if (!isPlainRecord(results)) {
+        let plain = false;
+        try {
+            plain = isPlainRecord(results);
+        } catch {
+            plain = false;
+        }
+        if (!plain) {
             throw new NativeTypeError(
                 "allSync expected an iterable or plain record of Result values",
             );
         }
-        const keys = objectKeys(results);
+        let keys;
+        try {
+            keys = objectKeys(results);
+        } catch {
+            throw new NativeTypeError(
+                "allSync expected an iterable or plain record of Result values",
+            );
+        }
         const out = {};
         for (let i = 0; i < keys.length; i++) {
             const key = keys[i];
-            if (key === "__proto__") continue;
-            const item = results[key];
+            let item;
+            try {
+                item = results[key];
+            } catch {
+                throw new NativeTypeError(
+                    "allSync expected every record value to be a Result",
+                );
+            }
             if (!isResult(item)) {
                 throw new NativeTypeError(
                     "allSync expected every record value to be a Result",
@@ -1261,15 +1503,10 @@ function installVaelResults(host) {
 
     /** Synchronously collect all `Result` entries from an iterable without short-circuiting. */
     function allSettledSync(results) {
-        if (
-            results === null ||
-            results === undefined ||
-            typeof results[symbolIterator] !== "function"
-        ) {
-            throw new NativeTypeError(
-                "allSettledSync expected an iterable of Result values",
-            );
-        }
+        requireIterable(
+            results,
+            "allSettledSync expected an iterable of Result values",
+        );
         const out = [];
         for (const item of results) {
             if (!isResult(item)) {
@@ -1284,15 +1521,10 @@ function installVaelResults(host) {
 
     /** Synchronously partition an iterable of `Result` values into `{ ok, errors }`. */
     function partitionSync(results) {
-        if (
-            results === null ||
-            results === undefined ||
-            typeof results[symbolIterator] !== "function"
-        ) {
-            throw new NativeTypeError(
-                "partitionSync expected an iterable of Result values",
-            );
-        }
+        requireIterable(
+            results,
+            "partitionSync expected an iterable of Result values",
+        );
         const okValues = [];
         const errors = [];
         for (const item of results) {
@@ -1315,6 +1547,7 @@ function installVaelResults(host) {
     // -------------------------------------------------------------------------
 
     function observeBatchPromises(items) {
+        if (items === null || items === undefined) return;
         for (let i = 0; i < items.length; i++) {
             const item = items[i];
             if (typeof item !== "function") {
@@ -1324,48 +1557,69 @@ function installVaelResults(host) {
     }
 
     function classifyEntries(entries, callerName) {
-        observeBatchPromises(entries);
+        const n = entries.length;
+        const resolved = new NativeArray(n);
         let sawFn = false;
         let sawPromise = false;
-        for (let i = 0; i < entries.length; i++) {
-            const entry = entries[i];
-            if (typeof entry === "function") {
-                sawFn = true;
-            } else if (hostIsNativePromise(entry) || isPromiseLike(entry)) {
-                sawPromise = true;
-            } else {
-                throw new NativeTypeError(
-                    callerName +
-                        " expected task functions or PromiseLike<Result> values",
-                );
+        try {
+            for (let i = 0; i < n; i++) {
+                const entry = entries[i];
+                if (typeof entry === "function") {
+                    sawFn = true;
+                    resolved[i] = entry;
+                } else if (hostIsNativePromise(entry)) {
+                    sawPromise = true;
+                    resolved[i] = entry;
+                } else {
+                    const probe = probeThenable(entry);
+                    if (probe.state === 1) {
+                        sawPromise = true;
+                        resolved[i] = assimilateThenable(entry, probe.thenFn);
+                    } else {
+                        throw new NativeTypeError(
+                            callerName +
+                                " expected task functions or PromiseLike<Result> values",
+                        );
+                    }
+                }
+                if (sawFn && sawPromise) {
+                    throw new NativeTypeError(
+                        callerName +
+                            " cannot mix lazy task functions and pre-started promises",
+                    );
+                }
             }
-            if (sawFn && sawPromise) {
-                throw new NativeTypeError(
-                    callerName +
-                        " cannot mix lazy task functions and pre-started promises",
-                );
+        } catch (err) {
+            for (let j = 0; j < n; j++) {
+                const raw = entries[j];
+                if (typeof raw === "function") continue;
+                const value = resolved[j] !== undefined ? resolved[j] : raw;
+                observePromiseItem(value);
             }
+            throw err;
         }
-        return sawFn ? "tasks" : "promises";
+        if (sawFn) {
+            return { mode: "tasks", entries };
+        }
+        if (sawPromise) {
+            return { mode: "promises", entries: resolved };
+        }
+        return { mode: "tasks", entries };
     }
 
-    function parseAsyncOptions(options, mode, entries, callerName) {
+    function parseAsyncOptions(options, mode, callerName) {
         if (options !== undefined && options !== null && typeof options !== "object") {
-            if (mode === "promises") observeBatchPromises(entries);
             throw new NativeTypeError(callerName + " options must be an object");
         }
         const rawConcurrency =
             options != null ? readOwn(options, "concurrency") : undefined;
         const signal = options != null ? readOwn(options, "signal") : undefined;
 
-        if (mode === "promises") {
-            observeBatchPromises(entries);
-            if (rawConcurrency !== undefined) {
-                throw new NativeTypeError(
-                    callerName +
-                        " concurrency option is only supported for lazy task functions, not pre-started promises",
-                );
-            }
+        if (mode === "promises" && rawConcurrency !== undefined) {
+            throw new NativeTypeError(
+                callerName +
+                    " concurrency option is only supported for lazy task functions, not pre-started promises",
+            );
         }
 
         let concurrency = Infinity;
@@ -1392,7 +1646,15 @@ function installVaelResults(host) {
         return { concurrency, signal };
     }
 
-    function runAsyncBatch(entries, mode, concurrency, extSignal, shortCircuit, buildOk) {
+    function runAsyncBatch(
+        entries,
+        mode,
+        concurrency,
+        extSignal,
+        shortCircuit,
+        buildOk,
+        ownedEntries = true,
+    ) {
         const n = entries.length;
         if (n === 0) {
             if (extSignal !== undefined && extSignal.aborted) {
@@ -1405,7 +1667,12 @@ function installVaelResults(host) {
             return promiseReject(toCancelError(extSignal.reason));
         }
 
-        const source = createInternalCancellationSource(extSignal);
+        let source;
+        try {
+            source = createInternalCancellationSource(undefined);
+        } catch (err) {
+            throw err;
+        }
 
         return new NativePromise((resolve, reject) => {
             let stopping = false;
@@ -1431,6 +1698,11 @@ function installVaelResults(host) {
                 }
             }
 
+            function clearResults() {
+                for (let i = 0; i < results.length; i++) results[i] = undefined;
+                results.length = 0;
+            }
+
             function maybeFinish() {
                 if (settled) return;
                 if (mode === "tasks") {
@@ -1440,6 +1712,12 @@ function installVaelResults(host) {
                     if (!stopping) return;
                 }
                 settled = true;
+                if (outcomeKind !== "ok") {
+                    clearResults();
+                }
+                if (ownedEntries) {
+                    entries.length = 0;
+                }
                 // Listener removal is cleanup. A throwing AbortSignal must not
                 // mark the batch settled and then skip both settlers.
                 try {
@@ -1467,10 +1745,25 @@ function installVaelResults(host) {
                 stopping = true;
                 outcomeKind = "reject";
                 outcomeValue = err;
+                clearResults();
                 try {
                     source.cancel(err);
                 } catch {
                     // Preserve primary failure if listener throws.
+                }
+                maybeFinish();
+            }
+
+            function failSetup(err) {
+                if (settled) return;
+                stopping = true;
+                outcomeKind = "reject";
+                outcomeValue = err;
+                clearResults();
+                try {
+                    source.cancel(err);
+                } catch {
+                    // Preserve the setup error if a listener throws.
                 }
                 maybeFinish();
             }
@@ -1483,6 +1776,7 @@ function installVaelResults(host) {
                 stopping = true;
                 outcomeKind = "fail";
                 outcomeValue = failRes;
+                clearResults();
                 try {
                     source.cancel(failRes.error);
                 } catch {
@@ -1491,36 +1785,102 @@ function installVaelResults(host) {
                 maybeFinish();
             }
 
-            if (extSignal !== undefined && typeof extSignal.addEventListener === "function") {
+            if (extSignal !== undefined) {
+                let addListener = null;
+                let bridgeFired = false;
+                let externalRegistered = false;
                 const onExternalAbort = () => {
+                    bridgeFired = true;
                     if (settled) return;
                     // An external abort releases a batch even when an earlier
                     // failure already set `stopping`: non-cooperative tasks may
                     // never settle, and the earlier failure remains the outcome.
                     abandonOnCancel = true;
+                    let rawReason;
+                    try {
+                        rawReason = extSignal.reason;
+                    } catch (err) {
+                        rawReason = err;
+                    }
+                    let reason;
+                    try {
+                        reason = toCancelError(rawReason);
+                    } catch {
+                        reason = new CancelledError();
+                    }
                     if (!stopping) {
                         stopping = true;
                         outcomeKind = "reject";
-                        outcomeValue = toCancelError(extSignal.reason);
+                        outcomeValue = reason;
+                    }
+                    try {
+                        source.cancel(reason);
+                    } catch {
+                        // Preserve the batch outcome if a cancellation listener throws.
                     }
                     maybeFinish();
                 };
-                try {
-                    extSignal.addEventListener("abort", onExternalAbort, {
-                        __proto__: null,
-                        once: true,
-                    });
-                    unsubCancel = () => {
-                        if (typeof extSignal.removeEventListener === "function") {
-                            try {
-                                extSignal.removeEventListener("abort", onExternalAbort);
-                            } catch {
-                                // Removal is best-effort during settlement.
-                            }
+                const detachExternal = () => {
+                    if (!externalRegistered) return;
+                    externalRegistered = false;
+                    try {
+                        const rm = extSignal.removeEventListener;
+                        if (typeof rm === "function") {
+                            uncurry(rm, extSignal, "abort", onExternalAbort);
                         }
-                    };
-                } catch {
-                    // Preserve batch behavior if a hostile signal listener throws.
+                    } catch {
+                        // Removal is best-effort during settlement.
+                    }
+                };
+                try {
+                    addListener = extSignal.addEventListener;
+                } catch (err) {
+                    failSetup(err);
+                }
+                if (!settled) {
+                    if (typeof addListener !== "function") {
+                        failSetup(
+                            new NativeTypeError(
+                                "signal.addEventListener must be a function",
+                            ),
+                        );
+                    } else {
+                        try {
+                            uncurry(addListener, extSignal, "abort", onExternalAbort, {
+                                __proto__: null,
+                                once: true,
+                            });
+                            externalRegistered = true;
+                        } catch (err) {
+                            // Roll back a listener that may have been attached
+                            // before the signal threw.
+                            detachExternal();
+                            try {
+                                const rm = extSignal.removeEventListener;
+                                if (typeof rm === "function") {
+                                    uncurry(rm, extSignal, "abort", onExternalAbort);
+                                }
+                            } catch {
+                                // Best-effort rollback.
+                            }
+                            failSetup(err);
+                        }
+                    }
+                }
+                if (!settled && externalRegistered) {
+                    unsubCancel = detachExternal;
+                    let abortedNow = false;
+                    try {
+                        abortedNow = extSignal.aborted === true;
+                    } catch (err) {
+                        failSetup(err);
+                    }
+                    if (!settled && (abortedNow || bridgeFired)) {
+                        if (!bridgeFired) onExternalAbort();
+                    }
+                }
+                if (settled && externalRegistered) {
+                    detachExternal();
                 }
             }
 
@@ -1571,13 +1931,13 @@ function installVaelResults(host) {
                     active += 1;
                     let p;
                     try {
-                        p = promiseResolve(entries[idx](source.signal));
+                        const task = entries[idx];
+                        p = promiseResolve(task(source.signal));
                     } catch (err) {
                         active -= 1;
                         handleItemReject(err);
                         return;
                     }
-                    promiseThen(p, noop, noop);
                     promiseThen(
                         p,
                         (res) => handleItemResult(idx, res),
@@ -1589,31 +1949,63 @@ function installVaelResults(host) {
                 }
             }
 
-            if (mode === "promises") {
-                active = n;
-                for (let i = 0; i < n; i++) {
-                    const idx = i;
-                    const p = promiseResolve(entries[idx]);
-                    promiseThen(p, noop, noop);
-                    promiseThen(
-                        p,
-                        (res) => handleItemResult(idx, res),
-                        (err) => {
-                            active -= 1;
-                            handleItemReject(err);
-                        },
-                    );
+            if (!settled && !stopping) {
+                if (mode === "promises") {
+                    active = n;
+                    for (let i = 0; i < n; i++) {
+                        const idx = i;
+                        const p = promiseResolve(entries[idx]);
+                        promiseThen(
+                            p,
+                            (res) => handleItemResult(idx, res),
+                            (err) => {
+                                active -= 1;
+                                handleItemReject(err);
+                            },
+                        );
+                    }
+                } else {
+                    pumpTasks();
                 }
-            } else {
-                pumpTasks();
             }
         });
+    }
+
+    function collectIterableEntries(inputs, callerName) {
+        const entries = [];
+        try {
+            for (const item of inputs) {
+                arrayPush(entries, item);
+            }
+        } catch (err) {
+            observeBatchPromises(entries);
+            throw err;
+        }
+        return entries;
+    }
+
+    function prepareAsyncInputs(entries, options, callerName) {
+        const classified =
+            entries.length === 0
+                ? { mode: "tasks", entries }
+                : classifyEntries(entries, callerName);
+        if (classified.mode === "promises") {
+            observeBatchPromises(classified.entries);
+        }
+        const parsed = parseAsyncOptions(options, classified.mode, callerName);
+        return {
+            mode: classified.mode,
+            entries: classified.entries,
+            concurrency: parsed.concurrency,
+            signal: parsed.signal,
+        };
     }
 
     /**
      * Async-first `all`: runs lazy task functions (with optional `concurrency`) or
      * awaits pre-started `PromiseLike<Result>` values, preserving tuple/array/record
-     * shape and short-circuiting on the first `Fail`.
+     * shape and short-circuiting on the first `Fail`. Validation failures reject
+     * with `TypeError`/`RangeError` (never throw synchronously).
      */
     async function all(inputs, options) {
         if (inputs === null || typeof inputs !== "object") {
@@ -1622,121 +2014,132 @@ function installVaelResults(host) {
             );
         }
 
-        const isIterable = typeof inputs[symbolIterator] === "function";
+        let isIterable = false;
+        try {
+            isIterable = typeof inputs[symbolIterator] === "function";
+        } catch {
+            throw new NativeTypeError(
+                "all expected an iterable or plain record of tasks or promises",
+            );
+        }
         let keys = null;
-        const entries = [];
+        let entries = [];
 
         if (isIterable) {
-            for (const item of inputs) {
-                arrayPush(entries, item);
-            }
+            entries = collectIterableEntries(inputs, "all");
         } else {
-            if (!isPlainRecord(inputs)) {
+            let plain = false;
+            try {
+                plain = isPlainRecord(inputs);
+            } catch {
+                plain = false;
+            }
+            if (!plain) {
                 throw new NativeTypeError(
                     "all expected an iterable or plain record of tasks or promises",
                 );
             }
-            keys = objectKeys(inputs);
-            for (let i = 0; i < keys.length; i++) {
-                const key = keys[i];
-                if (key === "__proto__") continue;
-                arrayPush(entries, inputs[key]);
+            try {
+                keys = objectKeys(inputs);
+            } catch {
+                throw new NativeTypeError(
+                    "all expected an iterable or plain record of tasks or promises",
+                );
+            }
+            try {
+                for (let i = 0; i < keys.length; i++) {
+                    arrayPush(entries, inputs[keys[i]]);
+                }
+            } catch (err) {
+                observeBatchPromises(entries);
+                throw err;
             }
         }
 
-        const mode = entries.length === 0 ? "tasks" : classifyEntries(entries, "all");
-        const { concurrency, signal } = parseAsyncOptions(options, mode, entries, "all");
-
-        return runAsyncBatch(entries, mode, concurrency, signal, true, (results) => {
-            if (keys === null) {
-                const values = new NativeArray(results.length);
-                for (let i = 0; i < results.length; i++) {
-                    values[i] = results[i].value;
+        const prepared = prepareAsyncInputs(entries, options, "all");
+        const { mode, concurrency, signal } = prepared;
+        const batchEntries = prepared.entries;
+        return runAsyncBatch(
+            batchEntries,
+            mode,
+            concurrency,
+            signal,
+            true,
+            (results) => {
+                if (keys === null) {
+                    const values = new NativeArray(results.length);
+                    for (let i = 0; i < results.length; i++) {
+                        values[i] = results[i].value;
+                    }
+                    return new Ok(values);
                 }
-                return new Ok(values);
-            }
-            const out = {};
-            let rIdx = 0;
-            for (let i = 0; i < keys.length; i++) {
-                const key = keys[i];
-                if (key === "__proto__") continue;
-                defineOwnData(out, key, results[rIdx].value, true, true);
-                rIdx += 1;
-            }
-            return new Ok(out);
-        });
+                const out = {};
+                let rIdx = 0;
+                for (let i = 0; i < keys.length; i++) {
+                    const key = keys[i];
+                    defineOwnData(out, key, results[rIdx].value, true, true);
+                    rIdx += 1;
+                }
+                return new Ok(out);
+            },
+            true,
+        );
     }
 
     /**
      * Async-first `allSettled`: runs lazy task functions or awaits pre-started
      * `PromiseLike<Result>` values without short-circuiting on `Fail`.
+     * Validation failures reject with `TypeError`/`RangeError`.
      */
     async function allSettled(inputs, options) {
-        if (
-            inputs === null ||
-            inputs === undefined ||
-            typeof inputs[symbolIterator] !== "function"
-        ) {
-            throw new NativeTypeError(
-                "allSettled expected an iterable of tasks or promises",
-            );
-        }
-        const entries = [];
-        for (const item of inputs) {
-            arrayPush(entries, item);
-        }
-        const mode =
-            entries.length === 0 ? "tasks" : classifyEntries(entries, "allSettled");
-        const { concurrency, signal } = parseAsyncOptions(
-            options,
-            mode,
-            entries,
-            "allSettled",
+        requireIterable(
+            inputs,
+            "allSettled expected an iterable of tasks or promises",
         );
-
-        return runAsyncBatch(entries, mode, concurrency, signal, false, (results) => results);
+        const entries = collectIterableEntries(inputs, "allSettled");
+        const prepared = prepareAsyncInputs(entries, options, "allSettled");
+        return runAsyncBatch(
+            prepared.entries,
+            prepared.mode,
+            prepared.concurrency,
+            prepared.signal,
+            false,
+            (results) => results,
+        );
     }
 
     /**
      * Async-first `partition`: runs lazy task functions or awaits pre-started
      * `PromiseLike<Result>` values and partitions outcomes into `{ ok, errors }`.
+     * Validation failures reject with `TypeError`/`RangeError`.
      */
     async function partition(inputs, options) {
-        if (
-            inputs === null ||
-            inputs === undefined ||
-            typeof inputs[symbolIterator] !== "function"
-        ) {
-            throw new NativeTypeError(
-                "partition expected an iterable of tasks or promises",
-            );
-        }
-        const entries = [];
-        for (const item of inputs) {
-            arrayPush(entries, item);
-        }
-        const mode =
-            entries.length === 0 ? "tasks" : classifyEntries(entries, "partition");
-        const { concurrency, signal } = parseAsyncOptions(
-            options,
-            mode,
-            entries,
-            "partition",
+        requireIterable(
+            inputs,
+            "partition expected an iterable of tasks or promises",
         );
-
-        return runAsyncBatch(entries, mode, concurrency, signal, false, (results) => {
-            const okValues = [];
-            const errors = [];
-            for (let i = 0; i < results.length; i++) {
-                const res = results[i];
-                if (isOk(res)) {
-                    arrayPush(okValues, res.value);
-                } else {
-                    arrayPush(errors, res.error);
+        const entries = collectIterableEntries(inputs, "partition");
+        const prepared = prepareAsyncInputs(entries, options, "partition");
+        return runAsyncBatch(
+            prepared.entries,
+            prepared.mode,
+            prepared.concurrency,
+            prepared.signal,
+            false,
+            (results) => {
+                const okValues = [];
+                const errors = [];
+                for (let i = 0; i < results.length; i++) {
+                    const res = results[i];
+                    if (isOk(res)) {
+                        arrayPush(okValues, res.value);
+                    } else {
+                        arrayPush(errors, res.error);
+                    }
                 }
-            }
-            return { ok: okValues, errors };
-        });
+                return { ok: okValues, errors };
+            },
+        );
     }
 
     return freeze({
