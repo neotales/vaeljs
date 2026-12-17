@@ -1160,11 +1160,55 @@ mod unix {
     fn unix_worker_may_query_but_not_set_umask() {
         use vaeljs_std::unix::{UnixError, user::umask_for_role};
 
-        let current = umask_for_role(true, None).unwrap();
-        assert!(matches!(
-            umask_for_role(true, Some(current)),
-            Err(UnixError::PermissionDenied(_))
-        ));
+        // Linux (`/proc/self/status`) and FreeBSD (`KERN_PROC_UMASK` sysctl
+        // with the current pid) have non-mutating umask queries; on macOS
+        // there is no such probe, so worker queries are refused rather than
+        // mutating the host umask to probe it.
+        #[cfg(target_os = "linux")]
+        {
+            let probe_available = std::fs::read_to_string("/proc/self/status")
+                .is_ok_and(|s| s.lines().any(|l| l.starts_with("Umask:")));
+            if probe_available {
+                let current = umask_for_role(true, None).unwrap();
+                assert!(current <= 0o777);
+                assert!(matches!(
+                    umask_for_role(true, Some(current)),
+                    Err(UnixError::PermissionDenied(_))
+                ));
+            } else {
+                // Unreadable/missing `/proc/self/status` makes
+                // `read_proc_umask` return `None`, so a worker query is
+                // refused with `PermissionDenied` instead of mutating the umask.
+                assert!(matches!(
+                    umask_for_role(true, None),
+                    Err(UnixError::PermissionDenied(_))
+                ));
+                assert!(matches!(
+                    umask_for_role(true, Some(0o022)),
+                    Err(UnixError::PermissionDenied(_))
+                ));
+            }
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            let current = umask_for_role(true, None).unwrap();
+            assert!(current <= 0o777);
+            assert!(matches!(
+                umask_for_role(true, Some(current)),
+                Err(UnixError::PermissionDenied(_))
+            ));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        {
+            assert!(matches!(
+                umask_for_role(true, None),
+                Err(UnixError::PermissionDenied(_))
+            ));
+            assert!(matches!(
+                umask_for_role(true, Some(0o022)),
+                Err(UnixError::PermissionDenied(_))
+            ));
+        }
     }
 
     #[test]

@@ -626,6 +626,15 @@ fn process_env_key_alias(key: &str) -> String {
     key.to_uppercase()
 }
 
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
 fn canonical_env_key(key: &str) -> std::borrow::Cow<'_, str> {
     #[cfg(windows)]
     {
@@ -6604,11 +6613,30 @@ mod process_env_tests {
     #[test]
     fn insert_host_keeps_backing_store_rejections_in_overlay() {
         let mut data = WorkerEnvData::default();
+        // Hyphenated keys are accepted by the backing store (Batch 2B).
         data.insert_host("HOST-DASHED", "kept");
-        assert!(data.memory.get("HOST-DASHED").is_none());
+        assert_eq!(data.memory.get("HOST-DASHED").as_deref(), Some("kept"));
+        assert!(!data.extra.contains_key("HOST-DASHED"));
+        // A genuine backing-store rejection reaches the overlay: fill the
+        // store to 1 byte below its byte cap with one large entry so the
+        // next `memory.set` fails with `LimitExceeded`. This is O(1)
+        // entries, unlike filling to `MAX_ENV_KEYS`, whose repeated
+        // case-insensitive scans are ~O(n^2) on Windows. (Empty/`=`/NUL
+        // keys are rejected earlier or dropped by the overlay guard, and
+        // `=` short-circuits.)
+        let used: usize = data
+            .memory
+            .entries()
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        let filler_len = vaeljs_std::env::MAX_ENV_BYTES - used - "FILL".len() - 1;
+        data.memory.set("FILL", &"x".repeat(filler_len)).unwrap();
+        data.insert_host("OVERFLOW", "kept-overflow");
+        assert!(data.memory.get("OVERFLOW").is_none());
         assert_eq!(
-            data.extra.get("HOST-DASHED").map(String::as_str),
-            Some("kept")
+            data.extra.get("OVERFLOW").map(String::as_str),
+            Some("kept-overflow")
         );
     }
 
