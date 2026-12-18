@@ -988,6 +988,15 @@ mod process {
         /// join it instead of leaving a detached thread behind.
         #[cfg(test)]
         worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+        /// Test-only one-shot hook invoked in
+        /// `run_command_permitted_with_controller` immediately AFTER
+        /// admission is acquired and BEFORE the deadline re-check;
+        /// it returns the effective deadline to check. This lets a
+        /// test expire the deadline deterministically at exactly that
+        /// point (after the reservation exists) instead of racing a
+        /// wall-clock budget against admission latency.
+        #[cfg(test)]
+        after_admission_hook: Mutex<Option<Arc<dyn Fn() -> Instant + Send + Sync>>>,
     }
 
     impl ReaperController {
@@ -1007,12 +1016,38 @@ mod process {
                     force_spawn_failure: std::sync::atomic::AtomicBool::new(false),
                     #[cfg(test)]
                     worker_handle: Mutex::new(None),
+                    #[cfg(test)]
+                    after_admission_hook: Mutex::new(None),
                 }),
             }
         }
 
         pub(super) fn reap_queue(&self) -> &Mutex<ReapQueueState> {
             &self.inner.queue
+        }
+
+        /// Installs the one-shot after-admission hook on THIS
+        /// controller (consumed by the next permitted command run
+        /// on it). See `after_admission_hook`.
+        #[cfg(test)]
+        pub(super) fn set_after_admission_hook(
+            &self,
+            hook: Arc<dyn Fn() -> Instant + Send + Sync>,
+        ) {
+            *self
+                .inner
+                .after_admission_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+        }
+
+        #[cfg(test)]
+        fn take_after_admission_hook(&self) -> Option<Arc<dyn Fn() -> Instant + Send + Sync>> {
+            self.inner
+                .after_admission_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
         }
 
         /// Arms a one-shot forced spawn failure on THIS controller
@@ -1090,15 +1125,6 @@ mod process {
 
     pub(super) fn reap_queue() -> &'static Mutex<ReapQueueState> {
         reaper().reap_queue()
-    }
-
-    /// Number of in-flight admission reservations currently held.
-    #[cfg(test)]
-    pub(super) fn reaper_reserved_in_flight() -> usize {
-        reap_queue()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .reserved_in_flight
     }
 
     /// Admission gate run BEFORE spawning any child: eager-reap
@@ -1370,7 +1396,10 @@ mod process {
         }
     }
 
-    /// Admission on the process-wide controller (production path).
+    /// Admission on the process-wide controller (test-only wrapper;
+    /// production callers use `ReaperController::acquire_reaper_admission`
+    /// on their controller directly).
+    #[cfg(test)]
     pub(super) fn acquire_reaper_admission() -> Result<ReaperAdmissionGuard, FreeBsdError> {
         reaper().acquire_reaper_admission()
     }
@@ -1824,6 +1853,7 @@ mod process {
     /// Runs a command whose caller already holds a command permit
     /// (acquired by [`run_command`] or [`run_command_with_deadline`]
     /// in this frame). The child is spawned only under that permit.
+    /// Production path: the process-wide reaper controller.
     fn run_command_permitted(
         cmd: &mut Command,
         max_bytes: usize,
@@ -1833,9 +1863,38 @@ mod process {
         post_exit: PostExitPolicy,
         abort: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(Option<i32>, String, String), FreeBsdError> {
+        run_command_permitted_with_controller(
+            reaper(),
+            cmd,
+            max_bytes,
+            too_large,
+            deadline,
+            context,
+            post_exit,
+            abort,
+        )
+    }
+
+    /// [`run_command_permitted`] against an explicit reaper
+    /// controller: production passes the process-wide `reaper()`;
+    /// tests pass a fresh isolated `ReaperController::new()` so the
+    /// reservation counter they assert on starts at exactly 0 and is
+    /// unaffected by sibling parallel tests.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_command_permitted_with_controller(
+        controller: &ReaperController,
+        cmd: &mut Command,
+        max_bytes: usize,
+        too_large: &'static str,
+        deadline: Instant,
+        context: &'static str,
+        post_exit: PostExitPolicy,
+        abort: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Option<i32>, String, String), FreeBsdError> {
         // Every command call: bounded synchronous reap sweep +
-        // reaper-spawn retry (see `eager_reaper_sweep`).
-        eager_reaper_sweep();
+        // reaper-spawn retry (see `eager_reaper_sweep`) on THIS
+        // controller.
+        controller.eager_reaper_sweep();
         // Admission BEFORE the final deadline/abort checks:
         // acquire the atomic RAII reservation first (fail closed
         // at reaper capacity so no unreaped `Child` is ever
@@ -1845,7 +1904,16 @@ mod process {
         // deadline/abort transition during the sweep can never
         // still spawn a service command. On either early return
         // the guard drops cleanly, releasing its reservation.
-        let admission = acquire_reaper_admission()?;
+        let admission = controller.acquire_reaper_admission()?;
+        // Test-only deterministic expiry trigger: a hook installed on
+        // this controller runs HERE — after admission, before the
+        // deadline re-check below — and supplies the effective
+        // deadline. Production builds have no hook and always check
+        // the caller's real deadline.
+        #[cfg(test)]
+        let deadline = controller
+            .take_after_admission_hook()
+            .map_or(deadline, |hook| hook());
         if Instant::now() >= deadline {
             return Err(FreeBsdError::Timeout(context));
         }
@@ -1992,8 +2060,8 @@ mod process_tests {
     use super::FreeBsdError;
     use super::process::{
         MAX_REAPER_QUEUE, PostExitPolicy, QueuedReaperChild, ReaperController,
-        acquire_reaper_admission, queue_unreaped_child, reap_queue, reaper_reserved_in_flight,
-        run_command, run_command_with_deadline, try_wait_error_discards,
+        acquire_reaper_admission, queue_unreaped_child, reap_queue, run_command,
+        run_command_permitted_with_controller, run_command_with_deadline, try_wait_error_discards,
     };
     use super::try_acquire_command_permit;
 
@@ -2228,11 +2296,16 @@ mod process_tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(&script);
         let started = Instant::now();
+        // The 2 s budget (not 200 ms) is deliberate startup headroom:
+        // under parallel `cargo test` load on CI, `sh` may not have
+        // written the pid file within 200 ms, and the timeout would
+        // kill the group before the pid exists to verify against —
+        // a false failure that says nothing about group termination.
         let err = run_command(
             &mut cmd,
             4096,
             "test output exceeded",
-            Duration::from_millis(200),
+            Duration::from_secs(2),
             "timeout test",
             PostExitPolicy::FailOnLingeringPipes,
         )
@@ -2240,14 +2313,28 @@ mod process_tests {
         let elapsed = started.elapsed();
         assert!(matches!(err, FreeBsdError::Timeout("timeout test")));
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(5),
             "timeout path stalled for {elapsed:?}"
         );
-        let pid: u32 = fs::read_to_string(&pid_path)
-            .expect("read pid file")
-            .trim()
-            .parse()
-            .expect("parse pid");
+        // Poll briefly for the pid file: the group is already dead,
+        // so this only absorbs filesystem visibility latency — the
+        // file either was written by `sh` before the kill or never
+        // will be, and the deadline below keeps that a hard failure.
+        let pid_deadline = Instant::now() + Duration::from_secs(2);
+        let pid_text = loop {
+            match fs::read_to_string(&pid_path) {
+                Ok(text) if !text.trim().is_empty() => break text,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => panic!("read pid file: {err}"),
+            }
+            assert!(
+                Instant::now() < pid_deadline,
+                "child never wrote its pid file within the startup headroom"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let pid: u32 = pid_text.trim().parse().expect("parse pid");
         assert!(
             wait_dead(pid),
             "timed-out process group member {pid} still alive"
@@ -2651,31 +2738,66 @@ mod process_tests {
 
     #[test]
     fn expired_deadline_after_admission_never_spawns() {
-        // R12 pre-spawn ordering: the guard is acquired BEFORE
-        // the final deadline re-check, so an already-expired
-        // deadline returns Timeout and the marker proves the
-        // service command was never spawned.
+        // R12 pre-spawn ordering, genuinely exercised: run against a
+        // FRESH isolated controller (reservation counter starts at
+        // exactly 0, unaffected by sibling parallel tests), and
+        // expire the deadline AFTER admission via the controller's
+        // test-only after-admission hook. The hook runs after the
+        // reservation is acquired, records the in-flight count it
+        // observes (must be exactly 1), and returns an already-past
+        // effective deadline; the post-admission re-check must then
+        // return Timeout, never spawn, and release the reservation
+        // back to exactly 0 on this private counter. (The previous
+        // version passed an already-expired deadline, which returned
+        // before admission, and polled the process-global counter
+        // against a baseline — neither proved acquisition or release.)
+        let controller = ReaperController::new();
+        let _reaper_guard = ReaperTestGuard(&controller);
+        assert_eq!(controller.reaper_reserved_in_flight(), 0);
         let marker = std::env::temp_dir().join(format!(
             "vaeljs-freebsd-expired-never-spawned-{}",
             std::process::id()
         ));
         let _ = fs::remove_file(&marker);
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let probe = controller.clone();
+        let observed_in_hook = std::sync::Arc::clone(&observed);
+        controller.set_after_admission_hook(std::sync::Arc::new(move || {
+            observed_in_hook.store(
+                probe.reaper_reserved_in_flight(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Instant::now() - Duration::from_millis(1)
+        }));
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(format!("touch '{}'", marker.display()));
-        let err = run_command_with_deadline(
+        let err = run_command_permitted_with_controller(
+            &controller,
             &mut cmd,
             4096,
             "test output exceeded",
-            Instant::now() - Duration::from_millis(1),
+            // Generous future deadline at entry: the expiry under
+            // test is the hook's, applied strictly after admission.
+            Instant::now() + Duration::from_secs(60),
             "expired admission test",
             PostExitPolicy::FailOnLingeringPipes,
+            None,
         )
-        .expect_err("expired deadline must fail before spawn");
+        .expect_err("deadline expiring after admission must fail before spawn");
         assert!(
             matches!(&err, FreeBsdError::Timeout("expired admission test")),
             "expected Timeout, got {err:?}"
         );
+        assert_eq!(
+            observed.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "hook must observe the admission reservation held after acquire"
+        );
         assert!(!marker.exists(), "child must never spawn past the deadline");
-        assert_eq!(reaper_reserved_in_flight(), 0, "guard must be released");
+        assert_eq!(
+            controller.reaper_reserved_in_flight(),
+            0,
+            "post-admission expiry must release its reservation exactly to 0"
+        );
     }
 }

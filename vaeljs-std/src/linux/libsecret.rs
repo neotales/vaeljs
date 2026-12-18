@@ -694,20 +694,109 @@ mod linux_impl {
         Condvar,
     )>;
 
-    static SHARED_LOADER: OnceLock<SharedLoader> = OnceLock::new();
-    /// Set when the single shared loader thread spawn is claimed.
-    /// Reset to `false` (under the loader mutex) ONLY when the
-    /// spawn itself fails transiently, so the next cold probe
-    /// retries spawning the shared loader instead of being
-    /// poisoned by a permanent failure result.
-    static SHARED_LOADER_STARTED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    #[cfg(test)]
-    static SHARED_LOADER_SPAWNS: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-    #[cfg(test)]
-    static TEST_FORCE_LOADER_SPAWN_FAILURE: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    /// One isolated shared-loader cell: the publication slot, the
+    /// `started` claim, and (under test) the spawn counter and
+    /// forced-failure switch all live together so each instance is
+    /// fully independent. Production uses exactly one process-wide
+    /// instance (`SHARED_LOADER` below, started at most once for the
+    /// process lifetime); tests construct a fresh
+    /// `SharedLoaderState::new()` each, so every test genuinely
+    /// exercises cold startup (and concurrent contention) on its own
+    /// cell with zero dependence on which sibling test ran first —
+    /// no process-global test lock or delta counters needed.
+    struct SharedLoaderState {
+        loader: SharedLoader,
+        /// Set when this cell's single loader thread spawn is
+        /// claimed. Reset to `false` (under the loader mutex) ONLY
+        /// when the spawn itself fails transiently, so the next cold
+        /// probe retries spawning the shared loader instead of being
+        /// poisoned by a permanent failure result.
+        started: std::sync::atomic::AtomicBool,
+        #[cfg(test)]
+        spawns: std::sync::atomic::AtomicUsize,
+        #[cfg(test)]
+        force_spawn_failure: std::sync::atomic::AtomicBool,
+    }
+
+    impl SharedLoaderState {
+        fn new() -> Self {
+            Self {
+                loader: Arc::new((Mutex::new(None), Condvar::new())),
+                started: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                spawns: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                force_spawn_failure: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn is_started(&self) -> bool {
+            self.started.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        #[cfg(test)]
+        fn spawn_attempts(&self) -> usize {
+            self.spawns.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        #[cfg(test)]
+        fn set_force_spawn_failure(&self) {
+            self.force_spawn_failure
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Claims and spawns this cell's ONE loader thread (at most
+        /// one live loader per cell). See `ensure_shared_loader`.
+        fn ensure_loader(&self) -> Result<(), LinuxError> {
+            let shared = Arc::clone(&self.loader);
+            if self.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            #[cfg(test)]
+            self.spawns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(test)]
+            let forced_failure = self
+                .force_spawn_failure
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(test))]
+            let forced_failure = false;
+            let spawned = if forced_failure {
+                Err(std::io::Error::other(
+                    "forced libsecret loader spawn failure",
+                ))
+            } else {
+                let shared = Arc::clone(&shared);
+                std::thread::Builder::new()
+                    .name("vaeljs-secret-loader".to_owned())
+                    .spawn(move || {
+                        let result = load_api()
+                            .ok_or_else(|| "libsecret-1.so.0 is not available".to_owned());
+                        let (lock, cv) = &*shared;
+                        let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *slot = Some(result);
+                        cv.notify_all();
+                    })
+            };
+            if spawned.is_err() {
+                let (lock, cv) = &*shared;
+                let _slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                // Reset `started` under the loader mutex BEFORE any
+                // waiter can observe an empty slot, and leave the
+                // slot `None` (no permanent poisoned `Some(Err(..))`).
+                self.started
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                cv.notify_all();
+                return Err(LinuxError::Unavailable(
+                    "failed to spawn libsecret loader thread",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// The ONE process-wide production loader cell.
+    static SHARED_LOADER: OnceLock<SharedLoaderState> = OnceLock::new();
 
     unsafe fn sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
         // SAFETY: `handle` is a valid `dlopen` handle and `name` is NUL-terminated.
@@ -1192,8 +1281,8 @@ mod linux_impl {
         )
     }
 
-    fn shared_libsecret_loader() -> &'static SharedLoader {
-        SHARED_LOADER.get_or_init(|| Arc::new((Mutex::new(None), Condvar::new())))
+    fn shared_libsecret_loader() -> &'static SharedLoaderState {
+        SHARED_LOADER.get_or_init(SharedLoaderState::new)
     }
 
     /// Claims and spawns the ONE shared loader thread (at most one
@@ -1209,47 +1298,7 @@ mod linux_impl {
     /// returned for THIS probe only — the next cold probe
     /// retries spawning the single shared loader cleanly.
     fn ensure_shared_loader() -> Result<(), LinuxError> {
-        let shared = Arc::clone(shared_libsecret_loader());
-        if SHARED_LOADER_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return Ok(());
-        }
-        #[cfg(test)]
-        SHARED_LOADER_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(test)]
-        let forced_failure =
-            TEST_FORCE_LOADER_SPAWN_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(not(test))]
-        let forced_failure = false;
-        let spawned = if forced_failure {
-            Err(std::io::Error::other(
-                "forced libsecret loader spawn failure",
-            ))
-        } else {
-            let shared = Arc::clone(&shared);
-            std::thread::Builder::new()
-                .name("vaeljs-secret-loader".to_owned())
-                .spawn(move || {
-                    let result =
-                        load_api().ok_or_else(|| "libsecret-1.so.0 is not available".to_owned());
-                    let (lock, cv) = &*shared;
-                    let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *slot = Some(result);
-                    cv.notify_all();
-                })
-        };
-        if spawned.is_err() {
-            let (lock, cv) = &*shared;
-            let _slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Reset `started` under the loader mutex BEFORE any
-            // waiter can observe an empty slot, and leave the
-            // slot `None` (no permanent poisoned `Some(Err(..))`).
-            SHARED_LOADER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
-            cv.notify_all();
-            return Err(LinuxError::Unavailable(
-                "failed to spawn libsecret loader thread",
-            ));
-        }
-        Ok(())
+        shared_libsecret_loader().ensure_loader()
     }
 
     fn require_api() -> Result<&'static LibSecretApi, LinuxError> {
@@ -1304,7 +1353,7 @@ mod linux_impl {
         // reset, so the next cold probe retries cleanly.
         ensure_shared_loader()?;
         let shared = shared_libsecret_loader();
-        let (lock, cv) = &**shared;
+        let (lock, cv) = &*shared.loader;
         let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if let Some(result) = slot.as_ref() {
@@ -1313,7 +1362,7 @@ mod linux_impl {
                     Err(_) => Err(LinuxError::Unavailable("libsecret-1.so.0 is not available")),
                 };
             }
-            if !SHARED_LOADER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+            if !shared.is_started() {
                 // A concurrent claim's spawn failed transiently
                 // (reset under this mutex + notified): fail this
                 // probe transiently instead of waiting on an
@@ -2866,38 +2915,68 @@ mod linux_impl {
         #[test]
         fn shared_loader_is_singleton_and_spawned_at_most_once() {
             // R11-01: repeated cold probes reuse ONE shared loader
-            // (same Arc) and spawn at most one loader thread for
-            // the whole process, even when probes time out.
-            use super::{
-                SHARED_LOADER_SPAWNS, ensure_shared_loader, require_api_with_deadline,
-                shared_libsecret_loader,
-            };
+            // cell and spawn at most one loader thread per cell.
+            // This test owns a FRESH `SharedLoaderState` (cold:
+            // started=false, spawns=0) independent of the process-wide
+            // singleton and of every sibling test, then proves
+            // concurrent cold contention still claims exactly one
+            // spawn on that cell.
+            use super::SharedLoaderState;
 
-            let first = shared_libsecret_loader();
-            let second = shared_libsecret_loader();
+            let state = std::sync::Arc::new(SharedLoaderState::new());
+            assert_eq!(state.spawn_attempts(), 0, "fresh cell must be cold");
+            assert!(!state.is_started(), "fresh cell must not be claimed");
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let cell = std::sync::Arc::clone(&state);
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    cell.ensure_loader()
+                }));
+            }
+            for handle in handles {
+                let result = handle.join().expect("contending loader thread panicked");
+                assert!(result.is_ok(), "concurrent claim must succeed: {result:?}");
+            }
+            assert_eq!(
+                state.spawn_attempts(),
+                1,
+                "concurrent cold claims must spawn exactly one loader thread"
+            );
+            assert!(state.is_started());
+
+            let first = std::sync::Arc::clone(&state.loader);
+            let second = std::sync::Arc::clone(&state.loader);
             assert!(
-                std::sync::Arc::ptr_eq(first, second),
-                "loader must be a singleton"
+                std::sync::Arc::ptr_eq(&first, &second),
+                "loader cell must be a singleton per instance"
             );
 
             for _ in 0..3 {
-                let _ = ensure_shared_loader();
-                // A near-expired (but future) deadline must resolve
-                // promptly — Ok (already loaded) or a typed Err —
-                // never hang waiting on a fresh per-probe thread.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-                let started = std::time::Instant::now();
-                let _ = require_api_with_deadline(deadline);
-                assert!(
-                    started.elapsed() < std::time::Duration::from_secs(5),
-                    "deadline probe must not hang: {:?}",
-                    started.elapsed()
-                );
+                state.ensure_loader().expect("repeat claim must succeed");
             }
-            let spawns = SHARED_LOADER_SPAWNS.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                state.spawn_attempts(),
+                1,
+                "repeated claims must spawn no further loader threads"
+            );
+
+            // The single loader publishes on this cell's condvar.
+            let (lock, cv) = &*state.loader;
+            let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while slot.is_none() && std::time::Instant::now() < deadline {
+                let (guard, _) = cv
+                    .wait_timeout(slot, std::time::Duration::from_millis(100))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                slot = guard;
+            }
             assert!(
-                spawns <= 1,
-                "shared loader spawned {spawns} threads, expected <= 1"
+                slot.is_some(),
+                "cold loader must eventually publish its result"
             );
         }
 
@@ -2908,21 +2987,17 @@ mod linux_impl {
             // permanent `Some(Err(..))`, and return a transient
             // error for this probe only — the next cold probe
             // retries spawning the single shared loader cleanly.
-            use super::{
-                SHARED_LOADER_SPAWNS, SHARED_LOADER_STARTED, TEST_FORCE_LOADER_SPAWN_FAILURE,
-                ensure_shared_loader, shared_libsecret_loader,
-            };
+            // Runs on a FRESH isolated cell, so the forced failure is
+            // always injectable regardless of test order (the old
+            // process-global version silently returned early when a
+            // sibling test had claimed the singleton first).
+            use super::SharedLoaderState;
 
-            if SHARED_LOADER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
-                // A sibling test already claimed the singleton in
-                // this process (non-nextest runs): the forced
-                // failure cannot be injected, so there is nothing
-                // meaningful to assert here.
-                return;
-            }
-            let spawns_before = SHARED_LOADER_SPAWNS.load(std::sync::atomic::Ordering::SeqCst);
-            TEST_FORCE_LOADER_SPAWN_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
-            let first = ensure_shared_loader();
+            let state = SharedLoaderState::new();
+            assert_eq!(state.spawn_attempts(), 0, "fresh cell must be cold");
+            assert!(!state.is_started(), "fresh cell must not be claimed");
+            state.set_force_spawn_failure();
+            let first = state.ensure_loader();
             assert!(
                 matches!(
                     first,
@@ -2932,13 +3007,10 @@ mod linux_impl {
                 ),
                 "forced spawn failure must be a transient Unavailable, got {first:?}"
             );
-            assert!(
-                !SHARED_LOADER_STARTED.load(std::sync::atomic::Ordering::SeqCst),
-                "failed spawn must reset started=false"
-            );
+            assert!(!state.is_started(), "failed spawn must reset started=false");
+            assert_eq!(state.spawn_attempts(), 1, "forced attempt must count once");
             {
-                let shared = shared_libsecret_loader();
-                let (lock, _cv) = &**shared;
+                let (lock, _cv) = &*state.loader;
                 let slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 assert!(
                     slot.is_none(),
@@ -2947,17 +3019,15 @@ mod linux_impl {
             }
             // Next cold probe retries cleanly (forced flag was
             // consumed) and the loader eventually publishes.
-            let second = ensure_shared_loader();
+            let second = state.ensure_loader();
             assert!(second.is_ok(), "retry must claim the loader: {second:?}");
-            assert!(SHARED_LOADER_STARTED.load(std::sync::atomic::Ordering::SeqCst));
-            let spawns_after = SHARED_LOADER_SPAWNS.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(state.is_started());
             assert_eq!(
-                spawns_after,
-                spawns_before + 2,
+                state.spawn_attempts(),
+                2,
                 "failed attempt + retry must each count one spawn attempt"
             );
-            let shared = shared_libsecret_loader();
-            let (lock, cv) = &**shared;
+            let (lock, cv) = &*state.loader;
             let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while slot.is_none() && std::time::Instant::now() < deadline {

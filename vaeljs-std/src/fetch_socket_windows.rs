@@ -285,7 +285,12 @@ const OBJ_CASE_INSENSITIVE_WIN: u32 = 0x0000_0040;
 const FILE_ATTRIBUTE_REPARSE_POINT_WIN: u32 = 0x0000_0400;
 const FILE_ATTRIBUTE_TAG_INFO_CLASS_WIN: i32 = 9;
 const FILE_TYPE_DISK_WIN: u32 = 1;
-const FILE_RENAME_INFO_CLASS_WIN: i32 = 3;
+/// Native `FILE_INFORMATION_CLASS::FileRenameInformation` value for
+/// `NtSetInformationFile`. This is the *native* class enum, distinct
+/// from the `FILE_INFO_BY_HANDLE_CLASS::FileRenameInfo` (3) used by
+/// the Win32 `SetFileInformationByHandle` wrapper.
+const FILE_RENAME_INFORMATION_CLASS_WIN: u32 = 10;
+const STATUS_FILE_IS_A_DIRECTORY_NT: NtStatus = 0xC000_00BAu32 as NtStatus;
 const FILE_DISPOSITION_INFO_CLASS_WIN: i32 = 4;
 
 #[repr(C)]
@@ -320,6 +325,13 @@ struct FileAttributeTagInfoWin {
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtSetInformationFile(
+        file_handle: NtHandle,
+        io_status_block: *mut IoStatusBlockWin,
+        file_information: *mut c_void,
+        length: u32,
+        file_information_class: u32,
+    ) -> NtStatus;
     fn NtCreateFile(
         file_handle: *mut NtHandle,
         desired_access: u32,
@@ -353,13 +365,17 @@ unsafe extern "system" {
 }
 
 fn nt_status_error(status: NtStatus) -> io::Error {
+    nt_status_error_named(status, "NtCreateFile")
+}
+
+fn nt_status_error_named(status: NtStatus, operation: &str) -> io::Error {
     let kind = match status {
         STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => io::ErrorKind::NotFound,
         STATUS_OBJECT_NAME_COLLISION => io::ErrorKind::AlreadyExists,
         STATUS_ACCESS_DENIED_NT => io::ErrorKind::PermissionDenied,
         _ => io::ErrorKind::Other,
     };
-    io::Error::new(kind, format!("NtCreateFile failed: 0x{status:08X}"))
+    io::Error::new(kind, format!("{operation} failed: 0x{status:08X}"))
 }
 
 fn reject_reparse_handle(file: &File) -> io::Result<()> {
@@ -601,10 +617,54 @@ fn open_temp_for_rename(parent: &File, tmp_name: &OsStr) -> io::Result<File> {
 
 /// Renames the already-open temp `temp` handle to `final_name` entirely
 /// relative to the anchored parent handle via
-/// `SetFileInformationByHandle(FileRenameInfo)` with
+/// `NtSetInformationFile(FileRenameInformation)` with
 /// `RootDirectory = parent` and `ReplaceIfExists = overwrite`, called
 /// directly on that same exclusively-held handle — the temp file is never
 /// closed and reopened by name before the rename.
+///
+/// The native call is deliberate: the Win32 wrapper
+/// `SetFileInformationByHandle(FileRenameInfo)` (kernelbase) rejects
+/// rooted renames with `ERROR_INVALID_PARAMETER` — verified against
+/// Windows Server 2025 with every buffer/access variant, while the
+/// identical buffer through `NtSetInformationFile` performs the
+/// anchored rename (create, replace, and collision cases) correctly.
+/// The kernel object-manager path is the one that honours
+/// `RootDirectory`, exactly like the `NtCreateFile` calls above.
+///
+/// Overwrite contract, matched to the Unix commit in
+/// `fetch/client.rs` (`commit_temp_file_unix`: `statat(SYMLINK_NOFOLLOW)`
+/// rejection, then atomic `renameat` / `linkat` / `renameat2(NOREPLACE)`):
+///
+/// * `overwrite == false`: no precheck at all. `ReplaceIfExists = FALSE`
+///   makes the kernel itself fail with `STATUS_OBJECT_NAME_COLLISION`,
+///   the same atomic no-replace guarantee as `linkat` / `RENAME_NOREPLACE`.
+/// * `overwrite == true`: the existing destination (if any) is probed
+///   handle-relative with `FILE_OPEN_REPARSE_POINT` +
+///   `FILE_NON_DIRECTORY_FILE` immediately before the rename syscall
+///   and the probe handle is dropped/closed immediately, before
+///   `pre_commit` and before the class-10
+///   `NtSetInformationFile(FileRenameInformation)` call.
+///   `reject_reparse_handle` refuses a symlink/reparse destination
+///   and `FILE_NON_DIRECTORY_FILE` refuses a directory, exactly like
+///   the Unix `statat` rejection. The probe handle must NOT be held
+///   open across the rename: on NTFS an open handle to the existing
+///   ordinary destination makes the rename fail with
+///   `STATUS_ACCESS_DENIED` even when the probe is opened with
+///   `FILE_SHARE_DELETE`, so the probe is check-then-drop and only
+///   the `NtSetInformationFile` call itself performs the replace.
+///   The kernel additionally refuses a directory destination
+///   atomically (`STATUS_FILE_IS_A_DIRECTORY`), so for directories
+///   there is no window at all. Windows offers no single rename flag
+///   that atomically refuses only a symlink destination while
+///   allowing an ordinary file (`FileRenameInformationEx` replace
+///   semantics are entry-replacement, like POSIX `rename`). The
+///   residual race is parity with Unix `statat` + `renameat`: a
+///   symlink swapped into the tiny probe-to-syscall window has its
+///   *directory entry* replaced, never followed. The rename is
+///   anchored at the parent `RootDirectory` and `final_name` is a
+///   validated leaf (no separators, no ADS colon), so no write can
+///   ever escape the anchored parent directory regardless of that
+///   residue.
 pub(crate) fn rename_temp_relative(
     parent: &File,
     temp: &File,
@@ -612,10 +672,59 @@ pub(crate) fn rename_temp_relative(
     overwrite: bool,
     pre_commit: Option<&dyn Fn() -> io::Result<()>>,
 ) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    let wide: Vec<u16> = final_name.encode_wide().collect();
+    // Reject anything that is not an ordinary single leaf component
+    // (empty, `.`/`..`, NUL, `/`, `\`, ADS `:`) BEFORE either native
+    // call below (`NtCreateFile` probe or `NtSetInformationFile`).
+    crate::fetch::rename_leaf::validate_rename_leaf_wide(&wide)?;
+    // Typed `FILE_RENAME_INFO` layout via `offset_of!`/`size_of!` — no
+    // hardcoded offsets or handle-size assumptions, so this is correct
+    // on 32-bit and 64-bit Windows alike. `Vec<usize>` storage
+    // guarantees pointer alignment for the struct on both ABIs. All
+    // length arithmetic is checked (`checked_mul`/`checked_add`/
+    // `u32::try_from` inside `rename_buffer_lengths`): on 64-bit
+    // Windows the struct is padded past `offset + name_bytes` for
+    // short (1-4 code unit) names, so the length passed to the kernel
+    // is raised to at least `size_of::<FILE_RENAME_INFO>()` and the
+    // zeroed allocation is at least that long.
+    use windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
+    let header_bytes = core::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let struct_size = core::mem::size_of::<FILE_RENAME_INFO>();
+    let (file_name_length, length_to_pass, allocation_bytes) =
+        crate::fetch::rename_leaf::rename_buffer_lengths(wide.len(), header_bytes, struct_size)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination file name is too long",
+                )
+            })?;
+    let words = allocation_bytes
+        .div_ceil(core::mem::size_of::<usize>())
+        .max(1);
+    let mut buf = vec![0usize; words];
+    let ptr = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `buf` is zero-initialized, aligned for `FILE_RENAME_INFO`,
+    // and large enough for `allocation_bytes` (header plus `FileName`
+    // incl. trailing NUL, raised to the full native struct size).
+    unsafe {
+        (*ptr).Anonymous.Flags = if overwrite { 1 } else { 0 };
+        (*ptr).RootDirectory = parent.as_raw_handle().cast();
+        (*ptr).FileNameLength = file_name_length;
+        let name_ptr = core::ptr::addr_of_mut!((*ptr).FileName).cast::<u16>();
+        core::ptr::copy_nonoverlapping(wide.as_ptr(), name_ptr, wide.len());
+        name_ptr.add(wide.len()).write(0);
+    }
+    // Overwrite-only destination probe, syscall-adjacent (see the doc
+    // comment): probe with `FILE_OPEN_REPARSE_POINT` +
+    // `FILE_NON_DIRECTORY_FILE` (which runs `reject_reparse_handle`
+    // inside `nt_create_relative_shared`), then drop/close the probe
+    // handle immediately — before `pre_commit` and before the
+    // class-10 `NtSetInformationFile` rename. Holding the probe open
+    // across the rename makes NTFS fail replacing an existing
+    // ordinary file with `STATUS_ACCESS_DENIED` even with
+    // `FILE_SHARE_DELETE`, so the handle is deliberately not held.
     if overwrite {
-        // Reject replacing a symlink/reparse point or directory at commit.
-        match nt_create_relative(
+        match nt_create_relative_shared(
             parent,
             final_name,
             FILE_READ_ATTRIBUTES_WIN | FILE_SYNCHRONIZE_WIN,
@@ -623,6 +732,8 @@ pub(crate) fn rename_temp_relative(
             FILE_NON_DIRECTORY_FILE_WIN
                 | FILE_SYNCHRONOUS_IO_NONALERT_WIN
                 | FILE_OPEN_REPARSE_POINT_WIN,
+            FILE_SHARE_READ_WIN | FILE_SHARE_WRITE_WIN | FILE_SHARE_DELETE_WIN,
+            None,
         ) {
             Ok(existing) => {
                 drop(existing);
@@ -639,54 +750,42 @@ pub(crate) fn rename_temp_relative(
             Err(err) => return Err(err),
         }
     }
-    let wide: Vec<u16> = final_name.encode_wide().collect();
-    let name_bytes = wide.len().saturating_mul(2);
-    // Typed `FILE_RENAME_INFO` layout via `offset_of!`/`align_of!` — no
-    // hardcoded 64-bit offsets or handle-size assumptions, so this is
-    // correct on 32-bit and 64-bit Windows alike. `Vec<usize>` storage
-    // guarantees pointer alignment for the struct on both ABIs.
-    use windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
-    let header_bytes = core::mem::offset_of!(FILE_RENAME_INFO, FileName);
-    let needed = header_bytes
-        .saturating_add(name_bytes)
-        .saturating_add(core::mem::size_of::<u16>()); // trailing NUL
-    let word_bytes = core::mem::size_of::<usize>().max(core::mem::align_of::<FILE_RENAME_INFO>());
-    let words = needed.div_ceil(word_bytes).max(1);
-    let mut buf = vec![0usize; words];
-    let ptr = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    // SAFETY: `buf` is zero-initialized, aligned for `FILE_RENAME_INFO`,
-    // and large enough for the header plus `FileName` (incl. NUL).
-    unsafe {
-        (*ptr).Anonymous.Flags = if overwrite { 1 } else { 0 };
-        (*ptr).RootDirectory = parent.as_raw_handle().cast();
-        (*ptr).FileNameLength = u32::try_from(name_bytes).unwrap_or(u32::MAX);
-        let name_ptr = core::ptr::addr_of_mut!((*ptr).FileName).cast::<u16>();
-        core::ptr::copy_nonoverlapping(wide.as_ptr(), name_ptr, wide.len());
-        name_ptr.add(wide.len()).write(0);
-    }
-    let buf_len = needed.min(words.saturating_mul(core::mem::size_of::<usize>()));
     // Liveness gate immediately before the atomic rename syscall, so no
     // filesystem commit runs after expiry/cancellation.
     if let Some(hook) = pre_commit {
         hook()?;
     }
     // SAFETY: `buf` is a live, properly aligned buffer of exactly the
-    // declared size and `temp` is a live file handle owned by this function.
-    let ok = unsafe {
-        SetFileInformationByHandle(
+    // declared size and `temp` is a live file handle owned by this
+    // function; `io_status` is a live writable status block that
+    // outlives the call. Native `NtSetInformationFile` (not the
+    // kernelbase `SetFileInformationByHandle` wrapper, which rejects
+    // rooted renames — see the doc comment above) performs the rename
+    // relative to `RootDirectory = parent` in the buffer.
+    let mut io_status = IoStatusBlockWin {
+        status: 0,
+        information: 0,
+    };
+    let status = unsafe {
+        NtSetInformationFile(
             temp.as_raw_handle().cast(),
-            FILE_RENAME_INFO_CLASS_WIN,
-            buf.as_ptr().cast::<c_void>(),
-            u32::try_from(buf_len).unwrap_or(u32::MAX),
+            &raw mut io_status,
+            buf.as_mut_ptr().cast::<c_void>(),
+            length_to_pass,
+            FILE_RENAME_INFORMATION_CLASS_WIN,
         )
     };
-    if ok != 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error().map(|code| code as u32) {
-        Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS) => Err(io::ErrorKind::AlreadyExists.into()),
-        _ => Err(error),
+    match status {
+        STATUS_SUCCESS_NT => Ok(()),
+        STATUS_OBJECT_NAME_COLLISION => Err(io::ErrorKind::AlreadyExists.into()),
+        STATUS_FILE_IS_A_DIRECTORY_NT => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path must not be a directory",
+        )),
+        other => Err(nt_status_error_named(
+            other,
+            "NtSetInformationFile(FileRenameInformation)",
+        )),
     }
 }
 
@@ -726,4 +825,176 @@ pub(crate) fn delete_temp_relative(parent: &File, tmp_name: &OsStr) {
         );
     }
     drop(temp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real native struct size/offset (not the synthetic values in
+    /// the cross-platform helper tests): short 1-4 code-unit leaves
+    /// must still produce a kernel length covering the whole struct.
+    #[test]
+    fn short_leaf_rename_length_covers_native_struct() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
+        let header_bytes = core::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let struct_size = core::mem::size_of::<FILE_RENAME_INFO>();
+        for name in ["a", "ab", "abc", "test"] {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            crate::fetch::rename_leaf::validate_rename_leaf_wide(&units)
+                .expect("ordinary short leaf must validate");
+            let (file_name_length, length, allocation) =
+                crate::fetch::rename_leaf::rename_buffer_lengths(
+                    units.len(),
+                    header_bytes,
+                    struct_size,
+                )
+                .expect("short leaf lengths must not overflow");
+            assert_eq!(file_name_length, u32::try_from(units.len() * 2).unwrap());
+            assert!(
+                usize::try_from(length).unwrap() >= struct_size,
+                "length {length} for {name:?} below native struct size {struct_size}"
+            );
+            assert!(allocation >= struct_size);
+        }
+    }
+
+    /// End-to-end NTFS exercise of `rename_temp_relative` on a real
+    /// anchored parent directory: create-new, overwrite of an
+    /// existing ordinary file with `overwrite == true` (the probe
+    /// handle must be dropped before the class-10 rename or NTFS
+    /// fails the replace with `STATUS_ACCESS_DENIED`), atomic
+    /// no-clobber collision with `overwrite == false`, short
+    /// 1/2/3/4-code-unit leaves (`"a"`, `"ab"`, `"abc"`, `"test"`),
+    /// and ADS (`foo:bar`) rejection.
+    #[test]
+    fn rename_temp_relative_end_to_end_on_ntfs() {
+        use std::io::Write as _;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TestDirGuard(std::path::PathBuf);
+
+        impl Drop for TestDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn commit(
+            parent: &File,
+            tmp_name: &str,
+            contents: &[u8],
+            final_name: &str,
+            overwrite: bool,
+        ) -> io::Result<()> {
+            use std::io::Write as _;
+            let mut temp = create_temp_file_relative(parent, tmp_name, None)?;
+            temp.write_all(contents)?;
+            let result =
+                rename_temp_relative(parent, &temp, OsStr::new(final_name), overwrite, None);
+            // Close the (share-none) temp handle before callers read
+            // the committed path back by name.
+            drop(temp);
+            result
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let mut dir = None;
+        for attempt in 0..100u32 {
+            let candidate = std::env::temp_dir().join(format!(
+                "vaeljs-rename-ntfs-{}-{nanos}-{attempt}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    dir = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create NTFS test dir: {err}"),
+            }
+        }
+        let dir = dir.expect("unique NTFS test dir must be created");
+        let _guard = TestDirGuard(dir.clone());
+        let canon = std::fs::canonicalize(&dir).expect("canonicalize NTFS test dir");
+        let parent = open_parent_dir_anchored(&canon).expect("anchor NTFS test dir");
+
+        // Create a new file (overwrite probe finds no destination).
+        commit(&parent, "tmp-created", b"created", "created.bin", true)
+            .expect("create-new rename must succeed");
+        assert_eq!(
+            std::fs::read(dir.join("created.bin"))
+                .expect("read created file")
+                .as_slice(),
+            b"created".as_slice()
+        );
+
+        // Overwrite an existing ordinary file. This is the regression
+        // case: the probe handle is dropped before the rename, so
+        // NTFS replaces the destination instead of failing with
+        // `STATUS_ACCESS_DENIED`.
+        std::fs::write(dir.join("existing.bin"), b"old").expect("seed existing destination");
+        commit(&parent, "tmp-existing", b"new", "existing.bin", true)
+            .expect("overwrite-existing rename must succeed");
+        assert_eq!(
+            std::fs::read(dir.join("existing.bin"))
+                .expect("read overwritten file")
+                .as_slice(),
+            b"new".as_slice()
+        );
+
+        // No-clobber: `overwrite == false` must collide atomically
+        // and leave the destination untouched.
+        let err = commit(&parent, "tmp-collision", b"clobber", "existing.bin", false)
+            .expect_err("no-clobber rename onto existing file must fail");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::AlreadyExists,
+            "collision must be AlreadyExists, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("existing.bin"))
+                .expect("read destination after collision")
+                .as_slice(),
+            b"new".as_slice()
+        );
+
+        // Short leaves: 1, 2, 3, and 4 UTF-16 code units.
+        for (index, name) in ["a", "ab", "abc", "test"].iter().enumerate() {
+            let tmp_name = format!("tmp-short-{index}");
+            commit(&parent, &tmp_name, name.as_bytes(), name, false)
+                .unwrap_or_else(|err| panic!("short-leaf rename to {name:?} must succeed: {err}"));
+            assert_eq!(
+                std::fs::read(dir.join(name))
+                    .unwrap_or_else(|err| panic!("read short-leaf file {name:?}: {err}"))
+                    .as_slice(),
+                name.as_bytes()
+            );
+        }
+
+        // ADS leaf rejection: validation runs before either native
+        // call, so `foo:bar` is refused as `InvalidInput` and no
+        // `foo` file or stream is created.
+        {
+            let mut temp =
+                create_temp_file_relative(&parent, "tmp-ads", None).expect("create ADS temp");
+            temp.write_all(b"ads").expect("write ADS temp");
+            let err = rename_temp_relative(&parent, &temp, OsStr::new("foo:bar"), true, None)
+                .expect_err("ADS leaf must be rejected");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "ADS rejection must be InvalidInput, got {err:?}"
+            );
+        }
+        assert!(
+            !dir.join("foo").exists(),
+            "ADS rejection must not create a foo file"
+        );
+
+        drop(parent);
+    }
 }

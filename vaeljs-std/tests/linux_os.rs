@@ -328,6 +328,10 @@ fn linux_systemd_unit_name_escapes_and_notify_guard() {
     );
 }
 
+// `OsStrExt::from_bytes` is Unix-only; on Windows a NUL-bearing path
+// cannot be constructed this way (and the test target must still
+// compile for the Windows lanes that run this suite).
+#[cfg(unix)]
 #[test]
 fn linux_mounts_find_mount_rejects_nul() {
     use std::os::unix::ffi::OsStrExt as _;

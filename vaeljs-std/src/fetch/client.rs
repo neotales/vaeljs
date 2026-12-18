@@ -3767,7 +3767,7 @@ fn commit_temp_file(
             }
             Err(err) => return Err(map_io_error(err)),
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
     {

@@ -254,3 +254,15 @@ regexTarget = "match"
 regexes = [
   '''-----BEGIN PRIVATE KEY-----\r?\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgMmmN\+Gt3/d6z5IAX''',
 ]
+
+[[allowlists]]
+description = "Throwaway self-signed localhost test PEM keypair fixture in vaeljs-messaging-core tests (exact full fixture only)"
+condition = "AND"
+targetRules = ["private-key"]
+paths = [
+  '''^vaeljs-messaging-core/tests/fixtures/server\.key$''',
+]
+regexTarget = "match"
+regexes = [
+  '''\A-----BEGIN PRIVATE KEY-----\r?\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgMmmN\+Gt3/d6z5IAX\r?\n8zDBzBbvIKGVWTM3/WGTmo0i/BKhRANCAARPfE2e8Bf1BPbs8sJNJpnuCGNMOFiW\r?\nz\+wp0iD55YWdHgBjXVhJgRtL5m7dsxqxav1pY6Gu7eqFlpceO7uwA1Ma\r?\n-----END PRIVATE KEY-----\r?\n?\z''',
+]

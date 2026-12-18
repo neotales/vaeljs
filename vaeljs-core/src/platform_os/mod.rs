@@ -40,12 +40,16 @@ pub(crate) mod unix;
     feature = "vael-freebsd"
 ))]
 pub(crate) const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+// Exact consumer union: `linux.rs`, `darwin.rs`, `darwin_plist.rs`, and
+// `os_facades.rs` read string arguments through this cap directly (the
+// FreeBSD and Unix bindings use their own coded/limit variants, and the
+// shared `StrArg` below is gated to the same consumers), so freebsd- or
+// unix-only builds must not compile the constant at all — it would be
+// dead code under `-D warnings`.
 #[cfg(any(
     feature = "vael-linux",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
-    feature = "vael-freebsd",
-    feature = "vael-unix",
     feature = "vael-os-facades"
 ))]
 pub(crate) const MAX_STRING_ARG_BYTES: usize = 2 * 1024 * 1024;
@@ -804,8 +808,6 @@ impl<'a, T: ParseV8Input> FromV8<'a> for JsInput<T> {
 #[cfg(any(
     feature = "vael-linux",
     feature = "vael-darwin",
-    feature = "vael-freebsd",
-    feature = "vael-unix",
     feature = "vael-os-facades"
 ))]
 #[allow(dead_code)] // unused in linux-only builds (linux.rs has coded variants)
@@ -813,8 +815,6 @@ pub(crate) struct StrArg(pub(crate) String);
 #[cfg(any(
     feature = "vael-linux",
     feature = "vael-darwin",
-    feature = "vael-freebsd",
-    feature = "vael-unix",
     feature = "vael-os-facades"
 ))]
 impl ParseV8Input for StrArg {

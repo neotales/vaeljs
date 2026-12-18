@@ -29,6 +29,7 @@ mod charset;
 mod client;
 mod decode;
 mod error;
+pub(crate) mod rename_leaf;
 pub(crate) mod security;
 mod stream;
 mod types;

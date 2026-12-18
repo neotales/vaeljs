@@ -522,11 +522,14 @@ pub(crate) async fn connect_stream_with(
 mod tests {
     use super::*;
 
-    // Real PEM fixtures shared with the QUIC test suite: a CA cert, and a
-    // server cert/key pair usable as mTLS client material.
-    const CA_PEM: &str = include_str!("../../tests/js/shared/fixtures/quic/ca.pem");
-    const SERVER_CERT_PEM: &str = include_str!("../../tests/js/shared/fixtures/quic/server.pem");
-    const SERVER_KEY_PEM: &str = include_str!("../../tests/js/shared/fixtures/quic/server.key");
+    // Real PEM fixtures: a CA cert, and a server cert/key pair usable as
+    // mTLS client material. Copies live in `tests/fixtures/` inside this
+    // crate so the include paths never escape the crate root (the
+    // crates.io packageability check in `eng/package-preflight.py`
+    // rejects `../../tests/...` workspace-relative includes).
+    const CA_PEM: &str = include_str!("../tests/fixtures/ca.pem");
+    const SERVER_CERT_PEM: &str = include_str!("../tests/fixtures/server.pem");
+    const SERVER_KEY_PEM: &str = include_str!("../tests/fixtures/server.key");
 
     #[test]
     fn pem_ca_and_mtls_material_parse() {

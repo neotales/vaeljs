@@ -679,6 +679,10 @@ mod darwin_backend {
             label: o.label.clone(),
             comment: o.comment.clone(),
             access_group: o.access_group.clone(),
+            // `KeyringOptions` carries no accessibility class; `None`
+            // keeps the legacy keychain behaviour (no Data Protection
+            // keychain selection) exactly as before `accessible` existed.
+            accessible: None,
         })
     }
 

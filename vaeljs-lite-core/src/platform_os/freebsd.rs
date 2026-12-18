@@ -484,6 +484,7 @@ impl FreebsdPermitSlot {
 /// Outcome delivered exactly once to a queued waiter: either a
 /// reserved admission slot, or its absolute deadline expiring while
 /// it waited in the queue.
+#[allow(dead_code)] // `Aborted` is constructed only in signal-hook builds (`vael-fs`/`virtual-fs`/`node-compat`); a freebsd-only solo build never constructs it
 enum FreebsdQueueOutcome {
     Granted(FreebsdSlotGuard),
     TimedOut,

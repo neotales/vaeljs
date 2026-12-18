@@ -326,24 +326,30 @@ impl Body for BudgetedBody {
 /// a partial write), and is disarmed as soon as the response flush completes.
 /// It never runs during keep-alive idle reads and never bleeds across
 /// pipelined requests. The sleep is boxed so this wrapper stays [`Unpin`].
-struct WriteDeadlineIo {
-    inner: tokio::net::TcpStream,
+///
+/// Generic over the inner stream (production: `TcpStream`) so tests can
+/// substitute a deterministic stalled sink — a real loopback socket's
+/// buffer sizes vary too much by OS (notably Windows) to stall reliably
+/// at any fixed payload size.
+struct WriteDeadlineIo<T = tokio::net::TcpStream> {
+    inner: T,
     timeout: Duration,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     // Connection-level peer-closed flag + current request's
     // disconnect slot (the same pair the peek watcher drives):
     // ANY transport error Hyper encounters on ANY OS through this
     // wrapper (BrokenPipe / ConnectionReset / ConnectionAborted
-    // from the inner socket) sets `peer_closed` and signals the
+    // from the inner socket, and this wrapper's own write-deadline
+    // `ConnectionAborted`) sets `peer_closed` and signals the
     // current disconnect immediately, instead of waiting for a
     // separate watcher observation.
     peer_closed: Arc<AtomicBool>,
     current_disconnect: Arc<StdMutex<Option<Arc<ClientDisconnect>>>>,
 }
 
-impl WriteDeadlineIo {
+impl<T> WriteDeadlineIo<T> {
     fn new(
-        inner: tokio::net::TcpStream,
+        inner: T,
         timeout: Duration,
         peer_closed: Arc<AtomicBool>,
         current_disconnect: Arc<StdMutex<Option<Arc<ClientDisconnect>>>>,
@@ -384,10 +390,12 @@ impl WriteDeadlineIo {
         let sleep = self.sleep.as_mut().expect("write deadline sleep is armed");
         if sleep.as_mut().poll(cx).is_ready() {
             self.clear_deadline();
-            Err(std::io::Error::new(
+            let err = std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "response write deadline exceeded",
-            ))
+            );
+            self.note_transport_error(&err);
+            Err(err)
         } else {
             Ok(())
         }
@@ -400,16 +408,18 @@ impl WriteDeadlineIo {
         let sleep = self.sleep.as_mut().expect("write deadline sleep is armed");
         if sleep.as_mut().poll(cx).is_ready() {
             self.clear_deadline();
-            return Err(std::io::Error::new(
+            let err = std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "response write deadline exceeded",
-            ));
+            );
+            self.note_transport_error(&err);
+            return Err(err);
         }
         Ok(())
     }
 }
 
-impl AsyncRead for WriteDeadlineIo {
+impl<T: AsyncRead + Unpin> AsyncRead for WriteDeadlineIo<T> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -430,7 +440,7 @@ impl AsyncRead for WriteDeadlineIo {
     }
 }
 
-impl AsyncWrite for WriteDeadlineIo {
+impl<T: AsyncWrite + Unpin> AsyncWrite for WriteDeadlineIo<T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -4194,16 +4204,96 @@ pub(crate) fn configure_js() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        BudgetedBytes, Bytes, DEFAULT_MAX_HEADER_BYTES, DEFAULT_RESPONSE_BUDGET_BYTES,
-        HttpBodyBudget, ParsedRange, StaticResolveResult, StaticRoot, WriteDeadlineIo,
-        accumulate_header_bytes, entity_tag_list_matches, format_http_date, if_range_matches,
-        parse_single_range, resolve_static_blocking, sha256_etag,
+        BudgetedBytes, Bytes, ClientDisconnect, DEFAULT_MAX_HEADER_BYTES,
+        DEFAULT_RESPONSE_BUDGET_BYTES, HttpBodyBudget, ParsedRange, StaticResolveResult,
+        StaticRoot, WriteDeadlineIo, accumulate_header_bytes, entity_tag_list_matches,
+        format_http_date, if_range_matches, parse_single_range, resolve_static_blocking,
+        sha256_etag,
     };
     use std::io::IoSlice;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, UNIX_EPOCH};
     use tokio::io::{AsyncWrite as _, AsyncWriteExt as _};
+
+    /// Deterministic vectored-write sink for the budget-under-stall
+    /// test: accepts exactly `allowance` bytes in total, then returns
+    /// `Pending` forever until the test reopens the allowance.
+    ///
+    /// A real loopback `TcpStream` cannot stall deterministically —
+    /// Windows loopback buffers absorb far more than Linux's, so a
+    /// fixed payload either stalls (Linux) or drains entirely into
+    /// kernel buffers (Windows) depending on the OS. This sink stalls
+    /// at the same byte count on every OS while exercising the exact
+    /// same `WriteDeadlineIo` vectored-write delegation and
+    /// `BudgetedBytes` lifetime accounting as the socket version.
+    struct StallAfterSink {
+        allowance: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StallAfterSink {
+        fn take(&self, want: usize) -> usize {
+            let left = self.allowance.load(std::sync::atomic::Ordering::SeqCst);
+            let n = left.min(want);
+            self.allowance
+                .store(left - n, std::sync::atomic::Ordering::SeqCst);
+            n
+        }
+    }
+
+    impl tokio::io::AsyncRead for StallAfterSink {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for StallAfterSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let n = self.take(buf.len());
+            if n == 0 {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(n))
+            }
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            let want: usize = bufs.iter().map(|buf| buf.len()).sum();
+            if want == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            let n = self.take(want);
+            if n == 0 {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(n))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn budgeted_bytes_stays_charged_while_vectored_write_is_stalled() {
@@ -4219,28 +4309,25 @@ mod tests {
             _guard: guard,
         });
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let client = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect("connect loopback");
-        let (server_stream, _) = listener.accept().await.expect("accept loopback");
-
+        // The sink accepts 64 KiB, then stalls deterministically —
+        // no reader, no socket buffers, same behaviour on every OS.
+        let allowance = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(64 * 1024));
+        let sink = StallAfterSink {
+            allowance: std::sync::Arc::clone(&allowance),
+        };
         let mut io = WriteDeadlineIo::new(
-            server_stream,
+            sink,
             Duration::from_secs(30),
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             std::sync::Arc::new(std::sync::Mutex::new(None)),
         );
         assert!(
             tokio::io::AsyncWrite::is_write_vectored(&io),
-            "vectored writes must delegate to the inner TcpStream"
+            "vectored writes must delegate to the inner stream"
         );
 
         // Drive vectored writes (holding the BudgetedBytes owner, exactly as
-        // Hyper does with writev enabled) until the socket stalls.
+        // Hyper does with writev enabled) until the sink stalls.
         let mut cx = Context::from_waker(Waker::noop());
         let mut written = 0usize;
         let mut stalled = false;
@@ -4261,28 +4348,17 @@ mod tests {
                 Poll::Ready(Err(err)) => panic!("vectored write failed: {err}"),
             }
         }
-        assert!(stalled, "expected the socket to stall with no reader");
+        assert!(stalled, "expected the sink to stall at its allowance");
+        assert_eq!(written, 64 * 1024, "sink accepted exactly its allowance");
         assert_eq!(
             budget.used.load(std::sync::atomic::Ordering::Acquire),
             payload_len,
             "BudgetedBytes must stay charged while the write is stalled"
         );
 
-        // Drain the socket, finish the write, then drop the owner: the
+        // Reopen the sink, finish the write, then drop the owner: the
         // reservation must be released exactly once.
-        let mut client = client;
-        let drain = tokio::spawn(async move {
-            let mut total = 0usize;
-            let mut buf = vec![0_u8; 64 * 1024];
-            while total < payload_len {
-                match tokio::io::AsyncReadExt::read(&mut client, &mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => total += n,
-                    Err(_) => break,
-                }
-            }
-            total
-        });
+        allowance.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
         let mut rest = written;
         while rest < payload_len {
             let n = io.write(&bytes[rest..]).await.expect("draining write");
@@ -4290,13 +4366,58 @@ mod tests {
             rest += n;
         }
         io.flush().await.expect("flush after drain");
-        let drained = drain.await.expect("drain task");
-        assert_eq!(drained, payload_len);
         drop(bytes);
         assert_eq!(
             budget.used.load(std::sync::atomic::Ordering::Acquire),
             0,
             "reservation must be released once drained and dropped"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_write_fails_with_connection_aborted_at_write_deadline() {
+        // Deterministic stalled-write deadline expiry: the sink
+        // accepts nothing and pends forever, so the write can only
+        // complete via the 25ms write deadline in `WriteDeadlineIo`.
+        // The deadline failure must surface as `ConnectionAborted`
+        // and, like any transport error through the wrapper, set the
+        // connection-level peer-closed flag and signal the current
+        // request's disconnect.
+        let allowance = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = StallAfterSink { allowance };
+        let peer_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let disconnect = ClientDisconnect::new();
+        let current_disconnect = std::sync::Arc::new(std::sync::Mutex::new(Some(
+            std::sync::Arc::clone(&disconnect),
+        )));
+        let mut io = WriteDeadlineIo::new(
+            sink,
+            Duration::from_millis(25),
+            std::sync::Arc::clone(&peer_closed),
+            current_disconnect,
+        );
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), io.write(&[b'x'; 1024]))
+            .await
+            .expect("stalled write must fail at the write deadline, not hang");
+        let err = result.expect_err("stalled write past the deadline must fail");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionAborted,
+            "write-deadline expiry must be ConnectionAborted, got {err:?}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(25),
+            "write must stall until the 25ms deadline, elapsed: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            peer_closed.load(std::sync::atomic::Ordering::Acquire),
+            "deadline abort must set the peer-closed flag"
+        );
+        assert!(
+            disconnect.is_disconnected(),
+            "deadline abort must signal the current request disconnect"
         );
     }
 

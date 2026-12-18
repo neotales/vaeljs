@@ -887,34 +887,32 @@ pub(crate) fn wipe_uint8_array_secret<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -
 /// Validates that `value` (when `Some` and not `undefined`) is a plain object
 /// with no proxies, symbols, non-enumerable properties, or accessors, and
 /// passes each own enumerable string property to `on_field`.
+// `allow(dead_code)` unless a live direct consumer feature is present:
+// the darwin/darwin-plist/linux/freebsd/os-facades/win32 bindings call
+// the `parse_options_with_keys` / `parse_options_with_key_limit`
+// variants (the plain variant is reached there only through
+// `allow(dead_code)` wrapper helpers), so those features must NOT
+// suppress the allowance — in a solo build of any of them this fn is
+// dead and needs it. A single `cfg_attr` allowance also avoids the
+// duplicate-attribute error a second unconditional `#[allow]` caused.
 #[cfg_attr(
     not(any(
         feature = "vael-archive",
         feature = "vael-keepass",
         feature = "vael-crypto",
-        feature = "vael-darwin",
-        feature = "vael-darwin-plist",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-html",
         feature = "vael-ssh",
-        feature = "vael-win32",
-        feature = "vael-win32-pe",
         feature = "virtual-fs",
         all(
             not(target_arch = "wasm32"),
-            any(
-                feature = "vael-linux",
-                feature = "vael-os",
-                feature = "vael-os-facades",
-                feature = "vael-unix"
-            )
+            any(feature = "vael-os", feature = "vael-unix")
         )
     )),
     allow(dead_code)
 )]
-#[allow(dead_code)] // unused in `vael-darwin-plist`-only builds (plist uses the key-limit variant)
 pub(super) fn parse_options<'js>(
     ctx: &Ctx<'js>,
     value: Option<&Value<'js>>,
@@ -1179,33 +1177,11 @@ fn parse_options_inner<'js>(
 /// cleanly when the callback returns. The descriptor validation
 /// (plain object, no symbols/non-enumerable/accessors) is identical to
 /// [`parse_options`].
-#[cfg_attr(
-    not(any(
-        feature = "vael-archive",
-        feature = "vael-keepass",
-        feature = "vael-crypto",
-        feature = "vael-darwin",
-        feature = "vael-darwin-plist",
-        feature = "vael-exec",
-        feature = "vael-fetch",
-        feature = "vael-fs",
-        feature = "vael-html",
-        feature = "vael-ssh",
-        feature = "vael-win32",
-        feature = "vael-win32-pe",
-        feature = "virtual-fs",
-        all(
-            not(target_arch = "wasm32"),
-            any(
-                feature = "vael-linux",
-                feature = "vael-os",
-                feature = "vael-os-facades",
-                feature = "vael-unix"
-            )
-        )
-    )),
-    allow(dead_code)
-)]
+// Only `fetch.rs` calls this live (header/query record parsing);
+// `parse_options` itself now goes through `parse_options_inner`. A
+// single allowance keyed on the sole consumer replaces the former
+// pair of overlapping `cfg_attr`s, which collided as a duplicate
+// attribute in every build without `vael-fetch` or a listed feature.
 #[cfg_attr(not(feature = "vael-fetch"), allow(dead_code))]
 pub(super) fn parse_options_raw_keys<'js>(
     ctx: &Ctx<'js>,

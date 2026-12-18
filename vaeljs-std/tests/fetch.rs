@@ -2970,25 +2970,23 @@ fn bound_plain_http_proxy_connects_to_validated_ip() {
 
 #[test]
 fn download_rejects_symlinked_parent_directory() {
-    let server = TestServer::spawn(1, |_, _| ScriptedReply::ok(b"data"));
+    let _server = TestServer::spawn(1, |_, _| ScriptedReply::ok(b"data"));
     let dir = tempdir().unwrap();
     let real = dir.path().join("real");
     std::fs::create_dir(&real).unwrap();
-    let link = dir.path().join("link");
+    let _link = dir.path().join("link");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    std::os::unix::fs::symlink(&real, &_link).unwrap();
     #[cfg(not(unix))]
-    {
-        return;
-    }
+    {}
     #[cfg(unix)]
     {
-        let dest = link.join("file.bin");
+        let dest = _link.join("file.bin");
         let opts = DownloadOptions {
             allow_private_ips: true,
             ..Default::default()
         };
-        let err = download_sync(&server.url("/file"), &dest, &opts, None).unwrap_err();
+        let err = download_sync(&_server.url("/file"), &dest, &opts, None).unwrap_err();
         assert_eq!(err.code(), FetchErrorCode::InvalidOption, "{err:?}");
         assert!(!real.join("file.bin").exists());
     }
