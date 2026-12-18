@@ -382,7 +382,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -535,7 +535,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -612,7 +612,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -690,7 +690,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -768,7 +768,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -831,7 +831,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -884,7 +884,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -987,7 +987,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -1045,7 +1045,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -1101,7 +1101,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -1268,7 +1268,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -1331,7 +1331,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -1798,7 +1798,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -2594,7 +2594,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -2675,7 +2675,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -2799,7 +2799,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -2974,7 +2974,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -3020,7 +3020,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.152
 
