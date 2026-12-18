@@ -31,9 +31,10 @@ use vaeljs_dbapi::{Db, DbConfig, Driver, parse_dsn};
 use zeroize::Zeroizing;
 
 use crate::db::{
-    DbErrorCode, DbOpError, MAX_CONFIG_JSON_LEN, MAX_SAFE_INTEGER_F64, ZeroizeJson, copy_v8_string,
-    ensure_tokio_runtime, get_db, normalize_config_json, own_array_element, own_plain_entries,
-    provider_kind_str, response, set, set_string, u64_to_v8, v8_config_to_json, zeroize_json_value,
+    DbErrorCode, DbOpError, MAX_CONFIG_JSON_LEN, MAX_SAFE_INTEGER_F64, ZeroizeJson,
+    constraint_kind_str, copy_v8_string, ensure_tokio_runtime, get_db, normalize_config_json,
+    own_array_element, own_plain_entries, provider_kind_str, reason_str, response, set, set_string,
+    u64_to_v8, v8_config_to_json, zeroize_json_value,
 };
 
 const MAX_BINDINGS: usize = 256;
@@ -44,6 +45,8 @@ struct MigrateOpError {
     code: &'static str,
     message: &'static str,
     database_kind: Option<&'static str>,
+    reason: Option<&'static str>,
+    constraint_kind: Option<&'static str>,
 }
 
 impl MigrateOpError {
@@ -52,6 +55,8 @@ impl MigrateOpError {
             code: "INVALID_PARAM",
             message,
             database_kind: None,
+            reason: None,
+            constraint_kind: None,
         }
     }
 
@@ -60,6 +65,8 @@ impl MigrateOpError {
             code: "CONFIG",
             message,
             database_kind: None,
+            reason: None,
+            constraint_kind: None,
         }
     }
 
@@ -68,6 +75,8 @@ impl MigrateOpError {
             code: "MIGRATION_INVALID",
             message,
             database_kind: None,
+            reason: None,
+            constraint_kind: None,
         }
     }
 }
@@ -87,6 +96,8 @@ impl From<DbOpError> for MigrateOpError {
             },
             message: err.message,
             database_kind: err.database_kind,
+            reason: err.reason,
+            constraint_kind: err.constraint_kind,
         }
     }
 }
@@ -97,6 +108,8 @@ impl From<MigrateError> for MigrateOpError {
             code: err.code().as_str(),
             message: err.message(),
             database_kind: err.database_kind().map(provider_kind_str),
+            reason: err.reason().map(reason_str),
+            constraint_kind: err.constraint_kind().map(constraint_kind_str),
         }
     }
 }
@@ -1153,6 +1166,12 @@ fn set_migrate_failure<'s>(
     set_string(scope, object, "message", err.message)?;
     if let Some(kind) = err.database_kind {
         set_string(scope, object, "databaseKind", kind)?;
+    }
+    if let Some(reason) = err.reason {
+        set_string(scope, object, "reason", reason)?;
+    }
+    if let Some(constraint_kind) = err.constraint_kind {
+        set_string(scope, object, "constraintKind", constraint_kind)?;
     }
     Ok(())
 }

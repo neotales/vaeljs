@@ -1,7 +1,10 @@
 #![cfg(feature = "sqlite")]
 
 use tempfile::TempDir;
-use vaeljs_dbapi::{Db, ErrorKind, Param, Params, ProviderErrorKind, RowLimit};
+use vaeljs_dbapi::{
+    Db, DbConfig, ErrorKind, Param, Params, ProviderErrorKind, RowLimit, SqliteConfig,
+    compile_with_unused_params,
+};
 
 fn config_json(directory: &TempDir, name: &str) -> String {
     let path = directory.path().join(name);
@@ -190,6 +193,83 @@ async fn transaction_rollback_discards_the_change() {
     transaction.rollback().await.expect("rollback");
 
     assert_eq!(count_users(&db).await, 0);
+}
+
+#[tokio::test]
+async fn nested_savepoints_release_outer_allows_commit_on_memory_sqlite() {
+    // Regression: `SAVEPOINT a; SAVEPOINT b; RELEASE SAVEPOINT a; COMMIT`
+    // must succeed on the in-memory SQLite provider. SQLite's RELEASE of
+    // the outer savepoint implicitly releases the nested `b` too, so the
+    // transaction must not be rejected as savepoints-pending (the old
+    // bare depth counter decremented by only one and poisoned COMMIT).
+    let mem = Db::open(&DbConfig::sqlite(
+        SqliteConfig::new(":memory:").with_max_connections(1),
+    ))
+    .await
+    .expect("open :memory:");
+    mem.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &Params::none())
+        .await
+        .expect("create table");
+
+    let mut connection = mem.connection().await.expect("connection");
+    let mut tx = connection.begin().await.expect("begin");
+    tx.execute("INSERT INTO t (id) VALUES (1)", &Params::none())
+        .await
+        .expect("insert 1");
+    tx.savepoint("a").await.expect("savepoint a");
+    tx.execute("INSERT INTO t (id) VALUES (2)", &Params::none())
+        .await
+        .expect("insert 2");
+    tx.savepoint("b").await.expect("savepoint b");
+    tx.execute("INSERT INTO t (id) VALUES (3)", &Params::none())
+        .await
+        .expect("insert 3");
+    tx.release_savepoint("a")
+        .await
+        .expect("release outer savepoint a (implicitly releases b)");
+    tx.commit()
+        .await
+        .expect("commit after releasing outer savepoint must succeed");
+    // Release the single in-memory session before the pool query below
+    // (the held connection owns the pool's only session).
+    drop(connection);
+
+    let row = mem
+        .query_one("SELECT COUNT(*) AS n FROM t", &Params::none())
+        .await
+        .expect("count")
+        .expect("one row");
+    assert_eq!(row.read::<i64>("n").expect("count value"), 3);
+
+    // `ROLLBACK TO SAVEPOINT a` discards everything after `a`
+    // (inserts 5 and 6, plus inner `b`) but keeps `a` itself active
+    // until `a` is released; insert 4 (before `a`) survives.
+    let mut connection = mem.connection().await.expect("connection 2");
+    let mut tx = connection.begin().await.expect("begin 2");
+    tx.execute("INSERT INTO t (id) VALUES (4)", &Params::none())
+        .await
+        .expect("insert 4");
+    tx.savepoint("a").await.expect("savepoint a");
+    tx.execute("INSERT INTO t (id) VALUES (5)", &Params::none())
+        .await
+        .expect("insert 5");
+    tx.savepoint("b").await.expect("savepoint b");
+    tx.execute("INSERT INTO t (id) VALUES (6)", &Params::none())
+        .await
+        .expect("insert 6");
+    tx.rollback_to_savepoint("a")
+        .await
+        .expect("rollback to a discards b and inserts 5,6");
+    tx.release_savepoint("a").await.expect("release a");
+    tx.commit().await.expect("commit 2");
+    drop(connection);
+
+    let row = mem
+        .query_one("SELECT COUNT(*) AS n FROM t", &Params::none())
+        .await
+        .expect("count 2")
+        .expect("one row");
+    assert_eq!(row.read::<i64>("n").expect("count value"), 4);
 }
 
 #[tokio::test]
@@ -844,4 +924,300 @@ async fn ast_single_row_queries_clamp_limit_on_large_tables_without_overflow() {
         .await
         .expect("single matching row");
     assert_eq!(one.read::<i64>("id").expect("id"), 42);
+}
+
+async fn open_memory() -> Db {
+    let cfg = DbConfig::sqlite(SqliteConfig::new(":memory:").with_max_connections(1));
+    Db::open(&cfg).await.expect("open :memory:")
+}
+
+// DB-07: a caught statement-local constraint violation must not poison the
+// in-memory transaction; earlier work in the transaction still commits.
+#[tokio::test]
+async fn memory_transaction_survives_caught_constraint_error() {
+    let db = open_memory().await;
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL)",
+        &Params::none(),
+    )
+    .await
+    .expect("create");
+    db.execute(
+        "INSERT INTO t (id, email) VALUES (1, 'a@x')",
+        &Params::none(),
+    )
+    .await
+    .expect("seed");
+
+    let mut connection = db.connection().await.expect("connection");
+    let mut tx = connection.begin().await.expect("begin");
+    let err = tx
+        .execute(
+            "INSERT INTO t (id, email) VALUES (2, 'a@x')",
+            &Params::none(),
+        )
+        .await
+        .expect_err("duplicate email");
+    assert_eq!(err.database_kind(), Some(ProviderErrorKind::Constraint));
+    tx.execute(
+        "INSERT INTO t (id, email) VALUES (3, 'b@x')",
+        &Params::none(),
+    )
+    .await
+    .expect("tx stays usable after caught constraint error");
+    tx.commit().await.expect("commit after caught error");
+    // Release the single in-memory session before the pool query below,
+    // otherwise the pool acquire waits on the still-held connection.
+    drop(connection);
+
+    let rows = db
+        .query("SELECT id FROM t ORDER BY id", &Params::none())
+        .await
+        .expect("query");
+    assert_eq!(rows.len(), 2);
+}
+
+// DB-09: execute() on a read-only statement is InvalidArgument (the caller
+// should have used query()), while a writing RETURNING statement keeps the
+// conservative WriteOutcomeUnknown classification.
+#[tokio::test]
+async fn memory_execute_on_readonly_statement_is_invalid_argument() {
+    let db = open_memory().await;
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &Params::none())
+        .await
+        .expect("create");
+
+    for sql in [
+        "SELECT 1",
+        "PRAGMA foreign_keys",
+        "WITH x AS (SELECT 1 AS v) SELECT * FROM x",
+    ] {
+        let err = db
+            .execute(sql, &Params::none())
+            .await
+            .expect_err("execute on read-only statement");
+        assert_eq!(
+            err.database_kind(),
+            Some(ProviderErrorKind::InvalidArgument),
+            "{sql} must map to InvalidArgument, got {:?}",
+            err.database_kind()
+        );
+    }
+
+    let err = db
+        .execute(
+            "INSERT INTO t (id) VALUES (1) RETURNING id",
+            &Params::none(),
+        )
+        .await
+        .expect_err("execute on RETURNING write");
+    assert_eq!(
+        err.database_kind(),
+        Some(ProviderErrorKind::WriteOutcomeUnknown)
+    );
+    let rows = db
+        .query("SELECT id FROM t", &Params::none())
+        .await
+        .expect("returning insert applied");
+    assert_eq!(rows.len(), 1);
+}
+
+// DB-15: unused parameters are strict by default and ignorable on request;
+// missing parameters always fail.
+#[tokio::test]
+async fn unused_params_opt_out_ignores_extras_but_not_missing() {
+    let db = open_memory().await;
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &Params::none())
+        .await
+        .expect("create");
+    db.execute("INSERT INTO t (id) VALUES (1)", &Params::none())
+        .await
+        .expect("seed");
+
+    let named = Params::named([("id", Param::I64(1)), ("extra", Param::I64(2))]);
+    let err = db
+        .query("SELECT id FROM t WHERE id = @id", &named)
+        .await
+        .expect_err("strict unused named");
+    assert_eq!(err.kind(), ErrorKind::Parameter);
+
+    let rows = db
+        .query_with_unused_params(
+            "SELECT id FROM t WHERE id = @id",
+            &named,
+            RowLimit::default(),
+            None,
+            true,
+        )
+        .await
+        .expect("ignored unused named");
+    assert_eq!(rows.len(), 1);
+
+    let positional = Params::positional([Param::I64(1), Param::I64(2)]);
+    let affected = db
+        .execute_with_unused_params("UPDATE t SET id = id WHERE id = ?", &positional, None, true)
+        .await
+        .expect("ignored unused positional");
+    assert_eq!(affected, 1);
+
+    let missing = Params::named([("other", Param::I64(1))]);
+    let err = db
+        .query_with_unused_params(
+            "SELECT id FROM t WHERE id = @id",
+            &missing,
+            RowLimit::default(),
+            None,
+            true,
+        )
+        .await
+        .expect_err("missing still fails with ignore");
+    assert_eq!(err.kind(), ErrorKind::Parameter);
+
+    // The public compiler entry point exposes the same switch.
+    let compiled =
+        compile_with_unused_params("SELECT @id", &named, vaeljs_dbapi::Dialect::Sqlite, true)
+            .expect("compile with ignore");
+    assert_eq!(compiled.parameters().len(), 1);
+}
+
+// R2-1: a failed statement inside a transaction must not leave partial
+// writes behind. `INSERT OR FAIL` inserts row 2 before hitting the
+// duplicate on row 1; the implicit per-statement savepoint rolls row 2 back.
+#[tokio::test]
+async fn memory_on_conflict_fail_partial_write_is_rolled_back() {
+    let db = open_memory().await;
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)",
+        &Params::none(),
+    )
+    .await
+    .expect("create");
+    db.execute("INSERT INTO t (id, v) VALUES (1, 'seed')", &Params::none())
+        .await
+        .expect("seed");
+
+    let mut connection = db.connection().await.expect("connection");
+    let mut tx = connection.begin().await.expect("begin");
+    let err = tx
+        .execute(
+            "INSERT OR FAIL INTO t (id, v) VALUES (2, 'partial'), (1, 'dup')",
+            &Params::none(),
+        )
+        .await
+        .expect_err("on conflict fail");
+    assert_eq!(err.database_kind(), Some(ProviderErrorKind::Constraint));
+    tx.execute("INSERT INTO t (id, v) VALUES (4, 'ok')", &Params::none())
+        .await
+        .expect("tx stays usable after caught conflict");
+    tx.commit().await.expect("commit");
+    drop(connection);
+
+    let rows = db
+        .query("SELECT id FROM t ORDER BY id", &Params::none())
+        .await
+        .expect("query");
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|r| r.read::<i64>("id").expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![1, 4],
+        "partial ON CONFLICT FAIL write must be rolled back"
+    );
+}
+
+// R2-1: `RETURNING` exceeding the row limit applies partial writes in the
+// worker before the overflow is detected; the statement savepoint must
+// roll them back so they can never commit.
+#[tokio::test]
+async fn memory_returning_overflow_partial_write_is_rolled_back() {
+    let db = open_memory().await;
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)",
+        &Params::none(),
+    )
+    .await
+    .expect("create");
+    db.execute("INSERT INTO t (id, v) VALUES (1, 'seed')", &Params::none())
+        .await
+        .expect("seed");
+
+    let mut connection = db.connection().await.expect("connection");
+    let mut tx = connection.begin().await.expect("begin");
+    let limit = RowLimit::new(1, 1_048_576).expect("limit");
+    let err = tx
+        .query_with_limit(
+            "INSERT INTO t (id, v) VALUES (2, 'b'), (3, 'c') RETURNING id",
+            &Params::none(),
+            limit,
+        )
+        .await
+        .expect_err("returning overflow");
+    assert_eq!(
+        err.database_kind(),
+        Some(ProviderErrorKind::Overflow),
+        "got {err:?}"
+    );
+    tx.execute("INSERT INTO t (id, v) VALUES (4, 'ok')", &Params::none())
+        .await
+        .expect("tx stays usable after caught overflow");
+    tx.commit().await.expect("commit");
+    drop(connection);
+
+    let rows = db
+        .query("SELECT id FROM t ORDER BY id", &Params::none())
+        .await
+        .expect("query");
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|r| r.read::<i64>("id").expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![1, 4],
+        "RETURNING-overflow partial writes must be rolled back"
+    );
+}
+
+// R2-3: dropping a transaction without commit/rollback must roll it back
+// before the same connection serves the next ordinary query.
+#[tokio::test]
+async fn memory_dropped_transaction_rolled_back_before_next_session_query() {
+    let db = open_memory().await;
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &Params::none())
+        .await
+        .expect("create");
+    db.execute("INSERT INTO t (id) VALUES (1)", &Params::none())
+        .await
+        .expect("seed");
+
+    let mut connection = db.connection().await.expect("connection");
+    {
+        let mut tx = connection.begin().await.expect("begin");
+        tx.execute("INSERT INTO t (id) VALUES (2)", &Params::none())
+            .await
+            .expect("tx insert");
+        drop(tx);
+    }
+    let row = connection
+        .query_one("SELECT COUNT(*) AS n FROM t", &Params::none())
+        .await
+        .expect("same-connection query after dropped tx")
+        .expect("one row");
+    assert_eq!(
+        row.read::<i64>("n").expect("count"),
+        1,
+        "dropped tx must be rolled back first"
+    );
+    connection
+        .execute("INSERT INTO t (id) VALUES (3)", &Params::none())
+        .await
+        .expect("same-connection insert after dropped tx");
+    let row = connection
+        .query_one("SELECT COUNT(*) AS n FROM t", &Params::none())
+        .await
+        .expect("count after insert")
+        .expect("one row");
+    assert_eq!(row.read::<i64>("n").expect("count"), 2);
 }

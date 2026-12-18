@@ -403,7 +403,9 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         print, setUnhandledRejectionHandler, eventLoopHasMoreWork, activeWorkIds,
         defineProperty, freeze, objectCreate, hasOwn, makeError, makeRangeError, makeTypeError,
         makeUint8Array, typedArrayIndexOf, typedArraySet, typedArrayByteLength,
-        typedArrayToStringTag, uint8Slice, stringToLowerCase,
+        typedArrayToStringTag, typedArrayBufferGet, typedArrayByteOffsetGet,
+        typedArrayByteLengthGet, typedArrayToStringTagGet, uint8Set, makeDate,
+        dateGetTime, bootObjectGetPrototypeOf, bootStringCharCodeAt, bootPromisePrototypeConstructorDesc, bootPromiseSpeciesDesc, bootSymbolSpecies, bootReflectOwnKeys, bootObjectKeys, bootObjectHasOwn, uint8Slice, stringToLowerCase,
         os, mapGet, mapSet, mapDelete,
         weakMapGet, weakMapSet, weakMapHas, weakMapDelete,
         weakSetAdd, weakSetHas, weakSetDelete, arrayIsArray, intrinsics,
@@ -422,7 +424,7 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         objectKeysFn, objectEntriesFn, stringToUpperCaseFn, promiseAllSettledFn, getOwnPropertyDescriptorFn,
         abortSignalCtor, abortSignalAbortedGet, eventTargetAddEventListener, eventTargetRemoveEventListener,
         testIntrinsics,
-        WeakMap, WeakSet, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
+        WeakMap, WeakSet, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array, Date,
         Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry, Proxy, RegExp,
         functionCall, registryRegister, registryUnregister, Number, String,
         markExpandLimitError, isExpandLimitError, numberIsSafeInteger,
@@ -495,7 +497,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-db")]
         "db" => Some(cached_lazy_vael!(format!(
-            "const dbHandles = new WeakMap();\nconst db = (\n{}\n)(makeBag({{ __proto__: null, ops, isProxy: ops.op_vael_db_is_proxy, WeakMap, weakMapGet, weakMapSet, objectFreeze: freeze, registerHandle: (handle, meta) => weakMapSet(dbHandles, handle, meta) }}));\nconst dbMigrate = (\n{}\n)(makeBag({{ __proto__: null, ops, isProxy: ops.op_vael_db_is_proxy, DbError: db.DbError, objectFreeze: freeze, getHandle: (handle) => weakMapGet(dbHandles, handle) }}));\nreturn makeBag({{ __proto__: null, \"vael:db\": db, \"vael:db/migrate\": dbMigrate }});",
+            "const dbHandles = new WeakMap();\nconst dbInternalBridge = {{ __proto__: null }};\nconst dbFinalizers = typeof FinalizationRegistry === \"function\" ? new FinalizationRegistry((id) => {{ try {{ ops.op_vael_db_close_sync(id); }} catch {{}} }}) : null;\nconst db = (\n{}\n)(makeBag({{ __proto__: null, ops, isProxy: ops.op_vael_db_is_proxy, WeakMap, WeakSet, weakMapGet, weakMapSet, weakSetAdd, weakSetHas, objectFreeze: freeze, bootPromise: Promise, bootUint8Array: Uint8Array, bootDate: Date, bootDateGetTime: dateGetTime, bootTypedArrayToStringTagGet: typedArrayToStringTagGet, bootTypedArrayBufferGet: typedArrayBufferGet, bootTypedArrayByteOffsetGet: typedArrayByteOffsetGet, bootTypedArrayByteLengthGet: typedArrayByteLengthGet, bootUint8Set: uint8Set, bootReflectApply: Reflect.apply, bootObjectDefineProperty: defineProperty, bootObjectGetOwnPropertyDescriptor: Object.getOwnPropertyDescriptor, bootObjectGetPrototypeOf, bootStringCharCodeAt, bootPromisePrototypeConstructorDesc, bootPromiseSpeciesDesc, bootSymbolSpecies, bootReflectOwnKeys, bootObjectKeys, bootObjectHasOwn, bootArrayIsArray: arrayIsArray, dbInternalBridge, registerHandle: (handle, meta) => weakMapSet(dbHandles, handle, meta), registerFinalizer: (handle, id) => {{ if (dbFinalizers === null) return null; const token = {{ __proto__: null }}; registryRegister(dbFinalizers, handle, id, token); return token; }}, unregisterFinalizer: (token) => {{ if (dbFinalizers !== null && token !== null && token !== undefined) registryUnregister(dbFinalizers, token); }} }}));\nconst dbMigrate = (\n{}\n)(makeBag({{ __proto__: null, ops, isProxy: ops.op_vael_db_is_proxy, DbError: db.DbError, objectFreeze: freeze, objectHasOwn: bootObjectHasOwn, bootObjectHasOwn, bootArrayIsArray: arrayIsArray, callNativeOp: dbInternalBridge.callNativeOp, pinPromise: dbInternalBridge.pinPromise, getHandle: (handle) => weakMapGet(dbHandles, handle) }}));\nreturn makeBag({{ __proto__: null, \"vael:db\": db, \"vael:db/migrate\": dbMigrate }});",
             vaeljs_builtins::db::INSTALLER_SOURCE,
             vaeljs_builtins::db::MIGRATE_INSTALLER_SOURCE
         ))),

@@ -24,7 +24,7 @@
 //! SQL text may still be sensitive when a caller chooses to log it; this crate
 //! does not log.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod ast;
 mod bind;
@@ -44,7 +44,7 @@ mod sqlite_mem;
 
 pub use bind::{
     CompiledSql, Dialect, Param, Params, SqlSegment, compile, compile_raw_fragment_for_dialect,
-    compile_segments,
+    compile_segments, compile_with_unused_params,
 };
 pub use config::{DbConfig, Driver, NetworkConfig, SqliteConfig, TlsMode};
 pub use db::{Connection, Db, Transaction};

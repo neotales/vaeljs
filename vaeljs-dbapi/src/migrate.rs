@@ -150,6 +150,8 @@ pub struct MigrateError {
     code: MigrateErrorCode,
     message: &'static str,
     database_kind: Option<neotales_dbapi::ErrorKind>,
+    reason: Option<neotales_dbapi::InvalidArgumentReason>,
+    constraint_kind: Option<neotales_dbapi::ConstraintKind>,
 }
 
 impl MigrateError {
@@ -159,6 +161,8 @@ impl MigrateError {
             code,
             message,
             database_kind: None,
+            reason: None,
+            constraint_kind: None,
         }
     }
 
@@ -227,6 +231,20 @@ impl MigrateError {
     pub const fn database_kind(self) -> Option<neotales_dbapi::ErrorKind> {
         self.database_kind
     }
+
+    /// Returns the provider's static invalid-argument reason, if the failure
+    /// carried one (DB-11: forwarded to JS `DbError.reason`).
+    #[must_use]
+    pub const fn reason(self) -> Option<neotales_dbapi::InvalidArgumentReason> {
+        self.reason
+    }
+
+    /// Returns the provider's constraint classification, if any (DB-11:
+    /// forwarded to JS `DbError.constraintKind`).
+    #[must_use]
+    pub const fn constraint_kind(self) -> Option<neotales_dbapi::ConstraintKind> {
+        self.constraint_kind
+    }
 }
 
 impl fmt::Display for MigrateError {
@@ -256,6 +274,8 @@ impl From<DbApiError> for MigrateError {
             code,
             message: err.detail(),
             database_kind: err.database_kind(),
+            reason: err.reason(),
+            constraint_kind: err.constraint_kind(),
         }
     }
 }
@@ -717,16 +737,78 @@ fn is_valid_migration_name(name: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-#[cfg(unix)]
-const fn o_nofollow_flag() -> i32 {
-    #[cfg(any(
+// Target-exact `open(2)` flag values, verified against libc 0.2.191
+// (`unix/linux_like/linux/{gnu,musl}/b64/{aarch64,riscv64,s390x,loongarch64}/mod.rs`+`s390x.rs`,
+// `unix/linux_like/linux/{gnu,musl}/b64/powerpc64`, `gnu/b32/{arm,riscv32}`,
+// `musl/b32/{arm,riscv32}` (ohos dispatches to the musl modules),
+// `unix/bsd/apple/mod.rs`, `unix/bsd/mod.rs` and
+// `unix/bsd/freebsdlike/freebsd/mod.rs`). Linux kernel constants are NOT
+// interchangeable across architectures: aarch64/arm/powerpc64 use the
+// asm-generic values below while x86/x86_64/riscv32/riscv64/s390x/
+// loongarch64 differ for `O_DIRECTORY` / `O_NOFOLLOW` (powerpc64 verified
+// `0x4000`/`0x8000`; s390x and loongarch64 verified `0x10000`/`0x20000`;
+// `O_CLOEXEC` is `0x80000` and `O_NONBLOCK` is `0x800` on every Linux arch
+// listed here, gnu and musl alike). Any Unix target without verified
+// constants fails closed at compile time instead of silently dropping a
+// security flag.
+#[cfg(all(
+    unix,
+    not(any(
+        // Linux is admitted only for the verified `target_env` values
+        // `gnu`, `musl`, and `ohos` (libc 0.2.191 dispatches `ohos` to the
+        // musl modules). `uclibc` is deliberately NOT admitted: its
+        // `dirent`/`ino_t`/`off_t` ABI in libc 0.2.191
+        // (`unix/linux_like/linux/uclibc/mod.rs`) was not verified
+        // 1-to-1 against the layouts below, so uclibc targets fail
+        // closed here instead of silently using a wrong layout.
+        all(
+            target_os = "linux",
+            any(
+                target_env = "gnu",
+                target_env = "musl",
+                target_env = "ohos"
+            ),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ),
+        all(
+            target_os = "android",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ),
         target_os = "macos",
         target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
+        target_os = "freebsd"
+    ))
+))]
+compile_error!(
+    "vaeljs-dbapi migrate: unsupported Unix target for pinned directory enumeration (verified open-flag constants unavailable); failing closed"
+);
+
+/// `O_NOFOLLOW`: BSD (apple/freebsd) `0x100`; Linux
+/// aarch64/arm/powerpc64 `0x8000`; Linux
+/// x86/x86_64/riscv32/riscv64/s390x/loongarch64 `0x20000`.
+#[cfg(unix)]
+const fn o_nofollow_flag() -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     {
         0x0100
     }
@@ -735,9 +817,7 @@ const fn o_nofollow_flag() -> i32 {
         any(
             target_arch = "aarch64",
             target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
+            target_arch = "powerpc64"
         )
     ))]
     {
@@ -748,38 +828,713 @@ const fn o_nofollow_flag() -> i32 {
         any(
             target_arch = "x86",
             target_arch = "x86_64",
+            target_arch = "riscv32",
             target_arch = "riscv64",
-            target_arch = "s390x"
+            target_arch = "s390x",
+            target_arch = "loongarch64"
         )
     ))]
     {
         0x20000
     }
+}
+
+/// `O_DIRECTORY`: Linux aarch64/arm/powerpc64 `0x4000`; Linux
+/// x86/x86_64/riscv32/riscv64/s390x/loongarch64 `0x10000`; macOS/iOS
+/// `0x100000`; FreeBSD `0x20000`.
+#[cfg(unix)]
+const fn o_directory_flag() -> i32 {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0x1_0000
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        0x0010_0000
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        0x0002_0000
+    }
+}
+
+/// `O_CLOEXEC`: Linux (all supported arches) `0x80000`; macOS/iOS
+/// `0x1000000`; FreeBSD `0x100000`.
+#[cfg(unix)]
+const fn o_cloexec_flag() -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0x8_0000
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        0x0100_0000
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        0x0010_0000
+    }
+}
+
+/// `O_NONBLOCK`: Linux (all supported arches) `0x800`; BSD `0x4`.
+#[cfg(unix)]
+const fn o_nonblock_flag() -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0x0800
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        0x0004
+    }
+}
+
+/// `F_DUPFD_CLOEXEC` for duplicating the pinned directory fd:
+/// Linux `1030`; macOS/iOS `67`; FreeBSD `17` (libc 0.2.191).
+#[cfg(unix)]
+const fn f_dupfd_cloexec_flag() -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        1030
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        67
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        17
+    }
+}
+
+// `openat(2)` is variadic in C (`mode_t` is read only for O_CREAT/O_TMPFILE,
+// neither of which we pass). Declaring the variadic form keeps the ABI exact
+// on x86_64 and aarch64 (System V / AAPCS64 variadic argument passing).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn openat(
+        dirfd: std::ffi::c_int,
+        pathname: *const std::ffi::c_char,
+        flags: std::ffi::c_int,
+        ...
+    ) -> std::ffi::c_int;
+    fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    // Symbol names verified against libc 0.2.191 `src/unix/mod.rs`: on
+    // macOS x86_64 (and i386) the 64-bit-inode variants carry the
+    // `$INODE64` suffix; macOS aarch64 uses plain `readdir`/`fdopendir`
+    // (already 64-bit inode layout); FreeBSD 12+ uses plain names (the
+    // `@FBSD_1.0` versioned symbols are only for FreeBSD 10/11).
+    #[cfg_attr(
+        all(target_os = "macos", target_arch = "x86_64"),
+        link_name = "fdopendir$INODE64"
+    )]
+    #[cfg_attr(
+        all(target_os = "macos", target_arch = "x86"),
+        link_name = "fdopendir$INODE64$UNIX2003"
+    )]
+    fn fdopendir(fd: std::ffi::c_int) -> *mut std::ffi::c_void;
+    #[cfg_attr(
+        all(target_os = "macos", any(target_arch = "x86", target_arch = "x86_64")),
+        link_name = "readdir$INODE64"
+    )]
+    fn readdir(dirp: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn closedir(dirp: *mut std::ffi::c_void) -> std::ffi::c_int;
+}
+
+// Thread-local `errno` accessors, declared directly (no `libc` dependency
+// is added): glibc/musl (including ohos, which dispatches to the musl
+// modules in libc) expose `__errno_location`; Bionic/Android exposes
+// `__errno` (there is no `__errno_location` symbol on Android); macOS/iOS/
+// FreeBSD expose `__error`. Used to tell a genuine `readdir` error apart
+// from end-of-directory (see `read_pinned_dir_entry_names`).
+#[cfg(all(unix, target_os = "android"))]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn __errno() -> *mut std::ffi::c_int;
+}
+#[cfg(all(unix, target_os = "linux"))]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn __errno_location() -> *mut std::ffi::c_int;
+}
+#[cfg(all(
+    unix,
+    any(target_os = "macos", target_os = "ios", target_os = "freebsd")
+))]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn __error() -> *mut std::ffi::c_int;
+}
+
+/// Pointer to the calling thread's `errno`, or null on Unix targets
+/// without a declared accessor above (null is treated as "unknown",
+/// preserving EOF semantics there).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn errno_ptr() -> *mut std::ffi::c_int {
+    #[cfg(target_os = "android")]
+    {
+        // SAFETY: `__errno` always returns a valid pointer to thread-local
+        // storage on Bionic/Android.
+        unsafe { __errno() }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `__errno_location` always returns a valid pointer to
+        // thread-local storage on glibc/musl (including ohos).
+        unsafe { __errno_location() }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        // SAFETY: `__error` always returns a valid pointer to
+        // thread-local storage on macOS/iOS/FreeBSD.
+        unsafe { __error() }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        std::ptr::null_mut()
+    }
+}
+
+/// Maps a null `readdir` result to an error: `readdir` returns null both
+/// at end-of-directory (errno unchanged, i.e. 0 after the pre-call reset)
+/// and on error (errno set). A non-zero errno is a real I/O failure, not
+/// EOF, and must never be silently treated as the end of the listing.
+#[cfg(unix)]
+fn readdir_null_error(errno_value: std::ffi::c_int) -> Option<MigrateError> {
+    if errno_value != 0 {
+        Some(MigrateError::io("could not read migration directory entry"))
+    } else {
+        None
+    }
+}
+
+/// `struct dirent` layouts returned by `readdir`, verified against
+/// libc 0.2.191: the shared Linux `dirent` uses the target's
+/// `ino_t`/`off_t` (`linux_l4re_shared.rs`), so the 64-bit layout
+/// `ino64+off64+reclen:u16+type:u8` (`d_reclen` at 16, name at 19) applies
+/// on every 64-bit Linux target, on all musl targets (musl `ino_t`/`off_t`
+/// are `u64`/`i64` at any pointer width), on ohos at any pointer width
+/// (libc dispatches `target_env = "ohos"` to the musl modules, so
+/// `armv7-unknown-linux-ohos` is also 64-bit), on Android at any pointer
+/// width (its `dirent` is explicitly `u64`/`i64`), on 32-bit
+/// `riscv32` gnu (its `ino_t` is `__ino64_t` and `off_t` is `i64`), and
+/// on the two gnu targets libc routes through its 64-bit modules
+/// despite a 32-bit pointer width: GNU x32 (`x86_64`,
+/// `target_pointer_width = "32"`, `gnu/b64/x86_64/x32.rs` is only the
+/// syscall table — `ino_t`/`off_t` come from `gnu/b64/mod.rs` as
+/// `u64`/`i64`) and GNU AArch64 ILP32 (`aarch64`,
+/// `target_pointer_width = "32"`, `gnu/b64/aarch64/ilp32.rs` likewise
+/// leaves `ino_t`/`off_t` at the `gnu/b64` `u64`/`i64`).
+/// Only remaining true 32-bit gnu (`target_pointer_width = "32"`,
+/// `target_env = "gnu"`, arch not `riscv32`/`x86_64`/`aarch64`) uses
+/// 32-bit `ino`/`off`
+/// (name at 11); macOS/iOS (`readdir$INODE64` on x86_64, plain `readdir`
+/// on aarch64 -- both the 64-bit layout) is
+/// `ino:u64+seekoff:u64+reclen:u16+namlen:u16+type:u8` (name at 21);
+/// FreeBSD >= 12 is
+/// `fileno:u64+off:u64+reclen:u16+type:u8+pad+namlen:u16+pad` (name at
+/// 24). Offsets are derived with `offset_of!` over these `#[repr(C)]`
+/// definitions so they cannot drift from the field order.
+#[cfg(unix)]
+#[allow(dead_code)]
+#[repr(C)]
+struct LinuxDirent64 {
+    d_ino: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_name: [std::ffi::c_char; 256],
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+#[repr(C)]
+struct LinuxDirent32 {
+    d_ino: u32,
+    d_off: i32,
+    d_reclen: u16,
+    d_type: u8,
+    d_name: [std::ffi::c_char; 256],
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+#[repr(C)]
+struct MacOsDirent {
+    d_ino: u64,
+    d_seekoff: u64,
+    d_reclen: u16,
+    d_namlen: u16,
+    d_type: u8,
+    d_name: [std::ffi::c_char; 1024],
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+#[repr(C)]
+struct FreeBsdDirent {
+    d_fileno: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_pad0: u8,
+    d_namlen: u16,
+    d_pad1: u16,
+    d_name: [std::ffi::c_char; 256],
+}
+
+/// Field offsets needed to bound `d_name` strictly inside one `readdir`
+/// record. `namlen_offset` is `Some` only on BSD/macOS layouts, where
+/// `d_namlen` is the exact name length excluding the NUL terminator.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirentLayout {
+    name_offset: usize,
+    reclen_offset: usize,
+    namlen_offset: Option<usize>,
+}
+
+/// The `readdir` record layout for this target; see the `#[repr(C)]`
+/// definitions above (verified against libc 0.2.191).
+#[cfg(unix)]
+fn dirent_layout() -> DirentLayout {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        DirentLayout {
+            name_offset: std::mem::offset_of!(MacOsDirent, d_name),
+            reclen_offset: std::mem::offset_of!(MacOsDirent, d_reclen),
+            namlen_offset: Some(std::mem::offset_of!(MacOsDirent, d_namlen)),
+        }
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        DirentLayout {
+            name_offset: std::mem::offset_of!(FreeBsdDirent, d_name),
+            reclen_offset: std::mem::offset_of!(FreeBsdDirent, d_reclen),
+            namlen_offset: Some(std::mem::offset_of!(FreeBsdDirent, d_namlen)),
+        }
+    }
+    // 64-bit layout on every Linux/Android target except remaining true
+    // 32-bit gnu (below): all 64-bit targets, all musl (any pointer
+    // width), all ohos (`target_os = "linux"`, `target_env = "ohos"`,
+    // any pointer width), all Android (any pointer width), 32-bit
+    // riscv32 gnu, GNU x32 (`x86_64` + 32-bit pointers + gnu), and GNU
+    // AArch64 ILP32 (`aarch64` + 32-bit pointers + gnu) — the last two
+    // use libc's `gnu/b64` `ino_t`/`off_t` (`u64`/`i64`) despite their
+    // 32-bit pointer width, so they must NOT fall into the 32-bit
+    // layout below.
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(all(
+            target_os = "linux",
+            target_pointer_width = "32",
+            target_env = "gnu",
+            not(target_arch = "riscv32"),
+            not(target_arch = "x86_64"),
+            not(target_arch = "aarch64")
+        ))
+    ))]
+    {
+        DirentLayout {
+            name_offset: std::mem::offset_of!(LinuxDirent64, d_name),
+            reclen_offset: std::mem::offset_of!(LinuxDirent64, d_reclen),
+            namlen_offset: None,
+        }
+    }
+    // Only remaining true 32-bit gnu uses 32-bit `ino_t`/`off_t` (see
+    // module docs above; riscv32 gnu, GNU x32, and GNU AArch64 ILP32
+    // are 64-bit in libc and are excluded here).
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "32",
+        target_env = "gnu",
+        not(target_arch = "riscv32"),
+        not(target_arch = "x86_64"),
+        not(target_arch = "aarch64")
+    ))]
+    {
+        DirentLayout {
+            name_offset: std::mem::offset_of!(LinuxDirent32, d_name),
+            reclen_offset: std::mem::offset_of!(LinuxDirent32, d_reclen),
+            namlen_offset: None,
+        }
+    }
     #[cfg(not(any(
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "m68k",
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv64",
-                target_arch = "s390x"
-            )
-        )
+        target_os = "linux",
+        target_os = "android"
     )))]
     {
-        0
+        // Unsupported Unix target: fall back to the 64-bit Linux layout
+        // rather than failing to compile; record bounds are still
+        // validated against `d_reclen` before any name byte is read.
+        DirentLayout {
+            name_offset: std::mem::offset_of!(LinuxDirent64, d_name),
+            reclen_offset: std::mem::offset_of!(LinuxDirent64, d_reclen),
+            namlen_offset: None,
+        }
     }
+}
+
+/// Extracts the entry name from one live `readdir` record at
+/// `entry_ptr`, bounded strictly by the record's own `d_reclen` (never
+/// by scanning a fixed platform buffer past `d_name`):
+///
+/// - Only the initialized header fields (`d_reclen`, and `d_namlen` on
+///   BSD/macOS) are read, via unaligned loads at their verified
+///   `offset_of!` offsets. No Rust slice is ever constructed over the C
+///   record: `struct dirent` padding and the bytes past the NUL
+///   terminator are uninitialized, so forming `&[u8]` over the whole
+///   record would be UB. Name bytes are instead read one byte at a time with raw
+///   pointer `read()`s starting at `d_name`.
+/// - BSD/macOS (`d_namlen` present): require
+///   `d_reclen >= d_name_offset` and `d_namlen <= d_reclen -
+///   d_name_offset`, read exactly `d_namlen` bytes, and reject embedded
+///   NULs (`d_namlen` is the exact length excluding the terminator).
+/// - Linux: require `d_reclen >= d_name_offset`, then read at most
+///   `d_reclen - d_name_offset` bytes stopping immediately at the first
+///   NUL (a missing NUL within that span is a corrupt record).
+///
+/// Any inconsistency is a corrupt record and yields
+/// [`MigrateError::io`].
+///
+/// # Safety
+/// `entry_ptr` must point at a live `readdir` record whose header
+/// fields are initialized and whose storage is valid for at least
+/// `d_reclen` bytes (as reported by the record itself after the header
+/// load), until the next `readdir`/`closedir` call on its stream.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn parse_dirent_name_at(
+    entry_ptr: *const u8,
+    layout: DirentLayout,
+) -> Result<Vec<u8>, MigrateError> {
+    let corrupt = || MigrateError::io("could not read migration directory entry");
+    // SAFETY: per the safety contract above, the `d_reclen` field at its
+    // verified offset lies within the live (initialized) header.
+    let reclen = unsafe {
+        entry_ptr
+            .add(layout.reclen_offset)
+            .cast::<u16>()
+            .read_unaligned()
+    } as usize;
+    if reclen < layout.name_offset {
+        return Err(corrupt());
+    }
+    if let Some(namlen_offset) = layout.namlen_offset {
+        // SAFETY: `d_namlen` is an initialized header field at its
+        // verified offset, within the first `name_offset` bytes.
+        let namlen =
+            unsafe { entry_ptr.add(namlen_offset).cast::<u16>().read_unaligned() } as usize;
+        if namlen > reclen - layout.name_offset {
+            return Err(corrupt());
+        }
+        let mut name = Vec::with_capacity(namlen);
+        for i in 0..namlen {
+            // SAFETY: `name_offset + i < reclen` by the check above, so
+            // this byte lies within the live record; `read` copies the
+            // single initialized `u8` out without forming a slice over
+            // any padding.
+            let byte = unsafe { entry_ptr.add(layout.name_offset + i).read() };
+            if byte == 0 {
+                return Err(corrupt());
+            }
+            name.push(byte);
+        }
+        Ok(name)
+    } else {
+        let mut name = Vec::new();
+        for i in 0..(reclen - layout.name_offset) {
+            // SAFETY: `name_offset + i < reclen`, within the live record.
+            let byte = unsafe { entry_ptr.add(layout.name_offset + i).read() };
+            if byte == 0 {
+                return Ok(name);
+            }
+            name.push(byte);
+        }
+        // No NUL terminator within `reclen - name_offset`: corrupt.
+        Err(corrupt())
+    }
+}
+
+/// Test-only slice wrapper over [`parse_dirent_name_at`]: validates
+/// that the claimed `d_reclen` fits inside the (fully initialized)
+/// test record before delegating, so the raw-pointer reads stay in
+/// bounds. Production code calls `parse_dirent_name_at` directly on
+/// the live `readdir` record and never forms a slice over it.
+#[cfg(all(unix, test))]
+fn parse_dirent_name(record: &[u8], layout: DirentLayout) -> Result<Vec<u8>, MigrateError> {
+    let corrupt = || MigrateError::io("could not read migration directory entry");
+    let reclen_bytes = record
+        .get(layout.reclen_offset..layout.reclen_offset + 2)
+        .ok_or_else(corrupt)?;
+    let reclen = u16::from_ne_bytes([reclen_bytes[0], reclen_bytes[1]]) as usize;
+    if reclen > record.len() {
+        return Err(corrupt());
+    }
+    parse_dirent_name_at(record.as_ptr(), layout)
+}
+
+/// Opens (and pins) a migration directory itself. On Unix the returned
+/// handle's fd is the directory identity: later `openat` calls against it
+/// cannot be redirected by replacing any component of the directory path.
+#[cfg(unix)]
+fn open_pinned_dir(dir: &Path) -> Result<File, MigrateError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut flags = o_nofollow_flag();
+    flags |= o_directory_flag();
+    flags |= o_cloexec_flag();
+    if flags != 0 {
+        opts.custom_flags(flags);
+    }
+    let file = opts
+        .open(dir)
+        .map_err(|_| MigrateError::io("could not open migrations directory"))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| MigrateError::io("could not inspect migrations directory"))?;
+    if !meta.is_dir() {
+        return Err(MigrateError::invalid("migrations path is not a directory"));
+    }
+    Ok(file)
+}
+
+/// Opens one migration file through a pinned directory fd with
+/// `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, eliminating parent-directory
+/// replacement races between the directory check and the file open.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn open_regular_nofollow_at(
+    dir_file: &File,
+    entry_name: &std::ffi::OsStr,
+) -> Result<(File, fs::Metadata), MigrateError> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    let name_bytes: Vec<u8> = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            entry_name.as_bytes().to_vec()
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
+    };
+    if name_bytes.is_empty() || name_bytes.contains(&0) || name_bytes.contains(&b'/') {
+        return Err(MigrateError::invalid(
+            "migration entry must be a regular non-symlink file",
+        ));
+    }
+    let mut c_name = name_bytes;
+    c_name.push(0);
+    let mut flags = o_nofollow_flag();
+    flags |= o_cloexec_flag();
+    flags |= o_nonblock_flag();
+    // O_RDONLY is 0 on all supported Unix targets. The trailing mode
+    // argument is required by the variadic C ABI even though it is ignored
+    // without O_CREAT/O_TMPFILE.
+    let fd = unsafe {
+        openat(
+            dir_file.as_raw_fd(),
+            c_name.as_ptr().cast::<std::ffi::c_char>(),
+            flags,
+            0 as std::ffi::c_int,
+        )
+    };
+    if fd < 0 {
+        // ELOOP (40 on Linux/BSD, 62 on macOS/BSD variants) means the entry
+        // is a symlink rejected by O_NOFOLLOW: an invalid migration, not an
+        // I/O failure.
+        if matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(40 | 62)
+        ) {
+            return Err(MigrateError::invalid(
+                "migration entry must be a regular non-symlink file",
+            ));
+        }
+        return Err(MigrateError::io("could not open migration file"));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file
+        .metadata()
+        .map_err(|_| MigrateError::io("could not inspect migration file"))?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(MigrateError::invalid(
+            "migration entry must be a regular non-symlink file",
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// RAII owner for a `DIR*` from `fdopendir`; always `closedir`s so the
+/// duplicated directory fd cannot leak.
+#[cfg(unix)]
+struct DirGuard(*mut std::ffi::c_void);
+
+#[cfg(unix)]
+impl Drop for DirGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a live `DIR*` returned by `fdopendir` and
+            // owned solely by this guard; `closedir` releases it (and the
+            // fd it owns) exactly once.
+            unsafe {
+                closedir(self.0);
+            }
+        }
+    }
+}
+
+/// Enumerates entry names directly from the pinned directory fd: the fd is
+/// duplicated with `F_DUPFD_CLOEXEC`, identity-checked against the pinned
+/// directory via `fstat` metadata (dev+ino), then handed to `fdopendir` /
+/// `readdir`. The directory pathname is never re-opened for enumeration,
+/// so replacing any path component after pinning cannot redirect the
+/// listing.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn read_pinned_dir_entry_names(pinned_dir: &File) -> Result<Vec<std::ffi::OsString>, MigrateError> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
+    use std::os::unix::ffi::OsStringExt as _;
+
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` on a live directory fd returns a new
+    // cloexec fd referring to the same open file description (or -1).
+    let dup_fd = unsafe {
+        fcntl(
+            pinned_dir.as_raw_fd(),
+            f_dupfd_cloexec_flag(),
+            0 as std::ffi::c_int,
+        )
+    };
+    if dup_fd < 0 {
+        return Err(MigrateError::io("could not read migrations directory"));
+    }
+    let dup_file = unsafe { File::from_raw_fd(dup_fd) };
+    let pinned_meta = pinned_dir
+        .metadata()
+        .map_err(|_| MigrateError::io("could not inspect migrations directory"))?;
+    let dup_meta = dup_file
+        .metadata()
+        .map_err(|_| MigrateError::io("could not inspect migrations directory"))?;
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pinned_meta.dev(), pinned_meta.ino()) != (dup_meta.dev(), dup_meta.ino())
+            || !dup_meta.is_dir()
+        {
+            return Err(MigrateError::io("could not read migrations directory"));
+        }
+    }
+    // `fdopendir` takes ownership of the duplicated fd.
+    let owned_fd = dup_file.into_raw_fd();
+    // SAFETY: `owned_fd` is a live directory fd owned by this call;
+    // `fdopendir` either takes ownership (closed by `closedir` in
+    // `DirGuard`) or, on null return, leaves the fd open, so close it here
+    // in that case only.
+    let dirp = unsafe { fdopendir(owned_fd) };
+    if dirp.is_null() {
+        let borrowed = unsafe { File::from_raw_fd(owned_fd) };
+        drop(borrowed);
+        return Err(MigrateError::io("could not read migrations directory"));
+    }
+    let guard = DirGuard(dirp);
+    let layout = dirent_layout();
+    let err_ptr = errno_ptr();
+    let mut names = Vec::new();
+    loop {
+        // Reset errno immediately before every call so a null return can
+        // be classified: non-zero errno after the call is a genuine
+        // `readdir` error, not end-of-directory.
+        #[allow(unsafe_code)]
+        if !err_ptr.is_null() {
+            // SAFETY: `err_ptr` points at this thread's errno storage
+            // (see `errno_ptr`); writing 0 before the call is the
+            // documented `readdir` error-detection idiom.
+            unsafe {
+                *err_ptr = 0;
+            }
+        }
+        // SAFETY: `guard.0` is a live `DIR*`; each `readdir` result points
+        // into storage owned by the stream and stays valid until the next
+        // `readdir`/`closedir` call, so the name bytes are copied out
+        // immediately below before iterating.
+        let entry = unsafe { readdir(guard.0) };
+        if entry.is_null() {
+            #[allow(unsafe_code)]
+            let errno_value = if err_ptr.is_null() {
+                0
+            } else {
+                // SAFETY: same thread-local errno storage as the reset
+                // above; read before `closedir` (in `DirGuard::drop`)
+                // can overwrite it.
+                unsafe { *err_ptr }
+            };
+            if let Some(error) = readdir_null_error(errno_value) {
+                return Err(error);
+            }
+            break;
+        }
+        // Bound the record strictly by its own `d_reclen`, read inside
+        // `parse_dirent_name_at` with unaligned loads of the initialized
+        // header fields only. No `&[u8]` is formed over the C record:
+        // its padding bytes and the bytes past the NUL terminator are
+        // uninitialized, so a slice over `[entry, entry + reclen)` would
+        // be UB. Name bytes are copied out one at a time below, before
+        // the next `readdir` call.
+        // SAFETY: `entry` is a live record of at least the header size
+        // whose storage stays valid until the next `readdir`/`closedir`
+        // call on this stream; the name is fully copied out here.
+        #[allow(unsafe_code)]
+        let name_bytes = parse_dirent_name_at(entry.cast::<u8>(), layout)?;
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        // Enforce the file-count cap during enumeration, before any
+        // unbounded allocation: the `(MAX + 1)`-th real entry fails here
+        // instead of after collecting the whole (attacker-sized) listing.
+        if names.len() >= MAX_MIGRATION_FILES {
+            return Err(MigrateError::invalid(
+                "migrations directory exceeds 1,024 file limit",
+            ));
+        }
+        names.push(std::ffi::OsString::from_vec(name_bytes));
+    }
+    drop(guard);
+    Ok(names)
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -794,6 +1549,7 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+#[cfg(not(unix))]
 fn open_regular_nofollow(path: &Path) -> Result<(File, fs::Metadata), MigrateError> {
     let pre_meta = fs::symlink_metadata(path)
         .map_err(|_| MigrateError::io("could not stat migration file"))?;
@@ -841,9 +1597,23 @@ fn open_regular_nofollow(path: &Path) -> Result<(File, fs::Metadata), MigrateErr
     Ok((file, post_meta))
 }
 
+#[cfg(not(unix))]
 fn read_bounded_sql_file(canonical_dir: &Path, path: &Path) -> Result<String, MigrateError> {
     let _ = canonical_dir;
     let (file, meta) = open_regular_nofollow(path)?;
+    read_bounded_sql_opened(file, meta)
+}
+
+#[cfg(unix)]
+fn read_bounded_sql_file_at(
+    dir_file: &File,
+    entry_name: &std::ffi::OsStr,
+) -> Result<String, MigrateError> {
+    let (file, meta) = open_regular_nofollow_at(dir_file, entry_name)?;
+    read_bounded_sql_opened(file, meta)
+}
+
+fn read_bounded_sql_opened(file: File, meta: fs::Metadata) -> Result<String, MigrateError> {
     if meta.len() > MAX_MIGRATION_FILE_BYTES as u64 {
         return Err(MigrateError::invalid("migration file exceeds 4 MiB limit"));
     }
@@ -1042,8 +1812,34 @@ pub fn load_migrations_dir(
     let canonical_dir = fs::canonicalize(dir)
         .map_err(|_| MigrateError::io("could not resolve migrations directory"))?;
 
-    let read_dir = fs::read_dir(&canonical_dir)
-        .map_err(|_| MigrateError::io("could not read migrations directory"))?;
+    #[cfg(unix)]
+    let pinned_dir = open_pinned_dir(&canonical_dir)?;
+    #[cfg(not(unix))]
+    let _pinned_unneeded: Option<()> = None;
+
+    // Enumerate from the pinned directory handle on Unix (never
+    // re-opening the directory pathname); plain `read_dir` elsewhere.
+    #[cfg(unix)]
+    let entry_names = read_pinned_dir_entry_names(&pinned_dir)?;
+    #[cfg(not(unix))]
+    let entry_names: Vec<std::ffi::OsString> = {
+        let read_dir = fs::read_dir(&canonical_dir)
+            .map_err(|_| MigrateError::io("could not read migrations directory"))?;
+        let mut names = Vec::new();
+        for entry_res in read_dir {
+            let entry =
+                entry_res.map_err(|_| MigrateError::io("could not read directory entry"))?;
+            // Enforce the file-count cap while streaming the listing,
+            // before pushing into the Vec (mirrors the Unix path).
+            if names.len() >= MAX_MIGRATION_FILES {
+                return Err(MigrateError::invalid(
+                    "migrations directory exceeds 1,024 file limit",
+                ));
+            }
+            names.push(entry.file_name());
+        }
+        names
+    };
 
     struct PendingPair {
         name: String,
@@ -1056,15 +1852,13 @@ pub fn load_migrations_dir(
     let mut entry_count = 0usize;
     let mut total_bytes = 0usize;
 
-    for entry_res in read_dir {
+    for file_name_os in entry_names {
         entry_count += 1;
         if entry_count > MAX_MIGRATION_FILES {
             return Err(MigrateError::invalid(
                 "migrations directory exceeds 1,024 file limit",
             ));
         }
-        let entry = entry_res.map_err(|_| MigrateError::io("could not read directory entry"))?;
-        let file_name_os = entry.file_name();
         let Some(file_name) = file_name_os.to_str() else {
             return Err(MigrateError::invalid(
                 "migration filename is not valid UTF-8",
@@ -1073,8 +1867,13 @@ pub fn load_migrations_dir(
         let Some((version, name, kind)) = parse_migration_filename(file_name)? else {
             continue;
         };
-        let path = entry.path();
-        let content = read_bounded_sql_file(&canonical_dir, &path)?;
+        #[cfg(unix)]
+        let content = read_bounded_sql_file_at(&pinned_dir, &file_name_os)?;
+        #[cfg(not(unix))]
+        let content = {
+            let path = canonical_dir.join(&file_name_os);
+            read_bounded_sql_file(&canonical_dir, &path)?
+        };
         total_bytes = total_bytes
             .checked_add(content.len())
             .filter(|&n| n <= MAX_TOTAL_MIGRATION_BYTES)
@@ -1838,6 +2637,8 @@ fn map_postgres_err(err: neotales_migration_postgres::Error) -> MigrateError {
                 code: MigrateErrorCode::Database,
                 message: "PostgreSQL migration database operation failed",
                 database_kind: Some(db.kind()),
+                reason: db.reason(),
+                constraint_kind: db.constraint_kind(),
             }
         }
         PgErr::LockTimeout => MigrateError::new(
@@ -1892,6 +2693,8 @@ fn map_mysql_err(err: neotales_migration_mysql::Error) -> MigrateError {
             code: MigrateErrorCode::Dirty,
             message: "MySQL migration script failed and left ledger dirty; inspect schema and run reconcile",
             database_kind: Some(db.kind()),
+            reason: db.reason(),
+            constraint_kind: db.constraint_kind(),
         },
         MyErr::LockTimeout => MigrateError::new(
             MigrateErrorCode::LockTimeout,
@@ -1905,6 +2708,8 @@ fn map_mysql_err(err: neotales_migration_mysql::Error) -> MigrateError {
                 code: MigrateErrorCode::Database,
                 message: "MySQL migration database operation failed",
                 database_kind: Some(db.kind()),
+                reason: db.reason(),
+                constraint_kind: db.constraint_kind(),
             }
         }
         _ => MigrateError::new(
@@ -1955,6 +2760,8 @@ fn map_mariadb_err(err: neotales_migration_mariadb::Error) -> MigrateError {
             code: MigrateErrorCode::Dirty,
             message: "MariaDB migration script failed and left ledger dirty; inspect schema and run reconcile",
             database_kind: Some(db.kind()),
+            reason: db.reason(),
+            constraint_kind: db.constraint_kind(),
         },
         MdErr::LockTimeout => MigrateError::new(
             MigrateErrorCode::LockTimeout,
@@ -1968,6 +2775,8 @@ fn map_mariadb_err(err: neotales_migration_mariadb::Error) -> MigrateError {
                 code: MigrateErrorCode::Database,
                 message: "MariaDB migration database operation failed",
                 database_kind: Some(db.kind()),
+                reason: db.reason(),
+                constraint_kind: db.constraint_kind(),
             }
         }
         _ => MigrateError::new(
@@ -2015,6 +2824,8 @@ fn map_mssql_err(err: neotales_migration_mssql::Error) -> MigrateError {
             code: MigrateErrorCode::Database,
             message: "SQL Server migration database operation failed",
             database_kind: Some(db.kind()),
+            reason: db.reason(),
+            constraint_kind: db.constraint_kind(),
         },
         MsErr::LockTimeout => MigrateError::new(
             MigrateErrorCode::LockTimeout,
@@ -2773,6 +3584,8 @@ async fn inspect_mysql_family_locked(
             code: MigrateErrorCode::Database,
             message: "failed to acquire MySQL/MariaDB migration lock",
             database_kind: Some(e.kind()),
+            reason: e.reason(),
+            constraint_kind: e.constraint_kind(),
         })?;
     let acquired = lock_rows
         .first()
@@ -2807,6 +3620,8 @@ async fn inspect_mysql_family_locked(
                 code: MigrateErrorCode::Database,
                 message: "failed to verify MySQL/MariaDB active database",
                 database_kind: Some(e.kind()),
+                reason: e.reason(),
+                constraint_kind: e.constraint_kind(),
             })?;
         let active_db = db_rows
             .first()
@@ -2842,6 +3657,8 @@ async fn inspect_mysql_family_locked(
                 code: MigrateErrorCode::Database,
                 message: "failed to inspect MySQL/MariaDB ledger tables",
                 database_kind: Some(e.kind()),
+                reason: e.reason(),
+                constraint_kind: e.constraint_kind(),
             })?;
         let mut has_history = false;
         let mut has_meta = false;
@@ -2883,6 +3700,8 @@ async fn inspect_mysql_family_locked(
                 code: MigrateErrorCode::Database,
                 message: "failed to read migration meta row",
                 database_kind: Some(e.kind()),
+                reason: e.reason(),
+                constraint_kind: e.constraint_kind(),
             })?;
 
         let Some(meta_row) = meta_rows.first() else {
@@ -2898,6 +3717,8 @@ async fn inspect_mysql_family_locked(
                     code: MigrateErrorCode::Database,
                     message: "failed to inspect migration ledger rows",
                     database_kind: Some(e.kind()),
+                    reason: e.reason(),
+                    constraint_kind: e.constraint_kind(),
                 })?;
             if !stray_rows.is_empty() {
                 return Err(MigrateError::drift("inconsistent migration ledger rows"));
@@ -2976,6 +3797,8 @@ async fn inspect_mysql_family_locked(
                 code: MigrateErrorCode::Database,
                 message: "failed to read migration ledger rows",
                 database_kind: Some(e.kind()),
+                reason: e.reason(),
+                constraint_kind: e.constraint_kind(),
             })?;
 
         let mut applied = Vec::with_capacity(rows.len());
@@ -3042,6 +3865,8 @@ async fn inspect_mysql_family_locked(
             code: MigrateErrorCode::Database,
             message: "failed to release MySQL/MariaDB migration lock",
             database_kind: Some(err.kind()),
+            reason: err.reason(),
+            constraint_kind: err.constraint_kind(),
         });
     }
     if !released_ok {
@@ -3137,6 +3962,8 @@ async fn inspect_target_persisted(
                     code: MigrateErrorCode::Database,
                     message: "failed to acquire MySQL session for ledger inspection",
                     database_kind: Some(e.kind()),
+                    reason: e.reason(),
+                    constraint_kind: e.constraint_kind(),
                 })?;
             inspect_mysql_family_locked(
                 ConcreteMySqlSession::MySql(session),
@@ -3169,6 +3996,8 @@ async fn inspect_target_persisted(
                     code: MigrateErrorCode::Database,
                     message: "failed to acquire MariaDB session for ledger inspection",
                     database_kind: Some(e.kind()),
+                    reason: e.reason(),
+                    constraint_kind: e.constraint_kind(),
                 })?;
             inspect_mysql_family_locked(
                 ConcreteMySqlSession::MariaDb(session),
@@ -4278,6 +5107,8 @@ pub async fn down(
                                     code: MigrateErrorCode::Database,
                                     message: "failed to acquire MySQL session for ledger inspection",
                                     database_kind: Some(e.kind()),
+                reason: e.reason(),
+                constraint_kind: e.constraint_kind(),
                                 })?;
                             let (cur_hist, cur_dirty) = inspect_mysql_family_locked(
                                 ConcreteMySqlSession::MySql(session),
@@ -4362,6 +5193,8 @@ pub async fn down(
                                     message:
                                         "failed to acquire MariaDB session for ledger inspection",
                                     database_kind: Some(e.kind()),
+                reason: e.reason(),
+                constraint_kind: e.constraint_kind(),
                                 })?;
                             let (cur_hist, cur_dirty) = inspect_mysql_family_locked(
                                 ConcreteMySqlSession::MariaDb(session),
@@ -4696,6 +5529,16 @@ pub fn load_single_baseline_file(path: &Path) -> Result<MigrationDef, MigrateErr
             "baseline filename must match NNNN_name.{up.sql,sql}",
         ));
     };
+    #[cfg(unix)]
+    let content = {
+        let pinned_dir = open_pinned_dir(&canonical_dir)?;
+        read_bounded_sql_file_at(
+            &pinned_dir,
+            path.file_name()
+                .ok_or_else(|| MigrateError::invalid("baseline filename is not valid UTF-8"))?,
+        )?
+    };
+    #[cfg(not(unix))]
     let content = read_bounded_sql_file(&canonical_dir, path)?;
     let (up_sql, format) = match kind {
         FileKind::Up => {
@@ -4913,5 +5756,154 @@ mod tests {
             let err = validate_mysql_database_name(bad).expect_err(bad);
             assert_eq!(err.code(), MigrateErrorCode::Config, "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    fn linux_layout() -> DirentLayout {
+        DirentLayout {
+            name_offset: std::mem::offset_of!(LinuxDirent64, d_name),
+            reclen_offset: std::mem::offset_of!(LinuxDirent64, d_reclen),
+            namlen_offset: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn macos_layout() -> DirentLayout {
+        DirentLayout {
+            name_offset: std::mem::offset_of!(MacOsDirent, d_name),
+            reclen_offset: std::mem::offset_of!(MacOsDirent, d_reclen),
+            namlen_offset: Some(std::mem::offset_of!(MacOsDirent, d_namlen)),
+        }
+    }
+
+    #[cfg(unix)]
+    fn put_u16(record: &mut [u8], offset: usize, value: u16) {
+        record[offset..offset + 2].copy_from_slice(&value.to_ne_bytes());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dirent_layout_matches_libc_ino_off_width_for_this_target() {
+        // Regression (R6): the selected layout must be exactly the one
+        // libc 0.2.191's `ino_t`/`off_t` for this target imply. GNU x32
+        // and GNU AArch64 ILP32 (32-bit pointers, gnu/b64 modules) and
+        // riscv32 gnu take the 64-bit layout; only remaining true
+        // 32-bit gnu takes the 32-bit layout. `uclibc` never reaches
+        // this code (compile-time allowlist above excludes it).
+        let layout = dirent_layout();
+        let is_true_32bit_gnu = cfg!(all(
+            target_pointer_width = "32",
+            target_env = "gnu",
+            not(target_arch = "riscv32"),
+            not(target_arch = "x86_64"),
+            not(target_arch = "aarch64")
+        ));
+        if is_true_32bit_gnu {
+            assert_eq!(
+                layout,
+                DirentLayout {
+                    name_offset: std::mem::offset_of!(LinuxDirent32, d_name),
+                    reclen_offset: std::mem::offset_of!(LinuxDirent32, d_reclen),
+                    namlen_offset: None,
+                }
+            );
+            assert_eq!((layout.reclen_offset, layout.name_offset), (8, 11));
+        } else {
+            assert_eq!(
+                layout,
+                DirentLayout {
+                    name_offset: std::mem::offset_of!(LinuxDirent64, d_name),
+                    reclen_offset: std::mem::offset_of!(LinuxDirent64, d_reclen),
+                    namlen_offset: None,
+                }
+            );
+            assert_eq!((layout.reclen_offset, layout.name_offset), (16, 19));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dirent_name_is_bounded_by_reclen_on_linux_layout() {
+        let layout = linux_layout();
+        // reclen = 19 (header) + 5 ("abc\0x"): the name is the prefix up
+        // to the first NUL inside exactly the reclen-bounded slice.
+        let mut record = vec![0u8; 24];
+        put_u16(&mut record, layout.reclen_offset, 24);
+        record[layout.name_offset..layout.name_offset + 3].copy_from_slice(b"abc");
+        record[layout.name_offset + 4] = b'x';
+        assert_eq!(
+            parse_dirent_name(&record, layout).expect("valid record"),
+            b"abc"
+        );
+        // No NUL within the reclen slice: corrupt record, not a scan
+        // into whatever follows in memory.
+        let mut record = vec![b'a'; 24];
+        put_u16(&mut record, layout.reclen_offset, 24);
+        assert!(parse_dirent_name(&record, layout).is_err());
+        // reclen not past the name offset: corrupt.
+        let mut record = vec![0u8; 24];
+        put_u16(&mut record, layout.reclen_offset, layout.name_offset as u16);
+        assert!(parse_dirent_name(&record, layout).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dirent_name_uses_namlen_on_bsd_layout() {
+        let layout = macos_layout();
+        let namlen_offset = layout.namlen_offset.expect("namlen present");
+        // reclen = 21 (header) + 3 ("abc"): exactly namlen bytes are read,
+        // with no NUL terminator required inside the record.
+        let mut record = vec![0u8; 24];
+        put_u16(&mut record, layout.reclen_offset, 24);
+        put_u16(&mut record, namlen_offset, 3);
+        record[layout.name_offset..layout.name_offset + 3].copy_from_slice(b"abc");
+        assert_eq!(
+            parse_dirent_name(&record, layout).expect("valid record"),
+            b"abc"
+        );
+        // namlen beyond reclen - name_offset: corrupt.
+        let mut record = record.clone();
+        put_u16(&mut record, namlen_offset, 4);
+        assert!(parse_dirent_name(&record, layout).is_err());
+        // Embedded NUL inside the namlen span: corrupt.
+        let mut record = record.clone();
+        put_u16(&mut record, namlen_offset, 3);
+        record[layout.name_offset + 1] = 0;
+        assert!(parse_dirent_name(&record, layout).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readdir_null_with_errno_is_an_error_not_eof() {
+        assert!(
+            readdir_null_error(0).is_none(),
+            "errno 0 after reset is EOF"
+        );
+        let err = readdir_null_error(5).expect("non-zero errno must surface");
+        assert_eq!(err.code(), MigrateErrorCode::Io);
+    }
+
+    #[test]
+    fn migration_file_limit_is_enforced_during_enumeration() {
+        // 1,024 entries succeed (all skipped as non-migrations); the
+        // 1,025th fails with the limit error during enumeration.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        for i in 0..MAX_MIGRATION_FILES {
+            fs::write(dir.path().join(format!("notes{i}.txt")), b"x").expect("seed file");
+        }
+        let defs = load_migrations_dir(dir.path(), &LoadOptions::default())
+            .expect("1,024 entries must load");
+        assert!(defs.is_empty());
+        fs::write(
+            dir.path().join(format!("notes{MAX_MIGRATION_FILES}.txt")),
+            b"x",
+        )
+        .expect("seed overflow file");
+        let err = load_migrations_dir(dir.path(), &LoadOptions::default())
+            .expect_err("1,025 entries must fail");
+        assert!(
+            err.to_string().contains("1,024"),
+            "limit error expected, got: {err}"
+        );
     }
 }

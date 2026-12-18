@@ -323,3 +323,26 @@ fn hex_val(b: u8) -> Result<u8, Error> {
         _ => Err(Error::config("invalid percent-encoding in DSN")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_ascii_prefix_does_not_panic() {
+        // Regression (DB-01): byte 7 of each of these strings falls inside a
+        // multi-byte character; slicing must stay on bytes, never `str[..7]`.
+        for dsn in ["éééé", "ééé", "sqliteé:x", "ééééééé"] {
+            let err = parse_dsn(dsn).expect_err("non-DSN input must be rejected");
+            assert_eq!(err.kind(), crate::error::ErrorKind::Config);
+        }
+    }
+
+    #[test]
+    fn sqlite_prefix_still_parses() {
+        let cfg = parse_dsn("sqlite::memory:").expect("sqlite memory DSN");
+        assert!(matches!(cfg, DbConfig::Sqlite(_)));
+        let cfg = parse_dsn("SQLite:./app.db").expect("case-insensitive scheme");
+        assert!(matches!(cfg, DbConfig::Sqlite(_)));
+    }
+}

@@ -362,6 +362,103 @@ const fn bind_dialect_for(provider_dialect: ProviderDialect) -> Result<Dialect, 
     }
 }
 
+/// Whether joining `prev` (already emitted) and `piece` (about to be emitted)
+/// could merge two raw SQL tokens across the segment boundary.
+fn raw_text_boundary_needs_separator(prev: &str, piece: &str) -> bool {
+    let Some(last) = prev.chars().last() else {
+        return false;
+    };
+    let Some(first) = piece.chars().next() else {
+        return false;
+    };
+    if last.is_whitespace() || first.is_whitespace() {
+        return false;
+    }
+    let last_token = last.is_alphanumeric() || last == '_' || last == '$';
+    let first_token = first.is_alphanumeric() || first == '_' || first == '$';
+    if last_token && first_token {
+        return true;
+    }
+    // Comment openers formed across the boundary: `--`, `/*`, `//`.
+    if (last == '-' && (first == '-' || first == '*'))
+        || (last == '/' && (first == '*' || first == '/' || first == '-'))
+    {
+        return true;
+    }
+    // Placeholder prefixes (`$1`, `@p1`, `:name`, `?1`) formed across it.
+    if matches!(last, '$' | '@' | ':' | '?') && first.is_ascii_alphanumeric() {
+        return true;
+    }
+    // An escaped-quote pair (`''`, `""`, "``") formed across the boundary
+    // would change string/identifier parsing.
+    if last == first && matches!(last, '\'' | '"' | '`') {
+        return true;
+    }
+    false
+}
+
+/// MySQL/MariaDB `--` join hazard: accumulated SQL ends with `--` outside
+/// any string/comment and the next piece starts with ASCII whitespace or a
+/// control character (or is empty, i.e. EOF). On the server that space
+/// activates a `-- ` line comment, silently swallowing the rest of the
+/// joined statement after the dashes.
+///
+/// `will_insert_separator` is the effective-boundary half of the check: a
+/// separator space inserted because the raw boundary would otherwise merge
+/// tokens (e.g. prev `--` + piece `-1` or `* 2`, where
+/// [`raw_text_boundary_needs_separator`] reports true for the `-`/`*`
+/// pair) turns `--` + ` ` + next into `-- `, which IS a MySQL/MariaDB line
+/// comment. The hazard must therefore be evaluated AFTER deciding whether
+/// a separator will be inserted, not only against the piece's raw first
+/// character.
+fn mysql_dash_join_hazard(
+    prev: &str,
+    piece: &str,
+    prev_in_line_comment: bool,
+    will_insert_separator: bool,
+) -> bool {
+    if prev_in_line_comment || !prev.ends_with("--") {
+        return false;
+    }
+    if will_insert_separator {
+        return true;
+    }
+    match piece.as_bytes().first() {
+        None => true,
+        Some(byte) => byte.is_ascii_whitespace() || *byte < 0x20 || *byte == 0x7f,
+    }
+}
+
+/// Appends a raw-text `piece`, inserting one separating space when the
+/// boundary with the previously emitted raw text could merge tokens.
+///
+/// # Errors
+/// Returns [`crate::ErrorKind::Parameter`] for a MySQL/MariaDB `--` join
+/// hazard (see [`mysql_dash_join_hazard`]): inserting a separator there
+/// would *create* the comment, so the join is rejected outright.
+fn push_raw_piece(
+    out: &mut String,
+    piece: &str,
+    prev_was_raw_text: bool,
+    dialect: Dialect,
+    prev_in_line_comment: bool,
+) -> Result<(), Error> {
+    let needs_separator = prev_was_raw_text && raw_text_boundary_needs_separator(out, piece);
+    if dialect == Dialect::MySql
+        && prev_was_raw_text
+        && mysql_dash_join_hazard(out, piece, prev_in_line_comment, needs_separator)
+    {
+        return Err(Error::parameter(
+            "raw SQL segment boundary would activate a MySQL `-- ` line comment across segments",
+        ));
+    }
+    if needs_separator {
+        out.push(' ');
+    }
+    out.push_str(piece);
+    Ok(())
+}
+
 /// Compiles structured SQL segments (from `sql\`...\`` templates) into native SQL
 /// and ordered parameters for `provider_dialect`.
 ///
@@ -385,6 +482,11 @@ pub fn compile_segments(
     let mut saw_terminator = false;
     let mut in_line_comment = false;
     let mut raw_unclosed_line_comment = false;
+    // Whether the previous emitted segment was raw text (Text/Raw). Adjacent
+    // raw text pieces must not merge across the boundary into a comment
+    // (`-` + `-`, `/` + `*`), a string delimiter, or a placeholder
+    // (`$` + `1`, `?` + `1`, `:`/`@` + name).
+    let mut prev_was_raw_text = false;
 
     for segment in segments {
         if raw_unclosed_line_comment && !matches!(segment, SqlSegment::Text(t) if t.is_empty()) {
@@ -414,6 +516,7 @@ pub fn compile_segments(
                     next_positional: 0,
                     has_code: false,
                     raw_mode: false,
+                    allow_unused: false,
                     paren_depth: None,
                     start_index: parameters.len(),
                     saw_terminator,
@@ -423,7 +526,8 @@ pub fn compile_segments(
                     let check_start = if in_line_comment {
                         let end = compiler.find_line_comment_end(0);
                         if end == text.len() {
-                            out.push_str(text);
+                            push_raw_piece(&mut out, text, prev_was_raw_text, dialect, true)?;
+                            prev_was_raw_text = true;
                             continue;
                         }
                         compiler.in_line_comment = false;
@@ -434,17 +538,33 @@ pub fn compile_segments(
                     if !compiler.rest_is_terminator(check_start)? {
                         return Err(Error::sql("multiple SQL statements are not supported"));
                     }
+                    let prev_in_line_comment = in_line_comment;
                     in_line_comment = compiler.in_line_comment;
-                    out.push_str(text);
+                    push_raw_piece(
+                        &mut out,
+                        text,
+                        prev_was_raw_text,
+                        dialect,
+                        prev_in_line_comment,
+                    )?;
+                    prev_was_raw_text = true;
                     continue;
                 }
                 compiler.run()?;
                 saw_terminator = compiler.saw_terminator;
+                let prev_in_line_comment = in_line_comment;
                 in_line_comment = compiler.in_line_comment;
                 if compiler.has_code {
                     has_code = true;
                 }
-                out.push_str(&compiler.out);
+                push_raw_piece(
+                    &mut out,
+                    &compiler.out,
+                    prev_was_raw_text,
+                    dialect,
+                    prev_in_line_comment,
+                )?;
+                prev_was_raw_text = true;
             }
             SqlSegment::Param(param_val) => {
                 if saw_terminator {
@@ -465,6 +585,7 @@ pub fn compile_segments(
                     .map_err(Error::from)?;
                 parameters.push(param);
                 has_code = true;
+                prev_was_raw_text = false;
             }
             SqlSegment::Ident { table, column } => {
                 if saw_terminator {
@@ -483,6 +604,7 @@ pub fn compile_segments(
                 let c_ident = Ident::new(column).map_err(Error::from)?;
                 sql_dialect.write_quoted_ident(&mut out, c_ident.as_str());
                 has_code = true;
+                prev_was_raw_text = false;
             }
             SqlSegment::Raw { sql, params } => {
                 if saw_terminator {
@@ -499,7 +621,14 @@ pub fn compile_segments(
                 {
                     return Err(Error::parameter("parameter count exceeds dialect limit"));
                 }
-                out.push_str(&compiled.sql);
+                push_raw_piece(
+                    &mut out,
+                    &compiled.sql,
+                    prev_was_raw_text,
+                    dialect,
+                    in_line_comment,
+                )?;
+                prev_was_raw_text = true;
                 parameters.extend(compiled.parameters);
                 in_line_comment = ended_in_line_comment;
                 raw_unclosed_line_comment = ended_in_line_comment;
@@ -510,6 +639,13 @@ pub fn compile_segments(
 
     if !has_code {
         return Err(Error::sql("SQL contains no statement"));
+    }
+    // Trailing `--` at EOF under MySQL/MariaDB: reject rather than emit SQL
+    // whose final dashes may be read as opening a line comment.
+    if dialect == Dialect::MySql && mysql_dash_join_hazard(&out, "", in_line_comment, false) {
+        return Err(Error::parameter(
+            "raw SQL must not end with a trailing `--` under MySQL/MariaDB",
+        ));
     }
     Ok(CompiledSql {
         sql: out,
@@ -557,6 +693,7 @@ fn compile_raw_fragment_internal(
         next_positional: 0,
         has_code: false,
         raw_mode: true,
+        allow_unused: false,
         paren_depth: Some(0),
         start_index,
         saw_terminator: false,
@@ -580,12 +717,35 @@ fn compile_raw_fragment_internal(
 /// [`crate::ErrorKind::Parameter`] for a missing, unused, or invalid parameter.
 /// No value is ever inserted into the SQL.
 pub fn compile(sql: &str, params: &Params, dialect: Dialect) -> Result<CompiledSql, Error> {
-    compile_inner(sql, params, dialect, false)
+    compile_inner(sql, params, dialect, false, false)
+}
+
+/// Compiles portable placeholders, optionally ignoring supplied parameters that
+/// the statement does not reference.
+///
+/// Missing parameters are still an error. Only the unused-parameter check in
+/// `finish` is relaxed when `allow_unused` is true; raw SQL fragments always
+/// keep the strict exact-count check.
+///
+/// # Errors
+/// Returns [`crate::ErrorKind::Sql`] for text outside the portable subset and
+/// [`crate::ErrorKind::Parameter`] for a missing or invalid parameter.
+pub fn compile_with_unused_params(
+    sql: &str,
+    params: &Params,
+    dialect: Dialect,
+    allow_unused: bool,
+) -> Result<CompiledSql, Error> {
+    compile_inner(sql, params, dialect, false, allow_unused)
 }
 
 #[cfg(feature = "mssql")]
-pub(crate) fn compile_mssql_tds(sql: &str, params: &Params) -> Result<CompiledSql, Error> {
-    compile_inner(sql, params, Dialect::Mssql, true)
+pub(crate) fn compile_mssql_tds_with_unused(
+    sql: &str,
+    params: &Params,
+    allow_unused: bool,
+) -> Result<CompiledSql, Error> {
+    compile_inner(sql, params, Dialect::Mssql, true, allow_unused)
 }
 
 fn compile_inner(
@@ -593,6 +753,7 @@ fn compile_inner(
     params: &Params,
     dialect: Dialect,
     mssql_uppercase: bool,
+    allow_unused: bool,
 ) -> Result<CompiledSql, Error> {
     if sql.as_bytes().contains(&0) {
         return Err(Error::sql("SQL must not contain NUL"));
@@ -610,6 +771,7 @@ fn compile_inner(
         next_positional: 0,
         has_code: false,
         raw_mode: false,
+        allow_unused,
         paren_depth: None,
         start_index: 0,
         saw_terminator: false,
@@ -636,6 +798,7 @@ struct Compiler<'a> {
     next_positional: usize,
     has_code: bool,
     raw_mode: bool,
+    allow_unused: bool,
     paren_depth: Option<usize>,
     start_index: usize,
     saw_terminator: bool,
@@ -792,6 +955,9 @@ impl Compiler<'_> {
         }
         if self.paren_depth.is_some_and(|depth| depth != 0) {
             return Err(Error::sql("unbalanced opening parenthesis in SQL fragment"));
+        }
+        if self.allow_unused && !self.raw_mode {
+            return Ok(());
         }
         match self.params {
             Params::Positional(values) if self.next_positional < values.len() => {
@@ -1088,7 +1254,11 @@ impl Compiler<'_> {
                 self.parameters.push(parameter);
             }
             Dialect::Postgres | Dialect::Mssql => {
-                let next_index = self.parameters.len() + 1;
+                let next_index = self
+                    .start_index
+                    .checked_add(self.parameters.len())
+                    .and_then(|value| value.checked_add(1))
+                    .ok_or_else(|| Error::parameter("parameter index overflow"))?;
                 let index = *self
                     .named_indices
                     .entry(name.to_owned())
@@ -1117,12 +1287,12 @@ impl Compiler<'_> {
         match self.dialect {
             Dialect::Sqlite | Dialect::MySql => self.out.push('?'),
             Dialect::Postgres | Dialect::Mssql => {
-                push_indexed(
-                    &mut self.out,
-                    self.dialect,
-                    self.start_index + self.parameters.len() + 1,
-                    self.mssql_uppercase,
-                );
+                let index = self
+                    .start_index
+                    .checked_add(self.parameters.len())
+                    .and_then(|value| value.checked_add(1))
+                    .ok_or_else(|| Error::parameter("parameter index overflow"))?;
+                push_indexed(&mut self.out, self.dialect, index, self.mssql_uppercase);
             }
         }
         self.parameters.push(parameter);
@@ -1241,4 +1411,179 @@ fn is_pg_ident_start(byte: u8) -> bool {
 
 fn is_pg_ident_cont(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_start_index_errors_instead_of_overflowing() {
+        let err = compile_raw_fragment_for_dialect(
+            "?",
+            &[Param::I64(1)],
+            ProviderDialect::Postgres,
+            usize::MAX,
+        )
+        .expect_err("huge start_index must error, not wrap/panic");
+        assert_eq!(err.kind(), crate::error::ErrorKind::Parameter);
+    }
+
+    #[test]
+    fn raw_fragment_start_index_offsets_postgres_placeholders() {
+        let compiled =
+            compile_raw_fragment_for_dialect("?", &[Param::I64(1)], ProviderDialect::Postgres, 41)
+                .expect("raw fragment compiles");
+        assert_eq!(compiled.sql(), "$42");
+    }
+
+    #[test]
+    fn adjacent_text_segments_cannot_merge_into_comment() {
+        let segments = [
+            SqlSegment::Text("SELECT 1 -".to_owned()),
+            SqlSegment::Text("- 2".to_owned()),
+        ];
+        let compiled =
+            compile_segments(&segments, ProviderDialect::Sqlite).expect("segments compile");
+        assert!(
+            !compiled.sql().contains("--"),
+            "boundary must not form a line comment: {}",
+            compiled.sql()
+        );
+        assert!(
+            compiled.sql().contains("- -"),
+            "boundary separator inserted: {}",
+            compiled.sql()
+        );
+    }
+
+    #[test]
+    fn adjacent_text_segments_cannot_merge_into_placeholder() {
+        // Adjacent identifier characters across a boundary must not merge
+        // into one token (the same separator logic also keeps `$`/`?`/`@`
+        // placeholder prefixes apart from a following digit/name). A lone
+        // trailing `$` cannot be used here: it is a dollar-quote start and
+        // is rejected by the scanner itself.
+        let segments = [
+            SqlSegment::Text("SELECT a".to_owned()),
+            SqlSegment::Text("b FROM t".to_owned()),
+        ];
+        let compiled =
+            compile_segments(&segments, ProviderDialect::Sqlite).expect("segments compile");
+        assert!(
+            compiled.sql().contains("a b"),
+            "boundary separator inserted: {}",
+            compiled.sql()
+        );
+    }
+
+    #[test]
+    fn mysql_trailing_dashdash_before_whitespace_segment_is_rejected() {
+        for dialect in [ProviderDialect::MySql, ProviderDialect::MariaDb] {
+            let segments = [
+                SqlSegment::Text("SELECT 1 --".to_owned()),
+                SqlSegment::Text(" FROM t".to_owned()),
+            ];
+            let err = compile_segments(&segments, dialect)
+                .expect_err("joining `--` + leading whitespace must fail closed");
+            assert_eq!(
+                err.kind(),
+                crate::error::ErrorKind::Parameter,
+                "{dialect:?}"
+            );
+
+            let raw_segments = [
+                SqlSegment::Raw {
+                    sql: "SELECT 1 --".to_owned(),
+                    params: Vec::new(),
+                },
+                SqlSegment::Text("\tFROM t".to_owned()),
+            ];
+            let err = compile_segments(&raw_segments, dialect)
+                .expect_err("raw trailing `--` + whitespace text must fail closed");
+            assert_eq!(
+                err.kind(),
+                crate::error::ErrorKind::Parameter,
+                "{dialect:?}"
+            );
+        }
+        // Non-MySQL dialects keep their existing `--` comment semantics.
+        let segments = [
+            SqlSegment::Text("SELECT 1 --".to_owned()),
+            SqlSegment::Text(" FROM t".to_owned()),
+        ];
+        assert!(
+            compile_segments(&segments, ProviderDialect::Sqlite).is_ok(),
+            "sqlite `--` handling unchanged"
+        );
+    }
+
+    #[test]
+    fn mysql_dashdash_separator_join_hazard_is_rejected() {
+        // R4: `--` + `-1` and `--` + `* 2` would, without the guard, get a
+        // separator space inserted (raw boundary merges `-`+`-` / `-`+`*`),
+        // producing `-- -1` / `-- * 2` -- a MySQL/MariaDB line comment. The
+        // hazard must be judged on the effective (separator-inserted)
+        // boundary, so both joins reject on MySQL and MariaDB.
+        for dialect in [ProviderDialect::MySql, ProviderDialect::MariaDb] {
+            for piece in ["-1", "* 2"] {
+                let segments = [
+                    SqlSegment::Text("SELECT 1 --".to_owned()),
+                    SqlSegment::Text(piece.to_owned()),
+                ];
+                let err = compile_segments(&segments, dialect)
+                    .expect_err("`--` + separator-triggering piece must fail closed");
+                assert_eq!(
+                    err.kind(),
+                    crate::error::ErrorKind::Parameter,
+                    "{dialect:?}"
+                );
+            }
+            // A raw fragment ending in `--` joined to a `-` piece likewise.
+            let segments = [
+                SqlSegment::Raw {
+                    sql: "SELECT 1 --".to_owned(),
+                    params: Vec::new(),
+                },
+                SqlSegment::Text("- 2".to_owned()),
+            ];
+            let err = compile_segments(&segments, dialect)
+                .expect_err("raw `--` + `-` piece must fail closed");
+            assert_eq!(
+                err.kind(),
+                crate::error::ErrorKind::Parameter,
+                "{dialect:?}"
+            );
+        }
+        // Legitimate non-comment expressions still compile: a single `-`
+        // followed by `-` gets a separating space (`- -`), forming no
+        // comment, and `--1` (no separator, no whitespace) is not a
+        // MySQL comment either.
+        for dialect in [ProviderDialect::MySql, ProviderDialect::MariaDb] {
+            let segments = [
+                SqlSegment::Text("SELECT 1 -".to_owned()),
+                SqlSegment::Text("- 2".to_owned()),
+            ];
+            let compiled = compile_segments(&segments, dialect)
+                .expect("single-dash boundary must still compile");
+            assert!(compiled.sql().contains("- -"), "{}", compiled.sql());
+            let segments = [
+                SqlSegment::Text("SELECT 1 --".to_owned()),
+                SqlSegment::Text("1".to_owned()),
+            ];
+            assert!(
+                compile_segments(&segments, dialect).is_ok(),
+                "`--` + digit without separator must compile"
+            );
+        }
+        // Non-MySQL dialects are unaffected by the inserted-separator hazard.
+        let segments = [
+            SqlSegment::Text("SELECT 1 --".to_owned()),
+            SqlSegment::Text("-1".to_owned()),
+        ];
+        assert!(
+            compile_segments(&segments, ProviderDialect::Sqlite).is_ok(),
+            "sqlite `--` + `-1` handling unchanged"
+        );
+    }
 }

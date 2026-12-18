@@ -54,12 +54,25 @@ declare module "vael:db/migrate" {
     | "IO";
 
   /**
-   * Narrow structural database handle satisfied by any `Database<DB>`
-   * regardless of schema generic parameter `DB`.
+   * Opaque branded database handle accepted as a migration target.
+   *
+   * Satisfied by any `Database<DB>` regardless of schema generic
+   * parameter `DB`: `Database` carries the `__vaelDatabaseBrand` brand
+   * property, so a genuine handle is assignable while a hand-written
+   * structural lookalike (`{ dialect, close() {} }`, which lacks the
+   * brand) is rejected at compile time. At runtime (DB-12) only a genuine
+   * `Database` handle returned by `vael:db` `open()`/`openSqlite()` is
+   * accepted either way; structural objects are rejected with
+   * `INVALID_PARAM` naming the accepted forms — use `Database` handles,
+   * `DbConfig` objects, or DSN strings as migration targets.
    *
    * @since 0.0.0-alpha.2
    */
   export interface MigrationDatabase {
+    /**
+     * Opaque `Database` brand (type-level only). @since 0.0.0-alpha.22
+     */
+    readonly __vaelDatabaseBrand: true;
     /** Native SQL dialect of this handle. @since 0.0.0-alpha.2 */
     readonly dialect: import("vael:db").DbDialect;
     /**

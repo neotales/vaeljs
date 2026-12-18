@@ -39,7 +39,7 @@ use crate::Params;
     feature = "mariadb",
     feature = "mssql"
 ))]
-use crate::bind::{CompiledSql, compile, compile_segments};
+use crate::bind::{CompiledSql, compile_segments, compile_with_unused_params};
 use crate::bind::{Dialect, SqlSegment};
 use crate::config::{DbConfig, Driver};
 use crate::error::Error;
@@ -129,12 +129,33 @@ fn compile_statement(
     sql: &str,
     params: &Params,
 ) -> Result<CompiledSql, Error> {
+    compile_statement_with_unused(driver, dialect, sql, params, false)
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+fn compile_statement_with_unused(
+    driver: Driver,
+    dialect: Dialect,
+    sql: &str,
+    params: &Params,
+    allow_unused: bool,
+) -> Result<CompiledSql, Error> {
     #[cfg(feature = "mssql")]
     if driver == Driver::Mssql {
-        return crate::bind::compile_mssql_tds(sql, params);
+        return crate::bind::compile_mssql_tds_with_unused(sql, params, allow_unused);
     }
+    #[cfg(feature = "mssql")]
     let _ = driver;
-    compile(sql, params, dialect)
+    let _ = allow_unused;
+    #[cfg(not(feature = "mssql"))]
+    let _ = driver;
+    compile_with_unused_params(sql, params, dialect, allow_unused)
 }
 
 #[cfg(any(
@@ -650,6 +671,7 @@ pub struct Db {
     dialect: Dialect,
     provider_dialect: ProviderDialect,
     database_name: Option<String>,
+    max_connections: u32,
     #[cfg(any(
         feature = "sqlite",
         feature = "postgres",
@@ -687,6 +709,7 @@ impl Db {
                             dialect: Dialect::Sqlite,
                             provider_dialect: ProviderDialect::Sqlite,
                             database_name: None,
+                            max_connections: options.max_connections(),
                             backend: BackendHandle::SqliteMem(provider),
                         });
                     }
@@ -702,6 +725,7 @@ impl Db {
                         dialect: Dialect::Sqlite,
                         provider_dialect: ProviderDialect::Sqlite,
                         database_name: None,
+                        max_connections: options.max_connections(),
                         backend: BackendHandle::Sqlite(Arc::new(provider)),
                     })
                 }
@@ -720,6 +744,7 @@ impl Db {
                         dialect: Dialect::Postgres,
                         provider_dialect: ProviderDialect::Postgres,
                         database_name: Some(options.database().to_owned()),
+                        max_connections: options.max_connections(),
                         backend: BackendHandle::Postgres(pool),
                     })
                 }
@@ -738,6 +763,7 @@ impl Db {
                         dialect: Dialect::MySql,
                         provider_dialect: ProviderDialect::MySql,
                         database_name: Some(options.database().to_owned()),
+                        max_connections: options.max_connections(),
                         backend: BackendHandle::MySql(pool),
                     })
                 }
@@ -756,6 +782,7 @@ impl Db {
                         dialect: Dialect::MySql,
                         provider_dialect: ProviderDialect::MariaDb,
                         database_name: Some(options.database().to_owned()),
+                        max_connections: options.max_connections(),
                         backend: BackendHandle::MariaDb(pool),
                     })
                 }
@@ -774,6 +801,7 @@ impl Db {
                         dialect: Dialect::Mssql,
                         provider_dialect: ProviderDialect::Mssql,
                         database_name: Some(options.database().to_owned()),
+                        max_connections: options.max_connections(),
                         backend: BackendHandle::Mssql(pool),
                     })
                 }
@@ -846,6 +874,12 @@ impl Db {
     #[must_use]
     pub fn database_name(&self) -> Option<&str> {
         self.database_name.as_deref()
+    }
+
+    /// Returns the configured connection-pool size (`:memory:` SQLite is `1`).
+    #[must_use]
+    pub const fn max_connections(&self) -> u32 {
+        self.max_connections
     }
 
     #[cfg(any(
@@ -1384,6 +1418,22 @@ impl Db {
         params: &Params,
         timeout: Option<Duration>,
     ) -> Result<u64, Error> {
+        self.execute_with_unused_params(sql, params, timeout, false)
+            .await
+    }
+
+    /// Executes one statement with an optional timeout override, optionally
+    /// ignoring parameters the statement does not reference.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, or provider error.
+    pub async fn execute_with_unused_params(
+        &self,
+        sql: &str,
+        params: &Params,
+        timeout: Option<Duration>,
+        allow_unused: bool,
+    ) -> Result<u64, Error> {
         #[cfg(any(
             feature = "sqlite",
             feature = "postgres",
@@ -1392,7 +1442,13 @@ impl Db {
             feature = "mssql"
         ))]
         {
-            let compiled = compile_statement(self.driver, self.dialect, sql, params)?;
+            let compiled = compile_statement_with_unused(
+                self.driver,
+                self.dialect,
+                sql,
+                params,
+                allow_unused,
+            )?;
             let (compiled_sql, parameters) = compiled.into_parts();
             let mut options = QueryOptions::new().bind_vec(parameters);
             if let Some(duration) = timeout {
@@ -1412,7 +1468,7 @@ impl Db {
             feature = "mssql"
         )))]
         {
-            let _ = (sql, params, timeout);
+            let _ = (sql, params, timeout, allow_unused);
             Err(Error::driver_unavailable())
         }
     }
@@ -1428,6 +1484,23 @@ impl Db {
         limit: RowLimit,
         timeout: Option<Duration>,
     ) -> Result<Vec<Row>, Error> {
+        self.query_with_unused_params(sql, params, limit, timeout, false)
+            .await
+    }
+
+    /// Fetches one bounded batch with explicit limit and timeout overrides,
+    /// optionally ignoring parameters the statement does not reference.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, limit, or provider error.
+    pub async fn query_with_unused_params(
+        &self,
+        sql: &str,
+        params: &Params,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+        allow_unused: bool,
+    ) -> Result<Vec<Row>, Error> {
         #[cfg(any(
             feature = "sqlite",
             feature = "postgres",
@@ -1436,7 +1509,13 @@ impl Db {
             feature = "mssql"
         ))]
         {
-            let compiled = compile_statement(self.driver, self.dialect, sql, params)?;
+            let compiled = compile_statement_with_unused(
+                self.driver,
+                self.dialect,
+                sql,
+                params,
+                allow_unused,
+            )?;
             let (compiled_sql, parameters) = compiled.into_parts();
             let mut options = QueryOptions::new().bind_vec(parameters).limit(limit);
             if let Some(duration) = timeout {
@@ -1456,7 +1535,7 @@ impl Db {
             feature = "mssql"
         )))]
         {
-            let _ = (sql, params, limit, timeout);
+            let _ = (sql, params, limit, timeout, allow_unused);
             Err(Error::driver_unavailable())
         }
     }
@@ -1474,6 +1553,26 @@ impl Db {
         timeout: Option<Duration>,
     ) -> Result<Option<Row>, Error> {
         take_single_row(self.query_with_options(sql, params, limit, timeout).await?)
+    }
+
+    /// Fetches at most one row with limit, timeout, and unused-parameter
+    /// overrides.
+    ///
+    /// # Errors
+    /// Returns [`crate::ErrorKind::Cardinality`] for more than one row, plus
+    /// SQL, parameter, limit, or provider errors.
+    pub async fn query_one_with_unused_params(
+        &self,
+        sql: &str,
+        params: &Params,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+        allow_unused: bool,
+    ) -> Result<Option<Row>, Error> {
+        take_single_row(
+            self.query_with_unused_params(sql, params, limit, timeout, allow_unused)
+                .await?,
+        )
     }
 
     /// Acquires one exclusive connection from the pool.
@@ -2365,6 +2464,22 @@ impl Transaction<'_> {
         params: &Params,
         timeout: Option<Duration>,
     ) -> Result<u64, Error> {
+        self.execute_with_unused_params(sql, params, timeout, false)
+            .await
+    }
+
+    /// Executes one statement inside this transaction with timeout and
+    /// unused-parameter overrides.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, or provider error.
+    pub async fn execute_with_unused_params(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        timeout: Option<Duration>,
+        allow_unused: bool,
+    ) -> Result<u64, Error> {
         #[cfg(any(
             feature = "sqlite",
             feature = "postgres",
@@ -2373,7 +2488,13 @@ impl Transaction<'_> {
             feature = "mssql"
         ))]
         {
-            let compiled = compile_statement(self.driver, self.dialect, sql, params)?;
+            let compiled = compile_statement_with_unused(
+                self.driver,
+                self.dialect,
+                sql,
+                params,
+                allow_unused,
+            )?;
             let (compiled_sql, parameters) = compiled.into_parts();
             let mut options = QueryOptions::new().bind_vec(parameters);
             if let Some(duration) = timeout {
@@ -2392,7 +2513,7 @@ impl Transaction<'_> {
             feature = "mssql"
         )))]
         {
-            let _ = (sql, params, timeout);
+            let _ = (sql, params, timeout, allow_unused);
             Err(Error::driver_unavailable())
         }
     }
@@ -2408,6 +2529,23 @@ impl Transaction<'_> {
         limit: RowLimit,
         timeout: Option<Duration>,
     ) -> Result<Vec<Row>, Error> {
+        self.query_with_unused_params(sql, params, limit, timeout, false)
+            .await
+    }
+
+    /// Fetches one bounded batch inside this transaction with limit, timeout,
+    /// and unused-parameter overrides.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, limit, or provider error.
+    pub async fn query_with_unused_params(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+        allow_unused: bool,
+    ) -> Result<Vec<Row>, Error> {
         #[cfg(any(
             feature = "sqlite",
             feature = "postgres",
@@ -2416,7 +2554,13 @@ impl Transaction<'_> {
             feature = "mssql"
         ))]
         {
-            let compiled = compile_statement(self.driver, self.dialect, sql, params)?;
+            let compiled = compile_statement_with_unused(
+                self.driver,
+                self.dialect,
+                sql,
+                params,
+                allow_unused,
+            )?;
             let (compiled_sql, parameters) = compiled.into_parts();
             let mut options = QueryOptions::new().bind_vec(parameters).limit(limit);
             if let Some(duration) = timeout {
@@ -2435,7 +2579,7 @@ impl Transaction<'_> {
             feature = "mssql"
         )))]
         {
-            let _ = (sql, params, limit, timeout);
+            let _ = (sql, params, limit, timeout, allow_unused);
             Err(Error::driver_unavailable())
         }
     }
@@ -2453,6 +2597,26 @@ impl Transaction<'_> {
         timeout: Option<Duration>,
     ) -> Result<Option<Row>, Error> {
         take_single_row(self.query_with_options(sql, params, limit, timeout).await?)
+    }
+
+    /// Fetches at most one row inside this transaction with limit, timeout,
+    /// and unused-parameter overrides.
+    ///
+    /// # Errors
+    /// Returns [`crate::ErrorKind::Cardinality`] for more than one row, plus
+    /// SQL, parameter, limit, or provider errors.
+    pub async fn query_one_with_unused_params(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+        allow_unused: bool,
+    ) -> Result<Option<Row>, Error> {
+        take_single_row(
+            self.query_with_unused_params(sql, params, limit, timeout, allow_unused)
+                .await?,
+        )
     }
 
     /// Creates a named SQL savepoint inside this transaction.

@@ -430,16 +430,17 @@ if (insIgnore.toSql("mariadb").sql !== "INSERT IGNORE INTO `users` (`id`, `name`
 
 // 4. Tagged template sql`...` with sql.ident across all 5 dialects
 const tmpl = sql`SELECT ${sql.col("u", "id")}, ${sql.ident("name")} FROM ${table("users", { as: "u" })} WHERE ${sql.ident("id")} = ${42}`;
-if (tmpl.toSql("sqlite").sql !== 'SELECT "u"."id", "name" FROM "users" WHERE "id" = ?') {
+// DB-17: the table alias is preserved inside fragments (was silently dropped).
+if (tmpl.toSql("sqlite").sql !== 'SELECT "u"."id", "name" FROM "users" AS "u" WHERE "id" = ?') {
     throw new Error(`unexpected sqlite tmpl: ${tmpl.toSql("sqlite").sql}`);
 }
-if (tmpl.toSql("postgres").sql !== 'SELECT "u"."id", "name" FROM "users" WHERE "id" = $1') {
+if (tmpl.toSql("postgres").sql !== 'SELECT "u"."id", "name" FROM "users" AS "u" WHERE "id" = $1') {
     throw new Error(`unexpected postgres tmpl: ${tmpl.toSql("postgres").sql}`);
 }
-if (tmpl.toSql("mysql").sql !== 'SELECT `u`.`id`, `name` FROM `users` WHERE `id` = ?') {
+if (tmpl.toSql("mysql").sql !== 'SELECT `u`.`id`, `name` FROM `users` AS `u` WHERE `id` = ?') {
     throw new Error(`unexpected mysql tmpl: ${tmpl.toSql("mysql").sql}`);
 }
-if (tmpl.toSql("mssql").sql !== 'SELECT [u].[id], [name] FROM [users] WHERE [id] = @P1') {
+if (tmpl.toSql("mssql").sql !== 'SELECT [u].[id], [name] FROM [users] AS [u] WHERE [id] = @P1') {
     throw new Error(`unexpected mssql tmpl: ${tmpl.toSql("mssql").sql}`);
 }
 
@@ -920,7 +921,8 @@ await expectDbError(
 );
 await expectDbError(
     () => db.insertInto("secrets").values([{ id: 10, secret_col: "a" }, { id: 11 }]).toSql(),
-    "DATABASE",
+    // DB-16: client-side argument validation is INVALID_PARAM, not DATABASE.
+    "INVALID_PARAM",
     "multi-row insert arity mismatch",
 );
 

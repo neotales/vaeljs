@@ -49,6 +49,14 @@ pub(crate) const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 /// Upper bound on positional or named parameters accepted for a single statement.
 pub(crate) const MAX_DB_PARAMS: usize = 4_096;
 
+/// Hard ceiling on aggregate bind payload bytes (strings, binary, and
+/// typed-parameter payloads) for a single statement decode (R14
+/// defense in depth): charged occurrence-inclusively BEFORE each
+/// payload is copied from V8 into an owned `String`/`Vec<u8>`, so a
+/// bind that somehow bypassed the JS-layer preflight still cannot
+/// amplify one shared large payload into unbounded native copies.
+pub(crate) const MAX_BIND_BYTES: usize = 16 * 1024 * 1024;
+
 /// Hard ceiling on SQL text arguments (4 MiB).
 pub(crate) const MAX_SQL_LEN: usize = 4 * 1024 * 1024;
 
@@ -155,7 +163,7 @@ pub(crate) const fn provider_kind_str(kind: ProviderErrorKind) -> &'static str {
     }
 }
 
-const fn reason_str(reason: InvalidArgumentReason) -> &'static str {
+pub(crate) const fn reason_str(reason: InvalidArgumentReason) -> &'static str {
     match reason {
         InvalidArgumentReason::ParameterTypeMismatch => "ParameterTypeMismatch",
         InvalidArgumentReason::NonFiniteFloat => "NonFiniteFloat",
@@ -175,7 +183,7 @@ const fn reason_str(reason: InvalidArgumentReason) -> &'static str {
     }
 }
 
-const fn constraint_kind_str(kind: ConstraintKind) -> &'static str {
+pub(crate) const fn constraint_kind_str(kind: ConstraintKind) -> &'static str {
     match kind {
         ConstraintKind::Unique => "Unique",
         ConstraintKind::ForeignKey => "ForeignKey",
@@ -226,7 +234,16 @@ impl From<DbError> for DbOpError {
             code,
             message: error.detail(),
             database_kind: error.database_kind().map(provider_kind_str),
-            reason: error.reason().map(reason_str),
+            // DB-02: the provider reports row/byte-limit overflow only as
+            // `Overflow`; attach the actionable reason so JS callers can
+            // distinguish a paging/limit problem from a provider failure.
+            reason: error
+                .reason()
+                .map(reason_str)
+                .or(match error.database_kind() {
+                    Some(ProviderErrorKind::Overflow) => Some("RowLimitExceeded"),
+                    _ => None,
+                }),
             constraint_kind: error.constraint_kind().map(constraint_kind_str),
         }
     }
@@ -307,6 +324,7 @@ enum TxCommand {
         sql: String,
         params: Params,
         timeout: Option<Duration>,
+        allow_unused: bool,
         reply: oneshot::Sender<Result<u64, DbError>>,
     },
     Query {
@@ -314,6 +332,7 @@ enum TxCommand {
         params: Params,
         limit: RowLimit,
         timeout: Option<Duration>,
+        allow_unused: bool,
         reply: oneshot::Sender<Result<Vec<Row>, DbError>>,
     },
     QueryOne {
@@ -321,6 +340,7 @@ enum TxCommand {
         params: Params,
         limit: RowLimit,
         timeout: Option<Duration>,
+        allow_unused: bool,
         reply: oneshot::Sender<Result<Option<Row>, DbError>>,
     },
     AstExecute {
@@ -371,7 +391,7 @@ enum TxCommand {
         reply: oneshot::Sender<Result<(), DbOpError>>,
     },
     Commit {
-        reply: oneshot::Sender<Result<(), DbError>>,
+        reply: oneshot::Sender<Result<(), DbOpError>>,
     },
     Rollback {
         reply: oneshot::Sender<Result<(), DbError>>,
@@ -447,6 +467,14 @@ impl<'a> FromV8<'a> for DbConfigInput {
                     DbErrorCode::Config,
                     "configuration must be valid UTF-8",
                 )?);
+                if looks_like_dsn(&raw) {
+                    // DB-13: `string` means JSON here but a DSN in
+                    // vael:db/migrate; say so instead of "not valid JSON".
+                    return Err(DbOpError::new(
+                        DbErrorCode::Config,
+                        "DSN strings are not accepted by open(); pass a JSON configuration string or an openSqlite() path, and use vael:db/migrate for DSN targets",
+                    ));
+                }
                 return normalize_config_json(&raw);
             }
             if value.is_object() && !value.is_proxy() && !value.is_array() {
@@ -515,7 +543,8 @@ impl<'a> FromV8<'a> for DbValueListInput {
 }
 
 /// Per-query execution options parsed synchronously from V8 before an async op awaits.
-struct DbQueryOptionsInput(Result<(RowLimit, Option<Duration>), DbOpError>);
+/// The boolean is `allow_unused_params` (`unusedParams: "ignore"`, DB-15).
+struct DbQueryOptionsInput(Result<(RowLimit, Option<Duration>, bool), DbOpError>);
 
 impl<'a> FromV8<'a> for DbQueryOptionsInput {
     type Error = JsErrorBox;
@@ -533,6 +562,7 @@ enum DbOpOutcome {
     Handle {
         id: ResourceId,
         dialect: &'static str,
+        max_connections: u32,
     },
     Unit,
     Bool(bool),
@@ -558,7 +588,11 @@ impl<'a> ToV8<'a> for DbOpOutcome {
     ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
         let object = response(scope);
         match self {
-            Self::Handle { id, dialect } => {
+            Self::Handle {
+                id,
+                dialect,
+                max_connections,
+            } => {
                 set(scope, object, "ok", v8::Boolean::new(scope, true).into())?;
                 set(
                     scope,
@@ -567,6 +601,13 @@ impl<'a> ToV8<'a> for DbOpOutcome {
                     v8::Number::new(scope, f64::from(id)).into(),
                 )?;
                 set_string(scope, object, "dialect", dialect)?;
+                #[allow(clippy::cast_precision_loss)]
+                set(
+                    scope,
+                    object,
+                    "maxConnections",
+                    v8::Number::new(scope, f64::from(max_connections)).into(),
+                )?;
             }
             Self::Unit => {
                 set(scope, object, "ok", v8::Boolean::new(scope, true).into())?;
@@ -584,8 +625,49 @@ impl<'a> ToV8<'a> for DbOpOutcome {
             }
             Self::Rows(rows) => {
                 let mut js_rows = Vec::with_capacity(rows.len());
+                // DB-04: allocate each column-name key once per result set and
+                // reuse the V8 string for every row (rows normally share one
+                // `Arc<[Arc<str>]>` name set). A row whose names differ falls
+                // back to per-row allocation so results are never mis-keyed.
+                let mut cached_names: Vec<String> = Vec::new();
+                let mut cached_keys: Vec<v8::Local<'a, v8::String>> = Vec::new();
+                let mut cache_ready = false;
                 for row in &rows {
-                    let Some(js_row) = row_to_v8(scope, row) else {
+                    let js_row_opt = if !cache_ready {
+                        let mut keys = Vec::with_capacity(row.columns().count());
+                        let mut names = Vec::with_capacity(keys.capacity());
+                        let mut failed = false;
+                        for (name, _) in row.columns() {
+                            match v8::String::new(scope, name) {
+                                Some(key) => {
+                                    keys.push(key);
+                                    names.push(String::from(name));
+                                }
+                                None => {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if failed {
+                            None
+                        } else {
+                            cached_names = names;
+                            cached_keys = keys;
+                            cache_ready = true;
+                            row_to_v8_with_keys(scope, row, &cached_keys)
+                        }
+                    } else if row.columns().count() == cached_names.len()
+                        && row
+                            .columns()
+                            .zip(cached_names.iter())
+                            .all(|((name, _), cached)| name == cached.as_str())
+                    {
+                        row_to_v8_with_keys(scope, row, &cached_keys)
+                    } else {
+                        row_to_v8(scope, row)
+                    };
+                    let Some(js_row) = js_row_opt else {
                         set_failure(
                             scope,
                             object,
@@ -731,9 +813,103 @@ pub(crate) fn copy_v8_string(
     String::from_utf8(buffer).map_err(|_| DbOpError::new(err_code, err_message))
 }
 
+/// Charge `len` payload bytes against the aggregate bind budget
+/// BEFORE the payload is copied out of V8 (R14).
+pub(crate) fn charge_bind_bytes(bind_bytes: &mut usize, len: usize) -> Result<(), DbOpError> {
+    *bind_bytes = bind_bytes
+        .checked_add(len)
+        .filter(|&n| n <= MAX_BIND_BYTES)
+        .ok_or_else(|| {
+            DbOpError::invalid_param("aggregate parameter bytes exceed aggregate bind byte limit")
+        })?;
+    Ok(())
+}
+
+/// [`copy_v8_string`] with the aggregate bind budget charged on the
+/// exact UTF-8 length BEFORE any Rust `String` copy is allocated.
+///
+/// R15: oversized strings reject in O(1) BEFORE any flattening,
+/// transcoding, or allocation. `string.length()` is an O(1) header
+/// read that never flattens, and every UTF-16 code unit yields at
+/// least 1 UTF-8 byte (surrogate pair: 2 units -> 4 bytes; lone
+/// surrogate: 3 bytes/unit), so `utf16_len > remaining` proves the
+/// UTF-8 byte length exceeds the remaining budget. The exact byte
+/// length is then measured by walking bounded `[u16; 4096]` stack
+/// chunks via `write_v2` — never `utf8_length`, whose C++ entry
+/// flattens cons strings (`String::Flatten`/`SlowFlatten`) —
+/// aborting as soon as the count exceeds `remaining`; only then is
+/// the budget charged and the output `String` allocated.
+fn copy_v8_string_counted<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    string: v8::Local<'s, v8::String>,
+    err_code: DbErrorCode,
+    err_message: &'static str,
+    bind_bytes: &mut usize,
+) -> Result<String, DbOpError> {
+    let over_limit =
+        || DbOpError::invalid_param("aggregate parameter bytes exceed aggregate bind byte limit");
+    let remaining = MAX_BIND_BYTES.saturating_sub(*bind_bytes);
+    let utf16_len = string.length();
+    if utf16_len > remaining {
+        return Err(over_limit());
+    }
+    let mut utf8_len = 0usize;
+    let mut pending_high = false;
+    let mut buffer = [0u16; 4096];
+    let mut offset = 0usize;
+    while offset < utf16_len {
+        let chunk_len = (utf16_len - offset).min(buffer.len());
+        string.write_v2(
+            &*scope,
+            offset as u32,
+            &mut buffer[..chunk_len],
+            v8::WriteFlags::default(),
+        );
+        for &unit in &buffer[..chunk_len] {
+            if pending_high {
+                pending_high = false;
+                if (0xDC00..=0xDFFF).contains(&unit) {
+                    utf8_len += 4;
+                    if utf8_len > remaining {
+                        return Err(over_limit());
+                    }
+                    continue;
+                }
+                // Lone high surrogate: replacement character (3 bytes).
+                utf8_len += 3;
+                if utf8_len > remaining {
+                    return Err(over_limit());
+                }
+            }
+            if (0xD800..=0xDBFF).contains(&unit) {
+                pending_high = true;
+            } else if unit < 0x80 {
+                utf8_len += 1;
+            } else if unit < 0x800 {
+                utf8_len += 2;
+            } else {
+                utf8_len += 3;
+            }
+            if utf8_len > remaining {
+                return Err(over_limit());
+            }
+        }
+        offset += chunk_len;
+    }
+    if pending_high {
+        utf8_len += 3;
+        if utf8_len > remaining {
+            return Err(over_limit());
+        }
+    }
+    charge_bind_bytes(bind_bytes, utf8_len)?;
+    copy_v8_string(scope, string, err_code, err_message)
+}
+
 fn read_uint8_array(
     scope: &v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
+    bind_bytes: &mut usize,
 ) -> Result<Vec<u8>, DbOpError> {
     let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(value) else {
         return Err(DbOpError::invalid_param("parameter must be a Uint8Array"));
@@ -749,6 +925,9 @@ fn read_uint8_array(
         ));
     }
     let length = view.byte_length();
+    // R14: charge the aggregate bind budget on the measured byte
+    // length BEFORE reserving/copying the payload into `Vec<u8>`.
+    charge_bind_bytes(bind_bytes, length)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(length)
@@ -780,6 +959,7 @@ fn read_uint8_array(
 fn parse_typed_param<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
+    bind_bytes: &mut usize,
 ) -> Result<Value, DbOpError> {
     let Some(keys) = object.get_own_property_names(
         scope,
@@ -875,18 +1055,19 @@ fn parse_typed_param<'s>(
             if val.is_string() {
                 let s = v8::Local::<v8::String>::try_from(val)
                     .map_err(|_| DbOpError::invalid_param("invalid uuid parameter"))?;
-                let text = copy_v8_string(
+                let text = copy_v8_string_counted(
                     scope,
                     s,
                     DbErrorCode::InvalidParam,
                     "uuid parameter must be valid UTF-8",
+                    bind_bytes,
                 )?;
                 let bytes = wire::parse_uuid_str(&text)
                     .ok_or_else(|| DbOpError::invalid_param("invalid UUID format"))?;
                 return Ok(Value::Uuid(bytes));
             }
             if val.is_uint8_array() {
-                let bytes = read_uint8_array(scope, val)?;
+                let bytes = read_uint8_array(scope, val, bind_bytes)?;
                 let arr: [u8; 16] = bytes
                     .try_into()
                     .map_err(|_| DbOpError::invalid_param("UUID Uint8Array must be 16 bytes"))?;
@@ -903,11 +1084,12 @@ fn parse_typed_param<'s>(
             if val.is_string() {
                 let s = v8::Local::<v8::String>::try_from(val)
                     .map_err(|_| DbOpError::invalid_param("invalid date parameter"))?;
-                let text = copy_v8_string(
+                let text = copy_v8_string_counted(
                     scope,
                     s,
                     DbErrorCode::InvalidParam,
                     "date parameter must be valid UTF-8",
+                    bind_bytes,
                 )?;
                 let days = wire::parse_iso_date(&text)
                     .ok_or_else(|| DbOpError::invalid_param("invalid ISO-8601 date"))?;
@@ -943,11 +1125,12 @@ fn parse_typed_param<'s>(
             let micros = if val.is_string() {
                 let s = v8::Local::<v8::String>::try_from(val)
                     .map_err(|_| DbOpError::invalid_param("invalid timestamp parameter"))?;
-                let text = copy_v8_string(
+                let text = copy_v8_string_counted(
                     scope,
                     s,
                     DbErrorCode::InvalidParam,
                     "timestamp parameter must be valid UTF-8",
+                    bind_bytes,
                 )?;
                 if is_tz {
                     wire::parse_iso_timestamptz(&text)
@@ -994,11 +1177,12 @@ fn parse_typed_param<'s>(
             let text = if val.is_string() {
                 let s = v8::Local::<v8::String>::try_from(val)
                     .map_err(|_| DbOpError::invalid_param("invalid decimal parameter"))?;
-                copy_v8_string(
+                copy_v8_string_counted(
                     scope,
                     s,
                     DbErrorCode::InvalidParam,
                     "decimal parameter must be valid UTF-8",
+                    bind_bytes,
                 )?
             } else if val.is_number() {
                 let n = val
@@ -1024,11 +1208,12 @@ fn parse_typed_param<'s>(
                         "decimal bigint could not be formatted",
                     ));
                 };
-                copy_v8_string(
+                copy_v8_string_counted(
                     scope,
                     s,
                     DbErrorCode::InvalidParam,
                     "decimal bigint must be valid UTF-8",
+                    bind_bytes,
                 )?
             } else {
                 return Err(DbOpError::invalid_param(
@@ -1047,11 +1232,12 @@ fn parse_typed_param<'s>(
             if val.is_string() {
                 let s = v8::Local::<v8::String>::try_from(val)
                     .map_err(|_| DbOpError::invalid_param("invalid json parameter"))?;
-                let text = copy_v8_string(
+                let text = copy_v8_string_counted(
                     scope,
                     s,
                     DbErrorCode::InvalidParam,
                     "json parameter must be valid UTF-8",
+                    bind_bytes,
                 )?;
                 if !wire::validate_json_str(&text) {
                     return Err(DbOpError::invalid_param("invalid RFC 8259 JSON payload"));
@@ -1070,6 +1256,7 @@ pub(crate) fn js_value_to_value_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
     cached_proto: &mut Option<v8::Local<'s, v8::Value>>,
+    bind_bytes: &mut usize,
 ) -> Result<Value, DbOpError> {
     if value.is_null() {
         return Ok(Value::Null(DbType::Untyped));
@@ -1106,22 +1293,23 @@ pub(crate) fn js_value_to_value_cached<'s>(
     if value.is_string() {
         let string = v8::Local::<v8::String>::try_from(value)
             .map_err(|_| DbOpError::invalid_param("string parameter could not be read"))?;
-        let text = copy_v8_string(
+        let text = copy_v8_string_counted(
             scope,
             string,
             DbErrorCode::InvalidParam,
             "string parameter must be valid UTF-8",
+            bind_bytes,
         )?;
         return Ok(Value::Text(text));
     }
     if value.is_uint8_array() {
-        return Ok(Value::Bytes(read_uint8_array(scope, value)?));
+        return Ok(Value::Bytes(read_uint8_array(scope, value, bind_bytes)?));
     }
     if value.is_object() && !value.is_proxy() {
         let object = v8::Local::<v8::Object>::try_from(value)
             .map_err(|_| DbOpError::invalid_param("invalid parameter object"))?;
         if is_plain_object_cached(scope, object, value, cached_proto) {
-            return parse_typed_param(scope, object);
+            return parse_typed_param(scope, object, bind_bytes);
         }
     }
     Err(DbOpError::invalid_param(
@@ -1133,11 +1321,13 @@ fn js_value_to_param_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
     cached_proto: &mut Option<v8::Local<'s, v8::Value>>,
+    bind_bytes: &mut usize,
 ) -> Result<Param, DbOpError> {
     Ok(Param::from_value(js_value_to_value_cached(
         scope,
         value,
         cached_proto,
+        bind_bytes,
     )?))
 }
 
@@ -1426,9 +1616,17 @@ fn parse_params<'s>(
         out.try_reserve_exact(len)
             .map_err(|_| DbOpError::invalid_param("positional parameter allocation failed"))?;
         let mut cached_proto = None;
+        // R14: one aggregate bind-byte budget for the whole bind,
+        // charged per payload BEFORE its native copy in the loop below.
+        let mut bind_bytes: usize = 0;
         for index in 0..len_u32 {
             let item = own_array_element(scope, array, index)?;
-            out.push(js_value_to_param_cached(scope, item, &mut cached_proto)?);
+            out.push(js_value_to_param_cached(
+                scope,
+                item,
+                &mut cached_proto,
+                &mut bind_bytes,
+            )?);
         }
         return Ok(Params::positional(out));
     }
@@ -1466,6 +1664,9 @@ fn parse_params<'s>(
         pairs
             .try_reserve_exact(len)
             .map_err(|_| DbOpError::invalid_param("named parameter allocation failed"))?;
+        // R14: aggregate bind-byte budget for the whole named bind
+        // (see the positional branch above).
+        let mut bind_bytes: usize = 0;
         for index in 0..len_u32 {
             let Some(key_val) = keys.get_index(scope, index) else {
                 return Err(DbOpError::invalid_param(
@@ -1484,7 +1685,8 @@ fn parse_params<'s>(
                 "named parameter key must be valid UTF-8",
             )?;
             let prop_val = descriptor_data_value(scope, object, key_str.into())?;
-            let param = js_value_to_param_cached(scope, prop_val, &mut cached_proto)?;
+            let param =
+                js_value_to_param_cached(scope, prop_val, &mut cached_proto, &mut bind_bytes)?;
             pairs.push((name, param));
         }
         return Ok(Params::named(pairs));
@@ -1520,9 +1722,9 @@ fn read_bounded_option_u64(
 fn parse_query_options<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
-) -> Result<(RowLimit, Option<Duration>), DbOpError> {
+) -> Result<(RowLimit, Option<Duration>, bool), DbOpError> {
     if value.is_undefined() || value.is_null() {
-        return Ok((RowLimit::default(), None));
+        return Ok((RowLimit::default(), None, false));
     }
     if value.is_proxy() || !value.is_object() {
         return Err(DbOpError::invalid_param(
@@ -1552,6 +1754,7 @@ fn parse_query_options<'s>(
 
     let mut limit = RowLimit::default();
     let mut timeout: Option<Duration> = None;
+    let mut allow_unused_params = false;
 
     for idx in 0..keys.length() {
         let Some(k_val) = keys.get_index(scope, idx) else {
@@ -1605,6 +1808,32 @@ fn parse_query_options<'s>(
                 )?;
                 timeout = Some(Duration::from_millis(ms));
             }
+            "unusedParams" => {
+                if !prop.is_string() {
+                    return Err(DbOpError::invalid_param(
+                        "options.unusedParams must be \"error\" or \"ignore\"",
+                    ));
+                }
+                let text = copy_v8_string(
+                    scope,
+                    v8::Local::<v8::String>::try_from(prop).map_err(|_| {
+                        DbOpError::invalid_param(
+                            "options.unusedParams must be \"error\" or \"ignore\"",
+                        )
+                    })?,
+                    DbErrorCode::InvalidParam,
+                    "options.unusedParams must be \"error\" or \"ignore\"",
+                )?;
+                allow_unused_params = match text.as_str() {
+                    "ignore" => true,
+                    "error" => false,
+                    _ => {
+                        return Err(DbOpError::invalid_param(
+                            "options.unusedParams must be \"error\" or \"ignore\"",
+                        ));
+                    }
+                };
+            }
             _ => {
                 return Err(DbOpError::invalid_param(
                     "query options contain an unknown field",
@@ -1613,7 +1842,7 @@ fn parse_query_options<'s>(
         }
     }
 
-    Ok((limit, timeout))
+    Ok((limit, timeout, allow_unused_params))
 }
 
 pub(crate) fn u64_to_v8<'s>(
@@ -1728,6 +1957,21 @@ fn row_to_v8<'s>(scope: &mut v8::PinScope<'s, '_>, row: &Row) -> Option<v8::Loca
     Some(object)
 }
 
+/// Like [`row_to_v8`] with pre-allocated column-name keys (DB-04). The caller
+/// must guarantee `keys` match this row's column names in order and count.
+fn row_to_v8_with_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    row: &Row,
+    keys: &[v8::Local<'s, v8::String>],
+) -> Option<v8::Local<'s, v8::Object>> {
+    let object = v8::Object::new(scope);
+    for ((_, value), key) in row.columns().zip(keys.iter()) {
+        let js_value = value_to_v8(scope, value)?;
+        object.create_data_property(scope, (*key).into(), js_value);
+    }
+    Some(object)
+}
+
 /// Guard that recursively zeroizes all JSON string values (including transient
 /// passwords or DSNs) when dropped.
 pub(crate) struct ZeroizeJson(pub(crate) serde_json::Value);
@@ -1754,6 +1998,51 @@ pub(crate) fn zeroize_json_value(val: &mut serde_json::Value) {
         }
         _ => {}
     }
+}
+
+/// Whether a configuration string looks like a DSN (`sqlite:` prefix or any
+/// `scheme://` authority) rather than a JSON configuration document.
+///
+/// Zero-allocation probe: it only inspects the trimmed leading scheme
+/// prefix and NEVER deserializes credential-bearing JSON into an
+/// unzeroized `serde_json::Value` just to classify the input. A valid
+/// JSON configuration always starts with `{` (or another JSON token),
+/// never with a DSN scheme prefix, so a JSON document containing `://`
+/// inside a field value is still not mistaken for a DSN.
+fn looks_like_dsn(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sqlite:"))
+    {
+        return true;
+    }
+    for scheme in [
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "mariadb://",
+        "mssql://",
+        "sqlserver://",
+    ] {
+        if trimmed
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        {
+            return true;
+        }
+    }
+    // Generic fallback: a scheme at the very start followed by `://`.
+    let Some(sep) = trimmed.find("://") else {
+        return false;
+    };
+    let scheme = &trimmed[..sep];
+    !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 /// Normalizes SQLite `:memory:` config (`max_connections: 1`) and translates
@@ -1933,11 +2222,16 @@ async fn op_vael_db_open(
     match Db::open_json(&json).await {
         Ok(db) => {
             let dialect = provider_dialect_str(db.provider_dialect());
+            let max_connections = db.max_connections();
             let rid = state
                 .borrow_mut()
                 .resource_table
                 .add(DbHandleResource::new(db));
-            DbOpOutcome::Handle { id: rid, dialect }
+            DbOpOutcome::Handle {
+                id: rid,
+                dialect,
+                max_connections,
+            }
         }
         Err(error) => DbOpOutcome::Err(error.into()),
     }
@@ -1985,11 +2279,16 @@ async fn op_vael_db_open_sqlite(
     match Db::open_json(&json).await {
         Ok(db) => {
             let dialect = provider_dialect_str(db.provider_dialect());
+            let max_connections = db.max_connections();
             let rid = state
                 .borrow_mut()
                 .resource_table
                 .add(DbHandleResource::new(db));
-            DbOpOutcome::Handle { id: rid, dialect }
+            DbOpOutcome::Handle {
+                id: rid,
+                dialect,
+                max_connections,
+            }
         }
         Err(error) => DbOpOutcome::Err(error.into()),
     }
@@ -2010,7 +2309,7 @@ async fn op_vael_db_execute(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (_limit, timeout) = match options.0 {
+    let (_limit, timeout, allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -2018,7 +2317,10 @@ async fn op_vael_db_execute(
         Ok(db) => db,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    match db.execute_with_timeout(&sql, &params, timeout).await {
+    match db
+        .execute_with_unused_params(&sql, &params, timeout, allow_unused_params)
+        .await
+    {
         Ok(rows_affected) => DbOpOutcome::Execute { rows_affected },
         Err(error) => DbOpOutcome::Err(error.into()),
     }
@@ -2039,7 +2341,7 @@ async fn op_vael_db_query(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (limit, timeout) = match options.0 {
+    let (limit, timeout, allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -2047,7 +2349,10 @@ async fn op_vael_db_query(
         Ok(db) => db,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    match db.query_with_options(&sql, &params, limit, timeout).await {
+    match db
+        .query_with_unused_params(&sql, &params, limit, timeout, allow_unused_params)
+        .await
+    {
         Ok(rows) => DbOpOutcome::Rows(rows),
         Err(error) => DbOpOutcome::Err(error.into()),
     }
@@ -2068,7 +2373,7 @@ async fn op_vael_db_query_one(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (limit, timeout) = match options.0 {
+    let (limit, timeout, allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -2077,7 +2382,7 @@ async fn op_vael_db_query_one(
         Err(err) => return DbOpOutcome::Err(err),
     };
     match db
-        .query_one_with_options(&sql, &params, limit, timeout)
+        .query_one_with_unused_params(&sql, &params, limit, timeout, allow_unused_params)
         .await
     {
         Ok(row) => DbOpOutcome::Row(row),
@@ -2117,6 +2422,28 @@ async fn op_vael_db_close(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -
     DbOpOutcome::Unit
 }
 
+/// R13: synchronous (non-Promise) db close fallback. Removes the
+/// `DbHandleResource`, marks it closed, and initiates pool shutdown
+/// immediately (`initiate_close`), dropping the handle — with ZERO
+/// JS Promises created. Used by `db.js` `close()` when the guarded
+/// async close cannot be submitted, and by GC finalizers. An active
+/// transaction's guard still runs `close_shared` cleanup when it
+/// finishes, exactly like the async close path. Returns whether a
+/// handle was present and removed.
+#[op2(fast)]
+fn op_vael_db_close_sync(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -> bool {
+    let Ok(resource) = state
+        .borrow_mut()
+        .resource_table
+        .take::<DbHandleResource>(rid)
+    else {
+        return false;
+    };
+    resource.closed.store(true, Ordering::SeqCst);
+    resource.db.initiate_close();
+    true
+}
+
 async fn run_tx_task(
     mut tx: vaeljs_dbapi::Transaction<'_>,
     mut receiver: mpsc::Receiver<TxCommand>,
@@ -2128,28 +2455,37 @@ async fn run_tx_task(
                 sql,
                 params,
                 timeout,
+                allow_unused,
                 reply,
             } => {
-                let _ = reply.send(tx.execute_with_timeout(&sql, &params, timeout).await);
+                let _ = reply.send(
+                    tx.execute_with_unused_params(&sql, &params, timeout, allow_unused)
+                        .await,
+                );
             }
             TxCommand::Query {
                 sql,
                 params,
                 limit,
                 timeout,
+                allow_unused,
                 reply,
             } => {
-                let _ = reply.send(tx.query_with_options(&sql, &params, limit, timeout).await);
+                let _ = reply.send(
+                    tx.query_with_unused_params(&sql, &params, limit, timeout, allow_unused)
+                        .await,
+                );
             }
             TxCommand::QueryOne {
                 sql,
                 params,
                 limit,
                 timeout,
+                allow_unused,
                 reply,
             } => {
                 let _ = reply.send(
-                    tx.query_one_with_options(&sql, &params, limit, timeout)
+                    tx.query_one_with_unused_params(&sql, &params, limit, timeout, allow_unused)
                         .await,
                 );
             }
@@ -2306,48 +2642,79 @@ async fn run_tx_task(
                 let _ = reply.send(outcome);
             }
             TxCommand::SavepointRelease { name, reply } => {
-                let outcome = if savepoint_stack.last() != Some(&name) {
-                    Err(DbOpError::new(
+                // R7: mirror SQLite/DBAPI nested LIFO semantics. A
+                // RELEASE of an outer savepoint while inner
+                // savepoints are still on the stack (an ancestor
+                // abort owns the cleanup) is legal: locate the
+                // TOPMOST matching name (case-insensitive, like
+                // SQLite) and truncate AT its index, removing it
+                // and every inner nested savepoint.
+                let idx = savepoint_stack
+                    .iter()
+                    .rposition(|active| active.eq_ignore_ascii_case(&name));
+                let outcome = match idx {
+                    None => Err(DbOpError::new(
                         DbErrorCode::Sql,
                         "savepoint release does not match active savepoint",
-                    ))
-                } else {
-                    match tx.release_savepoint(&name).await {
+                    )),
+                    Some(idx) => match tx.release_savepoint(&name).await {
                         Ok(()) => {
-                            savepoint_stack.pop();
+                            savepoint_stack.truncate(idx);
                             Ok(())
                         }
                         Err(err) if err.database_kind() == Some(ProviderErrorKind::Unsupported) => {
-                            savepoint_stack.pop();
+                            savepoint_stack.truncate(idx);
                             Ok(())
                         }
                         Err(err) => {
                             tx.poison();
                             Err(DbOpError::from(err))
                         }
-                    }
+                    },
                 };
                 let _ = reply.send(outcome);
             }
             TxCommand::SavepointRollback { name, reply } => {
-                let outcome = if savepoint_stack.last() != Some(&name) {
-                    Err(DbOpError::new(
+                // R7: ROLLBACK TO <name> locates the topmost
+                // matching name (case-insensitive) and truncates at
+                // `idx + 1`: <name> itself stays active, every inner
+                // nested savepoint is discarded.
+                let idx = savepoint_stack
+                    .iter()
+                    .rposition(|active| active.eq_ignore_ascii_case(&name));
+                let outcome = match idx {
+                    None => Err(DbOpError::new(
                         DbErrorCode::Sql,
                         "savepoint rollback does not match active savepoint",
-                    ))
-                } else {
-                    match tx.rollback_to_savepoint(&name).await {
-                        Ok(()) => Ok(()),
+                    )),
+                    Some(idx) => match tx.rollback_to_savepoint(&name).await {
+                        Ok(()) => {
+                            savepoint_stack.truncate(idx + 1);
+                            Ok(())
+                        }
                         Err(err) => {
                             tx.poison();
                             Err(DbOpError::from(err))
                         }
-                    }
+                    },
                 };
                 let _ = reply.send(outcome);
             }
             TxCommand::Commit { reply } => {
-                let _ = reply.send(tx.commit().await);
+                if !savepoint_stack.is_empty() {
+                    // Fail closed: committing with pending savepoints would
+                    // race savepoint cleanup/release. The transaction stays
+                    // alive so the caller can release the savepoints or
+                    // roll back explicitly.
+                    let mut err = DbOpError::new(
+                        DbErrorCode::Sql,
+                        "cannot commit transaction while savepoints are still active",
+                    );
+                    err.reason = Some("SavepointsPending");
+                    let _ = reply.send(Err(err));
+                    continue;
+                }
+                let _ = reply.send(tx.commit().await.map_err(DbOpError::from));
                 return;
             }
             TxCommand::Rollback { reply } => {
@@ -2416,6 +2783,7 @@ async fn op_vael_db_tx_begin(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId
             DbOpOutcome::Handle {
                 id: tx_rid,
                 dialect,
+                max_connections: 1,
             }
         }
         Ok(Err(error)) => DbOpOutcome::Err(error.into()),
@@ -2441,7 +2809,7 @@ async fn op_vael_db_tx_execute(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (_limit, timeout) = match options.0 {
+    let (_limit, timeout, allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -2453,6 +2821,7 @@ async fn op_vael_db_tx_execute(
         sql,
         params,
         timeout,
+        allow_unused: allow_unused_params,
         reply,
     })
     .await
@@ -2477,7 +2846,7 @@ async fn op_vael_db_tx_query(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (limit, timeout) = match options.0 {
+    let (limit, timeout, allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -2490,6 +2859,7 @@ async fn op_vael_db_tx_query(
         params,
         limit,
         timeout,
+        allow_unused: allow_unused_params,
         reply,
     })
     .await
@@ -2514,7 +2884,7 @@ async fn op_vael_db_tx_query_one(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (limit, timeout) = match options.0 {
+    let (limit, timeout, allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -2527,6 +2897,7 @@ async fn op_vael_db_tx_query_one(
         params,
         limit,
         timeout,
+        allow_unused: allow_unused_params,
         reply,
     })
     .await
@@ -2544,16 +2915,31 @@ async fn op_vael_db_tx_commit(
     if let Err(err) = ensure_tokio_runtime() {
         return DbOpOutcome::Err(err);
     }
-    let Ok(resource) = state
-        .borrow_mut()
-        .resource_table
-        .take::<TxHandleResource>(tx_rid)
-    else {
-        return DbOpOutcome::Err(DbOpError::closed());
+    // Look up (do not take) the handle first: it is removed only when the
+    // commit succeeds, or when the actor has exited/closed. A
+    // SavepointsPending rejection leaves the actor alive, so the caller
+    // still owns a valid handle and can release savepoints or roll back.
+    let sender = match get_tx(&state, tx_rid) {
+        Ok(sender) => sender,
+        Err(err) => return DbOpOutcome::Err(err),
     };
-    match send_tx_request(resource.sender.clone(), |reply| TxCommand::Commit { reply }).await {
-        Ok(()) => DbOpOutcome::Unit,
-        Err(err) => DbOpOutcome::Err(err),
+    match send_tx_op_request(sender, |reply| TxCommand::Commit { reply }).await {
+        Ok(()) => {
+            let _ = state
+                .borrow_mut()
+                .resource_table
+                .take::<TxHandleResource>(tx_rid);
+            DbOpOutcome::Unit
+        }
+        Err(err) => {
+            if err.reason != Some("SavepointsPending") {
+                let _ = state
+                    .borrow_mut()
+                    .resource_table
+                    .take::<TxHandleResource>(tx_rid);
+            }
+            DbOpOutcome::Err(err)
+        }
     }
 }
 
@@ -2577,6 +2963,24 @@ async fn op_vael_db_tx_rollback(
     })
     .await;
     DbOpOutcome::Unit
+}
+
+/// R12: synchronous (non-Promise) tx abort cleanup fallback.
+/// Removes the `TxHandleResource` from the resource table,
+/// dropping the handle so the native actor's receiver closes and
+/// the actor rolls back + releases its connection immediately —
+/// with ZERO JS Promise created. Used by `db.js` rollback cleanup
+/// paths when the guarded async rollback cannot even be submitted
+/// (a locked non-configurable Promise descriptor makes
+/// `callNativeOp` fail closed first). Returns whether a handle
+/// was present and removed.
+#[op2(fast)]
+fn op_vael_db_tx_abort_sync(state: Rc<RefCell<OpState>>, #[smi] tx_rid: ResourceId) -> bool {
+    state
+        .borrow_mut()
+        .resource_table
+        .take::<TxHandleResource>(tx_rid)
+        .is_ok()
 }
 
 #[op2]
@@ -2683,7 +3087,7 @@ async fn op_vael_db_query_execute(
         Ok(q) => q,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (_limit, timeout) = match options.0 {
+    let (_limit, timeout, _allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -2744,7 +3148,7 @@ async fn op_vael_db_query_all(
         Ok(q) => q,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (limit, timeout) = match options.0 {
+    let (limit, timeout, _allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -2809,7 +3213,7 @@ async fn op_vael_db_query_first(
         Ok(q) => q,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (limit, timeout) = match options.0 {
+    let (limit, timeout, _allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -2874,7 +3278,7 @@ async fn op_vael_db_query_strict_one(
         Ok(q) => q,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (limit, timeout) = match options.0 {
+    let (limit, timeout, _allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -2939,7 +3343,7 @@ async fn op_vael_db_query_one_cardinality(
         Ok(q) => q,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (limit, timeout) = match options.0 {
+    let (limit, timeout, _allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -3004,7 +3408,7 @@ async fn op_vael_db_query_exists(
         Ok(q) => q,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let (limit, timeout) = match options.0 {
+    let (limit, timeout, _allow_unused_params) = match options.0 {
         Ok(opts) => opts,
         Err(err) => return DbOpOutcome::Err(err),
     };
@@ -3058,7 +3462,9 @@ deno_core::extension!(
         op_vael_db_query,
         op_vael_db_query_one,
         op_vael_db_close,
+        op_vael_db_close_sync,
         op_vael_db_is_proxy,
+        op_vael_db_tx_abort_sync,
         op_vael_db_tx_begin,
         op_vael_db_tx_execute,
         op_vael_db_tx_query,

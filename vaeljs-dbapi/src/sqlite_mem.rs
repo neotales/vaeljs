@@ -39,7 +39,8 @@ use rusqlite::{
 
 struct AsyncLockState {
     locked: bool,
-    waiters: VecDeque<Waker>,
+    waiters: VecDeque<(u64, Waker)>,
+    next_waiter_id: u64,
 }
 
 struct AsyncLock {
@@ -52,6 +53,7 @@ impl AsyncLock {
             state: Mutex::new(AsyncLockState {
                 locked: false,
                 waiters: VecDeque::new(),
+                next_waiter_id: 1,
             }),
         }
     }
@@ -59,6 +61,8 @@ impl AsyncLock {
     fn lock(self: &Arc<Self>) -> LockFuture {
         LockFuture {
             lock: Arc::clone(self),
+            waiter_id: None,
+            acquired: false,
         }
     }
 
@@ -71,7 +75,7 @@ impl AsyncLock {
             state.locked = false;
             std::mem::take(&mut state.waiters)
         };
-        for waker in waiters {
+        for (_id, waker) in waiters {
             waker.wake();
         }
     }
@@ -79,28 +83,77 @@ impl AsyncLock {
 
 struct LockFuture {
     lock: Arc<AsyncLock>,
+    waiter_id: Option<u64>,
+    acquired: bool,
+}
+
+impl Drop for LockFuture {
+    fn drop(&mut self) {
+        // Remove a cancelled waiter's entry so repeated cancelled
+        // acquisitions cannot grow `waiters` without bound.
+        if self.acquired {
+            return;
+        }
+        if let Some(id) = self.waiter_id {
+            let mut state = self
+                .lock
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.waiters.retain(|(wid, _)| *wid != id);
+        }
+    }
 }
 
 impl Future for LockFuture {
     type Output = AsyncLockGuard;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self
-            .lock
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.locked {
-            state.locked = true;
-            return Poll::Ready(AsyncLockGuard {
-                lock: Arc::clone(&self.lock),
-            });
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        enum Action {
+            Acquire,
+            Wait(u64),
         }
-        let waker = cx.waker();
-        if !state.waiters.iter().any(|w| w.will_wake(waker)) {
-            state.waiters.push_back(waker.clone());
+        let existing_id = self.waiter_id;
+        let action = {
+            let mut state = self
+                .lock
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.locked {
+                state.locked = true;
+                Action::Acquire
+            } else {
+                let waker = cx.waker();
+                let waiter_id = existing_id.unwrap_or_else(|| {
+                    let id = state.next_waiter_id;
+                    state.next_waiter_id = state.next_waiter_id.wrapping_add(1).max(1);
+                    id
+                });
+                // Key strictly by `waiter_id`: never deduplicate distinct
+                // waiters that happen to share a waker (`will_wake`), or
+                // cancelling one waiter would drop the other's wake
+                // registration and strand it forever.
+                if let Some(entry) = state.waiters.iter_mut().find(|(wid, _)| *wid == waiter_id) {
+                    entry.1 = waker.clone();
+                } else {
+                    state.waiters.push_back((waiter_id, waker.clone()));
+                }
+                Action::Wait(waiter_id)
+            }
+        };
+        match action {
+            Action::Acquire => {
+                self.acquired = true;
+                Poll::Ready(AsyncLockGuard {
+                    lock: Arc::clone(&self.lock),
+                })
+            }
+            Action::Wait(waiter_id) => {
+                self.waiter_id = Some(waiter_id);
+                Poll::Pending
+            }
         }
-        Poll::Pending
     }
 }
 
@@ -342,6 +395,24 @@ impl Drop for AbortGuard<'_> {
     }
 }
 
+/// Poisons the owning transaction if a dispatched future is dropped
+/// (cancelled) before its reply arrives: the worker may still apply the
+/// write, so a later commit must fail closed.
+struct DispatchCancelGuard {
+    poison: Option<Arc<AtomicBool>>,
+    completed: bool,
+}
+
+impl Drop for DispatchCancelGuard {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Some(flag) = &self.poison
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 struct PoolInner {
     sender: Option<mpsc::Sender<Command>>,
     closed: bool,
@@ -496,6 +567,8 @@ impl InMemorySqlitePool {
             _guard: guard,
             in_transaction: false,
             needs_rollback: false,
+            tx_poisoned_flag: Arc::new(AtomicBool::new(false)),
+            stmt_counter: AtomicU64::new(1),
         })
     }
 }
@@ -611,6 +684,8 @@ struct InMemorySession {
     _guard: AsyncLockGuard,
     in_transaction: bool,
     needs_rollback: bool,
+    tx_poisoned_flag: Arc<AtomicBool>,
+    stmt_counter: AtomicU64,
 }
 
 impl Drop for InMemorySession {
@@ -627,14 +702,20 @@ impl InMemorySession {
         &self,
         make_cmd: impl FnOnce(u64, OneshotSender<Result<T, DbError>>) -> Command,
         disconnect: ErrorKind,
+        poison_on_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<T, DbError> {
         let op_id = self.pool.next_op();
         let (tx, rx) = oneshot();
         if self.sender.send(make_cmd(op_id, tx)).is_err() {
             return Err(DbError::new(ErrorKind::Connection));
         }
+        let mut cancel_guard = DispatchCancelGuard {
+            poison: poison_on_cancel,
+            completed: false,
+        };
         let guard = AbortGuard::new(op_id, &self.pool.cancelled_op_id, &self.pool.interrupt);
         let delivered = rx.await;
+        cancel_guard.completed = true;
         guard.disarm();
         match delivered {
             Ok(result) => result,
@@ -662,10 +743,46 @@ impl InMemorySession {
         ))
     }
 
+    /// Rolls back any abandoned transaction left by a dropped
+    /// `InMemoryTransaction` before the session is reused, so a later
+    /// ordinary statement can never execute inside that transaction.
+    async fn ensure_no_abandoned_tx(&mut self) -> Result<(), DbError> {
+        if !(self.needs_rollback || self.in_transaction) {
+            return Ok(());
+        }
+        let res = self
+            .dispatch(
+                |op_id, reply| Command::Rollback { op_id, reply },
+                ErrorKind::Connection,
+                None,
+            )
+            .await;
+        self.in_transaction = false;
+        self.needs_rollback = res.is_err();
+        res
+    }
+
+    fn next_stmt_savepoint_name(&self) -> String {
+        let n = self.stmt_counter.fetch_add(1, Ordering::Relaxed);
+        format!("__vael_stmt_{n}")
+    }
+
+    fn poison_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.tx_poisoned_flag)
+    }
+
     async fn begin_tx<'a>(
         &'a mut self,
         immediate: bool,
     ) -> Result<Box<dyn Transaction<'a> + 'a>, DbError> {
+        self.ensure_no_abandoned_tx().await?;
+        // Arm rollback BEFORE dispatching BEGIN: if this future is dropped
+        // after the worker executes BEGIN but before the reply is awaited,
+        // the session still knows an untracked transaction may exist and
+        // the next operation rolls it back instead of running inside it.
+        // (A failed BEGIN leaves autocommit intact, so that later rollback
+        // is a harmless no-op on the worker.)
+        self.needs_rollback = true;
         self.dispatch(
             |op_id, reply| Command::Begin {
                 op_id,
@@ -673,13 +790,15 @@ impl InMemorySession {
                 reply,
             },
             ErrorKind::Connection,
+            None,
         )
         .await?;
+        self.tx_poisoned_flag.store(false, Ordering::Release);
         self.in_transaction = true;
         self.needs_rollback = true;
         Ok(Box::new(InMemoryTransaction {
             session: self,
-            savepoint_depth: 0,
+            savepoint_stack: Vec::new(),
             poisoned: false,
             done: false,
         }))
@@ -697,6 +816,7 @@ impl Session for InMemorySession {
         mut options: QueryOptions,
     ) -> DbFuture<'a, u64> {
         Box::pin(async move {
+            self.ensure_no_abandoned_tx().await?;
             options.prepare_execute_provider(PoolDefaults::default())?;
             check_timeout(options.provider_execute_options())?;
             if let Some(ms) = busy_timeout_assignment_ms(sql) {
@@ -708,6 +828,7 @@ impl Session for InMemorySession {
                         reply,
                     },
                     ErrorKind::WriteOutcomeUnknown,
+                    None,
                 )
                 .await?;
                 return Ok(0);
@@ -722,6 +843,7 @@ impl Session for InMemorySession {
                     reply,
                 },
                 ErrorKind::WriteOutcomeUnknown,
+                None,
             )
             .await
         })
@@ -733,6 +855,7 @@ impl Session for InMemorySession {
         mut options: QueryOptions,
     ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
         Box::pin(async move {
+            self.ensure_no_abandoned_tx().await?;
             let limit = options.prepare_provider(PoolDefaults::default())?;
             check_timeout(options.provider_execute_options())?;
             let (sql, parameters) = self.prepare_statement(&options, sql)?;
@@ -747,6 +870,7 @@ impl Session for InMemorySession {
                         reply,
                     },
                     ErrorKind::WriteOutcomeUnknown,
+                    None,
                 )
                 .await?;
             Ok(Box::new(BufferedReader::new(rows)) as Box<dyn Reader + 'a>)
@@ -766,6 +890,7 @@ impl Session for InMemorySession {
         mut options: QueryOptions,
     ) -> DbFuture<'a, ()> {
         Box::pin(async move {
+            self.ensure_no_abandoned_tx().await?;
             options.prepare_script_provider(PoolDefaults::default())?;
             check_timeout(options.provider_execute_options())?;
             check_trusted_script(sql)?;
@@ -778,6 +903,7 @@ impl Session for InMemorySession {
                     reply,
                 },
                 ErrorKind::WriteOutcomeUnknown,
+                None,
             )
             .await
         })
@@ -802,17 +928,202 @@ impl ImmediateTransaction for InMemorySession {
     }
 }
 
+/// Whether a statement error leaves the physical SQLite transaction unusable.
+///
+/// Statement-local failures (a constraint violation, busy/locked, row-limit
+/// overflow, invalid argument, unsupported, or server error) do not abort a
+/// SQLite transaction: the failed statement is rolled back to its implicit
+/// per-statement savepoint and earlier statements in the transaction remain
+/// committable. This also covers errors that could otherwise leave partial
+/// writes (`ON CONFLICT FAIL`, `RETURNING` overflow) because the savepoint
+/// rollback discards them. If that rollback/release itself fails, the
+/// transaction is poisoned fail-closed. This mirrors the
+/// `reject` policy of the published `neotales-dbapi-sqlite` provider
+/// (`session.rs`). Every other kind may have lost the connection/worker or
+/// left the write outcome unknown, so the transaction is poisoned fail-closed.
+fn poisons_transaction(kind: ErrorKind) -> bool {
+    !matches!(
+        kind,
+        ErrorKind::Constraint
+            | ErrorKind::Busy
+            | ErrorKind::Overflow
+            | ErrorKind::InvalidArgument
+            | ErrorKind::Unsupported
+            | ErrorKind::Server
+    )
+}
+
 struct InMemoryTransaction<'session> {
     session: &'session mut InMemorySession,
-    savepoint_depth: usize,
+    // Public (caller-opened) savepoints, in opening order, normalized to
+    // lowercase (SQLite savepoint names are case-insensitive). This models
+    // SQLite's nested-savepoint stack exactly: `RELEASE SAVEPOINT a`
+    // removes `a` AND every savepoint opened after it, while
+    // `ROLLBACK TO SAVEPOINT a` discards only the inner savepoints and
+    // keeps `a` itself active. The implicit per-statement savepoints
+    // (`begin_stmt_savepoint` et al.) are transient, are released before
+    // the next operation, and are deliberately not tracked here.
+    savepoint_stack: Vec<String>,
     poisoned: bool,
     done: bool,
+}
+
+/// Pushes a newly opened savepoint onto the stack (normalized).
+fn push_savepoint(stack: &mut Vec<String>, name: &str) {
+    stack.push(name.to_ascii_lowercase());
+}
+
+/// Applies SQLite `RELEASE SAVEPOINT <name>` stack semantics: truncate
+/// at the topmost (last) matching `<name>`, removing it and every
+/// savepoint opened after it. A missing name is a no-op here (the
+/// native `RELEASE` will already have failed in that case).
+fn release_savepoint_from_stack(stack: &mut Vec<String>, name: &str) {
+    let normalized = name.to_ascii_lowercase();
+    if let Some(idx) = stack.iter().rposition(|open| *open == normalized) {
+        stack.truncate(idx);
+    }
+}
+
+/// Applies SQLite `ROLLBACK TO SAVEPOINT <name>` stack semantics:
+/// truncate to just past the topmost matching `<name>`, discarding
+/// inner savepoints while keeping `<name>` itself active.
+fn rollback_to_savepoint_in_stack(stack: &mut Vec<String>, name: &str) {
+    let normalized = name.to_ascii_lowercase();
+    if let Some(idx) = stack.iter().rposition(|open| *open == normalized) {
+        stack.truncate(idx + 1);
+    }
 }
 
 impl Drop for InMemoryTransaction<'_> {
     fn drop(&mut self) {
         if !self.done {
             self.session.needs_rollback = true;
+        }
+    }
+}
+
+impl<'session> InMemoryTransaction<'session> {
+    fn sync_poison(&mut self) {
+        if self.session.tx_poisoned_flag.load(Ordering::Acquire) {
+            self.poisoned = true;
+        }
+    }
+
+    fn poisoned_now(&mut self) -> bool {
+        self.sync_poison();
+        self.poisoned
+    }
+
+    /// Whether any public savepoint is still open on this transaction.
+    /// COMMIT with savepoints pending is rejected (poisoned) because the
+    /// native `COMMIT` would implicitly release them and could commit
+    /// work the caller intended to roll back to a savepoint.
+    fn savepoints_pending(&self) -> bool {
+        !self.savepoint_stack.is_empty()
+    }
+
+    /// Opens the implicit per-statement savepoint that makes a failed
+    /// statement atomic even inside a transaction: `ON CONFLICT FAIL`
+    /// partial writes and `RETURNING` row-limit overflow are rolled back to
+    /// this savepoint on error instead of silently committing.
+    async fn begin_stmt_savepoint(&mut self) -> Result<String, DbError> {
+        let name = self.session.next_stmt_savepoint_name();
+        let sql = format!("SAVEPOINT \"{name}\"");
+        let res = self
+            .session
+            .dispatch(
+                |op_id, reply| Command::Execute {
+                    op_id,
+                    sql,
+                    parameters: Vec::new(),
+                    in_transaction: true,
+                    reply,
+                },
+                ErrorKind::WriteOutcomeUnknown,
+                Some(self.session.poison_flag()),
+            )
+            .await;
+        self.sync_poison();
+        match res {
+            Ok(_) => Ok(name),
+            Err(err) => {
+                self.poisoned = true;
+                Err(err)
+            }
+        }
+    }
+
+    async fn release_stmt_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        let owned = name.to_owned();
+        let sql = format!("RELEASE SAVEPOINT \"{owned}\"");
+        let res = self
+            .session
+            .dispatch(
+                |op_id, reply| Command::Execute {
+                    op_id,
+                    sql,
+                    parameters: Vec::new(),
+                    in_transaction: true,
+                    reply,
+                },
+                ErrorKind::WriteOutcomeUnknown,
+                Some(self.session.poison_flag()),
+            )
+            .await;
+        self.sync_poison();
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.poisoned = true;
+                Err(err)
+            }
+        }
+    }
+
+    async fn rollback_stmt_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        let owned = name.to_owned();
+        let sql = format!("ROLLBACK TO SAVEPOINT \"{owned}\"");
+        let res = self
+            .session
+            .dispatch(
+                |op_id, reply| Command::Execute {
+                    op_id,
+                    sql,
+                    parameters: Vec::new(),
+                    in_transaction: true,
+                    reply,
+                },
+                ErrorKind::WriteOutcomeUnknown,
+                Some(self.session.poison_flag()),
+            )
+            .await;
+        self.sync_poison();
+        if let Err(err) = res {
+            self.poisoned = true;
+            return Err(err);
+        }
+        let sql = format!("RELEASE SAVEPOINT \"{owned}\"");
+        let res = self
+            .session
+            .dispatch(
+                |op_id, reply| Command::Execute {
+                    op_id,
+                    sql,
+                    parameters: Vec::new(),
+                    in_transaction: true,
+                    reply,
+                },
+                ErrorKind::WriteOutcomeUnknown,
+                Some(self.session.poison_flag()),
+            )
+            .await;
+        self.sync_poison();
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.poisoned = true;
+                Err(err)
+            }
         }
     }
 }
@@ -828,12 +1139,13 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
         mut options: QueryOptions,
     ) -> DbFuture<'a, u64> {
         Box::pin(async move {
-            if self.poisoned {
+            if self.poisoned_now() {
                 return Err(DbError::new(ErrorKind::Connection));
             }
             options.prepare_execute_provider(PoolDefaults::default())?;
             check_timeout(options.provider_execute_options())?;
             let (sql, parameters) = self.session.prepare_statement(&options, sql)?;
+            let sp = self.begin_stmt_savepoint().await?;
             let res = self
                 .session
                 .dispatch(
@@ -845,14 +1157,23 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
                         reply,
                     },
                     ErrorKind::WriteOutcomeUnknown,
+                    Some(self.session.poison_flag()),
                 )
                 .await;
-            if let Err(ref err) = res
-                && !(self.savepoint_depth > 0 && err.kind() == ErrorKind::Constraint)
-            {
-                self.poisoned = true;
+            self.sync_poison();
+            match res {
+                Ok(value) => {
+                    self.release_stmt_savepoint(&sp).await?;
+                    Ok(value)
+                }
+                Err(err) => {
+                    let _ = self.rollback_stmt_savepoint(&sp).await;
+                    if poisons_transaction(err.kind()) {
+                        self.poisoned = true;
+                    }
+                    Err(err)
+                }
             }
-            res
         })
     }
 
@@ -862,13 +1183,14 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
         mut options: QueryOptions,
     ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
         Box::pin(async move {
-            if self.poisoned {
+            if self.poisoned_now() {
                 return Err(DbError::new(ErrorKind::Connection));
             }
             let limit = options.prepare_provider(PoolDefaults::default())?;
             check_timeout(options.provider_execute_options())?;
             let (sql, parameters) = self.session.prepare_statement(&options, sql)?;
-            match self
+            let sp = self.begin_stmt_savepoint().await?;
+            let res = self
                 .session
                 .dispatch(
                     |op_id, reply| Command::Fetch {
@@ -880,12 +1202,18 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
                         reply,
                     },
                     ErrorKind::WriteOutcomeUnknown,
+                    Some(self.session.poison_flag()),
                 )
-                .await
-            {
-                Ok(rows) => Ok(Box::new(BufferedReader::new(rows)) as Box<dyn Reader + 'a>),
+                .await;
+            self.sync_poison();
+            match res {
+                Ok(rows) => {
+                    self.release_stmt_savepoint(&sp).await?;
+                    Ok(Box::new(BufferedReader::new(rows)) as Box<dyn Reader + 'a>)
+                }
                 Err(err) => {
-                    if !(self.savepoint_depth > 0 && err.kind() == ErrorKind::Constraint) {
+                    let _ = self.rollback_stmt_savepoint(&sp).await;
+                    if poisons_transaction(err.kind()) {
                         self.poisoned = true;
                     }
                     Err(err)
@@ -895,7 +1223,7 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
     }
 
     fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
-        if self.poisoned {
+        if self.poisoned || self.session.tx_poisoned_flag.load(Ordering::Acquire) {
             return Err(DbError::new(ErrorKind::Connection));
         }
         check_trusted_script(sql)
@@ -907,13 +1235,14 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
         mut options: QueryOptions,
     ) -> DbFuture<'a, ()> {
         Box::pin(async move {
-            if self.poisoned {
+            if self.poisoned_now() {
                 return Err(DbError::new(ErrorKind::Connection));
             }
             options.prepare_script_provider(PoolDefaults::default())?;
             check_timeout(options.provider_execute_options())?;
             check_trusted_script(sql)?;
             let owned = sql.to_owned();
+            let sp = self.begin_stmt_savepoint().await?;
             let res = self
                 .session
                 .dispatch(
@@ -924,24 +1253,40 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
                         reply,
                     },
                     ErrorKind::WriteOutcomeUnknown,
+                    Some(self.session.poison_flag()),
                 )
                 .await;
-            if res.is_err() {
-                self.poisoned = true;
+            self.sync_poison();
+            match res {
+                Ok(()) => {
+                    self.release_stmt_savepoint(&sp).await?;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = self.rollback_stmt_savepoint(&sp).await;
+                    if poisons_transaction(err.kind()) {
+                        self.poisoned = true;
+                    }
+                    Err(err)
+                }
             }
-            res
         })
     }
 
     fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
         Box::pin(async move {
             let mut this = *self;
+            this.sync_poison();
+            if this.savepoints_pending() {
+                this.poisoned = true;
+            }
             if this.poisoned {
                 let _ = this
                     .session
                     .dispatch(
                         |op_id, reply| Command::Rollback { op_id, reply },
                         ErrorKind::Connection,
+                        None,
                     )
                     .await;
                 this.session.in_transaction = false;
@@ -954,6 +1299,7 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
                 .dispatch(
                     |op_id, reply| Command::Commit { op_id, reply },
                     ErrorKind::CommitOutcomeUnknown,
+                    None,
                 )
                 .await;
             this.session.in_transaction = false;
@@ -971,6 +1317,7 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
                 .dispatch(
                     |op_id, reply| Command::Rollback { op_id, reply },
                     ErrorKind::Connection,
+                    None,
                 )
                 .await;
             this.session.in_transaction = false;
@@ -982,7 +1329,7 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
 
     fn savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
         Box::pin(async move {
-            if self.poisoned {
+            if self.poisoned_now() {
                 return Err(DbError::new(ErrorKind::Connection));
             }
             let ident = Ident::new(name)?;
@@ -998,11 +1345,13 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
                         reply,
                     },
                     ErrorKind::WriteOutcomeUnknown,
+                    Some(self.session.poison_flag()),
                 )
                 .await;
+            self.sync_poison();
             match res {
                 Ok(_) => {
-                    self.savepoint_depth += 1;
+                    push_savepoint(&mut self.savepoint_stack, name);
                     Ok(())
                 }
                 Err(err) => {
@@ -1015,7 +1364,7 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
 
     fn release_savepoint_async<'tx>(&'tx mut self, name: &'tx str) -> DbFuture<'tx, ()> {
         Box::pin(async move {
-            if self.poisoned {
+            if self.poisoned_now() {
                 return Err(DbError::new(ErrorKind::Connection));
             }
             let ident = Ident::new(name)?;
@@ -1032,11 +1381,15 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
                         reply,
                     },
                     ErrorKind::WriteOutcomeUnknown,
+                    Some(self.session.poison_flag()),
                 )
                 .await;
+            self.sync_poison();
             match res {
                 Ok(_) => {
-                    self.savepoint_depth = self.savepoint_depth.saturating_sub(1);
+                    // SQLite `RELEASE SAVEPOINT <name>` also releases
+                    // every savepoint opened after `<name>`.
+                    release_savepoint_from_stack(&mut self.savepoint_stack, name);
                     Ok(())
                 }
                 Err(err) => {
@@ -1062,17 +1415,29 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
                         reply,
                     },
                     ErrorKind::WriteOutcomeUnknown,
+                    Some(self.session.poison_flag()),
                 )
                 .await;
-            if res.is_err() {
-                self.poisoned = true;
+            self.sync_poison();
+            match res {
+                Ok(_) => {
+                    // SQLite `ROLLBACK TO SAVEPOINT <name>` discards
+                    // savepoints opened after `<name>` but keeps
+                    // `<name>` itself active.
+                    rollback_to_savepoint_in_stack(&mut self.savepoint_stack, name);
+                    Ok(())
+                }
+                Err(err) => {
+                    self.poisoned = true;
+                    Err(err)
+                }
             }
-            res.map(|_| ())
         })
     }
 
     fn poison(&mut self) {
         self.poisoned = true;
+        self.session.tx_poisoned_flag.store(true, Ordering::Release);
     }
 }
 
@@ -1249,9 +1614,19 @@ fn run_execute(
             .prepare_cached(sql)
             .map_err(|error| map_write_error(&error))?;
         bind_parameters(&mut statement, parameters)?;
-        let changed = statement
-            .raw_execute()
-            .map_err(|error| map_write_error(&error))?;
+        // A read-only statement (SELECT/PRAGMA read/WITH...SELECT) cannot have
+        // dispatched a write, so `ExecuteReturnedResults` from `execute()` is a
+        // plain invalid-argument misuse ("use query()"), not an unknown write
+        // outcome. A writing statement with RETURNING keeps the conservative
+        // `WriteOutcomeUnknown` mapping because it may already have applied.
+        let readonly = statement.readonly();
+        let changed = statement.raw_execute().map_err(|error| {
+            if readonly && matches!(error, SqliteError::ExecuteReturnedResults) {
+                map_sqlite_error(&error)
+            } else {
+                map_write_error(&error)
+            }
+        })?;
         u64::try_from(changed).map_err(|_| DbError::new(ErrorKind::Overflow))
     })();
     if in_transaction && connection.is_autocommit() {
@@ -1411,6 +1786,9 @@ fn map_sqlite_code(code: ErrorCode, extended_code: i32) -> DbError {
         ErrorCode::TooBig => ErrorKind::Overflow,
         ErrorCode::TypeMismatch => ErrorKind::Decode,
         ErrorCode::ApiMisuse | ErrorCode::ParameterOutOfRange => ErrorKind::InvalidArgument,
+        // SQLITE_ERROR (1) covers syntax errors and missing tables/columns;
+        // the statement never dispatched, mirroring the published provider.
+        ErrorCode::Unknown if extended_code & 0xff == 1 => ErrorKind::InvalidArgument,
         ErrorCode::AuthorizationForStatementDenied | ErrorCode::NoLargeFileSupport => {
             ErrorKind::Unsupported
         }
@@ -1865,7 +2243,7 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
 
     struct CountWake(AtomicUsize);
@@ -1913,5 +2291,181 @@ mod tests {
             Poll::Pending => panic!("subsequent waiter must not starve after cancelled waiter"),
         };
         drop(guard3);
+    }
+
+    #[test]
+    fn dispatch_cancel_guard_poisons_flag_only_when_incomplete() {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = super::DispatchCancelGuard {
+                poison: Some(std::sync::Arc::clone(&flag)),
+                completed: false,
+            };
+            guard.completed = true;
+        }
+        assert!(
+            !flag.load(Ordering::Relaxed),
+            "completed dispatch must not poison"
+        );
+        {
+            let _guard = super::DispatchCancelGuard {
+                poison: Some(std::sync::Arc::clone(&flag)),
+                completed: false,
+            };
+        }
+        assert!(
+            flag.load(Ordering::Relaxed),
+            "dropped in-flight dispatch must poison"
+        );
+    }
+
+    #[test]
+    fn cancelled_lock_waiters_do_not_accumulate() {
+        let lock = Arc::new(AsyncLock::new());
+        let waker = Waker::from(Arc::new(CountWake(AtomicUsize::new(0))));
+        let mut cx = Context::from_waker(&waker);
+        let mut holder = lock.lock();
+        let guard = match Pin::new(&mut holder).poll(&mut cx) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("holder should acquire"),
+        };
+        for _ in 0..16 {
+            let mut waiter = lock.lock();
+            assert!(Pin::new(&mut waiter).poll(&mut cx).is_pending());
+            drop(waiter);
+        }
+        assert_eq!(
+            lock.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .waiters
+                .len(),
+            0,
+            "cancelled waiters must be removed from the queue"
+        );
+        drop(guard);
+        let mut next = lock.lock();
+        assert!(
+            matches!(Pin::new(&mut next).poll(&mut cx), Poll::Ready(_)),
+            "lock must remain usable after cancelled waiters"
+        );
+    }
+
+    #[test]
+    fn cancelling_one_of_two_waiters_sharing_a_waker_keeps_the_other() {
+        let lock = Arc::new(AsyncLock::new());
+        let holder_waker = Waker::from(Arc::new(CountWake(AtomicUsize::new(0))));
+        let shared = Arc::new(CountWake(AtomicUsize::new(0)));
+        let shared_waker = Waker::from(Arc::clone(&shared));
+        let mut cx_holder = Context::from_waker(&holder_waker);
+        let mut cx_shared = Context::from_waker(&shared_waker);
+
+        let mut holder = lock.lock();
+        let guard = match Pin::new(&mut holder).poll(&mut cx_holder) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => panic!("holder should acquire"),
+        };
+
+        // Two distinct waiters sharing the SAME waker.
+        let mut waiter1 = lock.lock();
+        assert!(Pin::new(&mut waiter1).poll(&mut cx_shared).is_pending());
+        let mut waiter2 = lock.lock();
+        assert!(Pin::new(&mut waiter2).poll(&mut cx_shared).is_pending());
+        assert_eq!(
+            lock.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .waiters
+                .len(),
+            2,
+            "distinct waiters must not be deduplicated by shared waker"
+        );
+
+        // Cancel waiter #1, then unlock: waiter #2 must still be woken.
+        drop(waiter1);
+        let before = shared.0.load(Ordering::Relaxed);
+        drop(guard);
+        assert!(
+            shared.0.load(Ordering::Relaxed) > before,
+            "surviving waiter sharing the waker must still be woken after sibling cancel"
+        );
+        let guard2 = match Pin::new(&mut waiter2).poll(&mut cx_shared) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => panic!("surviving waiter must acquire after sibling cancel"),
+        };
+        drop(guard2);
+    }
+
+    #[test]
+    fn begin_tx_arms_rollback_before_begin_dispatch_completes() {
+        let pool =
+            super::InMemorySqlitePool::open(std::time::Duration::from_secs(5)).expect("pool opens");
+        let (sender, _rx) = std::sync::mpsc::channel();
+        let mut session = super::InMemorySession {
+            pool: Arc::clone(&pool),
+            sender,
+            _guard: super::AsyncLockGuard {
+                lock: Arc::clone(&pool.gate),
+            },
+            in_transaction: false,
+            needs_rollback: false,
+            tx_poisoned_flag: Arc::new(AtomicBool::new(false)),
+            stmt_counter: std::sync::atomic::AtomicU64::new(1),
+        };
+        let waker = Waker::from(Arc::new(CountWake(AtomicUsize::new(0))));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = Box::pin(session.begin_tx(false));
+        // The BEGIN command is queued to the (never-drained) dummy channel,
+        // so the future must stay pending -- but rollback is already armed.
+        assert!(
+            Pin::new(&mut fut).poll(&mut cx).is_pending(),
+            "begin with no worker draining must stay pending"
+        );
+        drop(fut);
+        assert!(
+            session.needs_rollback,
+            "dropping begin_tx after dispatch must leave rollback armed for the next operation"
+        );
+    }
+
+    #[test]
+    fn savepoint_stack_release_outer_removes_inner_and_rollback_to_keeps_named() {
+        // `SAVEPOINT a; SAVEPOINT b; RELEASE SAVEPOINT a` removes both
+        // `a` and the nested `b` (SQLite semantics), so a following
+        // COMMIT must not be rejected as savepoints-pending. Names are
+        // matched case-insensitively.
+        let mut stack: Vec<String> = Vec::new();
+        super::push_savepoint(&mut stack, "A");
+        super::push_savepoint(&mut stack, "b");
+        assert_eq!(stack, ["a", "b"]);
+        super::release_savepoint_from_stack(&mut stack, "a");
+        assert!(
+            stack.is_empty(),
+            "RELEASE of the outer savepoint must clear nested savepoints too: {stack:?}"
+        );
+
+        // `SAVEPOINT a; SAVEPOINT b; ROLLBACK TO SAVEPOINT a` discards
+        // `b` but keeps `a` active; releasing `a` afterwards clears all.
+        let mut stack: Vec<String> = Vec::new();
+        super::push_savepoint(&mut stack, "a");
+        super::push_savepoint(&mut stack, "B");
+        super::rollback_to_savepoint_in_stack(&mut stack, "A");
+        assert_eq!(
+            stack,
+            ["a"],
+            "ROLLBACK TO must keep the named savepoint active: {stack:?}"
+        );
+        super::release_savepoint_from_stack(&mut stack, "a");
+        assert!(stack.is_empty(), "stack must be empty after release");
+
+        // Duplicate names: release/rollback target the topmost match.
+        let mut stack: Vec<String> = Vec::new();
+        super::push_savepoint(&mut stack, "x");
+        super::push_savepoint(&mut stack, "y");
+        super::push_savepoint(&mut stack, "X");
+        super::rollback_to_savepoint_in_stack(&mut stack, "x");
+        assert_eq!(stack, ["x", "y", "x"]);
+        super::release_savepoint_from_stack(&mut stack, "x");
+        assert_eq!(stack, ["x", "y"]);
     }
 }

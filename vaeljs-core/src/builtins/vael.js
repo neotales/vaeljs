@@ -140,6 +140,66 @@
     const typedArrayToStringTag = Function.prototype.call.bind(
         Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get,
     );
+    // Raw (uncurried) internal-slot getters + methods for `vael:db`:
+    // captured here, before user code, and handed to `db.js` through
+    // `vaelEnv` so genuine-instance checks dispatch through these
+    // exact functions (applied via the captured `Reflect.apply`)
+    // even when globals/prototypes were replaced before the first
+    // dynamic import of `vael:db`.
+    const typedArrayBufferGet = Object.getOwnPropertyDescriptor(typedArrayProto, "buffer").get;
+    const typedArrayByteOffsetGet =
+        Object.getOwnPropertyDescriptor(typedArrayProto, "byteOffset").get;
+    const typedArrayByteLengthGet =
+        Object.getOwnPropertyDescriptor(typedArrayProto, "byteLength").get;
+    const typedArrayToStringTagGet =
+        Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get;
+    const uint8Set = Uint8Array.prototype.set;
+    const makeDate = Date;
+    const dateGetTime = Date.prototype.getTime;
+    // R7: bootstrap-captured `Object.getPrototypeOf` for `vael:db`
+    // (handed through `vaelEnv`), so `db.js` never needs to read or
+    // call the mutable global when the host supplied every other
+    // bootstrap getter.
+    const bootObjectGetPrototypeOf = Object.getPrototypeOf;
+    // R9: bootstrap-captured raw `String.prototype.charCodeAt` for
+    // `vael:db` (handed through `vaelEnv` -> `builtins.rs`
+    // `bootStringCharCodeAt`), so a replacement installed before the
+    // first dynamic import of `vael:db` cannot corrupt savepoint-name
+    // surrogate validation in `db.js`.
+    const bootStringCharCodeAt = String.prototype.charCodeAt;
+    // R9: bootstrap-captured `Promise.prototype.constructor`
+    // descriptor for `vael:db` (handed through `vaelEnv` ->
+    // `builtins.rs` `bootPromisePrototypeConstructorDesc`), so the
+    // dispatch guard in `db.js` can restore the genuine descriptor
+    // around synchronous native-op dispatch even when a throwing
+    // getter was installed before the first dynamic import.
+    const bootPromisePrototypeConstructorDesc =
+        Object.getOwnPropertyDescriptor(Promise.prototype, "constructor");
+    // R12: bootstrap-captured `Promise[Symbol.species]` descriptor
+    // for `vael:db` (handed through `vaelEnv` ->
+    // `builtins.rs` `bootPromiseSpeciesDesc`), guarded identically
+    // to the prototype constructor descriptor in `db.js`.
+    const bootPromiseSpeciesDesc =
+        Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+    // R13: the actual `Symbol.species` well-known symbol itself,
+    // captured at bootstrap for `vael:db` (handed through `vaelEnv`
+    // -> `builtins.rs` `bootSymbolSpecies`), so `db.js` never reads
+    // the mutable global `Symbol.species` at dispatch time.
+    const bootSymbolSpecies = Symbol.species;
+    // R10: bootstrap-captured `Reflect.ownKeys` / `Object.keys` for
+    // `vael:db` (handed through `vaelEnv` -> `builtins.rs`
+    // `bootReflectOwnKeys` / `bootObjectKeys`), so a replacement
+    // installed before the first dynamic import of `vael:db` cannot
+    // blind the strict typed-parameter key validation or the
+    // 16 MiB pre-copy bound in `db.js`.
+    const bootReflectOwnKeys = Reflect.ownKeys;
+    const bootObjectKeys = Object.keys;
+    // R14: bootstrap-captured `Object.hasOwn` for `vael:db` /
+    // `vael:db/migrate` (handed through `vaelEnv.hasOwn` /
+    // `vaelEnv.bootObjectHasOwn` -> `builtins.rs`), so a replacement
+    // installed before the first dynamic import cannot corrupt
+    // descriptor inspection in `db.js` (`dbHasOwn`).
+    const bootObjectHasOwn = Object.hasOwn;
 
     // The shared `chars` module is a native V8 object installed by Rust before
     // this shim runs. The registry entry below spreads that object in; the
@@ -4747,8 +4807,6 @@
         activeWorkIds: coreActiveWorkIds,
         defineProperty,
         freeze,
-        objectCreate,
-        hasOwn: vaelHasOwn,
         makeError,
         makeRangeError,
         makeTypeError,
@@ -4757,6 +4815,22 @@
         typedArraySet,
         typedArrayByteLength,
         typedArrayToStringTag,
+        typedArrayBufferGet,
+        typedArrayByteOffsetGet,
+        typedArrayByteLengthGet,
+        typedArrayToStringTagGet,
+        uint8Set,
+        makeDate,
+        dateGetTime,
+        bootObjectGetPrototypeOf,
+        bootStringCharCodeAt,
+        bootPromisePrototypeConstructorDesc,
+        bootPromiseSpeciesDesc,
+        bootSymbolSpecies,
+        bootReflectOwnKeys,
+        bootObjectKeys,
+        bootObjectHasOwn,
+        hasOwn: bootObjectHasOwn,
         uint8Slice,
         stringToLowerCase: lowerCase,
         os,
@@ -4770,7 +4844,6 @@
         weakSetAdd,
         weakSetHas,
         weakSetDelete,
-        arrayIsArray,
         promiseThen,
         unwrapUnit,
         engine,
@@ -4785,6 +4858,7 @@
         TypeError: makeTypeError,
         RangeError: makeRangeError,
         Uint8Array: makeUint8Array,
+        Date: makeDate,
         Array,
         Object: vaelObjectFacade,
         Math: vaelMathFacade,

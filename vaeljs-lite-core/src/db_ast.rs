@@ -18,9 +18,9 @@ use vaeljs_dbapi::ast::{
 use vaeljs_dbapi::query::OrderDir;
 
 use super::{
-    DbErrorCode, DbOpError, MAX_DB_PARAMS, MAX_SAFE_INTEGER_F64, MAX_SQL_LEN, is_plain_object,
-    js_value_to_value, own_array_element, own_data_property_opt, own_enumerable_string_entries,
-    read_js_string,
+    DbErrorCode, DbOpError, MAX_BIND_BYTES, MAX_DB_PARAMS, MAX_SAFE_INTEGER_F64, MAX_SQL_LEN,
+    is_plain_object, js_string_utf16_len, js_value_to_value, own_array_element,
+    own_data_property_opt, own_enumerable_string_entries, read_js_string_counted,
 };
 
 fn too_deep_error() -> DbOpError {
@@ -31,6 +31,9 @@ struct AstDecoder {
     depth: usize,
     nodes: usize,
     param_refs: usize,
+    /// R14: aggregate bind bytes charged by inline (raw-segment)
+    // parameter decodes sharing this AST decode.
+    bind_bytes: usize,
 }
 
 impl AstDecoder {
@@ -39,6 +42,7 @@ impl AstDecoder {
             depth: 0,
             nodes: 0,
             param_refs: 0,
+            bind_bytes: 0,
         }
     }
 
@@ -129,11 +133,38 @@ fn read_ast_string<'js>(
     value: &Value<'js>,
     err_msg: &'static str,
 ) -> Result<String, DbOpError> {
-    let s = read_js_string(ctx, value, DbErrorCode::InvalidParam, err_msg)?;
-    if s.len() > MAX_SQL_LEN {
-        return Err(DbOpError::invalid_param("AST string exceeds 4 MiB limit"));
+    if !value.is_string() {
+        return Err(DbOpError::invalid_param(err_msg));
     }
-    Ok(s)
+    // R15 O(1) precheck: UTF-8 bytes >= UTF-16 units always, so a
+    // length over the cap rejects BEFORE any UTF-8 copy is made.
+    match js_string_utf16_len(ctx, value) {
+        Some(len) if len > MAX_SQL_LEN => {
+            return Err(DbOpError::invalid_param("AST string exceeds 4 MiB limit"));
+        }
+        Some(_) => {}
+        None => return Err(DbOpError::invalid_param(err_msg)),
+    }
+    // R15: reuse the counted helper seeded so its remaining budget
+    // is exactly `MAX_SQL_LEN`. It counts UTF-8 bytes via
+    // `JS_ToCStringLenUTF16` and rejects over-cap strings BEFORE
+    // `from_utf16_lossy` allocates the owned Rust `String`; map its
+    // aggregate-limit error back to the AST limit message.
+    let mut bind_bytes = MAX_BIND_BYTES.saturating_sub(MAX_SQL_LEN);
+    read_js_string_counted(
+        ctx,
+        value,
+        DbErrorCode::InvalidParam,
+        err_msg,
+        &mut bind_bytes,
+    )
+    .map_err(|err| {
+        if err.message == "aggregate parameter bytes exceed aggregate bind byte limit" {
+            DbOpError::invalid_param("AST string exceeds 4 MiB limit")
+        } else {
+            err
+        }
+    })
 }
 
 fn required_string<'js>(
@@ -237,9 +268,12 @@ pub(super) fn decode_value_list<'js>(
     let mut out = Vec::new();
     out.try_reserve_exact(len)
         .map_err(|_| DbOpError::invalid_param("query parameter allocation failed"))?;
+    // R14: aggregate bind-byte budget for this parameter list,
+    // charged per payload BEFORE its native copy.
+    let mut bind_bytes: usize = 0;
     for idx in 0..len_u32 {
         let item = own_array_element(ctx, &array, idx)?;
-        out.push(js_value_to_value(ctx, &item)?);
+        out.push(js_value_to_value(ctx, &item, &mut bind_bytes)?);
     }
     Ok(out)
 }
@@ -692,7 +726,7 @@ fn decode_expr_raw<'js>(
             .map_err(|_| DbOpError::invalid_param("query parameter allocation failed"))?;
         for i in 0..p_len_u32 {
             let item = own_array_element(ctx, &p_arr, i)?;
-            inline_params.push(js_value_to_value(ctx, &item)?);
+            inline_params.push(js_value_to_value(ctx, &item, &mut decoder.bind_bytes)?);
         }
     }
     Ok(JsExpr::Raw {

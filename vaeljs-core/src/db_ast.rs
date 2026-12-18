@@ -19,8 +19,9 @@ use vaeljs_dbapi::ast::{
 use vaeljs_dbapi::query::OrderDir;
 
 use super::{
-    DbErrorCode, DbOpError, MAX_DB_PARAMS, MAX_SAFE_INTEGER_F64, MAX_SQL_LEN, copy_v8_string,
-    descriptor_data_value, is_plain_object_cached, js_value_to_value_cached, own_array_element,
+    DbErrorCode, DbOpError, MAX_BIND_BYTES, MAX_DB_PARAMS, MAX_SAFE_INTEGER_F64, MAX_SQL_LEN,
+    copy_v8_string, copy_v8_string_counted, descriptor_data_value, is_plain_object_cached,
+    js_value_to_value_cached, own_array_element,
 };
 
 fn too_deep_error() -> DbOpError {
@@ -31,6 +32,9 @@ struct AstDecoder<'s> {
     depth: usize,
     nodes: usize,
     param_refs: usize,
+    /// R14: aggregate bind bytes charged by inline (raw-segment)
+    // parameter decodes sharing this AST decode.
+    bind_bytes: usize,
     cached_object_proto: Option<v8::Local<'s, v8::Value>>,
 }
 
@@ -40,6 +44,7 @@ impl<'s> AstDecoder<'s> {
             depth: 0,
             nodes: 0,
             param_refs: 0,
+            bind_bytes: 0,
             cached_object_proto: None,
         }
     }
@@ -143,18 +148,41 @@ fn required_prop<'s>(
     optional_prop(scope, object, name)?.ok_or_else(|| DbOpError::invalid_param(err_msg))
 }
 
-fn read_v8_string(
-    scope: &v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+fn read_v8_string<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
     err_msg: &'static str,
 ) -> Result<String, DbOpError> {
     let Ok(string) = v8::Local::<v8::String>::try_from(value) else {
         return Err(DbOpError::invalid_param(err_msg));
     };
-    if string.utf8_length(scope) > MAX_SQL_LEN {
+    // R15 O(1) precheck: `length()` never flattens, and UTF-8 bytes
+    // >= UTF-16 units always, so this rejects BEFORE any transcoding
+    // runs on an oversized string.
+    if string.length() > MAX_SQL_LEN {
         return Err(DbOpError::invalid_param("AST string exceeds 4 MiB limit"));
     }
-    copy_v8_string(scope, string, DbErrorCode::InvalidParam, err_msg)
+    // R15: reuse the counted helper seeded so its remaining budget
+    // is exactly `MAX_SQL_LEN`. It counts UTF-8 bytes via bounded
+    // `[u16; 4096]` `write_v2` chunks without `utf8_length` (which
+    // flattens ropes) and rejects over-cap strings BEFORE the output
+    // `String` is allocated; map its aggregate-limit error back to
+    // the AST limit message.
+    let mut bind_bytes = MAX_BIND_BYTES.saturating_sub(MAX_SQL_LEN);
+    copy_v8_string_counted(
+        scope,
+        string,
+        DbErrorCode::InvalidParam,
+        err_msg,
+        &mut bind_bytes,
+    )
+    .map_err(|err| {
+        if err.message == "aggregate parameter bytes exceed aggregate bind byte limit" {
+            DbOpError::invalid_param("AST string exceeds 4 MiB limit")
+        } else {
+            err
+        }
+    })
 }
 
 fn required_string<'s>(
@@ -305,9 +333,17 @@ pub(super) fn decode_value_list<'s>(
     out.try_reserve_exact(len)
         .map_err(|_| DbOpError::invalid_param("query parameter allocation failed"))?;
     let mut cached_proto = None;
+    // R14: aggregate bind-byte budget for this parameter list,
+    // charged per payload BEFORE its native copy.
+    let mut bind_bytes: usize = 0;
     for idx in 0..len_u32 {
         let item = own_array_element(scope, array, idx)?;
-        out.push(js_value_to_value_cached(scope, item, &mut cached_proto)?);
+        out.push(js_value_to_value_cached(
+            scope,
+            item,
+            &mut cached_proto,
+            &mut bind_bytes,
+        )?);
     }
     Ok(out)
 }
@@ -810,6 +846,7 @@ fn decode_expr_raw<'s>(
                 scope,
                 item,
                 &mut decoder.cached_object_proto,
+                &mut decoder.bind_bytes,
             )?);
         }
     }

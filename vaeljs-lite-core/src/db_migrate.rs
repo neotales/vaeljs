@@ -38,6 +38,8 @@ struct MigrateOpError {
     code: &'static str,
     message: &'static str,
     database_kind: Option<&'static str>,
+    reason: Option<&'static str>,
+    constraint_kind: Option<&'static str>,
 }
 
 impl MigrateOpError {
@@ -46,6 +48,8 @@ impl MigrateOpError {
             code: "INVALID_PARAM",
             message,
             database_kind: None,
+            reason: None,
+            constraint_kind: None,
         }
     }
 
@@ -54,6 +58,8 @@ impl MigrateOpError {
             code: "CONFIG",
             message,
             database_kind: None,
+            reason: None,
+            constraint_kind: None,
         }
     }
 
@@ -62,6 +68,8 @@ impl MigrateOpError {
             code: "MIGRATION_INVALID",
             message,
             database_kind: None,
+            reason: None,
+            constraint_kind: None,
         }
     }
 }
@@ -81,6 +89,8 @@ impl From<DbOpError> for MigrateOpError {
             },
             message: err.message,
             database_kind: err.database_kind,
+            reason: err.reason,
+            constraint_kind: err.constraint_kind,
         }
     }
 }
@@ -91,6 +101,8 @@ impl From<MigrateError> for MigrateOpError {
             code: err.code().as_str(),
             message: err.message(),
             database_kind: err.database_kind().map(provider_kind_str),
+            reason: err.reason().map(super::reason_str),
+            constraint_kind: err.constraint_kind().map(super::constraint_kind_str),
         }
     }
 }
@@ -1013,6 +1025,12 @@ fn set_migrate_failure<'js>(
     set_string(ctx, object, "message", err.message)?;
     if let Some(kind) = err.database_kind {
         set_string(ctx, object, "databaseKind", kind)?;
+    }
+    if let Some(reason) = err.reason {
+        set_string(ctx, object, "reason", reason)?;
+    }
+    if let Some(constraint_kind) = err.constraint_kind {
+        set_string(ctx, object, "constraintKind", constraint_kind)?;
     }
     Ok(())
 }

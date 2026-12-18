@@ -35,6 +35,16 @@ declare module "vael:db" {
   /**
    * Plain database result row record.
    *
+   * Result value types follow the provider's declared column type (DB-10):
+   * a `JSON`-declared column's text is parsed into a JS object/array, the
+   * same text in a `TEXT` column stays a `string`; `DECIMAL`/`NUMERIC`
+   * columns surface as `string`; `BOOLEAN` columns surface as `number`
+   * (`1`/`0`, the declared type only types `NULL`s); integers beyond
+   * `±(2^53 - 1)` surface as `bigint`; blobs surface as `Uint8Array`;
+   * `UUID`/`DATE`/`TIMESTAMP` values surface as ISO `string`s. Tightening a
+   * column from `TEXT` to `JSON` therefore changes the JS type of identical
+   * payloads — query the declared type you store, or cast in SQL.
+   *
    * @since 0.0.0-alpha.2
    */
   export type DbRow = Record<string, unknown>;
@@ -99,6 +109,11 @@ declare module "vael:db" {
 
     /**
      * Optional static invalid-argument reason (for example `"MissingWhereClause"`).
+     * Also carries `"RowLimitExceeded"` (result exceeded `maxRows`/`maxBytes`;
+     * page with `limit`/`offset`, `stream()`, or raise the limits),
+     * `"InsertArityLimit"` (multi-row insert exceeds the single-statement
+     * budget; use `values(rows, { chunk })`), `"TransactionPoisoned"`, and
+     * `"ReentrantPoolAccess"` (single-connection pool held by a transaction).
      *
      * @since 0.0.0-alpha.2
      */
@@ -211,6 +226,20 @@ declare module "vael:db" {
    * Typed SQL parameter wrapper created by `sql.uuid`, `sql.date`, `sql.timestamp`,
    * `sql.timestampTz`, `sql.decimal`, or `sql.json`.
    *
+   * Wrappers snapshot their (possibly mutable) payload at construction
+   * and are cloned again for `SqlFragment.params` previews, so a
+   * detached or out-of-bounds resizable-`ArrayBuffer` `Uint8Array`
+   * view used as a payload throws `TypeError` instead of silently
+   * binding as an empty blob.
+   *
+   * Typed parameters MUST be created via the `sql.uuid` / `sql.date` /
+   * `sql.timestamp` / `sql.timestampTz` / `sql.decimal` / `sql.json`
+   * (`param.*`) helpers above: only genuine branded wrappers are
+   * recognized (in O(1)), and plain structural objects that merely
+   * copy this shape (`{ __vaelDbKind: "typed_param", type, value }`)
+   * are rejected with `DbError("INVALID_PARAM")` immediately at
+   * snapshot/fragment construction.
+   *
    * @since 0.0.0-alpha.2
    */
   export interface DbTypedParam<V = unknown> {
@@ -222,6 +251,16 @@ declare module "vael:db" {
 
   /**
    * Single scalar, binary, or typed SQL parameter value.
+   *
+   * Parameter values are snapshotted (detached clones for
+   * `Uint8Array`/`Date`/typed-parameter wrappers) when they are bound
+   * into a fragment or a statement call, so later mutation of the
+   * caller's value cannot change the bound input. A detached or
+   * out-of-bounds resizable-`ArrayBuffer` `Uint8Array` view throws
+   * `TypeError` at bind time (a synchronous throw for fragment
+   * construction, a rejection from async transaction terminals)
+   * rather than binding as an empty blob. Fragment-construction
+   * bounds are documented on `SqlFragment`.
    *
    * @since 0.0.0-alpha.0
    */
@@ -248,6 +287,12 @@ declare module "vael:db" {
   /**
    * Per-query execution bounds (`maxRows` <= 100,000, `maxBytes` <= 32 MiB, `timeoutMs` <= 300,000).
    *
+   * Reads are bounded, never silently truncated: exceeding `maxRows` or
+   * `maxBytes` throws `DbError` with `databaseKind: "Overflow"` and
+   * `reason: "RowLimitExceeded"`. Page large results with
+   * `limit()`/`offset()` (add `orderBy()` for stable pages), raise
+   * `maxRows`/`maxBytes`, check `count()` first, or use `stream()`.
+   *
    * @since 0.0.0-alpha.2
    */
   export interface DbQueryOptions {
@@ -257,6 +302,24 @@ declare module "vael:db" {
     readonly maxRows?: number;
     /** Maximum aggregate result bytes (`1..=33554432`, defaults to `1048576`). @since 0.0.0-alpha.2 */
     readonly maxBytes?: number;
+    /**
+     * Whether supplied parameters the statement does not reference are an
+     * error (`"error"`, the default) or ignored (`"ignore"`). Missing
+     * parameters are always an error. Applies to raw string/parameter
+     * calls (`query`/`execute`/`queryOne`); builder AST parameters are
+     * generated from the query itself. @since 0.0.0-alpha.23
+     */
+    readonly unusedParams?: "error" | "ignore";
+  }
+
+  /**
+   * Options for `stream()` iterators.
+   *
+   * @since 0.0.0-alpha.23
+   */
+  export interface DbStreamOptions {
+    /** Rows per paged query (`1..=100000`, defaults to `500`). @since 0.0.0-alpha.23 */
+    readonly batch?: number;
   }
 
   /**
@@ -311,13 +374,44 @@ declare module "vael:db" {
   /**
    * Parameterized SQL fragment returned by the `sql` tagged template or `sql.raw` / `sql.join`.
    *
+   * Fragment bounds are enforced at construction time (including for
+   * fragments composed from other fragments -- counts are
+   * occurrence-inclusive across the whole expanded fragment DAG, so
+   * composing a shared sub-fragment many times cannot amplify them):
+   * at most `4,096` parameters (`MAX_SQL_PARAMS`), at most `16,384`
+   * expanded parts (`MAX_FRAGMENT_PARTS`), and at most `16 MiB`
+   * (`16,777,216` bytes) of total expanded binary parameter bytes
+   * (`MAX_FRAGMENT_BLOB_BYTES`). Exceeding any bound throws `DbError`
+   * with `code: "INVALID_PARAM"` immediately, before the fragment is
+   * frozen or any parameter array is copied for execution.
+   *
    * @since 0.0.0-alpha.2
    */
   export interface SqlFragment {
     readonly __vaelDbKind?: "sql_fragment";
-    /** Preview SQL string with `?` placeholders and double-quoted identifiers. @since 0.0.0-alpha.2 */
+    /**
+     * Preview SQL string with `?` placeholders and double-quoted identifiers.
+     *
+     * This is a preview only; execution re-renders the fragment for the
+     * bound handle's dialect. The expanded-fragment bounds documented on
+     * `SqlFragment` apply to the fragment this preview was built from.
+     *
+     * @since 0.0.0-alpha.2
+     */
     readonly sql: string;
-    /** Ordered parameter values bound by this fragment. @since 0.0.0-alpha.2 */
+    /**
+     * Ordered parameter values bound by this fragment.
+     *
+     * Every read returns a fresh frozen array of detached parameter
+     * snapshots: mutable values (`Uint8Array`, `Date`, and
+     * typed-parameter wrappers such as `sql.date(...)`) are cloned, so
+     * mutating a preview value (for example `frag.params[0][0] = 0xff`)
+     * after submitting `tx.execute(frag)` cannot mutate the values the
+     * runner actually binds, and repeated reads never observe each
+     * other's mutations.
+     *
+     * @since 0.0.0-alpha.2
+     */
     readonly params: readonly DbParamValue[];
     /**
      * Render this fragment into dialect-specific SQL and parameters.
@@ -413,6 +507,27 @@ declare module "vael:db" {
      * @since 0.0.0-alpha.2
      */
     all(): Promise<SelectedRow[]>;
+    /**
+     * Stream rows in bounded batches (`{ batch }`, default `500`) via
+     * paged re-execution (`LIMIT`/`OFFSET` per batch), honoring any
+     * `limit()`/`offset()` already set on the builder. Add `orderBy()` for
+     * stable paging. Each batch is independently bounded by
+     * `DbQueryOptions`, so results larger than `maxRows` stream instead of
+     * failing with `RowLimitExceeded`.
+     *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid stream options.
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * for await (const row of db.from("users").orderBy("id").stream({ batch: 100 })) {
+     *   console.log(row);
+     * }
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    stream(opts?: DbStreamOptions): AsyncGenerator<SelectedRow>;
     /**
      * Execute with `LIMIT 1` and return the first row, or `null`.
      *
@@ -1665,6 +1780,16 @@ declare module "vael:db" {
      *   .where(col("users", "deleted_at"), "=", null);
      * console.log(q.toSql("sqlite"));
      * ```
+     *
+     * Grouping (DB-18): `where`/`orWhere` conditions combine strictly
+     * left-to-right — a mode change closes the previous group. So
+     * `.where(a).orWhere(b).where(c)` renders `((a OR b) AND c)`, NOT the
+     * SQL-precedence reading `a OR (b AND c)`; and `.where(a).where(b)
+     * .orWhere(c)` renders `((a AND b) OR c)`. Use `whereGroup()` /
+     * `orWhereGroup()` (or `eb.and`/`eb.or` inside a callback) for explicit
+     * parentheses. A literal `null` value with `=`/`!=` compiles to
+     * `IS NULL` / `IS NOT NULL` (never `= NULL`).
+     *
      * @since 0.0.0-alpha.2
      */
     where<K extends keyof TableRow & string>(
@@ -1733,6 +1858,24 @@ declare module "vael:db" {
       opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
       maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /**
+     * Add one parenthesized `AND (group)` condition built via `ExprBuilder`
+     * (DB-18). The callback must return an `eb` expression.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("t")
+     *   .where("a", 1)
+     *   .whereGroup((eb) => eb.or(eb.eq("b", 2), eb.eq("c", 3)));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    whereGroup(fn: (eb: ExprBuilder<TableRow>) => DbExpr<boolean>): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add one parenthesized `OR (group)` condition built via `ExprBuilder` (DB-18). @since 0.0.0-alpha.23 */
+    orWhereGroup(fn: (eb: ExprBuilder<TableRow>) => DbExpr<boolean>): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /**
      * Add `AND column IN (...)`.
      *
@@ -2463,7 +2606,7 @@ declare module "vael:db" {
      * Append one or more rows to insert. Keys set to `undefined` are omitted
      * so database `DEFAULT` values apply, while `null` explicitly binds SQL `NULL`.
      *
-     * @throws {DbError} (`"INVALID_PARAM"`, `"DATABASE"` / `InsertArityMismatch`) when row objects are invalid or multi-row columns mismatch.
+     * @throws {DbError} (`"INVALID_PARAM"` / `InsertArityMismatch`) when row objects are invalid or multi-row columns mismatch.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2484,6 +2627,18 @@ declare module "vael:db" {
       rowOrRows:
         | Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam<Row[K]> | undefined }>
         | readonly Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam<Row[K]> | undefined }>[],
+      opts?: {
+        /**
+         * Split execution into statements of at most `chunk` rows inside one
+         * transaction (DB-03). `execute()` is the only chunked path (no
+         * `returning()`); a single statement is additionally capped by the
+         * AST/parameter budgets, so very wide rows may execute in smaller
+         * statements than `chunk`. Without `chunk`, an oversized insert
+         * throws `INVALID_PARAM` with `reason: "InsertArityLimit"`.
+         * @since 0.0.0-alpha.23
+         */
+        readonly chunk?: number;
+      },
     ): InsertBuilder<DB, T, Row, ReturningRow>;
     /**
      * Shorthand for `onConflict(conflictTarget, { action: "update", columns: updateColumns })`.
@@ -2849,6 +3004,10 @@ declare module "vael:db" {
       opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
       maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add one parenthesized `AND (group)` condition built via `ExprBuilder` (DB-18). @since 0.0.0-alpha.23 */
+    whereGroup(fn: (eb: ExprBuilder<Row>) => DbExpr<boolean>): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add one parenthesized `OR (group)` condition built via `ExprBuilder` (DB-18). @since 0.0.0-alpha.23 */
+    orWhereGroup(fn: (eb: ExprBuilder<Row>) => DbExpr<boolean>): UpdateBuilder<DB, T, Row, ReturningRow>;
     /**
      * Add `AND column IN (...)`.
      *
@@ -3281,6 +3440,10 @@ declare module "vael:db" {
       opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
       maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add one parenthesized `AND (group)` condition built via `ExprBuilder` (DB-18). @since 0.0.0-alpha.23 */
+    whereGroup(fn: (eb: ExprBuilder<Row>) => DbExpr<boolean>): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add one parenthesized `OR (group)` condition built via `ExprBuilder` (DB-18). @since 0.0.0-alpha.23 */
+    orWhereGroup(fn: (eb: ExprBuilder<Row>) => DbExpr<boolean>): DeleteBuilder<DB, T, Row, ReturningRow>;
     /**
      * Add `AND column IN (...)`.
      *
@@ -3671,6 +3834,14 @@ declare module "vael:db" {
      */
     all(): Promise<Row[]>;
     /**
+     * Iterate rows in batches (`{ batch }`, default `500`) over one bounded
+     * query. Unlike `SelectBuilder.stream()`, a raw fragment cannot be
+     * portably paged, so raise `maxRows` via `options()` for larger results.
+     *
+     * @since 0.0.0-alpha.23
+     */
+    stream(opts?: DbStreamOptions): AsyncGenerator<Row>;
+    /**
      * Execute and return the first row, or `null`.
      *
      * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
@@ -3711,7 +3882,13 @@ declare module "vael:db" {
     /**
      * Build a parameterized `SqlFragment` from a tagged template literal.
      *
+     * The expanded fragment bounds documented on `SqlFragment`
+     * (`4,096` parameters, `16,384` expanded parts, `16 MiB` /
+     * `16,777,216` bytes of expanded binary parameters) are enforced
+     * at construction, counting nested fragments occurrence-by-occurrence.
+     *
      * @throws {DbError} (`"INVALID_PARAM"`) when not called as a tagged template literal or when interpolated values are invalid.
+     * @throws {TypeError} when an interpolated `Uint8Array` is a detached or out-of-bounds resizable-`ArrayBuffer` view.
      * @example
      * ```ts
      * import { openSqlite, sql } from "vael:db";
@@ -3756,7 +3933,14 @@ declare module "vael:db" {
      * Construct a validated raw SQL expression fragment (rejects semicolons and
      * unbalanced parentheses; `?` placeholders must match `params.length`).
      *
+     * The expanded fragment bounds documented on `SqlFragment`
+     * (`4,096` parameters, `16,384` expanded parts, `16 MiB` /
+     * `16,777,216` bytes of expanded binary parameters, counting any
+     * `Uint8Array` values in `params` by their byte length) are enforced
+     * at construction.
+     *
      * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
+     * @throws {TypeError} when a `params` `Uint8Array` is a detached or out-of-bounds resizable-`ArrayBuffer` view.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3771,7 +3955,15 @@ declare module "vael:db" {
     /**
      * Join fragments, identifiers, or parameter values with `separator` (defaults to `", "`).
      *
+     * The expanded fragment bounds documented on `SqlFragment`
+     * (`4,096` parameters, `16,384` expanded parts, `16 MiB` /
+     * `16,777,216` bytes of expanded binary parameters) are enforced
+     * on the joined result, counting each occurrence of a shared
+     * sub-fragment separately, so joining the same binary-bearing
+     * fragment many times rejects with `INVALID_PARAM` at construction.
+     *
      * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
+     * @throws {TypeError} when a joined `Uint8Array` is a detached or out-of-bounds resizable-`ArrayBuffer` view.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -4097,8 +4289,11 @@ declare module "vael:db" {
     ): Promise<[ReturningRow] extends [never] ? DbExecuteResult : ReturningRow[]>;
     /**
      * Execute a standalone `SqlFragment` on this handle and return its rows.
+     * Mutation fragments (`INSERT`/`UPDATE`/`DELETE`/… including after
+     * `WITH`) reject with `INVALID_PARAM` instead of silently discarding
+     * `rowsAffected` (DB-14) — use `execute()` for writes.
      *
-     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on invalid query, closed handle, or database error.
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on invalid query, closed handle, mutation fragment, or database error.
      * @since 0.0.0-alpha.2
      */
     run<Row = DbRow>(
@@ -4229,6 +4424,12 @@ declare module "vael:db" {
      * Close a pool handle and wait for worker cleanup (idempotent).
      * On a `Transaction`, calling `close()` directly throws `DbError` (`code === "SQL"`).
      *
+     * Prefer explicit `close()`/`await using` (DB-05): a handle that becomes
+     * unreachable without closing is reclaimed by a `FinalizationRegistry`
+     * fallback where the engine exposes one, but GC timing is not a cleanup
+     * contract — each `:memory:` pool owns a native worker thread until
+     * closed or finalized.
+     *
      * @throws {DbError} (`"SQL"`) when called directly on a `Transaction` handle (idempotent on `Database`).
      * @example
      * ```ts
@@ -4335,7 +4536,41 @@ declare module "vael:db" {
    */
   export interface Database<DB = DbSchema> extends DatabaseHandle<DB> {
     /**
+     * Opaque brand present only on genuine `Database` handles returned by
+     * `open()`/`openSqlite()` (type-level only; never constructed by user
+     * code). It makes `vael:db/migrate`'s `MigrationDatabase`/
+     * `MigrationTarget` reject hand-written structural
+     * `{ dialect, close }` lookalikes at compile time while accepting any
+     * `Database<Schema>`.
+     *
+     * @since 0.0.0-alpha.22
+     */
+    readonly __vaelDatabaseBrand: true;
+
+    /**
      * Execute `fn` inside a database transaction (`COMMIT` on resolve, `ROLLBACK` on reject).
+     *
+     * Inside the callback use only the `tx` handle (DB-06): on a
+     * single-connection pool (`max_connections: 1`, always for `:memory:`)
+     * the transaction holds the pool's only session, so pool-level calls on
+     * the outer `Database` handle — including a nested `transaction()` —
+     * reject immediately with `reason: "ReentrantPoolAccess"` instead of
+     * deadlocking; await the transaction promise before reusing the handle
+     * (overlapping `transaction()` calls on such a pool likewise reject —
+     * serialize them). Driver-specific recovery: on SQLite, statement-local
+     * errors caught inside the callback (constraint violations, invalid
+     * SQL, busy, overflow) do not abort the transaction (DB-07) -- the
+     * failed statement rolls back alone (per-statement savepoint) and
+     * earlier work commits. On PostgreSQL (and other providers) a failed
+     * statement aborts the whole transaction: subsequent statements fail
+     * until rollback, unless the statement ran inside `tx.savepoint()`,
+     * whose rollback restores the transaction to a usable state. Only
+     * unrecoverable failures (lost connection, unknown write outcome,
+     * failed savepoint rollback/release) poison the transaction
+     * (`reason: "TransactionPoisoned"`); `tx.savepoint()` is the recoverable
+     * unit when you need partial rollback of caught errors on any driver.
+     * Committing while child savepoints are still active is rejected
+     * (`reason: "SavepointsPending"`) instead of racing savepoint cleanup.
      *
      * @throws {DbError} (`"CLOSED"`, `"SQL"`, `"DATABASE"`) on closed handle or transaction failure (and rethrows callback errors after `ROLLBACK`).
      * @example
@@ -4543,6 +4778,11 @@ declare module "vael:db" {
 
   /**
    * Open a database from a strict configuration object or JSON configuration string.
+   *
+   * A `string` argument here is always JSON, never a DSN (DB-13): DSN
+   * strings are accepted only as `vael:db/migrate` targets. Passing one
+   * (for example `"sqlite::memory:"`) rejects with `CONFIG` saying so —
+   * use `openSqlite(path)` / `openSqlite(":memory:")` for SQLite files.
    *
    * @throws {DbError} (`"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"DATABASE"`) on invalid configuration, disabled driver feature, or connection failure.
    * @example
