@@ -3496,18 +3496,9 @@ mod tests {
         )
         .scrub_secrets(&["TOPSECRETSECRET"]);
         let rendered = format!("{err:?} {err}");
-        assert!(
-            !rendered.contains("deadbeefcafe"),
-            "signature leaked: {rendered}"
-        );
-        assert!(
-            !rendered.contains("TOPSECRETSECRET"),
-            "secret leaked: {rendered}"
-        );
-        assert!(
-            !rendered.contains("Credential=AKID"),
-            "credential leaked: {rendered}"
-        );
+        assert!(!rendered.contains("deadbeefcafe"), "signature leaked");
+        assert!(!rendered.contains("TOPSECRETSECRET"), "secret leaked");
+        assert!(!rendered.contains("Credential=AKID"), "credential leaked");
         let long = S3Error::new(S3ErrorCode::Service, "x".repeat(10_000));
         assert!(long.message.len() <= crate::s3::error::MAX_DIAGNOSTIC_LEN);
     }

@@ -71,13 +71,6 @@ function createVaelHttp(deps) {
     // bootstrap carrier (captured after web globals install, before user
     // code), then the frozen vael.js shim intrinsics.
     const httpBoot = deps.httpBootstrap || null;
-    const WebResponse =
-        (httpBoot && httpBoot.Response) ||
-        (deps.WebResponse !== undefined && deps.WebResponse !== null
-            ? deps.WebResponse
-            : intrinsics.httpResponseCtor || null);
-    const httpReadableStreamCtor =
-        (httpBoot && httpBoot.ReadableStream) || intrinsics.httpReadableStreamCtor || null;
     const httpResponseStatusGet =
         (httpBoot && httpBoot.responseStatusGet) || intrinsics.httpResponseStatusGet || null;
     const httpResponseHeadersGet =
@@ -239,22 +232,6 @@ function createVaelHttp(deps) {
             reader.releaseLock();
         }
     }
-    function arrayBufferByteLengthOf(buffer) {
-        if (httpArrayBufferByteLengthGet) {
-            return httpArrayBufferByteLengthGet(buffer);
-        }
-        return buffer.byteLength;
-    }
-    function responseArrayBufferOf(res) {
-        if (httpResponseArrayBufferFn) {
-            try {
-                return httpResponseArrayBufferFn(res);
-            } catch {
-                // Fall through to the instance method for non-genuine responses.
-            }
-        }
-        return res.arrayBuffer();
-    }
     const defineProperty =
         deps.defineProperty ||
         primordials.objectDefineProperty ||
@@ -284,7 +261,6 @@ function createVaelHttp(deps) {
             : primordials.objectCreate || intrinsics.create || Object.create;
     const arrayIsArray =
         primordials.arrayIsArray || intrinsics.arrayIsArray || Array.isArray;
-    const arrayFrom = primordials.arrayFrom || Array.from;
     const isInteger =
         primordials.numberIsInteger || intrinsics.isInteger || Number.isInteger;
     const isSafeInteger =
@@ -396,8 +372,6 @@ function createVaelHttp(deps) {
               : function () {};
     const consoleInfo =
         deps.console && typeof deps.console.info === "function" ? deps.console.info : httpConsole;
-    const consoleError =
-        deps.console && typeof deps.console.error === "function" ? deps.console.error : httpConsole;
 
     const typedArrayProto =
         primordials.uint8ArrayProto ||
@@ -413,20 +387,13 @@ function createVaelHttp(deps) {
     const typedArrayByteLength =
         deps.typedArrayByteLength ||
         fnCall.bind(getOwnPropertyDescriptor(typedArrayProto, "byteLength").get);
-    const typedArraySubarray =
-        intrinsics.typedArraySubarrayOf || fnCall.bind(typedArrayProto.subarray);
-    const uint8Slice = deps.uint8Slice || fnCall.bind(makeUint8Array.prototype.slice);
 
     const makeSet = deps.Set || intrinsics.NativeSet || Set;
     // `Set.prototype` methods captured eagerly at bootstrap (primordials /
     // intrinsics uncurried before user code ran) — never bound lazily from
     // the mutable realm `Set.prototype` at first import.
-    const setHas = primordials.setHas || intrinsics.setHas || null;
     const setAdd = primordials.setAdd || intrinsics.setAdd || null;
     const setDelete = primordials.setDelete || intrinsics.setDelete || null;
-    const setClear = primordials.setClear || intrinsics.setClear || null;
-    const setSize = intrinsics.setSizeGet || primordials.setSizeGet || null;
-    const setValues = intrinsics.setValues || primordials.setValues || null;
     const setForEach = primordials.setForEach || intrinsics.setForEach || null;
     // Snapshot a Set via the captured primordial `Set.prototype.forEach`
     // (never `Array.from(set.values())`, which consults the mutable
@@ -1743,8 +1710,7 @@ function createVaelHttp(deps) {
         // valid nonzero declaration on a null-body response is not a
         // mismatch for those — every other null-body case still
         // requires Content-Length 0/absent.
-        const allowDeclaredNullBody = meta !== null && meta !== undefined
-            && (meta.method === "HEAD" || meta.status === 304);
+        const allowDeclaredNullBody = meta.method === "HEAD" || meta.status === 304;
         let declared = null;
         const resHeaders = responseHeadersOf(res);
         if (resHeaders && (httpHeadersGetFn || typeof resHeaders.get === "function")) {
@@ -2019,7 +1985,7 @@ function createVaelHttp(deps) {
         // mid-stream frees the request slot and buffer reservation
         // immediately instead of pinning them until `writeTimeoutMs`.
         const disconnectRid =
-            meta && typeof meta.requestRid === "number" && meta.requestRid >= 0
+            typeof meta.requestRid === "number" && meta.requestRid >= 0
                 ? meta.requestRid
                 : -1;
         let disconnectFired = false;
@@ -4026,17 +3992,12 @@ function createVaelHttp(deps) {
             return drainPromise;
         }
 
-        // Flush reserve INSIDE the shared deadline, retained only as
-        // the drain-start lead time below: in-flight requests are
-        // NOT aborted at `deadlineAt - reserve`. A handler whose
+        // In-flight requests are NOT aborted early: a handler whose
         // (buffered) response completes before the ACTUAL drain
-        // deadline — including inside this reserve window — must be
-        // allowed to flush its own response instead of being
-        // prematurely force-aborted with a generated 503. Aborts
-        // happen at the deadline itself (`onShutdownDeadline` is
-        // armed for the full `shutdownTimeoutMs`).
-        const abortFlushReserveMs =
-            shutdownTimeoutMs <= 0 ? 0 : Math.min(100, Math.floor(shutdownTimeoutMs / 4));
+        // deadline must be allowed to flush its own response instead
+        // of being prematurely force-aborted with a generated 503.
+        // Aborts happen at the deadline itself (`onShutdownDeadline`
+        // is armed for the full `shutdownTimeoutMs`).
 
         function onShutdownDeadline() {
             shutdownTimer = null;
@@ -4079,10 +4040,9 @@ function createVaelHttp(deps) {
             if (shutdownDeadlineAt === null) {
                 shutdownDeadlineAt = deadlineAt;
                 if (setTimer !== null) {
-                    // Arm at the ACTUAL deadline, not
-                    // `deadlineAt - abortFlushReserveMs`: handlers
-                    // completing inside the reserve window flush
-                    // their own buffered responses (see above).
+                    // Arm at the ACTUAL deadline: handlers completing
+                    // before it flush their own buffered responses
+                    // (see above).
                     shutdownTimer = setTimer(
                         onShutdownDeadline,
                         Math.max(0, shutdownTimeoutMs),
@@ -4129,8 +4089,10 @@ function createVaelHttp(deps) {
             // `onError` flow elapsed and cleanup proceeded without
             // it). A detached `onError` flow settling afterwards
             // checks this and releases its charge immediately
-            // instead of appending to the already-cleaned list.
-            let dispatchSettled = false;
+            // instead of appending to the already-cleaned list. Held
+            // in a cell because the detached flow above reads it after
+            // this dispatch's `finally` has run.
+            const dispatchState = { settled: false };
             // Web `Response` drains materialized for this request
             // stay charged until this finally (after the reply is
             // admitted or an error path completes), on EVERY exit.
@@ -4264,7 +4226,7 @@ function createVaelHttp(deps) {
                                         return;
                                     }
                                     if (custom && !responded) {
-                                        if (dispatchSettled) {
+                                        if (dispatchState.settled) {
                                             // Already-normalized responses
                                             // carry their charge on the
                                             // wrapper itself: release it
@@ -4278,7 +4240,7 @@ function createVaelHttp(deps) {
                                             ctx,
                                             maxBodyBytes,
                                         );
-                                        if (dispatchSettled) {
+                                        if (dispatchState.settled) {
                                             // Normalization settled AFTER
                                             // `settleWithin` timed out and
                                             // cleanup already ran: release
@@ -4323,7 +4285,7 @@ function createVaelHttp(deps) {
                     }
                 }
             } finally {
-                dispatchSettled = true;
+                dispatchState.settled = true;
                 if (!responded) {
                     try {
                         opRespond(

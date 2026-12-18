@@ -93,10 +93,6 @@ function createVaelTest(host, intrinsics) {
         }
         return promise;
     }
-    let nativePromiseResolve = fromBag("promiseResolve", () => null);
-    if (typeof nativePromiseResolve !== "function") {
-        nativePromiseResolve = NativePromise.resolve.bind(NativePromise);
-    }
     let symbolFor = fromBag("symbolFor", () => null);
     if (typeof symbolFor !== "function") {
         symbolFor = function (description) {
@@ -377,10 +373,6 @@ function createVaelTest(host, intrinsics) {
         return out;
     }
 
-    function testEscapeLabel(text) {
-        return testTapEscape(text, TEST_MAX_LABEL);
-    }
-
     function testLabel(name) {
         return testTapEscape(name, TEST_MAX_LABEL);
     }
@@ -503,40 +495,6 @@ function createVaelTest(host, intrinsics) {
         defineField(wrapper, "status", status);
         defineField(wrapper, "value", value);
         return wrapper;
-    }
-
-    /**
-     * Call a non-native thenable's `then` once and capture its first settlement.
-     *
-     * The wrapper is a non-thenable object, so native Promise resolution never
-     * assimilates the payload. A nested native Promise is left for
-     * `testResolveValue`, which observes it through the host instead of mutable
-     * `Promise.prototype.then`. A second resolve/reject or a throw after the
-     * first settlement is ignored.
-     */
-    function testCallThenable(value, then) {
-        return sealPromise(function (resolve) {
-            let settled = false;
-            const settle = function (status, payload) {
-                if (settled) return;
-                settled = true;
-                resolve(testSettledWrapper(status, payload));
-            };
-            try {
-                callThen(
-                    then,
-                    value,
-                    function (fulfilled) {
-                        settle("fulfilled", fulfilled);
-                    },
-                    function (rejected) {
-                        settle("rejected", rejected);
-                    },
-                );
-            } catch (error) {
-                settle("rejected", error);
-            }
-        });
     }
 
     function testCycleError(name) {
@@ -686,41 +644,6 @@ function createVaelTest(host, intrinsics) {
         });
     }
 
-    function observePromise(promise) {
-        const observation = {
-            __proto__: null,
-            status: OBSERVE_PENDING,
-            value: undefined,
-            error: undefined,
-            promise: null,
-        };
-        observation.promise = sealPromise(function (resolve) {
-            let settled = false;
-            const settle = function (status, value, error) {
-                if (settled) return;
-                settled = true;
-                observation.status = status;
-                observation.value = value;
-                observation.error = error;
-                resolve(undefined);
-            };
-            try {
-                observePromiseOp(
-                    promise,
-                    function (value) {
-                        settle(OBSERVE_FULFILLED, value, undefined);
-                    },
-                    function (reason) {
-                        settle(OBSERVE_REJECTED, reason, undefined);
-                    },
-                );
-            } catch (error) {
-                settle(OBSERVE_FAILED, undefined, error);
-            }
-        });
-        return observation;
-    }
-
     function testTimeoutError(name, milliseconds) {
         return testError(
             "VAEL_TEST_TIMEOUT",
@@ -799,12 +722,10 @@ function createVaelTest(host, intrinsics) {
                         if (settled) return;
                         settled = true;
                         timer = undefined;
-                        if (onTimeout !== null) {
-                            try {
-                                onTimeout();
-                            } catch {
-                                // A context abort listener must not change the verdict.
-                            }
+                        try {
+                            onTimeout();
+                        } catch {
+                            // A context abort listener must not change the verdict.
                         }
                         reject(testTimeoutError(name, milliseconds));
                     },
@@ -1796,7 +1717,7 @@ function createVaelTest(host, intrinsics) {
                         );
                         return;
                     }
-                    if (signalState !== null) signalState.abort();
+                    signalState.abort();
                     acceptSettled(testSettledWrapper("fulfilled", result));
                 } catch (error) {
                     if (signalState !== null) signalState.abort();

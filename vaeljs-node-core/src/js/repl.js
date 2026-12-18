@@ -911,7 +911,6 @@
                     }
                 }
                 if (wrapIsSyntaxError) {
-                    wrappedCmd = false;
                     try {
                         result = run(input);
                     } catch (retryError) {

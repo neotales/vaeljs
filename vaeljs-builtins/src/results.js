@@ -138,10 +138,6 @@ function installVaelResults(host) {
         return { state: 0 };
     }
 
-    function isPromiseLike(value) {
-        return probeThenable(value).state === 1;
-    }
-
     function assimilateThenable(value, thenFn) {
         return new NativePromise((resolve, reject) => {
             try {
@@ -1215,15 +1211,11 @@ function installVaelResults(host) {
         }
     }
 
-    function createInternalCancellationSource(parentSignal) {
-        if (parentSignal !== undefined) {
-            validateAbortSignal(parentSignal);
-        }
+    function createInternalCancellationSource() {
         let aborted = false;
         let cancelReason;
         const abortListeners = new NativeMap();
         const cancelListeners = new NativeSet();
-        let unlinkParent = null;
 
         const signal = {
             get aborted() {
@@ -1265,123 +1257,52 @@ function installVaelResults(host) {
             },
         };
 
-        function cleanupParent() {
-            if (unlinkParent !== null) {
-                const fn = unlinkParent;
-                unlinkParent = null;
-                fn();
-            }
-        }
-
         function cancel(reason) {
             if (aborted) return;
             aborted = true;
             cancelReason = reason === undefined ? new CancelledError() : reason;
-            try {
-                cleanupParent();
-            } finally {
-                const thrown = [];
-                const abortSnapshot = [];
-                mapForEach(abortListeners, (entry) => {
-                    arrayPush(abortSnapshot, entry);
-                });
-                mapClear(abortListeners);
-                for (let i = 0; i < abortSnapshot.length; i++) {
-                    try {
-                        abortSnapshot[i].listener();
-                    } catch (err) {
-                        arrayPush(thrown, err);
-                    }
-                }
-                const cancelSnapshot = [];
-                setForEach(cancelListeners, (entry) => {
-                    arrayPush(cancelSnapshot, entry);
-                });
-                setClear(cancelListeners);
-                for (let i = 0; i < cancelSnapshot.length; i++) {
-                    try {
-                        cancelSnapshot[i].fn(cancelReason);
-                    } catch (err) {
-                        arrayPush(thrown, err);
-                    }
-                }
-                if (thrown.length === 1) {
-                    throw thrown[0];
-                }
-                if (thrown.length > 1) {
-                    if (NativeAggregateError !== null) {
-                        throw new NativeAggregateError(
-                            thrown,
-                            "Cancellation listeners threw",
-                        );
-                    }
-                    throw thrown[0];
+            const thrown = [];
+            const abortSnapshot = [];
+            mapForEach(abortListeners, (entry) => {
+                arrayPush(abortSnapshot, entry);
+            });
+            mapClear(abortListeners);
+            for (let i = 0; i < abortSnapshot.length; i++) {
+                try {
+                    abortSnapshot[i].listener();
+                } catch (err) {
+                    arrayPush(thrown, err);
                 }
             }
-        }
-
-        if (parentSignal !== undefined) {
-            if (parentSignal.aborted) {
-                aborted = true;
-                cancelReason =
-                    parentSignal.reason !== undefined
-                        ? parentSignal.reason
-                        : new CancelledError();
-            } else {
-                let parentRegistered = false;
-                let parentClosed = false;
-                const onParentAbort = () => {
-                    const reason =
-                        parentSignal.reason !== undefined
-                            ? parentSignal.reason
-                            : new CancelledError();
-                    cancel(reason);
-                };
-                const detachParent = () => {
-                    try {
-                        const rm = parentSignal.removeEventListener;
-                        if (typeof rm === "function") {
-                            uncurry(rm, parentSignal, "abort", onParentAbort);
-                        }
-                    } catch {
-                        // Listener removal is best-effort during teardown.
-                    }
-                };
-                unlinkParent = () => {
-                    if (parentClosed) return;
-                    parentClosed = true;
-                    if (parentRegistered) {
-                        parentRegistered = false;
-                        detachParent();
-                    }
-                };
+            const cancelSnapshot = [];
+            setForEach(cancelListeners, (entry) => {
+                arrayPush(cancelSnapshot, entry);
+            });
+            setClear(cancelListeners);
+            for (let i = 0; i < cancelSnapshot.length; i++) {
                 try {
-                    parentSignal.addEventListener("abort", onParentAbort, {
-                        __proto__: null,
-                        once: true,
-                    });
-                    parentRegistered = true;
+                    cancelSnapshot[i].fn(cancelReason);
                 } catch (err) {
-                    parentClosed = true;
-                    detachParent();
-                    unlinkParent = null;
-                    throw err;
+                    arrayPush(thrown, err);
                 }
-                if (aborted || parentClosed) {
-                    if (parentRegistered) {
-                        parentRegistered = false;
-                        detachParent();
-                    }
-                    parentClosed = true;
-                    unlinkParent = null;
+            }
+            if (thrown.length === 1) {
+                throw thrown[0];
+            }
+            if (thrown.length > 1) {
+                if (NativeAggregateError !== null) {
+                    throw new NativeAggregateError(
+                        thrown,
+                        "Cancellation listeners threw",
+                    );
                 }
+                throw thrown[0];
             }
         }
 
         const source = {
             signal,
             cancel,
-            unlinkParent: cleanupParent,
         };
         if (symbolDispose !== null) {
             source[symbolDispose] = () => {
@@ -1669,7 +1590,7 @@ function installVaelResults(host) {
 
         let source;
         try {
-            source = createInternalCancellationSource(undefined);
+            source = createInternalCancellationSource();
         } catch (err) {
             throw err;
         }
@@ -1691,12 +1612,6 @@ function installVaelResults(host) {
                         : mathMin(concurrency, n)
                     : n;
             let unsubCancel = noop;
-
-            function unlink() {
-                if (typeof source.unlinkParent === "function") {
-                    source.unlinkParent();
-                }
-            }
 
             function clearResults() {
                 for (let i = 0; i < results.length; i++) results[i] = undefined;
@@ -1722,11 +1637,6 @@ function installVaelResults(host) {
                 // mark the batch settled and then skip both settlers.
                 try {
                     unsubCancel();
-                } catch {
-                    // Preserve the primary outcome.
-                }
-                try {
-                    unlink();
                 } catch {
                     // Preserve the primary outcome.
                 }

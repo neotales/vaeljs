@@ -23,14 +23,12 @@ function installVaelTelemetry(host, promiseHooks) {
     const P = hostPrimordials || Object.create(null);
     const NativeError = P.Error || Error;
     const NativeTypeError = P.TypeError || TypeError;
-    const NativeRangeError = P.RangeError || RangeError;
     const defineProperty = P.objectDefineProperty || Object.defineProperty;
     const freeze = P.objectFreeze || Object.freeze;
     const create = P.objectCreate || Object.create;
     const objectKeys = P.objectKeys || Object.keys;
     const getOwnPropertyDescriptor = P.objectGetOwnPropertyDescriptor || Object.getOwnPropertyDescriptor;
     const arrayIsArray = P.arrayIsArray || Array.isArray;
-    const objectGetOwnPropertySymbols = P.objectGetOwnPropertySymbols || Object.getOwnPropertySymbols;
     const StringCtor = P.String || String;
     function objectAssign(target, ...sources) {
         for (let s = 0; s < sources.length; s += 1) {
@@ -52,19 +50,14 @@ function installVaelTelemetry(host, promiseHooks) {
     const arrayPush = P.arrayPush || Function.prototype.call.bind(Array.prototype.push);
     const arraySlice = P.arraySlice || Function.prototype.call.bind(Array.prototype.slice);
     const arraySplice = P.arraySplice || Function.prototype.call.bind(Array.prototype.splice);
-    const arrayFilter = P.arrayFilter || Function.prototype.call.bind(Array.prototype.filter);
     const arrayMap = P.arrayMap || Function.prototype.call.bind(Array.prototype.map);
     const arraySort = P.arraySort || Function.prototype.call.bind(Array.prototype.sort);
     const arrayJoin = P.arrayJoin || Function.prototype.call.bind(Array.prototype.join);
     const arrayIncludes = P.arrayIncludes || Function.prototype.call.bind(Array.prototype.includes);
-    const arrayIndexOf = P.arrayIndexOf || Function.prototype.call.bind(Array.prototype.indexOf);
     const arrayFrom = P.arrayFrom || Array.from;
-    const arrayReverse = P.arrayReverse || Function.prototype.call.bind(Array.prototype.reverse);
     const mapGet = P.mapGet || Function.prototype.call.bind(Map.prototype.get);
     const mapSet = P.mapSet || Function.prototype.call.bind(Map.prototype.set);
     const mapHas = P.mapHas || Function.prototype.call.bind(Map.prototype.has);
-    const mapDelete = P.mapDelete || Function.prototype.call.bind(Map.prototype.delete);
-    const mapClear = P.mapClear || Function.prototype.call.bind(Map.prototype.clear);
     const mapForEach = P.mapForEach || Function.prototype.call.bind(Map.prototype.forEach);
     const makeMap = P.Map || Map;
     const setAdd = P.setAdd || Function.prototype.call.bind(Set.prototype.add);
@@ -72,7 +65,6 @@ function installVaelTelemetry(host, promiseHooks) {
     const setSize = P.setSizeGet || P.setSize
         || Function.prototype.call.bind(getOwnPropertyDescriptor(Set.prototype, "size").get);
     const setDelete = P.setDelete || Function.prototype.call.bind(Set.prototype.delete);
-    const setForEach = P.setForEach || Function.prototype.call.bind(Set.prototype.forEach);
     const makeSet = P.Set || Set;
     function makeStringSet(values) {
         const out = new makeSet();
@@ -83,7 +75,6 @@ function installVaelTelemetry(host, promiseHooks) {
     const makeWeakSet = P.WeakSet || WeakSet;
     const weakAdd = P.weakSetAdd || Function.prototype.call.bind(WeakSet.prototype.add);
     const weakHas = P.weakSetHas || Function.prototype.call.bind(WeakSet.prototype.has);
-    const weakDelete = P.weakSetDelete || Function.prototype.call.bind(WeakSet.prototype.delete);
     const weakMapGet = P.weakMapGet || Function.prototype.call.bind(WeakMap.prototype.get);
     const weakMapHas = P.weakMapHas || Function.prototype.call.bind(WeakMap.prototype.has);
     const weakMapSet = P.weakMapSet || Function.prototype.call.bind(WeakMap.prototype.set);
@@ -112,13 +103,10 @@ function installVaelTelemetry(host, promiseHooks) {
     const stringPadEnd = P.stringPadEnd || Function.prototype.call.bind(String.prototype.padEnd);
     const stringPadStart = P.stringPadStart || Function.prototype.call.bind(String.prototype.padStart);
     const stringFromCharCode = P.stringFromCharCode || String.fromCharCode;
-    const dateParse = P.dateParse || Date.parse;
     const dateToIsoString = P.dateToIsoString || Function.prototype.call.bind(Date.prototype.toISOString);
     const DateCtor = P.Date || Date;
     const nativeStringify = P.jsonStringify || JSON.stringify;
-    const nativeParse = P.jsonParse || JSON.parse;
     const nativeIsFinite = P.numberIsFinite || Number.isFinite;
-    const nativeIsInteger = P.numberIsInteger || Number.isInteger;
     const mathFloor = P.mathFloor || Math.floor;
     const mathMax = P.mathMax || Math.max;
     const mathMin = P.mathMin || Math.min;
@@ -680,29 +668,6 @@ function installVaelTelemetry(host, promiseHooks) {
             out += text[i];
         }
         return out;
-    }
-
-    function utf8ByteLength(text) {
-        let bytes = 0;
-        for (let i = 0; i < text.length; i += 1) {
-            const code = stringCharCodeAt(text, i);
-            if (code < 0x80) {
-                bytes += 1;
-            } else if (code < 0x800) {
-                bytes += 2;
-            } else if (code >= 0xd800 && code <= 0xdbff) {
-                const next = i + 1 < text.length ? stringCharCodeAt(text, i + 1) : 0;
-                if (next >= 0xdc00 && next <= 0xdfff) {
-                    bytes += 4;
-                    i += 1;
-                } else {
-                    bytes += 3;
-                }
-            } else {
-                bytes += 3;
-            }
-        }
-        return bytes;
     }
 
     const TRUNCATE_SUFFIX = "...[truncated]";
@@ -1672,11 +1637,6 @@ function installVaelTelemetry(host, promiseHooks) {
     }
     freeze(NoopProvider);
     freeze(NoopProvider.prototype);
-
-    function providerLevelRank(provider) {
-        if (!provider) return LEVEL_RANKS.trace;
-        return levelRank(provider.level, LEVEL_RANKS.trace);
-    }
 
     const loggerStateMap = new makeWeakMap();
     function loggerStateOf(logger) {
@@ -3302,7 +3262,6 @@ function installVaelTelemetry(host, promiseHooks) {
         }
         return state;
     }
-    const instrumentRegistryStates = registryStates;
     class MetricRegistry {
         constructor() {
             regState(this);
@@ -4041,14 +4000,6 @@ function installVaelTelemetry(host, promiseHooks) {
             nextCursor = { instrumentIndex: 0, seriesKey: null };
         }
         return { points, truncated, nextCursor, total: points.length };
-    }
-
-    function otelWeakMapGet(map, key) { return weakMapGet(map, key); }
-    function otelWeakMapSet(map, key, value) { return weakMapSet(map, key, value); }
-    function otelWeakMapDelete(map, key) { return weakMapDelete(map, key); }
-
-    function captureDispatchPublic(kind, provider) {
-        return captureDispatch(kind, provider);
     }
 
     function makeLogComposite(priorDispatch, binding) {

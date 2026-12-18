@@ -44,9 +44,6 @@ function createVaelFetch(deps) {
         typeof deps.stringToLowerCase === "function"
             ? deps.stringToLowerCase
             : Function.prototype.call.bind(String.prototype.toLowerCase);
-    const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
-    const stringSlice = Function.prototype.call.bind(String.prototype.slice);
-    const stringTrim = Function.prototype.call.bind(String.prototype.trim);
     const abortSignalAdd =
         typeof AbortSignal === "function"
             ? Function.prototype.call.bind(AbortSignal.prototype.addEventListener)

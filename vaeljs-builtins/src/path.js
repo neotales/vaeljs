@@ -42,10 +42,6 @@ function createVaelPath(host) {
     const split = pickIntrinsic("split", () => bindCall(String.prototype.split));
     const lower = pickIntrinsic("lower", () => bindCall(String.prototype.toLowerCase));
     const indexOf = pickIntrinsic("indexOf", () => bindCall(String.prototype.indexOf));
-    const lastIndexOf = pickIntrinsic(
-      "lastIndexOf",
-      () => bindCall(String.prototype.lastIndexOf),
-    );
     const joinArray = pickIntrinsic("joinArray", () => bindCall(Array.prototype.join));
     const sliceArray = pickIntrinsic("sliceArray", () => bindCall(Array.prototype.slice));
 
@@ -124,35 +120,6 @@ function createVaelPath(host) {
     // and nothing after the share except separators. This is the same root that
     // `parse` reports as `{root, dir, base: '', ext: '', name: ''}`. A run of
     // three or more leading separators is not a UNC root.
-    function isWin32UncRootOnly(path) {
-      const length = path.length;
-      if (length < 4) return false;
-      if (
-        !isWin32Separator(charCodeAt(path, 0)) ||
-        !isWin32Separator(charCodeAt(path, 1))
-      ) {
-        return false;
-      }
-
-      let index = 2;
-      const serverStart = index;
-      while (index < length && !isWin32Separator(charCodeAt(path, index))) ++index;
-      if (index === serverStart || index >= length) return false;
-
-      const separatorStart = index;
-      while (index < length && isWin32Separator(charCodeAt(path, index))) ++index;
-      if (index === separatorStart || index >= length) return false;
-
-      const shareStart = index;
-      while (index < length && !isWin32Separator(charCodeAt(path, index))) ++index;
-      if (index === shareStart) return false;
-
-      while (index < length) {
-        if (!isWin32Separator(charCodeAt(path, index))) return false;
-        ++index;
-      }
-      return true;
-    }
 
     function assertString(value, name) {
       if (typeof value !== 'string')

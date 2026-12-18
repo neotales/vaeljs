@@ -39,7 +39,6 @@ function createVaelSlices(host) {
     const codePointAt = pick("codePointAt", () => callBind(String.prototype.codePointAt));
     const mathMin = pick("mathMin", () => Math.min);
     const reflectApply = pick("reflectApply", () => Reflect.apply);
-    const arrayJoin = pick("arrayJoin", () => callBind(Array.prototype.join));
     const SymbolCtor = pick("Symbol", () => Symbol);
     const symbolIterator = pick("symbolIterator", () => SymbolCtor.iterator);
     const symbolToStringTag = pick("symbolToStringTag", () => SymbolCtor.toStringTag);
@@ -54,10 +53,6 @@ function createVaelSlices(host) {
     );
     const typedArrayLengthOf = pick("typedArrayLengthOf", () => {
         const descriptor = getOwnPropertyDescriptor(typedArrayPrototype, "length");
-        return callBind(descriptor.get);
-    });
-    const typedArrayBufferOf = pick("typedArrayBufferOf", () => {
-        const descriptor = getOwnPropertyDescriptor(typedArrayPrototype, "buffer");
         return callBind(descriptor.get);
     });
     const typedArrayTagOf = pick("typedArrayTagOf", () =>

@@ -22,46 +22,25 @@ function installOtel(ops, internals) {
     const mathMin = P.mathMin;
     const mathMax = P.mathMax;
     const stringCharCodeAt = P.stringCharCodeAt;
-    const stringSlice = P.stringSlice;
     const stringToLowerCase = P.stringToLowerCase;
-    const stringIndexOf = P.stringIndexOf;
-    const strLowerBound = stringToLowerCase;
     const dateNow = P.dateNow;
     const DateCtor = P.Date;
     const dateParse = P.dateParse;
     const dateToIso = P.dateToIsoString;
-    const BigIntCtor = P.BigInt;
-    const PromiseCtor = P.Promise;
     const NativeError = P.Error;
     const NativeTypeError = P.TypeError;
     const weakMapGet = P.weakMapGet;
     const weakMapSet = P.weakMapSet;
-    const weakMapHas = P.weakMapHas;
-    const weakMapDelete = P.weakMapDelete;
     const makeWeakMap = P.WeakMap;
     const makeMap = P.Map;
     const makeSet = P.Set;
-    const makeWeakSet = P.WeakSet || WeakSet;
     const reflectApply = P.reflectApply;
     const promiseThenBound = P.promiseThen;
     const promiseResolveFn = P.promiseResolve;
     const promiseCtor = P.Promise;
-    const arrayFilter = P.arrayFilter || Function.prototype.call.bind(Array.prototype.filter);
-    const arrayMap = P.arrayMap || Function.prototype.call.bind(Array.prototype.map);
-    const arraySort = P.arraySort || Function.prototype.call.bind(Array.prototype.sort);
-    const arraySlice = P.arraySlice || Function.prototype.call.bind(Array.prototype.slice);
-    const arrayJoin = P.arrayJoin || Function.prototype.call.bind(Array.prototype.join);
-    const arrayIndexOf = P.arrayIndexOf || Function.prototype.call.bind(Array.prototype.indexOf);
     const objectGetPrototypeOf = P.objectGetPrototypeOf;
     const uint8ArrayProto = P.uint8ArrayProto;
-    const stringStartsWith = P.stringStartsWith;
-    const stringTrim = P.stringTrim;
-    const stringSplit = P.stringSplit;
-    const stringReplace = P.stringReplace;
-    const stringIncludes = P.stringIncludes;
-    const mapGet = P.mapGet;
     const mapSet = P.mapSet;
-    const mapHas = P.mapHas;
     const mapDelete = P.mapDelete;
     const mapForEach = P.mapForEach;
     const mapClear = P.mapClear;
@@ -101,10 +80,6 @@ function installOtel(ops, internals) {
         }
         if (!desc || !hasOwn(desc, "value")) return undefined;
         return desc.value;
-    }
-    function safeArrayLength(value) {
-        if (!arrayIsArray(value) || isProxy(value)) return -1;
-        return value.length;
     }
     function isUint8Array(value) {
         if (!isObject(value) || isProxy(value)) return false;
@@ -225,9 +200,6 @@ function installOtel(ops, internals) {
         }
         out += chargeJson(st, "}");
         return out;
-    }
-    function jsonString(value) {
-        return jsonStringify(value);
     }
     function bytesToBase64(bytes) {
         const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -389,19 +361,14 @@ function installOtel(ops, internals) {
     }
     function promiseThen(promise, onOk, onErr) {
         if (promise === null || (typeof promise !== "object" && typeof promise !== "function")) {
-            try { onOk(promise); } catch { /* ignore */ }
+            try { onOk(); } catch { /* ignore */ }
             return;
         }
         try {
             promiseThenBound(promiseResolveFn(promise), onOk, onErr);
         } catch {
-            try { onOk(promise); } catch { /* ignore */ }
+            try { onOk(); } catch { /* ignore */ }
         }
-    }
-    function callOutcome(name, ...args) {
-        const out = callOp(name, ...args);
-        if (!out.ok) throw fromOpFailure(out);
-        return out.value;
     }
     function noteDrop(id, signal, reason, count) {
         if (!id) return;
@@ -587,9 +554,6 @@ function installOtel(ops, internals) {
     function cleanText(text, maxBytes) {
         return I.cleanText(typeof text === "string" ? text : "", maxBytes);
     }
-    function isByteView(value) {
-        return isUint8Array(value);
-    }
     function taggedValue(type, payload) {
         const tag = objectCreate(null);
         tag.$vaelOtelType = type;
@@ -723,12 +687,6 @@ function installOtel(ops, internals) {
         }
         return out;
     }
-    function isoFor(...names) {
-        for (let i = 0; i < names.length; i += 1) {
-            // no dynamic lookup helper needed; caller handles
-        }
-        return null;
-    }
     function buildLogRecord(record) {
         if (!isObject(record) || isProxy(record)) return null;
         const budget = makeRecordBudget();
@@ -838,7 +796,6 @@ function installOtel(ops, internals) {
     const exporterStates = new makeWeakMap();
     const providerStates = new makeWeakMap();
     let configured = null;
-    let txnCounter = 0;
 
     function controlsFromValue(value) {
         const controls = objectCreate(null);
@@ -853,20 +810,6 @@ function installOtel(ops, internals) {
         const threshold = ownData(value, "samplerThreshold");
         controls.samplerThreshold = typeof threshold === "string" ? threshold : null;
         return controls;
-    }
-    function defaultSignalStats() {
-        const s = objectCreate(null);
-        s.queued = 0;
-        s.inFlight = 0;
-        s.accepted = 0;
-        s.sent = 0;
-        s.dropped = 0;
-        s.failed = 0;
-        s.rejected = 0;
-        s.retries = 0;
-        s.warnings = 0;
-        s.sampledOut = 0;
-        return s;
     }
     function clampCount(value) {
         if (typeof value !== "number" || !numberIsFinite(value) || value <= 0) return 0;
@@ -951,9 +894,6 @@ function installOtel(ops, internals) {
         callOp("cancelTimer", handle);
     }
 
-    function describeState() {
-        // no-op helper retained for clarity
-    }
     function makeReader(state) {
         const reader = objectCreate(null);
         reader.timer = null;
@@ -1041,7 +981,6 @@ function installOtel(ops, internals) {
         return out;
     }
     function collectMetricsForTicket(state, ticketId) {
-        if (state.reader) state.reader.epoch = state.reader.epoch;
         let collected;
         try {
             collected = I.collectOtelMetricPoints(512, state.reader ? state.reader.nextCursor : 0, dateNow());
@@ -1618,9 +1557,6 @@ function installOtel(ops, internals) {
         const pstate = isObject(provider) ? weakMapGet(providerStates, provider) : undefined;
         if (!pstate || pstate.kind !== kind) return undefined;
         return pstate;
-    }
-    function defineProviderCommon(ctor, proto, kind, name, extraGet) {
-        /* handled below per class */
     }
 
     class OtlpLogProvider {

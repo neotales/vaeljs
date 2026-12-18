@@ -2490,3 +2490,48 @@ test("audit 1b r6: fallback redaction, mixed AggregateError shapes, pre-abort ge
     await sleep(0);
     assert.strictEquals(speciesBulkhead.inFlight, 0);
 });
+
+test("audit 1b r2 results: batch cleanup does not invoke Object.prototype.unlinkParent", async () => {
+    let unlinkParentCalls = 0;
+    const originalUnlinkParent = Object.getOwnPropertyDescriptor(
+        Object.prototype,
+        "unlinkParent",
+    );
+    let externalRemoves = 0;
+    const externalSignal = {
+        aborted: false,
+        reason: undefined,
+        addEventListener() {},
+        removeEventListener() {
+            externalRemoves += 1;
+        },
+    };
+    try {
+        Object.defineProperty(Object.prototype, "unlinkParent", {
+            configurable: true,
+            writable: true,
+            value() {
+                unlinkParentCalls += 1;
+            },
+        });
+        const promised = await all([
+            Promise.resolve(ok(1)),
+            Promise.resolve(ok(2)),
+        ]);
+        assert.equals(promised.value, [1, 2]);
+        const failedFast = await all([
+            async () => ok("slow"),
+            async () => fail("fast-fail-r2"),
+        ]);
+        assert.strictEquals(failedFast.error, "fast-fail-r2");
+        const signalled = await all([Promise.resolve(ok(9))], {
+            signal: externalSignal,
+        });
+        assert.equals(signalled.value, [9]);
+        assert.strictEquals(externalRemoves, 1);
+        assert.strictEquals(unlinkParentCalls, 0);
+    } finally {
+        if (originalUnlinkParent === undefined) delete Object.prototype.unlinkParent;
+        else Object.defineProperty(Object.prototype, "unlinkParent", originalUnlinkParent);
+    }
+});

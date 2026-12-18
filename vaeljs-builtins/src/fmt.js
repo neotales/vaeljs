@@ -130,9 +130,6 @@ function installVaelFmt(host) {
     const strToLowerCase = pick("strToLowerCase", () => bindCall(String.prototype.toLowerCase));
     const regexpExec = pick("regexpExec", () => bindCall(RegExp.prototype.exec));
     const NativeRegExp = pick("NativeRegExp", () => RegExp);
-    const NativeDate = pick("NativeDate", () => Date);
-    const NativeMap = pick("NativeMap", () => Map);
-    const NativeSet = pick("NativeSet", () => Set);
     function captureRegExpGetter(name) {
         const descriptor = getOwnPropertyDescriptor(NativeRegExp.prototype, name);
         if (descriptor === undefined || !hasOwn(descriptor, "get")) return undefined;
@@ -238,7 +235,6 @@ function installVaelFmt(host) {
     const unterminatedDropLength = common.unterminatedDropLength;
     const isAnsiOpenerCode = common.isAnsiOpenerCode;
     const commonStrip = common.strip;
-    const nextCluster = common.nextCluster;
     const newSgrState = common.newSgrState;
     const updateSgrState = common.updateSgrState;
     const hasActiveSgr = common.hasActiveSgr;
@@ -859,11 +855,6 @@ function installVaelFmt(host) {
         return desc.length > MAX_SYMBOL_SORT_KEY_CHARS
             ? strSlice(desc, 0, MAX_SYMBOL_SORT_KEY_CHARS)
             : desc;
-    }
-
-    function formatSortKey(propKey) {
-        if (typeof propKey === "symbol") return "Symbol(" + symbolSortKey(propKey) + ")";
-        return typeof propKey === "string" ? propKey : "";
     }
 
     function formatKey(propKey, maxChars, overflow) {
@@ -1746,7 +1737,6 @@ function installVaelFmt(host) {
     const F_ESIGN = 4;
     const F_EXPONENT = 5;
 
-    const UNICODE_REPLACEMENT_CHARACTER = "\ufffd";
     const DEFAULT_PRECISION = 6;
     const FLOAT_REGEXP = /(-?)(\d)\.?(\d*)e([+-])(\d+)/;
 
@@ -3396,8 +3386,6 @@ function installVaelFmt(host) {
     // bytes
     // -------------------------------------------------------------------------
 
-    const LOCALE_SUPPORTS_FRACTION_DIGITS =
-        numberToLocaleString(1, "en-US", { minimumFractionDigits: 2 }) === "1.00";
     const LOCALE_SUPPORTS_SEPARATORS =
         numberToLocaleString(1000.5, "de-DE") === "1.000,5";
     const LOCALE_TAG_REGEXP = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;

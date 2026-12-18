@@ -15,7 +15,6 @@
         const kGeneration = Symbol("generation");
         const maxBytes = 32 * 1024 * 1024;
         const maxStatements = 256;
-        const maxRows = 100_000;
         const limitNames = [
             "length", "sqlLength", "column", "exprDepth", "compoundSelect", "vdbeOp",
             "functionArg", "attach", "likePatternLength", "variableNumber", "triggerDepth",
@@ -612,7 +611,7 @@
             }
             [Symbol.dispose]() { this.close(); }
             #call(action, args) {
-                const state = this.#require();
+                this.#require();
                 const bindings = encodeBindings(args);
                 bindings.bare = this.#bare;
                 bindings.bigInts = this.#bigInts;

@@ -22,7 +22,6 @@ function createVaelExec(host) {
     const callBind = Function.prototype.call.bind(Function.prototype.bind);
     const fnCallBind = (fn) => callBind(Function.prototype.call, fn);
     const hasOwn = boot ? boot.hasOwn : fnCallBind(Object.prototype.hasOwnProperty);
-    const arraySlice = fnCallBind(Array.prototype.slice);
     const stringIncludes = fnCallBind(String.prototype.includes);
     const stringReplace = fnCallBind(String.prototype.replace);
     const stringToLowerCase = boot ? boot.strLower : fnCallBind(String.prototype.toLowerCase);
@@ -80,7 +79,6 @@ function createVaelExec(host) {
     const hostChildBeginCancel = host.childBeginCancel;
     const hostChildEndCancel = host.childEndCancel;
     const hostChildCancelOp = host.childCancelOp;
-    const hostCloneBudgeted = host.cloneBudgetedBytes;
 
     function parseIoOptions(options) {
         let signal;

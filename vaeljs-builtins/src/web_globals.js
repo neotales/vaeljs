@@ -26,7 +26,6 @@ function installWebGlobals(nodeModules) {
     const weakMapGet = fnCall.bind(WeakMap.prototype.get);
     const weakMapSet = fnCall.bind(WeakMap.prototype.set);
     const weakMapHas = fnCall.bind(WeakMap.prototype.has);
-    const weakMapDelete = fnCall.bind(WeakMap.prototype.delete);
     const mapGet = Function.prototype.call.bind(Map.prototype.get);
     const mapSet = Function.prototype.call.bind(Map.prototype.set);
     const mapHas = Function.prototype.call.bind(Map.prototype.has);

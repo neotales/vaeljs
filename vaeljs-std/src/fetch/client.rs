@@ -4904,14 +4904,14 @@ mod tests {
                 .unwrap_err();
         assert!(
             matches!(cert_only, FetchError::InvalidOption { .. }),
-            "{cert_only:?}"
+            "cert-only mTLS config must be rejected as InvalidOption"
         );
         let key_only =
             rustls_config_from_paths(None, None, Some(Path::new("/nonexistent/key.pem")))
                 .unwrap_err();
         assert!(
             matches!(key_only, FetchError::InvalidOption { .. }),
-            "{key_only:?}"
+            "key-only mTLS config must be rejected as InvalidOption"
         );
         assert!(matches!(
             tls_config_for(None, Some(Path::new("/nonexistent/cert.pem")), None).unwrap_err(),

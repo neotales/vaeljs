@@ -86,7 +86,6 @@ function createVaelDotenv(host) {
     }
     const stringToUpperCase = host.stringToUpperCase;
     const stringIndexOf = host.stringIndexOf;
-    const reflectApply = host.reflectApply;
     const docToken = host.Symbol("vaeljs.dotenv.DotenvDocument");
     const disposeSymbol = typeof host.symbolDispose === "symbol" ? host.symbolDispose : null;
 

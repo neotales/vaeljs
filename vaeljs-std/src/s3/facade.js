@@ -5,8 +5,6 @@ function createVaelS3(host) {
     const makeTypeError = TypeError;
     const makeRangeError = RangeError;
     const makeString = String;
-    const makeNumber = Number;
-    const makeBool = Boolean;
     const makePromise = Promise;
     const freeze = Object.freeze;
     const defineProperty = Object.defineProperty;
@@ -22,8 +20,6 @@ function createVaelS3(host) {
     const fnCallBind = (fn) => callBind(Function.prototype.call, fn);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
     const weakMapSet = fnCallBind(WeakMap.prototype.set);
-    const weakMapHas = fnCallBind(WeakMap.prototype.has);
-    const symbolToStringTag = Symbol.toStringTag;
     const symbolAsyncDispose = Symbol.asyncDispose;
     const symbolDispose = Symbol.dispose;
     const mapGet = fnCallBind(Map.prototype.get);
@@ -32,9 +28,7 @@ function createVaelS3(host) {
     const mapHas = fnCallBind(Map.prototype.has);
     void mapGet; void mapSet; void mapDelete; void mapHas;
     const numberIsSafeInteger = Number.isSafeInteger;
-    const mathFloor = Math.floor;
     const mathMax = Math.max;
-    const mathMin = Math.min;
     const dateNow = Date.now;
     const uint8 = Uint8Array;
     const arrayBufferCtor = ArrayBuffer;
@@ -277,7 +271,7 @@ function createVaelS3(host) {
         if (typeof data === "string" || data instanceof uint8 || data instanceof arrayBufferCtor) {
             return toBytes(data, label);
         }
-        if (data && typeof data === "object") {
+        if (typeof data === "object" && data !== null) {
             if (typeof data.arrayBuffer === "function" && typeof data.size === "number") {
                 return toBytes(await data.arrayBuffer(), label);
             }
@@ -448,14 +442,6 @@ function createVaelS3(host) {
                 (e) => { cleanup(); throw e; },
             );
         });
-    }
-
-    function metadataRecord(pairs) {
-        const rec = objectCreate(null);
-        if (pairs) {
-            for (let i = 0; i < pairs.length; i++) rec[pairs[i][0]] = pairs[i][1];
-        }
-        return freeze(rec);
     }
 
     function statFromValue(v, keyFallback) {

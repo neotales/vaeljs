@@ -69,7 +69,6 @@ function createVaelExec(deps) {
     const hasOwn = Object.hasOwn;
     const arrayIsArray = Array.isArray;
     const mathFloor = Math.floor;
-    const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
     function copyIndexed(src) {
         const out = [];
         const n = src.length;
@@ -117,14 +116,6 @@ function createVaelExec(deps) {
             enumerable,
             configurable: true,
         });
-    }
-
-    function copyBytes(bytes) {
-        typedArrayIndexOf(bytes, 0, 1 / 0);
-        const len = typedArrayByteLength(bytes);
-        const copy = new makeUint8Array(len);
-        typedArraySet(copy, bytes);
-        return copy;
     }
 
     function splitLines(text) {

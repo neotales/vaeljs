@@ -23,7 +23,6 @@ function installVaelRepl(host) {
     const isArray = Array.isArray;
     const objectIs = Object.is;
     const NativeArray = Array;
-    const NativeTypeError = TypeError;
     const NativeSyntaxError = SyntaxError;
     const NativeError = Error;
     const NativeSymbol = Symbol;
@@ -100,9 +99,6 @@ function installVaelRepl(host) {
     const realGlobal = host.global !== undefined ? host.global : globalThis;
 
     const fmtModule = host.fmt || null;
-    const inspectFn = fmtModule != null && typeof fmtModule.inspect === "function"
-        ? fmtModule.inspect
-        : null;
     const ansiModule = host.ansi || null;
 
     const MARKER = "__VAEL_REPL_STYLE_MARKER__";
@@ -363,26 +359,6 @@ function installVaelRepl(host) {
         if (t === "string") return "[String]";
         if (t === "object") return "[object]";
         return "[" + t + "]";
-    }
-
-    function fallbackInspect(value) {
-        const t = typeof value;
-        if (value === undefined) return "undefined";
-        if (value === null) return "null";
-        if (hostIsProxy(value)) return "[Proxy]";
-        if (t === "string") {
-            return "[String]";
-        }
-        if (t === "bigint") return formatBigIntSafe(value);
-        if (t === "symbol") return formatSymbolSafe(value);
-        if (t === "number" || t === "boolean") {
-            try {
-                return NativeString(value);
-            } catch (_err) {
-                return "[" + t + "]";
-            }
-        }
-        return typeLabel(value);
     }
 
     function inspectPlain(value, columns) {

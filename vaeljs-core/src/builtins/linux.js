@@ -98,42 +98,6 @@ function createVaelLinux(deps) {
         };
     }
 
-    function syncOpt1(op, name) {
-        return function (a) {
-            if (arguments.length > 1) {
-                throw new makeTypeError(name + " takes at most 1 argument");
-            }
-            return unwrap(op(a));
-        };
-    }
-
-    function asyncOpt1(op, name) {
-        return async function (a) {
-            if (arguments.length > 1) {
-                throw new makeTypeError(name + " takes at most 1 argument");
-            }
-            return unwrap(await op(a));
-        };
-    }
-
-    function sync2(op, name) {
-        return function (a, b) {
-            if (arguments.length !== 2) {
-                throw new makeTypeError(name + " takes 2 arguments");
-            }
-            return unwrap(op(a, b));
-        };
-    }
-
-    function async2(op, name) {
-        return async function (a, b) {
-            if (arguments.length !== 2) {
-                throw new makeTypeError(name + " takes 2 arguments");
-            }
-            return unwrap(await op(a, b));
-        };
-    }
-
     function sync3(op, name) {
         return function (a, b, c) {
             if (arguments.length !== 3) {

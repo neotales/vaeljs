@@ -18,7 +18,6 @@ function createVaelStdio(host, MAX_BYTES) {
     const typedArrayByteOffsetGet = Function.prototype.call.bind(
         getOwnPropertyDescriptor(typedArrayProto, "byteOffset").get,
     );
-    const isInteger = Number.isInteger;
     const MAX_LINE_BYTES = MAX_BYTES;
     const STDIN_CHUNK = 4096;
 
@@ -124,16 +123,6 @@ function createVaelStdio(host, MAX_BYTES) {
             index += size;
         }
         return out;
-    }
-
-    function appendValue(array, value) {
-        defineProperty(array, array.length, {
-            __proto__: null,
-            value,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-        });
     }
 
     /**

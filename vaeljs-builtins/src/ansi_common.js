@@ -95,7 +95,6 @@ function createAnsiCommon(charCodeAt, codePointAt, strSlice) {
             }
             break;
         }
-        if (j >= len) return 0;
         const c = charCodeAt(str, j);
         if (isCancelCode(c)) return j + 1 - idx;
         if (c === 0x1b) return j - idx;

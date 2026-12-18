@@ -32,7 +32,6 @@ function installVaelError(host) {
     const strToLowerCase = Function.prototype.call.bind(String.prototype.toLowerCase);
     const objectToString = Function.prototype.call.bind(Object.prototype.toString);
     const uncurry = Function.prototype.call.bind(Function.prototype.call);
-    const symbolHasInstance = Symbol.hasInstance;
     const arrayBufferIsView = ArrayBuffer.isView;
     const toBoolean = Boolean;
     const makeWeakSet = WeakSet;
@@ -56,10 +55,6 @@ function installVaelError(host) {
         NativeDate !== null && typeof NativeDate.prototype.toISOString === "function"
             ? NativeDate.prototype.toISOString
             : null;
-    const mapForEach =
-        NativeMap !== null && typeof NativeMap.prototype.forEach === "function"
-            ? NativeMap.prototype.forEach
-            : null;
     const mapEntries =
         NativeMap !== null && typeof NativeMap.prototype.entries === "function"
             ? NativeMap.prototype.entries
@@ -79,10 +74,6 @@ function installVaelError(host) {
     const mapSizeGet =
         NativeMap !== null
             ? Object.getOwnPropertyDescriptor(NativeMap.prototype, "size")?.get ?? null
-            : null;
-    const setForEach =
-        NativeSet !== null && typeof NativeSet.prototype.forEach === "function"
-            ? NativeSet.prototype.forEach
             : null;
     const setSizeGet =
         NativeSet !== null
@@ -809,7 +800,6 @@ function installVaelError(host) {
                 const arr = blockInheritedToJSON([]);
                 const length = safeLength(value);
                 const directLimit = mathMin(length, MAX_SERIALIZE_NODES);
-                const directKeys = [];
                 for (let i = 0; i < directLimit; i++) {
                     if (state.nodes >= MAX_SERIALIZE_NODES) {
                         arrayPush(arr, "[MaxNodes]");
@@ -1904,12 +1894,6 @@ function installVaelError(host) {
                     if (safeIsArray(errorsArr)) {
                         let added = 0;
                         const maxAdd = MAX_CAUSE_NODES * 2;
-                        let length = 0;
-                        try {
-                            length = errorsArr.length;
-                        } catch {
-                            length = 0;
-                        }
                         try {
                             let index = 0;
                             for (const key in errorsArr) {

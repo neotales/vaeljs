@@ -19,7 +19,6 @@ function installVaelResilience(host) {
     const arrayPush = Function.prototype.call.bind(Array.prototype.push);
     const arrayPop = Function.prototype.call.bind(Array.prototype.pop);
     const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
-    const arraySplice = Function.prototype.call.bind(Array.prototype.splice);
     const strTrim = Function.prototype.call.bind(String.prototype.trim);
     const strToUpperCase = Function.prototype.call.bind(String.prototype.toUpperCase);
     const strSplit = Function.prototype.call.bind(String.prototype.split);
@@ -27,8 +26,6 @@ function installVaelResilience(host) {
     const strSlice = Function.prototype.call.bind(String.prototype.slice);
     const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
     const uncurry = Function.prototype.call.bind(Function.prototype.call);
-    const arrayIsArray = Array.isArray;
-    const toBoolean = Boolean;
     const dateNow = NativeDate.now;
     const dateUtc = NativeDate.UTC;
     const dateGetUTCFullYear = NativeDate.prototype.getUTCFullYear;
@@ -55,7 +52,6 @@ function installVaelResilience(host) {
     const mathRandom = Math.random;
     const promiseResolve = NativePromise.resolve.bind(NativePromise);
     const promiseReject = NativePromise.reject.bind(NativePromise);
-    const promiseAllSettled = NativePromise.allSettled.bind(NativePromise);
     const promiseRace = NativePromise.race.bind(NativePromise);
     const promiseThen = Function.prototype.call.bind(NativePromise.prototype.then);
     const captureStackTrace = NativeError.captureStackTrace;
@@ -1327,7 +1323,6 @@ function installVaelResilience(host) {
     freeze(Permit.prototype);
 
     function subscribeAbortOnce(signal, onAbort) {
-        if (signal === undefined) return noop;
         let registered = false;
         let closed = false;
         const detach = () => {
@@ -2201,10 +2196,8 @@ function installVaelResilience(host) {
             throw err;
         }
         if (source.signal.aborted) {
-            if (registered) {
-                registered = false;
-                detachParent();
-            }
+            registered = false;
+            detachParent();
             unlinked = true;
             return { source, unlink: noop };
         }

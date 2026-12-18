@@ -340,17 +340,19 @@ function installVaelDb(host) {
         // changed, for the synchronous dispatch only. A failure here
         // throws BEFORE the native op is invoked, so the op is never
         // submitted unguarded; any descriptor already installed is
-        // restored before the failure propagates.
+        // restored before the failure propagates. Species is installed
+        // first so its rollback arm is reachable when the constructor
+        // install then fails (and vice versa below).
         let ctorInstalled = false;
         let speciesInstalled = false;
         try {
-            if (ctorChanged) {
-                dbDefineProperty(dbPromiseProto, "constructor", bootPromisePrototypeConstructorDesc);
-                ctorInstalled = true;
-            }
             if (speciesChanged) {
                 dbDefineProperty(dbPromise, bootSymbolSpecies, bootPromiseSpeciesDesc);
                 speciesInstalled = true;
+            }
+            if (ctorChanged) {
+                dbDefineProperty(dbPromiseProto, "constructor", bootPromisePrototypeConstructorDesc);
+                ctorInstalled = true;
             }
         } catch (installError) {
             if (speciesInstalled) {
@@ -536,14 +538,6 @@ function installVaelDb(host) {
         typeof host.bootTypedArrayToStringTagGet === "function"
             ? host.bootTypedArrayToStringTagGet
             : bootTaGetter(Symbol.toStringTag);
-    const dbTypedArrayBufferGet =
-        typeof host.bootTypedArrayBufferGet === "function"
-            ? host.bootTypedArrayBufferGet
-            : bootTaGetter("buffer");
-    const dbTypedArrayByteOffsetGet =
-        typeof host.bootTypedArrayByteOffsetGet === "function"
-            ? host.bootTypedArrayByteOffsetGet
-            : bootTaGetter("byteOffset");
     const dbTypedArrayByteLengthGet =
         typeof host.bootTypedArrayByteLengthGet === "function"
             ? host.bootTypedArrayByteLengthGet
@@ -6061,15 +6055,16 @@ function installVaelDb(host) {
             try {
                 await pinPromise(thisClosePromise);
             } catch (closeErr) {
-                if (closePromise === thisClosePromise) {
-                    // Never leave a settled-rejected promise cached:
-                    // if the sync fallback closed the handle,
-                    // `closed` makes later calls resolve without
-                    // retrying it; if it did not, a later `close()`
-                    // retries cleanly instead of returning a
-                    // permanently rejected promise.
-                    closePromise = null;
-                }
+                // Never leave a settled-rejected promise cached: if
+                // the sync fallback closed the handle, `closed` makes
+                // later calls resolve without retrying it; if it did
+                // not, a later `close()` retries cleanly instead of
+                // returning a permanently rejected promise. While this
+                // attempt was in flight `closePromise` could not have
+                // been replaced (concurrent callers await the cached
+                // promise instead of starting a new attempt), so the
+                // cache still holds this attempt's promise here.
+                closePromise = null;
                 throw closeErr;
             }
         }

@@ -2723,7 +2723,6 @@
         const cronDate = Date;
         const cronGetTime = Function.prototype.call.bind(Date.prototype.getTime);
         const cronPromise = Promise;
-        const cronResolve = Promise.resolve.bind(cronPromise);
         const cronFreeze = Object.freeze;
         const cronDefineProperty = Object.defineProperty;
         const cronObjectKeys = Object.keys;
@@ -3622,8 +3621,6 @@
 
     const osSignals = (() => {
         const hasOwnProp = Object.hasOwn;
-        const arrayPush = Function.prototype.call.bind(Array.prototype.push);
-        const arraySplice = Function.prototype.call.bind(Array.prototype.splice);
         const stringStartsWith = Function.prototype.call.bind(String.prototype.startsWith);
         const stringSlice = Function.prototype.call.bind(String.prototype.slice);
         const sigQueueMicrotask = queueMicrotask;

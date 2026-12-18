@@ -3,7 +3,6 @@ function installVaelConcurrency(host, promiseHooks) {
 
     const NativeError = Error;
     const NativeTypeError = TypeError;
-    const NativeRangeError = RangeError;
     const NativeArray = Array;
     const NativePromise = Promise;
     const NativeSymbol = Symbol;
@@ -21,7 +20,6 @@ function installVaelConcurrency(host, promiseHooks) {
             : Function.prototype.call.bind(Object.prototype.hasOwnProperty);
     const arrayPush = Function.prototype.call.bind(Array.prototype.push);
     const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
-    const arraySplice = Function.prototype.call.bind(Array.prototype.splice);
     const arrayIsArray = Array.isArray;
     const makeWeakSet = WeakSet;
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
@@ -61,7 +59,6 @@ function installVaelConcurrency(host, promiseHooks) {
         typeof NativeSymbol.asyncDispose === "symbol" ? NativeSymbol.asyncDispose : null;
     const uncurry = Function.prototype.call.bind(Function.prototype.call);
     const toBoolean = Boolean;
-    const NativeWeakRef = typeof WeakRef === "function" ? WeakRef : null;
 
     if (!host || typeof host !== "object") {
         throw new NativeTypeError("vael:concurrency host must be an object");
@@ -270,17 +267,6 @@ function installVaelConcurrency(host, promiseHooks) {
     function assertOptionalOptions(options, name) {
         if (options !== undefined && options !== null && typeof options !== "object") {
             throw new NativeTypeError(name + " options must be an object when provided");
-        }
-    }
-
-    function isPromiseLike(value) {
-        if (value === null || (typeof value !== "object" && typeof value !== "function")) {
-            return false;
-        }
-        try {
-            return typeof value.then === "function";
-        } catch {
-            return false;
         }
     }
 
@@ -553,7 +539,7 @@ function installVaelConcurrency(host, promiseHooks) {
             const source = new CancellationSource();
             let timerHandle = null;
             let fired = false;
-            let disposeFn = noop;
+            let disposeFn;
             try {
                 timerHandle = hostCreateTimer(
                     ms,
@@ -695,10 +681,8 @@ function installVaelConcurrency(host, promiseHooks) {
                         throw err;
                     }
                     if (state.aborted || unlinked) {
-                        if (registered) {
-                            registered = false;
-                            detachParent();
-                        }
+                        registered = false;
+                        detachParent();
                         unlinked = true;
                     }
                 }
@@ -860,10 +844,8 @@ function installVaelConcurrency(host, promiseHooks) {
                 throw err;
             }
             if (source.signal.aborted || removed) {
-                if (registered) {
-                    registered = false;
-                    detach();
-                }
+                registered = false;
+                detach();
                 removed = true;
                 if (source.signal.aborted) {
                     unlinker.unlinkAll();

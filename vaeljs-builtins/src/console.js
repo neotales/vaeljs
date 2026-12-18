@@ -127,12 +127,6 @@ function installVaelConsole(host) {
     };
     const listAt = (list, index) => list[index];
 
-    const charAt = (text, index) => {
-        const code = stringCharCodeAt(text, index);
-        if (code !== code) return "";
-        return stringFromCharCode(code);
-    };
-
     const isBidi = (code) =>
         code === 0x061c ||
         code === 0x200e ||
@@ -344,17 +338,6 @@ function installVaelConsole(host) {
         } catch {
             return undefined;
         }
-    };
-
-    const formatProperty = (value, key, ctx) => {
-        if (budgetExhausted(ctx)) return "…";
-        ctx.keysInspected += 1;
-        const descriptor = dataProperty(value, key);
-        if (!descriptor.found) return undefined;
-        const label = escapeText(capString(toNativeString(key)), false);
-        if (ctx.chars + label.length > MAX_CHARS) return "…";
-        if (descriptor.accessor) return `${label}: ${accessorLabel(descriptor)}`;
-        return `${label}: ${formatValue(descriptor.value, ctx)}`;
     };
 
     const formatValue = (value, ctx) => {

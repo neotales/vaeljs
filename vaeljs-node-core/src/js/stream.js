@@ -265,7 +265,6 @@
             }
 
             const rs = src[kReadableState];
-            if (cleaned) return dest;
             if (rs && rs.pipes) {
                 rs.pipes.push({ dest, cleanup });
             }

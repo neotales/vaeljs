@@ -755,7 +755,7 @@
                     const value = reflectApplyIntrinsic(desc.get, target, []);
                     return `[Getter: ${formatValue(value, opts, seen, depth)}]`;
                 } catch (err) {
-                    let message = "Error";
+                    let message;
                     try {
                         message = stringCoerce(err && err.message ? err.message : err);
                     } catch {
@@ -823,7 +823,7 @@
                     if (typeof custom === "string") return custom;
                     return formatValue(custom, opts, seen, depth);
                 } catch (err) {
-                    let message = "Error";
+                    let message;
                     try {
                         message = stringCoerce(err && err.message ? err.message : err);
                     } catch {
@@ -1002,7 +1002,7 @@
         try {
             return formatValue(object, opts, new makeMap(), 0);
         } catch (err) {
-            let message = "Error";
+            let message;
             try {
                 message = stringCoerce(err && err.message ? err.message : err);
             } catch {

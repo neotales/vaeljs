@@ -1,6 +1,9 @@
 // Private guest-realm closure. Snapshot descriptors, not property values, so
 // synchronization never invokes a sandbox getter just to enumerate/copy it.
-((sandbox, limit) => {
+// The host evaluates this file and harvests the completion value as the
+// factory function, so the factory is returned from an outer IIFE rather
+// than left as a bare (apparently effect-free) expression statement.
+(() => ((sandbox, limit) => {
     "use strict";
     const global = globalThis;
     const keys = Reflect.ownKeys;
@@ -175,4 +178,4 @@
 
     before();
     return { __proto__: null, before, after };
-})
+}))();

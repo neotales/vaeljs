@@ -25,7 +25,6 @@ function installFs(host) {
     const NativeMap = Map;
     const NativeString = String;
     const jsonParse = JSON.parse;
-    const jsonStringify = JSON.stringify;
     const minimum = Math.min;
     const absolute = Math.abs;
     const promiseThen = Function.prototype.call.bind(Promise.prototype.then);
@@ -1039,7 +1038,6 @@ function installFs(host) {
         }
         const cursor = nativeCursor;
         const followSymlinks = !!opts.followSymlinks;
-        const canonicalize = followSymlinks && opts.canonicalize !== false;
         const baseLookup = root.lookup ?? root.path;
         const baseDisplay = root.path;
         const preserveParents = !!root.nativeLookup && hasParentSegment(baseDisplay);
@@ -1092,12 +1090,10 @@ function installFs(host) {
             primary = weakHas(walkErrors, error) ? error : new WalkError(hostError(error), root.path);
             throw primary;
         } finally {
-            if (cursor !== undefined) {
-                try { yield ["walkClose", { cursor }]; }
-                catch (error) {
-                    closeFailed = true;
-                    if (primary === undefined) primary = hostError(error);
-                }
+            try { yield ["walkClose", { cursor }]; }
+            catch (error) {
+                closeFailed = true;
+                if (primary === undefined) primary = hostError(error);
             }
         }
         if (closeFailed || primary !== undefined) throw primary;

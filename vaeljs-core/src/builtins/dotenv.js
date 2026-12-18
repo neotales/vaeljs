@@ -87,7 +87,6 @@ function createVaelDotenv(deps) {
     const stringCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
     const stringToUpperCase = Function.prototype.call.bind(String.prototype.toUpperCase);
     const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
-    const reflectApply = Reflect.apply;
     const finalizationRegister = Function.prototype.call.bind(
         FinalizationRegistry.prototype.register,
     );

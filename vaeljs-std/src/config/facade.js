@@ -11,10 +11,8 @@ function createVaelConfig(host) {
   // creation so later prototype tampering cannot redirect them.
   const OBJ_FREEZE = host.objectFreeze ?? Object.freeze;
   const freeze = OBJ_FREEZE;
-  const defineProperty = host.objectDefineProperty ?? Object.defineProperty;
   const createObj = host.objectCreate ?? Object.create;
   const WeakMapCtor = host.WeakMap ?? WeakMap;
-  const PromiseCtor = host.Promise ?? Promise;
   const isProxyFn = typeof host.isProxy === "function" ? host.isProxy : null;
   const wmGetFn = WeakMapCtor.prototype.get;
   const wmSetFn = WeakMapCtor.prototype.set;
@@ -23,9 +21,7 @@ function createVaelConfig(host) {
   const wmGet = host.weakMapGet ?? ((m, k) => wmGetFn.call(m, k));
   const wmSet = host.weakMapSet ?? ((m, k, v) => wmSetFn.call(m, k, v));
   const wmHas = host.weakMapHas ?? ((m, k) => wmHasFn.call(m, k));
-  const wmDelete = host.weakMapDelete ?? ((m, k) => wmDeleteFn.call(m, k));
   const getProtoOf = Object.getPrototypeOf;
-  const hasOwnFn = Object.prototype.hasOwnProperty;
   const inspectSym = Symbol.for("nodejs.util.inspect.custom");
 
   const DANGEROUS = new Set(["__proto__", "constructor", "prototype"]);
@@ -65,9 +61,6 @@ function createVaelConfig(host) {
     const sv = createObj(SecretValue.prototype);
     wmSet(secretText, sv, value === null ? "" : String(value));
     return freeze(sv);
-  }
-  function isSecretValue(v) {
-    return (v !== null && (typeof v === "object" || typeof v === "function")) && wmHas(secretText, v);
   }
 
   function isProxyValue(v) {
@@ -725,9 +718,6 @@ function createVaelConfig(host) {
     if (!Array.isArray(props.sources) || isProxyValue(props.sources)) throw invalid("loadConfig requires sources array");
     const secretPaths = secretPathsOpt(props.secretPaths, "secretPaths");
     return { sources: props.sources, ...(secretPaths !== undefined ? { secretPaths } : {}), ...(props.schema !== undefined ? { schema: props.schema } : {}), ...(props.maxBytes !== undefined ? { maxBytes: props.maxBytes } : {}) };
-  }
-  function isCustomProvider(s) {
-    return isPlainObject(s) && isCustomProps(ownDataProps(s));
   }
   function isCustomProps(props) {
     return !!props && !BUILTIN_KINDS.has(props.kind) && (typeof props.load === "function" || typeof props.loadSync === "function");

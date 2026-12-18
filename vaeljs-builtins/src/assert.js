@@ -120,17 +120,12 @@ function createVaelAssert(host) {
         return flags;
     }
     const mapSize = getOwnPropertyDescriptor(NativeMap.prototype, "size").get;
-    const mapForEach = NativeMap.prototype.forEach;
     const mapEntries = NativeMap.prototype.entries;
     const mapIteratorNext = getPrototypeOf(new NativeMap().entries()).next;
-    const mapDelete = NativeMap.prototype.delete;
     const setSize = getOwnPropertyDescriptor(NativeSet.prototype, "size").get;
-    const setForEach = NativeSet.prototype.forEach;
     const setValues = NativeSet.prototype.values;
     const setIteratorNext = getPrototypeOf(new NativeSet().values()).next;
     const setDelete = NativeSet.prototype.delete;
-    const setPrototypeHas = NativeSet.prototype.has;
-    const setPrototypeAdd = NativeSet.prototype.add;
     const booleanValueOf = NativeBoolean.prototype.valueOf;
     const numberValueOf = NativeNumber.prototype.valueOf;
     const stringValueOf = NativeString.prototype.valueOf;
@@ -972,10 +967,6 @@ function createVaelAssert(host) {
     }
 
     const DEPTH_LIMIT_REASON = "values are nested too deeply to compare";
-
-    function isDepthMismatch(diff) {
-        return diff !== null && diff.reason === DEPTH_LIMIT_REASON;
-    }
 
     function kindOf(value) {
         if (arrayIsArray(value)) return "array";

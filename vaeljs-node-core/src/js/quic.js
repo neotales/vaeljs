@@ -21,7 +21,6 @@
             DEFAULT_CIPHERS: "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
             DEFAULT_GROUPS: "X25519:P-256:P-384",
         });
-        const MAX_STREAM_BUFFER = 16 * 1024 * 1024;
         // `host.bufferDecode` rejects inputs above 16 MiB of base64 (~12 MiB
         // raw), so never request a chunk whose encoding could exceed it.
         const MAX_READ_CHUNK = 8 * 1024 * 1024;
@@ -38,8 +37,6 @@
         const mapForEach = fnCallBind(Map.prototype.forEach);
         const setAdd = fnCallBind(Set.prototype.add);
         const setDelete = fnCallBind(Set.prototype.delete);
-        const setHas = fnCallBind(Set.prototype.has);
-        const setClear = fnCallBind(Set.prototype.clear);
         const setForEach = fnCallBind(Set.prototype.forEach);
         const symbolAsyncDispose = typeof Symbol.asyncDispose === "symbol"
             ? Symbol.asyncDispose
