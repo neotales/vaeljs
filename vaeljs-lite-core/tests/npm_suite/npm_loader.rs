@@ -5,8 +5,6 @@
 //! `require()`/`.cjs` test is gated on `node-compat`, which the ESM-only build
 //! omits.
 
-#![cfg(feature = "npm")]
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;

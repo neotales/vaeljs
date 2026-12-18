@@ -16,7 +16,7 @@ const locked = 'LAN_VERIFY_LOCKED';
 const revisionPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const checkoutPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
 const std = [['cargo', 'test', '--locked', '-p', 'vaeljs-std', '--all-features',
-  '--test', 'fs_parity', '--test', 'fs', '--test', 'fs_acl']];
+  '--test', 'fs_parity', '--test', 'fs_suite']];
 const lite = [
   ['cargo', 'test', '--locked', '-p', 'vaeljs-lite-core', '--test', 'fs_parity', '--test', 'dts_drift'],
   ['cargo', 'build', '--locked', '-p', 'vaeljs-lite', '--bin', 'vjs-lite'],

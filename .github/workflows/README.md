@@ -105,8 +105,11 @@ Build & test speed and hardening highlights:
   with `test-support` is already compiled by
   `mbx nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite`,
   so `napi_cli` takes only **39s**. `test-win-lite-cli` stays at
-  `timeout-minutes: 10` and now runs only the production-shaped
-  `vjs-lite` build + shared JS/TS & WPT URL tests once (~7m30s).
+  `timeout-minutes: 15` (raised from 10 after run `50213600219`, where
+  adding 30+ Part A JS audit tests pushed the production-shaped
+  `vjs-lite` build + shared JS/TS & WPT URL step alone to 10m12s) and
+  now runs only that production-shaped `vjs-lite` build + shared
+  JS/TS & WPT URL tests once (~7m30s before the Part A additions).
 - **Tier 2A audit — `security.yml` / `release.yml` / `ci-targeted.yml`
   (no changes)**: `security.yml` jobs are already independent and
   parallel with no `needs` barrier, and `release.yml` already builds
@@ -302,7 +305,9 @@ Build & test speed and hardening highlights:
 - **`cargo-nextest@0.9.152` & consolidated suites**: Test jobs run with `cargo-nextest`
   against consolidated `vaeljs-core/tests/` (`core_suite`, `vael_optional_suite`,
   `node_compat_suite`, `db`, `db_migrate`, `db_query_builder`, `messaging`,
-  `embedder_host`), `vaeljs/tests/` (`cli`, `cli_subsystems`), and `vaeljs-lite-core/Cargo.toml`
+  `embedder_host`), `vaeljs/tests/` (`cli`, `cli_subsystems`), consolidated
+  `vaeljs-std/tests/` suites and `vaeljs-lite-core/tests/` suites (`runtime_suite`,
+  `vael_suite`, `npm_suite`, `node_suite`, `node_net_suite`), and `vaeljs-lite-core/Cargo.toml`
   `[[test]] required-features` gating, plus explicit `cargo test --locked --doc` passes.
 
 Jobs:
@@ -363,12 +368,13 @@ Jobs:
   + doctests for `vaeljs-lite-core` + `vaeljs-lite` (including the shared
   REPL pipe/Unix PTY corpus) and `virtual-fs` (`virtual_fs`).
 - **test-lite-otel-manifest (`ubuntu-24.04`, local mbx)**: `--features vael-otel`
-  and `vaeljs-lite-core --features manifest` (`manifest`, `embedder_host`, `remote_npm`).
+  and `vaeljs-lite-core --features manifest` (`manifest`, `runtime_suite::embedder_host`,
+  `vael_suite::remote_npm`).
 - **test-lite-variants (`ubuntu-24.04`, local mbx)**: minimal
   `vaeljs-lite --no-default-features`, `vaeljs-lite-core --no-default-features`,
   `--no-default-features --features node-compat`, explicit
   `vaeljs-lite-core --features repl` tests/check, and without-`vael-archive`
-  (`feature_flags` + `runtime`).
+  (`runtime_suite::feature_flags` + `runtime_suite::runtime`).
 - **test-lite-cli-solo (`ubuntu-24.04`, local mbx)**: solo-feature
   `clippy` across 22 `vaeljs-lite-core` features (including the sole
   authoritative `repl` iteration) and the single-build
@@ -376,9 +382,10 @@ Jobs:
   `VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs`.
 - **test-lite-tokio-db (`ubuntu-24.04`, GitHub mbx cache)**: Tests
   `vaeljs-lite-core --features tokio-reactor`
-  (`embedder_host`, `async_std_parity`), `vaeljs-lite-core --features tokio-reactor,vael-db`
-  (`db`, `embedder_host`, `async_std_parity`, `node_compat_tier1`, `dts_drift`,
-  `feature_flags`, `runtime`, `timers_and_modules`, `ssh`), and checks
+  (`runtime_suite::embedder_host`, `vael_suite::async_std_parity`),
+  `vaeljs-lite-core --features tokio-reactor,vael-db`
+  (`db`, `node_compat_tier1`, `dts_drift`, `runtime_suite::{embedder_host,feature_flags,runtime,timers_and_modules}`,
+  `vael_suite::{async_std_parity,ssh}`), and checks
   `vael-db-all` for `vaeljs-lite-core` and `vaeljs-lite`.
 - **test-lite-embed-tokio (`ubuntu-24.04`, local mbx)**: `clippy` + `test`
   on standalone `examples/embed-lite-tokio` (with `debug=0` profiles).
@@ -440,7 +447,7 @@ Jobs:
   vs 4m54s cold plus a second production compile in
   `test-win-lite-cli`).
 - **test-win-lite-cli (`windows-latest`, local mbx, `shell: bash`,
-  `timeout-minutes: 10`)**:
+  `timeout-minutes: 15`)**:
   Tier 2A shard 2 "Windows Lite Tests (CLI + JS/WPT)": builds the
   production-shaped `vjs-lite` once and runs
   `tests/js/shared/*.test.{js,ts}` plus
@@ -770,7 +777,7 @@ Manual-only (`workflow_dispatch` only — no `push`, `pull_request`, or
 `schedule`) npm compatibility scorecard. Workflow-level permissions are
 strictly `contents: read`, `concurrency` never cancels in progress, and
 `CARGO_INCREMENTAL: "0"`/`RUST_TOOLCHAIN: "1.100.0"` match the other workflows.
-Uses pinned Rust `1.100.0`, Node `26.13.0` (`actions/setup-node` v7.2.0 with
+Uses pinned Rust `1.100.0`, Node `26.15.1` (`actions/setup-node` v7.2.0 with
 `package-manager-cache: false`), mbx (`cache-key-suffix: npm-compat`,
 `cache-generation: v1`, Linux mold via the composite-exported
 `MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold`; SHA-256-verified mbx 2.2.0

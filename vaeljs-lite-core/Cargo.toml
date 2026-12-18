@@ -367,15 +367,11 @@ name = "node_compat_tier1"
 required-features = ["node-compat"]
 
 [[test]]
-name = "node_compat_tier2"
+name = "node_suite"
 required-features = ["node-compat"]
 
 [[test]]
-name = "node_lite_net"
-required-features = ["node-compat", "timers"]
-
-[[test]]
-name = "node_net_tls_dns"
+name = "node_net_suite"
 required-features = ["node-compat", "timers"]
 
 [[test]]
@@ -399,5 +395,25 @@ name = "uuid_rng"
 required-features = ["vael-uuid", "test-support"]
 
 [[test]]
-name = "worker_bridge"
-required-features = ["node-compat"]
+name = "fs_parity"
+required-features = ["vael-fs"]
+
+[[test]]
+name = "keepass"
+required-features = ["vael-keepass"]
+
+[[test]]
+name = "stdio"
+required-features = ["vael-stdio"]
+
+[[test]]
+name = "intl_segmenter_review"
+required-features = ["intl-segmenter"]
+
+[[test]]
+name = "npm_cjs"
+required-features = ["npm"]
+
+[[test]]
+name = "npm_suite"
+required-features = ["npm"]

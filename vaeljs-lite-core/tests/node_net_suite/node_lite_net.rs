@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::net::{TcpListener, UdpSocket};
 use std::time::Duration;
 
@@ -371,7 +369,7 @@ await rejects(once(tls.connect({socket:closed}), "secureConnect"), {code:"ERR_ST
 #[test]
 fn tls_upgrade_publishes_explicit_ref_before_starting_idle_reads() {
     run(&tls_script(include_str!(
-        "../../tests/fixtures/node-tls-upgrade-ref.mjs"
+        "../../../tests/fixtures/node-tls-upgrade-ref.mjs"
     )));
 }
 
@@ -429,7 +427,7 @@ await new Promise(resolve => server.close(resolve));
 #[test]
 fn https_keep_alive_does_not_reuse_a_different_tls_policy() {
     run(&tls_script(include_str!(
-        "../../tests/fixtures/node-https-pool.mjs"
+        "../../../tests/fixtures/node-https-pool.mjs"
     )));
 }
 

@@ -170,12 +170,24 @@ fn connect_tiny_recv_window(addr: &str) -> TcpStream {
     let std::net::SocketAddr::V4(v4) = parsed else {
         panic!("write-deadline test expects an IPv4 listener");
     };
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     assert!(
         fd >= 0,
         "socket failed: {}",
         std::io::Error::last_os_error()
     );
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            panic!("fcntl FD_CLOEXEC failed: {err}");
+        }
+    }
     let buf: libc::c_int = 1024;
     let rc = unsafe {
         libc::setsockopt(

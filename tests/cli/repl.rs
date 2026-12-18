@@ -32,7 +32,7 @@ fn base_command(dir: &TempDir) -> Command {
     command
 }
 
-fn run_with_input(dir: &TempDir, args: &[&str], input: &[u8]) -> Output {
+fn run_with_input_impl(dir: &TempDir, args: &[&str], input: &[u8], allow_broken_pipe: bool) -> Output {
     let mut child = base_command(dir)
         .args(args)
         .stdin(Stdio::piped())
@@ -40,13 +40,27 @@ fn run_with_input(dir: &TempDir, args: &[&str], input: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn binary");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(input)
-        .expect("write stdin");
+    let mut stdin = child.stdin.take().expect("stdin");
+    match stdin.write_all(input) {
+        Ok(()) => {}
+        Err(error) if allow_broken_pipe && error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => panic!("write stdin: {error}"),
+    }
+    drop(stdin);
     child.wait_with_output().expect("wait output")
+}
+
+fn run_with_input(dir: &TempDir, args: &[&str], input: &[u8]) -> Output {
+    run_with_input_impl(dir, args, input, false)
+}
+
+/// Like [`run_with_input`], but tolerates `BrokenPipe` on stdin.
+///
+/// Use only where the caller asserts an expected non-zero early exit
+/// (a startup failure that races the stdin write); never as a default,
+/// or a child that died unexpectedly would be silently ignored.
+fn run_with_input_allow_early_exit(dir: &TempDir, args: &[&str], input: &[u8]) -> Output {
+    run_with_input_impl(dir, args, input, true)
 }
 
 fn run_repl(dir: &TempDir, extra: &[&str], input: &str) -> Output {
@@ -596,7 +610,7 @@ Vael.getBuiltInModulesList().includes(\"vael:fs\")
 fn config_env_and_policy_errors_are_startup_failures_without_echo() {
     let dir = project();
     write(&dir, "vael.jsonc", "{ invalid jsonc");
-    let bad_config = run_with_input(
+    let bad_config = run_with_input_allow_early_exit(
         &dir,
         &["repl", "--no-history", "--config", "vael.jsonc"],
         b"1 + 1\n.exit\n",
@@ -615,23 +629,47 @@ fn config_env_and_policy_errors_are_startup_failures_without_echo() {
         .stderr(Stdio::piped())
         .spawn()
         .and_then(|mut child| {
-            child.stdin.take().expect("stdin").write_all(b"1+1\n")?;
+            let mut stdin = child.stdin.take().expect("stdin");
+            // The child exits with status 2 on the invalid env var before
+            // reading stdin, so this write can race its exit and hit
+            // BrokenPipe. Ignore only that error; the status and stderr
+            // assertions below are unchanged.
+            match stdin.write_all(b"1+1\n") {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(error) => return Err(error),
+            }
+            drop(stdin);
             child.wait_with_output()
         })
         .expect("run invalid env");
     assert_eq!(output.status.code(), Some(2), "{}", err(&output));
     assert!(!err(&output).contains("secret-value"), "{}", err(&output));
 
-    let native = run_repl(&dir, &["--allow-native"], "1 + 1\n.exit\n");
     if HAS_NATIVE_ADDONS {
+        // With native addons, `--allow-native` succeeds instead of
+        // failing at startup, so the child reads stdin normally:
+        // use the strict helper and do NOT tolerate BrokenPipe.
+        let native = run_with_input(
+            &dir,
+            &["repl", "--no-config", "--no-history", "--allow-native"],
+            b"1 + 1\n.exit\n",
+        );
         assert_eq!(native.status.code(), Some(0), "{}", err(&native));
         assert_eq!(out(&native), "2\n");
     } else {
+        // Without native addons, startup fails immediately and can
+        // race the stdin write, so BrokenPipe is tolerable here.
+        let native = run_with_input_allow_early_exit(
+            &dir,
+            &["repl", "--no-config", "--no-history", "--allow-native"],
+            b"1 + 1\n.exit\n",
+        );
         assert_eq!(native.status.code(), Some(2), "{}", err(&native));
         assert!(err(&native).contains("ERR_NATIVE"), "{}", err(&native));
     }
 
-    let local_root = run_with_input(
+    let local_root = run_with_input_allow_early_exit(
         &dir,
         &["repl", "--no-config", "--no-history", "--local-cjs-root", "."],
         b"1+1\n",

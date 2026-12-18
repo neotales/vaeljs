@@ -738,7 +738,7 @@ jobs:
           mbx test --locked -p vaeljs-std --no-default-features
           mbx test --locked -p vaeljs-std --no-default-features --features otel
           mbx test --locked -p vaeljs-std --features repl
-          mbx test --locked -p vaeljs-std --features otel,s3,repl --test fetch --test s3 --test otel --test repl_editor --test repl_history
+          mbx test --locked -p vaeljs-std --features otel,s3,repl --test fetch --test s3 --test otel --test repl_suite
           for feat in archive crypto exec fetch fs http os ssh template env dotenv win32-pe win32 darwin-plist darwin unix linux freebsd platform-facades html repl otel; do
             mbx clippy --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
@@ -948,7 +948,9 @@ jobs:
         run: mbx nextest run --locked -p vaeljs-lite-core -p vaeljs-lite --features vael-otel
 
       - name: Test vaeljs-lite-core (manifest feature)
-        run: mbx nextest run --locked -p vaeljs-lite-core --features manifest --test manifest --test embedder_host --test remote_npm
+        run: |
+          mbx nextest run --locked -p vaeljs-lite-core --features manifest --test manifest
+          mbx nextest run --locked -p vaeljs-lite-core --features manifest --test runtime_suite --test vael_suite -E '(binary(runtime_suite) & test(/^embedder_host::/)) | (binary(vael_suite) & test(/^remote_npm::/))'
 
   test-lite-variants:
     name: Test Lite Core and CLI (variants + REPL)
@@ -1017,7 +1019,7 @@ jobs:
         run: |
           mbx nextest run --locked -p vaeljs-lite-core --no-default-features \
             --features "timers,vael-ansi,vael-assert,vael-chars,vael-concurrency,vael-console,vael-crypto,vael-error,vael-exec,vael-fetch,vael-fmt,vael-fs,vael-os,vael-path,vael-resilience,vael-results,vael-slices,vael-ssh,vael-strings,vael-template,vael-test,vael-uuid,node-compat,typescript,remote,npm" \
-            --test feature_flags --test runtime
+            --test runtime_suite -E '(binary(runtime_suite) & test(/^(feature_flags|runtime)::/))'
 
   test-lite-cli-solo:
     name: Test Lite Core and CLI (CLI suites + solo Clippy)
@@ -1129,10 +1131,12 @@ jobs:
           save-on-workflow-dispatch: false
 
       - name: Test vaeljs-lite-core (tokio-reactor)
-        run: mbx nextest run --locked -p vaeljs-lite-core --features tokio-reactor --test embedder_host --test async_std_parity
+        run: mbx nextest run --locked -p vaeljs-lite-core --features tokio-reactor --test runtime_suite --test vael_suite -E '(binary(runtime_suite) & test(/^embedder_host::/)) | (binary(vael_suite) & test(/^async_std_parity::/))'
 
       - name: Test vaeljs-lite-core (tokio-reactor, vael-db)
-        run: mbx nextest run --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --test db --test embedder_host --test async_std_parity --test node_compat_tier1 --test dts_drift --test feature_flags --test runtime --test timers_and_modules --test ssh
+        run: |
+          mbx nextest run --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --test db --test node_compat_tier1 --test dts_drift
+          mbx nextest run --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --test runtime_suite --test vael_suite -E '(binary(runtime_suite) & test(/^(embedder_host|feature_flags|runtime|timers_and_modules)::/)) | (binary(vael_suite) & test(/^(async_std_parity|ssh)::/))'
 
       - name: Check vaeljs-lite-core and vaeljs-lite (vael-db-all)
         run: |
@@ -2395,7 +2399,7 @@ jobs:
   test-win-lite-cli:
     name: Windows Lite Tests (CLI + JS/WPT)
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
 
     strategy:

@@ -31,7 +31,7 @@ fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_web_platform_probe(options: RuntimeOptions, check: &str) {
-    let probe = include_str!("../../tests/js/shared/native_web_platform.mjs");
+    let probe = include_str!("../../../tests/js/shared/native_web_platform.mjs");
     let mut runtime = Runtime::with_options(options).unwrap();
     runtime
         .run_source("native-web-platform.mjs", &format!("{probe}\n{check}"))

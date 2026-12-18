@@ -230,10 +230,6 @@ name = "archive_suite"
 required-features = ["archive"]
 
 [[test]]
-name = "fuzz_archives"
-required-features = ["archive"]
-
-[[test]]
 name = "fuzz_crypto_envelopes"
 required-features = ["crypto"]
 
@@ -259,27 +255,19 @@ name = "fetch"
 required-features = ["fetch"]
 
 [[test]]
-name = "fs"
+name = "fs_suite"
 required-features = ["fs"]
 
 [[test]]
-name = "fs_acl"
+name = "fs_parity"
 required-features = ["fs"]
 
 [[test]]
-name = "html"
+name = "html_suite"
 required-features = ["html"]
 
 [[test]]
-name = "fuzz_html"
-required-features = ["html"]
-
-[[test]]
-name = "http"
-required-features = ["http"]
-
-[[test]]
-name = "fuzz_http_router_cookies"
+name = "http_suite"
 required-features = ["http"]
 
 [[test]]
@@ -287,35 +275,11 @@ name = "otel"
 required-features = ["otel"]
 
 [[test]]
-name = "repl_editor"
+name = "repl_suite"
 required-features = ["repl"]
 
 [[test]]
-name = "repl_history"
-required-features = ["repl"]
-
-[[test]]
-name = "os_dirs"
-required-features = ["os"]
-
-[[test]]
-name = "os_proc"
-required-features = ["os"]
-
-[[test]]
-name = "os_release"
-required-features = ["os"]
-
-[[test]]
-name = "os_signals"
-required-features = ["os"]
-
-[[test]]
-name = "os_sysinfo"
-required-features = ["os"]
-
-[[test]]
-name = "os_user"
+name = "os_suite"
 required-features = ["os"]
 
 [[test]]
@@ -331,24 +295,12 @@ name = "config"
 required-features = ["config"]
 
 [[test]]
-name = "ssh"
+name = "ssh_suite"
 required-features = ["ssh"]
 
 [[test]]
-name = "sshd_integration"
-required-features = ["ssh"]
-
-[[test]]
-name = "template"
+name = "template_suite"
 required-features = ["template"]
-
-[[test]]
-name = "fuzz_templates"
-required-features = ["template"]
-
-[[test]]
-name = "win32_pe"
-required-features = ["win32"]
 
 [[test]]
 name = "fuzz_win32_pe"
@@ -363,11 +315,7 @@ name = "unix_os"
 required-features = ["unix"]
 
 [[test]]
-name = "linux_os"
-required-features = ["linux"]
-
-[[test]]
-name = "fuzz_linux_mounts"
+name = "linux_suite"
 required-features = ["linux"]
 
 [[test]]

@@ -5301,7 +5301,7 @@ mod tests {
     fn staged_temp_commit_and_drop_leave_no_stage_dirs() {
         use std::io::Write as _;
         let dir = tempfile::tempdir().expect("tempdir");
-        let parent = dir.path().to_path_buf();
+        let parent = dir.path().canonicalize().expect("canonicalize tempdir");
         // Success (overwrite): commit out of the private staging dir.
         {
             let (mut guard, mut file) =
@@ -5346,7 +5346,7 @@ mod tests {
     #[test]
     fn expired_deadline_inside_create_unique_temp_file_creates_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let parent = dir.path().to_path_buf();
+        let parent = dir.path().canonicalize().expect("canonicalize tempdir");
         let past = Instant::now() - Duration::from_millis(1);
         let err = match create_unique_temp_file(
             &parent,

@@ -256,3 +256,19 @@ required-features = ["vael-ansi", "vael-archive", "vael-exec", "vael-fetch", "va
 [[test]]
 name = "node_compat_suite"
 required-features = ["node-compat"]
+
+[[test]]
+name = "napi"
+required-features = ["native-addons"]
+
+[[test]]
+name = "node_vm"
+required-features = ["node-compat"]
+
+[[test]]
+name = "npm_cjs"
+required-features = ["npm"]
+
+[[test]]
+name = "worker_graph_clone"
+required-features = ["node-compat"]

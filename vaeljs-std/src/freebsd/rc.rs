@@ -682,7 +682,7 @@ macro_rules! rc_verb_with_deadline {
         ///
         /// # Errors
         ///
-        /// Same as [`$plain`], plus [`FreeBsdError::Timeout`] on
+        #[doc = concat!("Same as [`", stringify!($plain), "`], plus [`FreeBsdError::Timeout`] on")]
         /// deadline expiry.
         pub fn $name(service: &str, deadline: std::time::Instant) -> Result<(), FreeBsdError> {
             validate_service_name(service)?;

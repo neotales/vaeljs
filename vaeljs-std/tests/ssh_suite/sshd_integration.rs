@@ -2,8 +2,6 @@
 //! processes on Unix (discovered across `/usr/sbin/sshd`, `/usr/bin/sshd`,
 //! Homebrew/local prefixes, and `PATH`).
 
-#![cfg(unix)]
-
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};

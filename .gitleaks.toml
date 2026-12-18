@@ -37,6 +37,7 @@ description = "Encrypted OpenSSH test fixture in vaeljs-lite-core SSH tests"
 condition = "AND"
 paths = [
   '''^(?:vaeljs|neojs)-lite-core/tests/ssh\.rs$''',
+  '''^(?:vaeljs|neojs)-lite-core/tests/vael_suite/ssh\.rs$''',
 ]
 regexTarget = "match"
 regexes = [
@@ -48,6 +49,7 @@ description = "Dynamic PKCS#8 PEM test helper template in SSH integration tests"
 condition = "AND"
 paths = [
   '''^(?:vaeljs|neojs)-lite-core/tests/ssh\.rs$''',
+  '''^(?:vaeljs|neojs)-lite-core/tests/vael_suite/ssh\.rs$''',
   '''^(?:vaeljs|neojs)-core/tests/ssh\.rs$''',
   '''^(?:vaeljs|neojs)-ssh-core/tests/ssh\.rs$''',
 ]
@@ -121,8 +123,10 @@ condition = "AND"
 paths = [
   '''^(?:vaeljs|neojs)-ssh-core/tests/ssh\.rs$''',
   '''^(?:vaeljs|neojs)-std/tests/ssh\.rs$''',
+  '''^(?:vaeljs|neojs)-std/tests/ssh_suite/ssh\.rs$''',
   '''^(?:vaeljs|neojs)-core/tests/core_suite/ssh\.rs$''',
   '''^(?:vaeljs|neojs)-lite-core/tests/ssh\.rs$''',
+  '''^(?:vaeljs|neojs)-lite-core/tests/vael_suite/ssh\.rs$''',
 ]
 regexes = [
   '''UNIQUE-PASSPHRASE-2b8d41''',

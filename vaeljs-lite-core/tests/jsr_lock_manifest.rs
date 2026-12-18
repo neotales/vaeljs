@@ -1,9 +1,10 @@
 //! Import-map `jsr:` load from `vael.lock` on QuickJS.
 //!
 //! This is its own test target with `required-features = ["manifest", "npm"]`
-//! so `cargo test --test jsr_lock` does not compile the assertion out when the
-//! `manifest` feature is off. Cargo skips this target until that feature is
-//! enabled, which `cargo test --features manifest` does.
+//! so `cargo test --test jsr_lock_manifest` does not compile the assertion out
+//! when the `manifest` feature is off (the moved `jsr_lock` tests now live in
+//! `npm_suite`). Cargo skips this target until that feature is enabled, which
+//! `cargo test --features manifest` does.
 
 #![cfg(all(feature = "manifest", feature = "npm"))]
 

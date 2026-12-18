@@ -958,6 +958,12 @@ mod process {
         }
     }
 
+    /// Test-only after-exit hook type: invoked with the exited
+    /// status code when `try_wait()` observes a child exit. See
+    /// `ReaperControllerInner::after_exit_hook`.
+    #[cfg(test)]
+    type AfterExitHook = Arc<dyn Fn(Option<i32>) + Send + Sync>;
+
     /// Owns ALL reaper state: the queue mutex, the condvar signaled
     /// when a child is enqueued (the reaper thread blocks on it with
     /// ZERO wakeups/sec while the queue is empty), and the spawn
@@ -997,6 +1003,17 @@ mod process {
         /// wall-clock budget against admission latency.
         #[cfg(test)]
         after_admission_hook: Mutex<Option<Arc<dyn Fn() -> Instant + Send + Sync>>>,
+        /// Test-only one-shot hook invoked in
+        /// `run_command_permitted_with_controller` right when
+        /// `try_wait()` observes `Ok(Some(status))`, with the
+        /// exited status code. This lets a test run a fast child
+        /// that genuinely completes, then deterministically push
+        /// completion past the deadline before the final
+        /// post-completion deadline check, instead of racing a
+        /// wall-clock budget against child scheduling — or
+        /// killing a still-running child mid-sleep.
+        #[cfg(test)]
+        after_exit_hook: Mutex<Option<AfterExitHook>>,
     }
 
     impl ReaperController {
@@ -1018,6 +1035,8 @@ mod process {
                     worker_handle: Mutex::new(None),
                     #[cfg(test)]
                     after_admission_hook: Mutex::new(None),
+                    #[cfg(test)]
+                    after_exit_hook: Mutex::new(None),
                 }),
             }
         }
@@ -1045,6 +1064,28 @@ mod process {
         fn take_after_admission_hook(&self) -> Option<Arc<dyn Fn() -> Instant + Send + Sync>> {
             self.inner
                 .after_admission_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        }
+
+        /// Installs the one-shot after-exit hook on THIS
+        /// controller (consumed when the next permitted command
+        /// run on it observes its child exit). See
+        /// `after_exit_hook`.
+        #[cfg(test)]
+        pub(super) fn set_after_exit_hook(&self, hook: AfterExitHook) {
+            *self
+                .inner
+                .after_exit_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+        }
+
+        #[cfg(test)]
+        fn take_after_exit_hook(&self) -> Option<AfterExitHook> {
+            self.inner
+                .after_exit_hook
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take()
@@ -1944,7 +1985,19 @@ mod process {
                 return Err(error);
             }
             match child.try_wait() {
-                Ok(Some(status)) => break status,
+                Ok(Some(status)) => {
+                    // Test-only deterministic post-exit trigger: a
+                    // hook installed on this controller runs HERE —
+                    // the child has genuinely exited (try_wait just
+                    // observed it) — before the post-exit drain and
+                    // the final post-completion deadline check.
+                    // Production builds have no hook and no delay.
+                    #[cfg(test)]
+                    if let Some(hook) = controller.take_after_exit_hook() {
+                        hook(status.code());
+                    }
+                    break status;
+                }
                 Ok(None) => {}
                 Err(error) => {
                     terminate_capture_error(child, post_exit, admission);
@@ -2127,25 +2180,84 @@ mod process_tests {
 
     #[test]
     fn completion_past_the_deadline_returns_timeout_not_success() {
-        // A 1 ms deadline can never cover a real `sh` spawn+exit, so
-        // a completion landing after the deadline must surface as
-        // Timeout rather than Ok.
+        // Genuinely covers the FINAL post-completion deadline
+        // check in `run_command_permitted_with_controller` (the
+        // `Instant::now() >= deadline` after the post-exit drain):
+        // a fast `echo late` child completes with exit code 0
+        // well BEFORE the deadline, and the controller's test-only
+        // after-exit hook — invoked right when `try_wait()`
+        // observes that exit — sleeps deterministically until
+        // 60 ms PAST the deadline. Completion therefore lands
+        // after the deadline through post-exit handling, never by
+        // killing a still-running child at the deadline (the old
+        // `sleep 1` version only exercised the in-loop kill path)
+        // and never by racing CPU speed. Removing or mutating
+        // the final post-completion check makes this return
+        // `Ok((Some(0), ..))`, so `expect_err` fails.
+        //
+        // The 500 ms budget is generous headroom for the echo
+        // child to genuinely exit under a loaded parallel runner
+        // before the deadline; the hook then sleeps until
+        // deadline + 60 ms, so the past-deadline landing does not
+        // depend on how quickly the child happened to run.
+        //
+        // `CloseLingeringPipes` is deliberate: under
+        // `FailOnLingeringPipes` a not-yet-EOF pipe after the
+        // hook's sleep would surface as Timeout from the
+        // lingering-drain branch BEFORE the final check, masking
+        // it. The close policy hands lingering pipes off instead,
+        // leaving the final post-completion deadline check as
+        // the only Timeout source on this path.
+        let controller = ReaperController::new();
+        let _reaper_guard = ReaperTestGuard(&controller);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(500);
+        // Outer `Some` = hook ran; inner value = `status.code()`
+        // the hook observed when `try_wait()` saw the exit.
+        let observed_exit = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed_in_hook = std::sync::Arc::clone(&observed_exit);
+        controller.set_after_exit_hook(std::sync::Arc::new(move |code| {
+            *observed_in_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(code);
+            let past_deadline = deadline + Duration::from_millis(60);
+            let now = Instant::now();
+            if past_deadline > now {
+                std::thread::sleep(past_deadline - now);
+            }
+        }));
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("echo late");
-        let err = run_command(
+        let err = run_command_permitted_with_controller(
+            &controller,
             &mut cmd,
             4096,
             "test output exceeded",
-            Duration::from_millis(1),
+            deadline,
             "late completion test",
-            PostExitPolicy::FailOnLingeringPipes,
+            PostExitPolicy::CloseLingeringPipes,
+            None,
         )
         .expect_err("completion past the deadline must not succeed");
+        let elapsed = started.elapsed();
         assert_eq!(err.code().as_str(), "VAEL_FREEBSD_TIMEOUT");
         assert!(matches!(
             &err,
             FreeBsdError::Timeout("late completion test")
         ));
+        assert_eq!(
+            *observed_exit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Some(Some(0)),
+            "hook must observe the child genuinely exiting 0 \
+             (not killed mid-run) before sleeping past the deadline"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(550),
+            "return must land past the deadline via the hook's \
+             post-exit sleep, not an early kill: {elapsed:?}"
+        );
     }
 
     fn wait_dead(pid: u32) -> bool {

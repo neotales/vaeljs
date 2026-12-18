@@ -64,7 +64,7 @@ env:
   # `eng/size/toolchain`, and the other workflows.
   RUST_TOOLCHAIN: "1.100.0"
   # Pinned for the zero-dependency npm-compat harness only.
-  NODE_VERSION: "26.13.0"
+  NODE_VERSION: "26.15.1"
 
 jobs:
   npm-compat:

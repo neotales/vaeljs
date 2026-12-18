@@ -1,7 +1,5 @@
 //! Offline package-form GitHub loading on QuickJS. No network.
 
-#![cfg(feature = "npm")]
-
 use std::fs;
 use std::path::Path;
 

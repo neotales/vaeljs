@@ -26,7 +26,7 @@
 //! * `platform-facades` -> [`os_facades`] (`vael:os/service`, `vael:os/keyring`)
 //! * `s3` -> [`s3`] (`vael:s3`)
 //! * `ssh` -> [`ssh`] (`vael:ssh`)
-//! * `otel` -> [`otel`] (`vael:otel`, native-only)
+//! * `otel` -> `otel` (`vael:otel`, native-only)
 //! * `template` -> [`template`] (`vael:template`)
 //! * `unix` -> [`unix`] (`vael:unix/user`, `vael:unix/signals`, `vael:unix/rlimit`)
 //! * `win32-pe` -> [`win32::pe`] (`vael:win32/pe`)

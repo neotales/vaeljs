@@ -1,7 +1,5 @@
 //! Offline `jsr:` load from `vael.lock` and the CAS on QuickJS. No network.
 
-#![cfg(feature = "npm")]
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

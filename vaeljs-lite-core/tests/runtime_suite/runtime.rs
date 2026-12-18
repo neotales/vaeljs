@@ -2236,7 +2236,7 @@ test("vjs test", () => {
 #[cfg(feature = "node-compat")]
 #[test]
 fn tty_supports_color_and_process_brand() {
-    let source = include_str!("../../tests/js/shared/node_tty_supports_color.mjs");
+    let source = include_str!("../../../tests/js/shared/node_tty_supports_color.mjs");
     for force_tty in [false, true] {
         Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_force_tty(force_tty))
             .expect("runtime")

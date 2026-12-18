@@ -1,10 +1,8 @@
-#![cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-
 use std::{sync::mpsc, thread, time::Duration};
 
 use vaeljs_lite_core::Runtime;
 
-const FIXTURE: &str = include_str!("../../tests/js/fixtures/node_dgram_loopback.mjs");
+const FIXTURE: &str = include_str!("../../../tests/js/fixtures/node_dgram_loopback.mjs");
 
 fn run(test: &str) {
     let (done, completed) = mpsc::channel();

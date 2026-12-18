@@ -1,8 +1,6 @@
-#![cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-
 use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
-#[path = "../../tests/support/node_vm_subprocess.rs"]
+#[path = "../../../tests/support/node_vm_subprocess.rs"]
 mod subprocess;
 
 fn runtime_with_fixture() {
@@ -11,11 +9,11 @@ fn runtime_with_fixture() {
     std::fs::write(
         &path,
         concat!(
-            include_str!("../../tests/js/fixtures/node_vm_shared.mjs"),
+            include_str!("../../../tests/js/fixtures/node_vm_shared.mjs"),
             "\n",
-            include_str!("../../tests/js/fixtures/node_vm_lite.mjs"),
+            include_str!("../../../tests/js/fixtures/node_vm_lite.mjs"),
             "\n",
-            include_str!("../../tests/js/fixtures/node_vm_caller.mjs"),
+            include_str!("../../../tests/js/fixtures/node_vm_caller.mjs"),
         ),
     )
     .unwrap();
@@ -48,7 +46,7 @@ fn vm_lite_subprocess_safety() {
                     .unwrap()
                     .run_source(
                         "vm_worker.mjs",
-                        include_str!("../../tests/js/fixtures/node_vm_worker.mjs"),
+                        include_str!("../../../tests/js/fixtures/node_vm_worker.mjs"),
                     )
                     .unwrap()
             }
@@ -72,7 +70,9 @@ fn vm_lite_subprocess_safety() {
             "lite-worker-termination",
             "lite-memory-limit",
         ] {
-            subprocess::verify_child("vm_lite_subprocess_safety", scenario);
+            const NAME: &str = concat!(module_path!(), "::vm_lite_subprocess_safety");
+            let name = NAME.split_once("::").unwrap().1;
+            subprocess::verify_child(name, scenario);
         }
     }
 }

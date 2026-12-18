@@ -1,14 +1,12 @@
-#![cfg(feature = "node-compat")]
-
 use std::fs;
 use std::path::Path;
 
 use vaeljs_lite_core::Runtime;
 
-#[path = "node_compat_tier2/node_builtins.rs"]
+#[path = "../node_compat_tier2/node_builtins.rs"]
 mod node_builtins;
 #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-#[path = "node_compat_tier2/node_ffi.rs"]
+#[path = "../node_compat_tier2/node_ffi.rs"]
 mod node_ffi;
 
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
@@ -19,14 +17,17 @@ fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
 #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
 #[test]
 fn http_upgrade_hands_off_the_raw_socket() {
-    run(include_str!("../../tests/js/shared/node_http_upgrade.mjs")).unwrap();
+    run(include_str!(
+        "../../../tests/js/shared/node_http_upgrade.mjs"
+    ))
+    .unwrap();
 }
 
 #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
 #[test]
 fn http_upgrade_preserves_pipelined_bytes_and_socket_ownership() {
     run(include_str!(
-        "../../tests/js/shared/node_http_upgrade_ownership.mjs"
+        "../../../tests/js/shared/node_http_upgrade_ownership.mjs"
     ))
     .unwrap();
 }

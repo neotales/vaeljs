@@ -870,7 +870,10 @@ fn fs_slow_native_read_and_write_do_not_block_timers() {
         // Size the write payload above twice the real pipe capacity when
         // F_GETPIPE_SZ is available (Linux), so writeFile cannot complete
         // until the peer drains; see MIN_PAYLOAD elsewhere.
+        #[cfg(target_os = "linux")]
         let mut payload_len = MIN_PAYLOAD;
+        #[cfg(not(target_os = "linux"))]
+        let payload_len = MIN_PAYLOAD;
         #[cfg(target_os = "linux")]
         if writing {
             let probe = std::fs::OpenOptions::new()

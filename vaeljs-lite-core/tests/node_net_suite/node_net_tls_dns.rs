@@ -1,9 +1,3 @@
-#![cfg(all(
-    not(target_arch = "wasm32"),
-    feature = "node-compat",
-    feature = "timers"
-))]
-
 use base64::Engine as _;
 use vaeljs_lite_core::Runtime;
 
@@ -832,9 +826,9 @@ assert.equal(path.win32.join("./upload", "/../C:/Windows"), ".\\C:\\Windows");
 #[cfg(feature = "node-quic")]
 #[test]
 fn quic_receive_stream_and_datagram_budget_regression() {
-    let cert = include_str!("../../tests/js/shared/fixtures/quic/server.pem");
-    let key = include_str!("../../tests/js/shared/fixtures/quic/server.key");
-    let ca = include_str!("../../tests/js/shared/fixtures/quic/ca.pem");
+    let cert = include_str!("../../../tests/js/shared/fixtures/quic/server.pem");
+    let key = include_str!("../../../tests/js/shared/fixtures/quic/server.key");
+    let ca = include_str!("../../../tests/js/shared/fixtures/quic/ca.pem");
     let cert_js = serde_json::to_string(cert).expect("cert json");
     let key_js = serde_json::to_string(key).expect("key json");
     let ca_js = serde_json::to_string(ca).expect("ca json");
@@ -945,9 +939,9 @@ await endpoint.close();
 #[cfg(feature = "node-quic")]
 #[test]
 fn quic_datagram_receive_pressure_stays_bounded() {
-    let cert = include_str!("../../tests/js/shared/fixtures/quic/server.pem");
-    let key = include_str!("../../tests/js/shared/fixtures/quic/server.key");
-    let ca = include_str!("../../tests/js/shared/fixtures/quic/ca.pem");
+    let cert = include_str!("../../../tests/js/shared/fixtures/quic/server.pem");
+    let key = include_str!("../../../tests/js/shared/fixtures/quic/server.key");
+    let ca = include_str!("../../../tests/js/shared/fixtures/quic/ca.pem");
     let cert_js = serde_json::to_string(cert).expect("cert json");
     let key_js = serde_json::to_string(key).expect("key json");
     let ca_js = serde_json::to_string(ca).expect("ca json");
