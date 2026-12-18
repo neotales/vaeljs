@@ -37,8 +37,9 @@ use rquickjs::{
     qjs,
 };
 use vaeljs_node_core::buffer::{
-    Encoding, byte_length as buf_byte_length, decode as buf_decode, is_ascii as buf_is_ascii,
-    is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
+    Base64BoundedDecoder, Encoding, MAX_DECODE_INPUT_BYTES, MAX_STRING_LENGTH,
+    base64_bounded_scan_budget, byte_length as buf_byte_length, decode as buf_decode,
+    is_ascii as buf_is_ascii, is_utf8 as buf_is_utf8, try_encode as buf_try_encode, utf16le_units,
 };
 use vaeljs_node_core::child_process::{
     DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, SpawnOutput, StdioMode, spawn_sync,
@@ -104,8 +105,8 @@ use vaeljs_std::fetch::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::native::{freeze_native, make_coded_error, set_null_proto};
 use crate::native::{
-    own_array_element, throw_coded_error, throw_coded_type_error, with_uint8_array_bytes_mut,
-    with_uint8_array_bytes_non_shared,
+    own_array_element, throw_coded_error, throw_coded_type_error, with_two_uint8_array_bytes,
+    with_uint8_array_bytes, with_uint8_array_bytes_mut, with_uint8_array_bytes_non_shared,
 };
 use crate::runtime::ProcessExitState;
 
@@ -322,11 +323,18 @@ const BUFFER_EXPORTS: &[&str] = &[
     "Buffer",
     "SlowBuffer",
     "Blob",
+    "File",
     "atob",
     "btoa",
     "isUtf8",
     "isAscii",
+    "isLatin1",
     "constants",
+    "kMaxLength",
+    "kStringMaxLength",
+    "INSPECT_MAX_BYTES",
+    "transcode",
+    "resolveObjectURL",
 ];
 const URL_EXPORTS: &[&str] = &[
     "fileURLToPath",
@@ -1392,14 +1400,37 @@ fn parse_encoding(ctx: &Ctx<'_>, name: &str) -> Result<Encoding> {
     })
 }
 
+/// Pure-Rust extraction failure from a byte-slice borrow. Returned from
+/// inside `with_uint8_array_bytes*` callbacks so no JS error is ever
+/// constructed (and no engine call runs) while a `&[u8]` borrow is live;
+/// callers convert it to a JS error only after the borrow has ended.
+#[derive(Debug, Clone, Copy)]
+enum CopyErr {
+    AllocFailed,
+}
+
+fn try_copy_bytes(slice: &[u8]) -> std::result::Result<Vec<u8>, CopyErr> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(slice.len())
+        .map_err(|_| CopyErr::AllocFailed)?;
+    out.extend_from_slice(slice);
+    Ok(out)
+}
+
+fn finish_copy<'js>(
+    ctx: &Ctx<'js>,
+    copied: std::result::Result<Vec<u8>, CopyErr>,
+) -> Result<Vec<u8>> {
+    match copied {
+        Ok(bytes) => Ok(bytes),
+        Err(CopyErr::AllocFailed) => Err(Exception::throw_range(ctx, "buffer allocation failed")),
+    }
+}
+
 fn read_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>, msg: &str) -> Result<Vec<u8>> {
-    with_uint8_array_bytes_non_shared(ctx, value, msg, |slice| {
-        let mut out = Vec::new();
-        out.try_reserve_exact(slice.len())
-            .map_err(|_| Exception::throw_range(ctx, "buffer allocation failed"))?;
-        out.extend_from_slice(slice);
-        Ok(out)
-    })
+    let copied =
+        with_uint8_array_bytes_non_shared(ctx, value, msg, |slice| Ok(try_copy_bytes(slice)))?;
+    finish_copy(ctx, copied)
 }
 
 fn parse_safe_i64(ctx: &Ctx<'_>, value: f64, name: &str) -> Result<i64> {
@@ -1877,34 +1908,206 @@ fn host_process_getgroups<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
 
 fn host_buffer_encode<'js>(ctx: Ctx<'js>, bytes: Value<'js>, encoding: String) -> Result<String> {
     let enc = parse_encoding(&ctx, &encoding)?;
-    with_uint8_array_bytes_non_shared(&ctx, &bytes, "expected Uint8Array", |slice| {
-        buf_try_encode(slice, enc).map_err(|e| throw_core_error(&ctx, e))
-    })
+    // `with_uint8_array_bytes` accepts valid non-shared resizable views.
+    // The fallible encode returns a pure Rust result from inside the
+    // borrow; any JS error is constructed only after the borrow ends.
+    let encoded = with_uint8_array_bytes(&ctx, &bytes, "expected Uint8Array", |slice| {
+        Ok(buf_try_encode(slice, enc))
+    })?;
+    encoded.map_err(|e| throw_core_error(&ctx, e))
 }
 
 fn host_buffer_decode<'js>(
     ctx: Ctx<'js>,
-    input: String,
+    input: Value<'js>,
     encoding: String,
 ) -> Result<TypedArray<'js, u8>> {
     let enc = parse_encoding(&ctx, &encoding)?;
+    // Lossy UTF-16 -> UTF-8 conversion (lone surrogates become U+FFFD)
+    // instead of rquickjs' strict String conversion, which throws on any
+    // lone surrogate. The JS layer handles the encodings where lone
+    // surrogates carry distinct semantics (utf16le/latin1/ascii).
+    let input = lite_bounded_url_string(&ctx, &input, "input", MAX_DECODE_INPUT_BYTES)?;
     let decoded = buf_decode(&input, enc).map_err(|e| throw_core_error(&ctx, e))?;
     TypedArray::<u8>::new(ctx, decoded)
 }
 
-fn host_buffer_byte_length(ctx: Ctx<'_>, input: String, encoding: String) -> Result<usize> {
+/// Bounded-output lenient base64 decode for `Buffer#write` prefix
+/// semantics (see the V8 counterpart): streaming native decode that
+/// stops at `=` or `max_bytes`.
+///
+/// Rope bound, established before any string contents are touched:
+/// `max == 0` returns empty in O(1) with zero string access, and
+/// `js_string_utf16_len` reads the string's length in O(1) without
+/// copying or flattening it. If that total exceeds
+/// [`base64_bounded_scan_budget`] the op rejects with
+/// `ERR_OUT_OF_RANGE` before any `JS_ToCStringLenUTF16` flattening,
+/// so a tiny write facing a huge junk prefix (e.g. a concatenated
+/// rope) rejects cleanly without walking it. Only once
+/// `total <= scan_budget` is proven does the op read contents: the
+/// bounded input is converted in ONE `JS_ToCStringLenUTF16` call
+/// directly on `input`, flattening at most `scan_budget` code units
+/// once in C, then streamed through [`Base64BoundedDecoder`] in
+/// 4 KiB stack chunks (`<= 0x7F` as ASCII, every unit above as the
+/// decoder-ignored sentinel `0xFF`), stopping immediately when the
+/// decoder reports done at `=` or `max_bytes`. The C buffer is
+/// released with `JS_FreeCStringUTF16` on every path.
+fn host_buffer_decode_base64_bounded<'js>(
+    ctx: Ctx<'js>,
+    input: Value<'js>,
+    max_bytes: f64,
+) -> Result<TypedArray<'js, u8>> {
+    let max = if max_bytes.is_finite() && max_bytes > 0.0 {
+        max_bytes as usize
+    } else {
+        0
+    };
+    if max == 0 {
+        return TypedArray::<u8>::new(ctx, Vec::new());
+    }
+    if !input.is_string() {
+        return Err(Exception::throw_type(&ctx, "input must be a string"));
+    }
+    // O(1) length read: never flattens the rope or copies contents.
+    let total = crate::native::js_string_utf16_len(&ctx, &input)
+        .ok_or_else(|| Exception::throw_type(&ctx, "input must be a string"))?;
+    let scan_budget = base64_bounded_scan_budget(max);
+    if total > scan_budget {
+        return Err(throw_with_code(
+            &ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            "base64 input exceeds the bounded non-flat traversal budget",
+        ));
+    }
+    let mut decoder = Base64BoundedDecoder::new(max);
+    // `total <= scan_budget` is proven above, so this single
+    // conversion flattens at most `scan_budget` code units, once.
+    let mut length: qjs::size_t = 0;
+    let raw =
+        unsafe { qjs::JS_ToCStringLenUTF16(ctx.as_raw().as_ptr(), &mut length, input.as_raw()) };
+    if raw.is_null() {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        return Err(Exception::throw_type(&ctx, "failed to read input string"));
+    }
+    // SAFETY: QuickJS returns `length` initialized UTF-16 code units
+    // valid until `JS_FreeCStringUTF16` below.
+    let units = unsafe { std::slice::from_raw_parts(raw, length as usize) };
+    let mut push_error: Option<NodeCoreError> = None;
+    for chunk in units.chunks(4096) {
+        let mut bytes = [0u8; 4096];
+        for (index, unit) in chunk.iter().enumerate() {
+            bytes[index] = if *unit <= 0x7f { *unit as u8 } else { 0xff };
+        }
+        match decoder.push_bytes(&bytes[..chunk.len()]) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(err) => {
+                push_error = Some(err);
+                break;
+            }
+        }
+    }
+    unsafe { qjs::JS_FreeCStringUTF16(ctx.as_raw().as_ptr(), raw) };
+    if let Some(err) = push_error {
+        return Err(throw_core_error(&ctx, err));
+    }
+    let decoded = decoder.finish().map_err(|e| throw_core_error(&ctx, e))?;
+    TypedArray::<u8>::new(ctx, decoded)
+}
+
+fn host_buffer_byte_length<'js>(
+    ctx: Ctx<'js>,
+    input: Value<'js>,
+    encoding: String,
+) -> Result<usize> {
     let enc = parse_encoding(&ctx, &encoding)?;
+    let input = lite_bounded_url_string(&ctx, &input, "input", MAX_DECODE_INPUT_BYTES)?;
     buf_byte_length(&input, enc).map_err(|e| throw_core_error(&ctx, e))
 }
 
+fn host_buffer_encode_utf16<'js>(ctx: Ctx<'js>, bytes: Value<'js>) -> Result<Value<'js>> {
+    // Pure-Rust extraction failures, converted to JS errors after the
+    // borrow ends (never constructed inside the callback).
+    enum Utf16CopyErr {
+        TooLarge(usize),
+        AllocFailed,
+    }
+    // `with_uint8_array_bytes` accepts valid non-shared resizable views.
+    // Inside the borrow we only extract an owned `Vec<u16>` via the
+    // fallible `try_reserve_exact` in `utf16le_units`.
+    let copied = with_uint8_array_bytes(&ctx, &bytes, "expected Uint8Array", |slice| {
+        if slice.len() / 2 > MAX_STRING_LENGTH {
+            return Ok(Err(Utf16CopyErr::TooLarge(slice.len() / 2)));
+        }
+        Ok(match utf16le_units(slice) {
+            Ok(units) => Ok(units),
+            Err(_) => Err(Utf16CopyErr::AllocFailed),
+        })
+    })?;
+    let units = match copied {
+        Ok(units) => units,
+        Err(Utf16CopyErr::TooLarge(actual)) => {
+            return Err(throw_core_error(
+                &ctx,
+                NodeCoreError::InputTooLarge {
+                    limit: MAX_STRING_LENGTH,
+                    actual: Some(actual),
+                },
+            ));
+        }
+        Err(Utf16CopyErr::AllocFailed) => {
+            return Err(Exception::throw_range(&ctx, "buffer allocation failed"));
+        }
+    };
+    // The borrow has ended; only now call into the engine.
+    // SAFETY: `units` is a live, initialized UTF-16 buffer for the
+    // duration of the call; the result is a fresh JS string.
+    let raw = unsafe {
+        qjs::JS_NewStringUTF16(
+            ctx.as_raw().as_ptr(),
+            units.as_ptr(),
+            units.len() as qjs::size_t,
+        )
+    };
+    if unsafe { qjs::JS_IsException(raw) } {
+        if ctx.has_exception() {
+            let exc = ctx.catch();
+            return Err(ctx.throw(exc));
+        }
+        return Err(Exception::throw_range(
+            &ctx,
+            "Cannot create a string longer than the maximum length",
+        ));
+    }
+    Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
+}
+
+fn host_buffer_compare<'js>(ctx: Ctx<'js>, a: Value<'js>, b: Value<'js>) -> Result<i32> {
+    // Zero-copy, two phases: validate and root BOTH views first
+    // (non-shared, non-detached, non-out-of-bounds, no raw pointer
+    // extracted yet), then fetch both raw pointers consecutively and
+    // compare the two live slices directly with zero engine calls or
+    // JS re-entry in between.
+    with_two_uint8_array_bytes(&ctx, &a, &b, "expected Uint8Array", |a_slice, b_slice| {
+        Ok(match a_slice.cmp(b_slice) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        })
+    })
+}
+
 fn host_buffer_is_utf8<'js>(ctx: Ctx<'js>, bytes: Value<'js>) -> Result<bool> {
-    with_uint8_array_bytes_non_shared(&ctx, &bytes, "expected Uint8Array", |slice| {
+    with_uint8_array_bytes(&ctx, &bytes, "expected Uint8Array", |slice| {
         Ok(buf_is_utf8(slice))
     })
 }
 
 fn host_buffer_is_ascii<'js>(ctx: Ctx<'js>, bytes: Value<'js>) -> Result<bool> {
-    with_uint8_array_bytes_non_shared(&ctx, &bytes, "expected Uint8Array", |slice| {
+    with_uint8_array_bytes(&ctx, &bytes, "expected Uint8Array", |slice| {
         Ok(buf_is_ascii(slice))
     })
 }
@@ -7689,8 +7892,20 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_buffer_encode)?,
     )?;
     host.set(
+        "bufferEncodeUtf16",
+        Function::new(ctx.clone(), host_buffer_encode_utf16)?,
+    )?;
+    host.set(
+        "bufferCompare",
+        Function::new(ctx.clone(), host_buffer_compare)?,
+    )?;
+    host.set(
         "bufferDecode",
         Function::new(ctx.clone(), host_buffer_decode)?,
+    )?;
+    host.set(
+        "bufferDecodeBase64Bounded",
+        Function::new(ctx.clone(), host_buffer_decode_base64_bounded)?,
     )?;
     host.set(
         "bufferByteLength",

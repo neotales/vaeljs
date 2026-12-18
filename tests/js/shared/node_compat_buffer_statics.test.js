@@ -31,7 +31,7 @@ test("Buffer statics are own enumerable data properties", () => {
         assert.strictEquals(desc.writable, true, name);
         assert.strictEquals(desc.configurable, true, name);
     }
-    assert.strictEquals(Buffer.poolSize, 8192);
+    assert.strictEquals(Buffer.poolSize, 65536);
 
     const copied = {};
     for (const key in Buffer) {

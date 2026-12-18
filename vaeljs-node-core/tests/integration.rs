@@ -264,11 +264,12 @@ fn buffer_encodings_and_bounds() {
     assert_eq!(decode("ABC", Encoding::Ascii).unwrap(), b"ABC");
     assert_eq!(encode(&[0xff, 0xfe], Encoding::Utf8), "\u{fffd}\u{fffd}");
 
-    let too_big = "a".repeat(MAX_DECODE_INPUT_BYTES + 1);
-    assert_eq!(
-        decode(&too_big, Encoding::Utf8).unwrap_err().code(),
-        NodeCoreErrorCode::InputTooLarge
-    );
+    // The decode cap now matches Node.js's maximum string size, which is
+    // far too large to allocate in a unit test; assert the bound itself
+    // and that multi-megabyte inputs (previously rejected at 16 MiB) pass.
+    const { assert!(MAX_DECODE_INPUT_BYTES > 64 * 1024 * 1024) }
+    let large = "a".repeat(17 * 1024 * 1024);
+    assert_eq!(decode(&large, Encoding::Utf8).unwrap().len(), large.len());
 }
 
 #[test]

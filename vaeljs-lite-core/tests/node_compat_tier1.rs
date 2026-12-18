@@ -750,13 +750,16 @@ import {{ Buffer, isAscii, isUtf8 }} from "node:buffer";
 import {{ TextEncoder }} from "node:util";
 import zlib, {{ codes as zlibCodes }} from "node:zlib";
 
-// 1. Spoofed `.buffer` getter on SharedArrayBuffer-backed TypedArray & DataView must reject on Lite!
+// 1. Spoofed `.buffer` on SharedArrayBuffer-backed TypedArray: node:buffer
+// reads the real internal slots (Node.js parity, audit NBUF-26), so the
+// spoofed own property is ignored and SAB bytes decode normally. Crypto,
+// zlib, and fs host ops still reject shared backing stores.
 const sab = new SharedArrayBuffer(32);
 const spoofedU8 = new Uint8Array(sab);
 Object.defineProperty(spoofedU8, "buffer", {{ value: new ArrayBuffer(0), configurable: true }});
-assert.throws(() => Buffer.prototype.toString.call(spoofedU8, "hex"), TypeError);
-assert.throws(() => isUtf8(spoofedU8), TypeError);
-assert.throws(() => isAscii(spoofedU8), TypeError);
+assert.strictEqual(Buffer.prototype.toString.call(spoofedU8, "hex"), "00".repeat(32));
+assert.strictEqual(isUtf8(spoofedU8), true);
+assert.strictEqual(isAscii(spoofedU8), true);
 assert.throws(() => crypto.scryptSync(spoofedU8, "salt", 16), TypeError);
 assert.throws(() => crypto.hkdfSync("sha256", spoofedU8, "salt", "info", 16), TypeError);
 assert.throws(() => zlib.gzipSync(spoofedU8), TypeError);

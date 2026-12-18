@@ -59,6 +59,8 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/string_decoder.js"),
             "\n",
+            include_str!("js/punycode.js"),
+            "\n",
             include_str!("js/stream.js"),
             "\n",
             include_str!("js/child_process.js"),
@@ -98,8 +100,6 @@ macro_rules! build_node_compat_factory {
             include_str!("js/v8.js"),
             "\n",
             include_str!("js/vm.js"),
-            "\n",
-            include_str!("js/punycode.js"),
             "\n",
             include_str!("js/test_reporters.js"),
             "\n",
@@ -142,6 +142,7 @@ macro_rules! build_node_compat_factory {
         "node:stream/web": streamWebMod,
         "node:stream/consumers": streamConsumersMod,
         "node:string_decoder": stringDecoderMod,
+        "node:punycode": punycodeMod,
         "node:querystring": querystringMod,
         "node:zlib": zlibMod,
         "node:diagnostics_channel": diagnosticsChannelMod,
@@ -151,7 +152,6 @@ macro_rules! build_node_compat_factory {
         "node:console": consoleMod,
         "node:constants": constantsMod,
         "node:v8": v8Mod,
-        "node:punycode": punycodeMod,
         "node:test": nodeTestMod,
         "node:test/reporters": testReportersMod,
         "node:worker_threads": workerThreadsMod,
@@ -212,7 +212,11 @@ macro_rules! build_node_compat_factory {
             fetch: webFetchExports.fetch,
             bindAbort: webFetchExports.bindAbort,
             inspectWebResponseBody: webFetchExports.inspectWebResponseBody,
-            bindDOMException: webCrypto?.bindWebDomException,
+            bindDOMException: (ctor) => {
+                bindNodeDomException(ctor);
+                const cryptoBind = webCrypto?.bindWebDomException;
+                if (typeof cryptoBind === "function") cryptoBind(ctor);
+            },
             getBlobState,
             getFileState,
             createBlobFromPrivateBytes,
@@ -364,7 +368,7 @@ macro_rules! lazy_group_factory {
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
-        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
+        mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
         processMod, promiseThen, bootPromiseThen, bootArraySort, setForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
@@ -374,7 +378,8 @@ macro_rules! lazy_group_factory {
         bootDecodeURIComponent, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
         finalizationRegister, finalizationUnregister,
-        timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
+        timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray, typedArrayFill, uint8ViewSlice,
+        typedArrayIndexOf, typedArrayLastIndexOf, stringFromCodePoint, nonSharedView, getBlobBytes,
         validateNonNegInt, weakMapGet, weakMapSet,
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
@@ -631,7 +636,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked: isBuiltinBlocked,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
-        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
+        mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
         processMod, nativeDlopen, promiseThen, bootPromiseThen, bootArraySort, setForEach: bootSetForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
@@ -641,7 +646,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         bootDecodeURIComponent, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
         finalizationRegister, finalizationUnregister,
-        timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
+        timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray, typedArrayFill, uint8ViewSlice,
+        typedArrayIndexOf, typedArrayLastIndexOf, stringFromCodePoint, nonSharedView, getBlobBytes,
         validateNonNegInt, weakMapGet, weakMapSet,
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
@@ -770,7 +776,11 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         fetch: webFetchExports.fetch,
         bindAbort: webFetchExports.bindAbort,
         inspectWebResponseBody: webFetchExports.inspectWebResponseBody,
-        bindDOMException: webCrypto?.bindWebDomException,
+        bindDOMException: (ctor) => {
+            bindNodeDomException(ctor);
+            const cryptoBind = webCrypto?.bindWebDomException;
+            if (typeof cryptoBind === "function") cryptoBind(ctor);
+        },
         getBlobState,
         getFileState,
         createBlobFromPrivateBytes,
@@ -1269,9 +1279,9 @@ pub const fn node_error_code_str(err: &NodeCoreError) -> &'static str {
             NodeCoreErrorCode::NotFound => "ENOENT",
             NodeCoreErrorCode::PermissionDenied => "EACCES",
             NodeCoreErrorCode::InvalidUrl => "ERR_INVALID_URL",
+            NodeCoreErrorCode::InvalidEncoding => "ERR_INVALID_ARG_VALUE",
             NodeCoreErrorCode::InvalidInput
             | NodeCoreErrorCode::InvalidPath
-            | NodeCoreErrorCode::InvalidEncoding
             | NodeCoreErrorCode::InvalidUtf8 => "EINVAL",
             NodeCoreErrorCode::InputTooLarge => "ERR_OUT_OF_RANGE",
             NodeCoreErrorCode::Unavailable => "ERR_UNAVAILABLE",
@@ -1385,6 +1395,13 @@ mod tests {
                 assert!(NODE_COMPAT_CORE_FACTORY_SOURCE.contains("\"node:repl\""));
                 continue;
             }
+            // `node:punycode` is present in BOTH the eager factories and
+            // the lazy core registry (single construction in each).
+            if *specifier == "node:punycode" {
+                assert!(NODE_COMPAT_CORE_FACTORY_SOURCE.contains("\"node:punycode\""));
+                assert!(src.contains("\"node:punycode\": punycodeMod"));
+                continue;
+            }
             assert!(
                 src.contains(&format!("\"{specifier}\"")),
                 "factory source missing {specifier}"
@@ -1407,6 +1424,26 @@ mod tests {
         assert!(lite_src.starts_with("(host, web) =>"));
         assert!(lite_src.ends_with('}'));
         assert!(!lite_src.contains("globalThis"));
+    }
+
+    #[test]
+    fn eager_factories_include_node_punycode() {
+        // Both public eager factories must construct `node:punycode`
+        // (the lazy core factory keeps its on-demand group loading).
+        for src in [NODE_COMPAT_FACTORY_SOURCE, NODE_COMPAT_LITE_FACTORY_SOURCE] {
+            assert!(
+                src.contains("\"node:punycode\": punycodeMod"),
+                "eager factory missing node:punycode result entry"
+            );
+            assert!(
+                src.contains("punycodeMod"),
+                "eager factory missing punycode module construction"
+            );
+        }
+        // Lazy runtime loading is preserved alongside the eager entry.
+        assert!(NODE_COMPAT_CORE_FACTORY_SOURCE.contains("\"node:punycode\""));
+        assert!(lazy_node_group_source("punycode", true).is_some());
+        assert!(lazy_node_group_source("punycode", false).is_some());
     }
 
     #[test]

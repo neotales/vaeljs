@@ -1362,7 +1362,7 @@ if (!s.events.callable || !s.events.same || !s.events.self || !s.events.heard ||
 if (!s.streams.callable || !s.streams.same || !s.streams.inherits || s.streams.missing) {
   throw new Error("streams " + JSON.stringify(s.streams));
 }
-if (!s.copied.hasIsBuffer || !s.copied.hasFrom || !s.copied.hasAlloc || !s.copied.hasConcat || s.copied.poolSize !== 8192) {
+if (!s.copied.hasIsBuffer || !s.copied.hasFrom || !s.copied.hasAlloc || !s.copied.hasConcat || s.copied.poolSize !== 65536) {
   throw new Error("copy " + JSON.stringify(s.copied));
 }
 "#,

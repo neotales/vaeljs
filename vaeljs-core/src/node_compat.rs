@@ -52,8 +52,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::{Notify, Semaphore};
 use vaeljs_node_core::buffer::{
-    Encoding, byte_length as buf_byte_length, decode as buf_decode, is_ascii as buf_is_ascii,
-    is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
+    Base64BoundedDecoder, Encoding, MAX_DECODE_INPUT_BYTES, MAX_STRING_LENGTH, Utf8Validator,
+    base64_bounded_scan_budget, byte_length as buf_byte_length, decode as buf_decode,
+    encode_output_estimate, try_encode as buf_try_encode, utf8_lossy_lengths, utf16le_units,
 };
 use vaeljs_node_core::child_process::{
     DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, StdioMode, spawn_sync,
@@ -1327,8 +1328,138 @@ struct SpawnOptsDto {
     stderr_mode: Option<String>,
 }
 
+/// Reads `field` (`"value"` / `"get"`) from an own-property descriptor
+/// object obtained through the V8 C++ API.
+fn v8_descriptor_field<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    obj: v8::Local<'s, v8::Object>,
+    key: &str,
+    field: &str,
+) -> Option<v8::Local<'s, v8::Function>> {
+    let key_value = v8::String::new(scope, key)?;
+    let desc_value = obj.get_own_property_descriptor(scope, key_value.into())?;
+    let desc = v8::Local::<v8::Object>::try_from(desc_value).ok()?;
+    let field_key = v8::String::new(scope, field)?;
+    let value = desc.get(scope, field_key.into())?;
+    v8::Local::<v8::Function>::try_from(value).ok()
+}
+
+/// Pristine intrinsics captured from freshly created views at runtime
+/// bootstrap (before any guest code can run), stored in `OpState` by
+/// [`install`]. The out-of-bounds probe calls these handles directly —
+/// it never looks up `.set`, `.values`, or `byteLength` on a receiver's
+/// (guest-replaceable) prototype chain.
+struct PristineViewValidators {
+    /// `%TypedArray%.prototype.values`: calling it performs
+    /// `ValidateTypedArray` -> `MakeTypedArrayWithBufferWitnessRecord`
+    /// -> `IsTypedArrayOutOfBounds`, so it throws `TypeError` for
+    /// detached and shrunk-resizable (out-of-bounds) views of every
+    /// TypedArray kind, including BigInt kinds. It is read-only, so
+    /// valid views over immutable buffers also pass.
+    typed_array_values: v8::Global<v8::Function>,
+    /// `DataView.prototype` `byteLength` getter: throws `TypeError`
+    /// for detached and out-of-bounds DataViews.
+    data_view_byte_length_getter: v8::Global<v8::Function>,
+}
+
+/// Captures [`PristineViewValidators`] from views this function creates
+/// itself in the current context during bootstrap. Returns `None` if
+/// any intrinsic is unexpectedly unavailable; the probe then fails
+/// closed for the ambiguous zero-length resizable case.
+fn capture_pristine_view_validators<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+) -> Option<PristineViewValidators> {
+    let buffer = v8::ArrayBuffer::new(scope, 0);
+    let uint8: v8::Local<'s, v8::Value> = v8::Uint8Array::new(scope, buffer, 0, 0)?.into();
+    let uint8_obj = v8::Local::<v8::Object>::try_from(uint8).ok()?;
+    // `%TypedArray%.prototype` is the prototype of `Uint8Array.prototype`.
+    let uint8_proto = v8::Local::<v8::Object>::try_from(uint8_obj.get_prototype(scope)?).ok()?;
+    let typed_array_proto =
+        v8::Local::<v8::Object>::try_from(uint8_proto.get_prototype(scope)?).ok()?;
+    let values = v8_descriptor_field(scope, typed_array_proto, "values", "value")?;
+    let data_view: v8::Local<'s, v8::Value> = v8::DataView::new(scope, buffer, 0, 0).into();
+    let data_view_obj = v8::Local::<v8::Object>::try_from(data_view).ok()?;
+    let data_view_proto =
+        v8::Local::<v8::Object>::try_from(data_view_obj.get_prototype(scope)?).ok()?;
+    let byte_length_getter = v8_descriptor_field(scope, data_view_proto, "byteLength", "get")?;
+    Some(PristineViewValidators {
+        typed_array_values: v8::Global::new(scope, values),
+        data_view_byte_length_getter: v8::Global::new(scope, byte_length_getter),
+    })
+}
+
+/// Returns the bootstrap-captured validators from `OpState`, if present.
+fn pristine_view_validators(state: &OpState) -> Option<&PristineViewValidators> {
+    state.try_borrow::<PristineViewValidators>()
+}
+
+/// Probes a zero-length view over a resizable buffer with the
+/// bootstrap-captured pristine intrinsics: `%TypedArray%.prototype.values`
+/// for TypedArrays (performs `ValidateTypedArray` ->
+/// `MakeTypedArrayWithBufferWitnessRecord` -> `IsTypedArrayOutOfBounds`,
+/// throwing `TypeError` on detached or shrunk-resizable out-of-bounds
+/// views of every kind, including BigInt kinds, while staying
+/// read-only so immutable-backed views pass), and the captured
+/// `DataView.prototype` `byteLength` getter for DataViews. A shrunk
+/// fixed-length view (which reports `byte_offset() == 0 &&
+/// byte_length() == 0` in V8) throws on the probe, while a genuinely
+/// valid empty view succeeds. `rusty_v8` 158 exposes no native
+/// `is_out_of_bounds` API, so this intrinsic probe (run while no Rust
+/// slice is live) is the detection. Without captured validators the
+/// probe fails closed (`true`).
+fn v8_view_probe_throws<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    validators: Option<&PristineViewValidators>,
+    view: v8::Local<'s, v8::ArrayBufferView>,
+) -> bool {
+    let Some(validators) = validators else {
+        return true;
+    };
+    let value: v8::Local<'s, v8::Value> = view.into();
+    let func = if value.is_data_view() {
+        v8::Local::new(scope, &validators.data_view_byte_length_getter)
+    } else if value.is_typed_array() {
+        v8::Local::new(scope, &validators.typed_array_values)
+    } else {
+        return false;
+    };
+    let catch_storage = std::pin::pin!(v8::TryCatch::new(scope));
+    let try_catch = catch_storage.init();
+    let result = func.call(&try_catch, value, &[]);
+    result.is_none() || try_catch.has_caught()
+}
+
+/// Detached or out-of-bounds detection for a V8 view. Geometry
+/// (`byte_offset() + byte_length()` vs the backing store's current
+/// `byte_length()`, plus `ArrayBuffer::was_detached`) catches most
+/// cases; the remaining ambiguity — a fixed-length TypedArray/DataView
+/// over a shrunk resizable ArrayBuffer reporting zero offset/length —
+/// is resolved by the intrinsic probe above.
+fn v8_view_is_detached_or_oob<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    validators: Option<&PristineViewValidators>,
+    view: v8::Local<'s, v8::ArrayBufferView>,
+    buffer: v8::Local<'s, v8::ArrayBuffer>,
+) -> bool {
+    if buffer.was_detached() {
+        return true;
+    }
+    let offset = view.byte_offset();
+    let len = view.byte_length();
+    let buf_len = buffer.byte_length();
+    match offset.checked_add(len) {
+        Some(end) if end <= buf_len => {}
+        _ => return true,
+    }
+    if len != 0 || !buffer.is_resizable_by_user_javascript() {
+        return false;
+    }
+    v8_view_probe_throws(scope, validators, view)
+}
+
 fn read_v8_bytes<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    validators: Option<&PristineViewValidators>,
     value: v8::Local<'s, v8::Value>,
     type_msg: &'static str,
 ) -> Result<Vec<u8>, NodeOpError> {
@@ -1345,6 +1476,11 @@ fn read_v8_bytes<'s, 'i>(
     if store.is_shared() {
         return Err(NodeOpError::type_err(
             "SharedArrayBuffer-backed inputs are not supported",
+        ));
+    }
+    if v8_view_is_detached_or_oob(scope, validators, view, buffer) {
+        return Err(NodeOpError::type_err(
+            "ArrayBufferView buffer is detached or out of bounds",
         ));
     }
     let length = view.byte_length();
@@ -1364,25 +1500,136 @@ fn read_v8_bytes<'s, 'i>(
         let end = offset.checked_add(length).ok_or_else(|| {
             NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
         })?;
-        let slice = store.get(offset..end).ok_or_else(|| {
-            NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
-        })?;
-        for (dst, src) in bytes.iter_mut().zip(slice.iter()) {
-            *dst = src.get();
-        }
+        // Raw-pointer read: `BackingStore::get` derefs to an empty slice
+        // for non-shared resizable stores, so it cannot be used here.
+        let slice = v8_store_slice(&store, offset, end)?;
+        bytes.copy_from_slice(slice);
     }
     Ok(bytes)
 }
 
+/// Like [`read_v8_bytes`], but rejects views longer than `max_len` before
+/// allocating the copy.
+fn read_v8_bytes_bounded<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    validators: Option<&PristineViewValidators>,
+    value: v8::Local<'s, v8::Value>,
+    type_msg: &'static str,
+    max_len: usize,
+) -> Result<Vec<u8>, NodeOpError> {
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
+        let length = view.byte_length();
+        if length > max_len {
+            return Err(NodeOpError::from_core(NodeCoreError::InputTooLarge {
+                limit: max_len,
+                actual: Some(length),
+            }));
+        }
+    }
+    read_v8_bytes(scope, validators, value, type_msg)
+}
+
+/// Returns the raw data pointer and length for `[offset, end)` of a
+/// resolved backing store, validating the range against the store's raw
+/// `byte_length()`.
+///
+/// `BackingStore::get` (via `Deref`) returns an empty slice for non-shared
+/// resizable `ArrayBuffer` stores in `rusty_v8`, so valid resizable views
+/// must be read through `store.data()` instead. The caller must keep
+/// `store` alive and must not run JavaScript while a slice formed from the
+/// returned pointer is live.
+fn v8_store_bytes_ptr(
+    store: &v8::BackingStore,
+    offset: usize,
+    end: usize,
+) -> Result<(*const u8, usize), NodeOpError> {
+    let len = end.checked_sub(offset).ok_or_else(|| {
+        NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
+    })?;
+    if end > store.byte_length() {
+        return Err(NodeOpError::type_err(
+            "ArrayBufferView buffer is detached or out of bounds",
+        ));
+    }
+    if len == 0 {
+        return Ok((std::ptr::NonNull::<u8>::dangling().as_ptr(), 0));
+    }
+    let base = store.data().ok_or_else(|| {
+        NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
+    })?;
+    // SAFETY: `end <= store.byte_length()` was just verified, `base` is the
+    // store's data pointer, and the caller keeps the store alive without
+    // running JavaScript for the lifetime of any slice formed from it.
+    let ptr = unsafe { base.as_ptr().cast::<u8>().add(offset) };
+    Ok((ptr, len))
+}
+
+/// Forms the byte slice for a resolved store range. See
+/// [`v8_store_bytes_ptr`] for the resizable-store rationale and safety
+/// invariants; the caller must not run JavaScript while the slice is live.
+fn v8_store_slice(
+    store: &v8::BackingStore,
+    offset: usize,
+    end: usize,
+) -> Result<&[u8], NodeOpError> {
+    let (ptr, len) = v8_store_bytes_ptr(store, offset, end)?;
+    // SAFETY: validated by `v8_store_bytes_ptr` above.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Resolves a view to `(backing_store, start, end)` for a non-detached,
+/// non-shared view without copying its bytes, validating the range against
+/// the store's raw `byte_length()` (not the `Deref` slice, which is empty
+/// for resizable stores). The caller keeps `backing_store` alive while
+/// reading the resolved range; no JS runs in between.
+fn v8_view_store_slice<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    validators: Option<&PristineViewValidators>,
+    value: v8::Local<'s, v8::Value>,
+    type_msg: &'static str,
+) -> Result<(v8::SharedRef<v8::BackingStore>, usize, usize), NodeOpError> {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
+        return Err(NodeOpError::type_err(type_msg));
+    };
+    let Some(buffer) = view.buffer(scope) else {
+        return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
+    };
+    if buffer.was_detached() {
+        return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
+    }
+    let store = buffer.get_backing_store();
+    if store.is_shared() {
+        return Err(NodeOpError::type_err(
+            "SharedArrayBuffer-backed inputs are not supported",
+        ));
+    }
+    if v8_view_is_detached_or_oob(scope, validators, view, buffer) {
+        return Err(NodeOpError::type_err(
+            "ArrayBufferView buffer is detached or out of bounds",
+        ));
+    }
+    let offset = view.byte_offset();
+    let end = offset.checked_add(view.byte_length()).ok_or_else(|| {
+        NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
+    })?;
+    if end > store.byte_length() {
+        return Err(NodeOpError::type_err(
+            "ArrayBufferView buffer is detached or out of bounds",
+        ));
+    }
+    Ok((store, offset, end))
+}
+
 fn read_optional_v8_bytes<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    validators: Option<&PristineViewValidators>,
     value: v8::Local<'s, v8::Value>,
     type_msg: &'static str,
 ) -> Result<Option<Vec<u8>>, NodeOpError> {
     if value.is_undefined() || value.is_null() {
         return Ok(None);
     }
-    read_v8_bytes(scope, value, type_msg).map(Some)
+    read_v8_bytes(scope, validators, value, type_msg).map(Some)
 }
 
 #[derive(Serialize)]
@@ -1684,14 +1931,19 @@ fn op_node_process_exec_path() -> Result<String, NodeOpError> {
     exec_path().map_err(NodeOpError::from_core)
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 #[number]
 fn op_node_process_write_stdout<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
 ) -> Result<usize, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>()
         && sinks.stdout.is_some()
     {
@@ -1703,14 +1955,19 @@ fn op_node_process_write_stdout<'s, 'i>(
     write_stdout(&bytes).map_err(NodeOpError::from_core)
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 #[number]
 fn op_node_process_write_stderr<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
 ) -> Result<usize, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>()
         && sinks.stderr.is_some()
     {
@@ -1912,9 +2169,10 @@ fn op_node_process_exit<'s, 'i>(
 // buffer ops
 // ---------------------------------------------------------------------------
 
-#[op2(fast)]
+#[op2(nofast)]
 fn op_node_reject_sab<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     value: v8::Local<'s, v8::Value>,
 ) -> Result<(), NodeOpError> {
     if value.is_shared_array_buffer() {
@@ -1934,58 +2192,420 @@ fn op_node_reject_sab<'s, 'i>(
                 "SharedArrayBuffer-backed inputs are not supported",
             ));
         }
+        if v8_view_is_detached_or_oob(scope, pristine_view_validators(state), view, buffer) {
+            return Err(NodeOpError::type_err(
+                "ArrayBufferView buffer is detached or out of bounds",
+            ));
+        }
     }
     Ok(())
 }
 
+fn v8_string_too_long() -> NodeOpError {
+    NodeOpError::range_err(
+        Some("ERR_STRING_TOO_LONG"),
+        "Cannot create a string longer than the maximum length",
+    )
+}
+
+/// Builds a V8 string from UTF-16 units with a fallible reservation —
+/// never an infallible scratch allocation.
+fn v8_string_from_utf16<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    units: impl Iterator<Item = u16>,
+    count: usize,
+) -> Result<v8::Local<'s, v8::String>, NodeOpError> {
+    let mut buffer: Vec<u16> = Vec::new();
+    buffer
+        .try_reserve_exact(count)
+        .map_err(|_| NodeOpError::range_err(Some("ENOMEM"), "buffer allocation failed"))?;
+    buffer.extend(units);
+    v8::String::new_from_two_byte(scope, &buffer, v8::NewStringType::Normal)
+        .ok_or_else(v8_string_too_long)
+}
+
+/// Builds a V8 string from a Rust string explicitly, never via
+/// V8's UTF-8 string constructor (which transcodes non-ASCII input
+/// through an infallible internal scratch allocation): one-byte for pure ASCII
+/// (hex/base64/ascii/all-ASCII UTF-8 output), and an exactly,
+/// fallibly reserved UTF-16 (`new_from_two_byte`) construction for
+/// non-ASCII output — so valid strings are never rejected solely for
+/// their UTF-8 size.
+fn v8_string_from_rust_str<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    text: &str,
+) -> Result<v8::Local<'s, v8::String>, NodeOpError> {
+    if text.is_ascii() {
+        return v8::String::new_from_one_byte(scope, text.as_bytes(), v8::NewStringType::Normal)
+            .ok_or_else(v8_string_too_long);
+    }
+    let units = text.encode_utf16().count();
+    if units > MAX_STRING_LENGTH {
+        return Err(NodeOpError::from_core(NodeCoreError::InputTooLarge {
+            limit: MAX_STRING_LENGTH,
+            actual: Some(units),
+        }));
+    }
+    v8_string_from_utf16(scope, text.encode_utf16(), units)
+}
+
 #[op2]
-#[string]
 fn op_node_buffer_encode<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     bytes: v8::Local<'s, v8::Value>,
     #[string] encoding: String,
-) -> Result<String, NodeOpError> {
+) -> Result<v8::Local<'s, v8::Value>, NodeOpError> {
     let enc = parse_encoding(&encoding)?;
-    let bytes = read_v8_bytes(scope, bytes, "bytes must be a TypedArray or DataView")?;
-    buf_try_encode(&bytes, enc).map_err(NodeOpError::from_core)
+    let type_msg = "bytes must be a TypedArray or DataView";
+    // Resolve the view in place (detached/shared/out-of-bounds rejected,
+    // including shrunk-resizable fixed views) and enforce
+    // `MAX_STRING_LENGTH` against the exact UTF-16 length BEFORE any
+    // allocation — for UTF-8 even when the input is malformed, via the
+    // allocation-free `utf8_chunks` lossy lengths.
+    let (store, start, end) =
+        v8_view_store_slice(scope, pristine_view_validators(state), bytes, type_msg)?;
+    let slice = v8_store_slice(&store, start, end)?;
+    match enc {
+        Encoding::Utf8 => {
+            let (units, _) = utf8_lossy_lengths(slice);
+            if units > MAX_STRING_LENGTH {
+                return Err(NodeOpError::from_core(NodeCoreError::InputTooLarge {
+                    limit: MAX_STRING_LENGTH,
+                    actual: Some(units),
+                }));
+            }
+            if let Ok(text) = std::str::from_utf8(slice) {
+                // Valid UTF-8: pure-ASCII output goes one-byte in place;
+                // non-ASCII output uses the fallibly reserved UTF-16
+                // construction (never V8's UTF-8 constructor, whose
+                // internal transcoding scratch is infallible). The UTF-16 length
+                // was just proven to fit `MAX_STRING_LENGTH`.
+                if text.is_ascii() {
+                    let text = v8::String::new_from_one_byte(
+                        scope,
+                        text.as_bytes(),
+                        v8::NewStringType::Normal,
+                    )
+                    .ok_or_else(v8_string_too_long)?;
+                    return Ok(text.into());
+                }
+                let text = v8_string_from_utf16(scope, text.encode_utf16(), units)?;
+                return Ok(text.into());
+            }
+            // Malformed UTF-8: fallible lossy Rust string (single
+            // chunk pass, exact reservation), then explicit V8 build.
+            let owned = buf_try_encode(slice, enc).map_err(NodeOpError::from_core)?;
+            let text = v8_string_from_rust_str(scope, &owned)?;
+            Ok(text.into())
+        }
+        Encoding::Latin1 => {
+            // Latin1 source bytes ARE the output code points
+            // (U+0000..=U+00FF): build the one-byte V8 string directly.
+            if slice.len() > MAX_STRING_LENGTH {
+                return Err(NodeOpError::from_core(NodeCoreError::InputTooLarge {
+                    limit: MAX_STRING_LENGTH,
+                    actual: Some(slice.len()),
+                }));
+            }
+            let text = v8::String::new_from_one_byte(scope, slice, v8::NewStringType::Normal)
+                .ok_or_else(v8_string_too_long)?;
+            Ok(text.into())
+        }
+        Encoding::Ascii | Encoding::Hex | Encoding::Base64 | Encoding::Base64Url => {
+            let estimate = encode_output_estimate(slice.len(), enc);
+            if estimate > MAX_STRING_LENGTH {
+                return Err(NodeOpError::from_core(NodeCoreError::InputTooLarge {
+                    limit: MAX_STRING_LENGTH,
+                    actual: Some(estimate),
+                }));
+            }
+            // Hex/base64/ascii output is ASCII, so the fallible Rust
+            // string's bytes are the output bytes for one-byte build.
+            let owned = buf_try_encode(slice, enc).map_err(NodeOpError::from_core)?;
+            let text =
+                v8::String::new_from_one_byte(scope, owned.as_bytes(), v8::NewStringType::Normal)
+                    .ok_or_else(v8_string_too_long)?;
+            Ok(text.into())
+        }
+        Encoding::Utf16Le => {
+            let units = slice.len() / 2;
+            if units > MAX_STRING_LENGTH {
+                return Err(NodeOpError::from_core(NodeCoreError::InputTooLarge {
+                    limit: MAX_STRING_LENGTH,
+                    actual: Some(units),
+                }));
+            }
+            let owned = buf_try_encode(slice, enc).map_err(NodeOpError::from_core)?;
+            let text = v8_string_from_rust_str(scope, &owned)?;
+            Ok(text.into())
+        }
+    }
+}
+
+/// Encodes UTF-16LE bytes into a JS string preserving lone surrogates,
+/// which a Rust `String` cannot represent.
+#[op2]
+fn op_node_buffer_encode_utf16<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    bytes: v8::Local<'s, v8::Value>,
+) -> Result<v8::Local<'s, v8::Value>, NodeOpError> {
+    let bytes = read_v8_bytes_bounded(
+        scope,
+        pristine_view_validators(state),
+        bytes,
+        "bytes must be a TypedArray or DataView",
+        MAX_STRING_LENGTH.saturating_mul(2),
+    )?;
+    let units = utf16le_units(&bytes).map_err(NodeOpError::from_core)?;
+    let text = v8::String::new_from_two_byte(scope, &units, v8::NewStringType::Normal).ok_or_else(
+        || {
+            NodeOpError::range_err(
+                Some("ERR_STRING_TOO_LONG"),
+                "Cannot create a string longer than the maximum length",
+            )
+        },
+    )?;
+    Ok(text.into())
+}
+
+/// Lexicographic byte comparison without copying either operand.
+#[op2(nofast)]
+fn op_node_buffer_compare<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    a: v8::Local<'s, v8::Value>,
+    b: v8::Local<'s, v8::Value>,
+) -> Result<f64, NodeOpError> {
+    let type_msg = "bytes must be a TypedArray or DataView";
+    // Resolve and validate BOTH operands (detached/shared/out-of-bounds,
+    // including materializing each backing store) before borrowing either
+    // backing store. Both raw pointers are then fetched before any slice
+    // is formed, so zero engine calls occur while a slice is live.
+    let (store_a, a_start, a_end) =
+        v8_view_store_slice(scope, pristine_view_validators(state), a, type_msg)?;
+    let (store_b, b_start, b_end) =
+        v8_view_store_slice(scope, pristine_view_validators(state), b, type_msg)?;
+    let (a_ptr, a_len) = v8_store_bytes_ptr(&store_a, a_start, a_end)?;
+    let (b_ptr, b_len) = v8_store_bytes_ptr(&store_b, b_start, b_end)?;
+    // SAFETY: both ranges were validated against their stores' raw byte
+    // lengths, both stores stay alive in this scope, and no JavaScript or
+    // engine call runs between forming these slices and finishing the
+    // comparison below.
+    let slice_a = unsafe { std::slice::from_raw_parts(a_ptr, a_len) };
+    let slice_b = unsafe { std::slice::from_raw_parts(b_ptr, b_len) };
+    for (xv, yv) in slice_a.iter().zip(slice_b.iter()) {
+        if xv != yv {
+            return Ok(if xv < yv { -1.0 } else { 1.0 });
+        }
+    }
+    Ok(match slice_a.len().cmp(&slice_b.len()) {
+        std::cmp::Ordering::Less => -1.0,
+        std::cmp::Ordering::Equal => 0.0,
+        std::cmp::Ordering::Greater => 1.0,
+    })
+}
+
+/// Fallibly converts a V8 string to a Rust `String`: length is checked
+/// against `max_bytes` first, the output buffer is reserved with
+/// `try_reserve_exact`, and `write_utf8_v2` with invalid-UTF-8
+/// replacement fills it (lone surrogates become U+FFFD, matching the
+/// previous lossy semantics) — never `to_rust_string_lossy`.
+fn v8_bounded_buffer_string<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+    max_bytes: usize,
+) -> Result<String, NodeOpError> {
+    let Ok(s) = v8::Local::<v8::String>::try_from(value) else {
+        return Err(NodeOpError::type_err("input must be a string"));
+    };
+    let byte_len = s.utf8_length(scope);
+    if s.length() > max_bytes || byte_len > max_bytes {
+        return Err(NodeOpError::from_core(NodeCoreError::InputTooLarge {
+            limit: max_bytes,
+            actual: None,
+        }));
+    }
+    let mut buffer: Vec<u8> = Vec::new();
+    buffer
+        .try_reserve_exact(byte_len)
+        .map_err(|_| NodeOpError::range_err(Some("ENOMEM"), "buffer allocation failed"))?;
+    buffer.resize(byte_len, 0);
+    let written = s.write_utf8_v2(
+        scope,
+        &mut buffer,
+        v8::WriteFlags::kReplaceInvalidUtf8,
+        None,
+    );
+    buffer.truncate(written);
+    String::from_utf8(buffer).map_err(|_| {
+        NodeOpError::from_core(NodeCoreError::InvalidEncoding {
+            reason: "invalid utf8 in string input",
+        })
+    })
 }
 
 #[op2]
 #[buffer]
-fn op_node_buffer_decode(
-    #[string] input: String,
+fn op_node_buffer_decode<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    input: v8::Local<'s, v8::Value>,
     #[string] encoding: String,
 ) -> Result<Vec<u8>, NodeOpError> {
     let enc = parse_encoding(&encoding)?;
+    let input = v8_bounded_buffer_string(scope, input, MAX_DECODE_INPUT_BYTES)?;
     buf_decode(&input, enc).map_err(NodeOpError::from_core)
+}
+
+/// Bounded-output lenient base64 decode for `Buffer#write` prefix
+/// semantics: decodes at most `max_bytes` bytes natively (streaming,
+/// stopping at `=` or `max_bytes`) without ever copying the whole
+/// input string. The V8 string is read in UTF-16 code units
+/// (`write_v2` into a fallibly reserved buffer); each code unit
+/// `<= 0x7F` maps to its ASCII byte and every unit `> 0x7F` (including
+/// each half of a surrogate pair and lone surrogates) maps to the
+/// ignored sentinel byte `0xFF` the streaming decoder drops.
+///
+/// Rope bound, established before any string contents are touched:
+/// `max == 0` returns empty in O(1) with zero string access, and
+/// `s.length()` is an O(1) header read that never flattens or walks
+/// rope nodes. If that total exceeds
+/// [`base64_bounded_scan_budget`] the op rejects with
+/// `ERR_OUT_OF_RANGE` before any `write_v2`. Only once
+/// `total <= scan_budget` is proven does the op read contents, in
+/// at most two bounded `write_v2` passes: pass 1 reads at most
+/// `2 * max + 16` units (floor 4096) at offset 0 — enough valid
+/// symbols to fill `max` output bytes plus slack, so it is the only
+/// pass for ordinary valid inputs — and pass 2, taken only when
+/// pass 1 neither finished the decoder nor reached the end of the
+/// string, reads the remaining units in a single call. Because
+/// `total <= scan_budget` was proven in O(1) beforehand, the rope
+/// nodes traversed by those at most two calls are strictly bounded
+/// by `total`; there is no window loop restarting root traversals.
+#[op2]
+#[buffer]
+fn op_node_buffer_decode_base64_bounded<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    input: v8::Local<'s, v8::Value>,
+    max_bytes: f64,
+) -> Result<Vec<u8>, NodeOpError> {
+    let max = if max_bytes.is_finite() && max_bytes > 0.0 {
+        max_bytes as usize
+    } else {
+        0
+    };
+    if max == 0 {
+        return Ok(Vec::new());
+    }
+    let Ok(s) = v8::Local::<v8::String>::try_from(input) else {
+        return Err(NodeOpError::type_err("input must be a string"));
+    };
+    let scan_budget = base64_bounded_scan_budget(max);
+    // O(1) header read: never flattens or walks rope nodes.
+    let total = s.length();
+    if total > scan_budget {
+        return Err(NodeOpError::range_err(
+            Some("ERR_OUT_OF_RANGE"),
+            "base64 input exceeds the bounded non-flat traversal budget",
+        ));
+    }
+    let mut decoder = Base64BoundedDecoder::new(max);
+    if total == 0 {
+        return decoder.finish().map_err(NodeOpError::from_core);
+    }
+    let alloc_failed = || NodeOpError::range_err(Some("ENOMEM"), "buffer allocation failed");
+    // Pass 1: at most `2 * max + 16` units (floor 4096) at offset 0.
+    let first_take = total.min(max.saturating_mul(2).saturating_add(16).max(4096));
+    let mut units: Vec<u16> = Vec::new();
+    units
+        .try_reserve_exact(first_take)
+        .map_err(|_| alloc_failed())?;
+    units.resize(first_take, 0);
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes
+        .try_reserve_exact(first_take)
+        .map_err(|_| alloc_failed())?;
+    bytes.resize(first_take, 0);
+    s.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+    for (index, unit) in units.iter().enumerate() {
+        bytes[index] = if *unit <= 0x7f { *unit as u8 } else { 0xff };
+    }
+    if decoder.push_bytes(&bytes).map_err(NodeOpError::from_core)? || first_take == total {
+        return decoder.finish().map_err(NodeOpError::from_core);
+    }
+    // Pass 2: the remainder in one call. `total <= scan_budget` was
+    // proven above, so this read is strictly bounded by the budget.
+    let rem = total - first_take;
+    let mut units: Vec<u16> = Vec::new();
+    units.try_reserve_exact(rem).map_err(|_| alloc_failed())?;
+    units.resize(rem, 0);
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.try_reserve_exact(rem).map_err(|_| alloc_failed())?;
+    bytes.resize(rem, 0);
+    s.write_v2(
+        scope,
+        first_take as u32,
+        &mut units,
+        v8::WriteFlags::empty(),
+    );
+    for (index, unit) in units.iter().enumerate() {
+        bytes[index] = if *unit <= 0x7f { *unit as u8 } else { 0xff };
+    }
+    decoder.push_bytes(&bytes).map_err(NodeOpError::from_core)?;
+    decoder.finish().map_err(NodeOpError::from_core)
 }
 
 #[op2(fast)]
 #[number]
-fn op_node_buffer_byte_length(
-    #[string] input: String,
+fn op_node_buffer_byte_length<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    input: v8::Local<'s, v8::Value>,
     #[string] encoding: String,
 ) -> Result<usize, NodeOpError> {
     let enc = parse_encoding(&encoding)?;
+    let input = v8_bounded_buffer_string(scope, input, MAX_DECODE_INPUT_BYTES)?;
     buf_byte_length(&input, enc).map_err(NodeOpError::from_core)
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 fn op_node_buffer_is_utf8<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     bytes: v8::Local<'s, v8::Value>,
 ) -> Result<bool, NodeOpError> {
-    let bytes = read_v8_bytes(scope, bytes, "bytes must be a TypedArray or DataView")?;
-    Ok(buf_is_utf8(&bytes))
+    // Streamed validation over the backing store: no full copy is made,
+    // however large the view is.
+    let (store, start, end) = v8_view_store_slice(
+        scope,
+        pristine_view_validators(state),
+        bytes,
+        "bytes must be a TypedArray or DataView",
+    )?;
+    let slice = v8_store_slice(&store, start, end)?;
+    let mut validator = Utf8Validator::new();
+    for byte in slice {
+        if !validator.feed(*byte) {
+            return Ok(false);
+        }
+    }
+    Ok(validator.is_complete())
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 fn op_node_buffer_is_ascii<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     bytes: v8::Local<'s, v8::Value>,
 ) -> Result<bool, NodeOpError> {
-    let bytes = read_v8_bytes(scope, bytes, "bytes must be a TypedArray or DataView")?;
-    Ok(buf_is_ascii(&bytes))
+    let (store, start, end) = v8_view_store_slice(
+        scope,
+        pristine_view_validators(state),
+        bytes,
+        "bytes must be a TypedArray or DataView",
+    )?;
+    let slice = v8_store_slice(&store, start, end)?;
+    Ok(slice.iter().all(|byte| *byte <= 0x7f))
 }
 
 // ---------------------------------------------------------------------------
@@ -2003,13 +2623,31 @@ fn v8_bounded_url_string<'s, 'i>(
             "{field_name} must be a string"
         )));
     };
-    if s.length() > max_bytes || s.utf8_length(scope) > max_bytes {
+    let byte_len = s.utf8_length(scope);
+    if s.length() > max_bytes || byte_len > max_bytes {
         return Err(NodeOpError::from_core(NodeCoreError::InputTooLarge {
             limit: max_bytes,
             actual: None,
         }));
     }
-    Ok(s.to_rust_string_lossy(scope))
+    // Fallible UTF-8 write (see `v8_bounded_buffer_string`).
+    let mut buffer: Vec<u8> = Vec::new();
+    buffer
+        .try_reserve_exact(byte_len)
+        .map_err(|_| NodeOpError::range_err(Some("ENOMEM"), "buffer allocation failed"))?;
+    buffer.resize(byte_len, 0);
+    let written = s.write_utf8_v2(
+        scope,
+        &mut buffer,
+        v8::WriteFlags::kReplaceInvalidUtf8,
+        None,
+    );
+    buffer.truncate(written);
+    String::from_utf8(buffer).map_err(|_| {
+        NodeOpError::from_core(NodeCoreError::InvalidEncoding {
+            reason: "invalid utf8 in string input",
+        })
+    })
 }
 
 #[op2]
@@ -2285,15 +2923,21 @@ fn op_node_fs_read_file_sync(#[string] path: String) -> Result<Vec<u8>, NodeOpEr
     .map_err(NodeOpError::from_fs)
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 fn op_node_fs_write_file_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     #[string] path: String,
     data: v8::Local<'s, v8::Value>,
     append: bool,
     mode: u32,
 ) -> Result<(), NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let opts = WriteOptions {
         create: true,
         create_new: false,
@@ -2479,9 +3123,14 @@ fn op_node_fs_read_sync<'s, 'i>(
         let end = offset.checked_add(n).ok_or_else(|| {
             NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
         })?;
-        let slice = store.get(offset..end).ok_or_else(|| {
-            NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
-        })?;
+        // `as_slice_unchecked` (not `store.get`, whose `Deref` slice is
+        // empty for resizable stores): no JavaScript runs during the copy,
+        // so the non-shared store cannot shrink underneath the slice.
+        let slice = unsafe { store.as_slice_unchecked() }
+            .get(offset..end)
+            .ok_or_else(|| {
+                NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
+            })?;
         for (dst, &src) in slice.iter().zip(&buf[..n]) {
             dst.set(src);
         }
@@ -2500,7 +3149,12 @@ fn op_node_fs_write_sync<'s, 'i>(
 ) -> Result<usize, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let pos = parse_opt_nonneg_u64(position, "position")?;
-    let bytes = read_v8_bytes(scope, data_view, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data_view,
+        "data must be a TypedArray or DataView",
+    )?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
     let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
     guard
@@ -3437,13 +4091,19 @@ fn spawn_impl(
 #[serde]
 fn op_node_child_spawn_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     #[string] command: String,
     #[serde] args: Vec<String>,
     #[serde] opts: SpawnOptsDto,
     input: v8::Local<'s, v8::Value>,
 ) -> Result<SpawnResultDto, NodeOpError> {
     validate_child_limits(&args, &opts)?;
-    let stdin = read_optional_v8_bytes(scope, input, "input must be a TypedArray or DataView")?;
+    let stdin = read_optional_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        input,
+        "input must be a TypedArray or DataView",
+    )?;
     let spawn_opts = build_spawn_options(opts, stdin);
     spawn_impl(&command, &args, &spawn_opts)
 }
@@ -3668,6 +4328,7 @@ fn map_asymmetric_error(
 #[buffer]
 fn op_node_crypto_asymmetric<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     #[string] operation: &str,
     #[string] options: &str,
     key: v8::Local<'s, v8::Value>,
@@ -3688,7 +4349,15 @@ fn op_node_crypto_asymmetric<'s, 'i>(
         size(extra)?,
     )
     .map_err(map_asymmetric_error)?;
-    let mut read = |value| read_v8_bytes(scope, value, ASYMMETRIC_BYTES_TYPE).map(Zeroizing::new);
+    let mut read = |value| {
+        read_v8_bytes(
+            scope,
+            pristine_view_validators(state),
+            value,
+            ASYMMETRIC_BYTES_TYPE,
+        )
+        .map(Zeroizing::new)
+    };
     let key = read(key)?;
     let data = read(data)?;
     let extra = read(extra)?;
@@ -3859,7 +4528,7 @@ fn op_node_crypto_hash_create(
     Ok(state.resource_table.add(res))
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 #[smi]
 fn op_node_crypto_hmac_create<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -3869,7 +4538,12 @@ fn op_node_crypto_hmac_create<'s, 'i>(
 ) -> Result<ResourceId, NodeOpError> {
     ensure_digest_capacity(state)?;
     let alg = HmacAlgorithm::parse(&algorithm).ok_or_else(unsupported_digest)?;
-    let key_bytes = read_v8_bytes(scope, key, "key must be a TypedArray or DataView")?;
+    let key_bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        key,
+        "key must be a TypedArray or DataView",
+    )?;
     let digest = DigestState::hmac(alg, &key_bytes).map_err(|err| {
         let class = if err.code() == vaeljs_node_core::crypto::hash::HashErrorCode::Limit {
             "RangeError"
@@ -3882,14 +4556,19 @@ fn op_node_crypto_hmac_create<'s, 'i>(
     Ok(state.resource_table.add(res))
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 fn op_node_crypto_hash_update<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
     #[smi] id: ResourceId,
     data: v8::Local<'s, v8::Value>,
 ) -> Result<(), NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let res = state
         .resource_table
         .get::<NodeDigestResource>(id)
@@ -3964,6 +4643,7 @@ fn pbkdf2_impl(
 #[buffer]
 fn op_node_crypto_pbkdf2_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     password: v8::Local<'s, v8::Value>,
     salt: v8::Local<'s, v8::Value>,
     iterations: f64,
@@ -3975,11 +4655,13 @@ fn op_node_crypto_pbkdf2_sync<'s, 'i>(
     let alg = parse_hash_alg_for_kdf(&digest)?;
     let pw_bytes = Zeroizing::new(read_v8_bytes(
         scope,
+        pristine_view_validators(state),
         password,
         "password must be a TypedArray or DataView",
     )?);
     let salt_bytes = Zeroizing::new(read_v8_bytes(
         scope,
+        pristine_view_validators(state),
         salt,
         "salt must be a TypedArray or DataView",
     )?);
@@ -4003,14 +4685,25 @@ async fn op_node_crypto_pbkdf2_async(
     run_blocking(move || pbkdf2_impl(alg, &password, &salt, iterations, keylen)).await
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 fn op_node_crypto_timing_safe_equal<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     a: v8::Local<'s, v8::Value>,
     b: v8::Local<'s, v8::Value>,
 ) -> Result<bool, NodeOpError> {
-    let a_bytes = read_v8_bytes(scope, a, "buf1 must be a TypedArray or DataView")?;
-    let b_bytes = read_v8_bytes(scope, b, "buf2 must be a TypedArray or DataView")?;
+    let a_bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        a,
+        "buf1 must be a TypedArray or DataView",
+    )?;
+    let b_bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        b,
+        "buf2 must be a TypedArray or DataView",
+    )?;
     timing_safe_equal(&a_bytes, &b_bytes).map_err(|err| {
         NodeOpError::range_err(Some("ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH"), err.to_string())
     })
@@ -4021,6 +4714,7 @@ fn op_node_crypto_timing_safe_equal<'s, 'i>(
 #[allow(clippy::too_many_arguments)]
 fn op_node_crypto_scrypt_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     password: v8::Local<'s, v8::Value>,
     salt: v8::Local<'s, v8::Value>,
     keylen: f64,
@@ -4038,11 +4732,13 @@ fn op_node_crypto_scrypt_sync<'s, 'i>(
     let maxmem = parse_opt_nonneg_usize(maxmem, "maxmem")?;
     let pw_bytes = Zeroizing::new(read_v8_bytes(
         scope,
+        pristine_view_validators(state),
         password,
         "password must be a TypedArray or DataView",
     )?);
     let salt_bytes = Zeroizing::new(read_v8_bytes(
         scope,
+        pristine_view_validators(state),
         salt,
         "salt must be a TypedArray or DataView",
     )?);
@@ -4081,6 +4777,7 @@ async fn op_node_crypto_scrypt_async(
 #[buffer]
 fn op_node_crypto_hkdf_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     #[string] digest: String,
     ikm: v8::Local<'s, v8::Value>,
     salt: v8::Local<'s, v8::Value>,
@@ -4091,16 +4788,19 @@ fn op_node_crypto_hkdf_sync<'s, 'i>(
     let keylen = parse_nonneg_usize(keylen, "keylen")?;
     let ikm_bytes = Zeroizing::new(read_v8_bytes(
         scope,
+        pristine_view_validators(state),
         ikm,
         "ikm must be a TypedArray or DataView",
     )?);
     let salt_bytes = Zeroizing::new(read_v8_bytes(
         scope,
+        pristine_view_validators(state),
         salt,
         "salt must be a TypedArray or DataView",
     )?);
     let info_bytes = Zeroizing::new(read_v8_bytes(
         scope,
+        pristine_view_validators(state),
         info,
         "info must be a TypedArray or DataView",
     )?);
@@ -4125,7 +4825,7 @@ async fn op_node_crypto_hkdf_async(
         .await
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 fn op_node_crypto_cipher_create<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
@@ -4149,11 +4849,13 @@ fn op_node_crypto_cipher_create<'s, 'i>(
     };
     let key_bytes = Zeroizing::new(read_v8_bytes(
         scope,
+        pristine_view_validators(state),
         key,
         "key must be a TypedArray or DataView",
     )?);
     let iv_bytes = Zeroizing::new(read_v8_bytes(
         scope,
+        pristine_view_validators(state),
         iv,
         "iv must be a TypedArray or DataView",
     )?);
@@ -4175,6 +4877,7 @@ fn op_node_crypto_cipher_update<'s, 'i>(
     let id = parse_nonneg_u32(handle, "handle")?;
     let bytes = Zeroizing::new(read_v8_bytes(
         scope,
+        pristine_view_validators(state),
         data,
         "data must be a TypedArray or DataView",
     )?);
@@ -4235,7 +4938,7 @@ fn op_node_crypto_cipher_set_padding(
         .map_err(NodeOpError::from_cipher)
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 fn op_node_crypto_cipher_set_aad<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
@@ -4243,7 +4946,12 @@ fn op_node_crypto_cipher_set_aad<'s, 'i>(
     aad: v8::Local<'s, v8::Value>,
 ) -> Result<(), NodeOpError> {
     let id = parse_nonneg_u32(handle, "handle")?;
-    let bytes = read_v8_bytes(scope, aad, "aad must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        aad,
+        "aad must be a TypedArray or DataView",
+    )?;
     state
         .borrow_mut::<NodeCipherTable>()
         .0
@@ -4253,7 +4961,7 @@ fn op_node_crypto_cipher_set_aad<'s, 'i>(
         .map_err(NodeOpError::from_cipher)
 }
 
-#[op2(fast)]
+#[op2(nofast)]
 fn op_node_crypto_cipher_set_tag<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
@@ -4261,7 +4969,12 @@ fn op_node_crypto_cipher_set_tag<'s, 'i>(
     tag: v8::Local<'s, v8::Value>,
 ) -> Result<(), NodeOpError> {
     let id = parse_nonneg_u32(handle, "handle")?;
-    let bytes = read_v8_bytes(scope, tag, "tag must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        tag,
+        "tag must be a TypedArray or DataView",
+    )?;
     state
         .borrow_mut::<NodeCipherTable>()
         .0
@@ -4295,10 +5008,16 @@ fn op_node_crypto_cipher_auth_tag(
 #[buffer]
 fn op_node_zlib_gzip_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     level: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let level = parse_opt_nonneg_u32(level, "level")?;
     zlib_gzip(&bytes, level).map_err(NodeOpError::from_core)
 }
@@ -4307,10 +5026,16 @@ fn op_node_zlib_gzip_sync<'s, 'i>(
 #[buffer]
 fn op_node_zlib_gunzip_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
     zlib_gunzip(&bytes, max_output).map_err(NodeOpError::from_core)
 }
@@ -4319,10 +5044,16 @@ fn op_node_zlib_gunzip_sync<'s, 'i>(
 #[buffer]
 fn op_node_zlib_deflate_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     level: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let level = parse_opt_nonneg_u32(level, "level")?;
     zlib_deflate(&bytes, level).map_err(NodeOpError::from_core)
 }
@@ -4331,10 +5062,16 @@ fn op_node_zlib_deflate_sync<'s, 'i>(
 #[buffer]
 fn op_node_zlib_inflate_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
     zlib_inflate(&bytes, max_output).map_err(NodeOpError::from_core)
 }
@@ -4343,10 +5080,16 @@ fn op_node_zlib_inflate_sync<'s, 'i>(
 #[buffer]
 fn op_node_zlib_deflate_raw_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     level: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let level = parse_opt_nonneg_u32(level, "level")?;
     zlib_deflate_raw(&bytes, level).map_err(NodeOpError::from_core)
 }
@@ -4355,10 +5098,16 @@ fn op_node_zlib_deflate_raw_sync<'s, 'i>(
 #[buffer]
 fn op_node_zlib_inflate_raw_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
     zlib_inflate_raw(&bytes, max_output).map_err(NodeOpError::from_core)
 }
@@ -4367,10 +5116,16 @@ fn op_node_zlib_inflate_raw_sync<'s, 'i>(
 #[buffer]
 fn op_node_zlib_unzip_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
     zlib_unzip(&bytes, max_output).map_err(NodeOpError::from_core)
 }
@@ -4378,10 +5133,16 @@ fn op_node_zlib_unzip_sync<'s, 'i>(
 #[op2]
 fn op_node_zlib_crc32<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     initial: Option<f64>,
 ) -> Result<u32, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let initial = parse_opt_nonneg_u32(initial, "value")?;
     Ok(zlib_crc32(&bytes, initial))
 }
@@ -4474,11 +5235,17 @@ fn zlib_stream_opts(
 #[buffer]
 fn op_node_zlib_brotli_compress_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     quality: Option<f64>,
     lgwin: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let quality = parse_opt_nonneg_u32(quality, "quality")?;
     let lgwin = parse_opt_nonneg_u32(lgwin, "lgwin")?;
     zlib_brotli_compress(&bytes, quality, lgwin).map_err(NodeOpError::from_core)
@@ -4488,10 +5255,16 @@ fn op_node_zlib_brotli_compress_sync<'s, 'i>(
 #[buffer]
 fn op_node_zlib_brotli_decompress_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
     zlib_brotli_decompress(&bytes, max_output).map_err(NodeOpError::from_core)
 }
@@ -4526,10 +5299,16 @@ async fn op_node_zlib_brotli_decompress_async(
 #[buffer]
 fn op_node_zlib_zstd_compress_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     level: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let level = parse_opt_nonneg_u32(level, "level")?;
     zlib_zstd_compress(&bytes, level).map_err(NodeOpError::from_core)
 }
@@ -4538,11 +5317,17 @@ fn op_node_zlib_zstd_compress_sync<'s, 'i>(
 #[buffer]
 fn op_node_zlib_zstd_decompress_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
     window_log_max: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
     let window_log_max = parse_opt_nonneg_u32(window_log_max, "windowLogMax")?;
     zlib_zstd_decompress(&bytes, max_output, window_log_max).map_err(NodeOpError::from_core)
@@ -4599,7 +5384,12 @@ fn op_node_zlib_stream_write<'s, 'i>(
     data: v8::Local<'s, v8::Value>,
 ) -> Result<Vec<u8>, NodeOpError> {
     let id = parse_nonneg_u32(handle, "handle")?;
-    let bytes = read_v8_bytes(scope, data, "chunk must be a TypedArray or DataView")?;
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "chunk must be a TypedArray or DataView",
+    )?;
     state
         .borrow_mut::<ZlibStreamTable>()
         .write(id, &bytes)
@@ -5506,7 +6296,10 @@ deno_core::extension!(
         op_node_process_exit,
         op_node_reject_sab,
         op_node_buffer_encode,
+        op_node_buffer_encode_utf16,
+        op_node_buffer_compare,
         op_node_buffer_decode,
+        op_node_buffer_decode_base64_bounded,
         op_node_buffer_byte_length,
         op_node_buffer_is_utf8,
         op_node_buffer_is_ascii,
@@ -5953,11 +6746,18 @@ const BUFFER_EXPORTS: &[FastStaticString] = &[
     ascii_str!("Buffer"),
     ascii_str!("SlowBuffer"),
     ascii_str!("Blob"),
+    ascii_str!("File"),
     ascii_str!("atob"),
     ascii_str!("btoa"),
     ascii_str!("isUtf8"),
     ascii_str!("isAscii"),
+    ascii_str!("isLatin1"),
     ascii_str!("constants"),
+    ascii_str!("kMaxLength"),
+    ascii_str!("kStringMaxLength"),
+    ascii_str!("INSPECT_MAX_BYTES"),
+    ascii_str!("transcode"),
+    ascii_str!("resolveObjectURL"),
 ];
 
 const URL_EXPORTS: &[FastStaticString] = &[
@@ -7158,7 +7958,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         processSetExitCode: ops.op_node_process_set_exit_code,
         processExit: ops.op_node_process_exit,
         bufferEncode: ops.op_node_buffer_encode,
+        bufferEncodeUtf16: ops.op_node_buffer_encode_utf16,
+        bufferCompare: ops.op_node_buffer_compare,
         bufferDecode: ops.op_node_buffer_decode,
+        bufferDecodeBase64Bounded: ops.op_node_buffer_decode_base64_bounded,
         bufferByteLength: ops.op_node_buffer_byte_length,
         bufferIsUtf8: ops.op_node_buffer_is_utf8,
         bufferIsAscii: ops.op_node_buffer_is_ascii,
@@ -7663,6 +8466,20 @@ pub(crate) fn install(
     js.op_state()
         .borrow_mut()
         .put(SeaRuntimeState::new(sea_assets));
+    // Capture the pristine TypedArray/DataView validators now, before
+    // the node bootstrap (and long before any guest code) can replace
+    // prototype properties. Host ops call these handles directly and
+    // never re-resolve them from a receiver's prototype chain.
+    let validators = {
+        let context = js.main_context();
+        v8::scope!(let scope, js.v8_isolate());
+        let context_local = v8::Local::new(scope, context);
+        let scope = &mut v8::ContextScope::new(scope, context_local);
+        capture_pristine_view_validators(scope)
+    };
+    if let Some(validators) = validators {
+        js.op_state().borrow_mut().put(validators);
+    }
     let allow_web_crypto = !["vael:crypto", "node:crypto"].iter().any(|name| {
         vaeljs_module_policy::is_builtin_blocked(name, blocked_builtins.iter().map(String::as_str))
     });

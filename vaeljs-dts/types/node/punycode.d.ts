@@ -1,6 +1,17 @@
 /**
  * RFC 3492 Punycode conversion without WHATWG/IDNA normalization.
- * Input exceeding 4,096 UTF-16 code units (or code points for `ucs2.encode`) throws RangeError.
+ * Per-operation input limits (exceeding any of them throws RangeError):
+ * `encode` accepts at most 4,096 UTF-16 units; `decode` accepts at
+ * most 32,768 input units and produces at most 4,096 decoded code
+ * points; `ucs2.decode`, `toASCII`, and `toUnicode` accept at most
+ * 8,192 UTF-16 units.
+ * String inputs must be primitive strings (non-strings throw TypeError);
+ * this strictness is a documented deviation from Node.js coercion.
+ *
+ * The bare `punycode` specifier resolves to this same module object at
+ * runtime in both engines, but following the repository-wide convention
+ * for `node:*` aliases (see `node:sys`), only `node:punycode` is declared
+ * for TypeScript; use the `node:` spelling in typed code.
  * @since Unreleased
  */
 declare module "node:punycode" {
@@ -13,7 +24,13 @@ declare module "node:punycode" {
      * ```
      */
     decode(input: string): number[];
-    /** @example
+    /**
+     * Encode code points from an iterable of numbers (array, TypedArray,
+     * generator). Non-iterable array-likes throw TypeError, matching Node.js.
+     * Invalid code points throw `RangeError: Invalid code point N` on both
+     * engines.
+     *
+     * @example
      * ```ts
      * import { ucs2 } from "node:punycode";
      * console.log(ucs2.encode([0x1f4a9]));

@@ -165,8 +165,9 @@
     const numberCtor = _wtBp ? _wtBp.NativeNumber : Number;
     const stringCtor = _wtBp ? _wtBp.NativeString : String;
     const mathCeil = Math.ceil;
-    const mathFloor = Math.floor;
-    const mathMin = Math.min;
+    // mathFloor/mathMin come from the boot-captured intrinsics in scope
+    // (node_compat.js eager consts / lazy deps destructure) — defining
+    // them here would be a duplicate declaration in both factories.
     const numberIsNaN = bootNumberIsNaN;
     const numberIsSafeInteger = bootNumberIsSafeInteger;
     const objectIsIntrinsic = Object.is;

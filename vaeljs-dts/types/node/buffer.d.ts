@@ -37,6 +37,24 @@ declare module "node:buffer" {
     | "ascii";
 
   /**
+   * Encodings accepted by `transcode()` for source and target: only the
+   * string-conversion encodings (`"hex"`/`"base64"`/`"base64url"` are
+   * rejected at runtime with `U_ILLEGAL_ARGUMENT_ERROR`).
+   *
+   * @since Unreleased
+   */
+  export type TranscodeEncoding =
+    | "ascii"
+    | "utf8"
+    | "utf-8"
+    | "utf16le"
+    | "utf-16le"
+    | "ucs2"
+    | "ucs-2"
+    | "latin1"
+    | "binary";
+
+  /**
    * Fixed-length sequence of bytes extending `Uint8Array`.
    *
    * Provides Node-compatible static constructors (`from`, `alloc`,
@@ -55,13 +73,15 @@ declare module "node:buffer" {
    *
    * @since 0.0.0-alpha.0
    */
-  export interface Buffer extends Uint8Array {
+  // @ts-expect-error Buffer#slice shares the backing store (Buffer<TArrayBuffer>), unlike Uint8Array#slice which copies to a new ArrayBuffer.
+  export interface Buffer<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike>
+    extends Uint8Array<TArrayBuffer> {
     /**
      * Underlying `ArrayBuffer` backing this `Buffer` instance.
      *
      * @since 0.0.0-alpha.2
      */
-    readonly buffer: ArrayBuffer;
+    readonly buffer: TArrayBuffer;
     /**
      * Decode bytes `[start, end)` to a string using `encoding` (default `"utf8"`).
      *
@@ -292,7 +312,7 @@ declare module "node:buffer" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    subarray(begin?: number, end?: number): Buffer;
+    subarray(begin?: number, end?: number): Buffer<TArrayBuffer>;
     /**
      * Return a new `Buffer` referencing the same memory for `[start, end)`.
      *
@@ -308,7 +328,7 @@ declare module "node:buffer" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    slice(start?: number, end?: number): Buffer;
+    slice(start?: number, end?: number): Buffer<TArrayBuffer>;
     /**
      * Fill bytes `[offset, end)` of `this` with `value`.
      *
@@ -356,6 +376,94 @@ declare module "node:buffer" {
      * @since 0.0.0-alpha.2
      */
     readInt8(offset?: number): number;
+    /**
+     * Read an unsigned little-endian integer of `byteLength` bytes (1–6) at `offset`.
+     *
+     * @param offset Byte offset to read from.
+     * @param byteLength Number of bytes to read (1–6).
+     * @returns Unsigned integer value.
+     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `byteLength` is not an integer in 1–6 or `offset` is out of bounds.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([1, 2, 3]).readUIntLE(0, 3)); // 197121
+     * ```
+     * @since Unreleased
+     */
+    readUIntLE(offset: number, byteLength: number): number;
+    /**
+     * Alias of {@link Buffer.readUIntLE} with lowercase `Uint` casing.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([1, 2, 3]).readUintLE(0, 3)); // 197121
+     * ```
+     * @since Unreleased
+     */
+    readUintLE(offset: number, byteLength: number): number;
+    /**
+     * Read an unsigned big-endian integer of `byteLength` bytes (1–6) at `offset`.
+     *
+     * @param offset Byte offset to read from.
+     * @param byteLength Number of bytes to read (1–6).
+     * @returns Unsigned integer value.
+     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `byteLength` is not an integer in 1–6 or `offset` is out of bounds.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([1, 2, 3]).readUIntBE(0, 3)); // 66051
+     * ```
+     * @since Unreleased
+     */
+    readUIntBE(offset: number, byteLength: number): number;
+    /**
+     * Alias of {@link Buffer.readUIntBE} with lowercase `Uint` casing.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([1, 2, 3]).readUintBE(0, 3)); // 66051
+     * ```
+     * @since Unreleased
+     */
+    readUintBE(offset: number, byteLength: number): number;
+    /**
+     * Read a signed little-endian integer of `byteLength` bytes (1–6) at `offset` (sign-extended).
+     *
+     * @param offset Byte offset to read from.
+     * @param byteLength Number of bytes to read (1–6).
+     * @returns Signed integer value.
+     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `byteLength` is not an integer in 1–6 or `offset` is out of bounds.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0xff, 0xff]).readIntLE(0, 2)); // -1
+     * ```
+     * @since Unreleased
+     */
+    readIntLE(offset: number, byteLength: number): number;
+    /**
+     * Read a signed big-endian integer of `byteLength` bytes (1–6) at `offset` (sign-extended).
+     *
+     * @param offset Byte offset to read from.
+     * @param byteLength Number of bytes to read (1–6).
+     * @returns Signed integer value.
+     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `byteLength` is not an integer in 1–6 or `offset` is out of bounds.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0xff, 0xff]).readIntBE(0, 2)); // -1
+     * ```
+     * @since Unreleased
+     */
+    readIntBE(offset: number, byteLength: number): number;
     /**
      * Read an unsigned big-endian 16-bit integer at `offset`.
      *
@@ -757,6 +865,110 @@ declare module "node:buffer" {
      */
     writeBigInt64LE(value: bigint, offset?: number): number;
     /**
+     * Write an unsigned little-endian integer of `byteLength` bytes (1–6) at `offset`.
+     *
+     * @param value Unsigned integer (range-checked for `byteLength`).
+     * @param offset Byte offset to write at.
+     * @param byteLength Number of bytes to write (1–6).
+     * @returns `offset + byteLength`.
+     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `value` or `byteLength` is out of range.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(3);
+     * buf.writeUIntLE(0xffffff, 0, 3);
+     * console.log(Array.from(buf)); // [255, 255, 255]
+     * ```
+     * @since Unreleased
+     */
+    writeUIntLE(value: number, offset: number, byteLength: number): number;
+    /**
+     * Alias of {@link Buffer.writeUIntLE} with lowercase `Uint` casing.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(3);
+     * buf.writeUintLE(0xffffff, 0, 3);
+     * console.log(Array.from(buf)); // [255, 255, 255]
+     * ```
+     * @since Unreleased
+     */
+    writeUintLE(value: number, offset: number, byteLength: number): number;
+    /**
+     * Write an unsigned big-endian integer of `byteLength` bytes (1–6) at `offset`.
+     *
+     * @param value Unsigned integer (range-checked for `byteLength`).
+     * @param offset Byte offset to write at.
+     * @param byteLength Number of bytes to write (1–6).
+     * @returns `offset + byteLength`.
+     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `value` or `byteLength` is out of range.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(3);
+     * buf.writeUIntBE(0xffffff, 0, 3);
+     * console.log(Array.from(buf)); // [255, 255, 255]
+     * ```
+     * @since Unreleased
+     */
+    writeUIntBE(value: number, offset: number, byteLength: number): number;
+    /**
+     * Alias of {@link Buffer.writeUIntBE} with lowercase `Uint` casing.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(3);
+     * buf.writeUintBE(0xffffff, 0, 3);
+     * console.log(Array.from(buf)); // [255, 255, 255]
+     * ```
+     * @since Unreleased
+     */
+    writeUintBE(value: number, offset: number, byteLength: number): number;
+    /**
+     * Write a signed little-endian integer of `byteLength` bytes (1–6) at `offset`.
+     *
+     * @param value Signed integer (range-checked for `byteLength`).
+     * @param offset Byte offset to write at.
+     * @param byteLength Number of bytes to write (1–6).
+     * @returns `offset + byteLength`.
+     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `value` or `byteLength` is out of range.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(3);
+     * buf.writeIntLE(-2, 0, 3);
+     * console.log(buf.readIntLE(0, 3)); // -2
+     * ```
+     * @since Unreleased
+     */
+    writeIntLE(value: number, offset: number, byteLength: number): number;
+    /**
+     * Write a signed big-endian integer of `byteLength` bytes (1–6) at `offset`.
+     *
+     * @param value Signed integer (range-checked for `byteLength`).
+     * @param offset Byte offset to write at.
+     * @param byteLength Number of bytes to write (1–6).
+     * @returns `offset + byteLength`.
+     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `value` or `byteLength` is out of range.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(3);
+     * buf.writeIntBE(-2, 0, 3);
+     * console.log(buf.readIntBE(0, 3)); // -2
+     * ```
+     * @since Unreleased
+     */
+    writeIntBE(value: number, offset: number, byteLength: number): number;
+    /**
      * Write a big-endian 32-bit IEEE 754 float at `offset`.
      *
      * @example
@@ -911,15 +1123,35 @@ declare module "node:buffer" {
     /** Prototype object shared by all `Buffer` instances. @since 0.0.0-alpha.0 */
     readonly prototype: Buffer;
     /**
+     * Size in bytes of the slab used by `Buffer.allocUnsafe` for small
+     * allocations (default `65536`, matching Node.js). Assigning a new
+     * positive integer up to the 16 MiB ceiling (`16777216`) changes
+     * the slab size for subsequent `allocUnsafe` allocations; any
+     * other assigned value is ignored by the allocator, which falls
+     * back to the default `65536`-byte slab. Only `allocUnsafe` draws
+     * from this shared pool. By contrast, `Buffer.from(arrayBuffer, ...)`
+     * creates a view aliasing the given `ArrayBuffer` (it shares memory
+     * with it and copies nothing), whereas the allocating
+     * `Buffer.from(...)` overloads (string, array, TypedArray),
+     * `Buffer.concat`, and `Buffer.alloc` always use independent,
+     * unpooled backing stores, so their `.buffer` never exposes a
+     * shared slab.
+     *
+     * @since Unreleased
+     */
+    poolSize: number;
+    /**
      * Create a `Buffer` containing the encoded string `value`.
      *
-     * Decodes up to 16 MiB of input using `encoding` (default `"utf8"`).
+     * Decodes `value` using `encoding` (default `"utf8"`). Base64 decoding
+     * is lenient like Node.js (invalid characters ignored, both alphabets
+     * accepted); hex decoding remains strict (documented policy divergence).
      *
      * @param value String to encode into bytes.
      * @param encoding Character encoding of `value` (default `"utf8"`).
      * @returns Newly allocated `Buffer` containing the decoded bytes.
-     * @throws {TypeError} with `code = "ERR_UNKNOWN_ENCODING"` when `encoding` is unsupported, or on malformed encoded input (`hex`, `base64`, `base64url`, `latin1`, `ascii`).
-     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `value` exceeds 16 MiB.
+     * @throws {TypeError} with `code = "ERR_UNKNOWN_ENCODING"` when `encoding` is unsupported, or on malformed hex input (strict hex policy).
+     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `value` exceeds the maximum string length.
      * @example
      * ```ts
      * import { Buffer } from "node:buffer";
@@ -1070,7 +1302,7 @@ declare module "node:buffer" {
     /**
      * Copy `length` elements from `view` starting at `offset` into a newly allocated `Buffer`.
      *
-     * @param view Source `ArrayBufferView` (`TypedArray` or `DataView`).
+     * @param view Source `TypedArray` (`DataView` is not accepted, matching the runtime).
      * @param offset Element offset in `view` to start copying from (default `0`).
      * @param length Number of elements to copy (default: remainder of `view`).
      * @returns Newly allocated `Buffer` containing copied bytes.
@@ -1084,7 +1316,22 @@ declare module "node:buffer" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    copyBytesFrom(view: ArrayBufferView, offset?: number, length?: number): Buffer;
+    copyBytesFrom(
+      view:
+        | Int8Array
+        | Uint8Array
+        | Uint8ClampedArray
+        | Int16Array
+        | Uint16Array
+        | Int32Array
+        | Uint32Array
+        | Float32Array
+        | Float64Array
+        | BigInt64Array
+        | BigUint64Array,
+      offset?: number,
+      length?: number,
+    ): Buffer;
     /**
      * Return the byte length of `value` when encoded with `encoding`.
      *
@@ -1104,12 +1351,26 @@ declare module "node:buffer" {
   }
 
   /**
+   * A single part accepted by `Blob`/`File` constructors: binary data
+   * (buffer, view, or another `Blob`) or text.
+   *
+   * @since Unreleased
+   */
+  export type BlobPart = string | ArrayBufferView | ArrayBuffer | Blob;
+
+  /**
    * Options accepted by `new Blob(sources, options)`.
    *
    * @since 0.0.0-alpha.2
    */
   export interface BlobOptions {
-    /** Line-ending handling (`"transparent"` or `"native"`). @since 0.0.0-alpha.2 */
+    /**
+     * Line-ending handling for string parts: `"native"` converts `\r\n` and
+     * `\r` to `\n` (POSIX line endings); `"transparent"` (default) preserves
+     * the source bytes. Non-string parts are never converted.
+     *
+     * @since 0.0.0-alpha.2
+     */
     endings?: "transparent" | "native";
     /** MIME media type string (default `""`). @since 0.0.0-alpha.2 */
     type?: string;
@@ -1139,10 +1400,7 @@ declare module "node:buffer" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    constructor(
-      sources?: readonly (string | ArrayBufferView | ArrayBuffer | Blob)[],
-      options?: BlobOptions,
-    );
+    constructor(sources?: Iterable<BlobPart>, options?: BlobOptions);
     /**
      * Read blob contents into a new `ArrayBuffer`.
      *
@@ -1212,6 +1470,41 @@ declare module "node:buffer" {
      * @since 0.0.0-alpha.14
      */
     stream(): import("node:stream/web").ReadableStream<Uint8Array>;
+  }
+
+  /**
+   * File metadata plus read-only byte content, extending `Blob`.
+   *
+   * `node:buffer`'s `File` is the same constructor as the global `File`
+   * (matching Node.js).
+   *
+   * @since Unreleased
+   */
+  export class File extends Blob {
+    /** File name. @since Unreleased */
+    readonly name: string;
+    /** Milliseconds since the Unix epoch of last modification. @since Unreleased */
+    readonly lastModified: number;
+    /**
+     * Create a `File` from `fileBits`.
+     *
+     * @param fileBits Sequence of strings, `ArrayBufferView`s, `ArrayBuffer`s, or `Blob`s.
+     * @param fileName File name.
+     * @param options Optional `type` (MIME), `endings`, and `lastModified` (milliseconds since epoch).
+     * @example
+     * ```ts
+     * import { File } from "node:buffer";
+     *
+     * const file = new File(["hello"], "hello.txt", { type: "text/plain" });
+     * console.log(file.name, file.size); // "hello.txt" 5
+     * ```
+     * @since Unreleased
+     */
+    constructor(
+      fileBits: Iterable<BlobPart>,
+      fileName: string,
+      options?: BlobOptions & { lastModified?: number },
+    );
   }
 
   /**
@@ -1340,6 +1633,81 @@ declare module "node:buffer" {
   export const constants: BufferConstants;
 
   /**
+   * Return `true` if every UTF-16 code unit of `input` is <= `0xFF`
+   * (the string can be represented in Latin-1 without loss).
+   *
+   * @param input String to test.
+   * @returns `true` if `input` is Latin-1 representable.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `input` is not a string.
+   * @example
+   * ```ts
+   * import { isLatin1 } from "node:buffer";
+   *
+   * console.log(isLatin1("café")); // true
+   * console.log(isLatin1("€")); // false
+   * ```
+   * @since Unreleased
+   */
+  export function isLatin1(input: string): boolean;
+
+  /**
+   * Convert `source` bytes from `fromEnc` to `toEnc` through a string
+   * intermediate. Supported encodings are `"utf8"`/`"utf-8"`,
+   * `"utf16le"`/`"utf-16le"`/`"ucs2"`/`"ucs-2"`, `"latin1"`/`"binary"`,
+   * and `"ascii"`. Omitted encodings default to `"utf8"`. Identical
+   * encodings still reconvert/normalize rather than returning a raw
+   * copy. Malformed-source handling is per-encoding, not uniform
+   * replacement: invalid UTF-8 sequences and invalid ASCII source
+   * bytes above `0x7F` become U+FFFD, while malformed UTF-16LE source
+   * preserves lone surrogates as raw code units — transcoding
+   * `"utf16le"` to `"utf16le"` reconverts them unchanged (an odd
+   * trailing byte is dropped rather than replaced), transcoding to
+   * `"utf8"` turns each lone surrogate into U+FFFD, and transcoding
+   * to a single-byte target turns each lone surrogate into `?`,
+   * counted per code point like an astral pair. Code points above a
+   * single-byte target range likewise become `?` (`0x3F`).
+   *
+   * @param source Buffer or `Uint8Array` to transcode.
+   * @param fromEnc Source encoding.
+   * @param toEnc Destination encoding.
+   * @returns New transcoded `Buffer`.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `source` is not a Buffer/Uint8Array.
+   * @throws {Error} with `code = "U_ILLEGAL_ARGUMENT_ERROR"` for unsupported encoding combinations.
+   * @example
+   * ```ts
+   * import { Buffer, transcode } from "node:buffer";
+   *
+   * console.log(transcode(Buffer.from("hi", "utf16le"), "utf16le", "utf8").toString()); // "hi"
+   * ```
+   * @since Unreleased
+   */
+  export function transcode(source: Uint8Array, fromEnc?: TranscodeEncoding, toEnc?: TranscodeEncoding): Buffer;
+
+  /**
+   * Resolve a `blob:` object URL to its `Blob`, or `undefined` when the URL
+   * is not a registered blob URL (VaelJS installs no `URL.createObjectURL`
+   * registry, matching Node.js behavior for unknown URLs).
+   *
+   * @param url URL to resolve.
+   * @returns The registered `Blob`, or `undefined`.
+   * @example
+   * ```ts
+   * import { resolveObjectURL } from "node:buffer";
+   *
+   * console.log(resolveObjectURL("blob:http://example.com/unknown")); // undefined
+   * ```
+   * @since Unreleased
+   */
+  export function resolveObjectURL(url: string): Blob | undefined;
+
+  /** Alias of `constants.MAX_LENGTH` (`9007199254740991`). @since Unreleased */
+  export const kMaxLength: number;
+  /** Alias of `constants.MAX_STRING_LENGTH` (`536870888`). @since Unreleased */
+  export const kStringMaxLength: number;
+  /** Maximum number of bytes inspected by `util.inspect` for buffers (`50`). @since Unreleased */
+  export const INSPECT_MAX_BYTES: number;
+
+  /**
    * Default export mirroring `node:buffer` named exports.
    *
    * @since 0.0.0-alpha.0
@@ -1351,6 +1719,8 @@ declare module "node:buffer" {
     SlowBuffer: typeof SlowBuffer;
     /** Immutable `Blob` class. @since 0.0.0-alpha.2 */
     Blob: typeof Blob;
+    /** File class (same constructor as global `File`). @since Unreleased */
+    File: typeof File;
     /** Decode a base64-encoded string. @since 0.0.0-alpha.2 */
     atob: typeof atob;
     /** Encode a binary string as base64. @since 0.0.0-alpha.2 */
@@ -1359,8 +1729,20 @@ declare module "node:buffer" {
     isUtf8: typeof isUtf8;
     /** Validate 7-bit ASCII byte sequence. @since 0.0.0-alpha.2 */
     isAscii: typeof isAscii;
+    /** Test Latin-1 representability of a string. @since Unreleased */
+    isLatin1: typeof isLatin1;
     /** Buffer limit constants. @since 0.0.0-alpha.2 */
     readonly constants: BufferConstants;
+    /** Alias of `constants.MAX_LENGTH`. @since Unreleased */
+    readonly kMaxLength: number;
+    /** Alias of `constants.MAX_STRING_LENGTH`. @since Unreleased */
+    readonly kStringMaxLength: number;
+    /** `util.inspect` byte limit (`50`). @since Unreleased */
+    readonly INSPECT_MAX_BYTES: number;
+    /** Transcode a buffer between supported encodings. @since Unreleased */
+    transcode: typeof transcode;
+    /** Resolve a `blob:` URL to its Blob, or `undefined`. @since Unreleased */
+    resolveObjectURL: typeof resolveObjectURL;
   };
   /**
    * Default export object providing `{ Buffer, Blob, atob, btoa, isUtf8, isAscii, constants }`.

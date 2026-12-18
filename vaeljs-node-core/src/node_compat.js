@@ -29,8 +29,12 @@
     const makeSet = Set;
     const numberIsInteger = Number.isInteger;
     const numberIsFinite = Number.isFinite;
+    const numberIsNaN = Number.isNaN;
     const numberCoerce = Number;
     const mathTrunc = Math.trunc;
+    const mathMin = Math.min;
+    const mathMax = Math.max;
+    const mathFloor = Math.floor;
     const dateNow = Date.now;
     const makeError = Error;
     const makeTypeError = TypeError;
@@ -120,8 +124,59 @@
     const taByteLengthOf = fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "byteLength").get);
     const taTagOf = fnCallBind(getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get);
     const typedArraySet = fnCallBind(typedArrayProto.set);
+    // Read-only OOB probe for `isDetachedOrOobView`: calling the
+    // captured `%TypedArray%.prototype.values` performs
+    // `ValidateTypedArray` -> `MakeTypedArrayWithBufferWitnessRecord`
+    // -> `IsTypedArrayOutOfBounds`, so it throws `TypeError` on
+    // detached AND shrunk-resizable out-of-bounds views of every
+    // TypedArray kind (including BigInt kinds), while remaining
+    // 100% read-only — valid views over immutable buffers pass too
+    // (unlike a `.set` probe, which rejects immutable views).
+    const typedArrayValues = fnCallBind(typedArrayProto.values);
     const typedArrayFill = fnCallBind(typedArrayProto.fill);
     const typedArraySubarray = fnCallBind(typedArrayProto.subarray);
+    // Species-free Uint8Array slice: constructs a fresh `%Uint8Array%`
+    // view over the same buffer with TypedArray-subarray index
+    // normalization, performing ZERO `constructor[Symbol.species]`
+    // lookups (which guest code could tamper with). Used throughout the
+    // Buffer/StringDecoder surface instead of `typedArraySubarray`.
+    function uint8ViewSlice(buf, start, end) {
+        // Coerce BOTH indices first: a guest `valueOf` may shrink a
+        // resizable backing ArrayBuffer, so geometry must be validated
+        // AFTER all coercions using live slot getters.
+        let s = start === undefined ? undefined : Number(start);
+        let e = end === undefined ? undefined : Number(end);
+        // Shrunk fixed views over a resizable buffer are rejected
+        // (detached buffers keep the legacy empty-slice degradation).
+        throwIfOutOfBoundsView(buf);
+        const len = taByteLengthOf(buf);
+        const bufOffset = taByteOffsetOf(buf);
+        if (s === undefined || numberIsNaN(s)) s = 0;
+        else {
+            s = mathTrunc(s);
+            if (s < 0) { s += len; if (s < 0) s = 0; }
+            else if (s > len) s = len;
+        }
+        if (s < 0) s = 0;
+        else if (s > len) s = len;
+        if (e === undefined) e = len;
+        else if (numberIsNaN(e)) e = 0;
+        else {
+            e = mathTrunc(e);
+            if (e < 0) { e += len; if (e < 0) e = 0; }
+            else if (e > len) e = len;
+        }
+        if (e < s) e = s;
+        try {
+            return new makeUint8Array(taBufferOf(buf), bufOffset + s, e - s);
+        } catch {
+            // Only reachable for a zero-length slice over a detached
+            // buffer (indices above are clamped to the live length).
+            return new makeUint8Array(0);
+        }
+    }
+    const typedArrayIndexOf = fnCallBind(typedArrayProto.indexOf);
+    const typedArrayLastIndexOf = fnCallBind(typedArrayProto.lastIndexOf);
 
     const dvBufferOf = fnCallBind(getOwnPropertyDescriptor(dataViewProto, "buffer").get);
     const dvByteOffsetOf = fnCallBind(getOwnPropertyDescriptor(dataViewProto, "byteOffset").get);
@@ -145,7 +200,17 @@
     const stringToLowerCase = fnCallBind(String.prototype.toLowerCase);
     const stringReplace = fnCallBind(String.prototype.replace);
     const stringFromCharCode = String.fromCharCode;
+    const stringFromCodePoint = typeof String.fromCodePoint === "function" ? String.fromCodePoint : null;
     const stringCoerce = String;
+    // May be null at boot on V8 (its fallback DOMException is installed
+    // after this factory runs); `bindNodeDomException` (wired through the
+    // web-globals bag in helpers.rs) fills it in when that happens.
+    let resolvedDOMException = typeof DOMException === "function" ? DOMException : null;
+    function bindNodeDomException(ctor) {
+        if (typeof ctor === "function") resolvedDOMException = ctor;
+    }
+    const NativeDataView = DataView;
+    const arrayPushIntrinsic = fnCallBind(arrayPrototype.push);
     function normalizeBlockedBuiltin(specifier) {
         let normalized = "";
         for (let i = 0; i < specifier.length; i++) {
@@ -178,8 +243,6 @@
             });
         }
     }
-    const regExpTest = fnCallBind(RegExp.prototype.test);
-    const BLOB_TYPE_RE = /^[\x20-\x7e]*$/;
     const reflectOwnKeys = Reflect.ownKeys;
     const reflectConstruct = Reflect.construct;
     const bootDecodeURIComponent = decodeURIComponent;
@@ -252,6 +315,10 @@
             arrayJoinIntrinsic: fnCallBind(arrayPrototype.join),
             arraySliceIntrinsic: fnCallBind(arrayPrototype.slice),
             arrayFilterIntrinsic: fnCallBind(arrayPrototype.filter),
+            arrayMapIntrinsic: fnCallBind(arrayPrototype.map),
+            arrayPushIntrinsic: fnCallBind(arrayPrototype.push),
+            stringSplitIntrinsic: fnCallBind(String.prototype.split),
+            stringFromCodePointIntrinsic: typeof String.fromCodePoint === "function" ? String.fromCodePoint : null,
             arrayIndexOfIntrinsic: fnCallBind(arrayPrototype.indexOf),
             arrayShiftIntrinsic: fnCallBind(arrayPrototype.shift),
             arraySpliceIntrinsic: fnCallBind(arrayPrototype.splice),
@@ -452,21 +519,162 @@
         return out;
     }
 
+    function isDetachedBuffer(buf) {
+        try {
+            const getter = bootProtos.abDetachedGet;
+            return getter !== null && getter(buf) === true;
+        } catch {
+            return false;
+        }
+    }
+
+    // Returns a Uint8Array view over `value`'s bytes, or `null` when `value`
+    // is not an ArrayBufferView. Detached views yield an empty view rather
+    // than `null`, matching Node.js (a transferred view reads as length 0).
     function readViewSlice(value) {
         if (value === null || typeof value !== "object") return null;
+        let isView = false;
         try {
-            if (taTagOf(value) !== undefined) {
-                return new makeUint8Array(taBufferOf(value), taByteOffsetOf(value), taByteLengthOf(value));
-            }
+            isView = taTagOf(value) !== undefined;
         } catch {
-            // Fall through to DataView check.
+            isView = false;
+        }
+        if (isView) {
+            // Shrunk-resizable OOB typed arrays are rejected cleanly
+            // (never silently read as empty); detached ones degrade.
+            throwIfOutOfBoundsView(value);
+            try {
+                return new makeUint8Array(taBufferOf(value), taByteOffsetOf(value), taByteLengthOf(value));
+            } catch {
+                try {
+                    if (isDetachedBuffer(taBufferOf(value))) return new makeUint8Array(0);
+                } catch {
+                    // Fall through.
+                }
+                return null;
+            }
         }
         try {
             const buf = dvBufferOf(value);
-            return new makeUint8Array(buf, dvByteOffsetOf(value), dvByteLengthOf(value));
-        } catch {
+            try {
+                return new makeUint8Array(buf, dvByteOffsetOf(value), dvByteLengthOf(value));
+            } catch {
+                if (isDetachedBuffer(buf)) return new makeUint8Array(0);
+                // Genuine DataView whose range is now out of bounds.
+                throw new makeTypeError("Cannot perform get DataView.prototype.byteLength on a detached or out-of-bounds ArrayBuffer");
+            }
+        } catch (e) {
+            // Re-throw our OOB TypeError above; other failures (not a
+            // DataView at all) keep the `null` not-a-view signal.
+            if (e instanceof makeTypeError && isDetachedOrOobView(value)) throw e;
             return null;
         }
+    }
+
+    function isDataView(value) {
+        if (value === null || typeof value !== "object") return false;
+        try {
+            dvBufferOf(value);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    // True when `value` is a genuine TypedArray/DataView (proven via the
+    // captured internal-slot getters, never a forged `length`/`buffer`)
+    // whose backing buffer is detached or whose fixed range is now out of
+    // bounds (e.g. after a resizable ArrayBuffer shrank). This distinguishes
+    // such views from non-views so callers never fall through to treating
+    // them as strings (`String(dv)` === "[object DataView]").
+    function isDetachedOrOobView(value) {
+        if (value === null || typeof value !== "object") return false;
+        let tag;
+        try {
+            tag = taTagOf(value);
+        } catch {
+            tag = undefined;
+        }
+        if (tag !== undefined) {
+            // Geometric check first (some engines report the stored
+            // fixed length for shrunk views): range past the live
+            // backing length is out of bounds.
+            try {
+                const off = taByteOffsetOf(value);
+                const len = taByteLengthOf(value);
+                if (off + len > arrayBufferByteLen(taBufferOf(value))) return true;
+            } catch {
+                return true;
+            }
+            // TypedArray (including Uint8Array and BigInt kinds):
+            // invoke the boot-captured read-only
+            // `%TypedArray%.prototype.values` intrinsic. Creating the
+            // iterator performs MakeTypedArrayWithBufferWitnessRecord +
+            // IsTypedArrayOutOfBounds: it throws TypeError for detached
+            // AND for shrunk-resizable fixed views (which otherwise
+            // report byteOffset/byteLength 0), and succeeds cleanly on
+            // valid views — including valid zero-length views and
+            // immutable-backed views — without mutating anything.
+            try {
+                typedArrayValues(value);
+                return false;
+            } catch {
+                return true;
+            }
+        }
+        try {
+            dvBufferOf(value);
+        } catch {
+            return false;
+        }
+        // DataView: the captured byteLength getter throws on detached
+        // and on out-of-bounds (shrunk resizable) views.
+        try {
+            dvByteLengthOf(value);
+            return false;
+        } catch {
+            return true;
+        }
+    }
+
+    // Throws a clean TypeError for genuine out-of-bounds views whose
+    // buffer is NOT detached (shrunk resizable ArrayBuffers). Detached
+    // views keep their legacy empty degradation at call sites that
+    // historically treat transfer as length 0.
+    function throwIfOutOfBoundsView(value) {
+        if (!isDetachedOrOobView(value)) return;
+        let buf;
+        let tag;
+        try {
+            tag = taTagOf(value);
+        } catch {
+            tag = undefined;
+        }
+        try {
+            buf = tag !== undefined ? taBufferOf(value) : dvBufferOf(value);
+        } catch {
+            return;
+        }
+        if (!isDetachedBuffer(buf)) {
+            throw new makeTypeError("Cannot perform get TypedArray.prototype.byteLength on a detached or out-of-bounds ArrayBuffer");
+        }
+    }
+
+    // Copies `view` when it is SharedArrayBuffer-backed so host ops (which
+    // borrow non-shared memory) can read it. Node.js supports SAB-backed
+    // buffers everywhere; the copy is the uniform cross-engine mechanism.
+    function nonSharedView(view) {
+        try {
+            const buf = taBufferOf(view);
+            if (isSharedArrayBuffer(buf)) {
+                const copy = new makeUint8Array(taByteLengthOf(view));
+                typedArraySet(copy, view);
+                return copy;
+            }
+        } catch {
+            // Not a typed array view: return as-is for the caller to reject.
+        }
+        return view;
     }
 
     function assertString(value, name) {
@@ -483,7 +691,7 @@
         if (typeof enc !== "string") {
             throw new makeTypeError("encoding must be a string");
         }
-        const lower = enc.toLowerCase();
+        const lower = stringToLowerCase(enc);
         switch (lower) {
             case "utf8":
             case "utf-8":
@@ -511,7 +719,7 @@
 
     function isKnownEncoding(enc) {
         if (typeof enc !== "string") return false;
-        switch (enc.toLowerCase()) {
+        switch (stringToLowerCase(enc)) {
             case "utf8":
             case "utf-8":
             case "utf16le":
@@ -531,12 +739,260 @@
     }
 
     const MAX_TO_BYTES = 64 * 1024 * 1024;
+    // Stream-consumer collection bound (node:stream/consumers blob()):
+    // collecting an unbounded stream into memory stays capped at 64 MiB
+    // as a hardening policy, independent of Blob constructor sizes.
     const MAX_BLOB_BYTES = MAX_TO_BYTES;
+    // Blob/File constructor sizes follow Node.js (up to MAX_LENGTH).
+    const MAX_BLOB_LENGTH = 9007199254740991;
+
+    // --- Code-unit-accurate string/byte conversion helpers -----------------
+    // Rust `String` values cannot hold lone UTF-16 surrogates, and the Lite
+    // host conversion rejects them. These helpers keep Node.js semantics at
+    // the JS boundary: UTF-16LE moves raw code units, latin1/ascii writes
+    // truncate per code *unit*, and UTF-8 replaces lone surrogates with
+    // U+FFFD before the owning string crosses into Rust.
+
+    function containsSurrogate(str) {
+        for (let i = 0; i < str.length; i++) {
+            const code = bootStringCharCodeAt(str, i);
+            if (code >= 0xd800 && code <= 0xdfff) return true;
+        }
+        return false;
+    }
+
+    function hasLoneSurrogate(str) {
+        for (let i = 0; i < str.length; i++) {
+            const code = bootStringCharCodeAt(str, i);
+            if (code >= 0xd800 && code <= 0xdbff) {
+                const next = i + 1 < str.length ? bootStringCharCodeAt(str, i + 1) : 0;
+                if (next < 0xdc00 || next > 0xdfff) return true;
+                i++;
+            } else if (code >= 0xdc00 && code <= 0xdfff) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function replaceLoneSurrogates(str) {
+        if (!hasLoneSurrogate(str)) return str;
+        let out = "";
+        let segmentStart = 0;
+        for (let i = 0; i < str.length; i++) {
+            const code = bootStringCharCodeAt(str, i);
+            let lone = false;
+            if (code >= 0xd800 && code <= 0xdbff) {
+                const next = i + 1 < str.length ? bootStringCharCodeAt(str, i + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    i++;
+                    continue;
+                }
+                lone = true;
+            } else if (code >= 0xdc00 && code <= 0xdfff) {
+                lone = true;
+            }
+            if (lone) {
+                out += stringSlice(str, segmentStart, i) + "\ufffd";
+                segmentStart = i + 1;
+            }
+        }
+        out += stringSlice(str, segmentStart);
+        return out;
+    }
+
+    function encodeStringToBytes(str, enc) {
+        if (enc === "utf16le") {
+            const bytes = new makeUint8Array(str.length * 2);
+            for (let i = 0; i < str.length; i++) {
+                const code = bootStringCharCodeAt(str, i);
+                bytes[i * 2] = code & 0xff;
+                bytes[i * 2 + 1] = code >> 8;
+            }
+            return bytes;
+        }
+        if (enc === "latin1" || enc === "ascii") {
+            if (!containsSurrogate(str)) {
+                return host.bufferDecode(str, enc);
+            }
+            const bytes = new makeUint8Array(str.length);
+            for (let i = 0; i < str.length; i++) {
+                bytes[i] = bootStringCharCodeAt(str, i) & 0xff;
+            }
+            return bytes;
+        }
+        if (enc === "utf8" || enc === "base64" || enc === "base64url") {
+            return host.bufferDecode(replaceLoneSurrogates(str), enc);
+        }
+        // hex: host conversion is lossy on both engines; the strict policy
+        // rejects any resulting non-hex input.
+        return host.bufferDecode(str, enc);
+    }
+
+    // Bounds the string slice handed to the encoder so `buf.write(str, off,
+    // len)` never encodes (or copies) more than roughly `maxBytes` of
+    // output, matching Node.js prefix-write semantics.
+    function encodeStringBounded(str, enc, maxBytes) {
+        if (enc === "base64" || enc === "base64url") {
+            // Preferred path: bounded-output native decode streams the
+            // string natively and stops as soon as `maxBytes` decoded
+            // bytes (or the first `=`) are reached — no JS-side scan or
+            // collected-string allocation. When the host lacks the
+            // bounded op, fall back to the JS skip-scan below: bound by
+            // DECODED bytes, not raw input characters, scanning while
+            // skipping ignored/non-alphabet characters and stopping at
+            // the first `=` or once enough valid base64 characters for
+            // `maxBytes` decoded bytes are collected (4 valid chars per
+            // 3 bytes, plus a final partial quantum of 2 chars for 1
+            // leftover byte or 3 for 2). The scan is O(input length)
+            // only over the prefix needed for output — junk after those
+            // symbols is never examined — and never slices the raw input
+            // by character count: leading junk must not starve the write
+            // (e.g. 20 `!`s before "YQ" still writes 0x61).
+            if (typeof host.bufferDecodeBase64Bounded === "function") {
+                return host.bufferDecodeBase64Bounded(str, maxBytes);
+            }
+            const fullQuanta = mathTrunc(maxBytes / 3);
+            const remBytes = maxBytes - fullQuanta * 3;
+            let needed = fullQuanta * 4 + (remBytes === 0 ? 0 : remBytes === 1 ? 2 : 3);
+            if (needed < 0) needed = 0;
+            let collected = "";
+            for (let i = 0; i < str.length && collected.length < needed; i++) {
+                const code = bootStringCharCodeAt(str, i);
+                if (code === 61) break; // '=' padding terminates the quantum stream
+                const valid = (code >= 65 && code <= 90)
+                    || (code >= 97 && code <= 122)
+                    || (code >= 48 && code <= 57)
+                    || code === 43 || code === 47 // + /
+                    || code === 45 || code === 95; // - _
+                if (valid) collected += stringSlice(str, i, i + 1);
+            }
+            return encodeStringToBytes(collected, enc);
+        }
+        let unitLimit;
+        if (enc === "hex") {
+            unitLimit = maxBytes * 2;
+        } else {
+            // utf8/latin1/ascii/utf16le: one code unit produces at most
+            // 4 bytes transiently before the caller's truncation step.
+            unitLimit = maxBytes;
+        }
+        if (unitLimit < 1) unitLimit = 1;
+        const sliced = str.length > unitLimit ? stringSlice(str, 0, unitLimit) : str;
+        return encodeStringToBytes(sliced, enc);
+    }
+
+    function byteLengthOfString(str, enc) {
+        if (enc === "utf16le") return str.length * 2;
+        if (enc === "latin1" || enc === "ascii") return str.length;
+        if (enc === "hex") return mathTrunc(str.length / 2);
+        if (enc === "utf8") {
+            if (!containsSurrogate(str)) return host.bufferByteLength(str, enc);
+            let total = 0;
+            for (let i = 0; i < str.length; i++) {
+                const code = bootStringCharCodeAt(str, i);
+                if (code >= 0xd800 && code <= 0xdbff) {
+                    const next = i + 1 < str.length ? bootStringCharCodeAt(str, i + 1) : 0;
+                    if (next >= 0xdc00 && next <= 0xdfff) {
+                        total += 4;
+                        i++;
+                    } else {
+                        total += 3;
+                    }
+                } else if (code >= 0xdc00 && code <= 0xdfff) {
+                    total += 3;
+                } else if (code < 0x80) {
+                    total += 1;
+                } else if (code < 0x800) {
+                    total += 2;
+                } else {
+                    total += 3;
+                }
+            }
+            return total;
+        }
+        return host.bufferByteLength(replaceLoneSurrogates(str), enc);
+    }
+
+    // Builds a JS string from UTF-16LE bytes preserving lone surrogates.
+    // Uses the native host op when present (bulk conversion); scans first
+    // only on the fallback path.
+    function decodeUtf16LeToString(view) {
+        const bytes = nonSharedView(view);
+        if (typeof host.bufferEncodeUtf16 === "function") {
+            return host.bufferEncodeUtf16(bytes);
+        }
+        let out = "";
+        const evenLen = bytes.length - (bytes.length % 2);
+        for (let i = 0; i < evenLen; i += 2) {
+            out += stringFromCharCode(bytes[i] | (bytes[i + 1] << 8));
+        }
+        return out;
+    }
+
+    function decodeBytesToString(view, enc) {
+        if (enc === "utf16le") {
+            const len = taByteLengthOf(view);
+            return decodeUtf16LeToString(uint8ViewSlice(view, 0, len - (len % 2)));
+        }
+        if (enc === "latin1" || enc === "ascii") {
+            const mask = enc === "ascii" ? 0x7f : 0xff;
+            let out = "";
+            const Uint16Ctor = bootProtos.typedArrayCtors.Uint16Array;
+            const chunk = new Uint16Ctor(8192);
+            // Live slot getter (never the guest-hookable `.length`).
+            const viewLen = taByteLengthOf(view);
+            for (let base = 0; base < viewLen; base += 8192) {
+                const end = base + 8192 < viewLen ? base + 8192 : viewLen;
+                const count = end - base;
+                // Species-free direct-constructor view of the first
+                // `count` elements (never `%TypedArray%.prototype.subarray`).
+                const codes = count === 8192
+                    ? chunk
+                    : new Uint16Ctor(taBufferOf(chunk), taByteOffsetOf(chunk), count);
+                for (let i = 0; i < count; i++) {
+                    codes[i] = view[base + i] & mask;
+                }
+                out += reflectApplyIntrinsic(stringFromCharCode, null, codes);
+            }
+            return out;
+        }
+        return host.bufferEncode(nonSharedView(view), enc);
+    }
+
+    // Source decoding for `transcode()`, deliberately separate from the
+    // display masking in `decodeBytesToString`: bytes above 0x7F are
+    // invalid ASCII source and become U+FFFD (NOT `& 0x7F` masking into
+    // a valid ASCII character), so re-encoding yields `?`/EF BF BD/FD FF
+    // per target. Latin1 source bytes map identity to U+0000..=U+00FF;
+    // UTF-8/UTF-16LE source decoding is the shared lossy path (invalid
+    // sequences and lone surrogates become U+FFFD on re-encode to utf8,
+    // odd trailing UTF-16LE bytes are dropped).
+    function decodeBytesForTranscode(view, enc) {
+        if (enc !== "ascii") return decodeBytesToString(view, enc);
+        let out = "";
+        const Uint16Ctor = bootProtos.typedArrayCtors.Uint16Array;
+        const chunk = new Uint16Ctor(8192);
+        const viewLen = taByteLengthOf(view);
+        for (let base = 0; base < viewLen; base += 8192) {
+            const end = base + 8192 < viewLen ? base + 8192 : viewLen;
+            const count = end - base;
+            const codes = count === 8192
+                ? chunk
+                : new Uint16Ctor(taBufferOf(chunk), taByteOffsetOf(chunk), count);
+            for (let i = 0; i < count; i++) {
+                const b = view[base + i];
+                codes[i] = b <= 0x7f ? b : 0xfffd;
+            }
+            out += reflectApplyIntrinsic(stringFromCharCode, null, codes);
+        }
+        return out;
+    }
 
     function toBytes(input, encoding) {
         let bytes;
         if (typeof input === "string") {
-            bytes = host.bufferDecode(input, normalizeEncoding(encoding, "utf8"));
+            bytes = encodeStringToBytes(input, normalizeEncoding(encoding, "utf8"));
         } else {
             const view = readViewSlice(input);
             if (view !== null) {
@@ -595,42 +1051,138 @@
     // node:buffer
     // -------------------------------------------------------------------------
     const BUFFER_CONSTANTS = Object.freeze({
-        MAX_LENGTH: 4294967296,
+        MAX_LENGTH: 9007199254740991,
         MAX_STRING_LENGTH: 536870888,
     });
 
+    // Practical allocation ceiling kept separate from the reported
+    // MAX_LENGTH (Node.js parity): sizes above the engine TypedArray limit
+    // surface the engine's own RangeError.
     function bufferSizeOutOfRange(size) {
         return makeNodeError(
             makeRangeError,
             "ERR_OUT_OF_RANGE",
-            `The value of "size" is out of range. It must be >= 0 and <= ${BUFFER_CONSTANTS.MAX_LENGTH}. Received ${size}`,
+            `The value of "size" is out of range. It must be >= 0 && <= ${BUFFER_CONSTANTS.MAX_LENGTH}. Received ${size}`,
         );
     }
 
-    function checkBufferOffset(buf, offset, byteLen) {
-        if (typeof offset !== "number" || !numberIsInteger(offset)) {
-            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"offset\" argument must be of type number");
-        }
-        if (offset < 0 || offset + byteLen > buf.length) {
+    // Node.js `Buffer.alloc(size)` validation: non-number is a TypeError,
+    // fractional sizes truncate toward zero, NaN/negative/overflow are
+    // ERR_OUT_OF_RANGE.
+    function validateBufferSize(size) {
+        if (typeof size !== "number") {
             throw makeNodeError(
-                makeRangeError,
-                "ERR_OUT_OF_RANGE",
-                `The value of "offset" is out of range. It must be >= 0 and <= ${buf.length - byteLen}. Received ${offset}`,
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "size" argument must be of type number.${formatArgTypeReceived(size)}`,
+            );
+        }
+        if (numberIsNaN(size) || size < 0 || size > BUFFER_CONSTANTS.MAX_LENGTH) {
+            throw bufferSizeOutOfRange(size);
+        }
+        return mathTrunc(size);
+    }
+
+    // Receiver brand check for read*/write* methods: derives the length from
+    // the TypedArray internal slot once, so a forged receiver with shadowed
+    // `length`/`buffer` properties cannot redirect the access (Node.js
+    // throws ERR_INVALID_ARG_TYPE for non-Buffer receivers).
+    function receiverByteLength(buf) {
+        let tag;
+        try {
+            tag = taTagOf(buf);
+        } catch {
+            tag = undefined;
+        }
+        // Strict genuine-Uint8Array brand via the captured
+        // `%TypedArray%.prototype[Symbol.toStringTag]` internal-slot
+        // getter: Int32Array/Uint16Array/etc. receivers are rejected even
+        // though they are TypedArrays, because byte indexing them would
+        // read/write elements, not bytes.
+        if (tag !== "Uint8Array") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "buf" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(buf)}`,
+            );
+        }
+        try {
+            return taByteLengthOf(buf);
+        } catch {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                "The \"buf\" argument must be an instance of Buffer or Uint8Array",
             );
         }
     }
 
-    function checkIntRange(value, min, max) {
-        if (typeof value !== "number" || !numberIsInteger(value)) {
-            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"value\" argument must be of type number");
+    function checkBufferOffset(buf, offset, byteLen) {
+        const len = receiverByteLength(buf);
+        if (typeof offset !== "number") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "offset" argument must be of type number.${formatArgTypeReceived(offset)}`,
+            );
+        }
+        if (!numberIsInteger(offset)) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                `The value of "offset" is out of range. It must be an integer. Received ${offset}`,
+            );
+        }
+        if (offset < 0 || offset + byteLen > len) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                `The value of "offset" is out of range. It must be >= 0 and <= ${len - byteLen}. Received ${offset}`,
+            );
+        }
+        return offset;
+    }
+
+    // Node.js integer validator used by copy/fill/compare/copyBytesFrom:
+    // non-number -> ERR_INVALID_ARG_TYPE, non-integer or out of [min,max]
+    // -> ERR_OUT_OF_RANGE.
+    function validateIntegerInRange(value, name, min, max) {
+        if (typeof value !== "number") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "${name}" argument must be of type number.${formatArgTypeReceived(value)}`,
+            );
+        }
+        if (!numberIsInteger(value)) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                `The value of "${name}" is out of range. It must be an integer. Received ${value}`,
+            );
         }
         if (value < min || value > max) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                `The value of "${name}" is out of range. It must be >= ${min} && <= ${max}. Received ${value}`,
+            );
+        }
+        return value;
+    }
+
+    // Node.js `checkInt`: coerces with Number(), only range-checks
+    // (fractional values truncate on store, NaN stores as 0).
+    function checkIntRange(value, min, max) {
+        const coerced = numberCoerce(value);
+        if (coerced < min || coerced > max) {
             throw makeNodeError(
                 makeRangeError,
                 "ERR_OUT_OF_RANGE",
                 `The value of "value" is out of range. It must be >= ${min} and <= ${max}. Received ${value}`,
             );
         }
+        return coerced;
     }
 
     function checkBigIntRange(value, min, max) {
@@ -644,12 +1196,13 @@
                 `The value of "value" is out of range. It must be >= ${min} and <= ${max}. Received ${value}`,
             );
         }
+        return value;
     }
 
     function bufferSliceIndex(idx, len, defaultVal) {
         if (idx === undefined) return defaultVal;
         let n = Number(idx);
-        if (Number.isNaN(n)) return 0;
+        if (numberIsNaN(n)) return 0;
         n = mathTrunc(n);
         if (n < 0) n += len;
         if (n < 0) return 0;
@@ -660,6 +1213,11 @@
     function compareByteSlices(a, aStart, aEnd, b, bStart, bEnd) {
         const aLen = aEnd - aStart;
         const bLen = bEnd - bStart;
+        if (typeof host.bufferCompare === "function") {
+            const aView = nonSharedView(uint8ViewSlice(a, aStart, aEnd));
+            const bView = nonSharedView(uint8ViewSlice(b, bStart, bEnd));
+            return host.bufferCompare(aView, bView);
+        }
         const minLen = aLen < bLen ? aLen : bLen;
         for (let i = 0; i < minLen; i++) {
             const av = a[aStart + i];
@@ -672,81 +1230,229 @@
         return 0;
     }
 
+    function isUint8View(value) {
+        try {
+            return taTagOf(value) === "Uint8Array";
+        } catch {
+            return false;
+        }
+    }
+
+    function isDetachedReceiver(value) {
+        try {
+            if (taTagOf(value) !== undefined) return isDetachedBuffer(taBufferOf(value));
+        } catch {
+            return false;
+        }
+        try {
+            return isDetachedBuffer(dvBufferOf(value));
+        } catch {
+            return false;
+        }
+    }
+
+    function typedArrayBytesPerElement(tag) {
+        switch (tag) {
+            case "Int8Array":
+            case "Uint8Array":
+            case "Uint8ClampedArray":
+                return 1;
+            case "Int16Array":
+            case "Uint16Array":
+            case "Float16Array":
+                return 2;
+            case "Int32Array":
+            case "Uint32Array":
+            case "Float32Array":
+                return 4;
+            case "Float64Array":
+            case "BigInt64Array":
+            case "BigUint64Array":
+                return 8;
+            default:
+                return 1;
+        }
+    }
+
+    // KMP prefix function for `needle`. The table lives in a pristine
+    // `%Uint32Array%` (immune to `Array.prototype` index getters/setters
+    // and faster than a plain JS array).
+    function buildNeedlePrefix(needle) {
+        const nLen = taByteLengthOf(needle);
+        const Uint32Ctor = bootProtos.typedArrayCtors.Uint32Array;
+        const pi = new Uint32Ctor(nLen);
+        let len = 0;
+        for (let i = 1; i < nLen; i++) {
+            while (len > 0 && needle[i] !== needle[len]) len = pi[len - 1];
+            if (needle[i] === needle[len]) len++;
+            pi[i] = len;
+        }
+        return pi;
+    }
+
+    // Linear-time (O(n + m)) KMP scan. With `limitStart === Infinity`
+    // returns the first match starting at or after `fromByte`; otherwise
+    // returns the last match starting at or before `limitStart` (scanning
+    // forward, so `lastIndexOf` is linear too — never quadratic on
+    // repeated prefixes). Matches are byte-aligned unless `step` is 2
+    // (utf16le/ucs2), where only even start positions count.
+    function kmpSearchBytes(haystack, needle, pi, fromByte, step, limitStart) {
+        const hLen = taByteLengthOf(haystack);
+        const nLen = taByteLengthOf(needle);
+        let matched = 0;
+        let last = -1;
+        for (let i = fromByte; i < hLen; i++) {
+            while (matched > 0 && haystack[i] !== needle[matched]) matched = pi[matched - 1];
+            if (haystack[i] === needle[matched]) matched++;
+            if (matched === nLen) {
+                const matchStart = i - nLen + 1;
+                if (matchStart > limitStart) return last;
+                if (step === 1 || (matchStart % step) === 0) {
+                    if (limitStart === Infinity) return matchStart;
+                    last = matchStart;
+                }
+                matched = pi[matched - 1];
+            }
+        }
+        return last;
+    }
+
     function searchBufferBytes(haystack, needle, byteOffset, dir, isUcs2) {
-        const hLen = haystack.length;
-        const nLen = needle.length;
+        // Coerce `byteOffset` FIRST (a guest `valueOf` may shrink a
+        // resizable haystack), then read LIVE lengths via captured slot
+        // getters for both haystack and needle.
+        const coercedOffset = byteOffset === undefined ? undefined : Number(byteOffset);
+        const hLen = taByteLengthOf(haystack);
+        const nLen = taByteLengthOf(needle);
         if (nLen === 0) {
-            if (byteOffset === undefined) return dir > 0 ? 0 : hLen;
-            let pos = mathTrunc(Number(byteOffset));
-            if (Number.isNaN(pos)) pos = 0;
+            // Omitted and NaN offsets take the EXACT same path
+            // (Node.js parity, aligned with the non-empty arms):
+            // 0 forward, hLen back — including the isUcs2
+            // even-boundary rounding below, so an omitted backward
+            // search on an odd-length buffer rounds down just like
+            // an explicit NaN offset does.
+            let pos = coercedOffset === undefined
+                ? (dir > 0 ? 0 : hLen)
+                : mathTrunc(coercedOffset);
+            if (numberIsNaN(pos)) pos = dir > 0 ? 0 : hLen;
             if (pos < 0) pos = hLen + pos;
             if (pos < 0) return 0;
-            if (pos > hLen) return hLen;
+            if (pos > hLen) pos = hLen;
             return isUcs2 ? pos - (pos % 2) : pos;
         }
         if (nLen > hLen) return -1;
         const step = isUcs2 ? 2 : 1;
         if (dir > 0) {
-            let start = byteOffset === undefined ? 0 : mathTrunc(Number(byteOffset));
-            if (Number.isNaN(start)) start = 0;
+            let start = coercedOffset === undefined ? 0 : mathTrunc(coercedOffset);
+            if (numberIsNaN(start)) start = 0;
             if (start < 0) start = hLen + start;
             if (start < 0) start = 0;
             if (isUcs2 && (start % 2) !== 0) start += 1;
             const limit = hLen - nLen;
-            for (let i = start; i <= limit; i += step) {
-                let matched = true;
-                for (let j = 0; j < nLen; j++) {
-                    if (haystack[i + j] !== needle[j]) {
-                        matched = false;
-                        break;
-                    }
-                }
-                if (matched) return i;
+            if (!isUcs2 && nLen === 1) {
+                return start > limit ? -1 : typedArrayIndexOf(haystack, needle[0], start);
             }
-            return -1;
+            return kmpSearchBytes(haystack, needle, buildNeedlePrefix(needle), start, step, Infinity);
         }
-        let start = byteOffset === undefined ? hLen - nLen : mathTrunc(Number(byteOffset));
-        if (Number.isNaN(start)) start = hLen - nLen;
+        let start = coercedOffset === undefined ? hLen - nLen : mathTrunc(coercedOffset);
+        if (numberIsNaN(start)) start = hLen - nLen;
         if (start < 0) start = hLen + start;
         if (start > hLen - nLen) start = hLen - nLen;
         if (isUcs2 && (start % 2) !== 0) start -= 1;
         if (start < 0) return -1;
-        for (let i = start; i >= 0; i -= step) {
-            let matched = true;
-            for (let j = 0; j < nLen; j++) {
-                if (haystack[i + j] !== needle[j]) {
-                    matched = false;
-                    break;
-                }
-            }
-            if (matched) return i;
+        if (!isUcs2 && nLen === 1) {
+            return typedArrayLastIndexOf(haystack, needle[0], start);
         }
-        return -1;
+        return kmpSearchBytes(haystack, needle, buildNeedlePrefix(needle), 0, step, start);
     }
 
-    function bufferDataView(buf) {
-        return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    }
+    // Shared scratch for Float access: one module-private DataView reused
+    // for every conversion instead of allocating a DataView per access.
+    // All 16/32-bit integer access below uses direct byte arithmetic.
+    const floatScratchBytes = new makeUint8Array(8);
+    const floatScratchView = new NativeDataView(floatScratchBytes.buffer);
+    const dvGetFloat32 = fnCallBind(NativeDataView.prototype.getFloat32);
+    const dvGetFloat64 = fnCallBind(NativeDataView.prototype.getFloat64);
+    const dvSetFloat32 = fnCallBind(NativeDataView.prototype.setFloat32);
+    const dvSetFloat64 = fnCallBind(NativeDataView.prototype.setFloat64);
 
     function allocCheckedBuffer(size) {
-        if (!numberIsInteger(size) || size < 0) {
-            throw new makeRangeError("Buffer size must be a non-negative integer");
+        return new BufferImpl(validateBufferSize(size));
+    }
+
+    // Slab allocator for `allocUnsafe` ONLY (the standard Node.js
+    // `Buffer.allocUnsafe` pooling contract: `poolSize` default 65536,
+    // slab reservations of `poolSize + 64` bytes, 8-byte alignment,
+    // sizes >= poolSize/2 unpooled). Safe public allocation paths
+    // (`Buffer.from`, `Buffer.concat`, `Buffer.alloc`,
+    // `Buffer.copyBytesFrom`) never use the slab — they get independent
+    // exact-sized ArrayBuffers, so `.buffer` never exposes neighboring
+    // allocations. Each newly reserved slab region is explicitly
+    // zero-filled before it is returned (the documented safety
+    // deviation from Node.js): a previously returned pooled Buffer
+    // exposes the slab via `.buffer`, so guest writes through that
+    // ArrayBuffer must never leak into a later allocation.
+    let bufferPoolState = null;
+    function pooledBuffer(size) {
+        let poolSize = 65536;
+        try {
+            const candidate = Buffer.poolSize;
+            if (typeof candidate === "number" && numberIsInteger(candidate) && candidate > 0 && candidate <= 16777216) {
+                poolSize = candidate;
+            }
+        } catch {
+            // Keep the default.
         }
-        if (size > BUFFER_CONSTANTS.MAX_LENGTH) {
-            throw bufferSizeOutOfRange(size);
+        if (size === 0 || size * 2 >= poolSize) return null;
+        const aligned = (size + 7) & ~7;
+        if (
+            bufferPoolState === null
+            || bufferPoolState.poolSize !== poolSize
+            || bufferPoolState.offset + aligned > arrayBufferByteLen(bufferPoolState.buffer)
+        ) {
+            bufferPoolState = {
+                buffer: new makeArrayBuffer(poolSize + 64),
+                offset: 0,
+                poolSize,
+            };
         }
-        return new BufferImpl(size);
+        const offset = bufferPoolState.offset;
+        bufferPoolState.offset += aligned;
+        const view = new Buffer(bufferPoolState.buffer, offset, size);
+        typedArrayFill(view, 0);
+        return view;
+    }
+
+    // Exact-sized independent copy for safe public constructors:
+    // `.buffer.byteLength === .byteLength` and `byteOffset === 0`, so no
+    // pool slab (or source view's neighboring bytes) is ever exposed.
+    function exactCopyOf(bytes) {
+        const len = taByteLengthOf(bytes);
+        const copy = new makeUint8Array(len);
+        typedArraySet(copy, bytes);
+        return new Buffer(taBufferOf(copy), 0, len);
     }
 
     class BufferImpl extends Uint8Array {
         constructor(arg, encodingOrOffset, length) {
+            // Reject shrunk-resizable OOB views up front (detached
+            // views keep the legacy empty degradation below).
+            throwIfOutOfBoundsView(arg);
             if (typeof arg === "number") {
-                super(arg);
+                // Deprecated `new Buffer(size)` truncates fractional sizes
+                // like the Uint8Array constructor; validate range first so
+                // failures carry Node.js error shapes.
+                if (!numberIsNaN(arg) && arg >= 0 && arg <= BUFFER_CONSTANTS.MAX_LENGTH) {
+                    super(mathTrunc(arg));
+                } else {
+                    super(validateBufferSize(arg));
+                }
                 return;
             }
             if (typeof arg === "string") {
                 const enc = normalizeEncoding(encodingOrOffset === undefined ? "utf8" : encodingOrOffset, "utf8");
-                const bytes = host.bufferDecode(arg, enc);
+                // Fresh encoded bytes already own an exact-sized buffer.
+                const bytes = encodeStringToBytes(arg, enc);
                 super(taBufferOf(bytes), taByteOffsetOf(bytes), taByteLengthOf(bytes));
                 return;
             }
@@ -757,6 +1463,11 @@
                 } else {
                     super(arg, encodingOrOffset, length);
                 }
+                return;
+            }
+            if (isDataView(arg)) {
+                // Node.js treats a DataView as an empty array-like here.
+                super(new makeArrayBuffer(0));
                 return;
             }
             const view = readViewSlice(arg);
@@ -777,22 +1488,23 @@
                 super(taBufferOf(bytes));
                 return;
             }
-            if (arg !== null && typeof arg === "object" && typeof arg[Symbol.iterator] === "function") {
+            if (arg !== null && typeof arg === "object" && typeof arg[symbolIterator] === "function") {
                 const arr = makeUint8Array.from(arg);
                 super(taBufferOf(arr));
                 return;
             }
-            if (arg === undefined) {
-                throw new makeTypeError("The first argument must be of type number or string or an instance of Buffer or ArrayBuffer");
-            }
-            throw new makeTypeError("The first argument must be of type string, Buffer, ArrayBuffer, Array, or Array-like Object");
+            throw new makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object.${formatArgTypeReceived(arg)}`,
+            );
         }
 
         static from(value, encodingOrOffset, length) {
+            throwIfOutOfBoundsView(value);
             if (typeof value === "string") {
                 const enc = normalizeEncoding(encodingOrOffset, "utf8");
-                const bytes = host.bufferDecode(value, enc);
-                return new Buffer(taBufferOf(bytes), taByteOffsetOf(bytes), taByteLengthOf(bytes));
+                return exactCopyOf(encodeStringToBytes(value, enc));
             }
             if (isRealArrayBuffer(value)) {
                 const offset = encodingOrOffset ?? 0;
@@ -801,32 +1513,46 @@
                 }
                 return new Buffer(value, offset, length);
             }
+            if (isDataView(value)) {
+                // Node.js: Buffer.from(DataView) is an empty buffer.
+                return new Buffer(0);
+            }
             const view = readViewSlice(value);
             if (view !== null) {
-                const viewLen = taByteLengthOf(view);
-                const copy = new makeUint8Array(viewLen);
-                typedArraySet(copy, view);
-                return new Buffer(taBufferOf(copy));
+                return exactCopyOf(view);
             }
-            if (arrayIsArray(value) || (value !== null && typeof value === "object" && typeof value[Symbol.iterator] === "function")) {
+            if (arrayIsArray(value) || (value !== null && typeof value === "object" && typeof value[symbolIterator] === "function")) {
                 const arr = makeUint8Array.from(value);
-                return new Buffer(taBufferOf(arr));
+                return exactCopyOf(arr);
             }
-            throw new makeTypeError("The first argument must be of type string, Buffer, ArrayBuffer, Array, or Array-like Object");
+            const indexedLen = indexedByteLength(value);
+            if (indexedLen >= 0) {
+                return exactCopyOf(copyIndexedBytes(value, indexedLen));
+            }
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object.${formatArgTypeReceived(value)}`,
+            );
         }
 
         static alloc(size, fill, encoding) {
             // Throw before construction: `allocCheckedBuffer` is the allocator.
-            const buf = allocCheckedBuffer(size);
-            if (fill !== undefined && size > 0) {
-                buf.fill(fill, 0, size, encoding);
+            const validated = validateBufferSize(size);
+            const buf = allocCheckedBuffer(validated);
+            if (fill !== undefined && validated > 0) {
+                buf.fill(fill, 0, validated, encoding);
             }
             return buf;
         }
 
         static allocUnsafe(size) {
-            // Throw before construction: `allocCheckedBuffer` is the allocator.
-            return allocCheckedBuffer(size);
+            const validated = validateBufferSize(size);
+            const pooled = pooledBuffer(validated);
+            // Pooled segments come from fresh zero-filled slabs and are
+            // never recycled, preserving the documented zero-fill safety
+            // deviation from Node.js.
+            return pooled !== null ? pooled : allocCheckedBuffer(validated);
         }
 
         static allocUnsafeSlow(size) {
@@ -860,14 +1586,12 @@
                 total += taByteLengthOf(item);
             }
             if (totalLength !== undefined) {
-                if (!numberIsInteger(totalLength) || totalLength < 0) {
-                    throw new makeRangeError("totalLength must be a non-negative integer");
-                }
-                total = totalLength;
+                total = validateIntegerInRange(totalLength, "length", 0, BUFFER_CONSTANTS.MAX_LENGTH);
             }
             if (list.length === 0) {
                 return new Buffer(0);
             }
+            // Independent exact-sized backing store (never the pool slab).
             const out = new Buffer(total);
             let offset = 0;
             for (let i = 0; i < list.length && offset < total; i++) {
@@ -878,10 +1602,13 @@
                     typedArraySet(out, item, offset);
                     offset += itemLen;
                 } else {
-                    typedArraySet(out, typedArraySubarray(item, 0, remaining), offset);
+                    typedArraySet(out, uint8ViewSlice(item, 0, remaining), offset);
                     offset = total;
                 }
             }
+            // Explicitly zero-fill any trailing padding (when the
+            // caller-requested total exceeds the summed item lengths).
+            if (offset < total) typedArrayFill(out, 0, offset, total);
             return out;
         }
 
@@ -894,62 +1621,97 @@
         }
 
         static byteLength(input, encoding) {
+            throwIfOutOfBoundsView(input);
             if (typeof input === "string") {
-                return host.bufferByteLength(input, normalizeEncoding(encoding, "utf8"));
+                return byteLengthOfString(input, normalizeEncoding(encoding, "utf8"));
             }
-            if (ArrayBuffer.isView(input) || isRealArrayBuffer(input)) {
-                return input.byteLength;
+            try {
+                if (taTagOf(input) !== undefined) return taByteLengthOf(input);
+            } catch {
+                if (isDetachedReceiver(input)) return 0;
             }
-            throw new makeTypeError("The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer");
+            try {
+                return dvByteLengthOf(input);
+            } catch {
+                if (isDetachedReceiver(input)) return 0;
+            }
+            if (isRealArrayBuffer(input)) {
+                return arrayBufferByteLen(input);
+            }
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "string" argument must be of type string or an instance of Buffer or ArrayBuffer.${formatArgTypeReceived(input)}`,
+            );
         }
 
         static compare(buf1, buf2) {
-            const v1 = readViewSlice(buf1);
-            if (v1 === null || !(buf1 instanceof makeUint8Array)) {
+            if (!isUint8View(buf1)) {
                 throw makeNodeError(
                     makeTypeError,
                     "ERR_INVALID_ARG_TYPE",
                     `The "buf1" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(buf1)}`,
                 );
             }
-            const v2 = readViewSlice(buf2);
-            if (v2 === null || !(buf2 instanceof makeUint8Array)) {
+            if (!isUint8View(buf2)) {
                 throw makeNodeError(
                     makeTypeError,
                     "ERR_INVALID_ARG_TYPE",
                     `The "buf2" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(buf2)}`,
                 );
             }
-            return compareByteSlices(v1, 0, v1.length, v2, 0, v2.length);
+            return compareByteSlices(buf1, 0, taByteLengthOf(buf1), buf2, 0, taByteLengthOf(buf2));
         }
 
         static copyBytesFrom(view, offset = 0, length) {
-            if (!ArrayBuffer.isView(view)) {
-                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"view\" argument must be an instance of ArrayBufferView");
+            let tag;
+            try {
+                tag = taTagOf(view);
+            } catch {
+                tag = undefined;
             }
-            const bpe = view.BYTES_PER_ELEMENT || 1;
-            const totalUnits = Math.floor(view.byteLength / bpe);
-            let startUnit = mathTrunc(Number(offset));
-            if (Number.isNaN(startUnit) || startUnit < 0) startUnit = 0;
-            if (startUnit > totalUnits) startUnit = totalUnits;
-            let countUnits = length === undefined ? totalUnits - startUnit : mathTrunc(Number(length));
-            if (Number.isNaN(countUnits) || countUnits < 0) countUnits = 0;
-            if (startUnit + countUnits > totalUnits) countUnits = totalUnits - startUnit;
-            const byteStart = view.byteOffset + startUnit * bpe;
+            if (tag === undefined) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "view" argument must be an instance of TypedArray.${formatArgTypeReceived(view)}`,
+                );
+            }
+            // Fail closed BEFORE any geometry reads: a detached or
+            // shrunk-resizable out-of-bounds view is rejected even
+            // when it would report a zero length.
+            if (isDetachedOrOobView(view)) {
+                throw new makeTypeError("Cannot perform get TypedArray.prototype.byteLength on a detached or out-of-bounds ArrayBuffer");
+            }
+            const bpe = typedArrayBytesPerElement(tag);
+            const byteLength = taByteLengthOf(view);
+            const totalUnits = mathTrunc(byteLength / bpe);
+            const startUnit = validateIntegerInRange(offset, "offset", 0, BUFFER_CONSTANTS.MAX_LENGTH);
+            let countUnits;
+            if (length === undefined) {
+                countUnits = totalUnits - (startUnit < totalUnits ? startUnit : totalUnits);
+            } else {
+                countUnits = validateIntegerInRange(length, "length", 0, BUFFER_CONSTANTS.MAX_LENGTH);
+                const available = startUnit < totalUnits ? totalUnits - startUnit : 0;
+                if (countUnits > available) countUnits = available;
+            }
+            const byteStart = taByteOffsetOf(view) + startUnit * bpe;
             const byteLen = countUnits * bpe;
-            const copy = new makeUint8Array(view.buffer, byteStart, byteLen);
+            if (byteLen === 0) return new Buffer(0);
+            const copy = new makeUint8Array(taBufferOf(view), byteStart, byteLen);
             const out = new Buffer(byteLen);
-            out.set(copy);
+            typedArraySet(out, copy);
             return out;
         }
 
-        toString(encoding = "utf8", start = 0, end = this.length) {
-            const len = this.length;
+        toString(encoding = "utf8", start = 0, end = undefined) {
+            const len = receiverByteLength(this);
             const s = bufferSliceIndex(start, len, 0);
             const e = bufferSliceIndex(end, len, len);
             const enc = normalizeEncoding(encoding, "utf8");
             if (s >= e) return "";
-            return host.bufferEncode(this.subarray(s, e), enc);
+            const view = s === 0 && e === len ? this : uint8ViewSlice(this, s, e);
+            return decodeBytesToString(view, enc);
         }
 
         toJSON() {
@@ -957,15 +1719,21 @@
         }
 
         equals(other) {
-            if (!(other instanceof makeUint8Array)) {
+            if (!isUint8View(other)) {
                 throw makeNodeError(
                     makeTypeError,
                     "ERR_INVALID_ARG_TYPE",
                     `The "otherBuffer" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(other)}`,
                 );
             }
-            if (this.length !== other.length) return false;
-            for (let i = 0; i < this.length; i++) {
+            const len = receiverByteLength(this);
+            throwIfOutOfBoundsView(this);
+            throwIfOutOfBoundsView(other);
+            if (len !== taByteLengthOf(other)) return false;
+            if (typeof host.bufferCompare === "function") {
+                return host.bufferCompare(nonSharedView(this), nonSharedView(other)) === 0;
+            }
+            for (let i = 0; i < len; i++) {
                 if (this[i] !== other[i]) return false;
             }
             return true;
@@ -994,20 +1762,22 @@
                 length = mathTrunc(Number(lengthOrEnc));
                 if (encoding !== undefined) enc = encoding;
             }
-            if (!numberIsInteger(offset) || offset < 0 || offset > this.length) {
+            const selfLen = receiverByteLength(this);
+            if (!numberIsInteger(offset) || offset < 0 || offset > selfLen) {
                 throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "offset" is out of range`);
             }
             if (!numberIsInteger(length) || length < 0) {
                 throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "length" is out of range`);
             }
             const normalizedEnc = normalizeEncoding(enc, "utf8");
-            const remaining = this.length - offset;
+            const remaining = selfLen - offset;
             const maxBytes = length < remaining ? length : remaining;
             if (maxBytes <= 0 || str.length === 0) return 0;
-            const encoded = host.bufferDecode(str, normalizedEnc);
-            if (encoded.length <= maxBytes) {
-                this.set(encoded, offset);
-                return encoded.length;
+            const encoded = encodeStringBounded(str, normalizedEnc, maxBytes);
+            const encodedLen = taByteLengthOf(encoded);
+            if (encodedLen <= maxBytes) {
+                typedArraySet(this, encoded, offset);
+                return encodedLen;
             }
             let writeLen = maxBytes;
             if (normalizedEnc === "utf8") {
@@ -1018,44 +1788,78 @@
                 writeLen -= writeLen % 2;
             }
             if (writeLen <= 0) return 0;
-            this.set(encoded.subarray(0, writeLen), offset);
+            typedArraySet(this, uint8ViewSlice(encoded, 0, writeLen), offset);
             return writeLen;
         }
 
-        copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.length) {
-            if (!(target instanceof makeUint8Array)) {
+        copy(target, targetStart = 0, sourceStart = 0, sourceEnd = undefined) {
+            if (!isUint8View(target)) {
                 throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"target\" argument must be an instance of Buffer or Uint8Array");
             }
-            let tStart = targetStart === undefined ? 0 : mathTrunc(Number(targetStart));
-            let sStart = sourceStart === undefined ? 0 : mathTrunc(Number(sourceStart));
-            let sEnd = sourceEnd === undefined ? this.length : mathTrunc(Number(sourceEnd));
-            if (Number.isNaN(tStart) || tStart < 0) tStart = 0;
-            if (Number.isNaN(sStart) || sStart < 0) sStart = 0;
-            if (Number.isNaN(sEnd) || sEnd > this.length) sEnd = this.length;
-            if (tStart >= target.length || sStart >= sEnd || sStart >= this.length) return 0;
-            const count = Math.min(sEnd - sStart, target.length - tStart);
-            target.set(this.subarray(sStart, sStart + count), tStart);
+            const selfLen = receiverByteLength(this);
+            const targetLen = taByteLengthOf(target);
+            const copyOffset = (value, name) => {
+                const coerced = numberCoerce(value);
+                let v = numberIsNaN(coerced) ? 0 : mathTrunc(coerced);
+                if (v === 0 && coerced < 0) v = -1;
+                if (v < 0) {
+                    throw makeNodeError(
+                        makeRangeError,
+                        "ERR_OUT_OF_RANGE",
+                        `The value of "${name}" is out of range. It must be >= 0. Received ${v}`,
+                    );
+                }
+                return v;
+            };
+            const tStart = targetStart === undefined ? 0 : copyOffset(targetStart, "targetStart");
+            const sStart = sourceStart === undefined ? 0 : copyOffset(sourceStart, "sourceStart");
+            // An omitted `sourceEnd` resolves from the LIVE
+            // post-coercion length (a `valueOf` above may have grown
+            // a resizable backing store), never the pre-coercion one.
+            let sEnd = sourceEnd === undefined ? receiverByteLength(this) : copyOffset(sourceEnd, "sourceEnd");
+            // Re-check LIVE byte lengths after the argument coercions
+            // above: a `valueOf` on any offset argument runs guest code
+            // that may have shrunk a resizable backing store (source or
+            // target), making the pre-coercion lengths stale.
+            const liveSelfLen = receiverByteLength(this);
+            const liveTargetLen = taByteLengthOf(target);
+            if (sStart > liveSelfLen) {
+                throw makeNodeError(
+                    makeRangeError,
+                    "ERR_OUT_OF_RANGE",
+                    `The value of "sourceStart" is out of range. It must be >= 0 && <= ${liveSelfLen}. Received ${sStart}`,
+                );
+            }
+            if (sEnd > liveSelfLen) sEnd = liveSelfLen;
+            if (tStart >= liveTargetLen || sStart >= sEnd) return 0;
+            const count = mathMin(sEnd - sStart, liveTargetLen - tStart);
+            typedArraySet(target, uint8ViewSlice(this, sStart, sStart + count), tStart);
             return count;
         }
 
         compare(target, targetStart = 0, targetEnd, sourceStart = 0, sourceEnd) {
-            if (!(target instanceof makeUint8Array)) {
+            if (!isUint8View(target)) {
                 throw makeNodeError(
                     makeTypeError,
                     "ERR_INVALID_ARG_TYPE",
                     `The "target" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(target)}`,
                 );
             }
-            const tLen = target.length;
-            const sLen = this.length;
-            const tStart = targetStart === undefined ? 0 : mathTrunc(Number(targetStart));
-            const tEnd = targetEnd === undefined ? tLen : mathTrunc(Number(targetEnd));
-            const sStart = sourceStart === undefined ? 0 : mathTrunc(Number(sourceStart));
-            const sEnd = sourceEnd === undefined ? sLen : mathTrunc(Number(sourceEnd));
-            if (tStart < 0 || tEnd > tLen || sStart < 0 || sEnd > sLen) {
-                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "compare range out of bounds");
-            }
-            return compareByteSlices(this, sStart, sEnd, target, tStart, tEnd);
+            const tLen = taByteLengthOf(target);
+            const sLen = receiverByteLength(this);
+            const tStart = targetStart === undefined
+                ? 0
+                : validateIntegerInRange(targetStart, "targetStart", 0, BUFFER_CONSTANTS.MAX_LENGTH);
+            const tEnd = targetEnd === undefined ? tLen : validateIntegerInRange(targetEnd, "targetEnd", 0, tLen);
+            const sStart = sourceStart === undefined
+                ? 0
+                : validateIntegerInRange(sourceStart, "sourceStart", 0, BUFFER_CONSTANTS.MAX_LENGTH);
+            const sEnd = sourceEnd === undefined ? sLen : validateIntegerInRange(sourceEnd, "sourceEnd", 0, sLen);
+            const tS = tStart < tLen ? tStart : tLen;
+            const sS = sStart < sLen ? sStart : sLen;
+            const tE = tEnd >= tS ? tEnd : tS;
+            const sE = sEnd >= sS ? sEnd : sS;
+            return compareByteSlices(this, sS, sE, target, tS, tE);
         }
 
         includes(value, byteOffset, encoding) {
@@ -1063,7 +1867,7 @@
         }
 
         subarray(begin, end) {
-            const view = typedArraySubarray(this, begin, end);
+            const view = uint8ViewSlice(this, begin, end);
             return new Buffer(taBufferOf(view), taByteOffsetOf(view), taByteLengthOf(view));
         }
 
@@ -1071,227 +1875,389 @@
             return this.subarray(start, end);
         }
 
-        fill(value, offset = 0, end = this.length, encoding = "utf8") {
+        fill(value, offset = 0, end = undefined, encoding = "utf8") {
+            const selfLen = receiverByteLength(this);
+            throwIfOutOfBoundsView(this);
             let startIdx = offset;
             let endIdx = end;
             let enc = encoding;
-            if (typeof offset === "string") {
-                enc = offset;
-                startIdx = 0;
-                endIdx = this.length;
-            } else if (typeof end === "string") {
-                enc = end;
-                endIdx = this.length;
+            const isPattern = typeof value === "string" || isUint8View(value);
+            if (isPattern) {
+                if (typeof offset === "string") {
+                    enc = offset;
+                    startIdx = 0;
+                    endIdx = selfLen;
+                } else if (typeof end === "string") {
+                    enc = end;
+                    endIdx = selfLen;
+                }
             }
-            const s = bufferSliceIndex(startIdx, this.length, 0);
-            const e = bufferSliceIndex(endIdx, this.length, this.length);
+            const s = startIdx === undefined
+                ? 0
+                : validateIntegerInRange(startIdx, "offset", 0, BUFFER_CONSTANTS.MAX_LENGTH);
+            const e = endIdx === undefined ? selfLen : validateIntegerInRange(endIdx, "end", 0, selfLen);
             if (s >= e) return this;
             if (typeof value === "number") {
-                super.fill(value & 0xff, s, e);
+                typedArrayFill(this, value & 0xff, s, e);
                 return this;
             }
             if (typeof value === "boolean") {
-                super.fill(value ? 1 : 0, s, e);
+                typedArrayFill(this, value ? 1 : 0, s, e);
                 return this;
             }
-            const pattern = typeof value === "string"
-                ? host.bufferDecode(value, normalizeEncoding(enc, "utf8"))
-                : (value instanceof makeUint8Array ? value : Buffer.from(String(value), normalizeEncoding(enc, "utf8")));
-            if (pattern.length === 0) {
-                super.fill(0, s, e);
+            let pattern;
+            if (typeof value === "string") {
+                pattern = encodeStringToBytes(value, normalizeEncoding(enc, "utf8"));
+            } else if (isUint8View(value)) {
+                pattern = nonSharedView(value);
+                // Snapshot an overlapping same-buffer pattern FIRST: the
+                // loop below writes into `this` repeatedly, and earlier
+                // writes must not mutate the pattern seen by later
+                // iterations (per-call TA.set snapshotting is not enough
+                // across the whole fill).
+                try {
+                    if (taBufferOf(pattern) === taBufferOf(this)) {
+                        const snapshot = new makeUint8Array(taByteLengthOf(pattern));
+                        typedArraySet(snapshot, pattern);
+                        pattern = snapshot;
+                    }
+                } catch {
+                    // Not a genuine view pair; the calls below will throw
+                    // the appropriate validation error.
+                }
+            } else {
+                pattern = encodeStringToBytes(stringCoerce(value), normalizeEncoding(enc, "utf8"));
+            }
+            // Value coercion above (`valueOf`/`toString` on a non-string
+            // fill value) may have shrunk a resizable backing store:
+            // re-read the LIVE receiver length and re-clamp [s, e) now.
+            throwIfOutOfBoundsView(this);
+            const liveLen = receiverByteLength(this);
+            const liveS = mathMin(s, liveLen);
+            const liveE = mathMin(e, liveLen);
+            if (liveS >= liveE) return this;
+            const patternLen = taByteLengthOf(pattern);
+            if (patternLen === 0) {
+                typedArrayFill(this, 0, liveS, liveE);
                 return this;
             }
-            if (pattern.length === 1) {
-                super.fill(pattern[0], s, e);
+            if (patternLen === 1) {
+                typedArrayFill(this, pattern[0], liveS, liveE);
                 return this;
             }
-            for (let pos = s; pos < e; pos += pattern.length) {
-                const rem = e - pos;
-                this.set(rem >= pattern.length ? pattern : pattern.subarray(0, rem), pos);
+            for (let pos = liveS; pos < liveE; pos += patternLen) {
+                const rem = liveE - pos;
+                typedArraySet(this, rem >= patternLen ? pattern : uint8ViewSlice(pattern, 0, rem), pos);
             }
             return this;
         }
 
         readUInt8(offset = 0) {
-            checkBufferOffset(this, offset, 1);
-            return this[offset];
+            const o = checkBufferOffset(this, offset, 1);
+            return this[o];
         }
         readInt8(offset = 0) {
-            checkBufferOffset(this, offset, 1);
-            return (this[offset] << 24) >> 24;
+            const o = checkBufferOffset(this, offset, 1);
+            return (this[o] << 24) >> 24;
         }
         readUInt16BE(offset = 0) {
-            checkBufferOffset(this, offset, 2);
-            return bufferDataView(this).getUint16(offset, false);
+            const o = checkBufferOffset(this, offset, 2);
+            return (this[o] << 8) | this[o + 1];
         }
         readUInt16LE(offset = 0) {
-            checkBufferOffset(this, offset, 2);
-            return bufferDataView(this).getUint16(offset, true);
+            const o = checkBufferOffset(this, offset, 2);
+            return this[o] | (this[o + 1] << 8);
         }
         readInt16BE(offset = 0) {
-            checkBufferOffset(this, offset, 2);
-            return bufferDataView(this).getInt16(offset, false);
+            const o = checkBufferOffset(this, offset, 2);
+            return (((this[o] << 8) | this[o + 1]) << 16) >> 16;
         }
         readInt16LE(offset = 0) {
-            checkBufferOffset(this, offset, 2);
-            return bufferDataView(this).getInt16(offset, true);
+            const o = checkBufferOffset(this, offset, 2);
+            return ((this[o] | (this[o + 1] << 8)) << 16) >> 16;
         }
         readUInt32BE(offset = 0) {
-            checkBufferOffset(this, offset, 4);
-            return bufferDataView(this).getUint32(offset, false);
+            const o = checkBufferOffset(this, offset, 4);
+            return ((this[o] << 24) | (this[o + 1] << 16) | (this[o + 2] << 8) | this[o + 3]) >>> 0;
         }
         readUInt32LE(offset = 0) {
-            checkBufferOffset(this, offset, 4);
-            return bufferDataView(this).getUint32(offset, true);
+            const o = checkBufferOffset(this, offset, 4);
+            return (this[o] | (this[o + 1] << 8) | (this[o + 2] << 16) | (this[o + 3] << 24)) >>> 0;
         }
         readInt32BE(offset = 0) {
-            checkBufferOffset(this, offset, 4);
-            return bufferDataView(this).getInt32(offset, false);
+            const o = checkBufferOffset(this, offset, 4);
+            return (this[o] << 24) | (this[o + 1] << 16) | (this[o + 2] << 8) | this[o + 3];
         }
         readInt32LE(offset = 0) {
-            checkBufferOffset(this, offset, 4);
-            return bufferDataView(this).getInt32(offset, true);
+            const o = checkBufferOffset(this, offset, 4);
+            return this[o] | (this[o + 1] << 8) | (this[o + 2] << 16) | (this[o + 3] << 24);
         }
         readBigUInt64BE(offset = 0) {
-            checkBufferOffset(this, offset, 8);
-            return bufferDataView(this).getBigUint64(offset, false);
+            const o = checkBufferOffset(this, offset, 8);
+            let v = 0n;
+            for (let i = 0; i < 8; i++) v = (v << 8n) | BigIntCtor(this[o + i]);
+            return v;
         }
         readBigUInt64LE(offset = 0) {
-            checkBufferOffset(this, offset, 8);
-            return bufferDataView(this).getBigUint64(offset, true);
+            const o = checkBufferOffset(this, offset, 8);
+            let v = 0n;
+            for (let i = 7; i >= 0; i--) v = (v << 8n) | BigIntCtor(this[o + i]);
+            return v;
         }
         readBigInt64BE(offset = 0) {
-            checkBufferOffset(this, offset, 8);
-            return bufferDataView(this).getBigInt64(offset, false);
+            const o = checkBufferOffset(this, offset, 8);
+            let v = 0n;
+            for (let i = 0; i < 8; i++) v = (v << 8n) | BigIntCtor(this[o + i]);
+            return v >= 9223372036854775808n ? v - 18446744073709551616n : v;
         }
         readBigInt64LE(offset = 0) {
-            checkBufferOffset(this, offset, 8);
-            return bufferDataView(this).getBigInt64(offset, true);
+            const o = checkBufferOffset(this, offset, 8);
+            let v = 0n;
+            for (let i = 7; i >= 0; i--) v = (v << 8n) | BigIntCtor(this[o + i]);
+            return v >= 9223372036854775808n ? v - 18446744073709551616n : v;
         }
         readFloatBE(offset = 0) {
-            checkBufferOffset(this, offset, 4);
-            return bufferDataView(this).getFloat32(offset, false);
+            const o = checkBufferOffset(this, offset, 4);
+            for (let i = 0; i < 4; i++) floatScratchBytes[i] = this[o + i];
+            return dvGetFloat32(floatScratchView, 0, false);
         }
         readFloatLE(offset = 0) {
-            checkBufferOffset(this, offset, 4);
-            return bufferDataView(this).getFloat32(offset, true);
+            const o = checkBufferOffset(this, offset, 4);
+            for (let i = 0; i < 4; i++) floatScratchBytes[i] = this[o + i];
+            return dvGetFloat32(floatScratchView, 0, true);
         }
         readDoubleBE(offset = 0) {
-            checkBufferOffset(this, offset, 8);
-            return bufferDataView(this).getFloat64(offset, false);
+            const o = checkBufferOffset(this, offset, 8);
+            for (let i = 0; i < 8; i++) floatScratchBytes[i] = this[o + i];
+            return dvGetFloat64(floatScratchView, 0, false);
         }
         readDoubleLE(offset = 0) {
-            checkBufferOffset(this, offset, 8);
-            return bufferDataView(this).getFloat64(offset, true);
+            const o = checkBufferOffset(this, offset, 8);
+            for (let i = 0; i < 8; i++) floatScratchBytes[i] = this[o + i];
+            return dvGetFloat64(floatScratchView, 0, true);
+        }
+        readUIntLE(offset, byteLength) {
+            const bl = validateIntegerInRange(byteLength, "byteLength", 1, 6);
+            const o = checkBufferOffset(this, offset, bl);
+            let v = 0;
+            for (let i = bl - 1; i >= 0; i--) v = v * 256 + this[o + i];
+            return v;
+        }
+        readUIntBE(offset, byteLength) {
+            const bl = validateIntegerInRange(byteLength, "byteLength", 1, 6);
+            const o = checkBufferOffset(this, offset, bl);
+            let v = 0;
+            for (let i = 0; i < bl; i++) v = v * 256 + this[o + i];
+            return v;
+        }
+        readIntLE(offset, byteLength) {
+            const bl = validateIntegerInRange(byteLength, "byteLength", 1, 6);
+            const o = checkBufferOffset(this, offset, bl);
+            let v = 0;
+            for (let i = bl - 1; i >= 0; i--) v = v * 256 + this[o + i];
+            const limit = 2 ** (bl * 8);
+            return v >= limit / 2 ? v - limit : v;
+        }
+        readIntBE(offset, byteLength) {
+            const bl = validateIntegerInRange(byteLength, "byteLength", 1, 6);
+            const o = checkBufferOffset(this, offset, bl);
+            let v = 0;
+            for (let i = 0; i < bl; i++) v = v * 256 + this[o + i];
+            const limit = 2 ** (bl * 8);
+            return v >= limit / 2 ? v - limit : v;
         }
 
         writeUInt8(value, offset = 0) {
-            checkIntRange(value, 0, 255);
-            checkBufferOffset(this, offset, 1);
-            this[offset] = value;
-            return offset + 1;
+            const v = checkIntRange(value, 0, 255);
+            const o = checkBufferOffset(this, offset, 1);
+            this[o] = v;
+            return o + 1;
         }
         writeInt8(value, offset = 0) {
-            checkIntRange(value, -128, 127);
-            checkBufferOffset(this, offset, 1);
-            this[offset] = value & 0xff;
-            return offset + 1;
+            const v = checkIntRange(value, -128, 127);
+            const o = checkBufferOffset(this, offset, 1);
+            this[o] = v & 0xff;
+            return o + 1;
         }
         writeUInt16BE(value, offset = 0) {
-            checkIntRange(value, 0, 65535);
-            checkBufferOffset(this, offset, 2);
-            bufferDataView(this).setUint16(offset, value, false);
-            return offset + 2;
+            const v = checkIntRange(value, 0, 65535);
+            const o = checkBufferOffset(this, offset, 2);
+            this[o] = (v >> 8) & 0xff;
+            this[o + 1] = v & 0xff;
+            return o + 2;
         }
         writeUInt16LE(value, offset = 0) {
-            checkIntRange(value, 0, 65535);
-            checkBufferOffset(this, offset, 2);
-            bufferDataView(this).setUint16(offset, value, true);
-            return offset + 2;
+            const v = checkIntRange(value, 0, 65535);
+            const o = checkBufferOffset(this, offset, 2);
+            this[o] = v & 0xff;
+            this[o + 1] = (v >> 8) & 0xff;
+            return o + 2;
         }
         writeInt16BE(value, offset = 0) {
-            checkIntRange(value, -32768, 32767);
-            checkBufferOffset(this, offset, 2);
-            bufferDataView(this).setInt16(offset, value, false);
-            return offset + 2;
+            const v = checkIntRange(value, -32768, 32767);
+            const o = checkBufferOffset(this, offset, 2);
+            this[o] = (v >> 8) & 0xff;
+            this[o + 1] = v & 0xff;
+            return o + 2;
         }
         writeInt16LE(value, offset = 0) {
-            checkIntRange(value, -32768, 32767);
-            checkBufferOffset(this, offset, 2);
-            bufferDataView(this).setInt16(offset, value, true);
-            return offset + 2;
+            const v = checkIntRange(value, -32768, 32767);
+            const o = checkBufferOffset(this, offset, 2);
+            this[o] = v & 0xff;
+            this[o + 1] = (v >> 8) & 0xff;
+            return o + 2;
         }
         writeUInt32BE(value, offset = 0) {
-            checkIntRange(value, 0, 4294967295);
-            checkBufferOffset(this, offset, 4);
-            bufferDataView(this).setUint32(offset, value, false);
-            return offset + 4;
+            const v = checkIntRange(value, 0, 4294967295);
+            const o = checkBufferOffset(this, offset, 4);
+            this[o] = (v >>> 24) & 0xff;
+            this[o + 1] = (v >>> 16) & 0xff;
+            this[o + 2] = (v >>> 8) & 0xff;
+            this[o + 3] = v & 0xff;
+            return o + 4;
         }
         writeUInt32LE(value, offset = 0) {
-            checkIntRange(value, 0, 4294967295);
-            checkBufferOffset(this, offset, 4);
-            bufferDataView(this).setUint32(offset, value, true);
-            return offset + 4;
+            const v = checkIntRange(value, 0, 4294967295);
+            const o = checkBufferOffset(this, offset, 4);
+            this[o] = v & 0xff;
+            this[o + 1] = (v >>> 8) & 0xff;
+            this[o + 2] = (v >>> 16) & 0xff;
+            this[o + 3] = (v >>> 24) & 0xff;
+            return o + 4;
         }
         writeInt32BE(value, offset = 0) {
-            checkIntRange(value, -2147483648, 2147483647);
-            checkBufferOffset(this, offset, 4);
-            bufferDataView(this).setInt32(offset, value, false);
-            return offset + 4;
+            const v = checkIntRange(value, -2147483648, 2147483647);
+            const o = checkBufferOffset(this, offset, 4);
+            this[o] = (v >> 24) & 0xff;
+            this[o + 1] = (v >> 16) & 0xff;
+            this[o + 2] = (v >> 8) & 0xff;
+            this[o + 3] = v & 0xff;
+            return o + 4;
         }
         writeInt32LE(value, offset = 0) {
-            checkIntRange(value, -2147483648, 2147483647);
-            checkBufferOffset(this, offset, 4);
-            bufferDataView(this).setInt32(offset, value, true);
-            return offset + 4;
+            const v = checkIntRange(value, -2147483648, 2147483647);
+            const o = checkBufferOffset(this, offset, 4);
+            this[o] = v & 0xff;
+            this[o + 1] = (v >> 8) & 0xff;
+            this[o + 2] = (v >> 16) & 0xff;
+            this[o + 3] = (v >> 24) & 0xff;
+            return o + 4;
         }
         writeBigUInt64BE(value, offset = 0) {
-            checkBigIntRange(value, 0n, 18446744073709551615n);
-            checkBufferOffset(this, offset, 8);
-            bufferDataView(this).setBigUint64(offset, value, false);
-            return offset + 8;
+            let v = checkBigIntRange(value, 0n, 18446744073709551615n);
+            const o = checkBufferOffset(this, offset, 8);
+            for (let i = 7; i >= 0; i--) {
+                this[o + i] = numberCoerce(v & 0xffn);
+                v >>= 8n;
+            }
+            return o + 8;
         }
         writeBigUInt64LE(value, offset = 0) {
-            checkBigIntRange(value, 0n, 18446744073709551615n);
-            checkBufferOffset(this, offset, 8);
-            bufferDataView(this).setBigUint64(offset, value, true);
-            return offset + 8;
+            let v = checkBigIntRange(value, 0n, 18446744073709551615n);
+            const o = checkBufferOffset(this, offset, 8);
+            for (let i = 0; i < 8; i++) {
+                this[o + i] = numberCoerce(v & 0xffn);
+                v >>= 8n;
+            }
+            return o + 8;
         }
         writeBigInt64BE(value, offset = 0) {
-            checkBigIntRange(value, -9223372036854775808n, 9223372036854775807n);
-            checkBufferOffset(this, offset, 8);
-            bufferDataView(this).setBigInt64(offset, value, false);
-            return offset + 8;
+            let v = checkBigIntRange(value, -9223372036854775808n, 9223372036854775807n);
+            const o = checkBufferOffset(this, offset, 8);
+            if (v < 0n) v += 18446744073709551616n;
+            for (let i = 7; i >= 0; i--) {
+                this[o + i] = numberCoerce(v & 0xffn);
+                v >>= 8n;
+            }
+            return o + 8;
         }
         writeBigInt64LE(value, offset = 0) {
-            checkBigIntRange(value, -9223372036854775808n, 9223372036854775807n);
-            checkBufferOffset(this, offset, 8);
-            bufferDataView(this).setBigInt64(offset, value, true);
-            return offset + 8;
+            let v = checkBigIntRange(value, -9223372036854775808n, 9223372036854775807n);
+            const o = checkBufferOffset(this, offset, 8);
+            if (v < 0n) v += 18446744073709551616n;
+            for (let i = 0; i < 8; i++) {
+                this[o + i] = numberCoerce(v & 0xffn);
+                v >>= 8n;
+            }
+            return o + 8;
         }
         writeFloatBE(value, offset = 0) {
+            const o = checkBufferOffset(this, offset, 4);
+            dvSetFloat32(floatScratchView, 0, numberCoerce(value), false);
+            // `numberCoerce(value)` may have run guest code that shrank a
+            // resizable backing store: re-check the live length before writing.
             checkBufferOffset(this, offset, 4);
-            bufferDataView(this).setFloat32(offset, Number(value), false);
-            return offset + 4;
+            for (let i = 0; i < 4; i++) this[o + i] = floatScratchBytes[i];
+            return o + 4;
         }
         writeFloatLE(value, offset = 0) {
+            const o = checkBufferOffset(this, offset, 4);
+            dvSetFloat32(floatScratchView, 0, numberCoerce(value), true);
             checkBufferOffset(this, offset, 4);
-            bufferDataView(this).setFloat32(offset, Number(value), true);
-            return offset + 4;
+            for (let i = 0; i < 4; i++) this[o + i] = floatScratchBytes[i];
+            return o + 4;
         }
         writeDoubleBE(value, offset = 0) {
+            const o = checkBufferOffset(this, offset, 8);
+            dvSetFloat64(floatScratchView, 0, numberCoerce(value), false);
             checkBufferOffset(this, offset, 8);
-            bufferDataView(this).setFloat64(offset, Number(value), false);
-            return offset + 8;
+            for (let i = 0; i < 8; i++) this[o + i] = floatScratchBytes[i];
+            return o + 8;
         }
         writeDoubleLE(value, offset = 0) {
+            const o = checkBufferOffset(this, offset, 8);
+            dvSetFloat64(floatScratchView, 0, numberCoerce(value), true);
             checkBufferOffset(this, offset, 8);
-            bufferDataView(this).setFloat64(offset, Number(value), true);
-            return offset + 8;
+            for (let i = 0; i < 8; i++) this[o + i] = floatScratchBytes[i];
+            return o + 8;
+        }
+        writeUIntLE(value, offset, byteLength) {
+            const bl = validateIntegerInRange(byteLength, "byteLength", 1, 6);
+            let v = mathTrunc(checkIntRange(value, 0, 2 ** (bl * 8) - 1));
+            const o = checkBufferOffset(this, offset, bl);
+            for (let i = 0; i < bl; i++) {
+                this[o + i] = v % 256;
+                v = mathTrunc(v / 256);
+            }
+            return o + bl;
+        }
+        writeUIntBE(value, offset, byteLength) {
+            const bl = validateIntegerInRange(byteLength, "byteLength", 1, 6);
+            let v = mathTrunc(checkIntRange(value, 0, 2 ** (bl * 8) - 1));
+            const o = checkBufferOffset(this, offset, bl);
+            for (let i = bl - 1; i >= 0; i--) {
+                this[o + i] = v % 256;
+                v = mathTrunc(v / 256);
+            }
+            return o + bl;
+        }
+        writeIntLE(value, offset, byteLength) {
+            const bl = validateIntegerInRange(byteLength, "byteLength", 1, 6);
+            const max = 2 ** (bl * 8 - 1);
+            let v = mathTrunc(checkIntRange(value, -max, max - 1));
+            const o = checkBufferOffset(this, offset, bl);
+            if (v < 0) v += 2 ** (bl * 8);
+            for (let i = 0; i < bl; i++) {
+                this[o + i] = v % 256;
+                v = mathTrunc(v / 256);
+            }
+            return o + bl;
+        }
+        writeIntBE(value, offset, byteLength) {
+            const bl = validateIntegerInRange(byteLength, "byteLength", 1, 6);
+            const max = 2 ** (bl * 8 - 1);
+            let v = mathTrunc(checkIntRange(value, -max, max - 1));
+            const o = checkBufferOffset(this, offset, bl);
+            if (v < 0) v += 2 ** (bl * 8);
+            for (let i = bl - 1; i >= 0; i--) {
+                this[o + i] = v % 256;
+                v = mathTrunc(v / 256);
+            }
+            return o + bl;
         }
 
         swap16() {
-            const len = this.length;
+            const len = receiverByteLength(this);
             if ((len % 2) !== 0) {
                 throw makeNodeError(makeRangeError, "ERR_INVALID_BUFFER_SIZE", "Buffer size must be a multiple of 16-bits");
             }
@@ -1304,7 +2270,7 @@
         }
 
         swap32() {
-            const len = this.length;
+            const len = receiverByteLength(this);
             if ((len % 4) !== 0) {
                 throw makeNodeError(makeRangeError, "ERR_INVALID_BUFFER_SIZE", "Buffer size must be a multiple of 32-bits");
             }
@@ -1320,7 +2286,7 @@
         }
 
         swap64() {
-            const len = this.length;
+            const len = receiverByteLength(this);
             if ((len % 8) !== 0) {
                 throw makeNodeError(makeRangeError, "ERR_INVALID_BUFFER_SIZE", "Buffer size must be a multiple of 64-bits");
             }
@@ -1336,6 +2302,17 @@
     }
 
     function bufferSearch(self, value, byteOffset, encoding, dir) {
+        let enc = "utf8";
+        let rawOffset = byteOffset;
+        if (typeof byteOffset === "string") {
+            enc = byteOffset;
+            rawOffset = dir > 0 ? 0 : undefined;
+        } else if (encoding !== undefined) {
+            enc = encoding;
+        }
+        // Coerce the offset FIRST (before reading haystack/needle live
+        // geometry): a guest `valueOf` may shrink a resizable buffer.
+        const offset = rawOffset === undefined ? undefined : Number(rawOffset);
         const haystack = readViewSlice(self);
         if (haystack === null) {
             throw makeNodeError(
@@ -1344,14 +2321,6 @@
                 `The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.${formatArgTypeReceived(self)}`,
             );
         }
-        let enc = "utf8";
-        let offset = byteOffset;
-        if (typeof byteOffset === "string") {
-            enc = byteOffset;
-            offset = dir > 0 ? 0 : undefined;
-        } else if (encoding !== undefined) {
-            enc = encoding;
-        }
         if (typeof value === "number") {
             const needle = new makeUint8Array(1);
             needle[0] = value & 0xff;
@@ -1359,10 +2328,10 @@
         }
         if (typeof value === "string") {
             const normEnc = normalizeEncoding(enc, "utf8");
-            const needle = host.bufferDecode(value, normEnc);
+            const needle = encodeStringToBytes(value, normEnc);
             return searchBufferBytes(haystack, needle, offset, dir, normEnc === "utf16le");
         }
-        if (value instanceof makeUint8Array) {
+        if (isUint8View(value)) {
             const normEnc = normalizeEncoding(enc, "utf8");
             return searchBufferBytes(haystack, value, offset, dir, normEnc === "utf16le");
         }
@@ -1396,11 +2365,23 @@
     BufferImpl.prototype.writeUint32LE = BufferImpl.prototype.writeUInt32LE;
     BufferImpl.prototype.writeBigUint64BE = BufferImpl.prototype.writeBigUInt64BE;
     BufferImpl.prototype.writeBigUint64LE = BufferImpl.prototype.writeBigUInt64LE;
+    BufferImpl.prototype.readUintLE = BufferImpl.prototype.readUIntLE;
+    BufferImpl.prototype.readUintBE = BufferImpl.prototype.readUIntBE;
+    BufferImpl.prototype.readIntLE = BufferImpl.prototype.readIntLE;
+    BufferImpl.prototype.readIntBE = BufferImpl.prototype.readIntBE;
+    BufferImpl.prototype.writeUintLE = BufferImpl.prototype.writeUIntLE;
+    BufferImpl.prototype.writeUintBE = BufferImpl.prototype.writeUIntBE;
+    BufferImpl.prototype.writeIntLE = BufferImpl.prototype.writeIntLE;
+    BufferImpl.prototype.writeIntBE = BufferImpl.prototype.writeIntBE;
 
     function Buffer(arg, encodingOrOffset, length) {
-        const args = [arg];
-        if (encodingOrOffset !== undefined) args.push(encodingOrOffset);
-        if (length !== undefined) args.push(length);
+        // Dense literal construction (never `arrayPushIntrinsic` on
+        // this plain array: `push` performs [[Set]] on the index,
+        // which an inherited `Array.prototype` numeric setter could
+        // intercept). Argument positions match the old append order.
+        const args = encodingOrOffset !== undefined
+            ? (length !== undefined ? [arg, encodingOrOffset, length] : [arg, encodingOrOffset])
+            : (length !== undefined ? [arg, length] : [arg]);
         if (new.target) {
             const target = new.target === Buffer ? BufferImpl : new.target;
             return reflectConstruct(BufferImpl, args, target);
@@ -1427,7 +2408,7 @@
             configurable: true,
         });
     }
-    defineEnumerableData(Buffer, "poolSize", 8 * 1024);
+    defineEnumerableData(Buffer, "poolSize", 65536);
     defineEnumerableData(Buffer, "from", BufferImpl.from);
     defineEnumerableData(Buffer, "alloc", BufferImpl.alloc);
     defineEnumerableData(Buffer, "allocUnsafe", BufferImpl.allocUnsafe);
@@ -1454,13 +2435,96 @@
 
     const blobState = new makeWeakMap();
 
-    function getBlobState(blob) {
+    // Table-free empty part table for empty `Blob.slice()` results:
+    // an empty slice must not retain a reference to its parent's
+    // (potentially huge) part table.
+    const EMPTY_PARTS = objectFreeze([]);
+    const EMPTY_OFFSETS = new bootProtos.typedArrayCtors.Float64Array(0);
+
+    function getBlobStateRaw(blob) {
         return blob && typeof blob === "object" ? weakMapGet(blobState, blob) : undefined;
+    }
+
+    // Materializing accessor for cross-module consumers (structured clone,
+    // fetch/FormData) that read `state.bytes` directly: flattening happens
+    // here, on first external read, rather than at Blob construction.
+    function getBlobState(blob) {
+        const state = getBlobStateRaw(blob);
+        if (state !== undefined && state.bytes === null) getBlobBytes(state);
+        return state;
     }
 
     function normalizeBlobType(rawTypeVal) {
         const rawType = rawTypeVal === undefined ? "" : stringToLowerCase(stringCoerce(rawTypeVal));
-        return regExpTest(BLOB_TYPE_RE, rawType) ? rawType : "";
+        // Manual character-code scan (no regex dispatch): a valid type
+        // is all printable ASCII 0x20..=0x7E.
+        for (let i = 0; i < rawType.length; i++) {
+            const code = bootStringCharCodeAt(rawType, i);
+            if (code < 0x20 || code > 0x7e) return "";
+        }
+        return rawType;
+    }
+
+    // Manual `"native"` endings conversion: CRLF and CR become LF,
+    // with no guest-hookable regex `[Symbol.replace]` dispatch.
+    function normalizeBlobEndings(text) {
+        let out = "";
+        for (let i = 0; i < text.length; i++) {
+            const code = bootStringCharCodeAt(text, i);
+            if (code === 13) {
+                out += "\n";
+                if (i + 1 < text.length && bootStringCharCodeAt(text, i + 1) === 10) i++;
+            } else {
+                out += stringSlice(text, i, i + 1);
+            }
+        }
+        return out;
+    }
+
+    // Binary search over Float64 prefix-sum offsets: largest part index
+    // `i` (0 <= i <= partsLength) with `offsets[i] <= offset`.
+    function blobPartIndexAt(offsets, partsLength, offset) {
+        let lo = 0;
+        let hi = partsLength;
+        while (lo < hi) {
+            // Upper mid, computed without overflow-prone sums.
+            const upperMid = lo + mathTrunc((hi - lo + 1) / 2);
+            if (offsets[upperMid] <= offset) lo = upperMid;
+            else hi = upperMid - 1;
+        }
+        return lo;
+    }
+
+    function getBlobBytes(state) {
+        if (state.bytes !== null) return state.bytes;
+        const merged = new makeUint8Array(state.size);
+        let outOffset = 0;
+        let partIdx = blobPartIndexAt(state.offsets, state.parts.length, state.start);
+        while (partIdx < state.parts.length && outOffset < state.size) {
+            const p = state.parts[partIdx];
+            const partStart = state.offsets[partIdx];
+            const partEnd = state.offsets[partIdx + 1];
+            const copyStart = mathMax(state.start, partStart);
+            const copyEnd = mathMin(state.end, partEnd);
+            if (copyEnd > copyStart) {
+                const view = copyStart === partStart && copyEnd === partEnd
+                    ? p
+                    : new makeUint8Array(
+                        taBufferOf(p),
+                        taByteOffsetOf(p) + (copyStart - partStart),
+                        copyEnd - copyStart,
+                    );
+                typedArraySet(merged, view, outOffset);
+                outOffset += copyEnd - copyStart;
+            }
+            partIdx++;
+        }
+        state.bytes = merged;
+        state.parts = null;
+        state.offsets = null;
+        state.start = 0;
+        state.end = state.size;
+        return merged;
     }
 
     class Blob {
@@ -1470,32 +2534,18 @@
             }
             const opts = options && typeof options === "object" ? options : {};
             const type = normalizeBlobType(ownOpt(opts, "type"));
+            const endings = ownOpt(opts, "endings");
+            // Parts are retained as-is (each already a private copy) and
+            // flattened lazily on first read, avoiding the previous
+            // copy-per-part plus copy-on-merge double allocation.
             const parts = [];
             let total = 0;
-            const pushPart = (part) => {
-                let bytes;
-                const partState = getBlobState(part);
-                if (partState !== undefined) {
-                    bytes = partState.bytes;
-                } else if (typeof part === "string") {
-                    bytes = host.bufferDecode(part, "utf8");
-                } else {
-                    const view = readViewSlice(part);
-                    if (view !== null) {
-                        const vLen = taByteLengthOf(view);
-                        if (vLen > MAX_TO_BYTES - total) {
-                            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Blob exceeds maximum size");
-                        }
-                        bytes = new makeUint8Array(vLen);
-                        typedArraySet(bytes, view);
-                    } else if (isRealArrayBuffer(part)) {
-                        bytes = copyArrayBufferBytes(part, MAX_TO_BYTES - total);
-                    } else {
-                        bytes = host.bufferDecode(stringCoerce(part), "utf8");
-                    }
-                }
+            const addPart = (bytes) => {
                 const bLen = taByteLengthOf(bytes);
-                if (bLen > MAX_TO_BYTES - total) {
+                // Empty parts are dropped at construction: the indexed
+                // part table only ever holds contributing parts.
+                if (bLen === 0) return;
+                if (bLen > MAX_BLOB_LENGTH - total) {
                     throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Blob exceeds maximum size");
                 }
                 objectDefineProperty(parts, parts.length, {
@@ -1506,29 +2556,108 @@
                 });
                 total += bLen;
             };
+            const pushPart = (part) => {
+                const partState = getBlobStateRaw(part);
+                if (partState !== undefined) {
+                    if (partState.bytes !== null) {
+                        addPart(partState.bytes);
+                    } else {
+                        // Share the nested blob's immutable table/range:
+                        // add only the overlapping sub-views (binary
+                        // search to the first contributing part).
+                        let partIdx = blobPartIndexAt(
+                            partState.offsets,
+                            partState.parts.length,
+                            partState.start,
+                        );
+                        for (; partIdx < partState.parts.length; partIdx++) {
+                            const p = partState.parts[partIdx];
+                            const partStart = partState.offsets[partIdx];
+                            // Stop at the nested Blob's own `end`: parts
+                            // past it belong to a wider parent range
+                            // this Blob does not include and must not
+                            // be scanned or copied.
+                            if (partStart >= partState.end) break;
+                            const partEnd = partState.offsets[partIdx + 1];
+                            const copyStart = mathMax(partState.start, partStart);
+                            const copyEnd = mathMin(partState.end, partEnd);
+                            if (copyEnd <= copyStart) continue;
+                            addPart(copyStart === partStart && copyEnd === partEnd
+                                ? p
+                                : new makeUint8Array(
+                                    taBufferOf(p),
+                                    taByteOffsetOf(p) + (copyStart - partStart),
+                                    copyEnd - copyStart,
+                                ));
+                        }
+                    }
+                    return;
+                }
+                if (typeof part === "string") {
+                    const text = endings === "native"
+                        ? normalizeBlobEndings(part)
+                        : part;
+                    addPart(encodeStringToBytes(text, "utf8"));
+                    return;
+                }
+                // A genuine DataView/TypedArray on a detached or
+                // out-of-bounds (shrunk resizable) buffer is rejected like
+                // Node.js — it must never fall through to the string
+                // coercion below (`String(dv)` === "[object DataView]").
+                if (isDetachedOrOobView(part)) {
+                    throw new makeTypeError("Cannot perform get DataView.prototype.byteOffset on a detached or out-of-bounds ArrayBuffer");
+                }
+                const view = readViewSlice(part);
+                if (view !== null) {
+                    const vLen = taByteLengthOf(view);
+                    const bytes = new makeUint8Array(vLen);
+                    typedArraySet(bytes, view);
+                    addPart(bytes);
+                } else if (isRealArrayBuffer(part)) {
+                    addPart(copyArrayBufferBytes(part, MAX_BLOB_LENGTH - total));
+                } else {
+                    addPart(host.bufferDecode(stringCoerce(part), "utf8"));
+                }
+            };
             if (sources) {
                 for (const part of sources) {
                     pushPart(part);
                 }
             }
-            const merged = new makeUint8Array(total);
-            let offset = 0;
+            // Immutable indexed part table: Float64 prefix-sum offsets
+            // make slice/stream range lookup O(log P) with no per-slice
+            // metadata copying (slices share this table + a byte range).
+            const Float64Ctor = bootProtos.typedArrayCtors.Float64Array;
+            const offsets = new Float64Ctor(parts.length + 1);
+            let acc = 0;
             for (let i = 0; i < parts.length; i++) {
-                const p = parts[i];
-                typedArraySet(merged, p, offset);
-                offset += taByteLengthOf(p);
+                offsets[i] = acc;
+                acc += taByteLengthOf(parts[i]);
             }
-            weakMapSet(blobState, this, { bytes: merged, type });
+            offsets[parts.length] = acc;
+            weakMapSet(blobState, this, {
+                bytes: null,
+                parts,
+                offsets,
+                start: 0,
+                end: total,
+                size: total,
+                type,
+            });
         }
 
         get size() {
-            const state = getBlobState(this);
+            const state = getBlobStateRaw(this);
             if (!state) throw new makeTypeError("Illegal invocation");
-            return taByteLengthOf(state.bytes);
+            return state.size;
+        }
+
+        get [Symbol.toStringTag]() {
+            return "Blob";
         }
 
         get type() {
-            const state = getBlobState(this);
+            const state = getBlobStateRaw(this);
             if (!state) throw new makeTypeError("Illegal invocation");
             return state.type;
         }
@@ -1536,54 +2665,114 @@
         async arrayBuffer() {
             const state = getBlobState(this);
             if (!state) throw new makeTypeError("Illegal invocation");
-            return toArrayBufferCopy(state.bytes);
+            return toArrayBufferCopy(getBlobBytes(state));
         }
 
         async bytes() {
             const state = getBlobState(this);
             if (!state) throw new makeTypeError("Illegal invocation");
-            return copyUint8ArrayExact(state.bytes);
+            return copyUint8ArrayExact(getBlobBytes(state));
         }
 
         async text() {
             const state = getBlobState(this);
             if (!state) throw new makeTypeError("Illegal invocation");
-            return host.bufferEncode(state.bytes, "utf8");
+            return host.bufferEncode(getBlobBytes(state), "utf8");
         }
 
         slice(start = 0, end = undefined, contentType = "") {
-            const state = getBlobState(this);
+            // O(1) slicing on the RAW state: never materialize the whole
+            // Blob and never copy per-slice metadata — the result shares
+            // the parent's immutable part table with a narrower
+            // (startOffset, endOffset) range.
+            const state = getBlobStateRaw(this);
             if (!state) throw new makeTypeError("Illegal invocation");
-            const len = taByteLengthOf(state.bytes);
+            const len = state.size;
             let s = start === undefined ? 0 : numberCoerce(start);
-            s = Number.isNaN(s) ? 0 : mathTrunc(s);
+            s = numberIsNaN(s) ? 0 : mathTrunc(s);
             let e = end === undefined ? len : numberCoerce(end);
-            e = Number.isNaN(e) ? 0 : mathTrunc(e);
+            e = numberIsNaN(e) ? 0 : mathTrunc(e);
             if (s < 0) s = len + s < 0 ? 0 : len + s;
             else if (s > len) s = len;
             if (e < 0) e = len + e < 0 ? 0 : len + e;
             else if (e > len) e = len;
             const sliceLen = s < e ? (e - s) : 0;
-            const copy = new makeUint8Array(sliceLen);
-            if (sliceLen > 0) {
-                typedArraySet(
-                    copy,
-                    new makeUint8Array(taBufferOf(state.bytes), taByteOffsetOf(state.bytes) + s, sliceLen),
-                );
+            if (sliceLen === 0) {
+                // Table-free empty result: never retain the parent's
+                // part table (or its materialized bytes) for a
+                // zero-length slice.
+                return createBlobFromRange(EMPTY_PARTS, EMPTY_OFFSETS, 0, 0, contentType);
             }
-            return createBlobFromPrivateBytes(copy, contentType);
+            if (state.bytes !== null) {
+                if (sliceLen === 0) return createBlobFromPrivateBytes(new makeUint8Array(0), contentType);
+                // Already materialized: a single direct-constructor view
+                // of just the needed sub-range (never `.subarray`, which
+                // would invoke Uint8Array[Symbol.species]).
+                return createBlobFromPrivateBytes(new makeUint8Array(
+                    taBufferOf(state.bytes),
+                    taByteOffsetOf(state.bytes) + s,
+                    sliceLen,
+                ), contentType);
+            }
+            return createBlobFromRange(
+                state.parts,
+                state.offsets,
+                state.start + s,
+                state.start + s + sliceLen,
+                contentType,
+            );
         }
 
         stream() {
-            const state = getBlobState(this);
+            // Incremental streaming on the RAW indexed part table: never
+            // flatten the whole Blob up front. A `(partIdx, inPartOffset)`
+            // byte cursor enqueues at most 65536 bytes (64 KiB) per pull,
+            // so a single large part streams in bounded chunks instead
+            // of being copied all at once on the first pull (chunks are
+            // copied at pull time so a mutating reader cannot corrupt
+            // the Blob).
+            const state = getBlobStateRaw(this);
             if (!state) throw new makeTypeError("Illegal invocation");
-            const bytes = copyUint8ArrayExact(state.bytes);
+            const MAX_CHUNK = 65536;
+            const isBytes = state.bytes !== null;
+            const partsTable = isBytes ? null : state.parts;
+            const offsetsTable = isBytes ? null : state.offsets;
+            let remaining = state.size;
+            let partIdx = 0;
+            let inPart = 0;
+            if (!isBytes && remaining > 0) {
+                partIdx = blobPartIndexAt(offsetsTable, partsTable.length, state.start);
+                inPart = state.start - offsetsTable[partIdx];
+            }
             return new ReadableStream({
-                start(controller) {
-                    if (taByteLengthOf(bytes) > 0) {
-                        controller.enqueue(bytes);
+                pull(controller) {
+                    if (remaining <= 0) {
+                        controller.close();
+                        return;
                     }
-                    controller.close();
+                    const part = isBytes ? state.bytes : partsTable[partIdx];
+                    const partLen = taByteLengthOf(part);
+                    const available = (isBytes ? partLen - inPart : (offsetsTable[partIdx + 1] - offsetsTable[partIdx]) - inPart);
+                    let chunkLen = mathMin(MAX_CHUNK, available);
+                    chunkLen = mathMin(chunkLen, remaining);
+                    if (chunkLen <= 0) {
+                        controller.close();
+                        return;
+                    }
+                    const view = inPart === 0 && chunkLen === partLen
+                        ? part
+                        : new makeUint8Array(
+                            taBufferOf(part),
+                            taByteOffsetOf(part) + inPart,
+                            chunkLen,
+                        );
+                    controller.enqueue(copyUint8ArrayExact(view));
+                    inPart += chunkLen;
+                    remaining -= chunkLen;
+                    if (inPart >= (isBytes ? partLen : offsetsTable[partIdx + 1] - offsetsTable[partIdx])) {
+                        partIdx++;
+                        inPart = 0;
+                    }
                 },
             });
         }
@@ -1591,13 +2780,38 @@
 
     const blobPrototype = Blob.prototype;
 
+    // Range view over a shared immutable part table (O(1) slice cost).
+    function createBlobFromRange(parts, offsets, start, end, type = "") {
+        const size = end - start;
+        if (size > MAX_BLOB_LENGTH) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Blob exceeds maximum size");
+        }
+        const obj = objectCreate(blobPrototype);
+        weakMapSet(blobState, obj, {
+            bytes: null,
+            parts,
+            offsets,
+            start,
+            end,
+            size,
+            type: normalizeBlobType(type),
+        });
+        return obj;
+    }
+
     function createBlobFromPrivateBytes(bytes, type = "") {
-        if (taByteLengthOf(bytes) > MAX_BLOB_BYTES) {
+        const size = taByteLengthOf(bytes);
+        if (size > MAX_BLOB_LENGTH) {
             throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Blob exceeds maximum size");
         }
         const obj = objectCreate(blobPrototype);
         weakMapSet(blobState, obj, {
             bytes,
+            parts: null,
+            offsets: null,
+            start: 0,
+            end: size,
+            size,
             type: normalizeBlobType(type),
         });
         return obj;
@@ -1654,12 +2868,18 @@
     const filePrototype = File.prototype;
 
     function createFileFromPrivateBytes(bytes, name, type = "", lastModified = undefined) {
-        if (taByteLengthOf(bytes) > MAX_BLOB_BYTES) {
+        const size = taByteLengthOf(bytes);
+        if (size > MAX_BLOB_LENGTH) {
             throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Blob exceeds maximum size");
         }
         const obj = objectCreate(filePrototype);
         weakMapSet(blobState, obj, {
             bytes,
+            parts: null,
+            offsets: null,
+            start: 0,
+            end: size,
+            size,
             type: normalizeBlobType(type),
         });
         const lm = lastModified === undefined ? dateNow() : numberCoerce(lastModified);
@@ -1672,49 +2892,199 @@
         return obj;
     }
 
+    function makeInvalidCharacterError(message) {
+        if (resolvedDOMException !== null) {
+            try {
+                const err = new resolvedDOMException(message, "InvalidCharacterError");
+                try {
+                    objectDefineProperty(err, "code", {
+                        value: 5,
+                        writable: true,
+                        configurable: true,
+                        enumerable: false,
+                    });
+                } catch {
+                    // DOMException `code` may be a prototype getter; the
+                    // instance `name` already carries the Node.js shape.
+                }
+                return err;
+            } catch {
+                // Fall through to the plain-Error shape.
+            }
+        }
+        const err = new makeError(message);
+        objectDefineProperty(err, "name", {
+            value: "InvalidCharacterError",
+            writable: true,
+            configurable: true,
+            enumerable: false,
+        });
+        defineDataProp(err, "code", 5);
+        return err;
+    }
+
     function atobFn(data) {
-        const str = String(data).replace(/[\t\n\f\r ]+/g, "");
+        // Manual whitespace strip ([\t\n\f\r ]) — no regex dispatch.
+        const raw = stringCoerce(data);
+        let str = "";
+        for (let i = 0; i < raw.length; i++) {
+            const code = bootStringCharCodeAt(raw, i);
+            if (code !== 9 && code !== 10 && code !== 12 && code !== 13 && code !== 32) {
+                str += stringSlice(raw, i, i + 1);
+            }
+        }
+        const invalid = (message) => {
+            throw makeInvalidCharacterError(message);
+        };
         if ((str.length % 4) === 1) {
-            throw makeNodeError(makeError, "ERR_INVALID_CHARACTER", "Invalid character in base64 string");
+            invalid("The string to be decoded is not correctly encoded.");
+        }
+        let pad = 0;
+        while (pad < str.length && bootStringCharCodeAt(str, str.length - 1 - pad) === 61) pad++;
+        if (pad > 2 || (pad > 0 && (str.length % 4) !== 0)) {
+            invalid("Invalid character");
+        }
+        const coreLen = str.length - pad;
+        for (let i = 0; i < coreLen; i++) {
+            const code = bootStringCharCodeAt(str, i);
+            const ok = (code >= 65 && code <= 90)
+                || (code >= 97 && code <= 122)
+                || (code >= 48 && code <= 57)
+                || code === 43
+                || code === 47;
+            if (!ok) invalid("Invalid character");
         }
         const bytes = host.bufferDecode(str, "base64");
-        return host.bufferEncode(bytes, "latin1");
+        return decodeBytesToString(bytes, "latin1");
     }
 
     function btoaFn(data) {
-        const str = String(data);
+        const str = stringCoerce(data);
         for (let i = 0; i < str.length; i++) {
-            if (str.charCodeAt(i) > 0xff) {
-                throw makeNodeError(makeError, "ERR_INVALID_CHARACTER", "The string to be encoded contains characters outside of the Latin1 range.");
+            if (bootStringCharCodeAt(str, i) > 0xff) {
+                throw makeInvalidCharacterError("Invalid character");
             }
         }
-        const bytes = host.bufferDecode(str, "latin1");
+        const bytes = encodeStringToBytes(str, "latin1");
         return host.bufferEncode(bytes, "base64");
     }
 
     function isUtf8(input) {
+        throwIfOutOfBoundsView(input);
         const view = readViewSlice(input);
-        if (view !== null) return host.bufferIsUtf8(view);
-        if (isRealArrayBuffer(input)) return host.bufferIsUtf8(new makeUint8Array(input));
+        if (view !== null) return host.bufferIsUtf8(nonSharedView(view));
+        if (isRealArrayBuffer(input)) return host.bufferIsUtf8(nonSharedView(new makeUint8Array(input)));
         throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"input\" argument must be an instance of ArrayBuffer or ArrayBufferView");
     }
 
     function isAscii(input) {
+        throwIfOutOfBoundsView(input);
         const view = readViewSlice(input);
-        if (view !== null) return host.bufferIsAscii(view);
-        if (isRealArrayBuffer(input)) return host.bufferIsAscii(new makeUint8Array(input));
+        if (view !== null) return host.bufferIsAscii(nonSharedView(view));
+        if (isRealArrayBuffer(input)) return host.bufferIsAscii(nonSharedView(new makeUint8Array(input)));
         throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"input\" argument must be an instance of ArrayBuffer or ArrayBufferView");
+    }
+
+    function isLatin1(input) {
+        if (typeof input !== "string") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "input" argument must be of type string.${formatArgTypeReceived(input)}`,
+            );
+        }
+        for (let i = 0; i < input.length; i++) {
+            if (bootStringCharCodeAt(input, i) > 0xff) return false;
+        }
+        return true;
+    }
+
+    function transcode(source, fromEnc, toEnc) {
+        if (!isUint8View(source)) {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "source" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(source)}`,
+            );
+        }
+        let from;
+        let to;
+        try {
+            from = normalizeEncoding(fromEnc, "utf8");
+            to = normalizeEncoding(toEnc, "utf8");
+        } catch {
+            throw makeNodeError(makeError, "U_ILLEGAL_ARGUMENT_ERROR", "Unable to transcode Buffer [U_ILLEGAL_ARGUMENT_ERROR]");
+        }
+        const supported = (enc) => enc === "utf8" || enc === "utf16le" || enc === "latin1" || enc === "ascii";
+        if (!supported(from) || !supported(to)) {
+            throw makeNodeError(makeError, "U_ILLEGAL_ARGUMENT_ERROR", "Unable to transcode Buffer [U_ILLEGAL_ARGUMENT_ERROR]");
+        }
+        const view = readViewSlice(source);
+        // Always decode + re-encode, even when from === to: Node.js runs
+        // the conversion (invalid UTF-8 [0xff] transcoded utf8->utf8
+        // yields the replacement character [0xef, 0xbf, 0xbd], not a copy).
+        // Source decoding is transcode-specific: invalid ASCII source
+        // bytes (> 0x7F) become U+FFFD, never display-masked `& 0x7F`.
+        const str = decodeBytesForTranscode(view, from);
+        let encoded;
+        if (to === "latin1" || to === "ascii") {
+            // Node.js substitution semantics for single-byte targets:
+            // code points above the target range become `?` (0x3F), never
+            // `& 0xFF` truncation. Iteration is per code POINT (a
+            // surrogate pair is one `?`); lone surrogates also become `?`.
+            const limit = to === "latin1" ? 0xff : 0x7f;
+            let count = 0;
+            for (let i = 0; i < str.length; i++) {
+                const first = bootStringCharCodeAt(str, i);
+                if (first >= 0xd800 && first <= 0xdbff && i + 1 < str.length) {
+                    const second = bootStringCharCodeAt(str, i + 1);
+                    if (second >= 0xdc00 && second <= 0xdfff) i++;
+                }
+                count++;
+            }
+            encoded = new makeUint8Array(count);
+            let outIndex = 0;
+            for (let i = 0; i < str.length; i++) {
+                let cp = bootStringCharCodeAt(str, i);
+                if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+                    const second = bootStringCharCodeAt(str, i + 1);
+                    if (second >= 0xdc00 && second <= 0xdfff) {
+                        cp = (cp - 0xd800) * 0x400 + second - 0xdc00 + 0x10000;
+                        i++;
+                    }
+                }
+                encoded[outIndex++] = cp <= limit ? cp : 0x3f;
+            }
+        } else {
+            encoded = encodeStringToBytes(str, to);
+        }
+        return new Buffer(taBufferOf(encoded), taByteOffsetOf(encoded), taByteLengthOf(encoded));
+    }
+
+    function resolveObjectURL(url) {
+        if (typeof url !== "string") return undefined;
+        // No blob: URL registry is reachable from this module (URL.createObjectURL
+        // is not installed by VaelJS), so every URL is unregistered. Node.js
+        // returns undefined for unregistered/non-blob URLs.
+        return undefined;
     }
 
     const bufferMod = Object.freeze({
         Buffer,
         SlowBuffer,
         Blob,
+        File,
         atob: atobFn,
         btoa: btoaFn,
         isUtf8,
         isAscii,
+        isLatin1,
         constants: BUFFER_CONSTANTS,
+        kMaxLength: BUFFER_CONSTANTS.MAX_LENGTH,
+        kStringMaxLength: BUFFER_CONSTANTS.MAX_STRING_LENGTH,
+        INSPECT_MAX_BYTES: 50,
+        transcode,
+        resolveObjectURL,
     });
 
     // -------------------------------------------------------------------------
@@ -2187,7 +3557,7 @@
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "buffer must be an ArrayBufferView");
         }
         const bpe = typeof buffer.BYTES_PER_ELEMENT === "number" ? buffer.BYTES_PER_ELEMENT : 1;
-        const totalUnits = Math.floor(view.byteLength / bpe);
+        const totalUnits = mathFloor(taByteLengthOf(view) / bpe);
         const offUnits = offset === undefined || offset === null ? 0 : validateNonNegInt(offset, "offset");
         if (offUnits > totalUnits) {
             throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "offset is out of range");
@@ -2199,7 +3569,7 @@
             throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "size extends beyond buffer");
         }
         return {
-            slice: typedArraySubarray(view, offUnits * bpe, (offUnits + sizeUnits) * bpe),
+            slice: uint8ViewSlice(view, offUnits * bpe, (offUnits + sizeUnits) * bpe),
             byteLength: sizeUnits * bpe,
         };
     }

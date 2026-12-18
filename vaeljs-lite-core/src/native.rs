@@ -538,6 +538,7 @@ pub(super) fn throw_coded_type_error(ctx: &Ctx<'_>, code: &str, message: &str) -
 /// passes its live byte slice to `f` without executing JavaScript while the
 /// slice is alive.
 #[cfg(any(
+    feature = "node-compat",
     feature = "vael-archive",
     feature = "vael-keepass",
     feature = "vael-exec",
@@ -570,13 +571,68 @@ pub(super) fn with_uint8_array_bytes<'js, T>(
     )
 }
 
+/// Resolves and validates BOTH views completely first (brand,
+/// non-shared, non-detached, non-out-of-bounds — via
+/// `resolve_uint8_array_buffer_no_ptr`, which roots both backing
+/// buffers and freezes both ranges without extracting any raw
+/// pointer), rejects shared operands, and only then fetches both raw
+/// backing-store pointers consecutively before passing their live
+/// byte slices to `f` with zero engine calls — and zero JS re-entry —
+/// between fetching the pointers and `f` finishing. Zero-length views
+/// yield `&[]` without constructing a slice from a possibly-null
+/// backing pointer.
+#[cfg(feature = "node-compat")]
+pub(super) fn with_two_uint8_array_bytes<'js, T>(
+    ctx: &Ctx<'js>,
+    a: &Value<'js>,
+    b: &Value<'js>,
+    type_msg: &str,
+    f: impl FnOnce(&[u8], &[u8]) -> Result<T>,
+) -> Result<T> {
+    let on_oob = |ctx: &Ctx<'js>| {
+        Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds")
+    };
+    // Phase 1: validate and root BOTH operands before either raw
+    // pointer is extracted.
+    let resolved_a = resolve_uint8_array_buffer_no_ptr(ctx, a, type_msg, &on_oob)?;
+    let resolved_b = resolve_uint8_array_buffer_no_ptr(ctx, b, type_msg, &on_oob)?;
+    if resolved_a.is_shared || resolved_b.is_shared {
+        return Err(Exception::throw_type(
+            ctx,
+            "SharedArrayBuffer-backed inputs are not supported",
+        ));
+    }
+    // Phase 2: fetch both raw pointers consecutively (pure C accessor
+    // calls; no JavaScript executes), then compare immediately.
+    let (a_ptr, _a_size) = fetch_uint8_buffer_ptr(ctx, &resolved_a, &on_oob)?;
+    let (b_ptr, _b_size) = fetch_uint8_buffer_ptr(ctx, &resolved_b, &on_oob)?;
+    // SAFETY: both ranges were validated against their backing buffers
+    // in phase 1 and re-validated against the fetched sizes in phase
+    // 2, both backing buffers stay alive through the rooted buffers
+    // in the `ResolvedUint8BufferNoPtr` values, and no JavaScript
+    // executes between forming these slices and `f` finishing.
+    // Zero-length ranges use `&[]` so a null/empty backing pointer is
+    // never dereferenced.
+    let slice_of = |resolved: &ResolvedUint8BufferNoPtr<'js>, ptr: *mut u8| -> &[u8] {
+        let len = resolved.end - resolved.offset;
+        if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr.add(resolved.offset), len) }
+        }
+    };
+    let a_slice = slice_of(&resolved_a, a_ptr);
+    let b_slice = slice_of(&resolved_b, b_ptr);
+    f(a_slice, b_slice)
+}
+
 pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     type_msg: &str,
     f: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
-    let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, |ctx| {
+    let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, &|ctx| {
         Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds")
     })?;
     if resolved.is_shared {
@@ -609,6 +665,49 @@ struct ResolvedUint8Buffer<'js> {
     is_resizable: bool,
 }
 
+/// A fully validated, rooted view whose raw backing-store pointer has
+/// NOT been extracted yet. `buf_size` is the buffer's current length
+/// as reported by the pristine `byteLength` getter, or `usize::MAX`
+/// for shared buffers (whose size is re-validated when the pointer is
+/// fetched). See [`resolve_uint8_array_buffer_no_ptr`].
+struct ResolvedUint8BufferNoPtr<'js> {
+    buf: Value<'js>,
+    buf_size: usize,
+    offset: usize,
+    end: usize,
+    is_shared: bool,
+    is_resizable: bool,
+}
+
+/// Fetches a validated view's raw backing-store pointer via
+/// `JS_GetArrayBuffer` (a pure C accessor — no JavaScript executes),
+/// re-validating the frozen range against the fetched size. This is
+/// the only place a raw pointer is extracted; callers that resolve
+/// two operands fetch both pointers consecutively and then compare
+/// with zero engine calls in between.
+fn fetch_uint8_buffer_ptr<'js>(
+    ctx: &Ctx<'js>,
+    resolved: &ResolvedUint8BufferNoPtr<'js>,
+    on_detached_or_oob: &impl Fn(&Ctx<'js>) -> rquickjs::Error,
+) -> Result<(*mut u8, usize)> {
+    let mut buf_size: qjs::size_t = 0;
+    let ptr = unsafe {
+        qjs::JS_GetArrayBuffer(ctx.as_raw().as_ptr(), &mut buf_size, resolved.buf.as_raw())
+    };
+    if ptr.is_null() {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        return Err(on_detached_or_oob(ctx));
+    }
+    let buf_size = buf_size as usize;
+    if resolved.end > buf_size || (resolved.buf_size != usize::MAX && resolved.buf_size != buf_size)
+    {
+        return Err(on_detached_or_oob(ctx));
+    }
+    Ok((ptr, buf_size))
+}
+
 /// Construct a pristine intrinsic view without consulting caller properties or
 /// species. The backing-store root remains live through the native constructor.
 #[cfg(any(feature = "vael-fs", feature = "virtual-fs", feature = "vael-fetch"))]
@@ -620,7 +719,7 @@ pub(super) fn fs_uint8_alias<'js>(
     if unsafe { qjs::JS_IsProxy(value.as_raw()) } {
         return Err(Exception::throw_type(ctx, "Expected Uint8Array"));
     }
-    let view = resolve_uint8_array_buffer(ctx, value, "Expected Uint8Array", |ctx| {
+    let view = resolve_uint8_array_buffer(ctx, value, "Expected Uint8Array", &|ctx| {
         Exception::throw_type(ctx, "Detached or out of bounds buffer")
     })?;
     if view.is_shared {
@@ -652,12 +751,19 @@ pub(super) fn fs_uint8_alias<'js>(
     Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
 }
 
-fn resolve_uint8_array_buffer<'js>(
+/// Validates and roots a Uint8Array view WITHOUT extracting its raw
+/// backing-store pointer: brand check, `JS_GetTypedArrayBuffer`
+/// (detached/out-of-bounds validation in pure C), backing-buffer
+/// root, shared check, and resizable classification plus current
+/// buffer-size validation via the bootstrap-captured pristine
+/// getters. The frozen range in the result is later re-validated by
+/// [`fetch_uint8_buffer_ptr`].
+fn resolve_uint8_array_buffer_no_ptr<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     type_msg: &str,
-    on_detached_or_oob: impl Fn(&Ctx<'js>) -> rquickjs::Error,
-) -> Result<ResolvedUint8Buffer<'js>> {
+    on_detached_or_oob: &impl Fn(&Ctx<'js>) -> rquickjs::Error,
+) -> Result<ResolvedUint8BufferNoPtr<'js>> {
     let Ok(ta) = TypedArray::<u8>::from_value(value.clone()) else {
         return Err(Exception::throw_type(ctx, type_msg));
     };
@@ -711,8 +817,12 @@ fn resolve_uint8_array_buffer<'js>(
     // The classification is frozen in `ResolvedUint8Buffer` and
     // shared by `with_uint8_array_bytes_non_shared` and
     // `wipe_uint8_array_secret` alike.
-    let is_resizable = if is_shared {
-        false
+    // The current buffer length comes from the same pristine
+    // `byteLength` getter (never `JS_GetArrayBuffer`), so the range
+    // can be validated in this no-pointer phase; shared buffers skip
+    // the getters and are size-revalidated at pointer-fetch time.
+    let (is_resizable, buf_size) = if is_shared {
+        (false, usize::MAX)
     } else {
         // 0 = resizable, 1 = maxByteLength, 2 = byteLength (buffer).
         let pristine_getter = |which: u8| -> std::result::Result<Function<'js>, rquickjs::Error> {
@@ -727,6 +837,19 @@ fn resolve_uint8_array_buffer<'js>(
             .ok_or(rquickjs::Error::Unknown)?;
             persistent.clone().restore(ctx)
         };
+        let pristine_number = |which: u8| -> std::result::Result<Option<f64>, rquickjs::Error> {
+            let getter = pristine_getter(which)?;
+            let val: Value<'js> = match getter.call((rquickjs::function::This(buf.clone()),)) {
+                Ok(v) => v,
+                Err(_) => {
+                    if ctx.has_exception() {
+                        let _ = ctx.catch();
+                    }
+                    return Err(on_detached_or_oob(ctx));
+                }
+            };
+            Ok(val.as_number())
+        };
         let getter = pristine_getter(0)?;
         let flag_val: Value<'js> = match getter.call((rquickjs::function::This(buf.clone()),)) {
             Ok(v) => v,
@@ -737,49 +860,28 @@ fn resolve_uint8_array_buffer<'js>(
                 return Err(on_detached_or_oob(ctx));
             }
         };
-        if flag_val.as_bool() == Some(true) {
+        let buffer_len = pristine_number(2)?;
+        let is_resizable = if flag_val.as_bool() == Some(true) {
             true
         } else {
-            let pristine_number = |which: u8| -> std::result::Result<Option<f64>, rquickjs::Error> {
-                let getter = pristine_getter(which)?;
-                let val: Value<'js> = match getter.call((rquickjs::function::This(buf.clone()),)) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        if ctx.has_exception() {
-                            let _ = ctx.catch();
-                        }
-                        return Err(on_detached_or_oob(ctx));
-                    }
-                };
-                Ok(val.as_number())
-            };
             let max = pristine_number(1)?;
-            let buffer_len = pristine_number(2)?;
             max.is_some_and(|max| buffer_len.is_some_and(|len| max > len))
-        }
+        };
+        let buf_size = buffer_len
+            .and_then(|len| if len >= 0.0 { Some(len as usize) } else { None })
+            .unwrap_or(usize::MAX);
+        (is_resizable, buf_size)
     };
 
     let offset = byte_offset as usize;
     let end = offset
         .checked_add(byte_length as usize)
         .ok_or_else(|| on_detached_or_oob(ctx))?;
-    // Capture the raw pointer LAST: from here until the caller has
-    // finished reading/wiping the slice, no JS executes at all.
-    let mut buf_size: qjs::size_t = 0;
-    let buf_ptr = unsafe { qjs::JS_GetArrayBuffer(raw_ctx, &mut buf_size, buf.as_raw()) };
-    if buf_ptr.is_null() {
-        if ctx.has_exception() {
-            let _ = ctx.catch();
-        }
-        return Err(on_detached_or_oob(ctx));
-    }
-    let buf_size = buf_size as usize;
     if end > buf_size {
         return Err(on_detached_or_oob(ctx));
     }
-    Ok(ResolvedUint8Buffer {
-        _buf: buf,
-        ptr: buf_ptr,
+    Ok(ResolvedUint8BufferNoPtr {
+        buf,
         buf_size,
         offset,
         end,
@@ -788,11 +890,33 @@ fn resolve_uint8_array_buffer<'js>(
     })
 }
 
+fn resolve_uint8_array_buffer<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    type_msg: &str,
+    on_detached_or_oob: &impl Fn(&Ctx<'js>) -> rquickjs::Error,
+) -> Result<ResolvedUint8Buffer<'js>> {
+    let resolved = resolve_uint8_array_buffer_no_ptr(ctx, value, type_msg, on_detached_or_oob)?;
+    // Capture the raw pointer LAST: from here until the caller has
+    // finished reading/wiping the slice, no JS executes at all.
+    let (ptr, buf_size) = fetch_uint8_buffer_ptr(ctx, &resolved, on_detached_or_oob)?;
+    Ok(ResolvedUint8Buffer {
+        _buf: resolved.buf,
+        ptr,
+        buf_size,
+        offset: resolved.offset,
+        end: resolved.end,
+        is_shared: resolved.is_shared,
+        is_resizable: resolved.is_resizable,
+    })
+}
+
 /// Validates a `Uint8Array` view (including resizable-`ArrayBuffer` views),
 /// reports detached/OOB views via `on_detached_or_oob`, and passes its live
 /// byte slice and `is_shared` flag (`SharedArrayBuffer`-backed) to `f` without
 /// executing JavaScript while the slice is alive.
 #[cfg(any(
+    feature = "node-compat",
     feature = "vael-archive",
     feature = "vael-keepass",
     feature = "vael-crypto",
@@ -810,7 +934,7 @@ pub(super) fn with_uint8_array_bytes_ex<'js, T>(
     on_detached_or_oob: impl Fn(&Ctx<'js>) -> rquickjs::Error,
     f: impl FnOnce(&[u8], bool) -> Result<T>,
 ) -> Result<T> {
-    let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, on_detached_or_oob)?;
+    let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, &on_detached_or_oob)?;
     if resolved.is_shared {
         // Do not form a native slice over shared memory. Callers observe
         // `is_shared` and must reject before reading bytes.
@@ -834,7 +958,7 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
     type_msg: &str,
     f: impl FnOnce(&mut [u8]) -> Result<T>,
 ) -> Result<T> {
-    let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, |ctx| {
+    let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, &|ctx| {
         Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds")
     })?;
     if resolved.is_shared {
@@ -858,7 +982,7 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
 pub(crate) fn wipe_uint8_array_secret<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<()> {
     use zeroize::Zeroize as _;
     let resolved =
-        resolve_uint8_array_buffer(ctx, value, "wipeSecret requires a Uint8Array", |ctx| {
+        resolve_uint8_array_buffer(ctx, value, "wipeSecret requires a Uint8Array", &|ctx| {
             Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds")
         })?;
     if resolved.is_shared {
@@ -911,6 +1035,8 @@ pub(crate) fn wipe_uint8_array_secret<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -
             any(feature = "vael-os", feature = "vael-unix")
         )
     )),
+    // Also covers `vael-darwin-plist`-only builds (plist uses the
+    // key-limit variant, leaving `parse_options` unused).
     allow(dead_code)
 )]
 pub(super) fn parse_options<'js>(
@@ -1573,7 +1699,11 @@ pub(super) fn js_string_to_bounded_utf8<'js>(
     // until `_guard` drops (`JS_FreeCStringUTF16`).
     let units = unsafe { std::slice::from_raw_parts(ptr, unit_len) };
     let cap = unit_len.saturating_mul(3).min(max_bytes);
-    let mut out = String::with_capacity(cap);
+    let mut out = String::new();
+    // Fallible reservation (no infallible `with_capacity` abort): `cap`
+    // bounds the final length, so pushes below never need to grow.
+    out.try_reserve_exact(cap)
+        .map_err(|_| BoundedStringError::Engine)?;
     for decoded in std::char::decode_utf16(units.iter().copied()) {
         let ch = decoded.unwrap_or('\u{FFFD}');
         if out.len().saturating_add(ch.len_utf8()) > max_bytes {
@@ -1700,9 +1830,18 @@ pub(super) fn js_string_to_zeroizing_utf8<'js>(
     // scratch is wiped on drop on every path. The QuickJS buffer is
     // additionally wiped in the guard's drop when it is a proven
     // fresh temporary (never when it aliases the live string).
-    let scratch = zeroize::Zeroizing::new(units.to_vec());
+    let mut scratch_vec: Vec<u16> = Vec::new();
+    scratch_vec
+        .try_reserve_exact(unit_len)
+        .map_err(|_| SecretStringError::Engine)?;
+    scratch_vec.extend_from_slice(units);
+    let scratch = zeroize::Zeroizing::new(scratch_vec);
     let cap = unit_len.saturating_mul(3).min(max_bytes);
-    let mut out = zeroize::Zeroizing::new(String::with_capacity(cap));
+    let mut out_string = String::new();
+    out_string
+        .try_reserve_exact(cap)
+        .map_err(|_| SecretStringError::Engine)?;
+    let mut out = zeroize::Zeroizing::new(out_string);
     for decoded in std::char::decode_utf16(scratch.iter().copied()) {
         let ch = decoded.map_err(|_| SecretStringError::InvalidSurrogate)?;
         if out.len().saturating_add(ch.len_utf8()) > max_bytes {
@@ -1751,7 +1890,9 @@ pub(super) fn js_string_truncated_utf8(
     // until `_guard` drops (`JS_FreeCStringUTF16`).
     let units = unsafe { std::slice::from_raw_parts(ptr, unit_len) };
     let cutoff = max_bytes.saturating_sub(suffix.len());
-    let mut out = String::with_capacity(unit_len.saturating_mul(3).min(max_bytes));
+    let mut out = String::new();
+    out.try_reserve_exact(unit_len.saturating_mul(3).min(max_bytes))
+        .ok()?;
     let mut trunc_len = 0usize;
     let mut truncated = false;
     for decoded in std::char::decode_utf16(units.iter().copied()) {
