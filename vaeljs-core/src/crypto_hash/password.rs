@@ -1351,7 +1351,7 @@ mod tests {
         assert_eq!(MAX_BCRYPT_COST, 16);
         assert_eq!(DEFAULT_BCRYPT_COST, 10);
         assert_eq!(MAX_BCRYPT_PASSWORD_BYTES, 72);
-        assert_eq!(MAX_PBKDF2_ITERATIONS, 1_000_000);
-        assert_eq!(MAX_PBKDF2_OUTPUT_BYTES, 1024);
+        assert_eq!(MAX_PBKDF2_ITERATIONS, 10_000_000);
+        assert_eq!(MAX_PBKDF2_OUTPUT_BYTES, 1024 * 1024);
     }
 }

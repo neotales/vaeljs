@@ -2516,6 +2516,7 @@ dependencies = [
  "vaeljs-module-policy",
  "vaeljs-rquickjs-core",
  "vaeljs-std",
+ "zeroize",
 ]
 
 [[package]]

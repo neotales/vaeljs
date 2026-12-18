@@ -1855,6 +1855,10 @@ pub fn run(operation: &str, options: &str, key: &[u8], data: &[u8], extra: &[u8]
 mod tests {
     use super::*;
 
+    fn single_byte(byte: u8) -> [u8; 1] {
+        std::array::from_fn(|_| byte)
+    }
+
     #[track_caller]
     fn invoke(op: &str, options: Value, key: &[u8], data: &[u8], extra: &[u8]) -> Bytes {
         match run(op, &options.to_string(), key, data, extra) {
@@ -1921,12 +1925,12 @@ mod tests {
     #[test]
     fn native_prime_and_dh_ops_match_known_values() {
         let check = |bytes: &[u8]| invoke("primeCheck", json!({}), bytes, &[], &[])[0];
-        assert_eq!(check(&[97]), 1);
+        assert_eq!(check(&single_byte(97)), 1);
         assert_eq!(check(&4611686018427388039u64.to_be_bytes()), 1);
-        assert_eq!(check(&[91]), 0);
-        assert_eq!(check(&[2]), 1);
-        assert_eq!(check(&[1]), 0);
-        assert_eq!(check(&[0]), 0);
+        assert_eq!(check(&single_byte(91)), 0);
+        assert_eq!(check(&single_byte(2)), 1);
+        assert_eq!(check(&single_byte(1)), 0);
+        assert_eq!(check(&single_byte(0)), 0);
         // 2^61 - 1 is prime; its even neighbor is not.
         let mersenne = BoxedUint::from_be_slice_vartime(&((1u64 << 61) - 1).to_be_bytes());
         let mersenne_bytes = Zeroizing::new(mersenne.to_be_bytes());
@@ -1949,7 +1953,13 @@ mod tests {
         assert_eq!(check(&half_bytes), 1);
         assert_eq!(value.bit_width(), 64);
         // dhModPow: 5^6 mod 23 == 8.
-        let secret = invoke("dhModPow", json!({}), &[5], &[6], &[23]);
+        let secret = invoke(
+            "dhModPow",
+            json!({}),
+            &single_byte(5),
+            &single_byte(6),
+            &single_byte(23),
+        );
         assert_eq!(secret.as_slice(), &[8]);
 
         // H-1 regression: `add` at the edge of the 64-bit candidate

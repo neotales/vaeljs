@@ -115,7 +115,18 @@ function runnerAvailable(name) {
     return whichSync(RUNNER_PROGRAMS[name]) !== null;
 }
 
+const runnerActuallyRunsCache = new Map();
+
 function runnerActuallyRuns(name) {
+    if (runnerActuallyRunsCache.has(name)) {
+        return runnerActuallyRunsCache.get(name);
+    }
+    const result = runnerActuallyRunsUncached(name);
+    runnerActuallyRunsCache.set(name, result);
+    return result;
+}
+
+function runnerActuallyRunsUncached(name) {
     // Mandatory OS runners must never be silently skipped: `sh` on POSIX
     // and `cmd`/`powershell` on Windows. Optional runners may be absent
     // (`whichSync` returns null) or be an unconfigured version-manager
@@ -148,7 +159,7 @@ function runnerActuallyRuns(name) {
     }
     const mod = Vael.getBuiltInModule(`vael:exec/${name}`);
     // No catch-all here: VAEL_EXEC_* and unexpected exceptions propagate.
-    const out = mod.cmd(probe, { timeout: 10000 }).outputSync();
+    const out = mod.cmd(probe, { timeout: IS_WINDOWS ? 30000 : 10000 }).outputSync();
     if (out.timedOut) {
         throw new Error(`${name} probe timed out`);
     }

@@ -4611,7 +4611,7 @@
         defaultCipherList: "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256",
     });
 
-    const SUPPORTED_HASHES = objectFreeze(["sha1", "sha256", "sha384", "sha512"]);
+    const SUPPORTED_HASHES = objectFreeze(["sha256", "sha384", "sha512"]);
 
     function randomBytesFn(size, callback) {
         if (!numberIsInteger(size) || size < 0) {

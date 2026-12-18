@@ -1325,20 +1325,21 @@ test("NCONS-21/22/23: assert prefix rules, trace framing, clear TERM/TTY, and %%
     assert.ok(traceText.includes("at "), traceText);
     assert.ok(!traceText.includes("Console.trace"), traceText);
 
-    const clearOut = [];
-    const clearLogger = new Console({ stdout: { isTTY: true, write(t) { clearOut.push(String(t)); return true; } } });
-    clearLogger.clear();
-    assert.strictEqual(clearOut.join(""), "\x1b[1;1H\x1b[0J");
-
-    const savedTerm = processModule.env.TERM;
-    processModule.env.TERM = "dumb";
+    const prevTerm = processModule.env.TERM;
     const dumbOut = [];
     try {
+        processModule.env.TERM = "xterm";
+        const clearOut = [];
+        const clearLogger = new Console({ stdout: { isTTY: true, write(t) { clearOut.push(String(t)); return true; } } });
+        clearLogger.clear();
+        assert.strictEqual(clearOut.join(""), "\x1b[1;1H\x1b[0J");
+
+        processModule.env.TERM = "dumb";
         const dumbLogger = new Console({ stdout: { isTTY: true, write(t) { dumbOut.push(String(t)); return true; } } });
         dumbLogger.clear();
     } finally {
-        if (savedTerm === undefined) delete processModule.env.TERM;
-        else processModule.env.TERM = savedTerm;
+        if (prevTerm === undefined) delete processModule.env.TERM;
+        else processModule.env.TERM = prevTerm;
     }
     assert.strictEqual(dumbOut.join(""), "");
 });

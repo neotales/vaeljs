@@ -1004,8 +1004,7 @@ impl CcmCore {
         let b0 = ccm_b0(nonce, !aad.is_empty(), tag_len, total);
         let mut mac_state = b0;
         cipher.encrypt_block(&mut mac_state);
-        let mut nonce_buf = [0u8; 16];
-        nonce_buf[..nonce.len()].copy_from_slice(nonce);
+        let nonce_buf: [u8; 16] = std::array::from_fn(|i| nonce.get(i).copied().unwrap_or(0));
         let mut core = Self {
             cipher,
             nonce: nonce_buf,
@@ -3694,10 +3693,10 @@ mod tests {
     #[test]
     fn aggregate_and_open_budgets_are_enforced() {
         let shared = Arc::new(CipherBudget::with_limits(2, 4));
-        let key = [0x81u8; KEY_LEN];
+        let key: [u8; KEY_LEN] = std::array::from_fn(|_| 0x81);
         // CBC buffers a partial block, so buffered bytes stay charged to
         // the aggregate budget (streaming AEAD output is emitted at once).
-        let iv = [0x82u8; CBC_IV_LEN];
+        let iv: [u8; CBC_IV_LEN] = std::array::from_fn(|_| 0x82);
         let limits = CipherLimits {
             max_input: 64,
             max_aad: 64,
@@ -3744,8 +3743,8 @@ mod tests {
     // truncated output from a half-advanced state.
     #[test]
     fn encryptor_decryptor_poisoned_after_budget_failure() {
-        let key = [0x83u8; KEY_LEN];
-        let iv = [0x84u8; GCM_IV_LEN];
+        let key: [u8; KEY_LEN] = std::array::from_fn(|_| 0x83);
+        let iv: [u8; GCM_IV_LEN] = std::array::from_fn(|_| 0x84);
         let limits = CipherLimits {
             max_input: 64,
             max_aad: 64,
@@ -3858,12 +3857,13 @@ mod tests {
         // GCM accepts arbitrary nonce lengths (1..=1024); only empty and
         // oversized nonces are rejected.
         for length in [1usize, 11, 12, 13, 16] {
+            let nonce: Vec<u8> = (0..length).map(|_| 0u8).collect();
             assert!(
                 CipherState::new(
                     CipherDirection::Encrypt,
                     CipherAlgorithm::Aes256Gcm,
                     &key,
-                    &vec![0u8; length],
+                    &nonce,
                     false,
                     CipherLimits::default(),
                     budget(),
@@ -4085,11 +4085,13 @@ mod tests {
         }
 
         // Validation guards
+        let wrong_key: [u8; 32] = std::array::from_fn(|_| 0);
+        let gcm_iv: [u8; 12] = std::array::from_fn(|_| 0);
         assert_eq!(
             cipher_encrypt(
                 SymmetricAlgorithm::Aes128Gcm,
-                &[0u8; 32],
-                &[0u8; 12],
+                &wrong_key,
+                &gcm_iv,
                 None,
                 true,
                 b"hi"
@@ -4098,11 +4100,13 @@ mod tests {
             .code(),
             CipherErrorCode::Key
         );
+        let cbc_key: [u8; 16] = std::array::from_fn(|_| 0);
+        let cbc_iv: [u8; 16] = std::array::from_fn(|_| 0);
         assert_eq!(
             cipher_encrypt(
                 SymmetricAlgorithm::Aes128Cbc,
-                &[0u8; 16],
-                &[0u8; 16],
+                &cbc_key,
+                &cbc_iv,
                 Some(b"aad"),
                 true,
                 b"hi"
@@ -4238,8 +4242,8 @@ mod tests {
     #[test]
     fn ccm_limits_and_tag_policy_are_enforced() {
         // 13-byte nonce => L = 2 => at most 65,535 plaintext bytes.
-        let key = [7u8; 16];
-        let nonce13 = [3u8; 13];
+        let key: [u8; 16] = std::array::from_fn(|_| 7);
+        let nonce13: [u8; 13] = std::array::from_fn(|_| 3);
         let too_long = vec![0u8; 65_536];
         assert_eq!(
             cipher_encrypt(
@@ -4278,12 +4282,13 @@ mod tests {
         );
         // GCM tag lengths outside {4, 8, 12..=16} are rejected.
         for bad_len in [5usize, 6, 7, 9, 10, 11] {
+            let gcm_nonce: [u8; 12] = std::array::from_fn(|_| 0);
             assert_eq!(
                 CipherState::new_symmetric_with_tag_len(
                     CipherDirection::Encrypt,
                     SymmetricAlgorithm::Aes128Gcm,
                     &key,
-                    &[0u8; 12],
+                    &gcm_nonce,
                     false,
                     CipherLimits::default(),
                     budget(),
@@ -4295,12 +4300,13 @@ mod tests {
             );
         }
         // CCM tag lengths must be even.
+        let ccm_nonce: [u8; 11] = std::array::from_fn(|_| 0);
         assert_eq!(
             CipherState::new_symmetric_with_tag_len(
                 CipherDirection::Encrypt,
                 SymmetricAlgorithm::Aes128Ccm,
                 &key,
-                &[0u8; 11],
+                &ccm_nonce,
                 false,
                 CipherLimits::default(),
                 budget(),
@@ -4314,8 +4320,8 @@ mod tests {
 
     #[test]
     fn set_auto_padding_false_after_update_decrypts_held_back_block() {
-        let key = [9u8; 32];
-        let iv = [4u8; 16];
+        let key: [u8; 32] = std::array::from_fn(|_| 9);
+        let iv: [u8; 16] = std::array::from_fn(|_| 4);
         let plaintext = b"0123456789abcdef0123456789abcdef";
         let mut enc = Encryptor::new(CipherAlgorithm::Aes256Cbc, &key, &iv, true).unwrap();
         enc.update(plaintext).unwrap();
@@ -4436,8 +4442,8 @@ mod tests {
 
     #[test]
     fn cbc_update_emits_block_aligned_output_immediately() {
-        let key = [0x42u8; 32];
-        let iv = [0x11u8; 16];
+        let key: [u8; 32] = std::array::from_fn(|_| 0x42);
+        let iv: [u8; 16] = std::array::from_fn(|_| 0x11);
         let mut enc = state(
             CipherDirection::Encrypt,
             CipherAlgorithm::Aes256Cbc,

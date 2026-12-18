@@ -701,12 +701,14 @@ mod tests {
     fn buffered_update_budget_failure_releases_and_poisons() {
         let budget = std::sync::Arc::new(CipherBudget::with_limits(4, 8));
         let mut table = CipherTable::new(CipherLimits::default(), std::sync::Arc::clone(&budget));
+        let key: [u8; KEY_LEN] = std::array::from_fn(|_| 7);
+        let nonce: [u8; 12] = std::array::from_fn(|_| 3);
         let id = table
             .create(
                 CipherDirection::Encrypt,
                 CipherAlgorithm::Aes256Gcm,
-                &[7u8; KEY_LEN],
-                &[3u8; 12],
+                &key,
+                &nonce,
                 false,
             )
             .unwrap();

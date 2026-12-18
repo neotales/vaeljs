@@ -162,7 +162,7 @@ test("crypto surface: subtle, getRandomValues, introspection (NCRYPTO-20/28)", a
     assert.strictEquals(typeof crypto.subtle?.digest, "function");
     assert.strictEquals(crypto.getRandomValues(new Uint8Array(8)).length, 8);
     assert.ok(throwsCode(() => crypto.getRandomValues(new Uint8Array(65537)), "ERR_OUT_OF_RANGE"));
-    assert.ok(crypto.getHashes().includes("sha1"));
+    assert.ok(!crypto.getHashes().includes("sha1"));
     assert.ok(crypto.getHashes().includes("sha256"));
     assert.ok(crypto.getCiphers().includes("chacha20-poly1305"));
     assert.ok(crypto.getCiphers().includes("aes-256-gcm"));
