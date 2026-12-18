@@ -1671,6 +1671,7 @@ fn process_env_snapshot_key_valid(key: &str) -> bool {
 
 /// Win32 per-drive working-directory key (`=C:`): the one legal
 /// `=`-containing environment key, read by `path.win32.resolve`.
+#[cfg(feature = "node-compat")]
 fn is_win32_drive_cwd_key(key: &str) -> bool {
     let bytes = key.as_bytes();
     bytes.len() == 3 && bytes[0] == b'=' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
@@ -2160,10 +2161,11 @@ impl SharedEnvStore {
         if !process_env_snapshot_key_valid(key) || !process_env_value_valid(value) {
             return Ok(());
         }
-        if key.contains('=')
-            && !is_win32_drive_cwd_key(key)
-            && self.existing_value_bytes(key).is_none()
-        {
+        #[cfg(feature = "node-compat")]
+        let is_drive_cwd_key = is_win32_drive_cwd_key(key);
+        #[cfg(not(feature = "node-compat"))]
+        let is_drive_cwd_key = false;
+        if key.contains('=') && !is_drive_cwd_key && self.existing_value_bytes(key).is_none() {
             return Ok(());
         }
         self.check_entry(key, value)?;

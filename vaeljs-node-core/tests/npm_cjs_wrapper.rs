@@ -246,3 +246,124 @@ for (const [index, body] of ['const = ;', '"use strict"; with ({}) {}'].entries(
         );
     }
 }
+
+#[test]
+fn windows_virtual_paths_scope_require_cache() {
+    // Regression for Windows `npm_url_to_virtual_path` output: public
+    // filenames are drive-qualified backslash paths, so `cacheKeyScope`
+    // must strip the drive, accept either separator, and still scope
+    // reads/writes/enumeration to the calling npm instance (including
+    // `@scope/pkg` names) — while `__vael_npm__evil` and drive-relative
+    // spellings stay ordinary local keys. Exercised through the real
+    // wrapper on any host by minting Windows-style public paths.
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/js/npm_cjs.js");
+    let harness = r#"
+const fs = require("node:fs");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const createNpmCjsRuntime = new Function(src + "\nreturn createNpmCjsRuntime;")();
+const mainId = "npm://registry.npmjs.org/pkg/1.0.0/0/index.js";
+const depId = "npm://registry.npmjs.org/pkg/1.0.0/0/dep.js";
+const foreignId = "npm://registry.npmjs.org/other/2.0.0/0/index.js";
+const scopedId = "npm://registry.npmjs.org/@scope/pkg2/1.0.0/0/index.js";
+const publicPaths = new Map([
+  [mainId, "D:\\__vael_npm__\\registry.npmjs.org\\pkg\\1.0.0\\0\\index.js"],
+  [depId, "D:\\__vael_npm__\\registry.npmjs.org\\pkg\\1.0.0\\0\\dep.js"],
+  [foreignId, "D:\\__vael_npm__\\registry.npmjs.org\\other\\2.0.0\\0\\index.js"],
+  [scopedId, "C:\\__vael_npm__\\registry.npmjs.org\\@scope\\pkg2\\1.0.0\\0\\index.js"],
+]);
+const files = new Map();
+files.set(depId, `
+exports.record = module;
+exports.filename = module.filename;
+`);
+files.set(foreignId, `
+exports.filename = module.filename;
+exports.isCached = function () { return require.cache[module.filename] === module; };
+`);
+files.set(scopedId, `
+const BS = String.fromCharCode(92);
+const mainPublic = "D:" + BS + "__vael_npm__" + BS + "registry.npmjs.org" + BS + "pkg" + BS + "1.0.0" + BS + "0" + BS + "index.js";
+exports.filename = module.filename;
+exports.ownCached = require.cache[module.filename] === module;
+exports.hasMain = mainPublic in require.cache;
+`);
+files.set(mainId, `
+const dep = require("./dep.js");
+const foreign = require("foreign");
+const scoped = require("scoped");
+const BS = String.fromCharCode(92);
+const synthetic = "D:" + BS + "__vael_npm__" + BS + "registry.npmjs.org" + BS + "pkg" + BS + "1.0.0" + BS + "0" + BS + "synthetic.js";
+const evil = "D:" + BS + "__vael_npm__evil" + BS + "registry.npmjs.org" + BS + "pkg" + BS + "1.0.0" + BS + "0" + BS + "index.js";
+const driveRelative = "C:__vael_npm__" + BS + "registry.npmjs.org" + BS + "pkg" + BS + "1.0.0" + BS + "0" + BS + "index.js";
+exports.filename = module.filename;
+exports.ownCached = require.cache[module.filename] === module;
+exports.depCached = require.cache[dep.filename] === dep.record;
+exports.hasOwn = module.filename in require.cache;
+exports.keysIncludeOwn = Object.keys(require.cache).includes(module.filename);
+exports.keysIncludeDep = Object.keys(require.cache).includes(dep.filename);
+exports.hasForeign = foreign.filename in require.cache;
+exports.foreignCached = require.cache[foreign.filename] !== undefined;
+exports.keysIncludeForeign = Object.keys(require.cache).includes(foreign.filename);
+exports.hasScoped = scoped.filename in require.cache;
+exports.scopedCached = require.cache[scoped.filename] !== undefined;
+exports.evilPresent = evil in require.cache;
+exports.driveRelativePresent = driveRelative in require.cache;
+try { require.cache[evil] = { hijacked: true }; } catch (_err) {}
+exports.evilAfterWrite = require.cache[evil] !== undefined;
+require.cache[synthetic] = { synthetic: true };
+exports.syntheticVisible = !!(require.cache[synthetic] && require.cache[synthetic].synthetic === true);
+exports.syntheticEnumerated = Object.keys(require.cache).includes(synthetic);
+delete require.cache[foreign.filename];
+exports.foreignStillCached = foreign.isCached();
+exports.scopedOwnCached = scoped.ownCached;
+exports.scopedHasMain = scoped.hasMain;
+`);
+const host = {
+  npmFilePath(id) { return publicPaths.has(id) ? publicPaths.get(id) : id; },
+  resolveCjs(parentId, specifier) {
+    let id = null;
+    if (specifier === "foreign") id = foreignId;
+    else if (specifier === "scoped") id = scopedId;
+    else if (specifier === "./dep.js") id = depId;
+    else throw new Error("unexpected specifier " + specifier);
+    return { kind: "cjs", id, dirname: publicPaths.get(id) };
+  },
+  loadCjsSource(id) {
+    const text = files.get(id);
+    if (text === undefined) throw new Error("missing " + id);
+    return text;
+  },
+  canCreateRequire() { return { allowed: false }; },
+  allowFacade(url) { return { allowed: files.has(url), dirname: url.slice(0, url.lastIndexOf("/")) }; },
+};
+const runtime = createNpmCjsRuntime(host, () => undefined);
+const main = runtime.requireNpm(mainId);
+function check(cond, label) {
+  if (!cond) throw new Error(label + ": " + JSON.stringify(main));
+}
+check(main.filename === publicPaths.get(mainId), "main filename is the windows public path");
+check(main.ownCached && main.hasOwn && main.keysIncludeOwn, "own windows cache record");
+check(main.depCached && main.keysIncludeDep, "same-instance windows dep record");
+check(!main.hasForeign && !main.foreignCached && !main.keysIncludeForeign, "foreign windows record leaked");
+check(!main.hasScoped && !main.scopedCached, "scoped windows record leaked into unscoped");
+check(!main.evilPresent && !main.evilAfterWrite, "vael_npm__evil boundary leaked or writable");
+check(!main.driveRelativePresent, "drive-relative spelling leaked");
+check(main.syntheticVisible && main.syntheticEnumerated, "own synthetic windows write");
+check(main.foreignStillCached, "foreign delete removed its record");
+check(main.scopedOwnCached, "scoped own windows cache record");
+check(!main.scopedHasMain, "unscoped record leaked into scoped instance");
+"#;
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(harness)
+        .arg(source)
+        .output()
+        .expect("node is required to check the CJS wrapper");
+    if !output.status.success() {
+        panic!(
+            "windows cache scope check failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

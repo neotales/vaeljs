@@ -5135,6 +5135,12 @@ mod tests {
         assert!(transport.is_open(), "live idle socket must report open");
         // Unexpected pending bytes also mean "do not reuse".
         peer.write_all(b"x").unwrap();
+        // Loopback delivery can lag a tick on loaded/macOS runners;
+        // poll briefly instead of asserting on the first probe.
+        let pending_deadline = Instant::now() + Duration::from_millis(200);
+        while transport.is_open() && Instant::now() < pending_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(!transport.is_open(), "pending garbage must report closed");
         drop(peer);
         // Clean EOF (peer closed with nothing pending) also reports closed.
@@ -5152,6 +5158,11 @@ mod tests {
         };
         assert!(eof_transport.is_open(), "live socket must report open");
         drop(peer3);
+        // As above, EOF delivery over loopback can lag briefly.
+        let eof_deadline = Instant::now() + Duration::from_millis(200);
+        while eof_transport.is_open() && Instant::now() < eof_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(!eof_transport.is_open(), "EOF socket must report closed");
         // Non-direct transports never report open, even on a live socket.
         let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

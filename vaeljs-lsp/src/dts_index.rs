@@ -644,7 +644,7 @@ mod tests {
         let index = DtsIndex::build_v8();
         let vael_count = index.vael_specifiers().count();
         let node_count = index.node_specifiers().count();
-        assert_eq!(vael_count, 79, "expected 79 V8 vael:* modules");
+        assert_eq!(vael_count, 86, "expected 86 V8 vael:* modules");
         let documented_node = expected_exports(Profile::V8)
             .iter()
             .filter(|module| module.specifier.starts_with("node:"))
@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn indexes_lite_profile_modules() {
         let index = DtsIndex::build(Profile::Lite);
-        assert_eq!(index.vael_specifiers().count(), 71);
+        assert_eq!(index.vael_specifiers().count(), 78);
         let supported = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES;
         let node_set: BTreeSet<&str> = index.node_specifiers().collect();
         for canonical in supported {

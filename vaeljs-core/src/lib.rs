@@ -488,6 +488,7 @@ mod nss_limit;
 mod os;
 mod path;
 #[cfg(any(
+    feature = "node-compat",
     feature = "vael-unix",
     feature = "vael-linux",
     feature = "vael-darwin",

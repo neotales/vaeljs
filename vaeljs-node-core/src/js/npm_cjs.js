@@ -139,6 +139,28 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         return found;
     }
 
+    // Same walk accepting either separator, for virtual filenames the
+    // host renders with the platform separator (`\` on Windows).
+    function separatorOffset(text, from, nth) {
+        let offset = from;
+        let found = -1;
+        for (let count = 0; count < nth; count += 1) {
+            const slash = indexOfFrom(text, "/", offset);
+            const backslash = indexOfFrom(text, "\\", offset);
+            if (slash === -1) found = backslash;
+            else if (backslash === -1) found = slash;
+            else found = slash < backslash ? slash : backslash;
+            if (found === -1) return -1;
+            offset = found + 1;
+        }
+        return found;
+    }
+
+    function isSeparatorAt(text, index) {
+        const ch = slice(text, index, index + 1);
+        return ch === "/" || ch === "\\";
+    }
+
     // Isolated cache storage. Each package instance scope owns a null-prototype
     // object; there is no shared Map, so no Map.prototype method is dispatched
     // after guest code runs. `cacheStores` maps scope -> store, `cacheViews`
@@ -338,25 +360,31 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     // `Symbol.split` and `Array.prototype.slice` would run species
     // construction; a guest that replaces either one must not be able to change
     // which scope a record is filed under, nor make one hook observe the ids.
-    function instanceScope(id, prefix = "npm://") {
-        if (typeof id !== "string" || !startsWith(id, prefix)) return "local";
-        const rest = slice(id, prefix.length);
+    function scopeFromRest(rest, offsetFn) {
         // The host is the first segment and must be non-empty.
-        const hostEnd = indexOf(rest, "/");
+        const hostEnd = offsetFn(rest, 0, 1);
         if (hostEnd <= 0) return null;
         // A scoped name is two segments (`@scope/name`), so it needs one more
         // delimiter between the host and the version than an unscoped name.
         const scoped = startsWith(slice(rest, hostEnd + 1), "@");
-        const nameEnd = slashOffset(rest, hostEnd + 1, scoped ? 2 : 1);
+        const nameEnd = offsetFn(rest, hostEnd + 1, scoped ? 2 : 1);
         if (nameEnd === -1) return null;
-        const versionEnd = slashOffset(rest, nameEnd + 1, 1);
+        const versionEnd = offsetFn(rest, nameEnd + 1, 1);
         if (versionEnd === -1) return null;
-        const ctxEnd = slashOffset(rest, versionEnd + 1, 1);
+        const ctxEnd = offsetFn(rest, versionEnd + 1, 1);
         const ctx = ctxEnd === -1 ? slice(rest, versionEnd + 1) : slice(rest, versionEnd + 1, ctxEnd);
+        // Rebuild a scoped name with `/` between its two segments so a
+        // Windows virtual path (`@scope\pkg`) scopes identically to the
+        // canonical `npm://` id (`@scope/pkg`).
+        let name = slice(rest, hostEnd + 1, nameEnd);
+        if (scoped) {
+            const scopeEnd = offsetFn(rest, hostEnd + 1, 1);
+            name = slice(rest, hostEnd + 1, scopeEnd) + "/" + slice(rest, scopeEnd + 1, nameEnd);
+        }
         return (
             slice(rest, 0, hostEnd) +
             "/" +
-            slice(rest, hostEnd + 1, nameEnd) +
+            name +
             "/" +
             slice(rest, nameEnd + 1, versionEnd) +
             "/" +
@@ -364,10 +392,45 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         );
     }
 
+    function instanceScope(id, prefix = "npm://") {
+        if (typeof id !== "string" || !startsWith(id, prefix)) return "local";
+        return scopeFromRest(slice(id, prefix.length), slashOffset);
+    }
+
+    // Scope of a public cache key. Keys are the filenames `npmFilePath`
+    // minted: on Windows a drive-qualified backslash path below the
+    // virtual root (`D:\__vael_npm__\host\pkg\1.0.0\0\index.js`), on
+    // POSIX a rooted forward-slash path. Mirror the Rust
+    // `strip_virtual_root`: strip an optional ASCII drive prefix, accept
+    // either separator, and require a rooted `__vael_npm__` component
+    // (so `/__vael_npm__evil/…`, unrooted `__vael_npm__/…`, and
+    // drive-relative `C:__vael_npm__/…` are ordinary local keys, never
+    // an npm instance scope).
+    function virtualInstanceScope(key) {
+        if (typeof key !== "string") return "local";
+        let start = 0;
+        if (key.length >= 2 && charCodeAt(key, 1) === 58) {
+            const first = charCodeAt(key, 0);
+            const isDriveLetter = (first >= 65 && first <= 90) || (first >= 97 && first <= 122);
+            if (isDriveLetter) {
+                if (!isSeparatorAt(key, 2)) return "local";
+                start = 2;
+            }
+        }
+        if (!isSeparatorAt(key, start)) return "local";
+        while (isSeparatorAt(key, start)) start += 1;
+        const root = "__vael_npm__";
+        if (!startsWith(slice(key, start), root)) return "local";
+        const afterRoot = start + root.length;
+        if (afterRoot < key.length && !isSeparatorAt(key, afterRoot)) return "local";
+        if (afterRoot >= key.length) return null;
+        return scopeFromRest(slice(key, afterRoot + 1), separatorOffset);
+    }
+
     function cacheKeyScope(key) {
         if (npmFilePath === null) return instanceScope(key);
         if (typeof key === "string" && startsWith(key, "npm://")) return null;
-        return instanceScope(key, "/__vael_npm__/");
+        return virtualInstanceScope(key);
     }
 
     function stripBom(source) {

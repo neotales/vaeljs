@@ -49,6 +49,7 @@ import {
   statSync,
 } from "vael:fs";
 import { resolve } from "vael:path";
+import { stdout } from "vael:stdio";
 
 // Observed per-file wall times (seconds, Lite CLI baseline runs
 // 50226273332 / 50230056268 in the Tier 3 plan), rounded to descending
@@ -84,6 +85,12 @@ export const DEFAULT_TIMEOUT_MS = 720000;
 export interface RunnerIo {
   log: (message: string) => void;
   error: (message: string) => void;
+  /**
+   * Write raw text to stdout with NO added newline. Optional so log-only
+   * test doubles keep working; `emitWorkerOutput` falls back to `log`
+   * (newline boundaries only) when `write` is absent.
+   */
+  write?: (text: string) => void;
 }
 
 export interface WorkerResult {
@@ -99,6 +106,11 @@ export interface WorkerResult {
 const defaultIo: RunnerIo = {
   log: (message) => console.log(message),
   error: (message) => console.error(message),
+  // Raw UTF-8 to stdout, no appended newline (verified on vjs/vjs-lite:
+  // `stdout.writeSync` from `vael:stdio` accepts a Uint8Array).
+  write: (text) => {
+    stdout.writeSync(new TextEncoder().encode(text));
+  },
 };
 
 /** Normalise a path for set comparisons (forward slashes). */
@@ -267,6 +279,68 @@ export function loadWeights(path?: string): Record<string, number> {
     weights[key] = num;
   }
   return weights;
+}
+
+/** Chunk cap in UTF-16 code units; keeps every console/write call small. */
+const EMIT_CHUNK = 4096;
+
+/**
+ * End index (exclusive) of the chunk starting at `start`, capped at
+ * `start + EMIT_CHUNK`. If the cut would land right after a high
+ * surrogate followed by a low surrogate, step back by 1 so a surrogate
+ * pair (e.g. a non-BMP emoji) is never split across chunks — a lone
+ * surrogate half is invalid text and can corrupt downstream encoding.
+ */
+function chunkEnd(text: string, start: number): number {
+  let end = Math.min(start + EMIT_CHUNK, text.length);
+  if (end < text.length) {
+    const prev = text.charCodeAt(end - 1);
+    const next = text.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      end -= 1;
+    }
+  }
+  return end;
+}
+
+/**
+ * Emit one worker's buffered output without ever handing `vael:console`
+ * a single long string: `console.log` truncates arguments past ~16 KiB
+ * (`... (N more characters)`), which would silently hide the tail
+ * (often the failure) of a large worker run.
+ *
+ * When `io.write` is available (the default), the EXACT text — lines
+ * and final newline, zero spurious mid-line newlines — is written in
+ * <=4096-code-unit chunks that never split a surrogate pair, so the
+ * concatenation of chunks is byte-for-byte the original output.
+ *
+ * Log-only `io` doubles without `write` keep a fallback that splits on
+ * newline boundaries (one `io.log` per line, empty lines preserved);
+ * only a line longer than the chunk cap is forced into multiple
+ * `io.log` calls, which unavoidably insert newlines mid-line.
+ */
+export function emitWorkerOutput(output: string, io: RunnerIo = defaultIo): void {
+  if (output.length === 0) return;
+  if (typeof io.write === "function") {
+    for (let start = 0; start < output.length;) {
+      const end = chunkEnd(output, start);
+      io.write(output.slice(start, end));
+      start = end;
+    }
+    return;
+  }
+  const text = output.endsWith("\n") ? output.slice(0, -1) : output;
+  for (const line of text.split("\n")) {
+    if (line.length === 0) {
+      io.log("");
+      continue;
+    }
+    for (let start = 0; start < line.length;) {
+      const end = chunkEnd(line, start);
+      io.log(line.slice(start, end));
+      start = end;
+    }
+  }
 }
 
 export function printPlan(
@@ -551,7 +625,7 @@ export async function main(
       io.log(`--- ${head}, OK ---`);
     }
     if (result.output.length > 0) {
-      io.log(result.output.endsWith("\n") ? result.output.slice(0, -1) : result.output);
+      emitWorkerOutput(result.output, io);
     }
   }
   if (failed) {

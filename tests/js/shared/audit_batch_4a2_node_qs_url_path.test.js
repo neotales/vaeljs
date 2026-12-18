@@ -22,6 +22,36 @@ const throwsCode = (fn, code, ctor = TypeError) => {
     return caught;
 };
 
+// `win32.resolve`/`relative`/`toNamespacedPath` read `process.cwd()`
+// (see `validatedEncodedCwd` in node_compat.js), so pinning it makes
+// the cross-dialect expectations host-independent: a POSIX-style cwd
+// has no drive letter, while a Windows CI cwd (`D:\...`) roots
+// device-less paths on that drive. Tests below pin both spellings.
+const withCwd = (cwd, fn) => {
+    const origCwd = process.cwd;
+    try {
+        process.cwd = () => cwd;
+        return fn();
+    } finally {
+        process.cwd = origCwd;
+    }
+};
+
+// Save/restore any pre-existing `=C:` entry (a Windows host may seed
+// per-drive entries itself) instead of deleting it unconditionally.
+const withDriveEnv = (value, fn) => {
+    const hadC = "=C:" in process.env;
+    const origC = process.env["=C:"];
+    if (value === undefined) delete process.env["=C:"];
+    else process.env["=C:"] = value;
+    try {
+        return fn();
+    } finally {
+        if (hadC) process.env["=C:"] = origC;
+        else delete process.env["=C:"];
+    }
+};
+
 // ---------------------------------------------------------------------------
 // node:querystring
 // ---------------------------------------------------------------------------
@@ -334,19 +364,42 @@ test("NPATH-02 Windows reserved device names", () => {
 });
 
 test("NPATH-04/05 cross-dialect resolve and relative do not throw", () => {
-    const cwdBack = process.cwd().split("/").join("\\");
-    assert.equal(win32.resolve(), cwdBack);
-    assert.equal(win32.resolve("a"), `${cwdBack}\\a`);
-    assert.equal(win32.resolve("/a"), "\\a");
-    assert.equal(win32.resolve("\\a"), "\\a");
-    assert.equal(win32.resolve("C:foo"), `C:${cwdBack}\\foo`);
-    assert.equal(win32.relative("/a", "/a"), "");
-    assert.equal(win32.relative("\\a", "\\a"), "");
-    assert.equal(win32.relative("C:", "C:"), "");
-    assert.equal(win32.relative("a", "a"), "");
-    assert.equal(win32.relative("a", "C:\\b"), "C:\\b");
-    assert.equal(posix.relative("/a", "/a"), "");
-    assert.equal(posix.relative("a", "a"), "");
+    // POSIX-style cwd (no drive letter): device-less rooted paths stay
+    // device-less and `C:foo` falls back to the cwd spelling.
+    withCwd("/vael-posix-cwd", () => {
+        const cwdBack = "\\vael-posix-cwd";
+        assert.equal(win32.resolve(), cwdBack);
+        assert.equal(win32.resolve("a"), `${cwdBack}\\a`);
+        assert.equal(win32.resolve("/a"), "\\a");
+        assert.equal(win32.resolve("\\a"), "\\a");
+        withDriveEnv(undefined, () => {
+            assert.equal(win32.resolve("C:foo"), `C:${cwdBack}\\foo`);
+        });
+        assert.equal(win32.relative("/a", "/a"), "");
+        assert.equal(win32.relative("\\a", "\\a"), "");
+        assert.equal(win32.relative("C:", "C:"), "");
+        assert.equal(win32.relative("a", "a"), "");
+        assert.equal(win32.relative("a", "C:\\b"), "C:\\b");
+        assert.equal(posix.relative("/a", "/a"), "");
+        assert.equal(posix.relative("a", "a"), "");
+    });
+    // Windows drive cwd (as on a `win32` CI host): rooted paths take
+    // the cwd drive, `C:foo` falls back to the `C:\` root (no `=C:`
+    // entry is set here), and a cross-drive relative stays absolute.
+    withCwd("D:\\vael-win-cwd", () => {
+        assert.equal(win32.resolve(), "D:\\vael-win-cwd");
+        assert.equal(win32.resolve("a"), "D:\\vael-win-cwd\\a");
+        assert.equal(win32.resolve("/a"), "D:\\a");
+        assert.equal(win32.resolve("\\a"), "D:\\a");
+        withDriveEnv(undefined, () => {
+            assert.equal(win32.resolve("C:foo"), "C:\\foo");
+        });
+        assert.equal(win32.relative("/a", "/a"), "");
+        assert.equal(win32.relative("\\a", "\\a"), "");
+        assert.equal(win32.relative("C:", "C:"), "");
+        assert.equal(win32.relative("a", "a"), "");
+        assert.equal(win32.relative("a", "C:\\b"), "C:\\b");
+    });
 });
 
 test("NPATH-06 dirname/parse preserve repeated separators", () => {
@@ -385,12 +438,26 @@ test("NPATH-08 device namespaces", () => {
     assert.equal(win32.normalize("\\\\.\\CON"), "\\\\.\\CON");
     assert.equal(win32.normalize("\\\\?\\C:\\..\\..\\Windows"), "\\\\?\\Windows");
     assert.equal(win32.join("\\\\?\\COM1:"), "\\\\?\\COM1:");
-    assert.equal(win32.resolve("\\\\"), "\\");
+    // `\\` alone is the device-less root under a POSIX cwd, but the
+    // cwd drive's root under a Windows drive cwd.
+    withCwd("/vael-posix-cwd", () => {
+        assert.equal(win32.resolve("\\\\"), "\\");
+    });
+    withCwd("D:\\vael-win-cwd", () => {
+        assert.equal(win32.resolve("\\\\"), "D:\\");
+    });
 });
 
 test("NPATH-09 toNamespacedPath resolves like Node", () => {
-    const cwdBack = process.cwd().split("/").join("\\");
-    assert.equal(win32.toNamespacedPath("a"), `${cwdBack}\\a`);
+    // Under a POSIX cwd the resolved relative path has no drive and
+    // stays unprefixed; under a Windows drive cwd it resolves onto
+    // that drive and gains the `\\?\` prefix.
+    withCwd("/vael-posix-cwd", () => {
+        assert.equal(win32.toNamespacedPath("a"), "\\vael-posix-cwd\\a");
+    });
+    withCwd("D:\\vael-win-cwd", () => {
+        assert.equal(win32.toNamespacedPath("a"), "\\\\?\\D:\\vael-win-cwd\\a");
+    });
     assert.equal(win32.toNamespacedPath("C:\\a\\b\\"), "\\\\?\\C:\\a\\b");
     assert.equal(win32.toNamespacedPath("\\\\?\\C:\\a\\..\\..\\b"), "\\\\?\\b");
     assert.equal(posix.toNamespacedPath(123), 123);
@@ -492,10 +559,21 @@ test("R2 H1 matchesGlob metering: unclosed brackets and wide extglob", () => {
 });
 
 test("R2 H2 win32.relative rooted paths never panic; posix empty cwd", () => {
-    assert.equal(win32.relative("/abc", "/ab"), "");
-    assert.equal(win32.relative("/ab", "/abc"), "c");
-    assert.equal(win32.relative("\\abc", "\\ab"), "");
-    assert.equal(win32.relative("\\ab", "\\abc"), "c");
+    // Device-less rooted paths only yield the clamped `""`/`"c"`
+    // results under a POSIX cwd; a Windows drive cwd roots both
+    // endpoints on that drive, yielding ordinary `..\` relatives.
+    withCwd("/vael-posix-cwd", () => {
+        assert.equal(win32.relative("/abc", "/ab"), "");
+        assert.equal(win32.relative("/ab", "/abc"), "c");
+        assert.equal(win32.relative("\\abc", "\\ab"), "");
+        assert.equal(win32.relative("\\ab", "\\abc"), "c");
+    });
+    withCwd("D:\\vael-win-cwd", () => {
+        assert.equal(win32.relative("/abc", "/ab"), "..\\ab");
+        assert.equal(win32.relative("/ab", "/abc"), "..\\abc");
+        assert.equal(win32.relative("\\abc", "\\ab"), "..\\ab");
+        assert.equal(win32.relative("\\ab", "\\abc"), "..\\abc");
+    });
     const origCwd = process.cwd;
     try {
         process.cwd = () => "é";
@@ -508,13 +586,10 @@ test("R2 H2 win32.relative rooted paths never panic; posix empty cwd", () => {
 });
 
 test("R2 M1 win32 per-drive cwd reads process.env overlay (=C:)", () => {
-    process.env["=C:"] = "C:\\overlay";
-    try {
+    withDriveEnv("C:\\overlay", () => {
         assert.equal(win32.resolve("C:foo"), "C:\\overlay\\foo");
         assert.equal(win32.relative("C:foo", "C:\\overlay\\foo"), "");
-    } finally {
-        delete process.env["=C:"];
-    }
+    });
 });
 
 test("R2 L1 win32 device namespaces and reserved names", () => {
@@ -679,32 +754,34 @@ test("R3 matchesGlob decodes sentinel units for ?, classes, and ranges", () => {
 });
 
 test("R3 win32 =C: env values round-trip sentinel characters", () => {
-    process.env["=C:"] = "C:\\dir\uE0000D800";
-    try {
+    withDriveEnv("C:\\dir\uE0000D800", () => {
         assert.equal(win32.resolve("C:foo"), "C:\\dir\uE0000D800\\foo");
-    } finally {
-        delete process.env["=C:"];
-    }
-    process.env["=C:"] = "C:\\\uE000\uE000";
-    try {
+    });
+    withDriveEnv("C:\\\uE000\uE000", () => {
         assert.equal(win32.resolve("C:foo"), "C:\\\uE000\uE000\\foo");
         assert.equal(win32.relative("C:foo", "C:\\\uE000\uE000\\foo"), "");
-    } finally {
-        delete process.env["=C:"];
-    }
+    });
     // POSIX dialects never consult per-drive env entries.
-    process.env["=C:"] = "C:\\dir";
-    try {
+    withDriveEnv("C:\\dir", () => {
         assert.equal(posix.resolve("/tmp/x"), "/tmp/x");
-    } finally {
-        delete process.env["=C:"];
-    }
+    });
 });
 
 test("R3 win32.relative rooted sentinel segment matches Node", () => {
-    assert.equal(win32.relative("/\uE000", "/\uE000x"), "..\uE000x");
-    assert.equal(win32.relative("/\uE000x", "/\uE000"), "..\uE000");
-    assert.equal(win32.relative("/ab", "/abc"), "c");
+    withCwd("/vael-posix-cwd", () => {
+        assert.equal(win32.relative("/\uE000", "/\uE000x"), "..\uE000x");
+        assert.equal(win32.relative("/\uE000x", "/\uE000"), "..\uE000");
+        assert.equal(win32.relative("/ab", "/abc"), "c");
+    });
+    // Same rooted inputs under a Windows drive cwd root on that
+    // drive, so `/ab` -> `/abc` is an ordinary `..\abc` relative —
+    // and the sentinel pair gains the separator the device-less
+    // clamped-slice result lacks (`..\<E000>x`).
+    withCwd("D:\\vael-win-cwd", () => {
+        assert.equal(win32.relative("/\uE000", "/\uE000x"), "..\\\uE000x");
+        assert.equal(win32.relative("/\uE000x", "/\uE000"), "..\\\uE000");
+        assert.equal(win32.relative("/ab", "/abc"), "..\\abc");
+    });
 });
 
 test("R3 URLSearchParams budget counts UTF-8 bytes incrementally", () => {

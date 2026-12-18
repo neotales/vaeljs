@@ -29,6 +29,7 @@ import { exec } from "vael:exec";
 import {
   DEFAULT_TIMEOUT_MS,
   discover,
+  emitWorkerOutput,
   isFile,
   loadWeights,
   main,
@@ -42,17 +43,37 @@ import type { RunnerIo } from "./run-js-tests-parallel-lib.ts";
 // executable on both `vjs` and `vjs-lite` (verified), on Unix and Windows.
 const ENGINE: string = process.execPath ?? process.argv[0];
 
-function capturingIo(): { io: RunnerIo; out: string[]; err: string[] } {
+function capturingIo(): { io: RunnerIo; out: string[]; err: string[]; written: string[] } {
   const out: string[] = [];
   const err: string[] = [];
+  const written: string[] = [];
   return {
     out,
     err,
+    written,
     io: {
       log: (message) => out.push(message),
       error: (message) => err.push(message),
+      // Raw-write capture: `written.join("")` must reconstruct emitted
+      // worker output exactly (no spurious newlines from `log`).
+      write: (text) => written.push(text),
     },
   };
+}
+
+/** True if `text` contains a lone (unpaired) UTF-16 surrogate. */
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : -1;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function writeFile(path: string, text = ""): string {
@@ -259,6 +280,78 @@ test("resolveBinary: appends .exe only when the bare path is not a file", async 
   });
 });
 
+// --- Worker output emission (no vael:console truncation) ---
+
+test("emitWorkerOutput: >20 KiB multi-line output is emitted completely in small chunks", () => {
+  const lines = Array.from({ length: 600 }, (_, i) => `line ${i} ${"x".repeat(40)}`);
+  // One very long single line too: even that must be chunked, not truncated.
+  lines.push("tail-" + "y".repeat(9000));
+  lines.push("final failure marker");
+  const output = lines.join("\n") + "\n";
+  assert.ok(output.length > 20 * 1024, `fixture too small: ${output.length}`);
+  const { io, out, written } = capturingIo();
+  emitWorkerOutput(output, io);
+  assert.strictEquals(out.length, 0, "write path must not go through log (no spurious newlines)");
+  assert.ok(written.every((chunk) => chunk.length <= 4096), "a chunk exceeded 4 KiB and could be truncated by vael:console");
+  assert.ok(written.every((chunk) => !hasLoneSurrogate(chunk)), "a chunk split a surrogate pair");
+  // Exact reconstruction: lines + final newline, nothing dropped,
+  // nothing inserted (the >9,000-char line gains zero newlines).
+  const joined = written.join("");
+  assert.strictEquals(joined, output);
+  assert.strictEquals(joined.split("\n").length, output.split("\n").length);
+  assert.ok(joined.includes("line 0"), joined.slice(0, 80));
+  assert.ok(joined.includes("final failure marker"), joined.slice(-80));
+  assert.ok(!joined.includes("more characters"), "output was truncated");
+});
+
+test("emitWorkerOutput: exact reconstruction and no split surrogate pair at the 4096 boundary", () => {
+  // (a) >20 KiB output with a >9,000-char single line reconstructs
+  // identically, including the final newline.
+  const longLine = "z".repeat(9005);
+  const outputA = `${longLine}\n${"q".repeat(20000)}\nend\n`;
+  assert.ok(outputA.length > 20 * 1024, `fixture too small: ${outputA.length}`);
+  const capA = capturingIo();
+  emitWorkerOutput(outputA, capA.io);
+  assert.strictEquals(capA.written.join(""), outputA);
+  assert.ok(capA.written.every((chunk) => chunk.length <= 4096 && !hasLoneSurrogate(chunk)));
+
+  // (b) Emoji straddling the 4096 code-unit boundary: 4095 x "a", then
+  // U+1F600 (high surrogate at index 4095, low at 4096). The first chunk
+  // must step back to 4095 so the pair is never split across chunks.
+  const line = "a".repeat(4095) + "😀" + "b".repeat(100);
+  const outputB = line + "\n";
+  const capB = capturingIo();
+  emitWorkerOutput(outputB, capB.io);
+  assert.strictEquals(capB.written.join(""), outputB);
+  assert.ok(capB.written.every((chunk) => !hasLoneSurrogate(chunk)), "a chunk contains a lone surrogate");
+  assert.strictEquals(capB.written[0].length, 4095);
+  assert.ok(capB.written[0].endsWith("a"), "first chunk must end before the emoji");
+  assert.ok(capB.written[1].startsWith("😀"), `second chunk must start with the intact emoji, got ${JSON.stringify(capB.written[1].slice(0, 4))}`);
+});
+
+test("emitWorkerOutput: empty lines survive and a trailing newline adds none", () => {
+  const { io, written } = capturingIo();
+  emitWorkerOutput("a\n\nb\n", io);
+  assert.strictEquals(written.join(""), "a\n\nb\n");
+});
+
+test("emitWorkerOutput: log-only io falls back to newline boundaries, surrogate-safe chunks", () => {
+  const logged: string[] = [];
+  const io: RunnerIo = {
+    log: (message) => logged.push(message),
+    error: () => {},
+  };
+  emitWorkerOutput("a\n\nb\n", io);
+  assert.strictEquals(JSON.stringify(logged), JSON.stringify(["a", "", "b"]));
+  // Forced chunking of a long line still never splits a surrogate pair.
+  logged.length = 0;
+  const line = "a".repeat(4095) + "😀" + "b".repeat(100);
+  emitWorkerOutput(line + "\n", io);
+  assert.ok(logged.every((chunk) => chunk.length <= 4096 && !hasLoneSurrogate(chunk)));
+  assert.strictEquals(logged[0].length, 4095);
+  assert.ok(logged[1].startsWith("😀"));
+});
+
 // --- Integration through main() with the current engine as --binary ---
 
 test("main: success across 2 workers with isolated, cleaned temp dirs", async () => {
@@ -270,7 +363,7 @@ test("main: success across 2 workers with isolated, cleaned temp dirs", async ()
     const proof = join(root, "proof.txt");
     process.env.FAKE_PROOF = proof;
     try {
-      const { io, out, err } = capturingIo();
+      const { io, out, err, written } = capturingIo();
       const rc = await main(
         [
           "--binary", ENGINE,
@@ -280,8 +373,10 @@ test("main: success across 2 workers with isolated, cleaned temp dirs", async ()
         ],
         io,
       );
-      assert.strictEquals(rc, 0, out.join("\n") + err.join("\n"));
-      const text = out.join("\n");
+      assert.strictEquals(rc, 0, out.join("\n") + written.join("") + err.join("\n"));
+      // Worker output now arrives via raw `write` (exact text, no added
+      // newlines); headers/summary still arrive via `log`.
+      const text = out.join("\n") + written.join("");
       // One "FAKE done" line per file (5 files), buffered across 2 workers.
       assert.strictEquals(text.split("FAKE done").length - 1, 5);
       assert.ok(text.includes("worker 1:"));

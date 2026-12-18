@@ -38,6 +38,19 @@ use deno_core::v8::ValueSerializerHelper as _;
 /// only at the end of validation — so
 /// `Object.setPrototypeOf("abc"[Symbol.iterator](), null)` is
 /// rejected overall.
+#[cfg_attr(
+    not(any(
+        feature = "vael-unix",
+        feature = "vael-linux",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
+        feature = "vael-freebsd",
+        feature = "vael-os-facades",
+        feature = "vael-win32",
+        feature = "vael-win32-pe"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn is_plain_object_v8(
     scope: &v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
@@ -159,6 +172,19 @@ impl v8::ValueSerializerImpl for CloneProbe {
 ///   `[0xFF, version, 0x6F, ...]` — the top-level object was a
 ///   plain object, so it is ACCEPTED here (the nested value is
 ///   validated separately by the caller's field handlers).
+#[cfg_attr(
+    not(any(
+        feature = "vael-unix",
+        feature = "vael-linux",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
+        feature = "vael-freebsd",
+        feature = "vael-os-facades",
+        feature = "vael-win32",
+        feature = "vael-win32-pe"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn is_plain_object_post_validate_v8(
     scope: &v8::PinScope<'_, '_>,
     object: v8::Local<'_, v8::Object>,

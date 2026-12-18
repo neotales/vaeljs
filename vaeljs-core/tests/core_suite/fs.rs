@@ -1113,24 +1113,41 @@ if (error?.code !== "VAEL_FS_ABORTED" || error.cause !== "native-stop") throw ne
 #[cfg(all(unix, feature = "node-compat"))]
 #[test]
 fn fs_native_lock_wait_is_async_and_handle_stays_busy() {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("locked");
+    // Marker the in-isolate 10ms timer writes when it fires. The unlock
+    // thread releases the lock ONLY after this appears, so the lock is
+    // guaranteed held while `file.lock()` starts and while the
+    // synchronous `file.close()` below must throw
+    // `VAEL_FS_BAD_RESOURCE` — no startup/timing race (the previous
+    // fixed 500ms sleep could lose to slow CI V8 startup).
+    let timer_fired_path = dir.path().join("timer_fired");
     let file = std::fs::File::create(&path).unwrap();
     file.lock().unwrap();
+    let unlock_marker = timer_fired_path.clone();
     let unlock = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(200));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !unlock_marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timer_fired marker never appeared; 10ms JS timer did not run"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         file.unlock().unwrap();
     });
     let path = serde_json::to_string(path.to_str().unwrap()).unwrap();
+    let timer_fired = serde_json::to_string(timer_fired_path.to_str().unwrap()).unwrap();
     let result = Runtime::new().unwrap().run_source(
         "lock-fs.mjs",
         &format!(
             r#"
 import * as fs from "vael:fs";
 const file = fs.openSync({path});
+const firedPath = {timer_fired};
 let fired = false;
-setTimeout(() => {{ fired = true; }}, 10);
+setTimeout(() => {{ fired = true; fs.writeTextFileSync(firedPath, "1"); }}, 10);
 const pending = file.lock();
 let busy = false;
 try {{ file.close(); }} catch (error) {{ busy = error.code === "VAEL_FS_BAD_RESOURCE"; }}

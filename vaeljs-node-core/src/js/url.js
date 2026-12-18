@@ -38,6 +38,12 @@
     SPECIAL_AUTHORITY_PROTOCOLS["ws:"] = true;
     SPECIAL_AUTHORITY_PROTOCOLS["wss:"] = true;
 
+    // Node's legacy `url.parse` treats `javascript:` as an opaque scheme:
+    // its remainder is neither authority-parsed nor legacy-escaped. This
+    // is a syntax rule from Node's parser, not a security filter.
+    const LEGACY_OPAQUE_UNESCAPED_PROTOCOLS = objectCreate(null);
+    LEGACY_OPAQUE_UNESCAPED_PROTOCOLS["javascript:"] = true;
+
     function Url() {
         this.protocol = null;
         this.slashes = null;
@@ -523,6 +529,7 @@
         const denote = !!slashesDenoteHost;
         const slashed = !!(out.protocol && SLASHED_PROTOCOLS[out.protocol]);
         const specialAuthority = !!(out.protocol && SPECIAL_AUTHORITY_PROTOCOLS[out.protocol]);
+        const opaqueUnescaped = !!(out.protocol && LEGACY_OPAQUE_UNESCAPED_PROTOCOLS[out.protocol]);
         const hasSlashSlash = stringStartsWith(rest, "//");
         const parseAuthority = () => {
             // Node's host scan: characters that can never appear in a host
@@ -616,7 +623,7 @@
             out.slashes = true;
             rest = stringSlice(rest, 2);
             parseAuthority();
-        } else if (out.protocol && out.protocol !== "javascript:" && !slashed) {
+        } else if (out.protocol && !opaqueUnescaped && !slashed) {
             // Non-slashed protocols (foo:, sc:, mailto:, data:, ...) parse
             // an authority with or without a leading `//` (NURL-10).
             if (hasSlashSlash) {
@@ -626,7 +633,7 @@
             parseAuthority();
         }
 
-        if (rest && out.protocol !== "javascript:") {
+        if (rest && !opaqueUnescaped) {
             rest = autoEscapeLegacyRest(rest);
         }
         if (rest) {

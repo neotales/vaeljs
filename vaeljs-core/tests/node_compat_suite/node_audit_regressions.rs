@@ -1313,6 +1313,13 @@ function withTimeout(promise, ms, message) {{
 
 const BURST_COUNT = 120;
 const BURST_SIZE = 1000;
+// Atomic signal files: rename a fully-written temp file over the
+// target so a polling peer never observes an empty partial write.
+function writeAtomic(file, data) {{
+    const tmp = `${{file}}.tmp`;
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, file);
+}}
 let endpoint = null;
 try {{
     let resolveServerSession;
@@ -1335,7 +1342,7 @@ try {{
         certs: [{cert_js}],
         keys: [{key_js}],
     }}), 5000, "receiver endpoint did not listen");
-    fs.writeFileSync(addrFile, endpoint.address);
+    writeAtomic(addrFile, endpoint.address);
     const serverSession = await withTimeout(
         serverSessionPromise,
         10000,
@@ -1351,7 +1358,7 @@ try {{
         burstBytes += data.byteLength;
     }};
     serverSession.on("datagram", onBurstDatagram);
-    fs.writeFileSync(readyFile, "1");
+    writeAtomic(readyFile, "1");
     // Busy-spin so this isolate does not drain datagram events while the
     // sender transmits a burst larger than the 64 KiB receive cap. The UDP
     // driver runs off this thread and queues the burst; the next yield pumps
@@ -1388,14 +1395,14 @@ try {{
     await sleep(300);
 
     const freshPromise = new Promise((resolve) => serverSession.once("datagram", resolve));
-    fs.writeFileSync(freshFile, "1");
+    writeAtomic(freshFile, "1");
     const fresh = await withTimeout(freshPromise, 5000, "fresh datagram timed out");
     assert.equal(fresh.byteLength, 1024);
     assert.equal(fresh[0], 0);
     assert.equal(fresh[fresh.length - 1], 0xff);
-    fs.writeFileSync(doneFile, "1");
+    writeAtomic(doneFile, "1");
 }} catch (error) {{
-    try {{ fs.writeFileSync(failFile, String(error && error.message || error)); }} catch {{}}
+    try {{ writeAtomic(failFile, String(error && error.message || error)); }} catch {{}}
     throw error;
 }} finally {{
     if (endpoint !== null) {{
@@ -1425,6 +1432,13 @@ const failFile = {fail_file};
 const BURST_COUNT = 120;
 const BURST_SIZE = 1000;
 
+// Atomic signal files: rename a fully-written temp file over the
+// target so a polling peer never observes an empty partial write.
+function writeAtomic(file, data) {{
+    const tmp = `${{file}}.tmp`;
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, file);
+}}
 function sleep(ms) {{
     return new Promise((resolve) => timers.setTimeout(resolve, ms));
 }}
@@ -1445,7 +1459,9 @@ async function waitForFile(file, label) {{
     for (let i = 0; i < 1000; i++) {{
         const failure = receiverFailure();
         if (failure !== null) throw new Error(`receiver failed: ${{failure}}`);
-        if (fs.existsSync(file)) return;
+        // addrFile carries data, not just presence: never hand an
+        // empty (still-being-written) address to connect().
+        if (fs.existsSync(file) && (file !== addrFile || fs.readFileSync(file, "utf8").length > 0)) return;
         await sleep(10);
     }}
     const failure = receiverFailure();
@@ -1485,14 +1501,14 @@ try {{
     for (let i = 0; i < BURST_COUNT; i++) sends.push(session.sendDatagram(burstPayload));
     await Promise.all(sends);
     await sleep(1000);
-    fs.writeFileSync(sentFile, "1");
+    writeAtomic(sentFile, "1");
     await waitForFile(freshFile, "fresh");
     const freshPayload = new Uint8Array(1024);
     for (let i = 0; i < freshPayload.length; i++) freshPayload[i] = i & 0xff;
     await session.sendDatagram(freshPayload);
     await waitForFile(doneFile, "done");
 }} catch (error) {{
-    try {{ fs.writeFileSync(failFile, String(error && error.message || error)); }} catch {{}}
+    try {{ writeAtomic(failFile, String(error && error.message || error)); }} catch {{}}
     throw error;
 }} finally {{
     if (session !== null) {{
