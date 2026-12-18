@@ -46,7 +46,7 @@ Build & test speed and hardening highlights:
   incremental state the action enables (`MBX_EAGER_INCREMENTAL=1`) works with
   `0` (verified in mbx `docs/incremental.md` at `v2.2.0`). Non-mbx jobs keep
   Cargo incremental off via the same variable.
-- **Tier 1 sharding (22 jobs, coverage-neutral)**: the former serial
+- **Tier 1 sharding (24 lanes after Tier 2A, coverage-neutral)**: the former serial
   jobs are split into fixed independent lanes with `fail-fast: false`
   and no `needs` build barrier — Linux V8 `test-v8` → `test-v8-default`,
   `test-v8-features`, `test-v8-repl-solo`, `test-v8-db-messaging`,
@@ -59,8 +59,9 @@ Build & test speed and hardening highlights:
   from macOS); macOS stays as exactly two engine jobs,
   `test-macos-v8` and `test-macos-lite` on `macos-15` (not fanned out
   onto the starved `macos-15` pool, and never serialized with or ahead
-  of Windows). Unchanged: `fmt-and-lint`, `test-shared-crates`,
-  `test-playground-wasm`, `engine-isolation`, `size-gate`. Every
+  of Windows). Unchanged by Tier 1: `fmt-and-lint`,
+  `test-playground-wasm`, `engine-isolation`, `size-gate` (Tier 2A below
+  splits `test-shared-crates`). Every
   original checkout/toolchain/flag/retry/env/negative-test/`--locked`/
   doctest/fuzz/native-fixture/`set -euo pipefail` command is preserved
   1:1 (verified by a before/after command inventory against `569ce60`),
@@ -69,22 +70,62 @@ Build & test speed and hardening highlights:
   dropped from `fmt-and-lint`), and the Lite SBOM `--self-test` is
   owned solely by `engine-isolation` (the graph job; dropped from
   `fmt-and-lint`).
+- **Tier 2A rebalancing (24 lanes + `CI Gate`, coverage-neutral)**:
+  measured on the Tier 1 run `50192956439` (19m02s wall, all 23 jobs
+  green; Linux V8/Lite shards already ≤10m/≤8m). No test, lint, doctest,
+  feature, or platform command is removed or changed — steps only move
+  between lanes, verbatim:
+
+  | Lane(s) | Tier 1 | Tier 2A |
+  | --- | --- | --- |
+  | `test-win-lite-core` "Windows Lite Tests (Lite + FFI + CLI/WPT)" | 18m18s (581s nextest + 39s `napi_cli` + 450s `vjs-lite` build/JS/WPT) | split: retained ID `test-win-lite-core` "Windows Lite Tests (Lite + FFI)" ~9m41s + new `test-win-lite-cli` "Windows Lite Tests (CLI + JS/WPT)" ~8m10s, in parallel |
+  | `test-win-v8-default` / `test-win-v8-napi` | 15m54s / 4m56s | `vjs` CLI/WPT step (182s, `mbx build --locked -p vaeljs --bin vjs` **without** `native-addons` — the exact production-shaped non-native binary) moves default→napi: ~12m52s / ~7m58s, zero extra runners, job IDs stable, names now "(default)" / "(MSVC + N-API + CLI/WPT)", MSVC init still once before any compilation on both, `test-win-v8-default` still the sole Windows `gn_out` writer |
+  | `test-shared-crates` (Linux) | 10m16s (287s `vaeljs-std` + 101s `vaeljs-dbapi` + 64s neutral + 91s builtins/remote/npm/policy/sqlite/messaging + 34s post) | split: `test-shared-std` "Test Shared Crates (vaeljs-std)" ~5m + `test-shared-core-data` "Test Shared Crates (core + data)" ~4m30s, in parallel |
+  | `test-macos-v8` / `test-macos-lite` | 12m45s / 17m50s | engine-neutral `Test shared and engine-neutral core crates` step (108s: `vaeljs-dbapi`, `vaeljs-sqlite`, `vaeljs-manifest`, `vaeljs-remote`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-node-core` — verified by `cargo tree -e normal` to contain zero QuickJS/V8/`deno_*` crates) moves lite→v8: ~14m33s / ~15m50s, still exactly two `macos-15` jobs, one Cargo profile per job (`debug=0` everywhere; no per-step `opt-level` divergence, which would recompile deps twice) |
+
+  Both new Windows Lite shards keep `backend: local`,
+  `empty-volume-fallback: "false"`, `MBX_TARGET_VIEWS=0`,
+  `MBX_SHARE_OUT_DIR=0`, `CARGO_PROFILE_DEV_DEBUG=0`,
+  `CARGO_PROFILE_TEST_DEBUG=0`, the verified `install-mbx` composite, and
+  the Windows `mbx.exe` DLL-shadowing guard; the CLI shard omits the
+  `cargo-nextest` install it never invokes (`mbx test` + `mbx build`
+  only). Estimated Tier 2A wall-clock: ~16m (from 19m02s), now bounded
+  by `test-macos-lite` (~15m50s) instead of Windows Lite.
+- **Tier 2A audit — `security.yml` / `release.yml` / `ci-targeted.yml`
+  (no changes)**: `security.yml` jobs are already independent and
+  parallel with no `needs` barrier, and `release.yml` already builds
+  both front-ends in one invocation
+  (`cargo build --release --locked --target <t> -p vaeljs -p vaeljs-lite`,
+  engines kept as separate crates — never merged into one binary) across
+  an 8-target `fail-fast: false` matrix with `security-gates`/`build`
+  only behind `verify-tag`. No safe speedup exists that preserves every
+  invariant, so both files are untouched: still zero `mbx` in
+  `security.yml`, `release.yml`, `publish-crates.yml`, `size-gate`, or
+  `engine-isolation`; CodeQL queries/languages/SARIF, `cargo audit`,
+  `cargo deny`, `gitleaks`, `actionlint`/`zizmor`, SBOMs, checksums,
+  provenance, and smoke tests all unchanged. `ci-targeted.yml` /
+  `eng/ci-targeted-run.sh` reference suites/packages, never `ci.yml`
+  job IDs or display names, so the renames/splits above need no sync
+  there (`bash eng/ci-targeted-run.test.sh` still passes).
+
 - **`CI Gate` (`ci-summary`) aggregator**: a fail-closed aggregator job
   (`name: CI Gate`, `if: always()`, `permissions: {}`, `runs-on:
-  ubuntu-24.04`, `timeout-minutes: 5`) that `needs` all 22 lanes above.
+  ubuntu-24.04`, `timeout-minutes: 5`) that `needs` all 24 lanes above.
   It receives the lane results only via `env: NEEDS_JSON:
   ${{ toJSON(needs) }}` (never interpolated inside `run:`) and its
   `python3` step prints a per-job result table and exits non-zero if
   any expected job is missing or is not `success` (`failure`,
   `cancelled`, and `skipped` all fail the gate), so green-by-omission
   is impossible. Ruleset migration: add `CI Gate` as the required
-  status check for `dev`/`main` protection and remove the 22 individual
+  status check for `dev`/`main` protection and remove the 24 individual
   lane checks once the aggregator has passed on a push to the protected
   branch, keeping a single required check whose successes imply every
-  lane succeeded.
+  lane succeeded. Tier 2A: the gate's `needs:` and fail-closed
+  result loop now list both `test-shared-std`/`test-shared-core-data`
+  and both `test-win-lite-core`/`test-win-lite-cli` (24 lanes).
 - **Per-lane `mbx` cache policy**: GitHub target caching is retained
   only on the primary lanes `fmt-and-lint`, `test-v8-default`,
-  `test-shared-crates`, `test-lite-default`, `test-lite-tokio-db`, and
+  `test-shared-std`, `test-lite-default`, `test-lite-tokio-db`, and
   `test-playground-wasm`, each with a lane-specific `cache-generation`
   (`v2-<lane>-<os>-<arch>-<profile/linker-epoch>`, e.g.
   `v2-test-v8-default-linux-x86_64-debug0-mold3`) so the generated
@@ -98,8 +139,9 @@ Build & test speed and hardening highlights:
   policy), and a push to any other branch (e.g. `main`) uses `local`
   even if the repository default branch changes. Every disposable shard
   (`test-v8-features`, `test-v8-repl-solo`, `test-v8-db-messaging`,
-  `test-v8-embed`, `test-lite-otel-manifest`, `test-lite-variants`,
-  `test-lite-cli-solo`, `test-lite-embed-tokio`) and every oversized
+  `test-v8-embed`, `test-shared-core-data`, `test-lite-otel-manifest`,
+  `test-lite-variants`, `test-lite-cli-solo`, `test-lite-embed-tokio`)
+  and every oversized
   Windows/macOS job (`test-win-*`, `test-macos-*`) uses pinned
   `backend: local` with `empty-volume-fallback: "false"` — the same
   verified `install-mbx` composite, SHA pins, and empty
@@ -111,6 +153,17 @@ Build & test speed and hardening highlights:
   lanes still produce binaries at the paths the suites execute. No
   `mbx` is added to `size-gate`, `engine-isolation` (graph), `security`,
   `release`, or `publish`.
+  **Cache inventory (Tier 2A)**: exactly six lanes retain GitHub mbx
+  target caching — `fmt-and-lint`, `test-v8-default`, `test-shared-std`,
+  `test-lite-default`, `test-lite-tokio-db`, `test-playground-wasm` —
+  each `v2-<lane>-<os>-<arch>-<profile/linker-epoch>`, save-eligible only
+  on pushes to `dev`. Tier 2A adds **no** new GitHub-cache lane
+  (`test-shared-std` inherits the former `test-shared-crates` slot with a
+  distinct generation and a smaller payload; `test-shared-core-data` is
+  `backend: local`), so the retained-lane count and the repo cache
+  footprint stay bounded well below the 10 GB quota; the separate
+  single-writer-per-OS `gn_out` archives and the `size-gate` registry
+  cache are unchanged.
 - **Profile alignment**: non-privileged native build/test lanes —
   including both standalone embed jobs (`test-v8-embed`,
   `test-lite-embed-tokio`) — set job-scoped
@@ -126,7 +179,7 @@ Build & test speed and hardening highlights:
   immediately after mbx setup and **before any Rust/Cargo
   compilation**, so the linker/SDK environment never mutates mid-job.
 - **`mr-boxington` (`mbx` 2.2.0) on non-privileged jobs**: `fmt-and-lint`,
-  the `test-v8-*`, `test-shared-crates`, `test-lite-*`,
+  the `test-v8-*`, `test-shared-std`, `test-shared-core-data`, `test-lite-*`,
   `test-lite-tokio-db`, `test-lite-embed-tokio`, `test-playground-wasm`,
   `test-win-*`, and `test-macos-*` jobs use
   `jdx/mr-boxington-action` (pinned above), preceded by the local
@@ -168,7 +221,7 @@ Build & test speed and hardening highlights:
   executable's own directory first, so a cached `VCRUNTIME140.dll` beside
   the staged copy must never shadow the system DLL.
 - **Fast linker**: Linux mbx jobs (`fmt-and-lint`, the `test-v8-*`,
-  `test-shared-crates`, `test-lite-*`, `test-lite-tokio-db`, and
+  `test-shared-std`, `test-shared-core-data`, `test-lite-*`, `test-lite-tokio-db`, and
   `test-lite-embed-tokio` jobs) link with mold
   3.0.0 pre-installed by the local `./.github/actions/install-mbx`
   composite: it downloads the official `rui314/mold` v3.0.0 release asset
@@ -273,7 +326,14 @@ Jobs:
   covers `vael-redis`/`vael-nats`/`vael-amqp`).
 - **test-v8-embed (`ubuntu-24.04`, local mbx)**: standalone
   `examples/embed-v8` `clippy` and `test` (with `debug=0` profiles).
-- **test-shared-crates (`ubuntu-24.04`)**: Tests and doctests all shared/engine-neutral
+- **test-shared-std (`ubuntu-24.04`, GitHub mbx cache, `v2-test-shared-std-…`)**:
+  Tier 2A shard 1: runs only the `vaeljs-std` step (all-features, no-default,
+  `repl`/`otel` variants, fuzz harnesses, solo-feature `clippy`) verbatim.
+- **test-shared-core-data (`ubuntu-24.04`, local mbx)**: Tier 2A shard 2:
+  `vaeljs-builtins`, `vaeljs-remote`, `vaeljs-npm`, `vaeljs-module-policy`,
+  engine-neutral core (`dts`/`manifest`+`fuzz_jsonc`/`node-core`/`lsp`),
+  `vaeljs-sqlite`, `vaeljs-dbapi`, `vaeljs-messaging-core` steps verbatim.
+- **test-shared-crates (`ubuntu-24.04`, former combined job)**: Tests and doctests all shared/engine-neutral
   crates in parallel with Lite and V8: `vaeljs-builtins` (all + no-default),
   `vaeljs-std` (all + no-default + `repl` + solo-feature `clippy` including `repl`), `vaeljs-builtins` (`repl`), `vaeljs-module-policy` (`repl`), `vaeljs-remote` (no-default),
   `vaeljs-npm` (all), `vaeljs-module-policy` (no-default + all), `vaeljs-dts`,
@@ -344,29 +404,37 @@ Jobs:
   `cargo fetch --locked`, and runs `bash eng/size/check.sh`.
 - **test-win-v8-default (`windows-latest`, local mbx, sole Windows
   `gn_out` writer, `shell: bash`)**: MSVC initialisation first (see
-  above), then `mbx nextest run --locked --retries 1 -p vaeljs-core -p vaeljs`,
-  then builds `vjs` once and runs `tests/js/shared/*.test.{js,ts}` plus
-  `tests/node_compat/wpt_url.test.js`.
+  above), then `mbx nextest run --locked --retries 1 -p vaeljs-core -p vaeljs`.
+  Tier 2A: the `vjs` CLI/WPT step moved to `test-win-v8-napi`.
 - **test-win-v8-napi (`windows-latest`, local mbx, `shell: bash`)**: MSVC
   initialisation first, then the real Node-API shared objects
-  (`vaeljs-napi` + `native-addons` `napi`/`napi_cli`).
+  (`vaeljs-napi` + `native-addons` `napi`/`napi_cli`), then (Tier 2A) builds
+  the production-shaped non-native `vjs` once
+  (`mbx build --locked -p vaeljs --bin vjs`, no `native-addons`) and runs
+  `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js`.
 - **test-win-lite-shared (`windows-latest`, local mbx, `shell: bash`)**:
   `mbx nextest run --locked --retries 1` across shared crates
   (`--all-features` and engine-neutral crates).
 - **test-win-lite-core (`windows-latest`, local mbx, `shell: bash`)**:
-  `vaeljs-lite-core` + `vaeljs-lite` (+ `vaeljs-ffi`), the explicit
+  Tier 2A shard 1 "Windows Lite Tests (Lite + FFI)":
+  `vaeljs-lite-core` + `vaeljs-lite` nextest (+ `vaeljs-ffi`).
+- **test-win-lite-cli (`windows-latest`, local mbx, `shell: bash`)**:
+  Tier 2A shard 2 "Windows Lite Tests (CLI + JS/WPT)": the explicit
   fail-closed native rejection (`vaeljs-lite/tests/napi_cli.rs`), then
   builds `vjs-lite` once and runs `tests/js/shared/*.test.{js,ts}` plus
   `tests/node_compat/wpt_url.test.js`.
 - **test-macos-v8 (`macos-15`, local mbx, sole macOS `gn_out` writer,
   `shell: bash`)**: the former `test-cross-os-v8` macOS leg verbatim —
   default nextest (`--retries 1`), real Node-API fixtures, CLI build +
-  shared JS/WPT suites. Kept as one of only two macOS jobs.
+  shared JS/WPT suites, plus (Tier 2A) the engine-neutral
+  `Test shared and engine-neutral core crates` step moved from
+  `test-macos-lite`. Kept as one of only two macOS jobs.
 - **test-macos-lite (`macos-15`, local mbx, `shell: bash`)**: the former
   `test-cross-os-lite` macOS leg verbatim — shared crates, Lite + FFI,
-  explicit native rejection, CLI build + shared JS/WPT suites.
+  explicit native rejection, CLI build + shared JS/WPT suites. Tier 2A:
+  the engine-neutral core step moved to `test-macos-v8` (see above).
 
-Invariant checklist for `ci.yml` (Tier 1): no test/lint/doctest/
+Invariant checklist for `ci.yml` (Tier 1 + Tier 2A): no test/lint/doctest/
 feature/platform/security coverage removed (see inventory note
 above); Wasm tests and both wasm32 Clippys, SBOM/graph isolation
 assertions, and the offline size ledger unchanged; no `mbx` in

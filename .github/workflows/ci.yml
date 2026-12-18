@@ -35,7 +35,7 @@
 # matrices are split into fixed independent lanes (fail-fast: false, no
 # `needs` barrier); Windows and macOS are decoupled dedicated jobs.
 # `mbx` GitHub target caching is retained only on the primary lanes
-# (fmt-and-lint, test-v8-default, test-shared-crates, test-lite-default,
+# (fmt-and-lint, test-v8-default, test-shared-std, test-lite-default,
 # test-lite-tokio-db, test-playground-wasm) with a lane-specific
 # `cache-generation` (OS/arch + debug0 profile + linker epoch) so the
 # generated fallback key can never restore another lane's tree; all
@@ -54,9 +54,28 @@
 # The duplicate Lite REPL-only Clippy invocation is owned solely by
 # the Lite solo-feature loop (test-lite-cli-solo); the duplicate SBOM
 # self-test is owned solely by engine-isolation (the graph job).
-# `ci-summary` (CI Gate) is a fail-closed aggregator over all 22 lanes
+# `ci-summary` (CI Gate) is a fail-closed aggregator over all 24 lanes
 # above (`if: always()`, `permissions: {}`); it passes `needs` results
 # via env only and fails unless every lane is `success`.
+# Tier 2A (24 lanes + CI Gate, coverage-neutral, measured on Tier 1 run
+# 50192956439 @ 19m02s): `test-shared-crates` (10m16s) splits into
+# `test-shared-std` (~287s, retains the GitHub mbx cache under its own
+# distinct generation) + `test-shared-core-data` (~260s, `backend: local`,
+# so the retained GitHub-cache lane count stays at six); the Windows
+# Lite job `test-win-lite-core` (18m18s) splits into the retained ID
+# `test-win-lite-core` = "Windows Lite Tests (Lite + FFI)" (~581s) + new
+# `test-win-lite-cli` = "Windows Lite Tests (CLI + JS/WPT)"
+# (napi_cli 39s + vjs-lite build/JS/WPT 450s); the `vjs` CLI/WPT step
+# (182s, `mbx build --locked -p vaeljs --bin vjs` WITHOUT the
+# `native-addons` feature) moves from `test-win-v8-default` (15m54s) to
+# `test-win-v8-napi` (4m56s) — job IDs stable, display names updated,
+# MSVC init still once before any compilation on both, and
+# `test-win-v8-default` remains the sole Windows `gn_out` writer; the
+# engine-neutral `Test shared and engine-neutral core crates` step
+# (dbapi/sqlite/manifest/remote/dts/lsp/node-core — verified free of
+# QuickJS/V8/deno crates) moves from `test-macos-lite` (17m50s) to
+# `test-macos-v8` (12m45s), balancing both macOS jobs to ~14-15m with
+# still exactly two macOS runners and one Cargo profile per job.
 name: CI
 
 on:
@@ -664,8 +683,8 @@ jobs:
           CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" mbx clippy --manifest-path examples/embed-v8/Cargo.toml --locked --all-targets -- -D warnings
           CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" mbx test --locked --manifest-path examples/embed-v8/Cargo.toml
 
-  test-shared-crates:
-    name: Test Shared Crates
+  test-shared-std:
+    name: Test Shared Crates (vaeljs-std)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -700,18 +719,10 @@ jobs:
           backend: ${{ github.event_name == 'push' && github.ref != 'refs/heads/dev' && 'local' || 'github' }}
           empty-volume-fallback: "false"
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          cache-key-suffix: test-shared-crates
-          cache-generation: v2-test-shared-crates-linux-x86_64-debug0-mold3
+          cache-key-suffix: test-shared-std
+          cache-generation: v2-test-shared-std-linux-x86_64-debug0-mold3
           save-on-pull-request: false
           save-on-workflow-dispatch: false
-
-      - name: Test vaeljs-builtins (all features, no default features, and doctests)
-        run: |
-          set -euo pipefail
-          mbx nextest run --locked -p vaeljs-builtins --all-features
-          mbx nextest run --locked -p vaeljs-builtins --no-default-features
-          mbx nextest run --locked -p vaeljs-builtins --features repl
-          mbx test --locked --doc -p vaeljs-builtins --all-features
 
       - name: Test vaeljs-std (all features, no default, doctests, fuzz harnesses, and solo-feature clippy)
         run: |
@@ -725,18 +736,63 @@ jobs:
             mbx clippy --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
+  test-shared-core-data:
+    name: Test Shared Crates (core + data)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      MBX_TARGET_VIEWS: "0"
+      MBX_SHARE_OUT_DIR: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
+        with:
+          github-token: ""
+          backend: local
+          empty-volume-fallback: "false"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: test-shared-core-data
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
+
+      - name: Test vaeljs-builtins (all features, no default features, and doctests)
+        run: |
+          set -euo pipefail
+          mbx nextest run --locked -p vaeljs-builtins --all-features
+          mbx nextest run --locked -p vaeljs-builtins --no-default-features
+          mbx nextest run --locked -p vaeljs-builtins --features repl
+          mbx test --locked --doc -p vaeljs-builtins --all-features
       - name: Test vaeljs-remote (no default features, fuzz harness, and doctests)
         run: |
           set -euo pipefail
           mbx nextest run --locked -p vaeljs-remote --no-default-features
           mbx test --locked --doc -p vaeljs-remote --no-default-features
-
       - name: Test vaeljs-npm (all features, fuzz harnesses, and doctests)
         run: |
           set -euo pipefail
           mbx nextest run --locked -p vaeljs-npm --all-features
           mbx test --locked --doc -p vaeljs-npm --all-features
-
       - name: Test vaeljs-module-policy (no default features, all features, and doctests)
         run: |
           set -euo pipefail
@@ -744,20 +800,17 @@ jobs:
           mbx nextest run --locked -p vaeljs-module-policy --features repl
           mbx nextest run --locked -p vaeljs-module-policy --all-features
           mbx test --locked --doc -p vaeljs-module-policy --all-features
-
       - name: Test engine-neutral core crates (dts, manifest + fuzz_jsonc, node-core, lsp)
         run: |
           set -euo pipefail
           mbx nextest run --locked -p vaeljs-dts -p vaeljs-manifest -p vaeljs-lsp
           mbx test --locked --doc -p vaeljs-dts -p vaeljs-manifest -p vaeljs-lsp
           mbx test --locked -p vaeljs-node-core
-
       - name: Test vaeljs-sqlite (default features and doctests)
         run: |
           set -euo pipefail
           mbx nextest run --locked -p vaeljs-sqlite
           mbx test --locked --doc -p vaeljs-sqlite
-
       - name: Test vaeljs-dbapi (all features, no default, fuzz_sql_rewriter, solo-feature check, and clippy)
         run: |
           set -euo pipefail
@@ -768,7 +821,6 @@ jobs:
             mbx check --locked -p vaeljs-dbapi --no-default-features --features "${feat}" --all-targets
           done
           mbx clippy --locked -p vaeljs-dbapi --all-features --all-targets -- -D warnings
-
       - name: Test vaeljs-messaging-core (all features, no default, solo-feature check, and clippy)
         run: |
           set -euo pipefail
@@ -779,7 +831,6 @@ jobs:
             mbx check --locked -p vaeljs-messaging-core --no-default-features --features "${feat}" --all-targets
           done
           mbx clippy --locked -p vaeljs-messaging-core --all-features --all-targets -- -D warnings
-
   test-lite-default:
     name: Test Lite Core and CLI (default + virtual FS)
     runs-on: ubuntu-24.04
@@ -1547,7 +1598,7 @@ jobs:
           key: size-gate-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
   test-win-v8-default:
-    name: Windows V8 Tests (default + CLI/WPT)
+    name: Windows V8 Tests (default)
     runs-on: windows-latest
     timeout-minutes: 35
 
@@ -1834,18 +1885,6 @@ jobs:
       - name: Test V8 vaeljs-core and vaeljs
         run: mbx nextest run --locked --retries 1 -p vaeljs-core -p vaeljs
 
-      - name: Build vjs binary and run shared JS/TS and WPT URL tests
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          shared_tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
-          if [ "${#shared_tests[@]}" -eq 0 ]; then
-            echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
-            exit 1
-          fi
-          mbx build --locked -p vaeljs --bin vjs
-          ./target/debug/vjs test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js
-
       - name: Save librusty_v8 static archive (dev pushes only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.v8-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1854,7 +1893,7 @@ jobs:
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
 
   test-win-v8-napi:
-    name: Windows V8 Tests (MSVC + N-API fixtures)
+    name: Windows V8 Tests (MSVC + N-API + CLI/WPT)
     runs-on: windows-latest
     timeout-minutes: 35
 
@@ -2144,6 +2183,18 @@ jobs:
           mbx test --locked -p vaeljs-napi
           mbx test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
 
+      - name: Build vjs binary and run shared JS/TS and WPT URL tests
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          shared_tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
+          if [ "${#shared_tests[@]}" -eq 0 ]; then
+            echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
+            exit 1
+          fi
+          mbx build --locked -p vaeljs --bin vjs
+          ./target/debug/vjs test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js
+
   test-win-lite-shared:
     name: Windows Lite Tests (shared + neutral)
     runs-on: windows-latest
@@ -2247,7 +2298,7 @@ jobs:
           mbx test --locked -p vaeljs-node-core
 
   test-win-lite-core:
-    name: Windows Lite Tests (Lite + FFI + CLI/WPT)
+    name: Windows Lite Tests (Lite + FFI)
     runs-on: windows-latest
     timeout-minutes: 35
 
@@ -2331,6 +2382,80 @@ jobs:
           mbx nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite
           mbx test --locked -p vaeljs-ffi
 
+  test-win-lite-cli:
+    name: Windows Lite Tests (CLI + JS/WPT)
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+
+    strategy:
+      fail-fast: false
+
+
+    defaults:
+      run:
+        shell: bash
+
+
+    env:
+      MBX_LINKER: "system"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      MBX_TARGET_VIEWS: "0"
+      MBX_SHARE_OUT_DIR: "0"
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
+        with:
+          github-token: ""
+          backend: local
+          empty-volume-fallback: "false"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: test-win-lite-cli
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
+
+      - name: Keep verified mbx.exe outside restored cache dir (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: | # zizmor: ignore[github-env] entry is only the fixed ${RUNNER_TEMP}/mbx-bin suffix under the runner temp dir; no untrusted input reaches GITHUB_PATH.
+          set -euo pipefail
+          # The mbx action stages a copy of mbx.exe in the restored tool
+          # directory (${RUNNER_TEMP}/mbx-target-tool; targetToolDirectory
+          # in src/lib.ts), prepends it to PATH, and its post step later
+          # executes that staged absolute path (saved MBX_STATE in
+          # src/index.ts postCache), not PATH. On Windows the loader
+          # searches the executable's own directory first, so a cached
+          # VCRUNTIME140.dll restored beside the staged exe could load
+          # instead of the system DLL. Re-prepend the fresh, uncached
+          # install-mbx directory so job steps resolve mbx.exe outside
+          # restored cache storage, and delete any top-level DLLs from
+          # the restored tool directory so the staged copy the post step
+          # runs finds only system DLLs. The staged exe is overwritten
+          # from the verified PATH binary every run and mbx.exe needs
+          # only system DLLs, so no legitimate DLL lives at that level.
+          printf '%s\n' "${RUNNER_TEMP}/mbx-bin" >> "${GITHUB_PATH}"
+          tool_dir="${RUNNER_TEMP}/mbx-target-tool"
+          if [ -d "${tool_dir}" ]; then
+            find "${tool_dir}" -maxdepth 1 \( -type f -o -type l \) -iname '*.dll' -print -delete
+          fi
+
       - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
         run: mbx test --locked -p vaeljs-lite --test napi_cli
 
@@ -2345,7 +2470,6 @@ jobs:
           fi
           mbx build --locked -p vaeljs-lite --bin vjs-lite
           ./target/debug/vjs-lite test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js
-
   test-macos-v8:
     name: macOS V8 Tests
     runs-on: macos-15
@@ -2419,6 +2543,18 @@ jobs:
 
       - name: Test V8 vaeljs-core and vaeljs
         run: mbx nextest run --locked --retries 1 -p vaeljs-core -p vaeljs
+
+      - name: Test shared and engine-neutral core crates
+        run: |
+          set -euo pipefail
+          mbx nextest run --locked --retries 1 \
+            -p vaeljs-dbapi \
+            -p vaeljs-sqlite \
+            -p vaeljs-manifest \
+            -p vaeljs-remote \
+            -p vaeljs-dts \
+            -p vaeljs-lsp
+          mbx test --locked -p vaeljs-node-core
 
       - name: Execute real Node-API shared objects (native-addons)
         run: |
@@ -2510,18 +2646,6 @@ jobs:
             --all-features
           mbx test --locked -p vaeljs-std --all-features
 
-      - name: Test shared and engine-neutral core crates
-        run: |
-          set -euo pipefail
-          mbx nextest run --locked --retries 1 \
-            -p vaeljs-dbapi \
-            -p vaeljs-sqlite \
-            -p vaeljs-manifest \
-            -p vaeljs-remote \
-            -p vaeljs-dts \
-            -p vaeljs-lsp
-          mbx test --locked -p vaeljs-node-core
-
       - name: Test vaeljs-lite-core and vaeljs-lite
         run: |
           set -euo pipefail
@@ -2553,7 +2677,8 @@ jobs:
       - test-v8-repl-solo
       - test-v8-db-messaging
       - test-v8-embed
-      - test-shared-crates
+      - test-shared-std
+      - test-shared-core-data
       - test-lite-default
       - test-lite-otel-manifest
       - test-lite-variants
@@ -2567,6 +2692,7 @@ jobs:
       - test-win-v8-napi
       - test-win-lite-shared
       - test-win-lite-core
+      - test-win-lite-cli
       - test-macos-v8
       - test-macos-lite
     permissions: {}
@@ -2583,13 +2709,15 @@ jobs:
           expected = [
               "fmt-and-lint", "test-v8-default", "test-v8-features",
               "test-v8-repl-solo", "test-v8-db-messaging", "test-v8-embed",
-              "test-shared-crates", "test-lite-default",
+              "test-shared-std", "test-shared-core-data",
+              "test-lite-default",
               "test-lite-otel-manifest", "test-lite-variants",
               "test-lite-cli-solo", "test-lite-tokio-db",
               "test-lite-embed-tokio", "test-playground-wasm",
               "engine-isolation", "size-gate", "test-win-v8-default",
               "test-win-v8-napi", "test-win-lite-shared",
-              "test-win-lite-core", "test-macos-v8", "test-macos-lite",
+              "test-win-lite-core", "test-win-lite-cli", "test-macos-v8",
+              "test-macos-lite",
           ]
           try:
               needs = json.loads(os.environ["NEEDS_JSON"])
