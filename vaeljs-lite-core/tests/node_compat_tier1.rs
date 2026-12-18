@@ -1712,6 +1712,51 @@ if (!denied) throw new Error("filesystem access was not confined for blocked ent
 
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 #[test]
+fn lite_blocked_stream_subpath_hides_parent_namespace_properties() {
+    vaeljs_lite_core::Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::new().with_blocked_builtins(vec![
+            "node:stream/promises".to_owned(),
+            "node:stream/consumers".to_owned(),
+        ]),
+    )
+    .expect("runtime")
+    .run_source(
+        "/blocked-stream-subpath.mjs",
+        r#"
+import process from "node:process";
+const stream = process.getBuiltinModule("node:stream");
+if (stream === undefined) throw new Error("node:stream should load");
+if (stream.promises !== undefined) throw new Error("blocked promises leaked via namespace");
+if (stream.consumers !== undefined) throw new Error("blocked consumers leaked via namespace");
+let loaded = false;
+try { await import("node:stream/promises"); loaded = true; } catch {}
+if (loaded) throw new Error("import leaked node:stream/promises");
+"#,
+    )
+    .expect("subpath-blocked stream parent must hide blocked properties");
+
+    vaeljs_lite_core::Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::new()
+            .with_blocked_builtins(vec!["node:assert".to_owned()]),
+    )
+    .expect("runtime")
+    .run_source(
+        "/blocked-assert-strict.mjs",
+        r#"
+import process from "node:process";
+if (process.getBuiltinModule("node:assert/strict") !== undefined) {
+    throw new Error("blocked node:assert leaked strict subpath");
+}
+let loaded = false;
+try { await import("node:assert/strict"); loaded = true; } catch {}
+if (loaded) throw new Error("import leaked node:assert/strict");
+"#,
+    )
+    .expect("parent-blocked assert must block strict subpath");
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[test]
 fn lite_blocked_builtins_normalize_case_and_trailing_slashes() {
     for entry in ["Node:FS/", "fs/", "FS//"] {
         let source = r#"

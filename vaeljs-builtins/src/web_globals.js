@@ -729,6 +729,35 @@ function installWebGlobals(nodeModules) {
         }
     }
 
+    // Private EventTarget listener reader handed to node:events through
+    // the __vaelWebGlobals holder bag (never on EventTarget.prototype and
+    // never reachable via Symbol.for). Returns null for non-EventTargets
+    // so callers can reject invalid targets.
+    function getEventTargetListeners(target, type) {
+        if (target === null || (typeof target !== "object" && typeof target !== "function")) {
+            return null;
+        }
+        const bucket = weakMapGet(listenerState, target);
+        if (bucket === undefined) return null;
+        const name = eventType(type);
+        const list = mapGet(bucket.types, name);
+        if (list === undefined) return [];
+        const out = [];
+        for (let i = 0; i < list.length; i++) {
+            defineData(out, out.length, list[i].listener);
+        }
+        return out;
+    }
+    try {
+        const holder = readExport(webBag, "eventTargetListenersHolder");
+        if (holder !== null && typeof holder === "object") {
+            holder.getEventTargetListeners = getEventTargetListeners;
+        }
+    } catch {
+        // The holder bag is best-effort wiring; events degrade to rejecting
+        // EventTarget arguments rather than falling back to a global key.
+    }
+
     const kAbortConstruct = Symbol("vael.abort.signal");
     const signalState = new makeWeakMap();
 

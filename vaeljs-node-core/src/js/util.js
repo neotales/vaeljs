@@ -4,6 +4,7 @@
     const objectToString = fnCallBind(Object.prototype.toString);
     const dateGetTime = fnCallBind(Date.prototype.getTime);
     const regExpSource = fnCallBind(getOwnPropertyDescriptor(RegExp.prototype, "source").get);
+    const deepArrayPush = fnCallBind(Array.prototype.push);
     // Bootstrap-captured intrinsics used on comparison and inspection paths.
     const utilObjectIs = Object.is;
     const utilObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
@@ -440,7 +441,7 @@
         const syms = utilObjectGetOwnPropertySymbols(obj);
         for (let i = 0; i < syms.length; i++) {
             const desc = getOwnPropertyDescriptor(obj, syms[i]);
-            if (desc && desc.enumerable) keys.push(syms[i]);
+            if (desc && desc.enumerable) deepArrayPush(keys, syms[i]);
         }
         return keys;
     }
@@ -467,7 +468,7 @@
         }
     }
 
-    function innerDeepEqual(val1, val2, strict, memos) {
+    function innerDeepEqualImpl(val1, val2, strict, memos, doneMemos, ctx) {
         if (strict ? utilObjectIs(val1, val2) : val1 === val2) {
             return true;
         }
@@ -481,7 +482,8 @@
         }
         if (isProxyInspectValue(val1) || isProxyInspectValue(val2)) return false;
 
-        if (strict && getPrototypeOf(val1) !== getPrototypeOf(val2)) {
+        if (strict && !(ctx !== undefined && ctx !== null && ctx.skipPrototype)
+            && getPrototypeOf(val1) !== getPrototypeOf(val2)) {
             return false;
         }
 
@@ -499,6 +501,15 @@
         if (utilTypesMod.isRegExp(val1) || utilTypesMod.isRegExp(val2)) {
             if (!utilTypesMod.isRegExp(val1) || !utilTypesMod.isRegExp(val2)) return false;
             if (regExpSource(val1) !== regExpSource(val2) || readRegExpInternalFlags(val1) !== readRegExpInternalFlags(val2)) {
+                return false;
+            }
+            try {
+                const desc1 = getOwnPropertyDescriptor(val1, "lastIndex");
+                const desc2 = getOwnPropertyDescriptor(val2, "lastIndex");
+                const l1 = desc1 !== undefined && hasOwn(desc1, "value") ? desc1.value : undefined;
+                const l2 = desc2 !== undefined && hasOwn(desc2, "value") ? desc2.value : undefined;
+                if (strict ? !utilObjectIs(l1, l2) : l1 !== l2) return false;
+            } catch {
                 return false;
             }
         }
@@ -521,7 +532,12 @@
         // ArrayBuffer / SharedArrayBuffer
         if (isRealArrayBuffer(val1) || isRealArrayBuffer(val2)) {
             if (!isRealArrayBuffer(val1) || !isRealArrayBuffer(val2)) return false;
-            if (val1.byteLength !== val2.byteLength) return false;
+            const isSAB1 = utilTypesMod.isSharedArrayBuffer(val1);
+            const isSAB2 = utilTypesMod.isSharedArrayBuffer(val2);
+            if (isSAB1 !== isSAB2) return false;
+            const bufLen1 = isSAB1 ? sabByteLengthOf(val1) : abByteLengthOf(val1);
+            const bufLen2 = isSAB2 ? sabByteLengthOf(val2) : abByteLengthOf(val2);
+            if (bufLen1 !== bufLen2) return false;
             const b1 = new makeUint8Array(val1);
             const b2 = new makeUint8Array(val2);
             for (let i = 0; i < b1.length; i++) {
@@ -534,10 +550,20 @@
         const view2 = readViewSlice(val2);
         if (view1 !== null || view2 !== null) {
             if (view1 === null || view2 === null) return false;
-            if (strict && objectToString(val1) !== objectToString(val2)) return false;
+            const tag1 = taTagOf(val1);
+            if (tag1 !== taTagOf(val2)) return false;
             if (view1.length !== view2.length) return false;
-            for (let i = 0; i < view1.length; i++) {
-                if (view1[i] !== view2[i]) return false;
+            const isFloatView = tag1 === "Float16Array" || tag1 === "Float32Array" || tag1 === "Float64Array";
+            if (!strict && isFloatView) {
+                const elemCount = bootProtos.taLengthOf(val1);
+                if (elemCount !== bootProtos.taLengthOf(val2)) return false;
+                for (let i = 0; i < elemCount; i++) {
+                    if (val1[i] !== val2[i]) return false;
+                }
+            } else {
+                for (let i = 0; i < view1.length; i++) {
+                    if (view1[i] !== view2[i]) return false;
+                }
             }
             if (!strict) return true;
         }
@@ -546,35 +572,55 @@
         const arr1 = arrayIsArray(val1);
         const arr2 = arrayIsArray(val2);
         if (arr1 !== arr2) return false;
-        if (arr1 && val1.length !== val2.length) return false;
+        if (arr1) {
+            const len1 = val1.length;
+            const len2 = val2.length;
+            if (len1 !== len2) return false;
+        }
 
         // Map check
         const map1 = utilTypesMod.isMap(val1);
         const map2 = utilTypesMod.isMap(val2);
         if (map1 !== map2) return false;
-        if (map1 && val1.size !== val2.size) return false;
+        if (map1 && mapSize(val1) !== mapSize(val2)) return false;
 
         // Set check
         const set1 = utilTypesMod.isSet(val1);
         const set2 = utilTypesMod.isSet(val2);
         if (set1 !== set2) return false;
-        if (set1 && val1.size !== val2.size) return false;
+        if (set1 && setSize(val1) !== setSize(val2)) return false;
 
         // Cyclic reference tracking
-        let aMemos = memos.get(val1);
+        let aMemos = weakMapGet(memos, val1);
         if (aMemos === undefined) {
             aMemos = new makeSet();
-            memos.set(val1, aMemos);
-        } else if (aMemos.has(val2)) {
+            weakMapSet(memos, val1, aMemos);
+        } else if (bootProtos.setHasIntrinsic(aMemos, val2)) {
+            // Tentative cycle hit: this equality depends on the active
+            // ancestor assumption. Taint every open frame from that
+            // ancestor upward so none of them is cached in doneMemos.
+            if (ctx !== undefined && ctx !== null) {
+                for (let fi = 0; fi < ctx.stack.length; fi++) {
+                    ctx.stack[fi].tainted = true;
+                }
+            }
             return true;
         }
-        aMemos.add(val2);
+        bootProtos.setAddIntrinsic(aMemos, val2);
 
         try {
+            let arrayLength = 0;
             if (arr1) {
-                for (let i = 0; i < val1.length; i++) {
-                    if (hasOwn(val1, i) !== hasOwn(val2, i)) return false;
-                    if (hasOwn(val1, i) && !innerDeepEqual(val1[i], val2[i], strict, memos)) return false;
+                arrayLength = val1.length;
+                for (let i = 0; i < arrayLength; i++) {
+                    const has1 = hasOwn(val1, i);
+                    const has2 = hasOwn(val2, i);
+                    if (has1 !== has2) return false;
+                    if (has1) {
+                        const item1 = val1[i];
+                        const item2 = val2[i];
+                        if (!innerDeepEqual(item1, item2, strict, memos, doneMemos, ctx)) return false;
+                    }
                 }
             }
 
@@ -583,17 +629,77 @@
             if (keys1.length !== keys2.length) return false;
             for (let i = 0; i < keys1.length; i++) {
                 const k = keys1[i];
+                if (arr1 && typeof k === "string") {
+                    const idxNum = Number(k);
+                    if (numberIsInteger(idxNum) && idxNum >= 0 && idxNum < arrayLength && stringCoerce(idxNum) === k) {
+                        continue;
+                    }
+                }
                 if (!hasOwn(val2, k)) return false;
-                if (!innerDeepEqual(val1[k], val2[k], strict, memos)) return false;
+                if (!innerDeepEqual(val1[k], val2[k], strict, memos, doneMemos, ctx)) return false;
+            }
+
+            if (utilTypesMod.isNativeError(val1) && utilTypesMod.isNativeError(val2)) {
+                const hasCause1 = hasOwn(val1, "cause");
+                const hasCause2 = hasOwn(val2, "cause");
+                if (hasCause1 !== hasCause2) return false;
+                if (hasCause1 && !innerDeepEqual(val1.cause, val2.cause, strict, memos, doneMemos, ctx)) return false;
+                const hasErrors1 = hasOwn(val1, "errors");
+                const hasErrors2 = hasOwn(val2, "errors");
+                if (hasErrors1 !== hasErrors2) return false;
+                if (hasErrors1 && !innerDeepEqual(val1.errors, val2.errors, strict, memos, doneMemos, ctx)) return false;
             }
 
             if (set1) {
-                const unmatched = bootArrayFrom(val2);
-                for (const item of val1) {
+                const unmatched = [];
+                {
+                    const iter = bootProtos.setValuesIntrinsic(val2);
+                    for (;;) {
+                        const step = bootProtos.setIterProtoNext(iter);
+                        if (step.done) break;
+                        deepArrayPush(unmatched, step.value);
+                    }
+                }
+                const matched = new makeUint8Array(unmatched.length);
+                const indexByValue = new makeMap();
+                for (let j = 0; j < unmatched.length; j++) {
+                    const cand = unmatched[j];
+                    const existing = bootProtos.mapGetIntrinsic(indexByValue, cand);
+                    if (existing === undefined) {
+                        bootProtos.mapSetIntrinsic(indexByValue, cand, [j]);
+                    } else {
+                        deepArrayPush(existing, j);
+                    }
+                }
+                const leftoverItems = [];
+                const val1Iter = bootProtos.setValuesIntrinsic(val1);
+                for (;;) {
+                    const val1Step = bootProtos.setIterProtoNext(val1Iter);
+                    if (val1Step.done) break;
+                    const item = val1Step.value;
+                    const skipFast = strict && typeof item === "number" && item === 0;
+                    if (!skipFast) {
+                        const bucket = bootProtos.mapGetIntrinsic(indexByValue, item);
+                        if (bucket !== undefined) {
+                            let foundIndex = -1;
+                            for (let b = 0; b < bucket.length; b++) {
+                                if (!matched[bucket[b]]) { foundIndex = bucket[b]; break; }
+                            }
+                            if (foundIndex !== -1) {
+                                matched[foundIndex] = 1;
+                                continue;
+                            }
+                        }
+                    }
+                    deepArrayPush(leftoverItems, item);
+                }
+                for (let li = 0; li < leftoverItems.length; li++) {
+                    const item = leftoverItems[li];
                     let found = false;
                     for (let j = 0; j < unmatched.length; j++) {
-                        if (innerDeepEqual(item, unmatched[j], strict, memos)) {
-                            unmatched.splice(j, 1);
+                        if (matched[j]) continue;
+                        if (innerDeepEqual(item, unmatched[j], strict, memos, doneMemos, ctx)) {
+                            matched[j] = 1;
                             found = true;
                             break;
                         }
@@ -603,13 +709,48 @@
             }
 
             if (map1) {
-                const unmatched = bootArrayFrom(val2.entries());
-                for (const [k1, v1] of val1.entries()) {
+                const keys2 = [];
+                const vals2 = [];
+                {
+                    const entriesIter = bootProtos.mapEntriesIntrinsic(val2);
+                    for (;;) {
+                        const step = bootProtos.mapIterProtoNext(entriesIter);
+                        if (step.done) break;
+                        deepArrayPush(keys2, step.value[0]);
+                        deepArrayPush(vals2, step.value[1]);
+                    }
+                }
+                const matched = new makeUint8Array(keys2.length);
+                const indexByKey = new makeMap();
+                for (let j = 0; j < keys2.length; j++) {
+                    if (!bootProtos.mapHasIntrinsic(indexByKey, keys2[j])) bootProtos.mapSetIntrinsic(indexByKey, keys2[j], j);
+                }
+                const leftoverEntries = [];
+                const val1EntriesIter = bootProtos.mapEntriesIntrinsic(val1);
+                for (;;) {
+                    const entryStep = bootProtos.mapIterProtoNext(val1EntriesIter);
+                    if (entryStep.done) break;
+                    const k1 = entryStep.value[0];
+                    const v1 = entryStep.value[1];
+                    const skipFast = strict && typeof k1 === "number" && k1 === 0;
+                    let handled = false;
+                    if (!skipFast) {
+                        const idx = bootProtos.mapGetIntrinsic(indexByKey, k1);
+                        if (idx !== undefined && !matched[idx] && innerDeepEqual(v1, vals2[idx], strict, memos, doneMemos, ctx)) {
+                            matched[idx] = 1;
+                            handled = true;
+                        }
+                    }
+                    if (!handled) deepArrayPush(leftoverEntries, [k1, v1]);
+                }
+                for (let li = 0; li < leftoverEntries.length; li++) {
+                    const k1 = leftoverEntries[li][0];
+                    const v1 = leftoverEntries[li][1];
                     let found = false;
-                    for (let j = 0; j < unmatched.length; j++) {
-                        const [k2, v2] = unmatched[j];
-                        if (innerDeepEqual(k1, k2, strict, memos) && innerDeepEqual(v1, v2, strict, memos)) {
-                            unmatched.splice(j, 1);
+                    for (let j = 0; j < keys2.length; j++) {
+                        if (matched[j]) continue;
+                        if (innerDeepEqual(k1, keys2[j], strict, memos, doneMemos, ctx) && innerDeepEqual(v1, vals2[j], strict, memos, doneMemos, ctx)) {
+                            matched[j] = 1;
                             found = true;
                             break;
                         }
@@ -620,16 +761,406 @@
 
             return true;
         } finally {
-            aMemos.delete(val2);
+            bootProtos.setDeleteIntrinsic(aMemos, val2);
         }
     }
 
+    const DEEP_EQUAL_MAX_DEPTH = 10000;
+    const DEEP_EQUAL_MAX_NODES = 1000000;
+    const DEEP_EQUAL_MAX_DONE = 65536;
+
+    function innerDeepEqual(val1, val2, strict, memos, doneMemos, ctx) {
+        const trackable = doneMemos !== undefined
+            && val1 !== null && val2 !== null
+            && typeof val1 === "object" && typeof val2 === "object";
+        if (trackable) {
+            const doneSet = weakMapGet(doneMemos, val1);
+            if (doneSet !== undefined && bootProtos.setHasIntrinsic(doneSet, val2)) return true;
+        }
+        let frame = null;
+        if (ctx !== undefined && ctx !== null) {
+            if (ctx.depth > DEEP_EQUAL_MAX_DEPTH) throw new makeRangeError("Maximum deep equality depth exceeded");
+            ctx.nodes = (ctx.nodes || 0) + 1;
+            if (ctx.nodes > DEEP_EQUAL_MAX_NODES) throw new makeRangeError("Maximum deep equality depth exceeded");
+            ctx.depth += 1;
+            if (trackable) {
+                frame = { a: val1, b: val2, tainted: false };
+                deepArrayPush(ctx.stack, frame);
+            }
+        }
+        let result;
+        try {
+            result = innerDeepEqualImpl(val1, val2, strict, memos, doneMemos, ctx);
+        } finally {
+            if (ctx !== undefined && ctx !== null) {
+                ctx.depth -= 1;
+                if (frame !== null) {
+                    // Pop our frame (and anything unbalanced above it).
+                    for (let fi = ctx.stack.length - 1; fi >= 0; fi--) {
+                        if (ctx.stack[fi] === frame) {
+                            ctx.stack.length = fi;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Only cache pairs whose proof never depended on a tentative
+        // cycle assumption, and only up to a bounded number of entries.
+        if (result && trackable && frame !== null && !frame.tainted && ctx !== undefined && ctx !== null) {
+            if (ctx.doneCount < DEEP_EQUAL_MAX_DONE) {
+                let doneSet = weakMapGet(doneMemos, val1);
+                if (doneSet === undefined) {
+                    doneSet = new makeSet();
+                    weakMapSet(doneMemos, val1, doneSet);
+                }
+                if (!bootProtos.setHasIntrinsic(doneSet, val2)) {
+                    bootProtos.setAddIntrinsic(doneSet, val2);
+                    ctx.doneCount += 1;
+                }
+            }
+        }
+        return result;
+    }
+
+    function iterativeDeepEqual(root1, root2, strict) {
+        let nodes = 0;
+        let doneCount = 0;
+        let cycleHitCount = 0;
+        const activePairs = new makeWeakMap();
+        const donePairs = new makeWeakMap();
+        const stack = [];
+        const recStack = [];
+        const pairSetFor = (map, a) => {
+            let set = weakMapGet(map, a);
+            if (set === undefined) {
+                set = new makeSet();
+                weakMapSet(map, a, set);
+            }
+            return set;
+        };
+        const markDonePair = (a, b) => {
+            if (doneCount >= DEEP_EQUAL_MAX_DONE) return;
+            const doneSet = pairSetFor(donePairs, a);
+            if (!bootProtos.setHasIntrinsic(doneSet, b)) {
+                bootProtos.setAddIntrinsic(doneSet, b);
+                doneCount += 1;
+            }
+        };
+        const taintActiveFrames = () => {
+            cycleHitCount += 1;
+            for (let i = 0; i < stack.length; i++) stack[i].tainted = true;
+            for (let i = 0; i < recStack.length; i++) recStack[i].tainted = true;
+        };
+        const classifyPair = (val1, val2, baseDepth) => {
+            if (strict ? utilObjectIs(val1, val2) : val1 === val2) return true;
+            if (val1 === null || val2 === null || typeof val1 !== "object" || typeof val2 !== "object") {
+                if (!strict) {
+                    return typeof val1 !== "object" && typeof val2 !== "object"
+                        ? (val1 == val2 || (bootNumberIsNaN(val1) && bootNumberIsNaN(val2)))
+                        : false;
+                }
+                return false;
+            }
+            if (isProxyInspectValue(val1) || isProxyInspectValue(val2)) return false;
+            if (strict && getPrototypeOf(val1) !== getPrototypeOf(val2)) return false;
+            if (utilTypesMod.isDate(val1) || utilTypesMod.isDate(val2)) {
+                if (!utilTypesMod.isDate(val1) || !utilTypesMod.isDate(val2)) return false;
+                const t1 = dateGetTime(val1);
+                const t2 = dateGetTime(val2);
+                const timesEqual = strict ? utilObjectIs(t1, t2) : (t1 === t2 || (bootNumberIsNaN(t1) && bootNumberIsNaN(t2)));
+                if (!timesEqual) return false;
+            }
+            if (utilTypesMod.isRegExp(val1) || utilTypesMod.isRegExp(val2)) {
+                if (!utilTypesMod.isRegExp(val1) || !utilTypesMod.isRegExp(val2)) return false;
+                if (regExpSource(val1) !== regExpSource(val2)) return false;
+                if (readRegExpInternalFlags(val1) !== readRegExpInternalFlags(val2)) return false;
+                const d1 = getOwnPropertyDescriptor(val1, "lastIndex");
+                const d2 = getOwnPropertyDescriptor(val2, "lastIndex");
+                const l1 = d1 !== undefined && hasOwn(d1, "value") ? d1.value : undefined;
+                const l2 = d2 !== undefined && hasOwn(d2, "value") ? d2.value : undefined;
+                if (strict ? !utilObjectIs(l1, l2) : l1 !== l2) return false;
+            }
+            const bothErrors = utilTypesMod.isNativeError(val1) && utilTypesMod.isNativeError(val2);
+            if (utilTypesMod.isNativeError(val1) || utilTypesMod.isNativeError(val2)) {
+                if (!bothErrors) return false;
+                if (readErrorStringField(val1, "name") !== readErrorStringField(val2, "name")) return false;
+                if (readErrorStringField(val1, "message") !== readErrorStringField(val2, "message")) return false;
+            }
+            if (utilTypesMod.isBoxedPrimitive(val1) || utilTypesMod.isBoxedPrimitive(val2)) {
+                if (!boxedEqual(val1, val2)) return false;
+            }
+            if (isRealArrayBuffer(val1) || isRealArrayBuffer(val2)) {
+                if (!isRealArrayBuffer(val1) || !isRealArrayBuffer(val2)) return false;
+                const sab1 = utilTypesMod.isSharedArrayBuffer(val1);
+                if (sab1 !== utilTypesMod.isSharedArrayBuffer(val2)) return false;
+                const len1 = sab1 ? sabByteLengthOf(val1) : abByteLengthOf(val1);
+                const len2 = sab1 ? sabByteLengthOf(val2) : abByteLengthOf(val2);
+                if (len1 !== len2) return false;
+                const b1 = new makeUint8Array(val1);
+                const b2 = new makeUint8Array(val2);
+                for (let i = 0; i < b1.length; i++) if (b1[i] !== b2[i]) return false;
+            }
+            const view1 = readViewSlice(val1);
+            const view2 = readViewSlice(val2);
+            if (view1 !== null || view2 !== null) {
+                if (view1 === null || view2 === null) return false;
+                const tag1 = taTagOf(val1);
+                if (tag1 !== taTagOf(val2)) return false;
+                if (view1.length !== view2.length) return false;
+                const isFloatView = tag1 === "Float16Array" || tag1 === "Float32Array" || tag1 === "Float64Array";
+                if (!strict && isFloatView) {
+                    const elemCount = bootProtos.taLengthOf(val1);
+                    if (elemCount !== bootProtos.taLengthOf(val2)) return false;
+                    for (let i = 0; i < elemCount; i++) if (val1[i] !== val2[i]) return false;
+                } else {
+                    for (let i = 0; i < view1.length; i++) if (view1[i] !== view2[i]) return false;
+                }
+                if (!strict) return true;
+                // strict views still compare own enumerable keys below (none typically)
+                const children = [];
+                const k1s = getEnumerableKeys(val1, strict);
+                const k2s = getEnumerableKeys(val2, strict);
+                if (k1s.length !== k2s.length) return false;
+                for (let i = 0; i < k1s.length; i++) {
+                    const k = k1s[i];
+                    if (!hasOwn(val2, k)) return false;
+                    deepArrayPush(children, [val1[k], val2[k]]);
+                }
+                return children;
+            }
+            const arr1 = arrayIsArray(val1);
+            const arr2 = arrayIsArray(val2);
+            if (arr1 !== arr2) return false;
+            if (arr1 && val1.length !== val2.length) return false;
+            const map1 = utilTypesMod.isMap(val1);
+            const map2 = utilTypesMod.isMap(val2);
+            if (map1 !== map2) return false;
+            const set1 = utilTypesMod.isSet(val1);
+            const set2 = utilTypesMod.isSet(val2);
+            if (set1 !== set2) return false;
+            if (map1) {
+                if (mapSize(val1) !== mapSize(val2)) return false;
+                const entries1 = [];
+                const entries2 = [];
+                {
+                    const it1 = bootProtos.mapEntriesIntrinsic(val1);
+                    for (;;) { const st = bootProtos.mapIterProtoNext(it1); if (st.done) break; deepArrayPush(entries1, st.value); }
+                    const it2 = bootProtos.mapEntriesIntrinsic(val2);
+                    for (;;) { const st = bootProtos.mapIterProtoNext(it2); if (st.done) break; deepArrayPush(entries2, st.value); }
+                }
+                const matched = new makeUint8Array(entries2.length);
+                for (let i = 0; i < entries1.length; i++) {
+                    let found = false;
+                    for (let j = 0; j < entries2.length; j++) {
+                        if (matched[j]) continue;
+                        if (equalShared(entries1[i][0], entries2[j][0], (baseDepth || 0) + 1)
+                            && equalShared(entries1[i][1], entries2[j][1], (baseDepth || 0) + 1)) {
+                            matched[j] = 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) return false;
+                }
+            }
+            if (set1) {
+                if (setSize(val1) !== setSize(val2)) return false;
+                const values1 = [];
+                const values2 = [];
+                {
+                    const it1 = bootProtos.setValuesIntrinsic(val1);
+                    for (;;) { const st = bootProtos.setIterProtoNext(it1); if (st.done) break; deepArrayPush(values1, st.value); }
+                    const it2 = bootProtos.setValuesIntrinsic(val2);
+                    for (;;) { const st = bootProtos.setIterProtoNext(it2); if (st.done) break; deepArrayPush(values2, st.value); }
+                }
+                const matched = new makeUint8Array(values2.length);
+                for (let i = 0; i < values1.length; i++) {
+                    let found = false;
+                    for (let j = 0; j < values2.length; j++) {
+                        if (matched[j]) continue;
+                        if (equalShared(values1[i], values2[j], (baseDepth || 0) + 1)) {
+                            matched[j] = 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) return false;
+                }
+            }
+            const children = [];
+            let arrayLength = 0;
+            if (arr1) {
+                arrayLength = val1.length;
+                for (let i = 0; i < arrayLength; i++) {
+                    const has1 = hasOwn(val1, i);
+                    const has2 = hasOwn(val2, i);
+                    if (has1 !== has2) return false;
+                    if (has1) deepArrayPush(children, [val1[i], val2[i]]);
+                }
+            }
+            const keys1 = getEnumerableKeys(val1, strict);
+            const keys2 = getEnumerableKeys(val2, strict);
+            if (keys1.length !== keys2.length) return false;
+            for (let i = 0; i < keys1.length; i++) {
+                const k = keys1[i];
+                if (arr1 && typeof k === "string") {
+                    const idxNum = Number(k);
+                    if (numberIsInteger(idxNum) && idxNum >= 0 && idxNum < arrayLength && stringCoerce(idxNum) === k) continue;
+                }
+                if (!hasOwn(val2, k)) return false;
+                deepArrayPush(children, [val1[k], val2[k]]);
+            }
+            if (bothErrors) {
+                const hasCause1 = hasOwn(val1, "cause");
+                const hasCause2 = hasOwn(val2, "cause");
+                if (hasCause1 !== hasCause2) return false;
+                if (hasCause1) deepArrayPush(children, [val1.cause, val2.cause]);
+                const hasErrors1 = hasOwn(val1, "errors");
+                const hasErrors2 = hasOwn(val2, "errors");
+                if (hasErrors1 !== hasErrors2) return false;
+                if (hasErrors1) deepArrayPush(children, [val1.errors, val2.errors]);
+            }
+            return children;
+        };
+        const equalShared = (a, b, depth) => {
+            nodes += 1;
+            if (nodes > DEEP_EQUAL_MAX_NODES) throw new makeRangeError("Maximum deep equality depth exceeded");
+            if (depth > DEEP_EQUAL_MAX_DEPTH) throw new makeRangeError("Maximum deep equality depth exceeded");
+            const isObjPair = a !== null && b !== null && typeof a === "object" && typeof b === "object";
+            if (isObjPair) {
+                const doneSet = weakMapGet(donePairs, a);
+                if (doneSet !== undefined && bootProtos.setHasIntrinsic(doneSet, b)) return true;
+                const activeExisting = weakMapGet(activePairs, a);
+                if (activeExisting !== undefined && bootProtos.setHasIntrinsic(activeExisting, b)) {
+                    taintActiveFrames();
+                    return true;
+                }
+            }
+            let activeSet = null;
+            let frame = null;
+            if (isObjPair) {
+                activeSet = pairSetFor(activePairs, a);
+                bootProtos.setAddIntrinsic(activeSet, b);
+                frame = { a, b, tainted: false };
+                deepArrayPush(recStack, frame);
+            }
+            const cleanupShared = () => {
+                if (isObjPair && activeSet !== null) bootProtos.setDeleteIntrinsic(activeSet, b);
+                if (frame !== null) {
+                    for (let fi = recStack.length - 1; fi >= 0; fi--) {
+                        if (recStack[fi] === frame) { recStack.length = fi; break; }
+                    }
+                }
+            };
+            let cls;
+            try {
+                cls = classifyPair(a, b, depth);
+            } catch (e) {
+                cleanupShared();
+                throw e;
+            }
+            if (cls === false) { cleanupShared(); return false; }
+            if (cls === true) {
+                const wasTaintedLeaf = frame !== null && frame.tainted;
+                cleanupShared();
+                if (isObjPair && !wasTaintedLeaf) markDonePair(a, b);
+                return true;
+            }
+            let ok = true;
+            try {
+                for (let ci = 0; ci < cls.length; ci++) {
+                    if (!equalShared(cls[ci][0], cls[ci][1], depth + 1)) { ok = false; break; }
+                }
+            } catch (e) {
+                cleanupShared();
+                throw e;
+            }
+            const wasTainted = frame !== null && frame.tainted;
+            cleanupShared();
+            if (ok && isObjPair && !wasTainted) markDonePair(a, b);
+            return ok;
+        };
+        const pushPair = (a, b) => {
+            nodes += 1;
+            if (nodes > DEEP_EQUAL_MAX_NODES) throw new makeRangeError("Maximum deep equality depth exceeded");
+            if (stack.length > DEEP_EQUAL_MAX_DEPTH) throw new makeRangeError("Maximum deep equality depth exceeded");
+            const isObjPair = a !== null && b !== null && typeof a === "object" && typeof b === "object";
+            if (isObjPair) {
+                const doneSet = weakMapGet(donePairs, a);
+                if (doneSet !== undefined && bootProtos.setHasIntrinsic(doneSet, b)) return true;
+                const activeExisting = weakMapGet(activePairs, a);
+                if (activeExisting !== undefined && bootProtos.setHasIntrinsic(activeExisting, b)) {
+                    taintActiveFrames();
+                    return true;
+                }
+            }
+            let activeSet = null;
+            if (isObjPair) {
+                activeSet = pairSetFor(activePairs, a);
+                bootProtos.setAddIntrinsic(activeSet, b);
+            }
+            const taintBefore = cycleHitCount;
+            let cls;
+            try {
+                cls = classifyPair(a, b, stack.length);
+            } catch (e) {
+                if (isObjPair && activeSet !== null) bootProtos.setDeleteIntrinsic(activeSet, b);
+                throw e;
+            }
+            if (cls === false) {
+                if (isObjPair && activeSet !== null) bootProtos.setDeleteIntrinsic(activeSet, b);
+                return false;
+            }
+            if (cls === true) {
+                if (isObjPair && activeSet !== null) bootProtos.setDeleteIntrinsic(activeSet, b);
+                if (isObjPair) markDonePair(a, b);
+                return true;
+            }
+            deepArrayPush(stack, { a, b, children: cls, idx: 0, tainted: cycleHitCount !== taintBefore });
+            return true;
+        };
+        if (!pushPair(root1, root2)) return false;
+        while (stack.length > 0) {
+            const frame = stack[stack.length - 1];
+            if (frame.idx < frame.children.length) {
+                const child = frame.children[frame.idx];
+                frame.idx += 1;
+                if (!pushPair(child[0], child[1])) return false;
+                continue;
+            }
+            const fa = frame.a;
+            const fb = frame.b;
+            if (fa !== null && fb !== null && typeof fa === "object" && typeof fb === "object") {
+                const activeSet = weakMapGet(activePairs, fa);
+                if (activeSet !== undefined) bootProtos.setDeleteIntrinsic(activeSet, fb);
+                if (!frame.tainted) markDonePair(fa, fb);
+            }
+            stack.length -= 1;
+        }
+        return true;
+    }
+
     function isDeepStrictEqual(val1, val2) {
-        return innerDeepEqual(val1, val2, true, new makeWeakMap());
+        try {
+            return innerDeepEqual(val1, val2, true, new makeWeakMap(), new makeWeakMap(), { stack: [], depth: 0, doneCount: 0, nodes: 0 });
+        } catch (e) {
+            if (e instanceof makeRangeError && typeof e.message === "string" && stringIndexOf(e.message, "call stack") !== -1) {
+                return iterativeDeepEqual(val1, val2, true);
+            }
+            throw e;
+        }
     }
 
     function isDeepLooseEqual(val1, val2) {
-        return innerDeepEqual(val1, val2, false, new makeWeakMap());
+        try {
+            return innerDeepEqual(val1, val2, false, new makeWeakMap(), new makeWeakMap(), { stack: [], depth: 0, doneCount: 0, nodes: 0 });
+        } catch (e) {
+            if (e instanceof makeRangeError && typeof e.message === "string" && stringIndexOf(e.message, "call stack") !== -1) {
+                return iterativeDeepEqual(val1, val2, false);
+            }
+            throw e;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -742,7 +1273,7 @@
         return typeof desc.value === "string" ? desc.value : undefined;
     }
 
-    function formatPropertyFromDescriptor(desc, target, opts, seen, depth) {
+    function formatPropertyFromDescriptor(desc, target, opts, seen, depth, budget) {
         const hasGet = typeof desc.get === "function";
         const hasSet = typeof desc.set === "function";
         if (hasGet || hasSet) {
@@ -753,7 +1284,7 @@
             if (hasGet) {
                 try {
                     const value = reflectApplyIntrinsic(desc.get, target, []);
-                    return `[Getter: ${formatValue(value, opts, seen, depth)}]`;
+                    return `[Getter: ${formatValue(value, opts, seen, depth, budget)}]`;
                 } catch (err) {
                     let message;
                     try {
@@ -766,10 +1297,14 @@
             }
             return "[Setter]";
         }
-        return formatValue(desc.value, opts, seen, depth);
+        return formatValue(desc.value, opts, seen, depth, budget);
     }
 
-    function formatValue(val, opts, seen, depth) {
+    const INSPECT_MAX_NODES = 10000;
+    function formatValue(val, opts, seen, depth, budget) {
+        if (budget === undefined || budget === null) budget = { nodes: 0 };
+        budget.nodes += 1;
+        if (budget.nodes > INSPECT_MAX_NODES) return "[Object]";
         if (val === null) return "null";
         if (val === undefined) return "undefined";
         const t = typeof val;
@@ -821,7 +1356,7 @@
                 try {
                     const custom = reflectApplyIntrinsic(customDesc.value, val, [depth, opts, inspectFn]);
                     if (typeof custom === "string") return custom;
-                    return formatValue(custom, opts, seen, depth);
+                    return formatValue(custom, opts, seen, depth, budget);
                 } catch (err) {
                     let message;
                     try {
@@ -865,15 +1400,18 @@
         if (utilTypesMod.isPromise(val)) {
             return "Promise { <pending> }";
         }
-        if (val instanceof Buffer) {
-            const maxArr = opts.maxArrayLength ?? 50;
-            const hexBytes = [];
-            const limit = utilMathMin(val.length, maxArr);
-            for (let i = 0; i < limit; i++) {
-                hexBytes.push(val[i].toString(16).padStart(2, "0"));
+        {
+            const bufView = readViewSlice(val);
+            if (bufView !== null && val instanceof Buffer) {
+                const maxArr = opts.maxArrayLength ?? 50;
+                const hexBytes = [];
+                const limit = utilMathMin(bufView.length, maxArr);
+                for (let i = 0; i < limit; i++) {
+                    hexBytes.push(bufView[i].toString(16).padStart(2, "0"));
+                }
+                const more = bufView.length > limit ? ` ... ${bufView.length - limit} more bytes` : "";
+                return `<Buffer ${hexBytes.join(" ")}${more}>`;
             }
-            const more = val.length > limit ? ` ... ${val.length - limit} more bytes` : "";
-            return `<Buffer ${hexBytes.join(" ")}${more}>`;
         }
 
         const maxDepth = opts.depth === null ? Infinity : (opts.depth ?? 2);
@@ -911,7 +1449,7 @@
                     if (desc === undefined) {
                         items.push("<1 empty item>");
                     } else {
-                        items.push(formatPropertyFromDescriptor(desc, val, opts, seen, depth + 1));
+                        items.push(formatPropertyFromDescriptor(desc, val, opts, seen, depth + 1, budget));
                     }
                 }
                 if (length > limit) {
@@ -924,20 +1462,28 @@
                 const size = setSize(val);
                 if (size === 0) return "Set(0) {}";
                 const items = [];
+                const setLimit = opts.maxArrayLength ?? 100;
                 setForEach(val, (item) => {
-                    items.push(formatValue(item, opts, seen, depth + 1));
+                    if (items.length >= setLimit) return;
+                    if (budget && budget.nodes > INSPECT_MAX_NODES) return;
+                    items.push(formatValue(item, opts, seen, depth + 1, budget));
                 });
-                return `Set(${size}) { ${items.join(", ")} }`;
+                const setMore = size > items.length ? ` ... ${size - items.length} more items` : "";
+                return `Set(${size}) { ${items.join(", ")}${items.length > 0 && setMore ? "," : ""}${setMore} }`;
             }
 
             if (utilTypesMod.isMap(val)) {
                 const size = mapSize(val);
                 if (size === 0) return "Map(0) {}";
                 const items = [];
+                const mapLimit = opts.maxArrayLength ?? 100;
                 mapForEach(val, (v, k) => {
-                    items.push(`${formatValue(k, opts, seen, depth + 1)} => ${formatValue(v, opts, seen, depth + 1)}`);
+                    if (items.length >= mapLimit) return;
+                    if (budget && budget.nodes > INSPECT_MAX_NODES) return;
+                    items.push(`${formatValue(k, opts, seen, depth + 1, budget)} => ${formatValue(v, opts, seen, depth + 1, budget)}`);
                 });
-                return `Map(${size}) { ${items.join(", ")} }`;
+                const mapMore = size > items.length ? ` ... ${size - items.length} more items` : "";
+                return `Map(${size}) { ${items.join(", ")}${items.length > 0 && mapMore ? "," : ""}${mapMore} }`;
             }
 
             let keys;
@@ -948,7 +1494,7 @@
                 return "[Object: unreadable]";
             }
             if (opts.sorted) {
-                keys.sort(typeof opts.sorted === "function" ? opts.sorted : undefined);
+                bootArraySort(keys, typeof opts.sorted === "function" ? opts.sorted : undefined);
             }
             try {
                 syms = utilObjectGetOwnPropertySymbols(val).filter((s) => {
@@ -960,16 +1506,18 @@
                 syms = [];
             }
             const parts = [];
-            for (let i = 0; i < keys.length; i++) {
+            const keyLimit = opts.maxArrayLength ?? 100;
+            const keyCount = keys.length > keyLimit ? keyLimit : keys.length;
+            for (let i = 0; i < keyCount; i++) {
                 const k = keys[i];
                 const keyStr = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k)
                     ? k
                     : `'${escapeInspectString(k)}'`;
                 const desc = findDataDescriptor(val, k);
                 if (desc === undefined) continue;
-                parts.push(`${keyStr}: ${formatPropertyFromDescriptor(desc, val, opts, seen, depth + 1)}`);
+                parts.push(`${keyStr}: ${formatPropertyFromDescriptor(desc, val, opts, seen, depth + 1, budget)}`);
             }
-            for (let i = 0; i < syms.length; i++) {
+            for (let i = 0; i < syms.length && parts.length < keyLimit + 100; i++) {
                 const s = syms[i];
                 const desc = findDataDescriptor(val, s);
                 if (desc === undefined) continue;
@@ -979,10 +1527,11 @@
                 } catch {
                     symText = "Symbol()";
                 }
-                parts.push(`${symText}: ${formatPropertyFromDescriptor(desc, val, opts, seen, depth + 1)}`);
+                parts.push(`${symText}: ${formatPropertyFromDescriptor(desc, val, opts, seen, depth + 1, budget)}`);
             }
             const prefix = ctorName && ctorName !== "Object" ? `${ctorName} ` : "";
-            return parts.length === 0 ? `${prefix}{}` : `${prefix}{ ${parts.join(", ")} }`;
+            const keyMore = keys.length > keyCount ? ` ... ${keys.length - keyCount} more keys` : "";
+            return parts.length === 0 ? `${prefix}{}` : `${prefix}{ ${parts.join(", ")}${keyMore ? "," : ""}${keyMore} }`;
         } finally {
             seen.delete(val);
         }
@@ -1000,7 +1549,7 @@
             };
         }
         try {
-            return formatValue(object, opts, new makeMap(), 0);
+            return formatValue(object, opts, new makeMap(), 0, { nodes: 0 });
         } catch (err) {
             let message;
             try {

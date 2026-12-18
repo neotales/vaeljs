@@ -529,7 +529,9 @@ test("audit wave1c node assert, diagnostics_channel, and querystring", () => {
         }, TypeError);
         wrongPassed = true;
     } catch (err) {
-        assert.strictEquals(err instanceof RangeError, true);
+        // Node parity (NASSERT-10): a mismatched error-class expectation
+        // fails with an AssertionError, not the actual thrown error.
+        assert.strictEquals(err instanceof nodeAssertLegacy.AssertionError, true);
     }
     assert.strictEquals(wrongPassed, false);
     class UserError extends Error {}
@@ -1036,7 +1038,12 @@ test("audit wave1c r2: ALS isolation, vm fail-closed, repl, and foreign assert",
         } catch (err) {
             seen = err;
         }
-        assert.strictEquals(seen && seen.message, "local-mismatch");
+        // Node parity (NASSERT-10): foreign-class mismatch is an AssertionError.
+        assert.strictEquals(seen instanceof nodeAssert.AssertionError, true);
+        assert.strictEquals(
+            seen && seen.message.startsWith('The error is expected to be an instance of "Foreign"'),
+            true,
+        );
     } else {
         let vmErr = null;
         try {

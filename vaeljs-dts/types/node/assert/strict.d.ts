@@ -145,6 +145,91 @@ declare module "node:assert/strict" {
     readonly fail: typeof fail;
     /** Self-reference to strict assertion mode. @since 0.0.0-alpha.2 */
     readonly strict: NodeStrictAssert;
+    /** Partial strict deep-equality assertion. @since 0.0.0-alpha.23 */
+    readonly partialDeepStrictEqual: typeof partialDeepStrictEqual;
+    /** Configurable `Assert` constructor. @since 0.0.0-alpha.23 */
+    readonly Assert: typeof Assert;
+  }
+
+  /**
+   * Options accepted by the `Assert` constructor.
+   *
+   * @since 0.0.0-alpha.23
+   */
+  export interface AssertOptions {
+    /** Use strict-mode equality semantics. @since 0.0.0-alpha.23 */
+    strict?: boolean;
+    /** Ignore prototype differences in deep comparisons. @since 0.0.0-alpha.23 */
+    skipPrototype?: boolean;
+    /** Failure-message diff style recorded on `AssertionError.diff`. @since 0.0.0-alpha.23 */
+    diff?: string;
+  }
+
+  /**
+   * Configurable assertion object (`new assert.Assert(options)`).
+   *
+   * @example
+   * ```ts
+   * import { Assert } from "node:assert/strict";
+   *
+   * const strictAssert = new Assert({ strict: true });
+   * strictAssert.strictEqual(1, 1);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  export class Assert {
+    /**
+     * Create a configurable assertion object.
+     *
+     * @param options Mode options (`strict`, `skipPrototype`, `diff`).
+     * @example
+     * ```ts
+     * import { Assert } from "node:assert/strict";
+     *
+     * const loose = new Assert();
+     * loose.deepEqual({ a: 1 }, { a: 1 });
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    constructor(options?: AssertOptions);
+    /** `AssertionError` constructor. @since 0.0.0-alpha.23 */
+    readonly AssertionError: typeof AssertionError;
+    /** Mode-bound loose/strict equality. @since 0.0.0-alpha.23 */
+    readonly equal: typeof equal;
+    /** Mode-bound loose/strict deep equality. @since 0.0.0-alpha.23 */
+    readonly deepEqual: typeof deepEqual;
+    /** Mode-bound loose/strict inequality. @since 0.0.0-alpha.23 */
+    readonly notEqual: typeof notEqual;
+    /** Mode-bound loose/strict deep inequality. @since 0.0.0-alpha.23 */
+    readonly notDeepEqual: typeof notDeepEqual;
+    /** Truthiness assertion. @since 0.0.0-alpha.23 */
+    readonly ok: typeof ok;
+    /** Strict equality assertion. @since 0.0.0-alpha.23 */
+    readonly strictEqual: typeof strictEqual;
+    /** Strict inequality assertion. @since 0.0.0-alpha.23 */
+    readonly notStrictEqual: typeof notStrictEqual;
+    /** Strict deep equality assertion. @since 0.0.0-alpha.23 */
+    readonly deepStrictEqual: typeof deepStrictEqual;
+    /** Strict deep inequality assertion. @since 0.0.0-alpha.23 */
+    readonly notDeepStrictEqual: typeof notDeepStrictEqual;
+    /** Partial strict deep-equality assertion. @since 0.0.0-alpha.23 */
+    readonly partialDeepStrictEqual: typeof partialDeepStrictEqual;
+    /** Synchronous throw assertion. @since 0.0.0-alpha.23 */
+    readonly throws: typeof throws;
+    /** Synchronous non-throw assertion. @since 0.0.0-alpha.23 */
+    readonly doesNotThrow: typeof doesNotThrow;
+    /** Asynchronous rejection assertion. @since 0.0.0-alpha.23 */
+    readonly rejects: typeof rejects;
+    /** Asynchronous fulfillment assertion. @since 0.0.0-alpha.23 */
+    readonly doesNotReject: typeof doesNotReject;
+    /** Regular-expression match assertion. @since 0.0.0-alpha.23 */
+    readonly match: typeof match;
+    /** Regular-expression non-match assertion. @since 0.0.0-alpha.23 */
+    readonly doesNotMatch: typeof doesNotMatch;
+    /** Throw non-nullish values. @since 0.0.0-alpha.23 */
+    readonly ifError: typeof ifError;
+    /** Unconditional failure helper. @since 0.0.0-alpha.23 */
+    readonly fail: typeof fail;
   }
 
   /**
@@ -504,6 +589,31 @@ declare module "node:assert/strict" {
    * @since 0.0.0-alpha.2
    */
   export function doesNotMatch(string: string, regexp: RegExp, message?: string | Error): void;
+
+  /**
+   * Assert that `actual` partially deep-strict-equals `expected`.
+   *
+   * Every own enumerable property of `expected` must match the corresponding
+   * property of `actual`; `actual` may carry additional properties. Arrays in
+   * `expected` match a prefix of `actual`.
+   *
+   * @param actual Value under test.
+   * @param expected Expected partial shape.
+   * @param message Optional failure message or `Error` instance.
+   * @throws {AssertionError} when the partial comparison fails.
+   * @example
+   * ```ts
+   * import { partialDeepStrictEqual } from "node:assert/strict";
+   *
+   * partialDeepStrictEqual({ a: 1, b: 2 }, { a: 1 });
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  export function partialDeepStrictEqual(
+    actual: unknown,
+    expected: unknown,
+    message?: string | Error,
+  ): void;
 
   /**
    * Throw `value` if `value` is not `undefined` and not `null`.

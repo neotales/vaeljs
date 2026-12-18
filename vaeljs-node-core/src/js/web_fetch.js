@@ -2773,6 +2773,13 @@
         Response,
         fetch,
         bindAbort: bindWebAbort,
+        subscribeAbortAlgorithm(signal, callback) {
+            if (!signal || !addAbortAlgo || typeof callback !== "function") return null;
+            if (!addAbortAlgo(signal, callback)) return null;
+            return () => {
+                if (removeAbortAlgo) removeAbortAlgo(signal, callback);
+            };
+        },
         subscribeSocketAbort,
         inspectWebResponseBody,
         newAbortController: () => new webAbortControllerCtor(),

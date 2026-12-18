@@ -7029,6 +7029,8 @@ const EVENTS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("setMaxListeners"),
     ascii_str!("addAbortListener"),
     ascii_str!("listenerCount"),
+    ascii_str!("getMaxListeners"),
+    ascii_str!("EventEmitterAsyncResource"),
 ];
 
 const UTIL_EXPORTS: &[FastStaticString] = &[
@@ -7113,6 +7115,8 @@ const ASSERT_EXPORTS: &[FastStaticString] = &[
     ascii_str!("ifError"),
     ascii_str!("fail"),
     ascii_str!("strict"),
+    ascii_str!("partialDeepStrictEqual"),
+    ascii_str!("Assert"),
 ];
 
 const TIMERS_EXPORTS: &[FastStaticString] = &[
@@ -7166,6 +7170,10 @@ const STREAM_WEB_EXPORTS: &[FastStaticString] = &[
     ascii_str!("TransformStream"),
     ascii_str!("ByteLengthQueuingStrategy"),
     ascii_str!("CountQueuingStrategy"),
+    ascii_str!("ReadableByteStreamController"),
+    ascii_str!("ReadableStreamBYOBReader"),
+    ascii_str!("TextEncoderStream"),
+    ascii_str!("TextDecoderStream"),
 ];
 
 const STREAM_CONSUMERS_EXPORTS: &[FastStaticString] = &[
@@ -7278,6 +7286,8 @@ const DIAGNOSTICS_CHANNEL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("subscribe"),
     ascii_str!("unsubscribe"),
     ascii_str!("tracingChannel"),
+    ascii_str!("boundedChannel"),
+    ascii_str!("BoundedChannel"),
 ];
 
 const DNS_EXPORTS: &[FastStaticString] = &[

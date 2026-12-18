@@ -2041,3 +2041,87 @@ declare module "vael:fixture" {
     assert!(!joined.contains("helper"));
     assert!(!joined.contains("onEvent"));
 }
+
+fn extract_assert_exports(source: &str) -> BTreeSet<String> {
+    let start = source
+        .find("const ASSERT_EXPORTS")
+        .expect("ASSERT_EXPORTS table present");
+    let rest = &source[start..];
+    let end = rest.find("];").expect("ASSERT_EXPORTS table closes");
+    let block = &rest[..end];
+    let mut names = BTreeSet::new();
+    let mut chars = block.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            let mut name = String::new();
+            for next in chars.by_ref() {
+                if next == '"' {
+                    break;
+                }
+                name.push(next);
+            }
+            if !name.is_empty() {
+                names.insert(name);
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn assert_export_lists_match_across_runtimes_and_dts() {
+    // NASSERT-23: the assert export list is hand-maintained in three places
+    // (vaeljs-core, vaeljs-lite-core, vaeljs-dts). Pin all three together so
+    // a new runtime export cannot drift from the declarations (or vice versa).
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let core_source = fs::read_to_string(manifest_dir.join("../vaeljs-core/src/node_compat.rs"))
+        .expect("vaeljs-core node_compat source");
+    let lite_source =
+        fs::read_to_string(manifest_dir.join("../vaeljs-lite-core/src/node_compat.rs"))
+            .expect("vaeljs-lite-core node_compat source");
+    let core_exports = extract_assert_exports(&core_source);
+    let lite_exports = extract_assert_exports(&lite_source);
+    assert_eq!(core_exports, lite_exports, "core/lite ASSERT_EXPORTS drift");
+
+    let expected: BTreeSet<String> = [
+        "Assert",
+        "AssertionError",
+        "deepEqual",
+        "deepStrictEqual",
+        "doesNotMatch",
+        "doesNotReject",
+        "doesNotThrow",
+        "equal",
+        "fail",
+        "ifError",
+        "match",
+        "notDeepEqual",
+        "notDeepStrictEqual",
+        "notEqual",
+        "notStrictEqual",
+        "ok",
+        "partialDeepStrictEqual",
+        "rejects",
+        "strict",
+        "strictEqual",
+        "throws",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        core_exports, expected,
+        "runtime ASSERT_EXPORTS drifted from dts list"
+    );
+
+    let strict_entry = expected_exports(Profile::V8)
+        .iter()
+        .find(|entry| entry.specifier == "node:assert/strict")
+        .expect("node:assert/strict metadata present");
+    let dts_exports: BTreeSet<String> = strict_entry
+        .exports
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(dts_exports, expected, "dts strict assert exports drifted");
+}

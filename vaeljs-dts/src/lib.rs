@@ -3319,6 +3319,8 @@ const NODE_ASSERT_EXPORTS: ModuleExports = ModuleExports {
         "ifError",
         "fail",
         "strict",
+        "partialDeepStrictEqual",
+        "Assert",
     ],
     has_default: true,
 };
@@ -3345,6 +3347,8 @@ const NODE_ASSERT_STRICT_EXPORTS: ModuleExports = ModuleExports {
         "ifError",
         "fail",
         "strict",
+        "partialDeepStrictEqual",
+        "Assert",
     ],
     has_default: true,
 };
@@ -3570,6 +3574,8 @@ const NODE_DIAGNOSTICS_CHANNEL_EXPORTS: ModuleExports = ModuleExports {
         "subscribe",
         "unsubscribe",
         "tracingChannel",
+        "boundedChannel",
+        "BoundedChannel",
     ],
     has_default: true,
 };
@@ -3698,6 +3704,8 @@ const NODE_EVENTS_EXPORTS: ModuleExports = ModuleExports {
         "setMaxListeners",
         "addAbortListener",
         "listenerCount",
+        "getMaxListeners",
+        "EventEmitterAsyncResource",
     ],
     has_default: true,
 };
@@ -4165,6 +4173,10 @@ const NODE_STREAM_WEB_EXPORTS: ModuleExports = ModuleExports {
         "TransformStream",
         "ByteLengthQueuingStrategy",
         "CountQueuingStrategy",
+        "ReadableByteStreamController",
+        "ReadableStreamBYOBReader",
+        "TextEncoderStream",
+        "TextDecoderStream",
     ],
     has_default: true,
 };

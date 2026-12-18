@@ -405,6 +405,8 @@ const EVENTS_EXPORTS: &[&str] = &[
     "setMaxListeners",
     "addAbortListener",
     "listenerCount",
+    "getMaxListeners",
+    "EventEmitterAsyncResource",
 ];
 const UTIL_EXPORTS: &[&str] = &[
     "format",
@@ -486,6 +488,8 @@ const ASSERT_EXPORTS: &[&str] = &[
     "ifError",
     "fail",
     "strict",
+    "partialDeepStrictEqual",
+    "Assert",
 ];
 const STREAM_EXPORTS: &[&str] = &[
     "Stream",
@@ -518,6 +522,10 @@ const STREAM_WEB_EXPORTS: &[&str] = &[
     "TransformStream",
     "ByteLengthQueuingStrategy",
     "CountQueuingStrategy",
+    "ReadableByteStreamController",
+    "ReadableStreamBYOBReader",
+    "TextEncoderStream",
+    "TextDecoderStream",
 ];
 const STREAM_CONSUMERS_EXPORTS: &[&str] =
     &["arrayBuffer", "blob", "buffer", "bytes", "json", "text"];
@@ -788,6 +796,8 @@ const DIAGNOSTICS_CHANNEL_EXPORTS: &[&str] = &[
     "subscribe",
     "unsubscribe",
     "tracingChannel",
+    "boundedChannel",
+    "BoundedChannel",
 ];
 const PERF_HOOKS_EXPORTS: &[&str] = &[
     "PerformanceEntry",

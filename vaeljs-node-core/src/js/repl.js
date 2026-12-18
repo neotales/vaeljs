@@ -13,6 +13,9 @@
         const MAX_HISTORY_SIZE = 10000;
         const MAX_HISTORY_FILE_BYTES = 8 * 1024 * 1024;
         const MAX_SCRIPT_BYTES = 1024 * 1024;
+        const replArrayUnshift = bootProtos.arrayUnshift;
+        const replArrayPop = bootProtos.arrayPop;
+        const replArraySplice = bootProtos.arraySpliceIntrinsic;
         const MAX_LINES = 100000;
 
         const REPL_MODE_SLOPPY = Symbol("repl-sloppy");
@@ -648,8 +651,42 @@
                     this._historyListener = null;
                 }
                 if (canPersist) {
-                    this._historyListener = () => {
+                    this._historyListener = (line) => {
                         if (this._historyOptions === null) return;
+                        // node:readline only records history in terminal
+                        // mode; REPL history persistence must work for
+                        // programmatic (non-terminal) servers too, so the
+                        // listener maintains this.history itself and the
+                        // already-recorded newest entry is not duplicated.
+                        if (
+                            typeof line === "string"
+                            && line.length > 0
+                            && line.length <= MAX_HISTORY_FILE_BYTES
+                            && this.history[0] !== line
+                        ) {
+                            if (this.removeHistoryDuplicates) {
+                                for (let hi = this.history.length - 1; hi >= 0; hi--) {
+                                    if (this.history[hi] === line) replArraySplice(this.history, hi, 1);
+                                }
+                            }
+                            replArrayUnshift(this.history, line);
+                            while (this.history.length > this._historyOptions.size) {
+                                replArrayPop(this.history);
+                            }
+                            // In-memory byte budget alongside the entry cap,
+                            // matching the 8 MiB history-file budget.
+                            {
+                                let totalChars = 0;
+                                for (let hi = 0; hi < this.history.length; hi++) {
+                                    totalChars += typeof this.history[hi] === "string" ? this.history[hi].length : 0;
+                                }
+                                while (totalChars > MAX_HISTORY_FILE_BYTES && this.history.length > 0) {
+                                    const lastEntry = this.history[this.history.length - 1];
+                                    totalChars -= typeof lastEntry === "string" ? lastEntry.length : 0;
+                                    replArrayPop(this.history);
+                                }
+                            }
+                        }
                         try {
                             const fsMod = deps._getBuiltin("node:fs");
                             if (typeof fsMod.writeFileSync === "function") {

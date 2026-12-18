@@ -97,8 +97,8 @@ declare module "node:diagnostics_channel" {
    */
   export class Channel {
     /** Canonical name or symbol identifying this channel. @since 0.0.0-alpha.2 */
-    readonly name: string | symbol;
-    /** `true` when one or more subscribers are attached to this channel. @since 0.0.0-alpha.2 */
+    name: string | symbol;
+    /** `true` when the channel is active: it has at least one subscriber or at least one bound store. @since 0.0.0-alpha.2 */
     readonly hasSubscribers: boolean;
 
     /**
@@ -238,6 +238,10 @@ declare module "node:diagnostics_channel" {
    * Coordinated set of five diagnostic channels (`start`, `end`, `asyncStart`,
    * `asyncEnd`, `error`) for tracing synchronous, promise, and callback calls.
    *
+   * Note: VaelJS also exports this class as a named export (a documented
+   * extension); Node v26 does not, so portable code should prefer the
+   * `tracingChannel()` factory, which returns instances of this class.
+   *
    * @since 0.0.0-alpha.2
    */
   export class TracingChannel<ContextType = unknown> {
@@ -251,7 +255,7 @@ declare module "node:diagnostics_channel" {
     readonly asyncEnd: Channel;
     /** Channel published when a traced call throws or rejects. @since 0.0.0-alpha.2 */
     readonly error: Channel;
-    /** `true` if any of the five constituent channels has subscribers. @since 0.0.0-alpha.2 */
+    /** `true` if any constituent channel is active (has subscribers or bound stores). @since 0.0.0-alpha.2 */
     readonly hasSubscribers: boolean;
 
     /**
@@ -423,10 +427,10 @@ declare module "node:diagnostics_channel" {
   export function channel(name: string | symbol): Channel;
 
   /**
-   * Return `true` if the named channel currently has any subscribers.
+   * Return `true` if the named channel is active (has at least one subscriber or bound store).
    *
    * @param name Channel name or symbol.
-   * @returns `true` if subscribers exist, otherwise `false`.
+   * @returns `true` if the channel is active, otherwise `false`.
    * @example
    * ```ts
    * import { channel, hasSubscribers } from "node:diagnostics_channel";
@@ -475,6 +479,161 @@ declare module "node:diagnostics_channel" {
   export function unsubscribe(name: string | symbol, onMessage: ChannelListener): boolean;
 
   /**
+   * Disposable scope returned by `BoundedChannel.withScope()`.
+   *
+   * @since 0.0.0-alpha.23
+   */
+  export interface BoundedChannelScope {
+    /**
+     * Publish the bounded channel's `end` event exactly once.
+     *
+     * @example
+     * ```ts
+     * import { boundedChannel } from "node:diagnostics_channel";
+     *
+     * const scope = boundedChannel("app:work").withScope();
+     * scope[Symbol.dispose]();
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    [Symbol.dispose](): void;
+  }
+
+  /**
+   * Start/end pair channel with a disposable scope (`boundedChannel()`).
+   *
+   * @example
+   * ```ts
+   * import { boundedChannel } from "node:diagnostics_channel";
+   *
+   * const bc = boundedChannel("http:request");
+   * const scope = bc.withScope();
+   * scope[Symbol.dispose]();
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  export class BoundedChannel<ContextType = unknown> {
+    /** Channel published when a bounded scope starts. @since 0.0.0-alpha.23 */
+    readonly start: Channel;
+    /** Channel published when a bounded scope ends. @since 0.0.0-alpha.23 */
+    readonly end: Channel;
+    /** `true` when either constituent channel is active. @since 0.0.0-alpha.23 */
+    readonly hasSubscribers: boolean;
+
+    /**
+     * Construct a `BoundedChannel` from a name or `{ start, end }` channels.
+     *
+     * @param nameOrChannels Base name or existing start/end channels.
+     * @example
+     * ```ts
+     * import { BoundedChannel } from "node:diagnostics_channel";
+     *
+     * const bc = new BoundedChannel("app:work");
+     * console.log(bc.start.name);
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    constructor(nameOrChannels: string | { start: Channel; end: Channel });
+
+    /**
+     * Subscribe `start`/`end` handlers to this bounded channel.
+     *
+     * @param subscription Handlers to attach.
+     * @example
+     * ```ts
+     * import { boundedChannel } from "node:diagnostics_channel";
+     *
+     * const bc = boundedChannel("app:work");
+     * bc.subscribe({
+     *   start: () => console.log("start"),
+     *   end: () => console.log("end"),
+     * });
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    subscribe(subscription: {
+      start?: (context: ContextType) => void;
+      end?: (context: ContextType) => void;
+    }): void;
+
+    /**
+     * Remove `start`/`end` handlers from this bounded channel.
+     *
+     * @param subscription Handlers to remove.
+     * @returns `true` when every present handler was removed.
+     * @example
+     * ```ts
+     * import { boundedChannel } from "node:diagnostics_channel";
+     *
+     * const bc = boundedChannel("app:work");
+     * const handlers = { start: () => {} };
+     * bc.subscribe(handlers);
+     * console.log(bc.unsubscribe(handlers));
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    unsubscribe(subscription: {
+      start?: (context: ContextType) => void;
+      end?: (context: ContextType) => void;
+    }): boolean;
+
+    /**
+     * Publish `start` and return a scope whose disposal publishes `end`.
+     *
+     * @param context Optional context object shared with subscribers.
+     * @returns Disposable scope.
+     * @example
+     * ```ts
+     * import { boundedChannel } from "node:diagnostics_channel";
+     *
+     * const bc = boundedChannel("app:work");
+     * using scope = bc.withScope();
+     * console.log(typeof scope[Symbol.dispose]);
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    withScope(context?: ContextType): BoundedChannelScope;
+
+    /**
+     * Run `fn` between `start` and `end` publications.
+     *
+     * @param context Context object shared with subscribers.
+     * @param fn Function to run.
+     * @param thisArg `this` value for `fn`.
+     * @param args Arguments forwarded to `fn`.
+     * @returns `fn` result.
+     * @example
+     * ```ts
+     * import { boundedChannel } from "node:diagnostics_channel";
+     *
+     * const bc = boundedChannel("app:work");
+     * const value = bc.run({}, (x: number) => x + 1, null, 41);
+     * console.log(value); // 42
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    run<R>(context: ContextType, fn: (...args: any[]) => R, thisArg?: unknown, ...args: any[]): R;
+  }
+
+  /**
+   * Create a `BoundedChannel` from a name or `{ start, end }` channels.
+   *
+   * @param nameOrChannels Base name or existing start/end channels.
+   * @returns New bounded channel.
+   * @example
+   * ```ts
+   * import { boundedChannel } from "node:diagnostics_channel";
+   *
+   * const bc = boundedChannel("app:work");
+   * console.log(bc.hasSubscribers);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  export function boundedChannel<ContextType = unknown>(
+    nameOrChannels: string | { start: Channel; end: Channel },
+  ): BoundedChannel<ContextType>;
+
+  /**
    * Create or retrieve a `TracingChannel` for `nameOrChannels`.
    *
    * @param nameOrChannels Base channel name or existing `TracingChannelCollection`.
@@ -516,6 +675,10 @@ declare module "node:diagnostics_channel" {
     unsubscribe: typeof unsubscribe;
     /** Create a `TracingChannel`. @since 0.0.0-alpha.2 */
     tracingChannel: typeof tracingChannel;
+    /** `BoundedChannel` constructor. @since 0.0.0-alpha.23 */
+    BoundedChannel: typeof BoundedChannel;
+    /** Create a `BoundedChannel`. @since 0.0.0-alpha.23 */
+    boundedChannel: typeof boundedChannel;
   };
   /**
    * Default export object providing the `node:diagnostics_channel` API.

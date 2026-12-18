@@ -298,6 +298,22 @@ declare module "node:stream" {
      * @since 0.0.0-alpha.2
      */
     slice(start?: number, end?: number, contentType?: string): BlobLike;
+    /**
+     * Stream blob contents as byte chunks.
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const b = await consumers.blob(Readable.from(["hello"]));
+     * const body = await consumers.text(Readable.fromWeb(b.stream()));
+     * console.log(body);
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    stream(): unknown;
+    /** Brand string for `Object.prototype.toString.call(blob)`. @since 0.0.0-alpha.23 */
+    readonly [Symbol.toStringTag]: string;
   }
 
   /**
@@ -717,6 +733,12 @@ declare module "node:stream" {
     readonly readableLength: number;
     /** Whether the stream operates in object mode. @since 0.0.0-alpha.2 */
     readonly readableObjectMode: boolean;
+    /** Whether the stream was destroyed with an error (including abort). @since 0.0.0-alpha.23 */
+    readonly readableAborted: boolean;
+    /** Whether any chunk has been read or delivered by this stream. @since 0.0.0-alpha.23 */
+    readonly readableDidRead: boolean;
+    /** Encoding set through `setEncoding()`, or `null`. @since 0.0.0-alpha.23 */
+    readonly readableEncoding: string | null;
     /** Whether `destroy()` has been called. @since 0.0.0-alpha.2 */
     readonly destroyed: boolean;
     /** Error passed to `destroy(err)`, or `null`. @since 0.0.0-alpha.2 */
@@ -896,6 +918,180 @@ declare module "node:stream" {
      */
     [Symbol.asyncIterator](): AsyncIterableIterator<any>;
     /**
+     * Destroy this stream when the surrounding `using` block exits.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = Readable.from(["x"]);
+     * await r[Symbol.asyncDispose]();
+     * console.log(r.destroyed);
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    [Symbol.asyncDispose](): Promise<void>;
+    /**
+     * Map each chunk through `mapper` into a new `Readable`.
+     *
+     * @param mapper Chunk mapper (may be async).
+     * @returns New readable stream of mapped chunks.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const doubled = Readable.from([1, 2]).map((n) => n * 2);
+     * console.log(await doubled.toArray());
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    map<R>(mapper: (chunk: any) => R | Promise<R>): Readable;
+    /**
+     * Keep only chunks accepted by `predicate`.
+     *
+     * @param predicate Chunk predicate (may be async).
+     * @returns New readable stream of kept chunks.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const evens = Readable.from([1, 2, 3]).filter((n) => n % 2 === 0);
+     * console.log(await evens.toArray());
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    filter(predicate: (chunk: any) => boolean | Promise<boolean>): Readable;
+    /**
+     * Map each chunk to zero or more chunks flattened into a new `Readable`.
+     *
+     * @param mapper Chunk mapper returning values or iterables.
+     * @returns New readable stream of flattened chunks.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const flat = Readable.from([[1, 2], [3]]).flatMap((xs) => xs);
+     * console.log(await flat.toArray());
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    flatMap<R>(mapper: (chunk: any) => R | Promise<R>): Readable;
+    /**
+     * Emit at most `limit` chunks, then finish.
+     *
+     * @param limit Maximum number of chunks.
+     * @returns New readable stream limited to `limit` chunks.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const first = Readable.from([1, 2, 3]).take(2);
+     * console.log(await first.toArray());
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    take(limit: number): Readable;
+    /**
+     * Skip the first `n` chunks.
+     *
+     * @param n Number of chunks to skip.
+     * @returns New readable stream without the first `n` chunks.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const rest = Readable.from([1, 2, 3]).drop(1);
+     * console.log(await rest.toArray());
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    drop(n: number): Readable;
+    /**
+     * Invoke `fn` for every chunk.
+     *
+     * @param fn Chunk consumer (may be async).
+     * @returns Promise resolving when the stream ends.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * await Readable.from(["a", "b"]).forEach((c) => console.log(c));
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    forEach(fn: (chunk: any) => void | Promise<void>): Promise<void>;
+    /**
+     * Collect every chunk into an array.
+     *
+     * @returns Promise resolving with all chunks.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * console.log(await Readable.from([1, 2]).toArray());
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    toArray(): Promise<any[]>;
+    /**
+     * Resolve `true` when any chunk satisfies `predicate`.
+     *
+     * @param predicate Chunk predicate (may be async).
+     * @returns Promise resolving with the match result.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * console.log(await Readable.from([1, 2]).some((n) => n === 2));
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    some(predicate: (chunk: any) => boolean | Promise<boolean>): Promise<boolean>;
+    /**
+     * Resolve with the first chunk satisfying `predicate`.
+     *
+     * @param predicate Chunk predicate (may be async).
+     * @returns Promise resolving with the chunk or `undefined`.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * console.log(await Readable.from([1, 2]).find((n) => n === 2));
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    find(predicate: (chunk: any) => boolean | Promise<boolean>): Promise<any>;
+    /**
+     * Resolve `true` when every chunk satisfies `predicate`.
+     *
+     * @param predicate Chunk predicate (may be async).
+     * @returns Promise resolving with the match result.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * console.log(await Readable.from([2, 4]).every((n) => n % 2 === 0));
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    every(predicate: (chunk: any) => boolean | Promise<boolean>): Promise<boolean>;
+    /**
+     * Reduce chunks with `reducer`.
+     *
+     * @param reducer Accumulator callback (may be async).
+     * @param initialValue Initial accumulator value.
+     * @returns Promise resolving with the final accumulator.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const total = await Readable.from([1, 2, 3]).reduce((a, n) => a + n, 0);
+     * console.log(total); // 6
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    reduce<R>(reducer: (acc: R, chunk: any) => R | Promise<R>, initialValue?: R): Promise<R>;
+    /**
      * Create a `Readable` stream from an iterable or async iterable.
      *
      * @example
@@ -971,6 +1167,10 @@ declare module "node:stream" {
     readonly writableObjectMode: boolean;
     /** Nesting depth of `cork()` calls. @since 0.0.0-alpha.2 */
     readonly writableCorked: number;
+    /** Whether the writable side was destroyed with an error. @since 0.0.0-alpha.23 */
+    readonly writableAborted: boolean;
+    /** Whether `write()` last returned `false` and `"drain"` has not yet fired. @since 0.0.0-alpha.23 */
+    readonly writableNeedDrain: boolean;
     /** Whether `destroy()` has been called. @since 0.0.0-alpha.2 */
     readonly destroyed: boolean;
     /** Error passed to `destroy(err)`, or `null`. @since 0.0.0-alpha.2 */
@@ -1175,6 +1375,10 @@ declare module "node:stream" {
     readonly writableObjectMode: boolean;
     /** Nesting depth of `cork()` calls. @since 0.0.0-alpha.2 */
     readonly writableCorked: number;
+    /** Whether the writable side was destroyed with an error. @since 0.0.0-alpha.23 */
+    readonly writableAborted: boolean;
+    /** Whether `write()` last returned `false` and `"drain"` has not yet fired. @since 0.0.0-alpha.23 */
+    readonly writableNeedDrain: boolean;
     /** Whether half-open mode is enabled. @since 0.0.0-alpha.2 */
     allowHalfOpen: boolean;
     /**
@@ -1313,7 +1517,8 @@ declare module "node:stream" {
      */
     setDefaultEncoding(encoding: string): this;
     /**
-     * Create a `Duplex` stream from a string, buffer, iterable, or stream pair.
+     * Create a `Duplex` stream from a string, buffer, iterable (or async-iterable
+     * factory function), `Blob`, web `ReadableStream`, or `{ readable, writable }` pair.
      *
      * @example
      * ```ts

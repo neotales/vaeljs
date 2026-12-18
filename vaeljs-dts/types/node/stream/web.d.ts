@@ -94,7 +94,7 @@ declare module "node:stream/web" {
     /** Invoked when the stream is canceled. @since 0.0.0-alpha.2 */
     cancel?: (reason?: any) => void | PromiseLike<void>;
     /** Stream source type (`undefined` for default). @since 0.0.0-alpha.2 */
-    type?: undefined;
+    type?: "bytes" | undefined;
   }
 
   /**
@@ -278,6 +278,105 @@ declare module "node:stream/web" {
   }
 
   /**
+   * BYOB reader returned by `ReadableStream.getReader({ mode: "byob" })` on byte streams.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream } from "node:stream/web";
+   *
+   * const stream = new ReadableStream({ type: "bytes" });
+   * const reader = stream.getReader({ mode: "byob" });
+   * console.log(typeof reader.read);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  export class ReadableStreamBYOBReader extends ReadableStreamDefaultReader<Uint8Array> {
+    /**
+     * Read bytes directly into `view`.
+     *
+     * @param view Destination view to fill.
+     * @returns Promise resolving with `{ value: view, done }`.
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = new ReadableStream<Uint8Array>({
+     *   type: "bytes",
+     *   start(controller) {
+     *     controller.enqueue(new Uint8Array([104, 105]));
+     *     controller.close();
+     *   },
+     * });
+     * const reader = stream.getReader({ mode: "byob" });
+     * const view = new Uint8Array(8);
+     * const { done } = await reader.read(view);
+     * console.log(done, view[0]); // false 104
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    read(view: ArrayBufferView): Promise<{ value: ArrayBufferView; done: boolean }>;
+  }
+
+  /**
+   * Controller for byte streams (`new ReadableStream({ type: "bytes" })`).
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream } from "node:stream/web";
+   *
+   * const stream = new ReadableStream({
+   *   type: "bytes",
+   *   start(controller) {
+   *     console.log(controller.byobRequest);
+   *   },
+   * });
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  export class ReadableByteStreamController extends ReadableStreamDefaultController<Uint8Array> {
+    /** Pending BYOB read request, or `null` when none is active. @since 0.0.0-alpha.23 */
+    readonly byobRequest: unknown;
+    /**
+     * Report that `bytesWritten` bytes were fulfilled from a BYOB request.
+     *
+     * @param bytesWritten Number of bytes written into the BYOB view.
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = new ReadableStream({
+     *   type: "bytes",
+     *   pull(controller) {
+     *     controller.respond(0);
+     *   },
+     * });
+     * console.log(typeof stream.getReader);
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    respond(bytesWritten: number): void;
+    /**
+     * Respond to a BYOB request with a new view over the filled bytes.
+     *
+     * @param view View holding the fulfilled bytes.
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = new ReadableStream<Uint8Array>({
+     *   type: "bytes",
+     *   pull(controller) {
+     *     controller.respondWithNewView(new Uint8Array([65]));
+     *   },
+     * });
+     * console.log(stream.locked); // false
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    respondWithNewView(view: ArrayBufferView): void;
+  }
+
+  /**
    * WHATWG `ReadableStream` implementation.
    *
    * @since 0.0.0-alpha.2
@@ -333,6 +432,8 @@ declare module "node:stream/web" {
      * @since 0.0.0-alpha.2
      */
     getReader(): ReadableStreamDefaultReader<R>;
+    getReader(options: { mode: "byob" }): ReadableStreamBYOBReader;
+    getReader(options?: { mode?: "byob" | "default" }): ReadableStreamDefaultReader<R> | ReadableStreamBYOBReader;
     /**
      * Pipe chunks through a readable/writable transform pair.
      *
@@ -700,6 +801,82 @@ declare module "node:stream/web" {
   }
 
   /**
+   * Transform stream encoding strings into UTF-8 bytes.
+   *
+   * @example
+   * ```ts
+   * import { TextDecoderStream, TextEncoderStream } from "node:stream/web";
+   *
+   * const stream = new ReadableStream<string>({
+   *   start(controller) {
+   *     controller.enqueue("hello");
+   *     controller.close();
+   *   },
+   * });
+   * const bytes = await new Response(
+   *   stream.pipeThrough(new TextEncoderStream()),
+   * ).arrayBuffer();
+   * console.log(bytes.byteLength);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  export class TextEncoderStream extends TransformStream<string, Uint8Array> {
+    /** Fixed encoding label (`"utf-8"`). @since 0.0.0-alpha.23 */
+    readonly encoding: string;
+    /**
+     * Create a UTF-8 encoding transform stream.
+     *
+     * @example
+     * ```ts
+     * import { TextEncoderStream } from "node:stream/web";
+     *
+     * const stream = new TextEncoderStream();
+     * console.log(stream.encoding); // "utf-8"
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    constructor();
+  }
+
+  /**
+   * Transform stream decoding bytes into strings.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream, TextDecoderStream } from "node:stream/web";
+   *
+   * const stream = new ReadableStream<Uint8Array>({
+   *   start(controller) {
+   *     controller.enqueue(new TextEncoder().encode("hello"));
+   *     controller.close();
+   *   },
+   * });
+   * const text = await new Response(stream.pipeThrough(new TextDecoderStream())).text();
+   * console.log(text);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  export class TextDecoderStream extends TransformStream<Uint8Array, string> {
+    /** Encoding label used by the decoder. @since 0.0.0-alpha.23 */
+    readonly encoding: string;
+    /**
+     * Create a decoding transform stream.
+     *
+     * @param options Decoder options (`encoding`, `fatal`, `ignoreBOM`).
+     * @example
+     * ```ts
+     * import { TextDecoderStream } from "node:stream/web";
+     *
+     * const stream = new TextDecoderStream();
+     * console.log(stream.encoding);
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    constructor(label?: string, options?: { fatal?: boolean; ignoreBOM?: boolean });
+    constructor(options?: { encoding?: string; fatal?: boolean; ignoreBOM?: boolean });
+  }
+
+  /**
    * Queuing strategy measuring chunk size via `chunk.byteLength`.
    *
    * @since 0.0.0-alpha.2
@@ -799,6 +976,14 @@ declare module "node:stream/web" {
     ByteLengthQueuingStrategy: typeof ByteLengthQueuingStrategy;
     /** Chunk-count queuing strategy class. @since 0.0.0-alpha.2 */
     CountQueuingStrategy: typeof CountQueuingStrategy;
+    /** BYOB reader class for byte streams. @since 0.0.0-alpha.23 */
+    ReadableStreamBYOBReader: typeof ReadableStreamBYOBReader;
+    /** Byte-stream controller class. @since 0.0.0-alpha.23 */
+    ReadableByteStreamController: typeof ReadableByteStreamController;
+    /** UTF-8 encoding transform stream. @since 0.0.0-alpha.23 */
+    TextEncoderStream: typeof TextEncoderStream;
+    /** Decoding transform stream. @since 0.0.0-alpha.23 */
+    TextDecoderStream: typeof TextDecoderStream;
   };
   /**
    * Default export object providing all `node:stream/web` classes.

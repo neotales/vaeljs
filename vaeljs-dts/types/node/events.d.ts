@@ -378,6 +378,62 @@ declare module "node:events" {
      * @since 0.0.0-alpha.2
      */
     static listenerCount(emitter: EventEmitter, eventName: EventName): number;
+    /**
+     * Return the maximum listener limit for `emitterOrTarget`.
+     *
+     * @param emitterOrTarget Emitter or event target to inspect.
+     * @returns Maximum listener count.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * console.log(EventEmitter.getMaxListeners(ee)); // 10
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    static getMaxListeners(emitterOrTarget: EventEmitter | EventTargetLike): number;
+    /**
+     * Initialize emitter state on `this` (legacy mixin support).
+     *
+     * @param options Optional emitter configuration.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * function Legacy() {
+     *   EventEmitter.init.call(this);
+     * }
+     * console.log(typeof Legacy);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    static init(options?: EventEmitterOptions): void;
+    /**
+     * Whether legacy `domain` support is active (`false` in this runtime).
+     *
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * console.log(EventEmitter.usingDomains); // false
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    static readonly usingDomains: boolean;
+    /**
+     * `EventEmitterAsyncResource` constructor reachable from the class.
+     *
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ear = new EventEmitter.EventEmitterAsyncResource("test");
+     * console.log(typeof ear.triggerAsyncId());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    static readonly EventEmitterAsyncResource: typeof EventEmitterAsyncResource;
 
     /**
      * Construct a new `EventEmitter`.
@@ -643,6 +699,86 @@ declare module "node:events" {
   }
 
   /**
+   * `EventEmitter` tied to an `AsyncResource` for async-context propagation.
+   *
+   * @example
+   * ```ts
+   * import { EventEmitterAsyncResource } from "node:events";
+   *
+   * const ear = new EventEmitterAsyncResource("my-resource");
+   * ear.on("work", () => console.log("work"));
+   * ear.runInAsyncScope(() => ear.emit("work"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export class EventEmitterAsyncResource extends EventEmitter {
+    /**
+     * Create an async-resource-backed emitter.
+     *
+     * @param type AsyncResource type name.
+     * @param options Optional `AsyncResource` options.
+     * @example
+     * ```ts
+     * import { EventEmitterAsyncResource } from "node:events";
+     *
+     * const ear = new EventEmitterAsyncResource("my-resource");
+     * console.log(typeof ear.triggerAsyncId());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    constructor(typeOrOptions?: string | { name?: string; captureRejections?: boolean; triggerAsyncId?: number; requireManualDestroy?: boolean }, options?: { captureRejections?: boolean; triggerAsyncId?: number; requireManualDestroy?: boolean });
+
+    /**
+     * Run `fn` inside this emitter's async context.
+     *
+     * @param fn Callback to run.
+     * @param thisArg `this` value for `fn`.
+     * @param args Arguments forwarded to `fn`.
+     * @returns Callback result.
+     * @example
+     * ```ts
+     * import { EventEmitterAsyncResource } from "node:events";
+     *
+     * const ear = new EventEmitterAsyncResource("my-resource");
+     * const value = ear.runInAsyncScope(() => 42);
+     * console.log(value); // 42
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    runInAsyncScope<R>(fn: (...args: any[]) => R, thisArg?: unknown, ...args: any[]): R;
+
+    /**
+     * Return the async id bound to this emitter's resource.
+     *
+     * @returns Async id (`0` when no native resource is bound).
+     * @example
+     * ```ts
+     * import { EventEmitterAsyncResource } from "node:events";
+     *
+     * const ear = new EventEmitterAsyncResource("my-resource");
+     * console.log(typeof ear.triggerAsyncId());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    triggerAsyncId(): number;
+
+    /**
+     * Emit async-resource destruction for this emitter.
+     *
+     * @example
+     * ```ts
+     * import { EventEmitterAsyncResource } from "node:events";
+     *
+     * const ear = new EventEmitterAsyncResource("my-resource");
+     * ear.emitDestroy();
+     * console.log("destroyed");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    emitDestroy(): void;
+  }
+
+  /**
    * Create a `Promise` that fulfills with event arguments when `emitter` emits `name`,
    * or rejects on `"error"` or `options.signal` abort.
    *
@@ -724,7 +860,7 @@ declare module "node:events" {
    *
    * @param n Maximum listener limit (default `defaultMaxListeners`).
    * @param eventTargets Optional `EventEmitter` or `EventTargetLike` instances.
-   * @throws {RangeError} when `n` is negative or `NaN`.
+   * @throws {TypeError} when `n` is not a number; {RangeError} when negative or `NaN`.
    * @example
    * ```ts
    * import { EventEmitter, setMaxListeners } from "node:events";
@@ -780,6 +916,23 @@ declare module "node:events" {
    * @since 0.0.0-alpha.2
    */
   export function listenerCount(emitter: EventEmitter, eventName: EventName): number;
+
+  /**
+   * Return the maximum listener limit for `emitterOrTarget`.
+   *
+   * @param emitterOrTarget Emitter or event target to inspect.
+   * @returns Maximum listener count.
+   * @throws {TypeError} when the target is neither an emitter nor an event target.
+   * @example
+   * ```ts
+   * import { EventEmitter, getMaxListeners } from "node:events";
+   *
+   * const ee = new EventEmitter().setMaxListeners(25);
+   * console.log(getMaxListeners(ee)); // 25
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function getMaxListeners(emitterOrTarget: EventEmitter | EventTargetLike): number;
 
   /**
    * Default export: the `EventEmitter` class with all static `node:events` helpers attached.

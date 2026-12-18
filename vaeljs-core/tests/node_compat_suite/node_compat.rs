@@ -786,6 +786,60 @@ if (typeof (osMod.platform ?? osMod.default?.platform) !== "function") {
     .expect("blocked builtins normalized");
 }
 
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[test]
+fn v8_blocked_stream_subpath_hides_parent_namespace_properties() {
+    // Subpath blocked: the parent module loads but its namespace properties
+    // must not leak the blocked submodules (NSTRM-01).
+    run_with_options(
+        r#"
+import process from "node:process";
+const stream = process.getBuiltinModule("node:stream");
+if (stream === undefined) throw new Error("node:stream should load");
+if (stream.promises !== undefined) throw new Error("blocked promises leaked via namespace");
+if (stream.consumers !== undefined) throw new Error("blocked consumers leaked via namespace");
+let loaded = false;
+try { await import("node:stream/promises"); loaded = true; } catch {}
+if (loaded) throw new Error("import leaked node:stream/promises");
+"#,
+        RuntimeOptions::new().with_blocked_builtins(vec![
+            "node:stream/promises".into(),
+            "node:stream/consumers".into(),
+        ]),
+    )
+    .expect("subpath-blocked stream parent must hide blocked properties");
+
+    // Parent blocked: every subpath is blocked by the prefix rule.
+    run_with_options(
+        r#"
+import process from "node:process";
+for (const name of ["node:stream", "node:stream/promises", "node:stream/consumers", "node:stream/web"]) {
+    if (process.getBuiltinModule(name) !== undefined) throw new Error(`parent block leaked ${name}`);
+    let loaded = false;
+    try { await import(name); loaded = true; } catch {}
+    if (loaded) throw new Error(`import leaked ${name}`);
+}
+"#,
+        RuntimeOptions::new().with_blocked_builtins(vec!["node:stream".into()]),
+    )
+    .expect("parent-blocked stream subpaths must fail");
+
+    // A blocked parent also blocks the assert/strict subpath (NASSERT-04).
+    run_with_options(
+        r#"
+import process from "node:process";
+if (process.getBuiltinModule("node:assert/strict") !== undefined) {
+    throw new Error("blocked node:assert leaked strict subpath");
+}
+let loaded = false;
+try { await import("node:assert/strict"); loaded = true; } catch {}
+if (loaded) throw new Error("import leaked node:assert/strict");
+"#,
+        RuntimeOptions::new().with_blocked_builtins(vec!["node:assert".into()]),
+    )
+    .expect("parent-blocked assert must block strict subpath");
+}
+
 #[cfg(all(
     feature = "node-compat",
     feature = "vael-env",

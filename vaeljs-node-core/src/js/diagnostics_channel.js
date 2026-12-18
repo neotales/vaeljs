@@ -1,26 +1,144 @@
     // -------------------------------------------------------------------------
     // node:diagnostics_channel (Shared: V8 & Lite)
     // -------------------------------------------------------------------------
+    const dcArrayPush = bootProtos.arrayPushIntrinsic;
+    const dcArrayIndexOf = bootProtos.arrayIndexOfIntrinsic;
+    const dcArraySplice = bootProtos.arraySpliceIntrinsic;
+    const dcArraySlice = bootProtos.arraySliceIntrinsic;
+    const dcMapGet = bootProtos.mapGetIntrinsic;
+    const dcMapSet = bootProtos.mapSetIntrinsic;
+    const dcMapDelete = bootProtos.mapDeleteIntrinsic;
+    const kTracingChannels = Symbol("kTracingChannels");
+    const kBoundedChannel = Symbol("kBoundedChannel");
+    const kBoundedContext = Symbol("kBoundedContext");
+    const kBoundedDisposed = Symbol("kBoundedDisposed");
+
+    // Registry maps a channel name to a box holding a WeakRef (or a strong
+    // fallback when WeakRef is unavailable) so dead channel names can be
+    // reclaimed instead of leaking for the lifetime of the process.
     const dcRegistry = new Map();
+    let dcFinalizer = null;
+    if (typeof NativeFinalizationRegistry === "function") {
+        try {
+            dcFinalizer = new NativeFinalizationRegistry((box) => {
+                try {
+                    if (box && box.name !== undefined && dcMapGet(dcRegistry, box.name) === box) {
+                        dcMapDelete(dcRegistry, box.name);
+                    }
+                } catch {
+                    // Finalizer eviction is best-effort.
+                }
+            });
+        } catch {
+            dcFinalizer = null;
+        }
+    }
+    const dcChannelBoxes = new makeWeakMap();
+    function dcRegistrySet(name, channel) {
+        const useWeak = typeof NativeWeakRef === "function" && typeof weakRefDeref === "function";
+        const box = objectCreate(null);
+        box.name = name;
+        box.ref = useWeak ? new NativeWeakRef(channel) : channel;
+        box.weak = useWeak;
+        box.strong = useWeak ? null : channel;
+        dcMapSet(dcRegistry, name, box);
+        weakMapSet(dcChannelBoxes, channel, box);
+        if (useWeak && dcFinalizer !== null) {
+            try {
+                finalizationRegister(dcFinalizer, channel, box);
+            } catch {
+                // Registration is best-effort; a strong box remains.
+            }
+        }
+    }
+    function dcRegistryGet(name) {
+        const box = dcMapGet(dcRegistry, name);
+        if (box === undefined) return undefined;
+        if (box.strong) return box.strong;
+        if (box.weak) {
+            let channel;
+            try {
+                channel = weakRefDeref(box.ref);
+            } catch {
+                dcMapDelete(dcRegistry, name);
+                return undefined;
+            }
+            if (channel === null || channel === undefined) {
+                // Lazy eviction of the dead WeakRef entry.
+                dcMapDelete(dcRegistry, name);
+                return undefined;
+            }
+            return channel;
+        }
+        return box.ref;
+    }
+    function dcPromoteChannel(channel) {
+        const box = weakMapGet(dcChannelBoxes, channel);
+        if (box) box.strong = channel;
+    }
+    function dcMaybeDemoteChannel(channel) {
+        if (channel._subscribers.length > 0 || bootProtos.mapSizeGet(channel._stores) > 0) return;
+        const box = weakMapGet(dcChannelBoxes, channel);
+        if (box && box.weak) box.strong = null;
+    }
+    function dcDefineHidden(target, key, value) {
+        const desc = objectCreate(null);
+        desc.value = value;
+        desc.writable = false;
+        desc.enumerable = false;
+        desc.configurable = false;
+        objectDefineProperty(target, key, desc);
+    }
+
+    let dcCleanAlsSnapshot = null;
+    try {
+        if (typeof asyncHooksMod !== "undefined" && asyncHooksMod
+            && asyncHooksMod.AsyncLocalStorage
+            && typeof asyncHooksMod.AsyncLocalStorage.snapshot === "function") {
+            dcCleanAlsSnapshot = asyncHooksMod.AsyncLocalStorage.snapshot();
+        }
+    } catch {
+        dcCleanAlsSnapshot = null;
+    }
 
     function reportSubscriberError(err) {
-        const rethrow = () => {
+        // Always asynchronous: a throwing subscriber must never throw
+        // synchronously out of publish()/runStores() nor leak the active
+        // AsyncLocalStorage context into uncaughtException handling.
+        const deliverInner = () => {
+            try {
+                if (
+                    typeof processMod === "object"
+                    && processMod !== null
+                    && typeof processMod.listenerCount === "function"
+                    && processMod.listenerCount("uncaughtException") > 0
+                    && typeof processMod.emit === "function"
+                ) {
+                    processMod.emit("uncaughtException", err);
+                    return;
+                }
+            } catch {
+                // Fall through to the async rethrow reporter.
+            }
             throw err;
         };
+        const deliver = () => {
+            if (dcCleanAlsSnapshot !== null) {
+                dcCleanAlsSnapshot(deliverInner);
+            } else {
+                deliverInner();
+            }
+        };
         try {
-            if (
-                typeof processMod === "object" &&
-                processMod !== null &&
-                typeof processMod.nextTick === "function"
-            ) {
-                processMod.nextTick(rethrow);
+            if (typeof bootQueueMicrotask === "function") {
+                bootQueueMicrotask(deliver);
                 return;
             }
         } catch {
-            // Fall through to the microtask reporter.
+            // Fall through to the wrapped microtask reporter.
         }
         try {
-            scheduleMicrotask(rethrow);
+            scheduleMicrotask(deliver);
         } catch {
             // Diagnostics reporting must never affect the publisher.
         }
@@ -28,13 +146,21 @@
 
     class Channel {
         constructor(name) {
+            if (typeof name !== "string" && typeof name !== "symbol") {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"channel\" argument must be of type string or symbol",
+                );
+            }
             this.name = name;
             this._subscribers = [];
-            this._stores = [];
+            this._stores = new Map();
+            dcRegistrySet(name, this);
         }
 
         get hasSubscribers() {
-            return this._subscribers.length > 0 || this._stores.length > 0;
+            return this._subscribers.length > 0 || bootProtos.mapSizeGet(this._stores) > 0;
         }
 
         subscribe(subscription) {
@@ -45,22 +171,27 @@
                     "The \"subscription\" argument must be of type function",
                 );
             }
-            this._subscribers.push(subscription);
+            const next = dcArraySlice(this._subscribers);
+            dcArrayPush(next, subscription);
+            this._subscribers = next;
+            dcPromoteChannel(this);
         }
 
         unsubscribe(subscription) {
-            const idx = this._subscribers.indexOf(subscription);
+            const idx = dcArrayIndexOf(this._subscribers, subscription);
             if (idx === -1) return false;
-            this._subscribers.splice(idx, 1);
+            const next = dcArraySlice(this._subscribers);
+            dcArraySplice(next, idx, 1);
+            this._subscribers = next;
+            dcMaybeDemoteChannel(this);
             return true;
         }
 
         publish(message) {
-            if (this._subscribers.length === 0) return;
-            const snapshot = this._subscribers.slice();
-            for (let i = 0; i < snapshot.length; i++) {
+            const subscribers = this._subscribers;
+            for (let i = 0; i < subscribers.length; i++) {
                 try {
-                    snapshot[i](message, this.name);
+                    subscribers[i](message, this.name);
                 } catch (err) {
                     reportSubscriberError(err);
                 }
@@ -68,31 +199,38 @@
         }
 
         bindStore(store, transform) {
-            if (store === null || typeof store !== "object" || typeof store.run !== "function") {
+            if (store === null || (typeof store !== "object" && typeof store !== "function")) {
                 throw makeNodeError(
                     makeTypeError,
                     "ERR_INVALID_ARG_TYPE",
-                    "The \"store\" argument must have a run() method",
+                    "The \"store\" argument must be an object",
                 );
             }
-            if (transform !== undefined && typeof transform !== "function") {
-                throw makeNodeError(
-                    makeTypeError,
-                    "ERR_INVALID_ARG_TYPE",
-                    "The \"transform\" argument must be of type function",
-                );
+            let runFn;
+            let withScopeFn;
+            try {
+                runFn = store.run;
+            } catch {
+                runFn = undefined;
             }
-            this._stores.push({ store, transform: transform || null });
+            try {
+                withScopeFn = store.withScope;
+            } catch {
+                withScopeFn = undefined;
+            }
+            dcPromoteChannel(this);
+            dcMapSet(this._stores, store, {
+                store,
+                run: typeof runFn === "function" ? runFn : null,
+                withScope: typeof withScopeFn === "function" ? withScopeFn : null,
+                transform: transform === undefined ? null : transform,
+            });
         }
 
         unbindStore(store) {
-            for (let i = 0; i < this._stores.length; i++) {
-                if (this._stores[i].store === store) {
-                    this._stores.splice(i, 1);
-                    return true;
-                }
-            }
-            return false;
+            const removed = dcMapDelete(this._stores, store);
+            if (removed) dcMaybeDemoteChannel(this);
+            return removed;
         }
 
         runStores(context, fn, thisArg, ...args) {
@@ -107,14 +245,21 @@
                 if (this._subscribers.length > 0) {
                     this.publish(context);
                 }
-                return fn.apply(thisArg, args);
+                return reflectApplyIntrinsic(fn, thisArg, args);
             };
-            if (this._stores.length === 0) {
+            if (bootProtos.mapSizeGet(this._stores) === 0) {
                 return invoke();
             }
+            const entries = [];
+            const storeIter = bootProtos.mapValuesIntrinsic(this._stores);
+            for (;;) {
+                const step = bootProtos.mapIterProtoNext(storeIter);
+                if (step.done) break;
+                dcArrayPush(entries, step.value);
+            }
             let runner = invoke;
-            for (let i = this._stores.length - 1; i >= 0; i--) {
-                const entry = this._stores[i];
+            for (let i = entries.length - 1; i >= 0; i--) {
+                const entry = entries[i];
                 const nextRunner = runner;
                 let val = context;
                 if (entry.transform) {
@@ -132,7 +277,18 @@
                         return nextRunner();
                     };
                     try {
-                        return entry.store.run(val, guardedNext);
+                        if (entry.withScope !== null) {
+                            return reflectApplyIntrinsic(entry.withScope, entry.store, [val, guardedNext]);
+                        }
+                        if (entry.run !== null) {
+                            return reflectApplyIntrinsic(entry.run, entry.store, [val, guardedNext]);
+                        }
+                        reportSubscriberError(makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_ARG_TYPE",
+                            "The \"store\" argument must have a withScope() or run() method",
+                        ));
+                        return nextRunner();
                     } catch (err) {
                         if (!nextCalled) {
                             reportSubscriberError(err);
@@ -154,16 +310,13 @@
                 "The \"channel\" argument must be of type string or symbol",
             );
         }
-        let ch = dcRegistry.get(name);
-        if (ch === undefined) {
-            ch = new Channel(name);
-            dcRegistry.set(name, ch);
-        }
-        return ch;
+        const existing = dcRegistryGet(name);
+        if (existing !== undefined) return existing;
+        return new Channel(name);
     }
 
     function dcHasSubscribers(name) {
-        const ch = dcRegistry.get(name);
+        const ch = dcRegistryGet(name);
         return ch !== undefined && ch.hasSubscribers;
     }
 
@@ -172,18 +325,47 @@
     }
 
     function dcUnsubscribe(name, onMessage) {
-        const ch = dcRegistry.get(name);
+        if (typeof name !== "string" && typeof name !== "symbol") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                "The \"channel\" argument must be of type string or symbol",
+            );
+        }
+        const ch = dcRegistryGet(name);
         return ch !== undefined ? ch.unsubscribe(onMessage) : false;
     }
 
     const TRACING_CHANNEL_KEYS = ["start", "end", "asyncStart", "asyncEnd", "error"];
 
+    function dcWarnNonThenableTracePromise() {
+        try {
+            if (processMod && typeof processMod.emitWarning === "function") {
+                processMod.emitWarning(
+                    "tracePromise was called with the function which returned a non-thenable.",
+                );
+            }
+        } catch {
+            // The warning path must never affect the traced call.
+        }
+    }
+
+    function dcIsThenable(value) {
+        if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
+        try {
+            return typeof value.then === "function";
+        } catch {
+            return false;
+        }
+    }
+
     class TracingChannel {
         constructor(nameOrChannels) {
+            const channels = objectCreate(null);
             if (typeof nameOrChannels === "string") {
                 for (let i = 0; i < TRACING_CHANNEL_KEYS.length; i++) {
                     const k = TRACING_CHANNEL_KEYS[i];
-                    this[k] = dcChannel(`tracing:${nameOrChannels}:${k}`);
+                    channels[k] = dcChannel(`tracing:${nameOrChannels}:${k}`);
                 }
             } else if (nameOrChannels && typeof nameOrChannels === "object") {
                 for (let i = 0; i < TRACING_CHANNEL_KEYS.length; i++) {
@@ -196,7 +378,7 @@
                             `TracingChannel "${k}" must be a Channel instance`,
                         );
                     }
-                    this[k] = ch;
+                    channels[k] = ch;
                 }
             } else {
                 throw makeNodeError(
@@ -205,6 +387,8 @@
                     "nameOrChannels must be a string or object of Channel instances",
                 );
             }
+            dcDefineHidden(this, kTracingChannels, channels);
+            dcDefineHidden(this, "error", channels.error);
         }
 
         get hasSubscribers() {
@@ -221,12 +405,23 @@
             if (!subscribers || typeof subscribers !== "object") {
                 throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "subscribers must be an object");
             }
+            const pending = [];
             for (let i = 0; i < TRACING_CHANNEL_KEYS.length; i++) {
                 const k = TRACING_CHANNEL_KEYS[i];
                 const fn = ownOpt(subscribers, k);
-                if (typeof fn === "function") {
-                    this[k].subscribe(fn);
+                if (fn !== undefined) {
+                    if (typeof fn !== "function") {
+                        throw makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_ARG_TYPE",
+                            "The \"subscription\" argument must be of type function",
+                        );
+                    }
+                    dcArrayPush(pending, [k, fn]);
                 }
+            }
+            for (let i = 0; i < pending.length; i++) {
+                this[pending[i][0]].subscribe(pending[i][1]);
             }
         }
 
@@ -238,116 +433,308 @@
             for (let i = 0; i < TRACING_CHANNEL_KEYS.length; i++) {
                 const k = TRACING_CHANNEL_KEYS[i];
                 const fn = ownOpt(subscribers, k);
-                if (typeof fn === "function" && !this[k].unsubscribe(fn)) {
-                    ok = false;
+                if (fn !== undefined) {
+                    if (typeof fn !== "function" || !this[k].unsubscribe(fn)) {
+                        ok = false;
+                    }
                 }
             }
             return ok;
         }
 
-        traceSync(fn, context = {}, thisArg, ...args) {
+        traceSync(fn, context, thisArg, ...args) {
+            if (context === undefined) context = objectCreate(null);
             if (!this.hasSubscribers) {
-                return fn.apply(thisArg, args);
+                return reflectApplyIntrinsic(fn, thisArg, args);
             }
             return this.start.runStores(context, () => {
+                let result;
                 try {
-                    const result = fn.apply(thisArg, args);
-                    context.result = result;
-                    this.end.publish(context);
-                    return result;
+                    result = reflectApplyIntrinsic(fn, thisArg, args);
                 } catch (err) {
                     context.error = err;
                     this.error.publish(context);
+                    this.end.publish(context);
                     throw err;
                 }
+                context.result = result;
+                this.end.publish(context);
+                return result;
             });
         }
 
-        tracePromise(fn, context = {}, thisArg, ...args) {
+        tracePromise(fn, context, thisArg, ...args) {
+            if (context === undefined) context = objectCreate(null);
             if (!this.hasSubscribers) {
-                return fn.apply(thisArg, args);
+                const fastResult = reflectApplyIntrinsic(fn, thisArg, args);
+                if (!dcIsThenable(fastResult)) dcWarnNonThenableTracePromise();
+                return fastResult;
             }
             return this.start.runStores(context, () => {
                 let promise;
                 try {
-                    promise = fn.apply(thisArg, args);
+                    promise = reflectApplyIntrinsic(fn, thisArg, args);
                 } catch (err) {
                     context.error = err;
                     this.error.publish(context);
+                    this.end.publish(context);
                     throw err;
                 }
+                if (!dcIsThenable(promise)) {
+                    context.result = promise;
+                    this.end.publish(context);
+                    dcWarnNonThenableTracePromise();
+                    return promise;
+                }
                 this.end.publish(context);
-                return bootPromiseResolve(promise).then(
-                    (result) => {
+                return bootPromiseThen(bootPromiseResolve(promise),
+                    bindAsyncContinuation((result) => {
                         context.result = result;
                         this.asyncStart.runStores(context, () => {
                             this.asyncEnd.publish(context);
                         });
                         return result;
-                    },
-                    (err) => {
+                    }),
+                    bindAsyncContinuation((err) => {
                         context.error = err;
                         this.error.publish(context);
                         this.asyncStart.runStores(context, () => {
                             this.asyncEnd.publish(context);
                         });
                         throw err;
-                    },
+                    }),
                 );
             });
         }
 
-        traceCallback(fn, position = -1, context = {}, thisArg, ...args) {
-            if (!this.hasSubscribers) {
-                return fn.apply(thisArg, args);
+        traceCallback(fn, position = -1, context, thisArg, ...args) {
+            if (context === undefined) context = objectCreate(null);
+            let pos = Number(position);
+            if (!(pos === pos)) pos = 0;
+            pos = mathTrunc(pos);
+            const cbIdx = pos < 0 ? args.length + pos : pos;
+            if (!(cbIdx >= 0 && cbIdx < args.length)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"callback\" argument must be of type function",
+                );
             }
-            const cbIdx = position < 0 ? args.length + position : position;
             const origCb = args[cbIdx];
             if (typeof origCb !== "function") {
-                return this.traceSync(fn, context, thisArg, ...args);
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"callback\" argument must be of type function",
+                );
             }
-            const wrappedArgs = args.slice();
-            wrappedArgs[cbIdx] = (...cbArgs) => {
+            if (!this.hasSubscribers) {
+                return reflectApplyIntrinsic(fn, thisArg, args);
+            }
+            const wrappedArgs = dcArraySlice(args);
+            const tc = this;
+            wrappedArgs[cbIdx] = function (...cbArgs) {
+                const cbThis = this;
                 if (cbArgs[0]) {
                     context.error = cbArgs[0];
-                    this.error.publish(context);
+                    tc.error.publish(context);
                 } else {
                     context.result = cbArgs[1];
                 }
-                return this.asyncStart.runStores(context, () => {
+                return tc.asyncStart.runStores(context, () => {
                     try {
-                        return origCb(...cbArgs);
+                        return reflectApplyIntrinsic(origCb, cbThis, cbArgs);
+                    } catch (cbErr) {
+                        context.error = cbErr;
+                        tc.error.publish(context);
+                        throw cbErr;
                     } finally {
-                        this.asyncEnd.publish(context);
+                        tc.asyncEnd.publish(context);
                     }
                 });
             };
             return this.start.runStores(context, () => {
+                let ret;
                 try {
-                    const ret = fn.apply(thisArg, wrappedArgs);
-                    this.end.publish(context);
-                    return ret;
+                    ret = reflectApplyIntrinsic(fn, thisArg, wrappedArgs);
                 } catch (err) {
                     context.error = err;
                     this.error.publish(context);
+                    this.end.publish(context);
                     throw err;
                 }
+                this.end.publish(context);
+                return ret;
             });
         }
+    }
+
+    for (let i = 0; i < TRACING_CHANNEL_KEYS.length; i++) {
+        const key = TRACING_CHANNEL_KEYS[i];
+        if (key === "error") continue;
+        objectDefineProperty(TracingChannel.prototype, key, {
+            __proto__: null,
+            enumerable: false,
+            configurable: false,
+            get() { return this[kTracingChannels][key]; },
+        });
+    }
+
+    class BoundedChannelScope {
+        constructor(channel, context) {
+            dcDefineHidden(this, kBoundedChannel, channel);
+            dcDefineHidden(this, kBoundedContext, context);
+            const desc = objectCreate(null);
+            desc.value = false;
+            desc.writable = true;
+            desc.enumerable = false;
+            desc.configurable = true;
+            objectDefineProperty(this, kBoundedDisposed, desc);
+        }
+
+        [Symbol.dispose]() {
+            if (this[kBoundedDisposed]) return;
+            this[kBoundedDisposed] = true;
+            const channel = this[kBoundedChannel];
+            channel.end.publish(this[kBoundedContext]);
+        }
+    }
+
+    class BoundedChannel {
+        constructor(nameOrChannels) {
+            const channels = objectCreate(null);
+            if (typeof nameOrChannels === "string") {
+                channels.start = dcChannel(`tracing:${nameOrChannels}:start`);
+                channels.end = dcChannel(`tracing:${nameOrChannels}:end`);
+            } else if (nameOrChannels && typeof nameOrChannels === "object") {
+                const startCh = ownOpt(nameOrChannels, "start");
+                const endCh = ownOpt(nameOrChannels, "end");
+                if (!(startCh instanceof Channel)) {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_TYPE",
+                        "BoundedChannel \"start\" must be a Channel instance",
+                    );
+                }
+                if (!(endCh instanceof Channel)) {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_TYPE",
+                        "BoundedChannel \"end\" must be a Channel instance",
+                    );
+                }
+                channels.start = startCh;
+                channels.end = endCh;
+            } else {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "nameOrChannels must be a string or object of Channel instances",
+                );
+            }
+            dcDefineHidden(this, kTracingChannels, channels);
+        }
+
+        get hasSubscribers() {
+            return this.start.hasSubscribers || this.end.hasSubscribers;
+        }
+
+        subscribe(subscription) {
+            if (!subscription || typeof subscription !== "object") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "subscription must be an object");
+            }
+            const keys = ["start", "end"];
+            const pending = [];
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                const fn = ownOpt(subscription, k);
+                if (fn !== undefined) {
+                    if (typeof fn !== "function") {
+                        throw makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_ARG_TYPE",
+                            "The \"subscription\" argument must be of type function",
+                        );
+                    }
+                    dcArrayPush(pending, [k, fn]);
+                }
+            }
+            for (let i = 0; i < pending.length; i++) {
+                this[pending[i][0]].subscribe(pending[i][1]);
+            }
+        }
+
+        unsubscribe(subscription) {
+            if (!subscription || typeof subscription !== "object") {
+                return false;
+            }
+            let ok = true;
+            const keys = ["start", "end"];
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                const fn = ownOpt(subscription, k);
+                if (fn !== undefined) {
+                    if (typeof fn !== "function" || !this[k].unsubscribe(fn)) {
+                        ok = false;
+                    }
+                }
+            }
+            return ok;
+        }
+
+        withScope(context) {
+            if (context === undefined) context = objectCreate(null);
+            const scope = new BoundedChannelScope(this, context);
+            this.start.runStores(context, () => scope);
+            return scope;
+        }
+
+        run(context, fn, thisArg, ...args) {
+            if (context === undefined) context = objectCreate(null);
+            return this.start.runStores(context, () => {
+                let result;
+                try {
+                    result = reflectApplyIntrinsic(fn, thisArg, args);
+                } catch (err) {
+                    context.error = err;
+                    this.end.publish(context);
+                    throw err;
+                }
+                context.result = result;
+                this.end.publish(context);
+                return result;
+            });
+        }
+    }
+
+    for (let i = 0; i < 2; i++) {
+        const key = i === 0 ? "start" : "end";
+        objectDefineProperty(BoundedChannel.prototype, key, {
+            __proto__: null,
+            enumerable: false,
+            configurable: false,
+            get() { return this[kTracingChannels][key]; },
+        });
     }
 
     function tracingChannel(nameOrChannels) {
         return new TracingChannel(nameOrChannels);
     }
 
+    function boundedChannel(nameOrChannels) {
+        return new BoundedChannel(nameOrChannels);
+    }
+
     const diagnosticsChannelMod = Object.freeze({
         Channel,
         TracingChannel,
+        BoundedChannel,
         channel: dcChannel,
         hasSubscribers: dcHasSubscribers,
         subscribe: dcSubscribe,
         unsubscribe: dcUnsubscribe,
         tracingChannel,
+        boundedChannel,
     });
     // Telemetry auto-instrumentation reaches this module through the host
     // provider (`host.getDiagnosticsChannelModule`), never through a stash

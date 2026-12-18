@@ -250,6 +250,11 @@
     const bootEncodeURIComponent = encodeURIComponent;
     const bootURIError = URIError;
     const NativeWeakRef = typeof WeakRef === "function" ? WeakRef : undefined;
+    // Private holder wired through __vaelWebGlobals so node:events can read
+    // EventTarget listeners without any Symbol.for escape hatch. The web
+    // globals installer fills in getEventTargetListeners at boot.
+    const vaelEventTargetListenersHolder = objectCreate(null);
+    vaelEventTargetListenersHolder.getEventTargetListeners = null;
     const weakRefDeref = NativeWeakRef ? fnCallBind(NativeWeakRef.prototype.deref) : null;
     const NativeFinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined;
     const finalizationRegister = NativeFinalizationRegistry
@@ -280,6 +285,7 @@
         const NativeMapCtor = Map;
         const NativeSetCtor = Set;
         const NativePromiseCtor = Promise;
+        const NativeSymbolCtor = Symbol;
         const NativeDateCtor = Date;
         const NativeRegExpCtor = RegExp;
         const abDetachedDesc = getOwnPropertyDescriptor(arrayBufferProto, "detached");
@@ -318,11 +324,11 @@
             arrayJoinIntrinsic: fnCallBind(arrayPrototype.join),
             arraySliceIntrinsic: fnCallBind(arrayPrototype.slice),
             arrayFilterIntrinsic: fnCallBind(arrayPrototype.filter),
-            arrayMapIntrinsic: fnCallBind(arrayPrototype.map),
             arrayPushIntrinsic: fnCallBind(arrayPrototype.push),
             stringSplitIntrinsic: fnCallBind(String.prototype.split),
             stringFromCodePointIntrinsic: typeof String.fromCodePoint === "function" ? String.fromCodePoint : null,
             arrayIndexOfIntrinsic: fnCallBind(arrayPrototype.indexOf),
+            arrayFindIndex: fnCallBind(arrayPrototype.findIndex),
             arrayShiftIntrinsic: fnCallBind(arrayPrototype.shift),
             arraySpliceIntrinsic: fnCallBind(arrayPrototype.splice),
             mapIterProtoNext: fnCallBind(getPrototypeOf(new NativeMapCtor().entries()).next),
@@ -351,6 +357,19 @@
             setHasIntrinsic: fnCallBind(NativeSetCtor.prototype.has),
             setDeleteIntrinsic: fnCallBind(NativeSetCtor.prototype.delete),
             setValuesIntrinsic: fnCallBind(NativeSetCtor.prototype.values),
+            arrayUnshift: fnCallBind(arrayPrototype.unshift),
+            arrayPop: fnCallBind(arrayPrototype.pop),
+            dateNow: fnCallBind(NativeDateCtor.now),
+            objectToString: fnCallBind(Object.prototype.toString),
+            numberValueOfIntrinsic: fnCallBind(Number.prototype.valueOf),
+            stringValueOfIntrinsic: fnCallBind(String.prototype.valueOf),
+            booleanValueOfIntrinsic: fnCallBind(Boolean.prototype.valueOf),
+            bigintValueOfIntrinsic: fnCallBind(BigInt.prototype.valueOf),
+            symbolValueOfIntrinsic: fnCallBind(NativeSymbolCtor.prototype.valueOf),
+            mapForEach: fnCallBind(NativeMapCtor.prototype.forEach),
+            weakSetAddBound: fnCallBind(NativeWeakSetCtor.prototype.add),
+            weakSetHasBound: fnCallBind(NativeWeakSetCtor.prototype.has),
+            weakSetDeleteBound: fnCallBind(NativeWeakSetCtor.prototype.delete),
             stringCharCodeAt: bootStringCharCodeAt,
             typedArrayCtors,
             cloneErrorCtors: objectFreeze({
@@ -370,6 +389,7 @@
             NativeString: stringCoerce,
             NativeError: makeError,
             NativeBigInt: BigIntCtor,
+            NativeSymbol: NativeSymbolCtor,
         });
     })();
     const bootErrorStackInfo = (() => {

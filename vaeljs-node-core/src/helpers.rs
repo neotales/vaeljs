@@ -211,6 +211,7 @@ macro_rules! build_node_compat_factory {
             Response: webFetchExports.Response,
             fetch: webFetchExports.fetch,
             bindAbort: webFetchExports.bindAbort,
+            eventTargetListenersHolder: vaelEventTargetListenersHolder,
             inspectWebResponseBody: webFetchExports.inspectWebResponseBody,
             bindDOMException: (ctor) => {
                 bindNodeDomException(ctor);
@@ -365,7 +366,7 @@ macro_rules! lazy_group_factory {
         bindAsyncContinuation, createBlobFromPrivateBytes, cryptoMod, defineDataProp,
         dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind, bootFnBind,
         formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
-        hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
+        hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual, innerDeepEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
@@ -381,7 +382,7 @@ macro_rules! lazy_group_factory {
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray, typedArrayFill, uint8ViewSlice,
         typedArrayIndexOf, typedArrayLastIndexOf, stringFromCodePoint, nonSharedView, getBlobBytes,
         validateNonNegInt, weakMapGet, weakMapSet,
-        bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
+        bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView, bootQueueMicrotask,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
         bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
         bootstrapConsole,
@@ -649,7 +650,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         bindAsyncContinuation, createBlobFromPrivateBytes, cryptoMod, defineDataProp,
         dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind, bootFnBind,
         formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
-        hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
+        hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual, innerDeepEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked: isBuiltinBlocked,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
@@ -665,7 +666,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray, typedArrayFill, uint8ViewSlice,
         typedArrayIndexOf, typedArrayLastIndexOf, stringFromCodePoint, nonSharedView, getBlobBytes,
         validateNonNegInt, weakMapGet, weakMapSet,
-        bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
+        bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView, bootQueueMicrotask,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
         bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
         Object: bootObjectFacade,
@@ -791,6 +792,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         Response: webFetchExports.Response,
         fetch: webFetchExports.fetch,
         bindAbort: webFetchExports.bindAbort,
+            eventTargetListenersHolder: vaelEventTargetListenersHolder,
         inspectWebResponseBody: webFetchExports.inspectWebResponseBody,
         bindDOMException: (ctor) => {
             bindNodeDomException(ctor);
@@ -981,8 +983,7 @@ const LAZY_GROUP_REPL_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_READLINE_SOURCE: &str = lazy_group_factory!(
-    r#"    const { Stream } = deps._getBuiltin("node:stream");
-    const { StringDecoder } = deps._getBuiltin("node:string_decoder");"#,
+    r#"    const { StringDecoder } = deps._getBuiltin("node:string_decoder");"#,
     include_str!("js/readline.js"),
     r#"{ modules: { "node:readline": readlineMod, "node:readline/promises": readlinePromisesMod } }"#
 );

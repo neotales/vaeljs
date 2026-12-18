@@ -4,6 +4,11 @@
  * Available in both `vjs` and `vjs-lite` runtimes. Enabled by default unless
  * `--no-node-compat` is passed.
  *
+ * Policy divergence from Node: consumption is bounded to guard memory. Each
+ * helper rejects with `ERR_OUT_OF_RANGE` when the collected output exceeds
+ * 64 MiB or the stream yields more than 65,536 chunks. `blob()` applies the
+ * same 64 MiB byte budget.
+ *
  * @example
  * ```ts
  * import { Readable } from "node:stream";
@@ -93,6 +98,22 @@ declare module "node:stream/consumers" {
      * @since 0.0.0-alpha.2
      */
     slice(start?: number, end?: number, contentType?: string): BlobLike;
+    /**
+     * Stream blob contents as byte chunks.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     * import { blob } from "node:stream/consumers";
+     *
+     * const b = await blob(Readable.from(["hello"]));
+     * console.log(typeof b.stream().getReader);
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    stream(): unknown;
+    /** Brand string for `Object.prototype.toString.call(blob)`. @since 0.0.0-alpha.23 */
+    readonly [Symbol.toStringTag]: string;
   }
 
   /**
