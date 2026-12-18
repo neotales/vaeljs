@@ -4083,6 +4083,15 @@ mod worker_host_regression_tests {
     #[test]
     fn zero_frame_v8_stack_with_local_cjs_fails_closed() {
         let _ensure_v8 = Runtime::new().expect("initialize v8 platform");
+        // V8 may post delayed tasks while bootstrapping; enter a
+        // current-thread runtime before creating the JsRuntime so the
+        // embedder can honor them instead of aborting. `rt`/`_guard`
+        // are declared before `js`, so `js` drops before the guard.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _guard = rt.enter();
         let policy = std::rc::Rc::new(
             crate::npm_cjs::NpmCjsPolicy::new(
                 #[cfg(feature = "npm")]

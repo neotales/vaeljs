@@ -222,6 +222,15 @@ mod tests {
         // holding `{ fn, sym }` (and an AbortSignal when the host
         // globals provide one) MUST return true.
         let _ensure_v8 = crate::Runtime::new().expect("initialize v8 platform");
+        // V8 may post delayed tasks while bootstrapping; enter a
+        // current-thread runtime before creating the JsRuntime so the
+        // embedder can honor them instead of aborting. `rt`/`_guard`
+        // are declared before `js`, so `js` drops before the guard.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _guard = rt.enter();
         let mut js = deno_core::JsRuntime::new(Default::default());
         deno_core::scope!(scope, &mut js);
 

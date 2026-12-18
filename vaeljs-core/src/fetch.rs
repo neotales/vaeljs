@@ -2876,6 +2876,15 @@ mod tests {
         // test can see the rejection but not that nothing was charged
         // for the oversized attempt or that retained capacity (not
         // `len()`) is charged for an accepted URL.
+        // V8 may post delayed tasks while bootstrapping; enter a
+        // current-thread runtime before creating the JsRuntime so the
+        // embedder can honor them instead of aborting. `rt`/`_guard`
+        // are declared before `runtime`, so `runtime` drops first.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _guard = rt.enter();
         let budget = FetchByteBudget::new(1024);
         let mut hold = FetchBudgetHold::new(Some(Arc::clone(&budget)));
         let mut runtime = deno_core::JsRuntime::new(deno_core::RuntimeOptions::default());

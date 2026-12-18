@@ -268,15 +268,18 @@ function createVaelS3(host) {
     }
 
     async function dataToBytes(data, label) {
-        if (typeof data === "string" || data instanceof uint8 || data instanceof arrayBufferCtor) {
+        // Sole caller is File#write, which guarantees `data` is a
+        // non-null object with an `arrayBuffer()` method (pure streams
+        // take the incremental writer path instead). A Blob-like is
+        // recognised by its numeric `size`; a hybrid stream/Blob
+        // without one is drained via its reader.
+        if (data instanceof uint8 || data instanceof arrayBufferCtor) {
             return toBytes(data, label);
         }
-        if (data && typeof data === "object") {
-            if (typeof data.arrayBuffer === "function" && typeof data.size === "number") {
-                return toBytes(await data.arrayBuffer(), label);
-            }
-            if (typeof data.getReader === "function") return collectStream(data);
+        if (typeof data.size === "number") {
+            return toBytes(await data.arrayBuffer(), label);
         }
+        if (typeof data.getReader === "function") return collectStream(data);
         return toBytes(data, label);
     }
 
