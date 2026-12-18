@@ -4,6 +4,10 @@
  * Available in both `vjs` and `vjs-lite` runtimes. Enabled by default unless
  * `--no-node-compat` is passed.
  *
+ * Residual non-goal (NURL-18): the WHATWG `URLPattern` global is intentionally
+ * not provided by either runtime; there is no stub or partial implementation.
+ * Use `URL`/`URLSearchParams` and the helpers in this module instead.
+ *
  * @example
  * ```ts
  * import { URL, URLSearchParams, fileURLToPath, pathToFileURL } from "node:url";
@@ -19,6 +23,7 @@
  * @since 0.0.0-alpha.0
  */
 declare module "node:url" {
+  import type { Buffer } from "node:buffer";
   /**
    * Mutable URL query string parameter collection.
    *
@@ -285,8 +290,7 @@ declare module "node:url" {
      *
      * @param url Absolute or relative URL string or `URL` instance.
      * @param base Optional base URL used when `url` is relative.
-     * @throws {TypeError} with `code = "ERR_INVALID_URL"` when `url` or `base` is invalid or contains NUL, or when called with no arguments.
-     * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `url` or `base` exceeds 64 KiB.
+     * @throws {TypeError} with `code = "ERR_INVALID_URL"` when `url` or `base` is invalid, contains NUL, exceeds 64 KiB, or when called with no arguments.
      * @example
      * ```ts
      * import { URL } from "node:url";
@@ -436,18 +440,55 @@ declare module "node:url" {
      * @since 0.0.0-alpha.0
      */
     static parse(url: string | URL, base?: string | URL): URL | null;
+    /**
+     * Create an opaque `blob:nodedata:` object URL for `obj`, registered
+     * until {@link revokeObjectURL} is called.
+     *
+     * @param obj `Blob` (or `File`) instance to register.
+     * @returns Opaque object URL string.
+     * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `obj` is not a `Blob`.
+     * @example
+     * ```ts
+     * import { URL } from "node:url";
+     *
+     * const objectUrl = URL.createObjectURL(new Blob(["hello"]));
+     * console.log(objectUrl.startsWith("blob:"));
+     * ```
+     * @since 0.0.0-alpha.19
+     */
+    static createObjectURL(obj: Blob): string;
+    /**
+     * Revoke a URL previously returned by {@link createObjectURL}. Unknown
+     * strings are ignored.
+     *
+     * @param url Object URL string to revoke.
+     * @throws {TypeError} when called with no arguments.
+     * @example
+     * ```ts
+     * import { URL } from "node:url";
+     *
+     * URL.revokeObjectURL(URL.createObjectURL(new Blob(["hello"])));
+     * ```
+     * @since 0.0.0-alpha.19
+     */
+    static revokeObjectURL(url: string): void;
   }
 
   /**
    * Convert a `file://` URL string or `URL` object to a platform filesystem path.
    *
    * Enforces strict `file:` scheme, host, NUL-byte, and percent-encoded
-   * separator (`%2f` / `%5c`) validation (max 64 KiB).
+   * separator validation (max 64 KiB): POSIX rejects `%2f` but permits
+   * `%5c` (a literal backslash); Windows rejects both.
    *
    * @param url `file://` URL string or `URL` instance.
    * @returns Platform-native filesystem path string.
+   * @param options Optional `{ windows }` flag forcing the Windows (`true`) or POSIX (`false`) interpretation.
    * @throws {TypeError} when `url` is not a string or `URL`.
-   * @throws {Error} with `code = "ERR_INVALID_URL"` when `url` is malformed, uses a non-`file:` scheme, specifies an invalid host, or contains encoded path separators.
+   * @throws {TypeError} with `code = "ERR_INVALID_URL"` when `url` is malformed.
+   * @throws {TypeError} with `code = "ERR_INVALID_URL_SCHEME"` when the scheme is not `file:`.
+   * @throws {TypeError} with `code = "ERR_INVALID_FILE_URL_HOST"` when the host is not empty or `localhost`.
+   * @throws {TypeError} with `code = "ERR_INVALID_FILE_URL_PATH"` when the path is not absolute or contains encoded separators.
    * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `url` exceeds 64 KiB.
    * @example
    * ```ts
@@ -457,14 +498,34 @@ declare module "node:url" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function fileURLToPath(url: string | URL): string;
+  export function fileURLToPath(url: string | URL, options?: { windows?: boolean }): string;
+  /**
+   * Convert a `file://` URL to a `Buffer` containing the filesystem path
+   * bytes, with the same validation as {@link fileURLToPath}. Percent
+   * decoding is raw byte-oriented, so non-UTF-8 POSIX filenames round-trip
+   * (for example `file:///tmp/%FF` yields a trailing `0xFF` byte).
+   *
+   * @param url `file://` URL string or `URL` instance.
+   * @param options Optional `{ windows }` flag forcing the Windows or POSIX interpretation.
+   * @returns `Buffer` with the raw bytes of the filesystem path.
+   * @throws {TypeError} when `url` is invalid (see {@link fileURLToPath} codes).
+   * @example
+   * ```ts
+   * import { fileURLToPathBuffer } from "node:url";
+   *
+   * console.log(fileURLToPathBuffer("file:///tmp/demo.txt").toString());
+   * ```
+   * @since 0.0.0-alpha.19
+   */
+  export function fileURLToPathBuffer(url: string | URL, options?: { windows?: boolean }): Buffer;
   /**
    * Convert a filesystem `path` to a `file://` `URL` object.
    *
-   * @param path Filesystem path string (max 64 KiB).
+   * @param path Filesystem path string (max 64 KiB); relative and empty paths resolve against the current working directory.
+   * @param options Optional `{ windows }` flag forcing the Windows (`true`) or POSIX (`false`) interpretation regardless of host; absent or `undefined` uses the native platform.
    * @returns `URL` instance representing the `file://` URL for `path`.
-   * @throws {TypeError} when `path` is not a string.
-   * @throws {Error} with `code = "EINVAL"` when `path` is invalid or contains a NUL byte.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `path` is not a string.
+   * @throws {Error} with `code = "EINVAL"` when `path` contains a NUL byte.
    * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `path` exceeds 64 KiB.
    * @example
    * ```ts
@@ -472,10 +533,12 @@ declare module "node:url" {
    *
    * const u = pathToFileURL("/tmp/demo.txt");
    * console.log(u.href);
+   * // Force Windows interpretation on any host:
+   * console.log(pathToFileURL("C:\\x", { windows: true }).href); // "file:///C:/x"
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function pathToFileURL(path: string): URL;
+  export function pathToFileURL(path: string, options?: { windows?: boolean }): URL;
 
   /**
    * Legacy `url.Url` object produced by {@link parse}.
@@ -612,6 +675,20 @@ declare module "node:url" {
      * @since 0.0.0-alpha.12
      */
     resolve(relative: string): string;
+    /**
+     * Resolve `relative` against this URL into a new legacy `Url` object.
+     *
+     * @param relative Relative or absolute URL string or `Url` object.
+     * @returns Resolved legacy `Url` object.
+     * @example
+     * ```ts
+     * import { parse } from "node:url";
+     *
+     * console.log(parse("http://example.com/a/b").resolveObject("../c").href);
+     * ```
+     * @since 0.0.0-alpha.19
+     */
+    resolveObject(relative: string | Url): Url;
   }
 
   /**
@@ -660,7 +737,7 @@ declare module "node:url" {
    */
   export function format(
     urlObject: URL | Url | Partial<UrlObject> | string,
-    options?: { auth?: boolean; fragment?: boolean; search?: boolean },
+    options?: { auth?: boolean; fragment?: boolean; search?: boolean; unicode?: boolean },
   ): string;
 
   /**
@@ -681,6 +758,23 @@ declare module "node:url" {
    * @since 0.0.0-alpha.12
    */
   export function resolve(from: string, to: string): string;
+
+  /**
+   * Resolve `relative` against `from` into a legacy `Url` object, without
+   * serializing it to a string.
+   *
+   * @param from Base URL string.
+   * @param to Relative or absolute URL string.
+   * @returns Resolved legacy {{@link Url}} object.
+   * @example
+   * ```ts
+   * import { resolveObject } from "node:url";
+   *
+   * console.log(resolveObject("http://example.com/a/b", "../c").pathname);
+   * ```
+   * @since 0.0.0-alpha.19
+   */
+  export function resolveObject(from: string, to: string | Url): Url;
 
   /**
    * Plain options object returned by {@link urlToHttpOptions}.
@@ -776,6 +870,8 @@ declare module "node:url" {
   const _default: {
     /** Convert a `file://` URL to a platform filesystem path. @since 0.0.0-alpha.0 */
     fileURLToPath: typeof fileURLToPath;
+    /** Convert a `file://` URL to a Buffer of path bytes. @since 0.0.0-alpha.19 */
+    fileURLToPathBuffer: typeof fileURLToPathBuffer;
     /** Convert a filesystem path to a `file://` `URL`. @since 0.0.0-alpha.0 */
     pathToFileURL: typeof pathToFileURL;
     /** WHATWG `URL` parser and serializer class. @since 0.0.0-alpha.0 */
@@ -788,6 +884,8 @@ declare module "node:url" {
     format: typeof format;
     /** Legacy URL resolver. @since 0.0.0-alpha.12 */
     resolve: typeof resolve;
+    /** Legacy URL resolver returning a `Url` object. @since 0.0.0-alpha.19 */
+    resolveObject: typeof resolveObject;
     /** Legacy `Url` constructor. @since 0.0.0-alpha.12 */
     Url: typeof Url;
     /** Convert an internationalized domain name to ASCII. @since 0.0.0-alpha.14 */

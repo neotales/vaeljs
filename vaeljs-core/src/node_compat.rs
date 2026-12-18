@@ -86,8 +86,9 @@ use vaeljs_node_core::os::{
     platform as os_platform, release as os_release, tmpdir, user_info as os_user_info,
 };
 use vaeljs_node_core::path::{
-    ParsedPath, Style, basename, delimiter, dirname, extname, format, is_absolute, join,
-    matches_glob, normalize, parse, relative, resolve, sep, to_namespaced_path,
+    MAX_AGGREGATE_PATH_BYTES, MAX_SINGLE_PATH_BYTES, ParsedPath, Style, basename, delimiter,
+    dirname, extname, format, is_absolute, join, matches_glob, normalize, parse,
+    relative_with_cwd_and_env, resolve_with_env_lookup, sep, to_namespaced_path_with_cwd_and_env,
 };
 use vaeljs_node_core::process::{
     chdir, cwd, egid as process_egid, env_entries, env_get, euid as process_euid, exec_path,
@@ -97,7 +98,8 @@ use vaeljs_node_core::process::{
 };
 use vaeljs_node_core::sea::SeaAssets;
 use vaeljs_node_core::url::{
-    domain_to_ascii, domain_to_unicode, file_url_to_path, path_to_file_url,
+    domain_to_ascii, domain_to_unicode, file_url_to_path_bytes_with_windows,
+    file_url_to_path_with_windows, path_to_file_url_with_windows,
 };
 use vaeljs_node_core::zlib::{
     ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
@@ -213,7 +215,11 @@ impl NodeOpError {
         let code = node_error_code_str(&err);
         let class = match err.code() {
             NodeCoreErrorCode::InputTooLarge => "RangeError",
-            NodeCoreErrorCode::InvalidEncoding => "TypeError",
+            NodeCoreErrorCode::InvalidEncoding
+            | NodeCoreErrorCode::InvalidUrl
+            | NodeCoreErrorCode::InvalidUrlScheme
+            | NodeCoreErrorCode::InvalidFileUrlHost
+            | NodeCoreErrorCode::InvalidFileUrlPath => "TypeError",
             _ => "Error",
         };
         Self::new(class, Some(code), err.to_string())
@@ -1012,13 +1018,6 @@ fn style(is_win: bool) -> Style {
     if is_win { Style::Win32 } else { Style::Posix }
 }
 
-fn current_cwd_lossy_safe() -> String {
-    cwd()
-        .ok()
-        .and_then(|p| p.into_os_string().into_string().ok())
-        .unwrap_or_default()
-}
-
 fn path_to_string(path: PathBuf) -> Result<String, NodeOpError> {
     path.into_os_string()
         .into_string()
@@ -1659,101 +1658,291 @@ fn op_node_path_info() -> PathInfoDto {
     }
 }
 
+/// Bounded single path string read: the UTF-8 length is checked against
+/// [`MAX_SINGLE_PATH_BYTES`] before any copy into a Rust `String`
+/// (matching `v8_bounded_url_string`), so oversized inputs never
+/// materialize on the native heap.
+fn v8_bounded_path_string<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+    field_name: &str,
+) -> Result<String, NodeOpError> {
+    v8_bounded_url_string(scope, value, field_name, MAX_SINGLE_PATH_BYTES)
+}
+
+/// Bounded path-segment array read: each element is length-checked
+/// before copying, and the cumulative total is checked against
+/// [`MAX_AGGREGATE_PATH_BYTES`] incrementally while reading.
+fn v8_read_path_array<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<Vec<String>, NodeOpError> {
+    let Ok(array) = v8::Local::<v8::Array>::try_from(value) else {
+        return Err(NodeOpError::type_err("path segments must be an array"));
+    };
+    let len = array.length();
+    let mut out: Vec<String> = Vec::new();
+    out.try_reserve(usize::try_from(len).unwrap_or(0).min(1024))
+        .map_err(|_| NodeOpError::range_err(Some("ENOMEM"), "args allocation failed"))?;
+    let mut total = 0usize;
+    for index in 0..len {
+        let element = array
+            .get_index(scope, index)
+            .ok_or_else(|| NodeOpError::type_err("path segment is missing"))?;
+        let text = v8_bounded_path_string(scope, element, "path")?;
+        total = total.saturating_add(text.len());
+        if total > MAX_AGGREGATE_PATH_BYTES {
+            return Err(NodeOpError::from_core(NodeCoreError::InputTooLarge {
+                limit: MAX_AGGREGATE_PATH_BYTES,
+                actual: Some(total),
+            }));
+        }
+        out.push(text);
+    }
+    Ok(out)
+}
+
+/// Win32 per-drive environment overlay (`=C:` entries) supplied by the JS
+/// facade from `process.env` writes. `undefined`/`null` means no overlay.
+fn v8_read_env_overlay<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<std::collections::HashMap<String, String>, NodeOpError> {
+    let mut map = std::collections::HashMap::new();
+    if value.is_null_or_undefined() {
+        return Ok(map);
+    }
+    let Ok(array) = v8::Local::<v8::Array>::try_from(value) else {
+        return Err(NodeOpError::type_err("env overlay must be an array"));
+    };
+    for index in 0..array.length() {
+        let Some(pair_value) = array.get_index(scope, index) else {
+            continue;
+        };
+        let Ok(pair) = v8::Local::<v8::Array>::try_from(pair_value) else {
+            continue;
+        };
+        if pair.length() < 2 {
+            continue;
+        }
+        let (Some(key_value), Some(val_value)) =
+            (pair.get_index(scope, 0), pair.get_index(scope, 1))
+        else {
+            continue;
+        };
+        let key = v8_bounded_path_string(scope, key_value, "env key")?;
+        let val = v8_bounded_path_string(scope, val_value, "env value")?;
+        map.insert(key, val);
+    }
+    Ok(map)
+}
+
+fn env_overlay_lookup(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Option<String> {
+    if let Some(value) = map.get(key) {
+        return Some(value.clone());
+    }
+    map.iter()
+        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.clone())
+}
+
 #[op2]
 #[string]
-fn op_node_path_join(is_win: bool, #[serde] parts: Vec<String>) -> Result<String, NodeOpError> {
+fn op_node_path_join<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    is_win: bool,
+    parts_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let parts = v8_read_path_array(scope, parts_val)?;
     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
     join(style(is_win), &refs).map_err(NodeOpError::from_core)
 }
 
 #[op2]
 #[string]
-fn op_node_path_resolve(is_win: bool, #[serde] parts: Vec<String>) -> Result<String, NodeOpError> {
+fn op_node_path_resolve<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    is_win: bool,
+    parts_val: v8::Local<'s, v8::Value>,
+    cwd_val: v8::Local<'s, v8::Value>,
+    env_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let parts = v8_read_path_array(scope, parts_val)?;
+    let cwd = v8_bounded_path_string(scope, cwd_val, "cwd")?;
+    let env = v8_read_env_overlay(scope, env_val)?;
+    let mut lookup = |key: &str| env_overlay_lookup(&env, key);
     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-    let cwd_str = current_cwd_lossy_safe();
-    resolve(style(is_win), &cwd_str, &refs).map_err(NodeOpError::from_core)
+    resolve_with_env_lookup(style(is_win), &cwd, &refs, &mut lookup).map_err(NodeOpError::from_core)
 }
 
 #[op2]
 #[string]
-fn op_node_path_normalize(is_win: bool, #[string] p: String) -> Result<String, NodeOpError> {
+fn op_node_path_normalize<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    is_win: bool,
+    p_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let p = v8_bounded_path_string(scope, p_val, "path")?;
     normalize(style(is_win), &p).map_err(NodeOpError::from_core)
 }
 
 #[op2]
 #[string]
-fn op_node_path_relative(
+fn op_node_path_relative<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     is_win: bool,
-    #[string] from: String,
-    #[string] to: String,
+    from_val: v8::Local<'s, v8::Value>,
+    to_val: v8::Local<'s, v8::Value>,
+    cwd_val: v8::Local<'s, v8::Value>,
+    env_val: v8::Local<'s, v8::Value>,
 ) -> Result<String, NodeOpError> {
-    relative(style(is_win), &from, &to).map_err(NodeOpError::from_core)
-}
-
-#[op2]
-#[string]
-fn op_node_path_dirname(is_win: bool, #[string] p: String) -> Result<String, NodeOpError> {
-    dirname(style(is_win), &p).map_err(NodeOpError::from_core)
-}
-
-#[op2]
-#[string]
-fn op_node_path_basename(
-    is_win: bool,
-    #[string] p: String,
-    #[string] suffix: Option<String>,
-) -> Result<String, NodeOpError> {
-    basename(style(is_win), &p, suffix.as_deref()).map_err(NodeOpError::from_core)
-}
-
-#[op2]
-#[string]
-fn op_node_path_extname(is_win: bool, #[string] p: String) -> Result<String, NodeOpError> {
-    extname(style(is_win), &p).map_err(NodeOpError::from_core)
-}
-
-#[op2]
-#[serde]
-fn op_node_path_parse(is_win: bool, #[string] p: String) -> Result<ParsedPathDto, NodeOpError> {
-    parse(style(is_win), &p)
-        .map(ParsedPathDto::from)
+    let from = v8_bounded_path_string(scope, from_val, "from")?;
+    let to = v8_bounded_path_string(scope, to_val, "to")?;
+    let cwd = v8_bounded_path_string(scope, cwd_val, "cwd")?;
+    let env = v8_read_env_overlay(scope, env_val)?;
+    let mut lookup = |key: &str| env_overlay_lookup(&env, key);
+    relative_with_cwd_and_env(style(is_win), &from, &to, Some(&cwd), &mut lookup)
         .map_err(NodeOpError::from_core)
 }
 
 #[op2]
 #[string]
-fn op_node_path_format(is_win: bool, #[serde] obj: ParsedPathDto) -> Result<String, NodeOpError> {
+fn op_node_path_dirname<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    is_win: bool,
+    p_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let p = v8_bounded_path_string(scope, p_val, "path")?;
+    dirname(style(is_win), &p).map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[string]
+fn op_node_path_basename<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    is_win: bool,
+    p_val: v8::Local<'s, v8::Value>,
+    suffix_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let p = v8_bounded_path_string(scope, p_val, "path")?;
+    let suffix = if suffix_val.is_undefined() {
+        None
+    } else {
+        Some(v8_bounded_path_string(scope, suffix_val, "suffix")?)
+    };
+    basename(style(is_win), &p, suffix.as_deref()).map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[string]
+fn op_node_path_extname<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    is_win: bool,
+    p_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let p = v8_bounded_path_string(scope, p_val, "path")?;
+    extname(style(is_win), &p).map_err(NodeOpError::from_core)
+}
+
+#[op2]
+fn op_node_path_parse<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    is_win: bool,
+    p_val: v8::Local<'s, v8::Value>,
+) -> Result<v8::Local<'s, v8::Value>, NodeOpError> {
+    let p = v8_bounded_path_string(scope, p_val, "path")?;
+    let parsed = parse(style(is_win), &p)
+        .map(ParsedPathDto::from)
+        .map_err(NodeOpError::from_core)?;
+    let failure = || NodeOpError::new("Error", Some("EIO"), "cannot transfer filesystem result");
+    let value = deno_core::serde_v8::to_v8(scope, &parsed).map_err(|_| failure())?;
+    let object = v8::Local::<v8::Object>::try_from(value).map_err(|_| failure())?;
+    // Serde DTOs deserialize to null-prototype objects; Node's `parse`
+    // returns a plain object with `Object.prototype`.
+    let proto = crate::plain_object::plain_object_prototype_v8(scope);
+    if object.set_prototype(scope, proto) != Some(true) {
+        return Err(failure());
+    }
+    Ok(value)
+}
+
+#[op2]
+#[string]
+fn op_node_path_format<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    is_win: bool,
+    obj_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let Ok(object) = v8::Local::<v8::Object>::try_from(obj_val) else {
+        return Err(NodeOpError::type_err("pathObject must be an object"));
+    };
+    let mut read_field = |key: &str| -> Result<String, NodeOpError> {
+        let Some(key_value) = v8::String::new(scope, key) else {
+            return Err(NodeOpError::type_err(
+                "pathObject field key allocation failed",
+            ));
+        };
+        let Some(value) = object.get(scope, key_value.into()) else {
+            return Ok(String::new());
+        };
+        if value.is_undefined() {
+            return Ok(String::new());
+        }
+        v8_bounded_path_string(scope, value, key)
+    };
     let parsed = ParsedPath {
-        root: obj.root,
-        dir: obj.dir,
-        base: obj.base,
-        ext: obj.ext,
-        name: obj.name,
+        root: read_field("root")?,
+        dir: read_field("dir")?,
+        base: read_field("base")?,
+        ext: read_field("ext")?,
+        name: read_field("name")?,
     };
     format(style(is_win), &parsed).map_err(NodeOpError::from_core)
 }
 
+// The `op2` macro requires `(fast)` for bool-returning ops taking a
+// `PinScope`; bounded pre-copy validation still happens manually inside
+// via `v8_bounded_path_string`.
 #[op2(fast)]
-fn op_node_path_is_absolute(is_win: bool, #[string] p: String) -> Result<bool, NodeOpError> {
+fn op_node_path_is_absolute<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    is_win: bool,
+    p_val: v8::Local<'s, v8::Value>,
+) -> Result<bool, NodeOpError> {
+    let p = v8_bounded_path_string(scope, p_val, "path")?;
     is_absolute(style(is_win), &p).map_err(NodeOpError::from_core)
 }
 
 #[op2(fast)]
-fn op_node_path_matches_glob(
+fn op_node_path_matches_glob<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     is_win: bool,
-    #[string] p: String,
-    #[string] pattern: String,
+    p_val: v8::Local<'s, v8::Value>,
+    pattern_val: v8::Local<'s, v8::Value>,
 ) -> Result<bool, NodeOpError> {
+    let p = v8_bounded_path_string(scope, p_val, "path")?;
+    let pattern = v8_bounded_path_string(scope, pattern_val, "pattern")?;
     matches_glob(style(is_win), &p, &pattern).map_err(NodeOpError::from_core)
 }
 
 #[op2]
 #[string]
-fn op_node_path_to_namespaced_path(
+fn op_node_path_to_namespaced_path<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     is_win: bool,
-    #[string] p: String,
+    p_val: v8::Local<'s, v8::Value>,
+    cwd_val: v8::Local<'s, v8::Value>,
+    env_val: v8::Local<'s, v8::Value>,
 ) -> Result<String, NodeOpError> {
-    to_namespaced_path(style(is_win), &p).map_err(NodeOpError::from_core)
+    let p = v8_bounded_path_string(scope, p_val, "path")?;
+    let cwd = v8_bounded_path_string(scope, cwd_val, "cwd")?;
+    let env = v8_read_env_overlay(scope, env_val)?;
+    let mut lookup = |key: &str| env_overlay_lookup(&env, key);
+    to_namespaced_path_with_cwd_and_env(style(is_win), &p, Some(&cwd), &mut lookup)
+        .map_err(NodeOpError::from_core)
 }
 
 // ---------------------------------------------------------------------------
@@ -2655,12 +2844,25 @@ fn v8_bounded_url_string<'s, 'i>(
 fn op_node_url_file_to_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     url_val: v8::Local<'s, v8::Value>,
+    windows: Option<bool>,
 ) -> Result<String, NodeOpError> {
     let url_str =
         v8_bounded_url_string(scope, url_val, "url", vaeljs_node_core::url::MAX_URL_BYTES)?;
-    file_url_to_path(&url_str)
+    file_url_to_path_with_windows(&url_str, windows)
         .map_err(NodeOpError::from_core)
         .and_then(path_to_string)
+}
+
+#[op2]
+#[buffer]
+fn op_node_url_file_to_path_buffer<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    url_val: v8::Local<'s, v8::Value>,
+    windows: Option<bool>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let url_str =
+        v8_bounded_url_string(scope, url_val, "url", vaeljs_node_core::url::MAX_URL_BYTES)?;
+    file_url_to_path_bytes_with_windows(&url_str, windows).map_err(NodeOpError::from_core)
 }
 
 #[op2]
@@ -2668,6 +2870,7 @@ fn op_node_url_file_to_path<'s, 'i>(
 fn op_node_url_path_to_file<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     path_val: v8::Local<'s, v8::Value>,
+    windows: Option<bool>,
 ) -> Result<String, NodeOpError> {
     let path_str = v8_bounded_url_string(
         scope,
@@ -2675,7 +2878,7 @@ fn op_node_url_path_to_file<'s, 'i>(
         "path",
         vaeljs_node_core::url::MAX_URL_BYTES,
     )?;
-    path_to_file_url(&path_str).map_err(NodeOpError::from_core)
+    path_to_file_url_with_windows(&path_str, windows).map_err(NodeOpError::from_core)
 }
 
 #[op2]
@@ -6304,6 +6507,7 @@ deno_core::extension!(
         op_node_buffer_is_utf8,
         op_node_buffer_is_ascii,
         op_node_url_file_to_path,
+        op_node_url_file_to_path_buffer,
         op_node_url_path_to_file,
         op_node_url_domain_to_ascii,
         op_node_url_domain_to_unicode,
@@ -6573,6 +6777,7 @@ const PATH_EXPORTS: &[FastStaticString] = &[
     ascii_str!("isAbsolute"),
     ascii_str!("matchesGlob"),
     ascii_str!("toNamespacedPath"),
+    ascii_str!("_makeLong"),
     ascii_str!("posix"),
     ascii_str!("win32"),
 ];
@@ -6772,6 +6977,8 @@ const URL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("domainToASCII"),
     ascii_str!("domainToUnicode"),
     ascii_str!("urlToHttpOptions"),
+    ascii_str!("resolveObject"),
+    ascii_str!("fileURLToPathBuffer"),
 ];
 
 const CRYPTO_EXPORTS: &[FastStaticString] = &[
@@ -6977,6 +7184,7 @@ const QUERYSTRING_EXPORTS: &[FastStaticString] = &[
     ascii_str!("stringify"),
     ascii_str!("escape"),
     ascii_str!("unescape"),
+    ascii_str!("unescapeBuffer"),
     ascii_str!("decode"),
     ascii_str!("encode"),
 ];
@@ -7966,6 +8174,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         bufferIsUtf8: ops.op_node_buffer_is_utf8,
         bufferIsAscii: ops.op_node_buffer_is_ascii,
         urlFileToPath: ops.op_node_url_file_to_path,
+        urlFileToPathBuffer: ops.op_node_url_file_to_path_buffer,
         urlPathToFile: ops.op_node_url_path_to_file,
         urlDomainToAscii: ops.op_node_url_domain_to_ascii,
         urlDomainToUnicode: ops.op_node_url_domain_to_unicode,

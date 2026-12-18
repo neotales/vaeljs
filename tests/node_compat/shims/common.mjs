@@ -324,8 +324,11 @@ export function invalidArgTypeHelper(input) {
     if (input == null) {
         return ` Received ${input}`;
     }
-    if (typeof input === "function" && input.name) {
-        return ` Received function ${input.name}`;
+    if (typeof input === "function") {
+        return ` Received function ${input.name || ""}`;
+    }
+    if (typeof input === "bigint") {
+        return ` Received type bigint (${String(input)}n)`;
     }
     if (typeof input === "object") {
         const tag = input.constructor?.name;

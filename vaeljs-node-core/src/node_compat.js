@@ -1,11 +1,11 @@
     "use strict";
 
-    const isV8 = Boolean(host.isV8);
-    const hasTimers = host.hasTimers !== undefined ? Boolean(host.hasTimers) : isV8;
-    const hasFsPromises = host.hasFsPromises !== undefined ? Boolean(host.hasFsPromises) : isV8;
-    const hasAsyncZlib = host.hasAsyncZlib !== undefined ? Boolean(host.hasAsyncZlib) : isV8;
-    const hasAsyncCrypto = host.hasAsyncCrypto !== undefined ? Boolean(host.hasAsyncCrypto) : isV8;
-    const hasAsyncChildProcess = host.hasAsyncChildProcess !== undefined ? Boolean(host.hasAsyncChildProcess) : isV8;
+    const isV8 = !!host.isV8;
+    const hasTimers = host.hasTimers !== undefined ? !!host.hasTimers : isV8;
+    const hasFsPromises = host.hasFsPromises !== undefined ? !!host.hasFsPromises : isV8;
+    const hasAsyncZlib = host.hasAsyncZlib !== undefined ? !!host.hasAsyncZlib : isV8;
+    const hasAsyncCrypto = host.hasAsyncCrypto !== undefined ? !!host.hasAsyncCrypto : isV8;
+    const hasAsyncChildProcess = host.hasAsyncChildProcess !== undefined ? !!host.hasAsyncChildProcess : isV8;
     const { toArrayBufferCopy, getSearchParamsEntries } = web;
     let wrapAsyncCallback = null;
 
@@ -193,6 +193,7 @@
     const stringEndsWith = fnCallBind(String.prototype.endsWith);
     const stringTrim = fnCallBind(String.prototype.trim);
     const bootStringCharCodeAt = fnCallBind(String.prototype.charCodeAt);
+    const bootStringValueOf = fnCallBind(String.prototype.valueOf);
     const stringReplaceAll = typeof String.prototype.replaceAll === "function"
         ? fnCallBind(String.prototype.replaceAll)
         : null;
@@ -246,6 +247,8 @@
     const reflectOwnKeys = Reflect.ownKeys;
     const reflectConstruct = Reflect.construct;
     const bootDecodeURIComponent = decodeURIComponent;
+    const bootEncodeURIComponent = encodeURIComponent;
+    const bootURIError = URIError;
     const NativeWeakRef = typeof WeakRef === "function" ? WeakRef : undefined;
     const weakRefDeref = NativeWeakRef ? fnCallBind(NativeWeakRef.prototype.deref) : null;
     const NativeFinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined;
@@ -422,12 +425,13 @@
         if (val === undefined) return " Received undefined";
         if (val === null) return " Received null";
         if (typeof val === "string") return ` Received type string ('${val}')`;
-        if (typeof val === "function" && val.name) return ` Received function ${val.name}`;
+        if (typeof val === "function") return ` Received function ${val.name || ""}`;
+        if (typeof val === "bigint") return ` Received type bigint (${stringCoerce(val)}n)`;
         if (typeof val === "object") {
             const ctorName = val.constructor && val.constructor.name;
             return ctorName ? ` Received an instance of ${ctorName}` : " Received an instance of Object";
         }
-        return ` Received type ${typeof val} (${String(val)})`;
+        return ` Received type ${typeof val} (${stringCoerce(val)})`;
     }
 
     function scheduleMicrotask(fn) {
@@ -682,6 +686,239 @@
             throw new makeTypeError(`${name} must be a string`);
         }
         return value;
+    }
+
+    // Node-shaped string validation for `node:path` (NPATH-10/16): type
+    // errors carry `ERR_INVALID_ARG_TYPE`. The length bound is checked
+    // BEFORE any code-unit scan. Lone UTF-16 surrogates are preserved
+    // losslessly across the Rust boundary (NPATH-10): the shared path
+    // core operates on UTF-8 strings, so a lone surrogate is encoded as
+    // an escaped sentinel sequence (U+E000 + "0" + 4 hex digits) before
+    // the host call and decoded back to the exact UTF-16 code units on
+    // return — V8, Lite, and Node.js then agree on lone-surrogate paths
+    // instead of replacing or rejecting them. Literal U+E000 characters
+    // double-escape, so the encoding is unambiguous; the fast path (no
+    // lone surrogate and no U+E000 present) returns the input unchanged
+    // with zero overhead. The sentinel characters are never separators,
+    // dots, or colons, so Rust-side segment, extension, suffix, and
+    // reserved-name logic sees them as ordinary filename characters.
+    const PATH_LONE_SENTINEL = "\uE000";
+    const MAX_PATH_UTF16_LENGTH = 4 * 1024 * 1024;
+
+    function pathHexValue(code) {
+        if (code >= 48 && code <= 57) return code - 48;
+        if (code >= 65 && code <= 70) return code - 55;
+        if (code >= 97 && code <= 102) return code - 87;
+        return -1;
+    }
+
+    function pathHex4(code) {
+        const hex = "0123456789ABCDEF";
+        let out = "";
+        for (let shift = 12; shift >= 0; shift -= 4) out += hex[(code >> shift) & 0x0f];
+        return out;
+    }
+
+    function assertPathString(value, name) {
+        if (typeof value !== "string") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "${name}" argument must be of type string.${formatArgTypeReceived(value)}`,
+            );
+        }
+        if (value.length > MAX_PATH_UTF16_LENGTH) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                `The "${name}" argument must be <= ${MAX_PATH_UTF16_LENGTH} characters`,
+            );
+        }
+        // The encoded UTF-8 byte ceiling is enforced incrementally, in
+        // both scans, so a lone-surrogate-heavy input (each sentinel is
+        // 8 UTF-8 bytes) is rejected before the encoded string itself
+        // can grow past the budget.
+        const pathRangeError = () => makeNodeError(
+            makeRangeError,
+            "ERR_OUT_OF_RANGE",
+            `The "${name}" argument must be <= ${MAX_PATH_UTF16_LENGTH} characters`,
+        );
+        let needsEncode = false;
+        let utf8Bytes = 0;
+        for (let i = 0; i < value.length; i += 1) {
+            const code = bootStringCharCodeAt(value, i);
+            if (code === 0xe000) {
+                needsEncode = true;
+                break;
+            }
+            if (code >= 0xd800 && code <= 0xdbff) {
+                const next = i + 1 < value.length ? bootStringCharCodeAt(value, i + 1) : 0;
+                if (next < 0xdc00 || next > 0xdfff) {
+                    needsEncode = true;
+                    break;
+                }
+                utf8Bytes += 4;
+                i += 1;
+            } else if (code >= 0xdc00 && code <= 0xdfff) {
+                needsEncode = true;
+                break;
+            } else if (code < 0x80) {
+                utf8Bytes += 1;
+            } else if (code < 0x800) {
+                utf8Bytes += 2;
+            } else {
+                utf8Bytes += 3;
+            }
+            if (utf8Bytes > MAX_PATH_UTF16_LENGTH) throw pathRangeError();
+        }
+        if (!needsEncode) return value;
+        let out = "";
+        let encodedBytes = 0;
+        for (let i = 0; i < value.length; i += 1) {
+            const code = bootStringCharCodeAt(value, i);
+            if (code === 0xe000) {
+                encodedBytes += 6;
+                if (encodedBytes > MAX_PATH_UTF16_LENGTH) throw pathRangeError();
+                out += "\uE000\uE000";
+            } else if (code >= 0xd800 && code <= 0xdbff) {
+                const next = i + 1 < value.length ? bootStringCharCodeAt(value, i + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    encodedBytes += 4;
+                    if (encodedBytes > MAX_PATH_UTF16_LENGTH) throw pathRangeError();
+                    out += stringSlice(value, i, i + 2);
+                    i += 1;
+                } else {
+                    encodedBytes += 8;
+                    if (encodedBytes > MAX_PATH_UTF16_LENGTH) throw pathRangeError();
+                    out += `\uE0000${pathHex4(code)}`;
+                }
+            } else if (code >= 0xdc00 && code <= 0xdfff) {
+                encodedBytes += 8;
+                if (encodedBytes > MAX_PATH_UTF16_LENGTH) throw pathRangeError();
+                out += `\uE0000${pathHex4(code)}`;
+            } else {
+                encodedBytes += code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+                if (encodedBytes > MAX_PATH_UTF16_LENGTH) throw pathRangeError();
+                out += stringSlice(value, i, i + 1);
+            }
+        }
+        return out;
+    }
+
+    function decodePathString(value) {
+        if (typeof value !== "string") return value;
+        if (stringIndexOf(value, PATH_LONE_SENTINEL) === -1) return value;
+        let out = "";
+        let i = 0;
+        while (i < value.length) {
+            const code = bootStringCharCodeAt(value, i);
+            if (code !== 0xe000) {
+                out += stringSlice(value, i, i + 1);
+                i += 1;
+                continue;
+            }
+            if (i + 1 >= value.length) {
+                out += PATH_LONE_SENTINEL;
+                i += 1;
+                continue;
+            }
+            const next = bootStringCharCodeAt(value, i + 1);
+            if (next === 0xe000) {
+                out += PATH_LONE_SENTINEL;
+                i += 2;
+                continue;
+            }
+            if (next === 0x30 && i + 5 < value.length) {
+                let cp = 0;
+                let ok = true;
+                for (let k = 0; k < 4; k += 1) {
+                    const hv = pathHexValue(bootStringCharCodeAt(value, i + 2 + k));
+                    if (hv < 0) {
+                        ok = false;
+                        break;
+                    }
+                    cp = cp * 16 + hv;
+                }
+                if (ok && cp >= 0xd800 && cp <= 0xdfff) {
+                    out += stringFromCharCode(cp);
+                    i += 6;
+                    continue;
+                }
+            }
+            out += PATH_LONE_SENTINEL;
+            i += 1;
+        }
+        return out;
+    }
+
+    // `pathToFileURL` input validation: like Node, lone surrogates become
+    // U+FFFD (the WHATWG URL serializer's behavior) rather than the
+    // reversible sentinel encoding used for `node:path` results.
+    function assertFilePathString(value, name) {
+        if (typeof value !== "string") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "${name}" argument must be of type string.${formatArgTypeReceived(value)}`,
+            );
+        }
+        if (value.length > MAX_PATH_UTF16_LENGTH) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                `The "${name}" argument must be <= ${MAX_PATH_UTF16_LENGTH} characters`,
+            );
+        }
+        let out = null;
+        let chunkStart = 0;
+        for (let i = 0; i < value.length; i += 1) {
+            const code = bootStringCharCodeAt(value, i);
+            let lone = false;
+            if (code >= 0xd800 && code <= 0xdbff) {
+                const next = i + 1 < value.length ? bootStringCharCodeAt(value, i + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+                else lone = true;
+            } else if (code >= 0xdc00 && code <= 0xdfff) {
+                lone = true;
+            }
+            if (lone) {
+                if (out === null) out = "";
+                out += stringSlice(value, chunkStart, i) + "\uFFFD";
+                chunkStart = i + 1;
+            }
+        }
+        return out === null ? value : out + stringSlice(value, chunkStart);
+    }
+
+    // Validated `process.cwd()` for host path calls: type/length/surrogate
+    // handling identical to path arguments (Split B L-2).
+    function validatedEncodedCwd() {
+        return assertPathString(processMod.cwd(), "cwd");
+    }
+
+    // Win32 per-drive cwd entries (`=C:`) read through the runtime/worker
+    // environment overlay (`process.env` writes), probing both letter
+    // cases without scanning the whole environment snapshot.
+    function processEnvOverlayGet(key) {
+        if (envOverrides.has(key)) return envOverrides.get(key);
+        if (envDeleted.has(key)) return undefined;
+        return processEnvGet(key);
+    }
+
+    function win32EnvEntries() {
+        const out = [];
+        const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        for (let i = 0; i < letters.length; i += 1) {
+            const key = `=${stringSlice(letters, i, i + 1)}:`;
+            const value = processEnvOverlayGet(key);
+            if (value !== undefined) {
+                const pair = [];
+                defineDataProp(pair, 0, key);
+                defineDataProp(pair, 1, assertPathString(stringCoerce(value), "env"));
+                defineDataProp(out, out.length, pair);
+            }
+        }
+        return out;
     }
 
     function normalizeEncoding(enc, fallback = "utf8") {
@@ -2422,6 +2659,8 @@
     }
     Object.setPrototypeOf(SlowBuffer, BufferImpl);
     SlowBuffer.prototype = Buffer.prototype;
+    const bootBufferToString = fnCallBind(BufferImpl.prototype.toString);
+    const bootBufferFrom = BufferImpl.from;
 
     function toBuffer(u8) {
         if (u8 instanceof Buffer) return u8;
@@ -3056,12 +3295,27 @@
         return new Buffer(taBufferOf(encoded), taByteOffsetOf(encoded), taByteLengthOf(encoded));
     }
 
+    // Wire the private Blob brand (WeakMap state, never the mutable
+    // global `Blob`) and the trusted host UUID generator into the URL
+    // factory's object-URL registry, and resolve `node:buffer`'s
+    // `resolveObjectURL` directly against that same registry so
+    // `URL.createObjectURL(blob)` → `buffer.resolveObjectURL(url)` →
+    // `URL.revokeObjectURL(url)` agree end-to-end (71950da hook).
+    if (typeof web.bindObjectUrlHooks === "function") {
+        web.bindObjectUrlHooks({
+            __proto__: null,
+            isBlob: (obj) => getBlobStateRaw(obj) !== undefined,
+            makeId: () => host.cryptoRandomUUID(),
+            blobSize: (obj) => {
+                const state = getBlobStateRaw(obj);
+                return state ? state.size : 0;
+            },
+        });
+    }
+    const webResolveObjectURL = typeof web.resolveObjectURL === "function" ? web.resolveObjectURL : null;
+
     function resolveObjectURL(url) {
-        if (typeof url !== "string") return undefined;
-        // No blob: URL registry is reachable from this module (URL.createObjectURL
-        // is not installed by VaelJS), so every URL is unregistered. Node.js
-        // returns undefined for unregistered/non-blob URLs.
-        return undefined;
+        return webResolveObjectURL !== null ? webResolveObjectURL(url) : undefined;
     }
 
     const bufferMod = Object.freeze({
@@ -3087,18 +3341,55 @@
     // -------------------------------------------------------------------------
     const { URL, URLSearchParams } = web.url;
 
-    function fileURLToPath(url) {
-        const str = url instanceof URL ? url.href : assertString(url, "url");
-        return host.urlFileToPath(str);
+    // Read `{ windows }` exactly once, own properties only: absent or
+    // explicitly `undefined` yields `undefined` (host-native default),
+    // never coerced to `false`.
+    function readWindowsOption(options) {
+        if (options === undefined || options === null) return undefined;
+        const win = ownOpt(options, "windows");
+        return win === undefined ? undefined : !!win;
     }
 
-    function pathToFileURL(p) {
-        const urlStr = host.urlPathToFile(assertString(p, "path"));
+    function fileUrlStringArg(url) {
+        if (url instanceof URL) {
+            return url.href;
+        }
+        if (typeof url === "string") {
+            return url;
+        }
+        throw makeNodeError(
+            makeTypeError,
+            "ERR_INVALID_ARG_TYPE",
+            `The "path" argument must be of type string or an instance of URL.${formatArgTypeReceived(url)}`,
+        );
+    }
+
+    function fileURLToPath(url, options) {
+        return host.urlFileToPath(fileUrlStringArg(url), readWindowsOption(options));
+    }
+
+    function fileURLToPathBuffer(url, options) {
+        const str = fileUrlStringArg(url);
+        const forceWindows = readWindowsOption(options);
+        if (typeof host.urlFileToPathBuffer === "function") {
+            // Raw byte-oriented percent-decoding in Rust: non-UTF-8 POSIX
+            // filenames (`%FF`) survive as raw bytes.
+            return toBuffer(host.urlFileToPathBuffer(str, forceWindows));
+        }
+        return bootBufferFrom(host.urlFileToPath(str, forceWindows), "utf8");
+    }
+
+    function pathToFileURL(p, options) {
+        const urlStr = host.urlPathToFile(
+            assertFilePathString(p, "path"),
+            readWindowsOption(options),
+        );
         return new URL(urlStr);
     }
 
     const urlMod = {
         fileURLToPath,
+        fileURLToPathBuffer,
         pathToFileURL,
         URL,
         URLSearchParams,
@@ -3107,21 +3398,29 @@
     // -------------------------------------------------------------------------
     // node:path, node:path/posix, node:path/win32
     // -------------------------------------------------------------------------
-    function validateFormatObj(obj) {
-        if (obj === null || typeof obj !== "object") {
-            throw new TypeError("The \"pathObject\" argument must be of type object");
+    // Node's `format` reads fields (including inherited ones) in a fixed
+    // order with short-circuiting, and rejects arrays (NPATH-14). It is
+    // implemented here in JS so getter order and coercion match Node.
+    function pathFormat(sep, pathObject) {
+        if (pathObject === null || typeof pathObject !== "object" || arrayIsArray(pathObject)) {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "pathObject" argument must be of type object.${formatArgTypeReceived(pathObject)}`,
+            );
         }
-        const out = objectCreate(null);
-        for (const key of ["root", "dir", "base", "ext", "name"]) {
-            const val = ownOpt(obj, key);
-            if (val !== undefined) {
-                if (typeof val !== "string") {
-                    throw new TypeError(`pathObject.${key} must be a string`);
-                }
-                out[key] = val;
-            }
+        const root = pathObject.root;
+        const dir = pathObject.dir || root;
+        let base = pathObject.base;
+        if (!base) {
+            const name = pathObject.name || "";
+            const ext = pathObject.ext;
+            base = `${name}${ext ? (ext[0] === "." ? ext : `.${ext}`) : ""}`;
         }
-        return out;
+        if (!dir) {
+            return base;
+        }
+        return dir === root ? `${dir}${base}` : `${dir}${sep}${base}`;
     }
 
     const pathInfo = host.pathInfo();
@@ -3129,56 +3428,154 @@
     function makePathDialect(isWin) {
         const sep = isWin ? "\\" : "/";
         const delimiter = isWin ? ";" : ":";
-        return {
+
+        function encodePathArgs(paths) {
+            const out = [];
+            for (let i = 0; i < paths.length; i++) {
+                defineDataProp(out, out.length, assertPathString(paths[i], "path"));
+            }
+            return out;
+        }
+
+        // Node's `basename` suffix walk ported on the original UTF-16
+        // string: the Rust core sees the sentinel encoding, where a
+        // suffix such as `"D800"` would match the hex tail of an encoded
+        // lone surrogate (`\uE0000D800`) instead of disagreeing with the
+        // single `\uD800` code unit. Validating `suffix` first (Node's
+        // order), then `path`, through `assertPathString` preserves the
+        // `ERR_INVALID_ARG_TYPE` / length contract; the walk itself then
+        // compares exact code units and slices the decoded string.
+        function basenameImpl(p, suffix) {
+            if (suffix !== undefined) assertPathString(suffix, "suffix");
+            assertPathString(p, "path");
+            const isSepCode = (code) => isWin
+                ? code === 47 || code === 92
+                : code === 47;
+            let start = 0;
+            let end = -1;
+            let matchedSlash = true;
+            if (isWin && p.length >= 2) {
+                const first = bootStringCharCodeAt(p, 0);
+                const isDriveLetter = (first >= 65 && first <= 90) || (first >= 97 && first <= 122);
+                if (isDriveLetter && bootStringCharCodeAt(p, 1) === 58) start = 2;
+            }
+            if (suffix !== undefined && suffix.length > 0 && suffix.length <= p.length) {
+                if (suffix === p) return "";
+                let extIdx = suffix.length - 1;
+                let firstNonSlashEnd = -1;
+                for (let i = p.length - 1; i >= start; --i) {
+                    const code = bootStringCharCodeAt(p, i);
+                    if (isSepCode(code)) {
+                        if (!matchedSlash) {
+                            start = i + 1;
+                            break;
+                        }
+                    } else {
+                        if (firstNonSlashEnd === -1) {
+                            matchedSlash = false;
+                            firstNonSlashEnd = i + 1;
+                        }
+                        if (extIdx >= 0) {
+                            if (code === bootStringCharCodeAt(suffix, extIdx)) {
+                                if (--extIdx === -1) end = i;
+                            } else {
+                                extIdx = -1;
+                                end = firstNonSlashEnd;
+                            }
+                        }
+                    }
+                }
+                if (start === end) end = firstNonSlashEnd;
+                else if (end === -1) end = p.length;
+                return stringSlice(p, start, end);
+            }
+            for (let i = p.length - 1; i >= start; --i) {
+                if (isSepCode(bootStringCharCodeAt(p, i))) {
+                    if (!matchedSlash) {
+                        start = i + 1;
+                        break;
+                    }
+                } else if (end === -1) {
+                    matchedSlash = false;
+                    end = i + 1;
+                }
+            }
+            if (end === -1) return "";
+            return stringSlice(p, start, end);
+        }
+
+        const dialect = {
             sep,
             delimiter,
             join(...paths) {
-                for (let i = 0; i < paths.length; i++) {
-                    assertString(paths[i], "path");
-                }
-                return host.pathJoin(isWin, paths);
+                return decodePathString(host.pathJoin(isWin, encodePathArgs(paths)));
             },
             resolve(...paths) {
-                for (let i = 0; i < paths.length; i++) {
-                    assertString(paths[i], "path");
-                }
-                return host.pathResolve(isWin, paths);
-            },
-            normalize(p) {
-                return host.pathNormalize(isWin, assertString(p, "path"));
-            },
-            relative(from, to) {
-                return host.pathRelative(isWin, assertString(from, "from"), assertString(to, "to"));
-            },
-            dirname(p) {
-                return host.pathDirname(isWin, assertString(p, "path"));
-            },
-            basename(p, suffix) {
-                return host.pathBasename(
-                    isWin,
-                    assertString(p, "path"),
-                    suffix === undefined ? undefined : assertString(suffix, "suffix"),
+                return decodePathString(
+                    host.pathResolve(
+                        isWin,
+                        encodePathArgs(paths),
+                        validatedEncodedCwd(),
+                        isWin ? win32EnvEntries() : [],
+                    ),
                 );
             },
+            normalize(p) {
+                return decodePathString(host.pathNormalize(isWin, assertPathString(p, "path")));
+            },
+            relative(from, to) {
+                return decodePathString(
+                    host.pathRelative(
+                        isWin,
+                        assertPathString(from, "from"),
+                        assertPathString(to, "to"),
+                        validatedEncodedCwd(),
+                        isWin ? win32EnvEntries() : [],
+                    ),
+                );
+            },
+            dirname(p) {
+                return decodePathString(host.pathDirname(isWin, assertPathString(p, "path")));
+            },
+            basename(p, suffix) {
+                return basenameImpl(p, suffix);
+            },
             extname(p) {
-                return host.pathExtname(isWin, assertString(p, "path"));
+                return decodePathString(host.pathExtname(isWin, assertPathString(p, "path")));
             },
             parse(p) {
-                return host.pathParse(isWin, assertString(p, "path"));
+                const parsed = host.pathParse(isWin, assertPathString(p, "path"));
+                parsed.root = decodePathString(parsed.root);
+                parsed.dir = decodePathString(parsed.dir);
+                parsed.base = decodePathString(parsed.base);
+                parsed.ext = decodePathString(parsed.ext);
+                parsed.name = decodePathString(parsed.name);
+                return parsed;
             },
             format(obj) {
-                return host.pathFormat(isWin, validateFormatObj(obj));
+                return pathFormat(sep, obj);
             },
             isAbsolute(p) {
-                return host.pathIsAbsolute(isWin, assertString(p, "path"));
+                return host.pathIsAbsolute(isWin, assertPathString(p, "path"));
             },
             matchesGlob(p, pattern) {
-                return host.pathMatchesGlob(isWin, assertString(p, "path"), assertString(pattern, "pattern"));
+                return host.pathMatchesGlob(isWin, assertPathString(p, "path"), assertPathString(pattern, "pattern"));
             },
             toNamespacedPath(p) {
-                return host.pathToNamespacedPath(isWin, assertString(p, "path"));
+                // Node passes non-strings and empty strings through unchanged.
+                if (typeof p !== "string" || p.length === 0) return p;
+                return decodePathString(
+                    host.pathToNamespacedPath(
+                        isWin,
+                        assertPathString(p, "path"),
+                        isWin ? validatedEncodedCwd() : "",
+                        isWin ? win32EnvEntries() : [],
+                    ),
+                );
             },
         };
+        dialect._makeLong = dialect.toNamespacedPath;
+        return dialect;
     }
 
     const pathPosix = makePathDialect(false);
@@ -3187,8 +3584,7 @@
     pathPosix.win32 = pathWin32;
     pathWin32.posix = pathPosix;
     pathWin32.win32 = pathWin32;
-    Object.freeze(pathPosix);
-    Object.freeze(pathWin32);
+    // Node's path objects are mutable; do not freeze (NPATH-18).
     const pathMod = pathInfo.isWindows ? pathWin32 : pathPosix;
 
     // -------------------------------------------------------------------------
@@ -3305,9 +3701,9 @@
             throw err;
         }
         if (!info || typeof info !== "object") unsupportedOs("userInfo");
-        const username = String(info.username);
-        const homedirValue = String(info.homedir);
-        const shell = info.shell === undefined || info.shell === null ? null : String(info.shell);
+        const username = stringCoerce(info.username);
+        const homedirValue = stringCoerce(info.homedir);
+        const shell = info.shell === undefined || info.shell === null ? null : stringCoerce(info.shell);
         if (encoding === "buffer") {
             return {
                 uid: Number(info.uid),
@@ -3341,15 +3737,15 @@
         for (let i = 0; i < rows.length; i++) {
             const row = rows[i];
             if (!row || typeof row !== "object") continue;
-            const name = String(row.name);
+            const name = stringCoerce(row.name);
             if (!out[name]) out[name] = [];
             const entry = {
-                address: String(row.address),
-                netmask: String(row.netmask),
-                family: String(row.family),
-                mac: String(row.mac),
-                internal: Boolean(row.internal),
-                cidr: row.cidr === undefined || row.cidr === null ? null : String(row.cidr),
+                address: stringCoerce(row.address),
+                netmask: stringCoerce(row.netmask),
+                family: stringCoerce(row.family),
+                mac: stringCoerce(row.mac),
+                internal: !!row.internal,
+                cidr: row.cidr === undefined || row.cidr === null ? null : stringCoerce(row.cidr),
             };
             if (row.scopeId !== undefined && row.scopeId !== null) {
                 entry.scopeid = Number(row.scopeId);
@@ -3475,7 +3871,7 @@
             return toBuffer(bytes);
         }
         setAutoPadding(autoPadding = true) {
-            host.cryptoCipherSetPadding(this._handle, Boolean(autoPadding));
+            host.cryptoCipherSetPadding(this._handle, !!autoPadding);
             return this;
         }
         setAAD(buffer) {

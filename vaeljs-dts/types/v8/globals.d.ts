@@ -1466,7 +1466,7 @@ interface URLConstructor {
    * ```
    * @since 0.0.0-alpha.14
    */
-  canParse?(url: string | URL, base?: string | URL): boolean;
+  canParse(url: string | URL, base?: string | URL): boolean;
   /**
    * Parse `url` against optional `base`, returning `null` instead of throwing.
    *
@@ -1476,7 +1476,28 @@ interface URLConstructor {
    * ```
    * @since 0.0.0-alpha.14
    */
-  parse?(url: string | URL, base?: string | URL): URL | null;
+  parse(url: string | URL, base?: string | URL): URL | null;
+  /**
+   * Create an opaque `blob:nodedata:` object URL for a `Blob`.
+   *
+   * @example
+   * ```ts
+   * const objectUrl = URL.createObjectURL(new Blob(["hello"]));
+   * console.log(objectUrl.startsWith("blob:"));
+   * ```
+   * @since 0.0.0-alpha.19
+   */
+  createObjectURL(obj: Blob): string;
+  /**
+   * Revoke a URL returned by `URL.createObjectURL`.
+   *
+   * @example
+   * ```ts
+   * URL.revokeObjectURL(URL.createObjectURL(new Blob(["hello"])));
+   * ```
+   * @since 0.0.0-alpha.19
+   */
+  revokeObjectURL(url: string): void;
 }
 
 /** Options accepted by `new Blob(sources, options)`. @since 0.0.0-alpha.14 */

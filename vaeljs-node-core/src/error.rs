@@ -24,6 +24,12 @@ pub enum NodeCoreErrorCode {
     InvalidPath,
     /// Supplied URL is malformed, uses a non-`file:` scheme, or violates host/separator rules.
     InvalidUrl,
+    /// A `file:` URL used a scheme other than `file:` (`ERR_INVALID_URL_SCHEME`).
+    InvalidUrlScheme,
+    /// A `file:` URL specified a non-local host (`ERR_INVALID_FILE_URL_HOST`).
+    InvalidFileUrlHost,
+    /// A `file:` URL path is not absolute or contains encoded separators/NUL (`ERR_INVALID_FILE_URL_PATH`).
+    InvalidFileUrlPath,
     /// Input string or byte sequence could not be decoded under the requested encoding.
     InvalidEncoding,
     /// Target file, directory, or executable was not found.
@@ -51,6 +57,9 @@ impl NodeCoreErrorCode {
             Self::InputTooLarge => "VAEL_NODE_INPUT_TOO_LARGE",
             Self::InvalidPath => "VAEL_NODE_INVALID_PATH",
             Self::InvalidUrl => "VAEL_NODE_INVALID_URL",
+            Self::InvalidUrlScheme => "VAEL_NODE_INVALID_URL_SCHEME",
+            Self::InvalidFileUrlHost => "VAEL_NODE_INVALID_FILE_URL_HOST",
+            Self::InvalidFileUrlPath => "VAEL_NODE_INVALID_FILE_URL_PATH",
             Self::InvalidEncoding => "VAEL_NODE_INVALID_ENCODING",
             Self::NotFound => "VAEL_NODE_NOT_FOUND",
             Self::PermissionDenied => "VAEL_NODE_PERMISSION_DENIED",
@@ -99,6 +108,24 @@ pub enum NodeCoreError {
     /// Supplied URL is invalid or disallowed.
     #[error("invalid file URL: {reason}")]
     InvalidUrl {
+        /// Human-readable reason the URL was rejected.
+        reason: &'static str,
+    },
+    /// A `file:` URL used a scheme other than `file:`.
+    #[error("invalid file URL: {reason}")]
+    InvalidUrlScheme {
+        /// Human-readable reason the URL was rejected.
+        reason: &'static str,
+    },
+    /// A `file:` URL specified a non-local host.
+    #[error("invalid file URL: {reason}")]
+    InvalidFileUrlHost {
+        /// Human-readable reason the URL was rejected.
+        reason: &'static str,
+    },
+    /// A `file:` URL path is not absolute or contains encoded separators/NUL.
+    #[error("invalid file URL: {reason}")]
+    InvalidFileUrlPath {
         /// Human-readable reason the URL was rejected.
         reason: &'static str,
     },
@@ -168,6 +195,9 @@ impl NodeCoreError {
             Self::InputTooLarge { .. } => NodeCoreErrorCode::InputTooLarge,
             Self::InvalidPath { .. } => NodeCoreErrorCode::InvalidPath,
             Self::InvalidUrl { .. } => NodeCoreErrorCode::InvalidUrl,
+            Self::InvalidUrlScheme { .. } => NodeCoreErrorCode::InvalidUrlScheme,
+            Self::InvalidFileUrlHost { .. } => NodeCoreErrorCode::InvalidFileUrlHost,
+            Self::InvalidFileUrlPath { .. } => NodeCoreErrorCode::InvalidFileUrlPath,
             Self::InvalidEncoding { .. } => NodeCoreErrorCode::InvalidEncoding,
             Self::NotFound { .. } => NodeCoreErrorCode::NotFound,
             Self::PermissionDenied { .. } => NodeCoreErrorCode::PermissionDenied,

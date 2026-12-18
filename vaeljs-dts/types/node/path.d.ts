@@ -30,7 +30,7 @@ declare module "node:path" {
      */
     root: string;
     /**
-     * Directory portion of the path without trailing separator (except root).
+     * Directory portion of the path (a separator run immediately before the final component is preserved).
      *
      * @since 0.0.0-alpha.0
      */
@@ -307,6 +307,20 @@ declare module "node:path" {
      */
     toNamespacedPath(path: string): string;
     /**
+     * Deprecated alias of `toNamespacedPath` retained for Node compatibility.
+     *
+     * @param path Path string to convert.
+     * @returns Namespace-prefixed path on Windows, or `path` on POSIX.
+     * @example
+     * ```ts
+     * import path from "node:path";
+     *
+     * console.log(path._makeLong("/tmp/file.txt"));
+     * ```
+     * @since 0.0.0-alpha.19
+     */
+    _makeLong(path: string): string;
+    /**
      * POSIX-specific implementation of `PlatformPath`.
      *
      * @since 0.0.0-alpha.0
@@ -515,6 +529,20 @@ declare module "node:path" {
    * @since 0.0.0-alpha.2
    */
   export function toNamespacedPath(path: string): string;
+  /**
+   * Deprecated alias of `toNamespacedPath` retained for Node compatibility.
+   *
+   * @param path Path string to convert.
+   * @returns Namespace-prefixed path on Windows, or `path` on POSIX.
+   * @example
+   * ```ts
+   * import { _makeLong } from "node:path";
+   *
+   * console.log(_makeLong("/var/tmp/file.txt"));
+   * ```
+   * @since 0.0.0-alpha.19
+   */
+  export function _makeLong(path: string): string;
   /**
    * POSIX path utilities.
    *

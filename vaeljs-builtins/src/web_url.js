@@ -2,14 +2,37 @@
         const urlState = new makeWeakMap();
         const searchParamsState = new makeWeakMap();
         const hexUpper = "0123456789ABCDEF";
+        // Standalone `URLSearchParams` budgets and the pre-scan string
+        // gate for `toUsvString` (16 MiB aggregate / 65536 entries).
+        const MAX_USV_STRING_LENGTH = 16 * 1024 * 1024;
+        const MAX_PARAMS_ENTRIES = 65536;
+        const MAX_PARAMS_BYTES = 16 * 1024 * 1024;
+        const MAX_OBJECT_URLS = 8192;
+        const MAX_OBJECT_URL_BYTES = 128 * 1024 * 1024;
 
         function urlError(message) {
             return encodingError(makeTypeError, "ERR_INVALID_URL", message);
         }
 
+        function paramsRangeError() {
+            return encodingError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                "URLSearchParams exceeds maximum size",
+            );
+        }
+
         function toUsvString(val) {
             const str = typeof val === "string" ? val : `${val}`;
             const len = str.length;
+            // Length gate BEFORE the UTF-16 surrogate scan below.
+            if (len > MAX_USV_STRING_LENGTH) {
+                throw encodingError(
+                    makeRangeError,
+                    "ERR_OUT_OF_RANGE",
+                    "string exceeds maximum length",
+                );
+            }
             let out = "";
             let chunkStart = 0;
             for (let i = 0; i < len; i += 1) {
@@ -44,11 +67,87 @@
             return st ? st.entries : null;
         }
 
-        function pushEntry(entries, name, value) {
+        // UTF-8 byte length per UTF-16 code unit (surrogate pair = 4,
+        // lone surrogate = U+FFFD = 3). Boot-safe: only the captured
+        // `stringCharCodeAt` intrinsic is used.
+        function utf8ByteLength(str) {
+            let bytes = 0;
+            const len = str.length;
+            for (let i = 0; i < len; i += 1) {
+                const code = stringCharCodeAt(str, i);
+                if (code < 0x80) {
+                    bytes += 1;
+                } else if (code < 0x800) {
+                    bytes += 2;
+                } else if (code >= 0xd800 && code <= 0xdbff) {
+                    if (i + 1 < len) {
+                        const next = stringCharCodeAt(str, i + 1);
+                        if (next >= 0xdc00 && next <= 0xdfff) {
+                            bytes += 4;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    bytes += 3;
+                } else {
+                    bytes += 3;
+                }
+            }
+            return bytes;
+        }
+
+        function entryBytes(name, value) {
+            return utf8ByteLength(name) + utf8ByteLength(value);
+        }
+
+        // `budget` (a params state or a fresh `{ bytes: 0 }` tracker)
+        // is charged incrementally *before* anything is pushed, so an
+        // Array/iterable/record initializer or a long `append` chain
+        // is rejected as soon as the cumulative UTF-8 size crosses the
+        // cap instead of after materializing every entry.
+        function pushEntry(entries, name, value, budget) {
+            if (entries.length >= MAX_PARAMS_ENTRIES) throw paramsRangeError();
+            if (budget) {
+                const add = entryBytes(name, value);
+                if (budget.bytes + add > MAX_PARAMS_BYTES) throw paramsRangeError();
+                budget.bytes += add;
+            }
             const pair = [];
             defineDataProp(pair, 0, name);
             defineDataProp(pair, 1, value);
             defineDataProp(entries, entries.length, pair);
+        }
+
+        function pushPair(entries, pair, budget) {
+            if (entries.length >= MAX_PARAMS_ENTRIES) throw paramsRangeError();
+            if (budget) {
+                const add = entryBytes(pair[0], pair[1]);
+                if (budget.bytes + add > MAX_PARAMS_BYTES) throw paramsRangeError();
+                budget.bytes += add;
+            }
+            defineDataProp(entries, entries.length, pair);
+        }
+
+        function paramsEntriesBytes(entries) {
+            let total = 0;
+            for (let i = 0; i < entries.length; i += 1) {
+                total += entryBytes(entries[i][0], entries[i][1]);
+                if (total > MAX_PARAMS_BYTES) return total;
+            }
+            return total;
+        }
+
+        function assertParamsBudget(entries) {
+            if (entries.length > MAX_PARAMS_ENTRIES || paramsEntriesBytes(entries) > MAX_PARAMS_BYTES) {
+                throw paramsRangeError();
+            }
+        }
+
+        function finishParamsState(state) {
+            state.bytes = paramsEntriesBytes(state.entries);
+            if (state.entries.length > MAX_PARAMS_ENTRIES || state.bytes > MAX_PARAMS_BYTES) {
+                throw paramsRangeError();
+            }
         }
 
         function stableSortPairs(entries) {
@@ -264,6 +363,7 @@
 
         function parseQueryPairs(query) {
             const pairs = [];
+            const budget = { bytes: 0 };
             if (!query) return pairs;
             const raw = stringStartsWith(query, "?") ? stringSlice(query, 1) : query;
             if (!raw) return pairs;
@@ -276,15 +376,17 @@
                 if (part === "") continue;
                 const eq = stringIndexOf(part, "=");
                 if (eq === -1) {
-                    pushEntry(pairs, decodeFormComponent(part), "");
+                    pushEntry(pairs, decodeFormComponent(part), "", budget);
                 } else {
                     pushEntry(
                         pairs,
                         decodeFormComponent(stringSlice(part, 0, eq)),
-                        decodeFormComponent(stringSlice(part, eq + 1))
+                        decodeFormComponent(stringSlice(part, eq + 1)),
+                        budget
                     );
                 }
             }
+            assertParamsBudget(pairs);
             return pairs;
         }
 
@@ -298,6 +400,17 @@
             return out;
         }
 
+        // Canonicality: `url.search` matches the form-encoded
+        // serialization of the decoded entries exactly (e.g. `a=+`, not
+        // the preserved `a=%20`). Owned appends may reuse the serialized
+        // search only while canonical; otherwise they re-serialize the
+        // full entry list so `url.search` always equals
+        // `?${url.searchParams.toString()}` after a mutation.
+        function isCanonicalSearch(search, entries) {
+            const raw = stringStartsWith(search, "?") ? stringSlice(search, 1) : search;
+            return serializeEntries(entries) === raw;
+        }
+
         function updateUrlState(url, component, value) {
             const st = getUrlState(url);
             const raw = toUsvString(value);
@@ -306,19 +419,26 @@
                 const nextPairs = parseQueryPairs(next.search);
                 st.parsed = next;
                 const pState = getSearchParamsState(st.searchParams);
-                if (pState) pState.entries = nextPairs;
+                if (pState) {
+                    pState.entries = nextPairs;
+                    pState.bytes = paramsEntriesBytes(nextPairs);
+                    pState.canonical = isCanonicalSearch(next.search, nextPairs);
+                }
             } else {
                 st.parsed = next;
             }
         }
 
         function syncAndCommitEntries(state, nextEntries) {
+            assertParamsBudget(nextEntries);
             if (state.owner !== null) {
                 const owner = getUrlState(state.owner);
                 const serialized = serializeEntries(nextEntries);
                 owner.parsed = urlUpdate(owner.parsed.href, "search", serialized ? `?${serialized}` : "");
+                state.canonical = isCanonicalSearch(owner.parsed.search, nextEntries);
             }
             state.entries = nextEntries;
+            state.bytes = paramsEntriesBytes(nextEntries);
         }
 
         function readPairTuple(pair) {
@@ -349,28 +469,30 @@
 
         class URLSearchParams {
             constructor(init = "") {
-                const state = { __proto__: null, entries: [], owner: null };
+                const state = { __proto__: null, entries: [], owner: null, canonical: true, bytes: 0 };
                 weakMapSet(searchParamsState, this, state);
                 if (init === undefined || init === "") {
                     return;
                 }
                 if (typeof init === "string") {
                     state.entries = parseQueryPairs(toUsvString(init));
+                    finishParamsState(state);
                     return;
                 }
                 const otherEntries = getSearchParamsEntries(init);
                 if (otherEntries !== null) {
                     for (let i = 0; i < otherEntries.length; i += 1) {
                         const pair = otherEntries[i];
-                        pushEntry(state.entries, pair[0], pair[1]);
+                        pushEntry(state.entries, pair[0], pair[1], state);
                     }
+                    finishParamsState(state);
                     return;
                 }
                 if (arrayIsArray(init) && !hasOwn(init, symbolIterator)) {
                     for (let i = 0; i < init.length; i += 1) {
-                        const tuple = readPairTuple(init[i]);
-                        pushEntry(state.entries, tuple[0], tuple[1]);
+                        pushPair(state.entries, readPairTuple(init[i]), state);
                     }
+                    finishParamsState(state);
                     return;
                 }
                 if (typeof init === "object" && init !== null) {
@@ -381,19 +503,20 @@
                         }
                         const it = reflectApplyIntrinsic(iter, init, []);
                         for (let step = it.next(); !step.done; step = it.next()) {
-                            const tuple = readPairTuple(step.value);
-                            pushEntry(state.entries, tuple[0], tuple[1]);
+                            pushPair(state.entries, readPairTuple(step.value), state);
                         }
                     } else {
                         const keys = objectKeys(init);
                         for (let i = 0; i < keys.length; i += 1) {
                             const key = keys[i];
-                            pushEntry(state.entries, toUsvString(key), toUsvString(init[key]));
+                            pushEntry(state.entries, toUsvString(key), toUsvString(init[key]), state);
                         }
                     }
+                    finishParamsState(state);
                     return;
                 }
                 state.entries = parseQueryPairs(toUsvString(init));
+                finishParamsState(state);
             }
 
             get size() {
@@ -410,14 +533,42 @@
                 }
                 const key = toUsvString(name);
                 const val = toUsvString(value);
+                if (state.entries.length >= MAX_PARAMS_ENTRIES) throw paramsRangeError();
+                if ((state.bytes || 0) + entryBytes(key, val) > MAX_PARAMS_BYTES) {
+                    throw paramsRangeError();
+                }
                 if (state.owner !== null) {
                     const owner = getUrlState(state.owner);
-                    const cur = serializeEntries(state.entries);
-                    const pairStr = `${encodeFormComponent(key)}=${encodeFormComponent(val)}`;
-                    const serialized = cur ? `${cur}&${pairStr}` : pairStr;
-                    owner.parsed = urlUpdate(owner.parsed.href, "search", `?${serialized}`);
+                    if (state.canonical) {
+                        const pairStr = `${encodeFormComponent(key)}=${encodeFormComponent(val)}`;
+                        // Reuse the owner's already-serialized search instead of
+                        // re-serializing every entry on each append (NURL-07).
+                        // Valid only while the search is canonical: a
+                        // preserved non-canonical spelling (`%20`, `~`)
+                        // must be re-serialized below so `url.search`
+                        // matches `url.searchParams.toString()`.
+                        const curSearch = owner.parsed.search;
+                        const base = curSearch && curSearch !== "?" ? curSearch : "";
+                        const serialized = base ? `${base}&${pairStr}` : `?${pairStr}`;
+                        owner.parsed = urlUpdate(owner.parsed.href, "search", serialized);
+                    } else {
+                        const nextEntries = [];
+                        const nextBudget = { bytes: 0 };
+                        for (let i = 0; i < state.entries.length; i += 1) {
+                            const pair = state.entries[i];
+                            pushEntry(nextEntries, pair[0], pair[1], nextBudget);
+                        }
+                        pushEntry(nextEntries, key, val, nextBudget);
+                        const serialized = serializeEntries(nextEntries);
+                        owner.parsed = urlUpdate(
+                            owner.parsed.href,
+                            "search",
+                            serialized ? `?${serialized}` : ""
+                        );
+                        state.canonical = isCanonicalSearch(owner.parsed.search, nextEntries);
+                    }
                 }
-                pushEntry(state.entries, key, val);
+                pushEntry(state.entries, key, val, state);
             }
 
             delete(name, value) {
@@ -428,16 +579,17 @@
                 }
                 const key = toUsvString(name);
                 const next = [];
+                const nextBudget = { bytes: 0 };
                 if (value === undefined) {
                     for (let i = 0; i < state.entries.length; i += 1) {
                         const pair = state.entries[i];
-                        if (pair[0] !== key) defineDataProp(next, next.length, pair);
+                        if (pair[0] !== key) pushPair(next, pair, nextBudget);
                     }
                 } else {
                     const val = toUsvString(value);
                     for (let i = 0; i < state.entries.length; i += 1) {
                         const pair = state.entries[i];
-                        if (!(pair[0] === key && pair[1] === val)) defineDataProp(next, next.length, pair);
+                        if (!(pair[0] === key && pair[1] === val)) pushPair(next, pair, nextBudget);
                     }
                 }
                 syncAndCommitEntries(state, next);
@@ -503,18 +655,19 @@
                 const val = toUsvString(value);
                 let replaced = false;
                 const next = [];
+                const nextBudget = { bytes: 0 };
                 for (let i = 0; i < state.entries.length; i += 1) {
                     const pair = state.entries[i];
                     if (pair[0] === key) {
                         if (!replaced) {
-                            pushEntry(next, key, val);
+                            pushEntry(next, key, val, nextBudget);
                             replaced = true;
                         }
                     } else {
-                        defineDataProp(next, next.length, pair);
+                        pushPair(next, pair, nextBudget);
                     }
                 }
-                if (!replaced) pushEntry(next, key, val);
+                if (!replaced) pushEntry(next, key, val, nextBudget);
                 syncAndCommitEntries(state, next);
             }
 
@@ -573,6 +726,104 @@
             configurable: true,
         });
 
+        const symbolToStringTag = Symbol.toStringTag;
+        const objectUrlRegistry = objectCreate(null);
+        const objectUrlSizes = objectCreate(null);
+        let objectUrlCount = 0;
+        let objectUrlRetainedBytes = 0;
+        // Private Blob brand predicate + trusted ID generator + size
+        // probe, bound by the `node:buffer` owner at bootstrap. The
+        // mutable globals `Blob` / `crypto.randomUUID` are never read:
+        // guest tampering with either cannot forge or skew the registry.
+        let boundIsBlob = null;
+        let boundMakeId = null;
+        let boundBlobSize = null;
+
+        function bindObjectUrlHooks(hooks) {
+            if (hooks === null || typeof hooks !== "object") return;
+            if (typeof hooks.isBlob === "function") boundIsBlob = hooks.isBlob;
+            if (typeof hooks.makeId === "function") boundMakeId = hooks.makeId;
+            if (typeof hooks.blobSize === "function") boundBlobSize = hooks.blobSize;
+        }
+
+        function resolveObjectURL(url) {
+            if (typeof url !== "string") return undefined;
+            const text = toUsvString(url);
+            return hasOwn(objectUrlRegistry, text) ? objectUrlRegistry[text] : undefined;
+        }
+
+        function objectUrlReceived(val) {
+            if (val === undefined) return " Received undefined";
+            if (val === null) return " Received null";
+            if (typeof val === "string") return ` Received type string ('${val}')`;
+            if (typeof val === "object") {
+                const ctorName = val.constructor && val.constructor.name;
+                return ctorName ? ` Received an instance of ${ctorName}` : " Received an instance of Object";
+            }
+            return ` Received type ${typeof val} (${stringCoerce(val)})`;
+        }
+
+        function createObjectURL(obj) {
+            if (boundIsBlob === null || boundMakeId === null || !boundIsBlob(obj)) {
+                throw encodingError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "obj" argument must be an instance of Blob.${objectUrlReceived(obj)}`,
+                );
+            }
+            if (objectUrlCount >= MAX_OBJECT_URLS) {
+                throw encodingError(
+                    makeRangeError,
+                    "ERR_OUT_OF_RANGE",
+                    "too many object URLs",
+                );
+            }
+            const size = boundBlobSize !== null ? boundBlobSize(obj) : 0;
+            if (objectUrlRetainedBytes + size > MAX_OBJECT_URL_BYTES) {
+                throw encodingError(
+                    makeRangeError,
+                    "ERR_OUT_OF_RANGE",
+                    "too many object URLs",
+                );
+            }
+            // Reserve the slot before generating the ID so no reentrant
+            // creation path can bypass the entry cap, and regenerate on
+            // collision so duplicate IDs can never skew the registry.
+            objectUrlCount += 1;
+            try {
+                let url = "";
+                for (let attempt = 0; attempt < 16; attempt += 1) {
+                    url = `blob:nodedata:${boundMakeId()}`;
+                    if (!hasOwn(objectUrlRegistry, url)) break;
+                    url = "";
+                }
+                if (url === "") {
+                    throw encodingError(
+                        makeRangeError,
+                        "ERR_OUT_OF_RANGE",
+                        "too many object URLs",
+                    );
+                }
+                defineDataProp(objectUrlRegistry, url, obj);
+                defineDataProp(objectUrlSizes, url, size);
+                objectUrlRetainedBytes += size;
+                return url;
+            } catch (err) {
+                objectUrlCount -= 1;
+                throw err;
+            }
+        }
+
+        function revokeObjectURL(url) {
+            const text = toUsvString(url);
+            if (hasOwn(objectUrlRegistry, text)) {
+                objectUrlRetainedBytes -= objectUrlSizes[text] || 0;
+                delete objectUrlRegistry[text];
+                delete objectUrlSizes[text];
+                objectUrlCount -= 1;
+            }
+        }
+
         class URL {
             constructor(input, base) {
                 if (arguments.length < 1) {
@@ -583,7 +834,10 @@
                 const parsed = urlParse(rawInput, rawBase);
                 const params = new URLSearchParams(parsed.search);
                 const pState = getSearchParamsState(params);
-                if (pState) pState.owner = this;
+                if (pState) {
+                    pState.owner = this;
+                    pState.canonical = isCanonicalSearch(parsed.search, pState.entries);
+                }
                 weakMapSet(urlState, this, { __proto__: null, parsed, searchParams: params });
             }
 
@@ -624,6 +878,15 @@
             toString() { return getUrlState(this).parsed.href; }
             toJSON() { return getUrlState(this).parsed.href; }
 
+            static createObjectURL(obj) { return createObjectURL(obj); }
+
+            static revokeObjectURL(url) {
+                if (arguments.length < 1) {
+                    throw new makeTypeError('The "url" argument must be specified');
+                }
+                revokeObjectURL(url);
+            }
+
             static canParse(input, base) {
                 if (arguments.length < 1) {
                     throw new makeTypeError("URL.canParse requires at least 1 argument");
@@ -652,5 +915,20 @@
             }
         }
 
-        return { URL, URLSearchParams, getSearchParamsEntries };
+        objectDefineProperty(URL.prototype, symbolToStringTag, {
+            __proto__: null,
+            value: "URL",
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        });
+        objectDefineProperty(URLSearchParams.prototype, symbolToStringTag, {
+            __proto__: null,
+            value: "URLSearchParams",
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        });
+
+        return { URL, URLSearchParams, getSearchParamsEntries, resolveObjectURL, bindObjectUrlHooks };
     }

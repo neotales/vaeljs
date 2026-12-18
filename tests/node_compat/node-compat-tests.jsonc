@@ -210,11 +210,8 @@
     "parallel/test-path-basename.mjs": {
       "module": "node:path",
       "mode": "adapted-esm",
-      "vjs": "skip",
-      "vjsLite": "skip",
-      "expectedError": "'.js' strictEqual ''",
-      "category": "policy-divergence",
-      "reason": "VaelJS path.basename preserves full filename when suffix equals basename"
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-path-dirname.mjs": {
       "module": "node:path",
@@ -237,47 +234,35 @@
     "parallel/test-path-join.mjs": {
       "module": "node:path",
       "mode": "adapted-esm",
-      "vjs": "skip",
-      "vjsLite": "skip",
-      "expectedError": "path.win32.join(\"./upload\",\"/../C:/Windows\")",
-      "category": "missing-api",
-      "reason": "Win32 join edge-case assertions diverge from vaeljs-node-core path.win32"
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-path-normalize.mjs": {
       "module": "node:path",
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
-      "expectedError": "'C:\\\\Windows' strictEqual",
+      "expectedError": "\\?\\?\\D:\\Test",
       "category": "missing-api",
-      "reason": "Win32 normalize edge-case assertion diverges from vaeljs-node-core path.win32"
+      "reason": "Vendored v22 \\? device-namespace expectations differ from Node v26, which VaelJS matches (test/../? collapses to ?)"
     },
     "parallel/test-path-parse-format.mjs": {
       "module": "node:path",
       "mode": "adapted-esm",
-      "vjs": "skip",
-      "vjsLite": "skip",
-      "expectedError": "another_path",
-      "category": "missing-api",
-      "reason": "Win32 path.format separator edge case diverges from vaeljs-node-core path.win32"
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-path-relative.mjs": {
       "module": "node:path",
       "mode": "adapted-esm",
-      "vjs": "skip",
-      "vjsLite": "skip",
-      "expectedError": "path.win32.relative",
-      "category": "missing-api",
-      "reason": "Win32 UNC share relative path edge cases diverge from vaeljs-node-core path.win32"
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-path-resolve.mjs": {
       "module": "node:path",
       "mode": "adapted-esm",
-      "vjs": "skip",
-      "vjsLite": "skip",
-      "expectedError": "Win32 resolve requires an absolute base",
-      "category": "policy-divergence",
-      "reason": "VaelJS path.win32.resolve intentionally rejects relative Win32 drive bases without an absolute drive/share root"
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-process-features.mjs": {
       "module": "node:process",
@@ -293,11 +278,10 @@
       "module": "node:querystring",
       "mode": "adapted-esm",
       "vjs": "skip",
-      "vjsLite": "skip",
+      "vjsLite": "pass",
       "vjsExpectedError": "Cross-realm contexts on V8 is not supported by node:vm",
-      "vjsLiteExpectedError": "a=%21-._~%27%28%29%2A",
       "category": "policy-divergence",
-      "reason": "V8 does not create guest realms; Lite passes the guest object case but encodes punctuation differently"
+      "reason": "V8 does not create guest realms for the vm cross-realm case; Lite passes the full vendored suite"
     },
     "parallel/test-stream-pipeline-queued-end-in-destroy.mjs": {
       "module": "node:stream",
@@ -363,21 +347,18 @@
     "parallel/test-url-format.mjs": {
       "module": "node:url",
       "mode": "adapted-esm",
-      "vjs": "skip",
-      "vjsLite": "skip",
-      "vjsExpectedError": "cannot resolve `node:test`",
-      "vjsLiteExpectedError": "Error resolving module 'node:test'",
-      "category": "unsupported-module",
-      "reason": "Depends on node:test (Not Planned) and legacy url.format"
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-url-parse-invalid-input.mjs": {
       "module": "node:url",
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
-      "expectedError": "Missing expected exception.",
+      "vjsExpectedError": "1 strictEqual 0",
+      "vjsLiteExpectedError": "Invalid port in url",
       "category": "missing-api",
-      "reason": "Depends on legacy url.parse"
+      "reason": "Vendored v22 DEP0170 spawn adaptation diverges from Node v26 hard ERR_INVALID_ARG_VALUE for invalid ports and from the Vael spawn harness"
     },
     "parallel/test-util-callbackify.mjs": {
       "module": "node:util",

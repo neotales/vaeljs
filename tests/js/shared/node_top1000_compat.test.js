@@ -135,7 +135,9 @@ test("node:url urlToHttpOptions matches Node semantics for auth, port, path, and
     }
 
     const full = urlToHttpOptions(new URL("https://%E4%B8%AD:%E6%96%87@example.com:8443/p/a?x=1#h"));
-    assert.deepEqual(full, {
+    // Node's `urlToHttpOptions` returns a null-prototype object; strict
+    // deep-equal also compares prototypes, so spread into a plain object.
+    assert.deepEqual({ ...full }, {
         protocol: "https:",
         hostname: "example.com",
         hash: "#h",
@@ -186,7 +188,7 @@ test("node:url urlToHttpOptions matches Node semantics for auth, port, path, and
     assert.equal(extOpts.method, "POST");
     assert.deepEqual(extOpts.headers, { "x-test": "1" });
     assert.equal(extOpts[customSym], "sym-value");
-    assert.equal(Object.getPrototypeOf(extOpts), Object.prototype);
+    assert.equal(Object.getPrototypeOf(extOpts), null);
     assert.equal(Object.prototype.hasOwnProperty.call(extOpts, "__proto__"), true);
     assert.equal(extOpts.__proto__, "own-proto-data");
     assert.equal(extOpts.auth, "bob:s@cret");

@@ -74,8 +74,9 @@ use vaeljs_node_core::os::{
     platform as os_platform, release as os_release, tmpdir, user_info as os_user_info,
 };
 use vaeljs_node_core::path::{
-    ParsedPath, Style, basename, delimiter, dirname, extname, format, is_absolute, join,
-    matches_glob, normalize, parse, relative, resolve, sep, to_namespaced_path,
+    MAX_AGGREGATE_PATH_BYTES, MAX_SINGLE_PATH_BYTES, ParsedPath, Style, basename, delimiter,
+    dirname, extname, format, is_absolute, join, matches_glob, normalize, parse,
+    relative_with_cwd_and_env, resolve_with_env_lookup, sep, to_namespaced_path_with_cwd_and_env,
 };
 use vaeljs_node_core::process::{
     chdir, cwd, egid as process_egid, env_entries, env_get, euid as process_euid, exec_path,
@@ -85,7 +86,8 @@ use vaeljs_node_core::process::{
 };
 use vaeljs_node_core::tty::isatty as tty_isatty;
 use vaeljs_node_core::url::{
-    domain_to_ascii, domain_to_unicode, file_url_to_path, path_to_file_url,
+    domain_to_ascii, domain_to_unicode, file_url_to_path_bytes_with_windows,
+    file_url_to_path_with_windows, path_to_file_url_with_windows,
 };
 use vaeljs_node_core::zlib::{
     ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
@@ -130,6 +132,7 @@ const PATH_EXPORTS: &[&str] = &[
     "isAbsolute",
     "matchesGlob",
     "toNamespacedPath",
+    "_makeLong",
     "posix",
     "win32",
 ];
@@ -348,6 +351,8 @@ const URL_EXPORTS: &[&str] = &[
     "domainToASCII",
     "domainToUnicode",
     "urlToHttpOptions",
+    "resolveObject",
+    "fileURLToPathBuffer",
 ];
 const CRYPTO_EXPORTS: &[&str] = &[
     "randomBytes",
@@ -522,6 +527,7 @@ const QUERYSTRING_EXPORTS: &[&str] = &[
     "stringify",
     "escape",
     "unescape",
+    "unescapeBuffer",
     "decode",
     "encode",
 ];
@@ -1238,7 +1244,11 @@ pub(super) fn throw_with_code<'js>(
 fn throw_core_error(ctx: &Ctx<'_>, err: NodeCoreError) -> rquickjs::Error {
     let kind = match err.code() {
         NodeCoreErrorCode::InputTooLarge => Some("RangeError"),
-        NodeCoreErrorCode::InvalidEncoding => Some("TypeError"),
+        NodeCoreErrorCode::InvalidEncoding
+        | NodeCoreErrorCode::InvalidUrl
+        | NodeCoreErrorCode::InvalidUrlScheme
+        | NodeCoreErrorCode::InvalidFileUrlHost
+        | NodeCoreErrorCode::InvalidFileUrlPath => Some("TypeError"),
         _ => None,
     };
     throw_with_code(ctx, kind, Some(node_error_code_str(&err)), &err.to_string())
@@ -1256,13 +1266,6 @@ fn path_to_string(ctx: &Ctx<'_>, path: PathBuf) -> Result<String> {
     path.into_os_string()
         .into_string()
         .map_err(|_| throw_with_code(ctx, None, Some("EINVAL"), "path is not valid UTF-8"))
-}
-
-fn current_cwd_lossy_safe() -> String {
-    cwd()
-        .ok()
-        .and_then(|p| p.into_os_string().into_string().ok())
-        .unwrap_or_default()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1511,46 +1514,199 @@ fn host_path_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     Ok(obj)
 }
 
+/// Bounded single path string read via `js_string_to_bounded_utf8`:
+/// the UTF-16 length is checked against [`MAX_SINGLE_PATH_BYTES`]
+/// before any Rust `String` allocation copies the value.
+fn lite_bounded_path_string<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    field_name: &str,
+) -> Result<String> {
+    match crate::native::js_string_to_bounded_utf8(ctx, value, MAX_SINGLE_PATH_BYTES) {
+        Ok(s) => Ok(s),
+        Err(crate::native::BoundedStringError::NotString) => Err(Exception::throw_type(
+            ctx,
+            &format!("{field_name} must be a string"),
+        )),
+        Err(crate::native::BoundedStringError::TooLarge) => Err(throw_core_error(
+            ctx,
+            NodeCoreError::InputTooLarge {
+                limit: MAX_SINGLE_PATH_BYTES,
+                actual: None,
+            },
+        )),
+        Err(crate::native::BoundedStringError::Engine) => Err(Exception::throw_type(
+            ctx,
+            &format!("failed to read {field_name} string"),
+        )),
+    }
+}
+
+/// Win32 per-drive environment overlay (`=C:` entries) supplied by the
+/// JS facade from `process.env` writes; values are read bounded.
+fn read_env_overlay<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+) -> Result<std::collections::HashMap<String, String>> {
+    let mut map = std::collections::HashMap::new();
+    let Some(array) = value.as_array() else {
+        return Ok(map);
+    };
+    let count = array_length(ctx, array)?;
+    for idx in 0..count {
+        let index = u32::try_from(idx)
+            .map_err(|_| Exception::throw_range(ctx, "env index out of range"))?;
+        let Some(entry) = own_array_element(
+            ctx,
+            array,
+            index,
+            "env entries must be plain data properties",
+        )?
+        else {
+            continue;
+        };
+        let Some(pair) = entry.into_array() else {
+            continue;
+        };
+        let (Some(k_val), Some(v_val)) = (
+            own_array_element(ctx, &pair, 0, "env entry key must be a plain data property")?,
+            own_array_element(
+                ctx,
+                &pair,
+                1,
+                "env entry value must be a plain data property",
+            )?,
+        ) else {
+            continue;
+        };
+        let key = lite_bounded_path_string(ctx, &k_val, "env key")?;
+        let val = lite_bounded_path_string(ctx, &v_val, "env value")?;
+        map.insert(key, val);
+    }
+    Ok(map)
+}
+
+fn env_overlay_lookup(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Option<String> {
+    if let Some(value) = map.get(key) {
+        return Some(value.clone());
+    }
+    map.iter()
+        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.clone())
+}
+
+/// Path-specific string-array reader (NPATH-19): unlike the child-process
+/// reader it has no argument-count cap; each element is read through the
+/// bounded reader (single-path cap before allocation) and total bytes
+/// are bounded by the path core's aggregate limit, checked
+/// incrementally while reading.
+fn read_path_string_vec<'js>(ctx: &Ctx<'js>, array: Array<'js>) -> Result<Vec<String>> {
+    let count = array_length(ctx, &array)?;
+    let mut out = Vec::new();
+    out.try_reserve(count.min(1024))
+        .map_err(|_| Exception::throw_range(ctx, "args allocation failed"))?;
+    let mut total_bytes = 0usize;
+    for idx in 0..count {
+        let index = u32::try_from(idx)
+            .map_err(|_| Exception::throw_range(ctx, "args index out of range"))?;
+        let val = own_array_element(
+            ctx,
+            &array,
+            index,
+            "args elements must be plain data properties",
+        )?
+        .ok_or_else(|| Exception::throw_type(ctx, "expected array of strings"))?;
+        if !val.is_string() {
+            return Err(Exception::throw_type(ctx, "expected array of strings"));
+        }
+        let text = lite_bounded_path_string(ctx, &val, "path")?;
+        total_bytes = total_bytes.saturating_add(text.len());
+        if total_bytes > MAX_AGGREGATE_PATH_BYTES {
+            return Err(throw_with_code(
+                ctx,
+                Some("RangeError"),
+                Some("ERR_OUT_OF_RANGE"),
+                &format!("input exceeds maximum length of {MAX_AGGREGATE_PATH_BYTES} bytes"),
+            ));
+        }
+        out.push(text);
+    }
+    Ok(out)
+}
+
 fn host_path_join<'js>(ctx: Ctx<'js>, is_win: bool, parts: Array<'js>) -> Result<String> {
-    let vec = read_string_vec(&ctx, parts)?;
+    let vec = read_path_string_vec(&ctx, parts)?;
     let refs: Vec<&str> = vec.iter().map(String::as_str).collect();
     join(style(is_win), &refs).map_err(|e| throw_core_error(&ctx, e))
 }
 
-fn host_path_resolve<'js>(ctx: Ctx<'js>, is_win: bool, parts: Array<'js>) -> Result<String> {
-    let vec = read_string_vec(&ctx, parts)?;
-    let refs: Vec<&str> = vec.iter().map(String::as_str).collect();
-    let cwd_str = current_cwd_lossy_safe();
-    resolve(style(is_win), &cwd_str, &refs).map_err(|e| throw_core_error(&ctx, e))
-}
-
-fn host_path_normalize(ctx: Ctx<'_>, is_win: bool, p: String) -> Result<String> {
-    normalize(style(is_win), &p).map_err(|e| throw_core_error(&ctx, e))
-}
-
-fn host_path_relative(ctx: Ctx<'_>, is_win: bool, from: String, to: String) -> Result<String> {
-    relative(style(is_win), &from, &to).map_err(|e| throw_core_error(&ctx, e))
-}
-
-fn host_path_dirname(ctx: Ctx<'_>, is_win: bool, p: String) -> Result<String> {
-    dirname(style(is_win), &p).map_err(|e| throw_core_error(&ctx, e))
-}
-
-fn host_path_basename(
-    ctx: Ctx<'_>,
+fn host_path_resolve<'js>(
+    ctx: Ctx<'js>,
     is_win: bool,
-    p: String,
-    suffix: Opt<Option<String>>,
+    parts: Array<'js>,
+    cwd: Value<'js>,
+    env: Value<'js>,
 ) -> Result<String> {
-    basename(style(is_win), &p, suffix.0.flatten().as_deref())
+    let vec = read_path_string_vec(&ctx, parts)?;
+    let cwd = lite_bounded_path_string(&ctx, &cwd, "cwd")?;
+    let env_map = read_env_overlay(&ctx, &env)?;
+    let mut lookup = |key: &str| env_overlay_lookup(&env_map, key);
+    let refs: Vec<&str> = vec.iter().map(String::as_str).collect();
+    resolve_with_env_lookup(style(is_win), &cwd, &refs, &mut lookup)
         .map_err(|e| throw_core_error(&ctx, e))
 }
 
-fn host_path_extname(ctx: Ctx<'_>, is_win: bool, p: String) -> Result<String> {
+fn host_path_normalize<'js>(ctx: Ctx<'js>, is_win: bool, p: Value<'js>) -> Result<String> {
+    let p = lite_bounded_path_string(&ctx, &p, "path")?;
+    normalize(style(is_win), &p).map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_path_relative<'js>(
+    ctx: Ctx<'js>,
+    is_win: bool,
+    from: Value<'js>,
+    to: Value<'js>,
+    cwd: Value<'js>,
+    env: Value<'js>,
+) -> Result<String> {
+    let from = lite_bounded_path_string(&ctx, &from, "from")?;
+    let to = lite_bounded_path_string(&ctx, &to, "to")?;
+    let cwd = lite_bounded_path_string(&ctx, &cwd, "cwd")?;
+    let env_map = read_env_overlay(&ctx, &env)?;
+    let mut lookup = |key: &str| env_overlay_lookup(&env_map, key);
+    relative_with_cwd_and_env(style(is_win), &from, &to, Some(&cwd), &mut lookup)
+        .map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_path_dirname<'js>(ctx: Ctx<'js>, is_win: bool, p: Value<'js>) -> Result<String> {
+    let p = lite_bounded_path_string(&ctx, &p, "path")?;
+    dirname(style(is_win), &p).map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_path_basename<'js>(
+    ctx: Ctx<'js>,
+    is_win: bool,
+    p: Value<'js>,
+    suffix: Opt<Value<'js>>,
+) -> Result<String> {
+    let p = lite_bounded_path_string(&ctx, &p, "path")?;
+    let suffix_text = match suffix.0 {
+        Some(v) if !v.is_undefined() => Some(lite_bounded_path_string(&ctx, &v, "suffix")?),
+        _ => None,
+    };
+    basename(style(is_win), &p, suffix_text.as_deref()).map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_path_extname<'js>(ctx: Ctx<'js>, is_win: bool, p: Value<'js>) -> Result<String> {
+    let p = lite_bounded_path_string(&ctx, &p, "path")?;
     extname(style(is_win), &p).map_err(|e| throw_core_error(&ctx, e))
 }
 
-fn host_path_parse<'js>(ctx: Ctx<'js>, is_win: bool, p: String) -> Result<Object<'js>> {
+fn host_path_parse<'js>(ctx: Ctx<'js>, is_win: bool, p: Value<'js>) -> Result<Object<'js>> {
+    let p = lite_bounded_path_string(&ctx, &p, "path")?;
     let parsed = parse(style(is_win), &p).map_err(|e| throw_core_error(&ctx, e))?;
     parsed_path_to_js(&ctx, parsed)
 }
@@ -1560,13 +1716,8 @@ fn host_path_format<'js>(ctx: Ctx<'js>, is_win: bool, obj: Object<'js>) -> Resul
         let v: Value<'js> = obj.get(key)?;
         if v.is_undefined() {
             Ok(String::new())
-        } else if let Some(s) = v.as_string() {
-            s.to_string()
         } else {
-            Err(Exception::throw_type(
-                &ctx,
-                "pathObject field must be a string",
-            ))
+            lite_bounded_path_string(&ctx, &v, key)
         }
     };
     let parsed = ParsedPath {
@@ -1579,16 +1730,35 @@ fn host_path_format<'js>(ctx: Ctx<'js>, is_win: bool, obj: Object<'js>) -> Resul
     format(style(is_win), &parsed).map_err(|e| throw_core_error(&ctx, e))
 }
 
-fn host_path_is_absolute(ctx: Ctx<'_>, is_win: bool, p: String) -> Result<bool> {
+fn host_path_is_absolute<'js>(ctx: Ctx<'js>, is_win: bool, p: Value<'js>) -> Result<bool> {
+    let p = lite_bounded_path_string(&ctx, &p, "path")?;
     is_absolute(style(is_win), &p).map_err(|e| throw_core_error(&ctx, e))
 }
 
-fn host_path_matches_glob(ctx: Ctx<'_>, is_win: bool, p: String, pattern: String) -> Result<bool> {
+fn host_path_matches_glob<'js>(
+    ctx: Ctx<'js>,
+    is_win: bool,
+    p: Value<'js>,
+    pattern: Value<'js>,
+) -> Result<bool> {
+    let p = lite_bounded_path_string(&ctx, &p, "path")?;
+    let pattern = lite_bounded_path_string(&ctx, &pattern, "pattern")?;
     matches_glob(style(is_win), &p, &pattern).map_err(|e| throw_core_error(&ctx, e))
 }
 
-fn host_path_to_namespaced_path(ctx: Ctx<'_>, is_win: bool, p: String) -> Result<String> {
-    to_namespaced_path(style(is_win), &p).map_err(|e| throw_core_error(&ctx, e))
+fn host_path_to_namespaced_path<'js>(
+    ctx: Ctx<'js>,
+    is_win: bool,
+    p: Value<'js>,
+    cwd: Value<'js>,
+    env: Value<'js>,
+) -> Result<String> {
+    let p = lite_bounded_path_string(&ctx, &p, "path")?;
+    let cwd = lite_bounded_path_string(&ctx, &cwd, "cwd")?;
+    let env_map = read_env_overlay(&ctx, &env)?;
+    let mut lookup = |key: &str| env_overlay_lookup(&env_map, key);
+    to_namespaced_path_with_cwd_and_env(style(is_win), &p, Some(&cwd), &mut lookup)
+        .map_err(|e| throw_core_error(&ctx, e))
 }
 
 fn host_os_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
@@ -2138,22 +2308,43 @@ fn lite_bounded_url_string<'js>(
     }
 }
 
-fn host_url_file_to_path<'js>(ctx: Ctx<'js>, url_val: Value<'js>) -> Result<String> {
+fn host_url_file_to_path<'js>(
+    ctx: Ctx<'js>,
+    url_val: Value<'js>,
+    windows: Opt<Option<bool>>,
+) -> Result<String> {
     let url_str =
         lite_bounded_url_string(&ctx, &url_val, "url", vaeljs_node_core::url::MAX_URL_BYTES)?;
-    file_url_to_path(&url_str)
+    file_url_to_path_with_windows(&url_str, windows.0.flatten())
         .map_err(|e| throw_core_error(&ctx, e))
         .and_then(|p| path_to_string(&ctx, p))
 }
 
-fn host_url_path_to_file<'js>(ctx: Ctx<'js>, path_val: Value<'js>) -> Result<String> {
+fn host_url_file_to_path_buffer<'js>(
+    ctx: Ctx<'js>,
+    url_val: Value<'js>,
+    windows: Opt<Option<bool>>,
+) -> Result<TypedArray<'js, u8>> {
+    let url_str =
+        lite_bounded_url_string(&ctx, &url_val, "url", vaeljs_node_core::url::MAX_URL_BYTES)?;
+    let bytes = file_url_to_path_bytes_with_windows(&url_str, windows.0.flatten())
+        .map_err(|e| throw_core_error(&ctx, e))?;
+    TypedArray::new(ctx, bytes)
+}
+
+fn host_url_path_to_file<'js>(
+    ctx: Ctx<'js>,
+    path_val: Value<'js>,
+    windows: Opt<Option<bool>>,
+) -> Result<String> {
     let path_str = lite_bounded_url_string(
         &ctx,
         &path_val,
         "path",
         vaeljs_node_core::url::MAX_URL_BYTES,
     )?;
-    path_to_file_url(&path_str).map_err(|e| throw_core_error(&ctx, e))
+    path_to_file_url_with_windows(&path_str, windows.0.flatten())
+        .map_err(|e| throw_core_error(&ctx, e))
 }
 
 fn host_url_domain_to_ascii<'js>(ctx: Ctx<'js>, domain_val: Value<'js>) -> Result<String> {
@@ -7923,6 +8114,10 @@ pub(super) fn install<'js>(
     host.set(
         "urlFileToPath",
         Function::new(ctx.clone(), host_url_file_to_path)?,
+    )?;
+    host.set(
+        "urlFileToPathBuffer",
+        Function::new(ctx.clone(), host_url_file_to_path_buffer)?,
     )?;
     host.set(
         "urlPathToFile",

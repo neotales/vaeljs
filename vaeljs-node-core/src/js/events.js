@@ -629,7 +629,15 @@
             if (!isValidProcessEnvKey(prop) || !isValidProcessEnvValue(nextValue)) {
                 return true;
             }
-            if (reflectApplyIntrinsic(nativeStringIndexOf, prop, ["="]) !== -1
+            // Per-drive Win32 cwd keys (`=C:`) are the one legal
+            // `=`-containing key: Node stores them in the environment
+            // block and `path.win32.resolve` reads them from there.
+            const isDriveCwdKey = prop.length === 3
+                && prop[0] === "="
+                && prop[2] === ":"
+                && ((prop[1] >= "A" && prop[1] <= "Z") || (prop[1] >= "a" && prop[1] <= "z"));
+            if (!isDriveCwdKey
+                && reflectApplyIntrinsic(nativeStringIndexOf, prop, ["="]) !== -1
                 && processEnvGet(prop) === undefined) {
                 return true;
             }

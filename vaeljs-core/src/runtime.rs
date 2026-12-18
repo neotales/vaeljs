@@ -378,6 +378,13 @@ fn process_env_snapshot_key_valid(key: &str) -> bool {
     !key.is_empty() && !key.contains('\0')
 }
 
+/// Win32 per-drive working-directory key (`=C:`): the one legal
+/// `=`-containing environment key, read by `path.win32.resolve`.
+fn is_win32_drive_cwd_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    bytes.len() == 3 && bytes[0] == b'=' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
+}
+
 /// Explicit bounds for JS-visible `process.env` entries and worker snapshots.
 #[cfg(any(
     feature = "vael-env",
@@ -1231,7 +1238,10 @@ impl WorkerEnvData {
         if !process_env_snapshot_key_valid(key) || !process_env_value_valid(value) {
             return Ok(());
         }
-        if key.contains('=') && self.existing_entry_bytes(key).is_none() {
+        if key.contains('=')
+            && !is_win32_drive_cwd_key(key)
+            && self.existing_entry_bytes(key).is_none()
+        {
             return Ok(());
         }
         self.check_entry(key, value)?;

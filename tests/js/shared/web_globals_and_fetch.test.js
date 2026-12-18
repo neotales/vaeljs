@@ -1158,13 +1158,16 @@ test("Pass-3 MIME parsing, incremental formData caps, multipart boundaries, and 
         ArrayBuffer.prototype.slice = abSliceOrig;
     }
 
-    // URLSearchParams > 64 MiB rejected incrementally BEFORE building serialized body.
-    const bigParamChunk = "é".repeat(4_000_000); // 4M * 6B encoded = 24 MiB per value
+    // URLSearchParams UTF-8 byte budget (16 MiB) rejected incrementally
+    // at append time, BEFORE building a serialized body. Each "é" is 2
+    // UTF-8 bytes, so three 4M chunks are 24 MiB of UTF-8: the third
+    // append throws and the first two entries are retained untouched.
+    const bigParamChunk = "é".repeat(4_000_000);
     const bigSp = new URLSearchParams();
     bigSp.append("a", bigParamChunk);
     bigSp.append("b", bigParamChunk);
-    bigSp.append("c", bigParamChunk); // 72 MiB > 64 MiB
-    assert.throws(() => new Request("https://example.test/sp", { method: "POST", body: bigSp }), (err) => err instanceof RangeError);
+    assert.throws(() => bigSp.append("c", bigParamChunk), (err) => err instanceof RangeError);
+    assert.equal(bigSp.size, 2);
 
     // FormData > 64 MiB rejected incrementally BEFORE serializing parts.
     const blob40M = new Blob([new Uint8Array(40 * 1024 * 1024)]);

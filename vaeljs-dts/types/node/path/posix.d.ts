@@ -29,7 +29,7 @@ declare module "node:path/posix" {
      */
     root: string;
     /**
-     * Directory portion of the path without trailing slash (except `"/"`).
+     * Directory portion of the path (a separator run immediately before the final component is preserved).
      *
      * @since 0.0.0-alpha.0
      */
@@ -306,6 +306,20 @@ declare module "node:path/posix" {
      */
     toNamespacedPath(path: string): string;
     /**
+     * Deprecated alias of `toNamespacedPath` retained for Node compatibility.
+     *
+     * @param path Path string to convert.
+     * @returns Namespace-prefixed path on Windows, or `path` on POSIX.
+     * @example
+     * ```ts
+     * import path from "node:path/posix";
+     *
+     * console.log(path._makeLong("/var/log/app.log"));
+     * ```
+     * @since 0.0.0-alpha.19
+     */
+    _makeLong(path: string): string;
+    /**
      * POSIX-specific implementation of `PlatformPath`.
      *
      * @since 0.0.0-alpha.0
@@ -514,6 +528,20 @@ declare module "node:path/posix" {
    * @since 0.0.0-alpha.2
    */
   export function toNamespacedPath(path: string): string;
+  /**
+   * Deprecated alias of `toNamespacedPath` retained for Node compatibility.
+   *
+   * @param path Path string to convert.
+   * @returns Namespace-prefixed path on Windows, or `path` on POSIX.
+   * @example
+   * ```ts
+   * import { _makeLong } from "node:path/posix";
+   *
+   * console.log(_makeLong("/tmp/socket"));
+   * ```
+   * @since 0.0.0-alpha.19
+   */
+  export function _makeLong(path: string): string;
   /**
    * POSIX path utilities.
    *

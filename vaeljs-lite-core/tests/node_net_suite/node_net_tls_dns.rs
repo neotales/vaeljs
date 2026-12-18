@@ -800,11 +800,7 @@ assert.equal(parsed.host, "example.com");
 assert.equal(parsed.auth, null);
 assert.equal(parsed.pathname, "/@evil.com/");
 for (const input of [
-    "http:example.com/x",
-    "http:/example.com/x",
-    "http:///example.com/x",
     "https:\\\\example.com\\x",
-    "ws:/example.com/x",
     "file:/etc/passwd",
     "file:///etc/passwd",
     "ht\ntps://example.test/",
@@ -815,6 +811,19 @@ for (const input of [
     assert.equal(legacy.host, whatwg.host, input);
     assert.equal(legacy.pathname, whatwg.pathname, input);
     assert.equal(legacy.protocol, whatwg.protocol, input);
+}
+// Node v26 legacy rules for special schemes (R2): authority only with `//`.
+for (const [input, expectedHost, expectedPathname] of [
+    ["http:foo/bar", null, "foo/bar"],
+    ["http:example.com/x", null, "example.com/x"],
+    ["http:/example.com/x", null, "/example.com/x"],
+    ["http:///example.com/x", "", "/example.com/x"],
+    ["ws:/example.com/x", null, "/example.com/x"],
+]) {
+    const legacy = url.parse(input);
+    assert.equal(legacy.host, expectedHost, input);
+    assert.equal(legacy.pathname, expectedPathname, input);
+    assert.equal(legacy.protocol, `${input.split(":")[0]}:`, input);
 }
 assert.equal(url.parse("ht\ntps://example.test/").href, "https://example.test/");
 assert.equal(url.parse("file://C:/docs").href, "file:///C:/docs");

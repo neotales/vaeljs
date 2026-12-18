@@ -1113,14 +1113,7 @@ for (const [input, expectedHost, expectedPathname, expectedAuth] of [
     assert.equal(parsed.auth, expectedAuth);
 }
 for (const input of [
-    "http:example.com/x",
-    "http:/example.com/x",
-    "http:///example.com/x",
-    "http:////example.com/x",
     "https:\\\\example.com\\x",
-    "ws:/example.com/x",
-    "ftp:///ftp.example.com/x",
-    "http:example.com?x=1",
     "file:/etc/passwd",
     "file:///etc/passwd",
     "file:foo",
@@ -1132,6 +1125,24 @@ for (const input of [
     assert.equal(parsed.host, whatwg.host, input);
     assert.equal(parsed.pathname, whatwg.pathname, input);
     assert.equal(parsed.protocol, whatwg.protocol, input);
+}
+// Node v26 legacy rules for special schemes (R2): an authority is parsed
+// only when `//` is present; otherwise `host` stays `null` (or `""` for
+// `///…`) and the remainder is the pathname verbatim.
+for (const [input, expectedHost, expectedPathname] of [
+    ["http:foo/bar", null, "foo/bar"],
+    ["http:example.com/x", null, "example.com/x"],
+    ["http:/example.com/x", null, "/example.com/x"],
+    ["http:///example.com/x", "", "/example.com/x"],
+    ["http:////example.com/x", "", "//example.com/x"],
+    ["ws:/example.com/x", null, "/example.com/x"],
+    ["ftp:///ftp.example.com/x", "", "/ftp.example.com/x"],
+    ["http:example.com?x=1", null, "example.com"],
+]) {
+    const parsed = url.parse(input);
+    assert.equal(parsed.host, expectedHost, input);
+    assert.equal(parsed.pathname, expectedPathname, input);
+    assert.equal(parsed.protocol, `${input.split(":")[0]}:`, input);
 }
 assert.equal(url.parse("ht\ntps://example.test/").href, "https://example.test/");
 assert.equal(url.parse("file://C:/docs").href, "file:///C:/docs");

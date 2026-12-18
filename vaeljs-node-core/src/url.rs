@@ -2,7 +2,9 @@
 //!
 //! Enforces strict scheme, host, NUL, and percent-encoded separator checks so
 //! `file:` URLs cannot smuggle remote hosts on POSIX or path separators via
-//! `%2f`/`%5c`.
+//! encoded separators. The check is dialect-aware: POSIX rejects `%2f`
+//! (encoded `/`) but permits `%5c` (a literal backslash filename character),
+//! while Windows rejects both; `%00` is rejected in both dialects.
 
 use std::path::{Path, PathBuf};
 
@@ -113,7 +115,15 @@ pub const VAEL_NPM_VIRTUAL_ROOT: &str = "/__vael_npm__";
 /// empty tail, not `None`: the caller must not pass it through to the OS.
 pub fn npm_fs_path(path: &str) -> Option<String> {
     let forward = path.replace('\\', "/");
-    if let Some(tail) = forward
+    // Drive-qualified Windows spellings (`C:/__vael_npm__/…`) match the
+    // same virtual root as the POSIX spelling.
+    let bytes = forward.as_bytes();
+    let unrooted = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &forward[2..]
+    } else {
+        forward.as_str()
+    };
+    if let Some(tail) = unrooted
         .strip_prefix('/')
         .map(|rest| rest.trim_start_matches('/'))
         .and_then(|rest| rest.strip_prefix(&VAEL_NPM_VIRTUAL_ROOT[1..]))
@@ -169,7 +179,8 @@ pub fn npm_fs_path(path: &str) -> Option<String> {
 /// * empty strings, strings exceeding [`MAX_URL_BYTES`], or strings with NUL (`\0` / `%00`)
 /// * non-`file:` URLs, other than a canonical `npm://` package URL
 /// * non-local hosts on POSIX (anything other than empty or `"localhost"`)
-/// * percent-encoded path separators (`%2f`, `%2F`, `%5c`, `%5C`) in the URL path
+/// * percent-encoded path separators for the requested dialect (`%2f` in
+///   both dialects, `%5c` in Windows mode only; POSIX permits `%5c`)
 ///
 /// # Example
 ///
@@ -187,6 +198,17 @@ pub fn npm_fs_path(path: &str) -> Option<String> {
 /// }
 /// ```
 pub fn file_url_to_path(url_str: &str) -> Result<PathBuf, NodeCoreError> {
+    file_url_to_path_with_windows(url_str, None)
+}
+
+/// Converts a `file:` URL string into a local [`PathBuf`], optionally forcing
+/// the Windows (`Some(true)`) or POSIX (`Some(false)`) interpretation
+/// regardless of the host platform, matching Node's
+/// `fileURLToPath(url, { windows })` option. `None` uses the native platform.
+pub fn file_url_to_path_with_windows(
+    url_str: &str,
+    windows: Option<bool>,
+) -> Result<PathBuf, NodeCoreError> {
     if url_str.is_empty() {
         return Err(NodeCoreError::InvalidUrl {
             reason: "file URL must not be empty",
@@ -205,74 +227,265 @@ pub fn file_url_to_path(url_str: &str) -> Result<PathBuf, NodeCoreError> {
     }
 
     let parsed = Url::parse(url_str).map_err(|_| NodeCoreError::InvalidUrl {
-        reason: "malformed URL",
+        reason: "Invalid URL",
     })?;
 
     if parsed.scheme() == "npm" {
         return npm_url_to_virtual_path(url_str);
     }
     if parsed.scheme() != "file" {
-        return Err(NodeCoreError::InvalidUrl {
-            reason: "URL scheme must be 'file:' (ERR_INVALID_URL_SCHEME)",
+        return Err(NodeCoreError::InvalidUrlScheme {
+            reason: "The URL must be of scheme file",
         });
     }
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(NodeCoreError::InvalidUrl {
-            reason: "file URL must not contain userinfo credentials",
+            reason: "Invalid URL",
         });
     }
 
-    let raw_path = parsed.path();
-    if contains_disallowed_percent_escape(raw_path) {
-        return Err(NodeCoreError::InvalidUrl {
-            reason: "file URL path must not contain encoded NUL or path separators",
-        });
-    }
-    if is_bare_drive_url_path(raw_path) {
-        return Err(NodeCoreError::InvalidUrl {
-            reason: "file URL with a Windows drive letter must include a path separator after ':'",
+    let windows_mode = windows.unwrap_or(cfg!(windows));
+    if contains_disallowed_percent_escape(parsed.path(), windows_mode) {
+        return Err(NodeCoreError::InvalidFileUrlPath {
+            reason: "File URL path must not include encoded / or \\ characters",
         });
     }
 
-    #[cfg(not(windows))]
-    {
-        if let Some(host) = parsed.host_str()
-            && !host.is_empty()
-            && !host.eq_ignore_ascii_case("localhost")
-        {
-            return Err(NodeCoreError::InvalidUrl {
-                reason: "file URL host must be empty or localhost on POSIX",
-            });
-        }
-    }
+    let path = if windows_mode {
+        windows_file_url_to_path(&parsed)?
+    } else {
+        posix_file_url_to_path(&parsed)?
+    };
 
-    #[cfg(any(unix, windows))]
-    let path = parsed
-        .to_file_path()
-        .map_err(|()| NodeCoreError::InvalidUrl {
-            reason: "file URL could not be converted to a local filesystem path",
-        })?;
-    #[cfg(not(any(unix, windows)))]
-    let path = PathBuf::from(percent_decode_file_path(parsed.path())?);
-
-    if !path.is_absolute() {
-        return Err(NodeCoreError::InvalidUrl {
-            reason: "file URL must resolve to an absolute local path",
-        });
-    }
     if path.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(NodeCoreError::InvalidUrl {
-            reason: "decoded file path must not contain a NUL byte",
+        return Err(NodeCoreError::InvalidFileUrlPath {
+            reason: "File URL path must not include encoded \\0 characters",
         });
     }
 
     Ok(path)
 }
 
-/// Converts an absolute local [`Path`] into a canonical `file:` URL string.
+/// Raw-byte variant of [`file_url_to_path_with_windows`] backing
+/// `fileURLToPathBuffer(url, options)`: percent-decoding is byte-oriented
+/// (no UTF-8 validity requirement), so non-UTF-8 POSIX filenames such as
+/// `file:///tmp/%FF` round-trip as raw `0xFF` bytes. Validation (scheme,
+/// host, NUL, dialect-aware encoded-separator rules) is identical.
+pub fn file_url_to_path_bytes_with_windows(
+    url_str: &str,
+    windows: Option<bool>,
+) -> Result<Vec<u8>, NodeCoreError> {
+    if url_str.is_empty() {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "file URL must not be empty",
+        });
+    }
+    if url_str.len() > MAX_URL_BYTES {
+        return Err(NodeCoreError::InputTooLarge {
+            limit: MAX_URL_BYTES,
+            actual: Some(url_str.len()),
+        });
+    }
+    if url_str.as_bytes().contains(&0) {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "file URL must not contain a NUL byte",
+        });
+    }
+    let parsed = Url::parse(url_str).map_err(|_| NodeCoreError::InvalidUrl {
+        reason: "Invalid URL",
+    })?;
+    if parsed.scheme() == "npm" {
+        return Ok(npm_url_to_virtual_path(url_str)?
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec());
+    }
+    if parsed.scheme() != "file" {
+        return Err(NodeCoreError::InvalidUrlScheme {
+            reason: "The URL must be of scheme file",
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "Invalid URL",
+        });
+    }
+    let windows_mode = windows.unwrap_or(cfg!(windows));
+    if contains_disallowed_percent_escape(parsed.path(), windows_mode) {
+        return Err(NodeCoreError::InvalidFileUrlPath {
+            reason: "File URL path must not include encoded / or \\ characters",
+        });
+    }
+    if windows_mode {
+        windows_file_url_to_path_bytes(&parsed)
+    } else {
+        if let Some(host) = parsed.host_str()
+            && !host.is_empty()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            return Err(NodeCoreError::InvalidFileUrlHost {
+                reason: "File URL host must be \"localhost\" or empty on POSIX",
+            });
+        }
+        // Buffer variant: malformed percent sequences survive literally
+        // (`%zz`, `%2`, trailing `%`), matching Node's
+        // `fileURLToPathBuffer`. The disallowed-escape scan above still
+        // rejects well-formed `%00` / `%2f` (and Windows `%5c`), and the
+        // NUL check below rejects decoded NULs.
+        let bytes = percent_decode_bytes_lenient(parsed.path().as_bytes());
+        if bytes.first() != Some(&b'/') || bytes.contains(&0) {
+            return Err(NodeCoreError::InvalidFileUrlPath {
+                reason: "File URL path must be absolute",
+            });
+        }
+        Ok(bytes)
+    }
+}
+
+fn windows_file_url_to_path_bytes(parsed: &Url) -> Result<Vec<u8>, NodeCoreError> {
+    let host = parsed.host_str().unwrap_or_default();
+    let segments = parsed
+        .path_segments()
+        .ok_or(NodeCoreError::InvalidFileUrlPath {
+            reason: "File URL path must be absolute",
+        })?;
+    let mut decoded: Vec<Vec<u8>> = Vec::new();
+    for segment in segments {
+        decoded.push(percent_decode_bytes_lenient(segment.as_bytes()));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        out.extend_from_slice(b"\\\\");
+        out.extend_from_slice(host.as_bytes());
+        for segment in &decoded {
+            out.push(b'\\');
+            out.extend_from_slice(segment);
+        }
+        if out.contains(&0) {
+            return Err(NodeCoreError::InvalidFileUrlPath {
+                reason: "File URL path must not include encoded \\0 characters",
+            });
+        }
+        return Ok(out);
+    }
+    let first = decoded.first().ok_or(NodeCoreError::InvalidFileUrlPath {
+        reason: "File URL path must be absolute",
+    })?;
+    if first.len() >= 2 && first[0].is_ascii_alphabetic() && first[1] == b':' {
+        for (idx, segment) in decoded.iter().enumerate() {
+            if idx > 0 {
+                out.push(b'\\');
+            }
+            out.extend_from_slice(segment);
+        }
+        if out.contains(&0) {
+            return Err(NodeCoreError::InvalidFileUrlPath {
+                reason: "File URL path must not include encoded \\0 characters",
+            });
+        }
+        return Ok(out);
+    }
+    Err(NodeCoreError::InvalidFileUrlPath {
+        reason: "File URL path must be absolute",
+    })
+}
+
+fn posix_file_url_to_path(parsed: &Url) -> Result<PathBuf, NodeCoreError> {
+    if let Some(host) = parsed.host_str()
+        && !host.is_empty()
+        && !host.eq_ignore_ascii_case("localhost")
+    {
+        return Err(NodeCoreError::InvalidFileUrlHost {
+            reason: "File URL host must be \"localhost\" or empty on POSIX",
+        });
+    }
+
+    // Strict string API on BOTH Unix and Windows hosts: strict percent
+    // decoding plus strict UTF-8 validation (never `Url::to_file_path` on
+    // Unix, which silently accepts `%zz` literally and `%FF` as a raw
+    // non-UTF-8 byte, and never lenient/lossy decoding on Windows). The
+    // byte variant (`file_url_to_path_bytes_with_windows`) keeps its
+    // lenient buffer semantics. Decoding `parsed.path()` directly also
+    // preserves a bare drive segment verbatim (`/C:` stays `/C:`, while
+    // a real trailing slash in `/C:/` is kept) in every host dialect.
+    let path = PathBuf::from(percent_decode_file_path(parsed.path())?);
+
+    // Absoluteness is judged in the requested POSIX dialect (a leading
+    // `/`), never with the host-native `Path::is_absolute` — on a Windows
+    // host `/tmp/x` is not host-absolute but is a valid POSIX result.
+    let encoded = path.as_os_str().as_encoded_bytes();
+    if encoded.first() != Some(&b'/') {
+        return Err(NodeCoreError::InvalidFileUrlPath {
+            reason: "File URL path must be absolute",
+        });
+    }
+    Ok(path)
+}
+
+fn decoded_path_segments(parsed: &Url) -> Result<Vec<String>, NodeCoreError> {
+    let segments = parsed
+        .path_segments()
+        .ok_or(NodeCoreError::InvalidFileUrlPath {
+            reason: "File URL path must be absolute",
+        })?;
+    let mut out = Vec::new();
+    for segment in segments {
+        out.push(percent_decode_file_path(segment)?);
+    }
+    Ok(out)
+}
+
+fn windows_file_url_to_path(parsed: &Url) -> Result<PathBuf, NodeCoreError> {
+    let host = parsed.host_str().unwrap_or_default();
+    let segments = decoded_path_segments(parsed)?;
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        let mut result = format!("\\\\{host}");
+        for segment in &segments {
+            result.push('\\');
+            result.push_str(segment);
+        }
+        return Ok(PathBuf::from(result));
+    }
+    let first = segments.first().ok_or(NodeCoreError::InvalidFileUrlPath {
+        reason: "File URL path must be absolute",
+    })?;
+    let first_bytes = first.as_bytes();
+    if first_bytes.len() >= 2 && first_bytes[0].is_ascii_alphabetic() && first_bytes[1] == b':' {
+        return Ok(PathBuf::from(segments.join("\\")));
+    }
+    Err(NodeCoreError::InvalidFileUrlPath {
+        reason: "File URL path must be absolute",
+    })
+}
+
+/// Lenient percent-decoding: a `%` not followed by two hex digits is
+/// copied literally (Node's `fileURLToPathBuffer` behavior). The strict
+/// string variant (`percent_decode_bytes_strict`) is unchanged.
+fn percent_decode_bytes_lenient(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            let hi = (raw[i + 1] as char).to_digit(16);
+            let lo = (raw[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Converts a local [`Path`] into a canonical `file:` URL string.
 ///
-/// Rejects empty paths, relative paths, paths containing NUL bytes, and paths
+/// Empty and relative paths are resolved against the current working
+/// directory, `.`/`..` segments are normalized lexically, and a trailing
+/// path separator is preserved. Rejects paths containing NUL bytes and paths
 /// exceeding [`MAX_URL_BYTES`].
 ///
 /// # Example
@@ -290,11 +503,6 @@ pub fn file_url_to_path(url_str: &str) -> Result<PathBuf, NodeCoreError> {
 pub fn path_to_file_url(path: impl AsRef<Path>) -> Result<String, NodeCoreError> {
     let path = path.as_ref();
     let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes.is_empty() {
-        return Err(NodeCoreError::InvalidPath {
-            reason: "path must not be empty",
-        });
-    }
     if bytes.len() > MAX_URL_BYTES {
         return Err(NodeCoreError::InputTooLarge {
             limit: MAX_URL_BYTES,
@@ -306,24 +514,43 @@ pub fn path_to_file_url(path: impl AsRef<Path>) -> Result<String, NodeCoreError>
             reason: "path must not contain a NUL byte",
         });
     }
-    if !path.is_absolute() {
-        return Err(NodeCoreError::InvalidPath {
-            reason: "path_to_file_url requires an absolute path",
-        });
-    }
+    let trailing_separator = bytes
+        .last()
+        .is_some_and(|byte| *byte == b'/' || (cfg!(windows) && *byte == b'\\'));
+
+    // Node resolves relative and empty paths against the current working
+    // directory (NURL-11/12) and normalizes `.`/`..` segments lexically.
+    let owned_absolute: PathBuf = if bytes.is_empty() {
+        std::env::current_dir().map_err(|_| NodeCoreError::InvalidPath {
+            reason: "current working directory is unavailable",
+        })?
+    } else if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::path::absolute(path).map_err(|_| NodeCoreError::InvalidPath {
+            reason: "path could not be made absolute",
+        })?
+    };
+    let normalized = normalize_path_components(&owned_absolute);
 
     #[cfg(any(unix, windows))]
     {
-        let url = Url::from_file_path(path).map_err(|()| NodeCoreError::InvalidPath {
+        let url = Url::from_file_path(&normalized).map_err(|()| NodeCoreError::InvalidPath {
             reason: "path could not be represented as a file URL",
         })?;
-        Ok(url.into())
+        let mut url_string: String = url.into();
+        if trailing_separator && !url_string.ends_with('/') {
+            url_string.push('/');
+        }
+        Ok(url_string)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let raw = path.to_str().ok_or_else(|| NodeCoreError::InvalidPath {
-            reason: "path must be valid UTF-8 on this platform",
-        })?;
+        let raw = normalized
+            .to_str()
+            .ok_or_else(|| NodeCoreError::InvalidPath {
+                reason: "path must be valid UTF-8 on this platform",
+            })?;
         let mut out = String::from("file://");
         for byte in raw.bytes() {
             if byte.is_ascii_alphanumeric()
@@ -334,27 +561,209 @@ pub fn path_to_file_url(path: impl AsRef<Path>) -> Result<String, NodeCoreError>
                 out.push_str(&format!("%{byte:02X}"));
             }
         }
+        if trailing_separator && !out.ends_with('/') {
+            out.push('/');
+        }
         Ok(out)
     }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn percent_decode_file_path(raw: &str) -> Result<String, NodeCoreError> {
+/// Converts a path string into a `file:` URL string, optionally forcing
+/// the Windows (`Some(true)`) or POSIX (`Some(false)`) interpretation
+/// regardless of host, matching Node's `pathToFileURL(path, { windows })`.
+/// `None` uses the native platform. In Windows mode backslashes are
+/// separators (`C:\x` → `file:///C:/x`); in POSIX mode a backslash is a
+/// literal filename character (`/tmp/a\b` → `file:///tmp/a%5Cb`). The
+/// conversion is purely lexical on the requested dialect's separators:
+/// relative and empty paths resolve against the current directory and
+/// `.`/`..` segments normalize without touching host path APIs.
+pub fn path_to_file_url_with_windows(
+    path: &str,
+    windows: Option<bool>,
+) -> Result<String, NodeCoreError> {
+    if path.len() > MAX_URL_BYTES {
+        return Err(NodeCoreError::InputTooLarge {
+            limit: MAX_URL_BYTES,
+            actual: Some(path.len()),
+        });
+    }
+    if path.as_bytes().contains(&0) {
+        return Err(NodeCoreError::InvalidPath {
+            reason: "path must not contain a NUL byte",
+        });
+    }
+    let windows_mode = windows.unwrap_or(cfg!(windows));
+    let trailing_separator = if windows_mode {
+        path.ends_with('/') || path.ends_with('\\')
+    } else {
+        path.ends_with('/')
+    };
+
+    let cwd_string = std::env::current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cwd_forward = cwd_string.replace('\\', "/");
+
+    let mut absolute: String = if windows_mode {
+        let converted = path.replace('\\', "/");
+        let bytes = converted.as_bytes();
+        let drive_absolute = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/';
+        let drive_relative = bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && !drive_absolute;
+        if drive_absolute {
+            converted
+        } else if drive_relative {
+            format!(
+                "{}/{}",
+                &converted[..2],
+                converted[2..].trim_start_matches('/')
+            )
+        } else if converted.starts_with('/') {
+            converted
+        } else if cwd_forward.is_empty() {
+            format!("/{converted}")
+        } else {
+            format!("{}/{converted}", cwd_forward.trim_end_matches('/'))
+        }
+    } else if path.starts_with('/') {
+        path.to_owned()
+    } else if cwd_forward.is_empty() {
+        format!("/{path}")
+    } else {
+        format!("{}/{path}", cwd_forward.trim_end_matches('/'))
+    };
+
+    // Lexical `.`/`..` normalization on `/` segments only. A leading
+    // drive segment (`C:`) and the server/share pair of a UNC path are
+    // protected from `..` pops.
+    let protected = if windows_mode
+        && absolute.len() >= 2
+        && absolute.as_bytes()[0].is_ascii_alphabetic()
+        && absolute.as_bytes()[1] == b':'
+    {
+        1
+    } else if windows_mode && absolute.starts_with("//") {
+        2
+    } else {
+        0
+    };
+    let unc = windows_mode && absolute.starts_with("//");
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in absolute.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.len() > protected {
+                    segments.pop();
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    absolute = if unc {
+        format!("//{}", segments.join("/"))
+    } else if protected == 1 {
+        // Keep the drive segment attached to the root (`C:/…`).
+        if segments.len() <= 1 {
+            format!("{}/", segments.first().copied().unwrap_or(""))
+        } else {
+            format!("{}/{}", segments[0], segments[1..].join("/"))
+        }
+    } else {
+        format!("/{}", segments.join("/"))
+    };
+
+    // `file://` + `/path` for local paths (including drive paths, which
+    // become `file:///C:/…`); `file:` + `//host/…` for UNC paths.
+    let encode_target: String = if !unc && !absolute.starts_with('/') {
+        format!("/{absolute}")
+    } else {
+        absolute.clone()
+    };
+    let mut out = String::from(if unc { "file:" } else { "file://" });
+    let hex = b"0123456789ABCDEF";
+    for &byte in encode_target.as_bytes() {
+        let encode = byte <= 0x20
+            || byte >= 0x7f
+            || matches!(
+                byte,
+                b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}' | b'%'
+            )
+            || (!windows_mode && byte == b'\\');
+        if encode {
+            out.push('%');
+            out.push(char::from(hex[usize::from(byte >> 4)]));
+            out.push(char::from(hex[usize::from(byte & 0x0f)]));
+        } else {
+            out.push(char::from(byte));
+        }
+    }
+    if trailing_separator && !out.ends_with('/') {
+        out.push('/');
+    }
+    if out.len() > MAX_URL_BYTES {
+        return Err(NodeCoreError::InputTooLarge {
+            limit: MAX_URL_BYTES,
+            actual: Some(out.len()),
+        });
+    }
+    Ok(out)
+}
+
+fn normalize_path_components(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut root = PathBuf::new();
+    let mut normals: Vec<std::ffi::OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
+            Component::RootDir => root.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // At an absolute root (including a UNC share root, which is
+                // part of the prefix) `..` stays at the root.
+                let _ = normals.pop();
+            }
+            Component::Normal(segment) => normals.push(segment.to_owned()),
+        }
+    }
+    for segment in normals {
+        root.push(segment);
+    }
+    root
+}
+
+fn percent_decode_bytes_strict(raw: &str) -> Result<Vec<u8>, NodeCoreError> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            // Strict: every `%` must be followed by two hex digits,
+            // including at end of input (`%`, `%2`) — malformed escapes
+            // are rejected, never copied literally. The lenient buffer
+            // variant uses `percent_decode_bytes_lenient` instead.
+            if i + 2 >= bytes.len() {
+                return Err(NodeCoreError::InvalidFileUrlPath {
+                    reason: "File URL path contains an invalid percent escape",
+                });
+            }
             let hi = (bytes[i + 1] as char).to_digit(16);
             let lo = (bytes[i + 2] as char).to_digit(16);
             let Some(hi) = hi else {
-                return Err(NodeCoreError::InvalidUrl {
-                    reason: "file URL contains an invalid percent escape",
+                return Err(NodeCoreError::InvalidFileUrlPath {
+                    reason: "File URL path contains an invalid percent escape",
                 });
             };
             let Some(lo) = lo else {
-                return Err(NodeCoreError::InvalidUrl {
-                    reason: "file URL contains an invalid percent escape",
+                return Err(NodeCoreError::InvalidFileUrlPath {
+                    reason: "File URL path contains an invalid percent escape",
                 });
             };
             out.push(((hi << 4) | lo) as u8);
@@ -364,8 +773,14 @@ fn percent_decode_file_path(raw: &str) -> Result<String, NodeCoreError> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| NodeCoreError::InvalidUrl {
-        reason: "file URL path is not valid UTF-8",
+    Ok(out)
+}
+
+fn percent_decode_file_path(raw: &str) -> Result<String, NodeCoreError> {
+    String::from_utf8(percent_decode_bytes_strict(raw)?).map_err(|_| {
+        NodeCoreError::InvalidFileUrlPath {
+            reason: "File URL path is not valid UTF-8",
+        }
     })
 }
 
@@ -384,8 +799,15 @@ pub fn npm_url_to_virtual_path(url_str: &str) -> Result<PathBuf, NodeCoreError> 
     let host = parsed.host_str().ok_or(NodeCoreError::InvalidUrl {
         reason: "npm URL is missing a registry host",
     })?;
+    // Preserve a non-default registry port in the virtual path so the
+    // reverse mapping (`confined_npm_filename`) round-trips the URL.
+    let port_suffix = parsed
+        .port()
+        .map_or_else(String::new, |port| format!(":{port}"));
     let path = parsed.path().trim_start_matches('/');
-    let joined = PathBuf::from(format!("{VAEL_NPM_VIRTUAL_ROOT}/{host}/{path}"));
+    let joined = PathBuf::from(format!(
+        "{VAEL_NPM_VIRTUAL_ROOT}/{host}{port_suffix}/{path}"
+    ));
     if joined.components().any(|component| {
         matches!(
             component,
@@ -396,6 +818,10 @@ pub fn npm_url_to_virtual_path(url_str: &str) -> Result<PathBuf, NodeCoreError> 
             reason: "npm URL path escapes the confined virtual root",
         });
     }
+    // A rooted path without a Windows prefix is not absolute on Windows;
+    // render it absolute through the current drive (NURL-20).
+    #[cfg(windows)]
+    let joined = std::path::absolute(&joined).unwrap_or(joined);
     Ok(joined)
 }
 
@@ -440,25 +866,49 @@ pub fn confined_npm_filename(filename: &str) -> Result<Option<String>, NodeCoreE
     virtual_path_to_npm_url(&candidate).map(Some)
 }
 
+/// Strips an optional Windows drive prefix (`C:`) and leading slashes so
+/// a drive-qualified Windows spelling of the virtual root
+/// (`C:\__vael_npm__\…`, produced by `npm_url_to_virtual_path` on
+/// Windows) matches the same confined root as the POSIX spelling.
+fn strip_virtual_root(forward: &str) -> Option<&str> {
+    let bytes = forward.as_bytes();
+    let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &forward[2..]
+    } else {
+        forward
+    };
+    // A confined virtual path is rooted: the (optional drive-stripped)
+    // remainder must start with `/`. Unrooted relative spellings
+    // (`__vael_npm__/…`) and drive-relative spellings
+    // (`C:__vael_npm__/…`) are ordinary relative paths, not npm input.
+    let rest = rest.strip_prefix('/')?.trim_start_matches('/');
+    let name = &VAEL_NPM_VIRTUAL_ROOT[1..];
+    let tail = rest.strip_prefix(name)?;
+    if tail.is_empty() || tail.starts_with('/') {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
 /// Returns whether `path` is [`VAEL_NPM_VIRTUAL_ROOT`] or a path below it.
 ///
 /// The prefix must end at a component boundary: `/__vael_npm__evil` is not a
 /// confined virtual path. `path` is expected to use `/` separators.
 fn is_confined_virtual_path(path: &str) -> bool {
-    path == VAEL_NPM_VIRTUAL_ROOT
-        || path
-            .strip_prefix(VAEL_NPM_VIRTUAL_ROOT)
-            .is_some_and(|rest| rest.starts_with('/'))
+    strip_virtual_root(path).is_some()
 }
 
 fn virtual_path_to_npm_url(path: &str) -> Result<String, NodeCoreError> {
-    let forward = path.replace('\\', "/");
-    let rest = forward
-        .strip_prefix(VAEL_NPM_VIRTUAL_ROOT)
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-        .ok_or(NodeCoreError::InvalidUrl {
-            reason: "path is not a confined npm virtual path",
-        })?;
+    let forward_holder: String = if path.contains('\\') {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    };
+    let forward: &str = &forward_holder;
+    let rest = strip_virtual_root(forward).ok_or(NodeCoreError::InvalidUrl {
+        reason: "path is not a confined npm virtual path",
+    })?;
     // Normalize the virtual filesystem spelling before building a URL. The
     // path layer can produce `..` for a directory anchor (`src/../`), and URL
     // parsing would otherwise collapse it invisibly. Popping past the virtual
@@ -634,38 +1084,26 @@ fn is_ctx_token(ctx: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-fn is_bare_drive_url_path(raw_path: &str) -> bool {
-    let bytes = raw_path.as_bytes();
-    if bytes.len() < 3 || bytes[0] != b'/' || !bytes[1].is_ascii_alphabetic() {
-        return false;
-    }
-    if bytes[2] == b':' {
-        return bytes.get(3).copied() != Some(b'/');
-    }
-    if bytes.len() >= 5
-        && bytes[2] == b'%'
-        && bytes[3] == b'3'
-        && bytes[4].eq_ignore_ascii_case(&b'a')
-    {
-        return bytes.get(5).copied() != Some(b'/');
-    }
-    false
-}
-
-fn contains_disallowed_percent_escape(raw_path: &str) -> bool {
+fn contains_disallowed_percent_escape(raw_path: &str, windows_mode: bool) -> bool {
+    // Scan every `%` (never skip over a potential escape): an invalid `%`
+    // is decoded literally by the URL parser, so a `%` inside the previous
+    // three-byte window can still start a real `%2f`/`%5c`/`%00` escape
+    // (NURL-05, e.g. `%4%2f`). Dialect rules (Node v26): POSIX rejects
+    // encoded `/` (`%2f`) but permits encoded `\` (`%5c`, a literal
+    // backslash in a filename); Windows rejects both; `%00` always fails.
     let bytes = raw_path.as_bytes();
     let mut i = 0;
     while i + 2 < bytes.len() {
         if bytes[i] == b'%' {
             let hi = bytes[i + 1].to_ascii_lowercase();
             let lo = bytes[i + 2].to_ascii_lowercase();
-            if matches!((hi, lo), (b'0', b'0') | (b'2', b'f') | (b'5', b'c')) {
+            if matches!((hi, lo), (b'0', b'0') | (b'2', b'f'))
+                || (windows_mode && matches!((hi, lo), (b'5', b'c')))
+            {
                 return true;
             }
-            i += 3;
-        } else {
-            i += 1;
         }
+        i += 1;
     }
     false
 }
@@ -674,6 +1112,112 @@ fn contains_disallowed_percent_escape(raw_path: &str) -> bool {
 mod tests {
     use super::*;
     use crate::error::NodeCoreErrorCode;
+
+    #[test]
+    fn round3_unrooted_virtual_paths_are_not_confined_and_buffer_decode_is_lenient() {
+        // `strip_virtual_root` requires a leading `/` (after an optional
+        // drive prefix): unrooted relative and drive-relative spellings
+        // of the virtual root are not confined npm paths.
+        assert_eq!(
+            confined_npm_filename("__vael_npm__/registry.npmjs.org/pkg/1.0.0/0/index.js").unwrap(),
+            None
+        );
+        assert_eq!(
+            confined_npm_filename("C:__vael_npm__/registry.npmjs.org/pkg/1.0.0/0/index.js")
+                .unwrap(),
+            None
+        );
+        assert!(!is_confined_virtual_path("__vael_npm__/x/y"));
+        assert!(!is_confined_virtual_path("C:__vael_npm__/x/y"));
+        assert!(is_confined_virtual_path("/__vael_npm__/x/y"));
+        assert!(is_confined_virtual_path("C:/__vael_npm__/x/y"));
+
+        // `fileURLToPathBuffer`: malformed percent sequences survive
+        // literally, while well-formed disallowed escapes still fail.
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///tmp/%zz", Some(false)).unwrap(),
+            b"/tmp/%zz".to_vec()
+        );
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///tmp/%2", Some(false)).unwrap(),
+            b"/tmp/%2".to_vec()
+        );
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///tmp/%", Some(false)).unwrap(),
+            b"/tmp/%".to_vec()
+        );
+        assert!(file_url_to_path_bytes_with_windows("file:///tmp/%2f", Some(false)).is_err());
+        assert!(file_url_to_path_bytes_with_windows("file:///tmp/%00", Some(false)).is_err());
+        assert!(file_url_to_path_bytes_with_windows("file:///C:/tmp/%5c", Some(true)).is_err());
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///C:/tmp/%zz", Some(true)).unwrap(),
+            b"C:\\tmp\\%zz".to_vec()
+        );
+        // The strict string variant (`file_url_to_path_with_windows`)
+        // is unchanged by the buffer-only leniency above.
+    }
+
+    #[test]
+    fn strict_posix_file_url_to_path_rejects_malformed_escapes_and_invalid_utf8() {
+        // Round 4 reviewer #1: on BOTH host platforms the strict string
+        // API in POSIX mode (`{ windows: false }`) must reject malformed
+        // percent escapes and invalid UTF-8, while the buffer variant
+        // stays lenient for `%zz` / raw `%ff` bytes.
+        for url in [
+            "file:///tmp/%zz",
+            "file:///tmp/%ff",
+            "file:///tmp/%FF",
+            "file:///tmp/%2",
+            "file:///tmp/%",
+        ] {
+            assert_eq!(
+                file_url_to_path_with_windows(url, Some(false))
+                    .unwrap_err()
+                    .code(),
+                NodeCoreErrorCode::InvalidFileUrlPath,
+                "{url}"
+            );
+        }
+        // Windows strict mode rejects the same spellings (via the
+        // segment decoder) — host platform must not matter.
+        assert_eq!(
+            file_url_to_path_with_windows("file:///C:/tmp/%zz", Some(true))
+                .unwrap_err()
+                .code(),
+            NodeCoreErrorCode::InvalidFileUrlPath
+        );
+        assert_eq!(
+            file_url_to_path_with_windows("file:///C:/tmp/%ff", Some(true))
+                .unwrap_err()
+                .code(),
+            NodeCoreErrorCode::InvalidFileUrlPath
+        );
+        // Buffer variant: `%zz` survives literally and `%ff` round-trips
+        // as a raw 0xFF byte, while well-formed disallowed escapes fail.
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///tmp/%zz", Some(false)).unwrap(),
+            b"/tmp/%zz".to_vec()
+        );
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///tmp/%ff", Some(false)).unwrap(),
+            b"/tmp/\xff".to_vec()
+        );
+        assert!(file_url_to_path_bytes_with_windows("file:///tmp/%00", Some(false)).is_err());
+        assert!(file_url_to_path_bytes_with_windows("file:///tmp/%2f", Some(false)).is_err());
+        assert!(file_url_to_path_bytes_with_windows("file:///tmp/%2F", Some(false)).is_err());
+        assert!(file_url_to_path_bytes_with_windows("file:///C:/tmp/%5c", Some(true)).is_err());
+        assert!(file_url_to_path_bytes_with_windows("file:///C:/tmp/%5C", Some(true)).is_err());
+        // POSIX permits `%5c` as a literal backslash filename character
+        // in both variants.
+        assert_eq!(
+            file_url_to_path_with_windows("file:///tmp/a%5Cb", Some(false)).unwrap(),
+            PathBuf::from("/tmp/a\\b")
+        );
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///tmp/a%5Cb", Some(false)).unwrap(),
+            b"/tmp/a\\b".to_vec()
+        );
+    }
 
     #[test]
     fn npm_package_url_is_a_virtual_posix_path_and_other_schemes_stay_rejected() {
@@ -710,9 +1254,9 @@ mod tests {
             "vael:assert",
         ] {
             let err = file_url_to_path(scheme).unwrap_err();
-            assert_eq!(err.code(), NodeCoreErrorCode::InvalidUrl, "{scheme}");
-            assert!(
-                err.to_string().contains("ERR_INVALID_URL_SCHEME"),
+            assert_eq!(
+                err.code(),
+                NodeCoreErrorCode::InvalidUrlScheme,
                 "{scheme}: {err}"
             );
         }
@@ -747,40 +1291,102 @@ mod tests {
             file_url_to_path("https://example.com/a")
                 .unwrap_err()
                 .code(),
-            NodeCoreErrorCode::InvalidUrl
+            NodeCoreErrorCode::InvalidUrlScheme
+        );
+        for url in [
+            "file:///tmp/a%2fb",
+            "file:///tmp/a%2Fb",
+            "file:///tmp/a%00b",
+            // NURL-05: a `%` inside the previous escape window must not
+            // hide a following encoded separator.
+            "file:///tmp/a%4%2fb",
+            "file:///tmp/a%%2fb",
+        ] {
+            assert_eq!(
+                file_url_to_path(url).unwrap_err().code(),
+                NodeCoreErrorCode::InvalidFileUrlPath,
+                "{url}"
+            );
+        }
+        // Dialect-aware separator rules: POSIX permits `%5C` (a literal
+        // backslash in a filename) and rejects `%2F`; Windows rejects
+        // both. On a Windows host the native default is Windows mode.
+        if cfg!(windows) {
+            assert_eq!(
+                file_url_to_path("file:///tmp/a%5cb").unwrap_err().code(),
+                NodeCoreErrorCode::InvalidFileUrlPath
+            );
+        } else {
+            assert_eq!(
+                file_url_to_path("file:///tmp/a%5cb").unwrap(),
+                Path::new("/tmp/a\\b")
+            );
+        }
+        assert_eq!(
+            file_url_to_path_with_windows("file:///tmp/a%5cb", Some(false)).unwrap(),
+            PathBuf::from("/tmp/a\\b")
         );
         assert_eq!(
-            file_url_to_path("file:///tmp/a%2fb").unwrap_err().code(),
-            NodeCoreErrorCode::InvalidUrl
+            file_url_to_path_with_windows("file:///C:/a%5cb", Some(true))
+                .unwrap_err()
+                .code(),
+            NodeCoreErrorCode::InvalidFileUrlPath
         );
         assert_eq!(
-            file_url_to_path("file:///tmp/a%2Fb").unwrap_err().code(),
-            NodeCoreErrorCode::InvalidUrl
+            file_url_to_path_with_windows("file:///C:/a%2fb", Some(true))
+                .unwrap_err()
+                .code(),
+            NodeCoreErrorCode::InvalidFileUrlPath
+        );
+        // Bare drive-letter paths are ordinary POSIX names (NURL-13).
+        #[cfg(not(windows))]
+        {
+            assert_eq!(file_url_to_path("file:///C:").unwrap(), Path::new("/C:"));
+            assert_eq!(
+                file_url_to_path("file:///c:rel").unwrap(),
+                Path::new("/c:rel")
+            );
+            assert_eq!(file_url_to_path("file:///C%3A").unwrap(), Path::new("/C:"));
+        }
+        // Relative and empty paths resolve against the cwd (NURL-12).
+        let relative_url = path_to_file_url("relative/file.txt").unwrap();
+        assert!(
+            relative_url.ends_with("/relative/file.txt"),
+            "{relative_url}"
+        );
+        let empty_url = path_to_file_url("").unwrap();
+        assert!(empty_url.starts_with("file:///"), "{empty_url}");
+        assert!(path_to_file_url("a/../b.txt").unwrap().ends_with("/b.txt"));
+    }
+
+    #[test]
+    fn windows_mode_file_url_to_path_matches_node() {
+        let win = |url: &str| file_url_to_path_with_windows(url, Some(true));
+        let posix = |url: &str| file_url_to_path_with_windows(url, Some(false));
+        assert_eq!(win("file:///C:/x").unwrap(), PathBuf::from("C:\\x"));
+        assert_eq!(win("file:///C:").unwrap(), PathBuf::from("C:"));
+        assert_eq!(win("file:///c:rel").unwrap(), PathBuf::from("c:rel"));
+        assert_eq!(
+            win("file://server/share/x").unwrap(),
+            PathBuf::from("\\\\server\\share\\x")
         );
         assert_eq!(
-            file_url_to_path("file:///tmp/a%5cb").unwrap_err().code(),
-            NodeCoreErrorCode::InvalidUrl
+            win("file:///tmp/x").unwrap_err().code(),
+            NodeCoreErrorCode::InvalidFileUrlPath
         );
+        assert_eq!(posix("file:///C:/x").unwrap(), Path::new("/C:/x"));
         assert_eq!(
-            file_url_to_path("file:///tmp/a%00b").unwrap_err().code(),
-            NodeCoreErrorCode::InvalidUrl
+            posix("file://server/share/x").unwrap_err().code(),
+            NodeCoreErrorCode::InvalidFileUrlHost
         );
-        assert_eq!(
-            file_url_to_path("file:///C:").unwrap_err().code(),
-            NodeCoreErrorCode::InvalidUrl
-        );
-        assert_eq!(
-            file_url_to_path("file:///c:rel").unwrap_err().code(),
-            NodeCoreErrorCode::InvalidUrl
-        );
-        assert_eq!(
-            file_url_to_path("file:///C%3A").unwrap_err().code(),
-            NodeCoreErrorCode::InvalidUrl
-        );
-        assert_eq!(
-            path_to_file_url("relative/file.txt").unwrap_err().code(),
-            NodeCoreErrorCode::InvalidPath
-        );
+    }
+
+    #[test]
+    fn path_to_file_url_preserves_trailing_separator() {
+        #[cfg(not(windows))]
+        assert_eq!(path_to_file_url("/tmp/dir/").unwrap(), "file:///tmp/dir/");
+        #[cfg(not(windows))]
+        assert_eq!(path_to_file_url("/tmp/dir").unwrap(), "file:///tmp/dir");
     }
 
     #[cfg(not(windows))]
@@ -794,7 +1400,103 @@ mod tests {
             file_url_to_path("file://remote.host/tmp/test.txt")
                 .unwrap_err()
                 .code(),
-            NodeCoreErrorCode::InvalidUrl
+            NodeCoreErrorCode::InvalidFileUrlHost
+        );
+    }
+
+    #[test]
+    fn posix_bare_drive_trailing_slash_is_preserved() {
+        #[cfg(not(windows))]
+        {
+            assert_eq!(file_url_to_path("file:///C:").unwrap(), Path::new("/C:"));
+            assert_eq!(file_url_to_path("file:///C:/").unwrap(), Path::new("/C:/"));
+            assert_eq!(
+                file_url_to_path("file:///C:/x").unwrap(),
+                Path::new("/C:/x")
+            );
+        }
+        assert_eq!(
+            file_url_to_path_with_windows("file:///C:/", Some(false)).unwrap(),
+            PathBuf::from("/C:/")
+        );
+    }
+
+    #[test]
+    fn file_url_to_path_bytes_is_raw_byte_oriented() {
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///tmp/%FF", Some(false)).unwrap(),
+            b"/tmp/\xff".to_vec()
+        );
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///tmp/a%5Cb", Some(false)).unwrap(),
+            b"/tmp/a\\b".to_vec()
+        );
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///tmp/a%2Fb", Some(false))
+                .unwrap_err()
+                .code(),
+            NodeCoreErrorCode::InvalidFileUrlPath
+        );
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///C:/a%5Cb", Some(true))
+                .unwrap_err()
+                .code(),
+            NodeCoreErrorCode::InvalidFileUrlPath
+        );
+        assert_eq!(
+            file_url_to_path_bytes_with_windows("file:///C:/x", Some(true)).unwrap(),
+            b"C:\\x".to_vec()
+        );
+    }
+
+    #[test]
+    fn path_to_file_url_with_windows_option_matches_node() {
+        assert_eq!(
+            path_to_file_url_with_windows("C:\\x", Some(true)).unwrap(),
+            "file:///C:/x"
+        );
+        assert_eq!(
+            path_to_file_url_with_windows("C:\\a b\\c.txt", Some(true)).unwrap(),
+            "file:///C:/a%20b/c.txt"
+        );
+        assert_eq!(
+            path_to_file_url_with_windows("/tmp/a\\b", Some(false)).unwrap(),
+            "file:///tmp/a%5Cb"
+        );
+        assert_eq!(
+            path_to_file_url_with_windows("/tmp/a b", Some(false)).unwrap(),
+            "file:///tmp/a%20b"
+        );
+    }
+
+    #[test]
+    fn npm_virtual_path_round_trips_port_and_windows_form() {
+        // Port preservation in both directions.
+        let url = "npm://registry.npmjs.org:8443/pkg/1.0.0/0/index.js";
+        let path = npm_url_to_virtual_path(url).unwrap();
+        let path_str = path.to_str().unwrap();
+        assert!(path_str.contains("registry.npmjs.org:8443"), "{path_str}");
+        assert_eq!(
+            confined_npm_filename(path_str).unwrap().as_deref(),
+            Some(url)
+        );
+        // Windows-form spellings (drive-qualified, backslash separators)
+        // round-trip even on a POSIX host.
+        assert_eq!(
+            confined_npm_filename("C:\\__vael_npm__\\registry.npmjs.org\\pkg\\1.0.0\\0\\index.js")
+                .unwrap()
+                .as_deref(),
+            Some("npm://registry.npmjs.org/pkg/1.0.0/0/index.js")
+        );
+        assert_eq!(
+            confined_npm_filename("C:/__vael_npm__/registry.npmjs.org:8443/pkg/1.0.0/0/index.js")
+                .unwrap()
+                .as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            npm_fs_path("C:\\__vael_npm__\\registry.npmjs.org\\pkg\\1.0.0\\0\\index.js").as_deref(),
+            Some("registry.npmjs.org/pkg/1.0.0/0/index.js")
         );
     }
 

@@ -382,6 +382,13 @@ mod tests {
 
     #[test]
     fn blocked_builtin_prefix_matching_is_parent_to_child_only() {
+        // NPATH-03: blocking `node:path` also blocks its subpaths, in both
+        // prefixed and bare forms.
+        assert!(is_blocked_builtin("node:path/posix", ["node:path"]));
+        assert!(is_blocked_builtin("node:path/win32", ["node:path"]));
+        assert!(is_blocked_builtin("node:path/posix", ["path"]));
+        assert!(is_blocked_builtin("node:path/win32", ["path"]));
+        assert!(!is_blocked_builtin("node:path", ["node:path/posix"]));
         assert!(is_blocked_builtin("node:fs/promises", ["node:fs"]));
         assert!(is_blocked_builtin("vael:db/migrate", ["vael:db"]));
         assert!(is_blocked_builtin("node:util/types", ["node:util"]));

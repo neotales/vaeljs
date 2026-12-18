@@ -16,7 +16,7 @@ use vaeljs_node_core::path::{
     dirname, extname, format, is_absolute, join, normalize, parse, relative, resolve, sep,
 };
 use vaeljs_node_core::process::{chdir, cwd, env_entries, env_get, hrtime_nanos, pid};
-use vaeljs_node_core::url::{file_url_to_path, path_to_file_url};
+use vaeljs_node_core::url::{file_url_to_path, file_url_to_path_with_windows, path_to_file_url};
 
 static CWD_LOCK: Mutex<()> = Mutex::new(());
 
@@ -109,7 +109,7 @@ fn path_posix_and_win32_comprehensive() {
     );
     assert_eq!(
         basename(Style::Win32, "\\\\server\\share\\", None).unwrap(),
-        ""
+        "share"
     );
     assert_eq!(extname(Style::Win32, "\\\\server\\share").unwrap(), "");
     assert!(is_absolute(Style::Win32, "\\\\server\\share\\x").unwrap());
@@ -217,7 +217,7 @@ fn url_file_round_trip_and_security_guards() {
             file_url_to_path("file://evil.example/etc/passwd")
                 .unwrap_err()
                 .code(),
-            NodeCoreErrorCode::InvalidUrl
+            NodeCoreErrorCode::InvalidFileUrlHost
         );
     }
 
@@ -227,21 +227,37 @@ fn url_file_round_trip_and_security_guards() {
         "https://localhost/tmp/a",
         "file:///tmp/a%2fb",
         "file:///tmp/a%2Fb",
-        "file:///tmp/a%5cb",
-        "file:///tmp/a%5Cb",
         "file:///tmp/a%00b",
         "file://user@localhost/tmp/a",
     ] {
+        assert!(file_url_to_path(bad).is_err(), "expected error for {bad:?}");
+    }
+    // Dialect-aware encoded-separator rules: `%5C` is a literal backslash
+    // on POSIX but a rejected encoded separator in Windows mode.
+    if cfg!(windows) {
+        assert!(file_url_to_path("file:///tmp/a%5cb").is_err());
+        assert!(file_url_to_path("file:///tmp/a%5Cb").is_err());
+    } else {
         assert_eq!(
-            file_url_to_path(bad).unwrap_err().code(),
-            NodeCoreErrorCode::InvalidUrl,
-            "expected InvalidUrl for {bad:?}"
+            file_url_to_path("file:///tmp/a%5cb").unwrap(),
+            Path::new("/tmp/a\\b")
         );
     }
-
+    assert!(file_url_to_path_with_windows("file:///C:/a%5cb", Some(true)).is_err());
     assert_eq!(
-        path_to_file_url("relative/path.txt").unwrap_err().code(),
-        NodeCoreErrorCode::InvalidPath
+        file_url_to_path("http://example.com/a").unwrap_err().code(),
+        NodeCoreErrorCode::InvalidUrlScheme
+    );
+    assert_eq!(
+        file_url_to_path("file:///tmp/a%2fb").unwrap_err().code(),
+        NodeCoreErrorCode::InvalidFileUrlPath
+    );
+
+    // Relative paths resolve against the cwd (NURL-12).
+    let relative_url = path_to_file_url("relative/path.txt").unwrap();
+    assert!(
+        relative_url.ends_with("/relative/path.txt"),
+        "{relative_url}"
     );
 }
 

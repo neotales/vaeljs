@@ -185,7 +185,16 @@ pub fn parse_url(input: &str, base: Option<&str>) -> Result<ParsedUrl, WebUrlErr
             reason: "invalid URL",
         })?
     };
-    Ok(to_parsed_url(&parsed))
+    let result = to_parsed_url(&parsed);
+    // Percent-encoding during serialization can expand the output past
+    // the input ceiling; the stored `href` must never exceed it.
+    if result.href.len() > MAX_URL_BYTES {
+        return Err(WebUrlError::InputTooLarge {
+            limit: MAX_URL_BYTES,
+            actual: result.href.len(),
+        });
+    }
+    Ok(result)
 }
 
 fn is_non_file_special_scheme(scheme: &str) -> bool {
@@ -210,6 +219,32 @@ fn clear_host(parsed: &mut Url) -> bool {
     }
 }
 
+/// Parses the leading ASCII-digit prefix of a port setter value, matching
+/// WHATWG/Node behavior: no leading digits (or an out-of-range prefix) is a
+/// no-op, trailing non-digits are ignored (NURL-16).
+fn parse_port_prefix(value: &str) -> Option<u16> {
+    let mut port: u32 = 0;
+    let mut seen_digit = false;
+    for byte in value.bytes() {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        seen_digit = true;
+        port = port * 10 + u32::from(byte - b'0');
+        if port > 65_535 {
+            return None;
+        }
+    }
+    if seen_digit { Some(port as u16) } else { None }
+}
+
+fn truncate_host_value(value: &str, special: bool) -> &str {
+    let end = value
+        .find(|ch| matches!(ch, '/' | '?' | '#') || (special && ch == '\\'))
+        .unwrap_or(value.len());
+    &value[..end]
+}
+
 /// Updates one component on `href` and returns the re-serialized [`ParsedUrl`].
 pub fn update_url(
     href: &str,
@@ -228,7 +263,25 @@ pub fn update_url(
         UrlComponent::Href => unreachable!(),
         UrlComponent::Protocol => {
             let scheme = value.strip_suffix(':').unwrap_or(value);
-            let _ = parsed.set_scheme(scheme);
+            // The `url` crate refuses special -> `file:` whenever the URL
+            // has an authority; WHATWG/Node only refuse it with credentials
+            // or a port (NURL-16). The scheme match is ASCII
+            // case-insensitive (`FILE:` works like `file:` in Node), and
+            // the `url` crate's own localhost normalization is preserved.
+            if scheme.eq_ignore_ascii_case("file")
+                && is_non_file_special_scheme(parsed.scheme())
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.port().is_none()
+                && let Some(rest) = parsed
+                    .as_str()
+                    .strip_prefix(&format!("{}:", parsed.scheme()))
+                && let Ok(file_url) = Url::parse(&format!("file:{rest}"))
+            {
+                parsed = file_url;
+            } else {
+                let _ = parsed.set_scheme(scheme);
+            }
         }
         UrlComponent::Username => {
             let _ = parsed.set_username(value);
@@ -238,6 +291,8 @@ pub fn update_url(
             let _ = parsed.set_password(pw);
         }
         UrlComponent::Host => {
+            let special = is_non_file_special_scheme(parsed.scheme()) || parsed.scheme() == "file";
+            let value = truncate_host_value(value, special);
             if let Some(colon) = value.rfind(':')
                 && !value[colon + 1..].contains(']')
             {
@@ -247,14 +302,14 @@ pub fn update_url(
                     if clear_host(&mut parsed) {
                         if port_part.is_empty() {
                             let _ = parsed.set_port(None);
-                        } else if let Ok(p) = port_part.parse::<u16>() {
+                        } else if let Some(p) = parse_port_prefix(port_part) {
                             let _ = parsed.set_port(Some(p));
                         }
                     }
                 } else if parsed.set_host(Some(host_part)).is_ok() {
                     if port_part.is_empty() {
                         let _ = parsed.set_port(None);
-                    } else if let Ok(p) = port_part.parse::<u16>() {
+                    } else if let Some(p) = parse_port_prefix(port_part) {
                         let _ = parsed.set_port(Some(p));
                     }
                 }
@@ -263,11 +318,15 @@ pub fn update_url(
                     let _ = parsed.set_port(None);
                 }
             } else {
+                // No replacement port in the new host value: WHATWG/Node
+                // preserve the existing port (`example.net:8080` with
+                // host set to `example.com` keeps `:8080`).
                 let _ = parsed.set_host(Some(value));
-                let _ = parsed.set_port(None);
             }
         }
         UrlComponent::Hostname => {
+            let special = is_non_file_special_scheme(parsed.scheme()) || parsed.scheme() == "file";
+            let value = truncate_host_value(value, special);
             if value.is_empty() {
                 clear_host(&mut parsed);
             } else {
@@ -277,7 +336,7 @@ pub fn update_url(
         UrlComponent::Port => {
             if value.is_empty() {
                 let _ = parsed.set_port(None);
-            } else if let Ok(p) = value.parse::<u16>() {
+            } else if let Some(p) = parse_port_prefix(value) {
                 let _ = parsed.set_port(Some(p));
             }
         }
@@ -285,23 +344,31 @@ pub fn update_url(
             parsed.set_path(value);
         }
         UrlComponent::Search => {
-            let stripped = value.strip_prefix('?').unwrap_or(value);
-            if stripped.is_empty() {
+            // A lone "?" keeps an empty query present (`http://x/p?`).
+            if value.is_empty() {
                 parsed.set_query(None);
             } else {
+                let stripped = value.strip_prefix('?').unwrap_or(value);
                 parsed.set_query(Some(stripped));
             }
         }
         UrlComponent::Hash => {
-            let stripped = value.strip_prefix('#').unwrap_or(value);
-            if stripped.is_empty() {
+            if value.is_empty() {
                 parsed.set_fragment(None);
             } else {
+                let stripped = value.strip_prefix('#').unwrap_or(value);
                 parsed.set_fragment(Some(stripped));
             }
         }
     }
-    Ok(to_parsed_url(&parsed))
+    let result = to_parsed_url(&parsed);
+    if result.href.len() > MAX_URL_BYTES {
+        return Err(WebUrlError::InputTooLarge {
+            limit: MAX_URL_BYTES,
+            actual: result.href.len(),
+        });
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -379,5 +446,81 @@ mod tests {
         assert_eq!(updated.search, "?y=9");
         let cleared = update_url(&updated.href, UrlComponent::Hash, "").unwrap();
         assert_eq!(cleared.hash, "");
+    }
+
+    #[test]
+    fn setter_edge_cases_match_node() {
+        // http: -> file: with no credentials/port (NURL-16).
+        let switched = update_url("http://x/p", UrlComponent::Protocol, "file").unwrap();
+        assert_eq!(switched.href, "file://x/p");
+        let refused = update_url("http://u:p@x:12/p", UrlComponent::Protocol, "file").unwrap();
+        assert_eq!(refused.href, "http://u:p@x:12/p");
+
+        // Lone delimiters keep an empty query/fragment present.
+        let search = update_url("http://x/p", UrlComponent::Search, "?").unwrap();
+        assert_eq!(search.href, "http://x/p?");
+        let hash = update_url("http://x/p", UrlComponent::Hash, "#").unwrap();
+        assert_eq!(hash.href, "http://x/p#");
+
+        // Port setter uses the leading digit prefix only.
+        let port = update_url("http://x/p", UrlComponent::Port, "+12").unwrap();
+        assert_eq!(port.href, "http://x/p");
+        let port = update_url("http://x/p", UrlComponent::Port, "8080+2").unwrap();
+        assert_eq!(port.href, "http://x:8080/p");
+        let port = update_url("http://x/p", UrlComponent::Port, "65536").unwrap();
+        assert_eq!(port.href, "http://x/p");
+
+        // Host setter truncates at path/query/fragment delimiters.
+        let host = update_url(
+            "http://example.net/path",
+            UrlComponent::Host,
+            "example.com/stuff",
+        )
+        .unwrap();
+        assert_eq!(host.href, "http://example.com/path");
+        let host = update_url(
+            "http://example.net/path",
+            UrlComponent::Host,
+            "example.com:8080/stuff",
+        )
+        .unwrap();
+        assert_eq!(host.href, "http://example.com:8080/path");
+    }
+
+    #[test]
+    fn host_setter_preserves_port_and_file_transition_is_case_insensitive() {
+        // Host setter without a replacement port preserves the port.
+        let host = update_url(
+            "http://example.net:8080/p",
+            UrlComponent::Host,
+            "example.com",
+        )
+        .unwrap();
+        assert_eq!(host.href, "http://example.com:8080/p");
+        assert_eq!(host.port, "8080");
+
+        // `http` -> `file` matches ASCII-case-insensitively, and the
+        // url crate's localhost handling is preserved.
+        let switched = update_url("http://x/p", UrlComponent::Protocol, "FILE").unwrap();
+        assert_eq!(switched.href, "file://x/p");
+        let local = update_url("http://localhost/p", UrlComponent::Protocol, "file").unwrap();
+        assert_eq!(local.href, "file:///p");
+    }
+
+    #[test]
+    fn post_expansion_href_never_exceeds_max_url_bytes() {
+        // 30k spaces encode to 90k `%20` bytes: input fits the cap,
+        // serialized href does not.
+        let value = format!("/{}", " ".repeat(30_000));
+        assert!(matches!(
+            update_url("https://example.com/", UrlComponent::Pathname, &value),
+            Err(WebUrlError::InputTooLarge {
+                limit: MAX_URL_BYTES,
+                ..
+            })
+        ));
+        let at_cap = "https://example.com/".to_owned() + &"a".repeat(40_000);
+        let ok = update_url(&at_cap, UrlComponent::Hash, "x").unwrap();
+        assert!(ok.href.len() <= MAX_URL_BYTES);
     }
 }

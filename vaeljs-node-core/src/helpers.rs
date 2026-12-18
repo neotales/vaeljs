@@ -374,8 +374,8 @@ macro_rules! lazy_group_factory {
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringCoerce, stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
-        stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt,
-        bootDecodeURIComponent, reflectOwnKeys,
+        stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt, bootStringValueOf,
+        bootDecodeURIComponent, bootEncodeURIComponent, bootURIError, bootBufferToString, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
         finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray, typedArrayFill, uint8ViewSlice,
@@ -418,13 +418,29 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     let cachedQsStringify = null;
     function qsParse(str, sep, eq, options) {
         if (cachedQsParse === null) {
-            cachedQsParse = getBuiltinModuleFn("node:querystring").parse;
+            const qsMod = getBuiltinModuleFn("node:querystring");
+            if (!qsMod || typeof qsMod.parse !== "function") {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_UNKNOWN_BUILTIN_MODULE",
+                    "No such built-in module: node:querystring",
+                );
+            }
+            cachedQsParse = qsMod.parse;
         }
         return cachedQsParse(str, sep, eq, options);
     }
     function qsStringify(obj, sep, eq, options) {
         if (cachedQsStringify === null) {
-            cachedQsStringify = getBuiltinModuleFn("node:querystring").stringify;
+            const qsMod = getBuiltinModuleFn("node:querystring");
+            if (!qsMod || typeof qsMod.stringify !== "function") {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_UNKNOWN_BUILTIN_MODULE",
+                    "No such built-in module: node:querystring",
+                );
+            }
+            cachedQsStringify = qsMod.stringify;
         }
         return cachedQsStringify(obj, sep, eq, options);
     }
@@ -642,8 +658,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringCoerce, stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
-        stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt,
-        bootDecodeURIComponent, reflectOwnKeys,
+        stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt, bootStringValueOf,
+        bootDecodeURIComponent, bootEncodeURIComponent, bootURIError, bootBufferToString, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
         finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray, typedArrayFill, uint8ViewSlice,
@@ -1280,6 +1296,9 @@ pub const fn node_error_code_str(err: &NodeCoreError) -> &'static str {
             NodeCoreErrorCode::PermissionDenied => "EACCES",
             NodeCoreErrorCode::InvalidUrl => "ERR_INVALID_URL",
             NodeCoreErrorCode::InvalidEncoding => "ERR_INVALID_ARG_VALUE",
+            NodeCoreErrorCode::InvalidUrlScheme => "ERR_INVALID_URL_SCHEME",
+            NodeCoreErrorCode::InvalidFileUrlHost => "ERR_INVALID_FILE_URL_HOST",
+            NodeCoreErrorCode::InvalidFileUrlPath => "ERR_INVALID_FILE_URL_PATH",
             NodeCoreErrorCode::InvalidInput
             | NodeCoreErrorCode::InvalidPath
             | NodeCoreErrorCode::InvalidUtf8 => "EINVAL",

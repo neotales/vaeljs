@@ -15,6 +15,7 @@
  * @since 0.0.0-alpha.2
  */
 declare module "node:querystring" {
+  import type { Buffer } from "node:buffer";
   /**
    * Parsed query object returned by `parse()` and `decode()`.
    *
@@ -29,7 +30,7 @@ declare module "node:querystring" {
    */
   export type ParsedUrlQueryInput = Record<
     string,
-    string | number | boolean | readonly (string | number | boolean)[] | null | undefined
+    string | number | bigint | boolean | readonly (string | number | bigint | boolean)[] | null | undefined
   >;
 
   /**
@@ -118,7 +119,9 @@ declare module "node:querystring" {
   export function escape(str: string): string;
 
   /**
-   * Decode percent-encoded sequences and `"+"` spaces in `str`.
+   * Decode percent-encoded sequences in `str`. A literal `"+"` is preserved
+   * (unlike `parse`, which decodes `"+"` to a space), and malformed percent
+   * sequences are decoded byte-wise with U+FFFD replacement.
    *
    * @param str Percent-encoded string to decode.
    * @returns Decoded string.
@@ -126,11 +129,29 @@ declare module "node:querystring" {
    * ```ts
    * import { unescape } from "node:querystring";
    *
-   * console.log(unescape("hello+world%21")); // "hello world!"
+   * console.log(unescape("hello+world%21")); // "hello+world!"
    * ```
    * @since 0.0.0-alpha.2
    */
   export function unescape(str: string): string;
+
+  /**
+   * Byte-oriented percent-decoding of `str` into a `Buffer`: `%XX` sequences
+   * become bytes, other characters become their low byte, and `"+"` becomes
+   * a space only when `decodeSpaces` is true.
+   *
+   * @param s String to decode.
+   * @param decodeSpaces When true, decode `"+"` to a space.
+   * @returns Decoded bytes.
+   * @example
+   * ```ts
+   * import { unescapeBuffer } from "node:querystring";
+   *
+   * console.log(unescapeBuffer("a+b%20c", true).toString()); // "a b c"
+   * ```
+   * @since 0.0.0-alpha.19
+   */
+  export function unescapeBuffer(s: string, decodeSpaces?: boolean): Buffer;
 
   /**
    * Alias for `parse`.
@@ -160,13 +181,15 @@ declare module "node:querystring" {
     escape: typeof escape;
     /** Decode a percent-encoded query string component. @since 0.0.0-alpha.2 */
     unescape: typeof unescape;
+    /** Byte-oriented percent-decoding into a Buffer. @since 0.0.0-alpha.19 */
+    unescapeBuffer: typeof unescapeBuffer;
     /** Alias for `parse`. @since 0.0.0-alpha.2 */
     decode: typeof decode;
     /** Alias for `stringify`. @since 0.0.0-alpha.2 */
     encode: typeof encode;
   };
   /**
-   * Default export object providing `{ parse, stringify, escape, unescape, decode, encode }`.
+   * Default export object providing `{ parse, stringify, escape, unescape, unescapeBuffer, decode, encode }`.
    *
    * @since 0.0.0-alpha.2
    */

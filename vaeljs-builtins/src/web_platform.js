@@ -106,6 +106,8 @@
 
         let url;
         let getSearchParamsEntries;
+        let resolveObjectURL;
+        let bindObjectUrlHooks;
         if (host.urlParse && host.urlUpdate) {
             const createdUrl = createUrl(host.urlParse, host.urlUpdate);
             url = objectFreeze({
@@ -114,6 +116,11 @@
                 URLSearchParams: createdUrl.URLSearchParams,
             });
             getSearchParamsEntries = createdUrl.getSearchParamsEntries;
+            // Private object-URL registry hooks: only the trusted
+            // `node:buffer` factory (which owns the Blob brand) binds
+            // them; never published on `globalThis`.
+            resolveObjectURL = createdUrl.resolveObjectURL;
+            bindObjectUrlHooks = createdUrl.bindObjectUrlHooks;
             defineGlobal("URL", url.URL);
             defineGlobal("URLSearchParams", url.URLSearchParams);
         }
@@ -122,6 +129,8 @@
             encoding,
             url,
             getSearchParamsEntries,
+            resolveObjectURL,
+            bindObjectUrlHooks,
             toArrayBufferCopy,
             createCrypto(extended) {
                 if (!allowCrypto) return undefined;

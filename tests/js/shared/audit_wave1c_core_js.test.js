@@ -596,7 +596,8 @@ test("audit wave1c node assert, diagnostics_channel, and querystring", () => {
     const malformed = "%FF".repeat(20000);
     const malformedStarted = Date.now();
     const decoded = qs.unescape(malformed);
-    assert.strictEquals(decoded.length, malformed.length);
+    // Each malformed `%FF` byte decodes to one U+FFFD replacement char.
+    assert.strictEquals(decoded, "\uFFFD".repeat(20000));
     assert.ok(Date.now() - malformedStarted < 5000, "malformed unescape too slow");
 });
 
