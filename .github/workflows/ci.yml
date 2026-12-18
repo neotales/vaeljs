@@ -2,12 +2,13 @@
 #
 # All GitHub Actions are pinned to immutable 40-char commit SHAs (Node 24).
 #
-# Non-privileged jobs use `jdx/mr-boxington-action` (mbx 2.2.0). On Linux
-# the local install-mbx composite pre-installs SHA-256-verified mold 3.0.0
-# and exports `MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold` (mbx's
+# Non-privileged Linux jobs use `jdx/mr-boxington-action` (mbx 2.2.0). On
+# Linux the local install-mbx composite pre-installs SHA-256-verified mold
+# 3.0.0 and exports `MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold` (mbx's
 # `path:<executable>` selector — the zero-network equivalent; bare `mold`
 # is an invalid selector and `mold@3.0.0` queries api.github.com, which
-# 403-rate-limits on shared runner IPs). macOS/Windows/wasm32 jobs keep
+# 403-rate-limits on shared runner IPs). Windows (Tier 3A/3A-2) and macOS
+# (Tier 3A-2) jobs are mbx-free and run plain Cargo; wasm32 keeps
 # `MBX_LINKER: "system"`, which the composite respects and never overrides.
 # Each mbx job first runs the local `./.github/actions/install-mbx`
 # composite, which downloads mbx 2.2.0, verifies its hardcoded per-OS/arch
@@ -39,22 +40,22 @@
 # test-lite-tokio-db, test-playground-wasm) with a lane-specific
 # `cache-generation` (OS/arch + debug0 profile + linker epoch) so the
 # generated fallback key can never restore another lane's tree; all
-# disposable shards and all Windows/macOS jobs use pinned
-# `backend: local` with `empty-volume-fallback: "false"` (no multi-GB
-# GitHub cache transfer). Jobs whose CLI binary / `gn_out` paths depend
-# on the standard target layout explicitly export MBX_TARGET_VIEWS=0
-# and MBX_SHARE_OUT_DIR=0. Native build/test lanes set
-# CARGO_PROFILE_DEV_DEBUG=0 / CARGO_PROFILE_TEST_DEBUG=0 (never on
+# disposable shards use pinned `backend: local` with
+# `empty-volume-fallback: "false"` (no multi-GB GitHub cache transfer);
+# Windows/macOS jobs are mbx-free (Tiers 3A/3A-2). Linux jobs whose CLI
+# binary / `gn_out` paths depend on the standard target layout explicitly
+# export MBX_TARGET_VIEWS=0 and MBX_SHARE_OUT_DIR=0. Native build/test
+# lanes set CARGO_PROFILE_DEV_DEBUG=0 / CARGO_PROFILE_TEST_DEBUG=0 (never on
 # size-gate, test-playground-wasm, release, or security/CodeQL).
 # Windows V8 jobs initialise MSVC (vcvars/cl/link.exe discovery)
 # once before any Rust compilation. The
 # `gn_out` V8 archive has exactly one writer per OS/arch/version:
 # test-v8-default (Linux), test-win-v8-default (Windows),
-# test-macos-v8 (macOS) — every other V8 job is restore-only.
+# test-macos-v8-default (macOS) — every other V8 job is restore-only.
 # The duplicate Lite REPL-only Clippy invocation is owned solely by
 # the Lite solo-feature loop (test-lite-cli-solo); the duplicate SBOM
 # self-test is owned solely by engine-isolation (the graph job).
-# `ci-summary` (CI Gate) is a fail-closed aggregator over all 24 lanes
+# `ci-summary` (CI Gate) is a fail-closed aggregator over all 26 lanes
 # above (`if: always()`, `permissions: {}`); it passes `needs` results
 # via env only and fails unless every lane is `success`.
 # Tier 2A (24 lanes + CI Gate, coverage-neutral, measured on Tier 1 run
@@ -80,8 +81,9 @@
 # `test-win-v8-default` remains the sole Windows `gn_out` writer; the
 # engine-neutral `Test shared and engine-neutral core crates` step
 # (dbapi/sqlite/manifest/remote/dts/lsp/node-core — verified free of
-# QuickJS/V8/deno crates) moves from `test-macos-lite` (17m50s) to
-# `test-macos-v8` (12m45s), balancing both macOS jobs to ~14-15m with
+# QuickJS/V8/deno crates) moves from the macOS Lite lane (17m50s) to
+# the macOS V8 lane (12m45s) (both since split in Tier 3A-2 below),
+# balancing both macOS jobs to ~14-15m with
 # still exactly two macOS runners and one Cargo profile per job.
 # Tier 3A (zero-infra Windows speedup): the five Windows lanes drop the
 # disposable `backend: local` mbx packing and run plain Cargo with identical
@@ -96,6 +98,23 @@
 # `rust-lld` linker on the msvc target — verified locally with
 # `--target x86_64-pc-windows-msvc`; `gcc-ld/lld-link.exe` instead breaks on
 # the injected `-flavor link` and `msvc-lld` needs unstable `-Z`).
+# Tier 3A-2 (zero-infra macOS speedup + rust-lld rollout): the four macOS
+# lanes drop disposable `backend: local` mbx and run plain Cargo with
+# CARGO_PROFILE_DEV_DEBUG=0 / CARGO_PROFILE_TEST_DEBUG=0, package-scoped
+# `--config` opt-level=2 for `vaeljs-quickjs-sys` (Lite/CLI lanes) and
+# `curve25519-dalek` (crypto/QUIC/SSH/core lanes), and dogfooded parallel
+# JS/TS/WPT execution (`eng/run-js-tests-parallel.ts`, 2 workers) matching
+# Windows. The former two macOS jobs split into four balanced `macos-15`
+# jobs (under the 5-macOS concurrency cap), preserving every former test
+# step verbatim under plain Cargo: `test-macos-v8-default`
+# (core/vaeljs nextest; sole macOS `gn_out` writer), `test-macos-v8-napi`
+# (engine-neutral core crates + N-API + parallel `vjs` CLI/WPT;
+# restore-only `gn_out`), `test-macos-lite-core` (Lite + FFI + `napi_cli`),
+# and `test-macos-lite-cli` (feature-gated shared crates incl.
+# `vaeljs-std --all-features` + parallel `vjs-lite` CLI/WPT). All five
+# Windows lanes now configure `rust-lld.exe` (`-C linker-flavor=lld-link`)
+# on every Cargo step, rolling out the passing `test-win-v8-default`
+# pilot from run 50246507208 (8m45s).
 name: CI
 
 on:
@@ -1847,7 +1866,7 @@ jobs:
 
           Write-Host "MSVC developer environment loaded: cl=$($cl.Source) link=$msvcLink"
 
-      - name: Pilot rust-lld linker (Windows V8 default only)
+      - name: Configure rust-lld linker (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         id: rust-lld
@@ -1860,7 +1879,7 @@ jobs:
           & $rustLld -flavor link --version
           if ($LASTEXITCODE -ne 0) { throw 'rust-lld.exe -flavor link --version failed' }
           [System.IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]@("path=$rustLld"), [System.Text.UTF8Encoding]::new($false))
-          Write-Host "rust-lld pilot linker: $rustLld"
+          Write-Host "rust-lld linker: $rustLld"
 
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
@@ -2113,6 +2132,21 @@ jobs:
 
           Write-Host "MSVC developer environment loaded: cl=$($cl.Source) link=$msvcLink"
 
+      - name: Configure rust-lld linker (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        id: rust-lld
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sysroot = (& rustc --print sysroot).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sysroot)) { throw 'rustc --print sysroot failed' }
+          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          if (-not (Test-Path -LiteralPath $rustLld -PathType Leaf)) { throw "rust-lld.exe not found at $rustLld" }
+          & $rustLld -flavor link --version
+          if ($LASTEXITCODE -ne 0) { throw 'rust-lld.exe -flavor link --version failed' }
+          [System.IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]@("path=$rustLld"), [System.Text.UTF8Encoding]::new($false))
+          Write-Host "rust-lld linker: $rustLld"
+
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
         run: |
@@ -2131,12 +2165,18 @@ jobs:
         run: bash eng/prune-stale-v8-cache.sh
 
       - name: Execute real Node-API shared objects (native-addons)
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ steps.rust-lld.outputs.path }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker-flavor=lld-link"
         run: |
           set -euo pipefail
           cargo test --locked -p vaeljs-napi
           cargo test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
 
       - name: Build vjs binary and run shared JS/TS and WPT URL tests
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ steps.rust-lld.outputs.path }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker-flavor=lld-link"
         run: |
           set -euo pipefail
           cargo build --locked -p vaeljs --bin vjs
@@ -2180,7 +2220,25 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
+      - name: Configure rust-lld linker (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        id: rust-lld
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sysroot = (& rustc --print sysroot).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sysroot)) { throw 'rustc --print sysroot failed' }
+          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          if (-not (Test-Path -LiteralPath $rustLld -PathType Leaf)) { throw "rust-lld.exe not found at $rustLld" }
+          & $rustLld -flavor link --version
+          if ($LASTEXITCODE -ne 0) { throw 'rust-lld.exe -flavor link --version failed' }
+          [System.IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]@("path=$rustLld"), [System.Text.UTF8Encoding]::new($false))
+          Write-Host "rust-lld linker: $rustLld"
+
       - name: Test feature-gated shared crates (--all-features)
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ steps.rust-lld.outputs.path }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker-flavor=lld-link"
         run: |
           set -euo pipefail
           cargo nextest run --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' --retries 1 \
@@ -2192,6 +2250,9 @@ jobs:
           cargo test --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-std --all-features
 
       - name: Test shared and engine-neutral core crates
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ steps.rust-lld.outputs.path }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker-flavor=lld-link"
         run: |
           set -euo pipefail
           cargo nextest run --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' --retries 1 \
@@ -2240,13 +2301,34 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
+      - name: Configure rust-lld linker (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        id: rust-lld
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sysroot = (& rustc --print sysroot).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sysroot)) { throw 'rustc --print sysroot failed' }
+          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          if (-not (Test-Path -LiteralPath $rustLld -PathType Leaf)) { throw "rust-lld.exe not found at $rustLld" }
+          & $rustLld -flavor link --version
+          if ($LASTEXITCODE -ne 0) { throw 'rust-lld.exe -flavor link --version failed' }
+          [System.IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]@("path=$rustLld"), [System.Text.UTF8Encoding]::new($false))
+          Write-Host "rust-lld linker: $rustLld"
+
       - name: Test vaeljs-lite-core and vaeljs-lite
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ steps.rust-lld.outputs.path }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker-flavor=lld-link"
         run: |
           set -euo pipefail
           cargo nextest run --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' --config 'profile.dev.package.curve25519-dalek.opt-level=2' --retries 1 -p vaeljs-lite-core -p vaeljs-lite
           cargo test --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-ffi
 
       - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ steps.rust-lld.outputs.path }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker-flavor=lld-link"
         run: cargo test --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-lite --test napi_cli
 
   test-win-lite-cli:
@@ -2281,15 +2363,33 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
+      - name: Configure rust-lld linker (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        id: rust-lld
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sysroot = (& rustc --print sysroot).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sysroot)) { throw 'rustc --print sysroot failed' }
+          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          if (-not (Test-Path -LiteralPath $rustLld -PathType Leaf)) { throw "rust-lld.exe not found at $rustLld" }
+          & $rustLld -flavor link --version
+          if ($LASTEXITCODE -ne 0) { throw 'rust-lld.exe -flavor link --version failed' }
+          [System.IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]@("path=$rustLld"), [System.Text.UTF8Encoding]::new($false))
+          Write-Host "rust-lld linker: $rustLld"
+
       - name: Build vjs-lite binary and run shared JS/TS and WPT URL tests
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ steps.rust-lld.outputs.path }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker-flavor=lld-link"
         run: |
           set -euo pipefail
           cargo build --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' -p vaeljs-lite --bin vjs-lite
           ./target/debug/vjs-lite test eng/run-js-tests-parallel.test.ts
           ./target/debug/vjs-lite eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
 
-  test-macos-v8:
-    name: macOS V8 Tests
+  test-macos-v8-default:
+    name: macOS V8 Tests (default)
     runs-on: macos-15
     timeout-minutes: 35
 
@@ -2304,11 +2404,8 @@ jobs:
 
 
     env:
-      MBX_LINKER: "system"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      MBX_TARGET_VIEWS: "0"
-      MBX_SHARE_OUT_DIR: "0"
 
     steps:
 
@@ -2327,20 +2424,6 @@ jobs:
         uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest@0.9.152
-
-      - name: Install SHA-256-verified mbx 2.2.0
-        uses: ./.github/actions/install-mbx
-
-      - name: Set up mbx (mr-boxington)
-        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
-        with:
-          github-token: ""
-          backend: local
-          empty-volume-fallback: "false"
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          cache-key-suffix: test-macos-v8
-          save-on-pull-request: false
-          save-on-workflow-dispatch: false
 
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
@@ -2360,37 +2443,7 @@ jobs:
         run: bash eng/prune-stale-v8-cache.sh
 
       - name: Test V8 vaeljs-core and vaeljs
-        run: mbx nextest run --locked --retries 1 -p vaeljs-core -p vaeljs
-
-      - name: Test shared and engine-neutral core crates
-        run: |
-          set -euo pipefail
-          mbx nextest run --locked --retries 1 \
-            -p vaeljs-dbapi \
-            -p vaeljs-sqlite \
-            -p vaeljs-manifest \
-            -p vaeljs-remote \
-            -p vaeljs-dts \
-            -p vaeljs-lsp
-          mbx test --locked -p vaeljs-node-core
-
-      - name: Execute real Node-API shared objects (native-addons)
-        run: |
-          set -euo pipefail
-          mbx test --locked -p vaeljs-napi
-          mbx test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
-
-      - name: Build vjs binary and run shared JS/TS and WPT URL tests
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          shared_tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
-          if [ "${#shared_tests[@]}" -eq 0 ]; then
-            echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
-            exit 1
-          fi
-          mbx build --locked -p vaeljs --bin vjs
-          ./target/debug/vjs test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js
+        run: cargo nextest run --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' --retries 1 -p vaeljs-core -p vaeljs
 
       - name: Save librusty_v8 static archive (dev pushes only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.v8-cache.outputs.cache-hit != 'true'
@@ -2399,8 +2452,8 @@ jobs:
           path: target/debug/build/gn_out
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
 
-  test-macos-lite:
-    name: macOS Lite and Shared Tests
+  test-macos-v8-napi:
+    name: macOS V8 Tests (N-API + neutral + CLI/WPT)
     runs-on: macos-15
     timeout-minutes: 35
 
@@ -2415,11 +2468,8 @@ jobs:
 
 
     env:
-      MBX_LINKER: "system"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      MBX_TARGET_VIEWS: "0"
-      MBX_SHARE_OUT_DIR: "0"
 
     steps:
 
@@ -2439,51 +2489,148 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
-      - name: Install SHA-256-verified mbx 2.2.0
-        uses: ./.github/actions/install-mbx
+      - name: Resolve pinned v8 version from Cargo.lock
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
 
-      - name: Set up mbx (mr-boxington)
-        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
+      - name: Restore librusty_v8 static archive
+        id: v8-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          github-token: ""
-          backend: local
-          empty-volume-fallback: "false"
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          cache-key-suffix: test-macos-lite
-          save-on-pull-request: false
-          save-on-workflow-dispatch: false
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
+
+      - name: Prune stale v8 build cache when gn_out archive is missing
+        run: bash eng/prune-stale-v8-cache.sh
+
+      - name: Test shared and engine-neutral core crates
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' --retries 1 \
+            -p vaeljs-dbapi \
+            -p vaeljs-sqlite \
+            -p vaeljs-manifest \
+            -p vaeljs-remote \
+            -p vaeljs-dts \
+            -p vaeljs-lsp
+          cargo test --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-node-core
+
+      - name: Execute real Node-API shared objects (native-addons)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vaeljs-napi
+          cargo test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
+
+      - name: Build vjs binary and run shared JS/TS and WPT URL tests
+        run: |
+          set -euo pipefail
+          cargo build --locked -p vaeljs --bin vjs
+          ./target/debug/vjs test eng/run-js-tests-parallel.test.ts
+          ./target/debug/vjs eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
+
+  test-macos-lite-core:
+    name: macOS Lite Tests (Lite + FFI)
+    runs-on: macos-15
+    timeout-minutes: 35
+
+
+    strategy:
+      fail-fast: false
+
+
+    defaults:
+      run:
+        shell: bash
+
+
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Test vaeljs-lite-core and vaeljs-lite
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' --config 'profile.dev.package.curve25519-dalek.opt-level=2' --retries 1 -p vaeljs-lite-core -p vaeljs-lite
+          cargo test --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-ffi
+
+      - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
+        run: cargo test --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-lite --test napi_cli
+
+  test-macos-lite-cli:
+    name: macOS Lite Tests (shared + CLI/WPT)
+    runs-on: macos-15
+    timeout-minutes: 35
+
+
+    strategy:
+      fail-fast: false
+
+
+    defaults:
+      run:
+        shell: bash
+
+
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-nextest@0.9.152
 
       - name: Test feature-gated shared crates (--all-features)
         run: |
           set -euo pipefail
-          mbx nextest run --locked --retries 1 \
+          cargo nextest run --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' --retries 1 \
             -p vaeljs-builtins \
             -p vaeljs-module-policy \
             -p vaeljs-npm \
             -p vaeljs-messaging-core \
             --all-features
-          mbx test --locked -p vaeljs-std --all-features
-
-      - name: Test vaeljs-lite-core and vaeljs-lite
-        run: |
-          set -euo pipefail
-          mbx nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite
-          mbx test --locked -p vaeljs-ffi
-
-      - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
-        run: mbx test --locked -p vaeljs-lite --test napi_cli
+          cargo test --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-std --all-features
 
       - name: Build vjs-lite binary and run shared JS/TS and WPT URL tests
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          shared_tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
-          if [ "${#shared_tests[@]}" -eq 0 ]; then
-            echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
-            exit 1
-          fi
-          mbx build --locked -p vaeljs-lite --bin vjs-lite
-          ./target/debug/vjs-lite test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js
+          cargo build --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' -p vaeljs-lite --bin vjs-lite
+          ./target/debug/vjs-lite test eng/run-js-tests-parallel.test.ts
+          ./target/debug/vjs-lite eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
 
   ci-summary:
     name: CI Gate
@@ -2511,8 +2658,10 @@ jobs:
       - test-win-lite-shared
       - test-win-lite-core
       - test-win-lite-cli
-      - test-macos-v8
-      - test-macos-lite
+      - test-macos-v8-default
+      - test-macos-v8-napi
+      - test-macos-lite-core
+      - test-macos-lite-cli
     permissions: {}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -2534,8 +2683,9 @@ jobs:
               "test-lite-embed-tokio", "test-playground-wasm",
               "engine-isolation", "size-gate", "test-win-v8-default",
               "test-win-v8-napi", "test-win-lite-shared",
-              "test-win-lite-core", "test-win-lite-cli", "test-macos-v8",
-              "test-macos-lite",
+              "test-win-lite-core", "test-win-lite-cli",
+              "test-macos-v8-default", "test-macos-v8-napi",
+              "test-macos-lite-core", "test-macos-lite-cli",
           ]
           try:
               needs = json.loads(os.environ["NEEDS_JSON"])
