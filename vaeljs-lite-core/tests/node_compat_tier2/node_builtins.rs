@@ -187,6 +187,73 @@ test("still runs", (t) => {
     assert!(tap.contains("ok 1 - still runs"), "{tap}");
 }
 
+// NTIM-01 (Lite): blocking `node:timers` must also remove the timer
+// web/node globals, not just module resolution.
+#[test]
+fn timers_block_removes_timer_globals() {
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_blocked_builtins(vec!["node:timers".into()])
+            .with_node_globals(true),
+    )
+    .unwrap();
+    runtime
+        .run_source(
+            "blocked-timers.mjs",
+            r#"
+if (globalThis.setTimeout !== undefined) {
+    throw new Error("setTimeout global leaked past node:timers block");
+}
+if (globalThis.clearTimeout !== undefined) {
+    throw new Error("clearTimeout global leaked past node:timers block");
+}
+if (globalThis.setInterval !== undefined) {
+    throw new Error("setInterval global leaked past node:timers block");
+}
+if (globalThis.setImmediate !== undefined) {
+    throw new Error("setImmediate global leaked past node:timers block");
+}
+"#,
+        )
+        .unwrap();
+}
+
+// SEC-M1 (Lite): blocking `node:timers/promises` must hide
+// `(await import("node:timers")).promises` and the `util.promisify.custom`
+// hooks, while callback timers keep working.
+#[test]
+fn timers_promises_block_hides_promises_property() {
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new().with_blocked_builtins(vec!["node:timers/promises".into()]),
+    )
+    .unwrap();
+    runtime
+        .run_source(
+            "blocked-timers-promises.mjs",
+            r#"
+const timers = await import("node:timers");
+if (timers.promises !== undefined) {
+    throw new Error("node:timers/promises leaked through timers.promises");
+}
+const custom = Symbol.for("nodejs.util.promisify.custom");
+if (timers.setTimeout[custom] !== undefined || timers.setImmediate[custom] !== undefined) {
+    throw new Error("promisify.custom leaked past node:timers/promises block");
+}
+await new Promise((resolve) => timers.setTimeout(resolve, 1));
+let directError = null;
+try {
+    await import("node:timers/promises");
+} catch (e) {
+    directError = e;
+}
+if (directError === null) {
+    throw new Error("direct node:timers/promises import leaked past block");
+}
+"#,
+        )
+        .unwrap();
+}
+
 // NPERF-02 (Lite): blocking `node:perf_hooks` must also remove the
 // `performance` web global, not just module resolution.
 #[test]

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind};
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,11 +18,21 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::Notify;
 use vaeljs_node_core::NodeCoreError;
 use vaeljs_node_core::child_process::{
-    MAX_STREAMING_CHILDREN, SpawnOptions, StdioMode, extract_signal, resolve_program_for_spawn,
-    validate_spawn_inputs,
+    ChildBufferReservation, MAX_STREAMING_CHILDREN, SpawnOptions, StdioMode, extract_signal,
+    resolve_program_for_spawn, validate_spawn_inputs,
 };
 
 const READ_CHUNK: usize = 16 * 1024;
+
+/// R8: bound how long one chunk may sit backpressured in [`PipeEnd::push`]
+/// with NO consumption progress (no `pop` shrinking `buf.total`). An
+/// actively consuming stream resets this deadline on every pop, so slow
+/// consumers never hit spurious overflow; a pipe JS never reads overflows
+/// deterministically within this window instead of parking its reader
+/// task (and its `Arc<LiveChild>`/`Arc<PipeEnd>` / shared-budget charge)
+/// forever. Kill/timeout/release/detach paths wake the push in 0 ms via
+/// `LiveChild::close_pipes`, well before this deadline.
+const MAX_BACKPRESSURE_STALL: Duration = Duration::from_secs(2);
 
 /// Successful streaming spawn handle.
 pub(crate) struct SpawnStart {
@@ -39,9 +49,14 @@ pub(crate) enum SpawnStartError {
 }
 
 /// One pulled stdout or stderr chunk.
+///
+/// R3-H2: `reservation` charges the chunk's bytes against the shared
+/// 64 MiB budget and must stay alive until the host has converted the
+/// bytes for JS; dropping it releases the charge.
 pub(crate) struct ReadChunk {
     pub bytes: Option<Vec<u8>>,
     pub overflow: bool,
+    pub reservation: ChildBufferReservation,
 }
 
 /// Exit observation for a streaming child.
@@ -54,57 +69,233 @@ pub(crate) struct WaitResult {
 }
 
 struct PipeBuf {
-    chunks: VecDeque<Vec<u8>>,
+    /// Queued chunks with the [`ChildBufferReservation`] charging their
+    /// bytes against the shared budget until JS conversion (R3-H2).
+    chunks: VecDeque<(Vec<u8>, ChildBufferReservation)>,
     total: usize,
     eof: bool,
     overflow: bool,
+    /// Set by `mark_eof`/`mark_overflow`: a reader task blocked on
+    /// backpressure wakes and aborts instead of queueing.
+    closed: bool,
+}
+
+/// Outcome of [`PipeEnd::push`] for the reader task.
+enum PushOutcome {
+    /// Chunk queued.
+    Delivered,
+    /// Single chunk larger than `maxBuffer`, or shared budget tripped.
+    Overflow,
+    /// Pipe closed (kill/drop/EOF) while backpressured: stop quietly.
+    Aborted,
 }
 
 struct PipeEnd {
     buf: Mutex<PipeBuf>,
     notify: Notify,
+    /// Signalled when popping a chunk frees queue space (`pop`).
+    space_notify: Notify,
+    /// Isolate-wide buffered-byte counter (NCP-10 budget).
+    shared_total: Arc<AtomicUsize>,
+    /// R9 test sync: true while a push is in its backpressure wait.
+    #[cfg(test)]
+    waiting_for_space: AtomicBool,
+    /// R9 test sync: number of times a push entered that wait.
+    #[cfg(test)]
+    blocked_entries: AtomicUsize,
 }
 
 impl PipeEnd {
-    fn new() -> Self {
+    fn new(shared_total: Arc<AtomicUsize>) -> Self {
         Self {
             buf: Mutex::new(PipeBuf {
                 chunks: VecDeque::new(),
                 total: 0,
                 eof: false,
                 overflow: false,
+                closed: false,
             }),
             notify: Notify::new(),
+            space_notify: Notify::new(),
+            shared_total,
+            #[cfg(test)]
+            waiting_for_space: AtomicBool::new(false),
+            #[cfg(test)]
+            blocked_entries: AtomicUsize::new(0),
         }
     }
 
-    fn push(&self, bytes: &[u8], max_buffer: usize) -> bool {
-        let mut buf = self.buf.lock().unwrap_or_else(|err| err.into_inner());
-        let next = buf.total.saturating_add(bytes.len());
-        if next > max_buffer {
-            buf.overflow = true;
-            self.notify.notify_waiters();
-            return true;
+    /// R9 test sync: whether a push has entered its backpressure wait.
+    #[cfg(test)]
+    fn is_waiting_for_space(&self) -> bool {
+        self.waiting_for_space.load(Ordering::Acquire)
+    }
+
+    /// R9 test sync: how many times a push entered the backpressure wait.
+    #[cfg(test)]
+    fn blocked_count(&self) -> usize {
+        self.blocked_entries.load(Ordering::Acquire)
+    }
+
+    /// Push with the production [`MAX_BACKPRESSURE_STALL`] deadline.
+    async fn push(&self, bytes: &[u8], max_buffer: usize) -> PushOutcome {
+        self.push_with_stall_limit(bytes, max_buffer, MAX_BACKPRESSURE_STALL)
+            .await
+    }
+
+    /// Push with an explicit stall limit (test seam for R9: unit tests
+    /// pass a fast limit so a real blocked push can be observed).
+    async fn push_with_stall_limit(
+        &self,
+        bytes: &[u8],
+        max_buffer: usize,
+        stall_limit: Duration,
+    ) -> PushOutcome {
+        enum Decision {
+            Done(PushOutcome),
+            WaitSpace(tokio::time::Instant),
         }
-        buf.total = next;
-        buf.chunks.push_back(bytes.to_vec());
-        self.notify.notify_waiters();
-        false
+        // R8 bounded non-consumption stall: armed when this chunk first
+        // blocks, reset whenever a `pop` shrinks `buf.total` (active
+        // consumption), expired into `Overflow` when JS never consumes.
+        let mut stall_deadline: Option<tokio::time::Instant> = None;
+        let mut last_blocked_total: Option<usize> = None;
+        loop {
+            // Enable the notification BEFORE inspecting the queue so a
+            // `pop` racing the check cannot lose its wakeup.
+            let notified = self.space_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            // The lock guard is confined to this block so no guard is
+            // live across the await below (keeps the future `Send`).
+            let decision = {
+                let mut buf = self.buf.lock().unwrap_or_else(|err| err.into_inner());
+                if buf.closed {
+                    Decision::Done(PushOutcome::Aborted)
+                } else if buf.overflow {
+                    Decision::Done(PushOutcome::Overflow)
+                } else {
+                    let next = buf.total.saturating_add(bytes.len());
+                    if next > max_buffer && bytes.len() > max_buffer {
+                        // A single chunk larger than the cap can never be
+                        // buffered-in-transit (NCP-17): overflow now.
+                        buf.overflow = true;
+                        Decision::Done(PushOutcome::Overflow)
+                    } else if next > max_buffer {
+                        // Backpressure (NCP-17): the JS consumer is
+                        // flowing but momentarily behind this reader
+                        // task. Wait (holding only this one chunk) until
+                        // `pop` frees queue space, instead of killing a
+                        // child whose output is being consumed.
+                        // `maxBuffer` bounds JS-heap buffered bytes; this
+                        // task drains the OS pipe into the heap queue
+                        // ahead of the JS hop, defeating OS-pipe pacing.
+                        //
+                        // R8 bounded stall: reset the deadline whenever
+                        // a pop shrank `buf.total` since we last blocked
+                        // (active consumption makes progress in ms);
+                        // expire into Overflow when the queue stays over
+                        // `maxBuffer` with no consumption for the whole
+                        // window (abandoned/unread pipe). A single chunk
+                        // larger than `maxBuffer` (incl. `maxBuffer == 0`)
+                        // already overflowed immediately above.
+                        let now = tokio::time::Instant::now();
+                        if last_blocked_total.is_some_and(|prev| buf.total < prev) {
+                            stall_deadline = Some(now + stall_limit);
+                        }
+                        last_blocked_total = Some(buf.total);
+                        let deadline = *stall_deadline.get_or_insert_with(|| now + stall_limit);
+                        if now >= deadline {
+                            buf.overflow = true;
+                            Decision::Done(PushOutcome::Overflow)
+                        } else {
+                            #[cfg(test)]
+                            {
+                                self.waiting_for_space.store(true, Ordering::SeqCst);
+                                self.blocked_entries.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Decision::WaitSpace(deadline)
+                        }
+                    } else {
+                        // Charge the isolate-wide budget via a reservation
+                        // that travels with the chunk until JS conversion
+                        // (R3-H2); on exhaustion the reservation charges
+                        // nothing and the stream overflows.
+                        let mut reservation = ChildBufferReservation::with_counter(Some(
+                            Arc::clone(&self.shared_total),
+                        ));
+                        if reservation.try_grow(bytes.len()) {
+                            buf.total = next;
+                            buf.chunks.push_back((bytes.to_vec(), reservation));
+                            Decision::Done(PushOutcome::Delivered)
+                        } else {
+                            buf.overflow = true;
+                            Decision::Done(PushOutcome::Overflow)
+                        }
+                    }
+                }
+            };
+            match decision {
+                Decision::Done(PushOutcome::Delivered) => {
+                    self.notify.notify_waiters();
+                    return PushOutcome::Delivered;
+                }
+                Decision::Done(outcome) => {
+                    self.notify.notify_waiters();
+                    return outcome;
+                }
+                Decision::WaitSpace(deadline) => {
+                    // R8: wake at the stall deadline even if no `pop`
+                    // ever notifies; the next loop iteration marks
+                    // Overflow while still over `maxBuffer` (or delivers
+                    // if a pop freed enough space in the meantime).
+                    // Kill/release/detach wake us in 0 ms via `closed`.
+                    let _ = tokio::time::timeout_at(deadline, notified).await;
+                    #[cfg(test)]
+                    self.waiting_for_space.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// Removes one buffered chunk (NCP-17: `total` tracks *currently
+    /// buffered* bytes). The shared charge travels with the returned
+    /// reservation until JS conversion (R3-H2).
+    fn pop(&self) -> Option<(Vec<u8>, ChildBufferReservation)> {
+        let mut buf = self.buf.lock().unwrap_or_else(|err| err.into_inner());
+        let (chunk, reservation) = buf.chunks.pop_front()?;
+        buf.total = buf.total.saturating_sub(chunk.len());
+        drop(buf);
+        // Freed queue space may unblock a backpressured reader.
+        self.space_notify.notify_waiters();
+        Some((chunk, reservation))
     }
 
     fn mark_eof(&self) {
         let mut buf = self.buf.lock().unwrap_or_else(|err| err.into_inner());
         buf.eof = true;
+        // Wake a backpressured reader so it aborts instead of queueing
+        // behind a closing pipe.
+        buf.closed = true;
+        drop(buf);
         self.notify.notify_waiters();
+        self.space_notify.notify_waiters();
     }
 
     fn mark_overflow(&self) {
         let mut buf = self.buf.lock().unwrap_or_else(|err| err.into_inner());
         buf.overflow = true;
         buf.eof = true;
+        buf.closed = true;
+        drop(buf);
         self.notify.notify_waiters();
+        self.space_notify.notify_waiters();
     }
 }
+
+// No manual `Drop` for `PipeEnd`: every queued chunk carries a
+// `ChildBufferReservation` whose `Drop` releases its shared-budget
+// charge exactly once when the pipe (and its chunks) are dropped.
 
 struct ExitSlot {
     status: Mutex<Option<WaitResult>>,
@@ -152,6 +343,8 @@ pub(crate) struct LiveChild {
     killed: AtomicBool,
     cancel: Arc<Notify>,
     overflow: AtomicBool,
+    /// NCP-19: `unref()`ed children are detached on shutdown, not killed.
+    unref: AtomicBool,
 }
 
 impl LiveChild {
@@ -164,14 +357,52 @@ impl LiveChild {
             .take()
     }
 
+    /// R8: wake every backpressured `spawn_reader` on BOTH pipes at once.
+    /// `mark_eof` sets `closed`, so a reader parked in `PipeEnd::push`
+    /// aborts immediately, drops its `Arc<LiveChild>`/`Arc<PipeEnd>`, and
+    /// releases its queued chunks' shared-budget reservations — instead
+    /// of leaking the reader task, its pipe FDs, and `total_buffered`
+    /// bytes forever. Every kill/timeout/overflow/release/detach/drop
+    /// teardown path calls this (queued chunks stay poppable by JS).
+    fn close_pipes(&self) {
+        if let Some(pipe) = &self.stdout {
+            pipe.mark_eof();
+        }
+        if let Some(pipe) = &self.stderr {
+            pipe.mark_eof();
+        }
+    }
+
+    /// SEC-H1: detach an `unref()`ed child on teardown (NCP-19). Called
+    /// ONLY from drop paths when `unref == true`: signal readers/waiters
+    /// to finish and close the pipe ends so `spawn_reader` tasks
+    /// terminate promptly, then drop the handle WITHOUT killing. The
+    /// command is built without `kill_on_drop`, so dropping the handle
+    /// neither kills the process nor leaks it via `mem::forget`.
+    fn detach_on_drop(&self) {
+        // R3-H1: take the process out FIRST. Setting `kill_flag` while
+        // `Some(proc)` is still in the mutex lets a concurrently woken
+        // waiter see kill==true and SIGKILL the child we are detaching.
+        let _detached = self.take_child();
+        self.kill_flag.store(true, Ordering::Release);
+        self.cancel.notify_waiters();
+        self.close_pipes();
+        // `_detached` (tokio Child without kill_on_drop) drops here: the
+        // OS process keeps running and is reaped by the OS on exit.
+    }
+
     /// Kill and reap without holding `child` across `sleep` or `try_wait`.
     ///
+    /// SEC-H1: ALWAYS kills and reaps — even for `unref()`ed /
+    /// `detached: true` children — whenever reached via explicit
+    /// `child.kill()`, `timeout`, `AbortSignal`, or `maxBuffer` overflow.
     /// The process is moved out of the mutex first. The reap loop owns the
     /// child until `try_wait` observes it, so `Drop` cannot leave a zombie.
     fn kill_and_reap_blocking(&self) {
         self.kill_flag.store(true, Ordering::Release);
         self.killed.store(true, Ordering::Release);
         self.cancel.notify_waiters();
+        self.close_pipes();
         let Some(mut child) = self.take_child() else {
             return;
         };
@@ -195,7 +426,14 @@ impl LiveChild {
 
 impl Drop for LiveChild {
     fn drop(&mut self) {
-        self.kill_and_reap_blocking();
+        // SEC-H1/R3-H1: detach on drop only when `unref && !killed`. If
+        // the caller explicitly called `kill()` (`killed == true`), the
+        // child is ALWAYS killed and reaped on drop even when unref'd.
+        if self.unref.load(Ordering::Acquire) && !self.killed.load(Ordering::Acquire) {
+            self.detach_on_drop();
+        } else {
+            self.kill_and_reap_blocking();
+        }
     }
 }
 
@@ -203,6 +441,10 @@ impl Drop for LiveChild {
 pub(crate) struct NodeChildTable {
     next_id: u32,
     children: HashMap<u32, Arc<LiveChild>>,
+    /// Isolate-wide buffered child-stdio bytes (NCP-10).
+    total_buffered: Arc<AtomicUsize>,
+    /// In-flight async `execFile` operations (SEC-H4.2 shared cap).
+    exec_inflight: Arc<AtomicUsize>,
 }
 
 impl Default for NodeChildTable {
@@ -210,6 +452,8 @@ impl Default for NodeChildTable {
         Self {
             next_id: 1,
             children: HashMap::new(),
+            total_buffered: Arc::new(AtomicUsize::new(0)),
+            exec_inflight: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -217,8 +461,27 @@ impl Default for NodeChildTable {
 impl Drop for NodeChildTable {
     fn drop(&mut self) {
         for (_, child) in self.children.drain() {
-            child.kill_and_reap_blocking();
+            // R3-H1: an unref'd child the caller explicitly killed is
+            // still killed + reaped here, never detached alive.
+            if child.unref.load(Ordering::Acquire) && !child.killed.load(Ordering::Acquire) {
+                child.detach_on_drop();
+            } else {
+                child.kill_and_reap_blocking();
+            }
         }
+    }
+}
+
+/// RAII reservation of one shared `execFile` slot (R3-H3). Dropping the
+/// guard decrements `exec_inflight`, so early returns, failed host calls,
+/// and future cancellation all release the slot exactly once.
+pub(crate) struct ExecSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ExecSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -230,7 +493,11 @@ impl NodeChildTable {
         opts: &SpawnOptions,
     ) -> Result<SpawnStart, SpawnStartError> {
         validate_spawn_inputs(program, args, opts).map_err(SpawnStartError::Validation)?;
-        if self.children.len() >= MAX_STREAMING_CHILDREN {
+        // SEC-H4.2: ONE shared 256-slot cap across streaming spawn and
+        // async `execFile` (`children + exec_inflight`).
+        if self.children.len() + self.exec_inflight.load(Ordering::Acquire)
+            >= MAX_STREAMING_CHILDREN
+        {
             return Err(SpawnStartError::Failed {
                 code: "EMFILE",
                 message: "too many child processes".to_owned(),
@@ -239,7 +506,10 @@ impl NodeChildTable {
         let resolved = resolve_program_for_spawn(program, opts).map_err(spawn_core_error)?;
         let mut cmd = tokio::process::Command::new(&resolved);
         cmd.args(args);
-        cmd.kill_on_drop(true);
+        // SEC-H1: deliberately NO `kill_on_drop(true)` — teardown kills
+        // only ref'd (`!unref`) children explicitly (see `Drop` impls);
+        // unref'd children detach by dropping the handle, never by
+        // `mem::forget` (which leaked the Windows HANDLE / Unix zombie).
         if let Some(cwd) = &opts.cwd {
             cmd.current_dir(cwd);
         }
@@ -249,6 +519,20 @@ impl NodeChildTable {
         if let Some(env) = &opts.env {
             for (key, val) in env {
                 cmd.env(key, val);
+            }
+        }
+        // NCP-01: privilege-drop/identity options (Unix only; the core
+        // validator rejects them elsewhere).
+        #[cfg(unix)]
+        {
+            if let Some(uid) = opts.uid {
+                cmd.uid(uid);
+            }
+            if let Some(gid) = opts.gid {
+                cmd.gid(gid);
+            }
+            if let Some(argv0) = &opts.argv0 {
+                cmd.arg0(argv0);
             }
         }
         cmd.stdin(opts.stdin_mode.to_std());
@@ -269,12 +553,12 @@ impl NodeChildTable {
         let stdin = child.stdin.take();
         let max_buffer = opts.max_buffer;
         let stdout_pipe = if opts.stdout_mode == StdioMode::Pipe {
-            Some(Arc::new(PipeEnd::new()))
+            Some(Arc::new(PipeEnd::new(Arc::clone(&self.total_buffered))))
         } else {
             None
         };
         let stderr_pipe = if opts.stderr_mode == StdioMode::Pipe {
-            Some(Arc::new(PipeEnd::new()))
+            Some(Arc::new(PipeEnd::new(Arc::clone(&self.total_buffered))))
         } else {
             None
         };
@@ -288,6 +572,7 @@ impl NodeChildTable {
             killed: AtomicBool::new(false),
             cancel: Arc::new(Notify::new()),
             overflow: AtomicBool::new(false),
+            unref: AtomicBool::new(false),
         });
         if let (Some(reader), Some(pipe)) = (stdout, stdout_pipe) {
             spawn_reader(reader, pipe, Arc::clone(&live), max_buffer);
@@ -315,11 +600,89 @@ impl NodeChildTable {
         child.killed.store(true, Ordering::Release);
         child.kill_flag.store(true, Ordering::Release);
         child.cancel.notify_waiters();
+        // R8: wake backpressured readers immediately (0 ms).
+        child.close_pipes();
+        // R3-H1: deliver the kill signal synchronously when the process
+        // is still present, instead of relying solely on the waiter
+        // task noticing the flag (which a racing detach could beat).
+        {
+            let mut guard = child.child.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(proc) = guard.as_mut() {
+                let _ = proc.start_kill();
+            }
+        }
         true
     }
 
     pub(crate) fn release(&mut self, id: u32) {
+        // R5-H1: NEVER evict a live (non-exited) child from the table
+        // without killing it — that would bypass the 256-slot cap
+        // (and the process would escape `Table::drop` cleanup apart
+        // from the last-`Arc` drop). A killed-but-not-yet-reaped child
+        // is synchronously reaped first; a live child that was never
+        // killed refuses release entirely (no-op), so a spoofed or
+        // malicious JS call can never evict an active process.
+        let Some(child) = self.children.get(&id).cloned() else {
+            return;
+        };
+        if !child.exit.is_done() {
+            if child.killed.load(Ordering::Acquire) {
+                child.kill_and_reap_blocking();
+            } else {
+                return;
+            }
+        }
+        // R8/H1: wake any reader still backpressured on an unread pipe
+        // BEFORE evicting the table entry, so it drops its
+        // `Arc<LiveChild>`/`Arc<PipeEnd>` and releases `total_buffered`
+        // instead of leaking the task/FDs/budget charge forever. This
+        // covers the already-exited case above, where no kill path ran.
+        child.close_pipes();
         self.children.remove(&id);
+    }
+
+    /// SEC-H4.2/R3-H2: reserves one shared exec slot against the 256 cap.
+    /// Output bytes are NOT pre-reserved here; `execFile` passes
+    /// [`Self::total_budget`] into `spawn_sync_with_budget`, whose readers
+    /// charge ACTUAL retained bytes against the same 64 MiB counter the
+    /// streaming pipes use. Returns `None` (caller fails with `EMFILE`)
+    /// when the slot cap is exhausted.
+    pub(crate) fn try_acquire_exec_slot(&self) -> Option<ExecSlotGuard> {
+        let mut current = self.exec_inflight.load(Ordering::Acquire);
+        loop {
+            if self.children.len() + current >= MAX_STREAMING_CHILDREN {
+                return None;
+            }
+            match self.exec_inflight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ExecSlotGuard {
+                        counter: Arc::clone(&self.exec_inflight),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// The ONE shared 64 MiB budget counter (`total_buffered`) charged by
+    /// both streaming pipes and synchronous `execFile` readers.
+    pub(crate) fn total_budget(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.total_buffered)
+    }
+
+    /// Records `unref()` state (NCP-19). Shutdown paths consult the flag
+    /// and detach (`detach_on_drop`) instead of killing; explicit
+    /// kill/timeout/abort paths always kill via the waiter/`kill()`.
+    pub(crate) fn set_unref(&self, id: u32, unref: bool) {
+        let Some(child) = self.children.get(&id) else {
+            return;
+        };
+        child.unref.store(unref, Ordering::Release);
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -350,28 +713,36 @@ pub(crate) async fn read_child(child: &LiveChild, which: u8) -> ReadChunk {
         return ReadChunk {
             bytes: None,
             overflow: false,
+            reservation: ChildBufferReservation::empty(),
         };
     };
     loop {
         let notified = pipe.notify.notified();
         {
-            let mut buf = pipe.buf.lock().unwrap_or_else(|err| err.into_inner());
-            if let Some(chunk) = buf.chunks.pop_front() {
+            // NCP-17: popping a chunk decrements the buffered-byte total
+            // (cumulative-lifetime accounting killed long-lived children
+            // after 10 MiB of *consumed* output). The shared charge
+            // travels with the chunk's reservation (R3-H2).
+            if let Some((chunk, reservation)) = pipe.pop() {
                 return ReadChunk {
                     bytes: Some(chunk),
                     overflow: false,
+                    reservation,
                 };
             }
+            let buf = pipe.buf.lock().unwrap_or_else(|err| err.into_inner());
             if buf.overflow || child.overflow.load(Ordering::Acquire) {
                 return ReadChunk {
                     bytes: None,
                     overflow: true,
+                    reservation: ChildBufferReservation::empty(),
                 };
             }
             if buf.eof {
                 return ReadChunk {
                     bytes: None,
                     overflow: false,
+                    reservation: ChildBufferReservation::empty(),
                 };
             }
         }
@@ -425,12 +796,36 @@ fn spawn_reader(
                     return;
                 }
                 Ok(n) => {
-                    if pipe.push(&buf[..n], max_buffer) {
-                        child.overflow.store(true, Ordering::Release);
-                        child.kill_flag.store(true, Ordering::Release);
-                        child.cancel.notify_waiters();
-                        pipe.mark_overflow();
-                        return;
+                    match pipe.push(&buf[..n], max_buffer).await {
+                        PushOutcome::Delivered => {}
+                        PushOutcome::Overflow => {
+                            child.overflow.store(true, Ordering::Release);
+                            // Kill synchronously NOW (same rationale as
+                            // Lite): dropping this reader must not let the
+                            // child EPIPE-exit before the waiter acts.
+                            child.killed.store(true, Ordering::Release);
+                            child.kill_flag.store(true, Ordering::Release);
+                            child.cancel.notify_waiters();
+                            {
+                                let mut guard =
+                                    child.child.lock().unwrap_or_else(|err| err.into_inner());
+                                if let Some(proc) = guard.as_mut() {
+                                    let _ = proc.start_kill();
+                                }
+                            }
+                            // R8: close the SIBLING pipe too, so its
+                            // reader never stays parked backpressured on
+                            // a dead child (then flag this pipe overflow).
+                            child.close_pipes();
+                            pipe.mark_overflow();
+                            return;
+                        }
+                        PushOutcome::Aborted => {
+                            // Killed/dropped while backpressured: stop
+                            // quietly (no overflow flag).
+                            pipe.mark_eof();
+                            return;
+                        }
                     }
                 }
                 Err(_) => {
@@ -443,8 +838,11 @@ fn spawn_reader(
 }
 
 fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) {
-    let deadline = timeout_ms
-        .and_then(|ms| tokio::time::Instant::now().checked_add(Duration::from_millis(ms)));
+    // NCP-15: `timeout: 0` means no timeout, never an expired deadline.
+    let deadline = match timeout_ms {
+        Some(ms) if ms > 0 => tokio::time::Instant::now().checked_add(Duration::from_millis(ms)),
+        _ => None,
+    };
     tokio::spawn(async move {
         loop {
             if child.exit.is_done() {
@@ -454,8 +852,15 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) {
             if timed_out {
                 child.killed.store(true, Ordering::Release);
                 child.kill_flag.store(true, Ordering::Release);
+                // R8: timeout teardown wakes backpressured readers now.
+                child.close_pipes();
             }
             let kill = child.kill_flag.load(Ordering::Acquire);
+            if kill {
+                // R8: any kill observed here (timeout/abort/overflow)
+                // also wakes readers parked on an unread pipe.
+                child.close_pipes();
+            }
             let polled = {
                 let mut guard = child.child.lock().unwrap_or_else(|err| err.into_inner());
                 let waited = match guard.as_mut() {
@@ -495,6 +900,8 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) {
                     _ = tokio::time::sleep_until(at) => {
                         child.killed.store(true, Ordering::Release);
                         child.kill_flag.store(true, Ordering::Release);
+                        // R8: timeout teardown wakes backpressured readers.
+                        child.close_pipes();
                     }
                     _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                 }
@@ -554,5 +961,197 @@ fn io_code(err: &io::Error) -> &'static str {
         ErrorKind::NotFound => "ENOENT",
         ErrorKind::PermissionDenied => "EACCES",
         _ => "EIO",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pipe() -> (Arc<PipeEnd>, Arc<AtomicUsize>) {
+        let shared = Arc::new(AtomicUsize::new(0));
+        (Arc::new(PipeEnd::new(Arc::clone(&shared))), shared)
+    }
+
+    /// R8: a chunk blocked with NO consumption overflows at the bounded
+    /// stall deadline instead of parking the reader forever.
+    #[tokio::test]
+    async fn push_stall_without_consumption_overflows() {
+        let (pipe, _shared) = test_pipe();
+        assert!(matches!(
+            pipe.push(&[1u8; 8], 8).await,
+            PushOutcome::Delivered
+        ));
+        let blocked = Arc::clone(&pipe);
+        let outcome = tokio::time::timeout(Duration::from_secs(10), async move {
+            blocked.push(&[2u8; 8], 8).await
+        })
+        .await
+        .expect("blocked push must resolve via the stall deadline");
+        assert!(matches!(outcome, PushOutcome::Overflow));
+    }
+
+    /// R8: single chunk larger than `maxBuffer` (incl. zero) overflows
+    /// immediately, without waiting for the stall deadline.
+    #[tokio::test]
+    async fn push_oversized_chunk_overflows_immediately() {
+        let (pipe, _shared) = test_pipe();
+        let outcome = tokio::time::timeout(Duration::from_secs(1), pipe.push(&[1u8; 8], 0))
+            .await
+            .expect("oversized chunk must not wait");
+        assert!(matches!(outcome, PushOutcome::Overflow));
+    }
+
+    /// R8: `close_pipes()` (the release/kill/detach wake) aborts a
+    /// backpressured push in 0 ms rather than at the stall deadline.
+    #[tokio::test]
+    async fn mark_eof_wakes_backpressured_push() {
+        let (pipe, _shared) = test_pipe();
+        assert!(matches!(
+            pipe.push(&[1u8; 8], 8).await,
+            PushOutcome::Delivered
+        ));
+        let blocked = Arc::clone(&pipe);
+        let handle = tokio::spawn(async move { blocked.push(&[2u8; 8], 8).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        pipe.mark_eof();
+        let outcome = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("push must wake on close")
+            .expect("push task joins");
+        assert!(matches!(outcome, PushOutcome::Aborted));
+    }
+
+    /// R9: a REAL blocked push on a full pipe, with a fast 120 ms stall
+    /// limit, succeeds only because each partial pop (16 B every 60 ms)
+    /// resets the deadline: the 48 B producer chunk needs 3 pops to fit
+    /// in the 64 B pipe, so it stays blocked ~180 ms in total — past a
+    /// single 120 ms window. Without deadline-reset on partial
+    /// progress it would overflow; with it, every byte delivers cleanly.
+    /// The opposite case (no pops for >120 ms) deterministically
+    /// overflows.
+    #[tokio::test]
+    async fn push_with_active_consumption_delivers() {
+        let (pipe, _shared) = test_pipe();
+        // Fill the pipe to max_buffer: 4 x 16 B = 64 B.
+        for value in [1u8, 2, 3, 4] {
+            assert!(matches!(
+                pipe.push(&[value; 16], 64).await,
+                PushOutcome::Delivered
+            ));
+        }
+        let stall_limit = Duration::from_millis(120);
+        let producer_pipe = Arc::clone(&pipe);
+        let producer = tokio::spawn(async move {
+            producer_pipe
+                .push_with_stall_limit(&[9u8; 48], 64, stall_limit)
+                .await
+        });
+        // R10: synchronize EACH partial pop with the producer
+        // re-entering its blocked wait before the next pop. Blocked #1
+        // at total=64; after pop #1 (48) the producer wakes, resets its
+        // stall deadline, sees 48+48>64 and re-enters blocked #2;
+        // likewise #3 at 32; after pop #3 (16) the 48 B chunk fits.
+        async fn wait_blocked(pipe: &PipeEnd, expected: usize) {
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while pipe.blocked_count() < expected {
+                assert!(
+                    tokio::time::Instant::now() < wait_deadline,
+                    "producer must re-enter blocked wait #{expected}"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+        // R9 entry signal, then R10 blocked_count confirmation for #1.
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pipe.is_waiting_for_space() {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "producer must enter its blocked wait"
+            );
+            tokio::task::yield_now().await;
+        }
+        wait_blocked(&pipe, 1).await;
+        let started = tokio::time::Instant::now();
+        let consumer_pipe = Arc::clone(&pipe);
+        let consumer = tokio::spawn(async move {
+            let mut popped = Vec::new();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let (chunk, _reservation) = consumer_pipe
+                .pop()
+                .expect("consumer pop must free a 16 B chunk");
+            assert_eq!(chunk.len(), 16);
+            popped.extend_from_slice(&chunk);
+            wait_blocked(&consumer_pipe, 2).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let (chunk, _reservation) = consumer_pipe
+                .pop()
+                .expect("consumer pop must free a 16 B chunk");
+            assert_eq!(chunk.len(), 16);
+            popped.extend_from_slice(&chunk);
+            wait_blocked(&consumer_pipe, 3).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let (chunk, _reservation) = consumer_pipe
+                .pop()
+                .expect("consumer pop must free a 16 B chunk");
+            assert_eq!(chunk.len(), 16);
+            popped.extend_from_slice(&chunk);
+            popped
+        });
+        let outcome = tokio::time::timeout(Duration::from_secs(5), producer)
+            .await
+            .expect("blocked producer must resolve")
+            .expect("producer task joins");
+        assert!(
+            matches!(outcome, PushOutcome::Delivered),
+            "partial pops every 60ms must reset the 120ms stall deadline"
+        );
+        assert!(
+            pipe.blocked_count() >= 3,
+            "producer must actually have blocked, blocked_count={}",
+            pipe.blocked_count()
+        );
+        assert!(
+            started.elapsed() > stall_limit,
+            "producer must have stayed blocked across >1 stall window, took {:?}",
+            started.elapsed()
+        );
+        let mut delivered = consumer.await.expect("consumer task joins");
+        // Remaining queued chunks: the un-popped 4th fill chunk, then
+        // the producer chunk delivered cleanly behind it.
+        let (chunk, _reservation) = pipe.pop().expect("4th fill chunk must be queued");
+        assert_eq!(chunk, vec![4u8; 16]);
+        delivered.extend_from_slice(&chunk);
+        let (chunk, _reservation) = pipe.pop().expect("producer chunk must be queued");
+        assert_eq!(chunk, vec![9u8; 48]);
+        delivered.extend_from_slice(&chunk);
+        let mut expected = Vec::new();
+        for value in [1u8, 2, 3, 4, 9] {
+            let repeat = if value == 9 { 48 } else { 16 };
+            expected.extend_from_slice(&[value; 48][..repeat]);
+        }
+        assert_eq!(delivered, expected, "every byte must deliver cleanly");
+
+        // No consumption for >120 ms: the blocked push overflows.
+        let (pipe, _shared) = test_pipe();
+        for _ in 0..4 {
+            assert!(matches!(
+                pipe.push(&[1u8; 16], 64).await,
+                PushOutcome::Delivered
+            ));
+        }
+        let started = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            pipe.push_with_stall_limit(&[9u8; 48], 64, Duration::from_millis(120)),
+        )
+        .await
+        .expect("unconsumed blocked push must resolve via the stall deadline");
+        assert!(matches!(outcome, PushOutcome::Overflow));
+        assert!(
+            started.elapsed() >= Duration::from_millis(120),
+            "overflow must land at/after the 120ms stall limit, took {:?}",
+            started.elapsed()
+        );
     }
 }

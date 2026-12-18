@@ -388,7 +388,10 @@ test("node:child_process spawnSync and execFileSync handle stdout, stderr, exit 
         assert.strictEquals(timedOut.timedOut, true);
 
         const overflow = spawnSync(argv[0], [bigScript], { maxBuffer: 64 });
-        assert.strictEquals(overflow.status, 0);
+        // NCP-16: truncation is an ENOBUFS failure with status null (Node),
+        // never a silent status-0 success.
+        assert.strictEquals(overflow.status, null);
+        assert.strictEquals(overflow.error.code, "ENOBUFS");
         assert.strictEquals(overflow.stdout.length, 64);
     } finally {
         rmSync(dir, { recursive: true, force: true });

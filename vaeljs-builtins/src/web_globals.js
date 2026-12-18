@@ -179,7 +179,17 @@ function installWebGlobals(nodeModules) {
     defineGlobal("MessagePort", readExport(webBag, "MessagePort"), false);
     defineGlobal("BroadcastChannel", readExport(webBag, "BroadcastChannel"), false);
 
-    const timersMod = readModule("node:timers");
+    // NTIM-01/NPERF-02: the embedder blocklist must also remove globals
+    // backed by blocked modules. When the bootstrap object carries the
+    // blocklist-aware `__vaelGetBuiltin`, resolve `node:timers` and
+    // `node:perf_hooks` through it instead of the raw module map —
+    // blocking `node:timers` (which also blocks `node:timers/promises`)
+    // must not leak `globalThis.setTimeout`/`setInterval`.
+    const getBuiltinForGlobals = readModule("__vaelGetBuiltin");
+    let timersMod = readModule("node:timers");
+    if (typeof getBuiltinForGlobals === "function") {
+        timersMod = getBuiltinForGlobals("node:timers") ?? undefined;
+    }
     const timerSetTimeout = readExport(timersMod, "setTimeout");
     const timerClearTimeout = readExport(timersMod, "clearTimeout");
     installExport(timersMod, "setTimeout", true);
@@ -187,12 +197,7 @@ function installWebGlobals(nodeModules) {
     installExport(timersMod, "setInterval", true);
     installExport(timersMod, "clearInterval", true);
 
-    // The embedder blocklist must also remove the `performance` global
-    // surface (NPERF-02): when the bootstrap object carries the
-    // blocklist-aware `__vaelGetBuiltin`, resolve `node:perf_hooks`
-    // through it instead of the raw module map.
     let perfMod = readModule("node:perf_hooks");
-    const getBuiltinForGlobals = readModule("__vaelGetBuiltin");
     if (typeof getBuiltinForGlobals === "function") {
         perfMod = getBuiltinForGlobals("node:perf_hooks") ?? undefined;
     }

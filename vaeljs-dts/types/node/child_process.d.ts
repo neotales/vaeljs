@@ -6,7 +6,9 @@
  * Enabled by default unless `--no-node-compat` is passed.
  *
  * For safety, executables are invoked directly without spawning a shell;
- * passing `shell: true` fails with `ERR_UNSUPPORTED`.
+ * passing `shell: true` fails with `ERR_UNSUPPORTED`. On Windows, bare
+ * `.bat`/`.cmd` names are refused instead of being executed through
+ * `cmd.exe` implicitly (Node CVE-2024-27980 hardening).
  *
  * @example
  * ```ts
@@ -48,6 +50,10 @@ declare module "node:child_process" {
      * overrides and deletions made before the call. Providing `env` replaces
      * that snapshot completely; parent overrides are not merged in.
      *
+     * Inherited values are rebuilt from JS strings: POSIX env values that
+     * are not valid UTF-8 are lossily replaced (U+FFFD), unlike Node's
+     * byte-exact `envp` passthrough (documented limitation).
+     *
      * @since 0.0.0-alpha.0
      */
     env?: Record<string, string | undefined>;
@@ -66,9 +72,62 @@ declare module "node:child_process" {
     /**
      * Maximum execution duration in milliseconds before killing and reaping the child process.
      *
+     * `0` (like Node) disables the timeout entirely.
+     *
      * @since 0.0.0-alpha.0
      */
     timeout?: number;
+    /**
+     * Abort signal honoured by async `spawn` only (Node ignores it for
+     * `spawnSync`/`execFile`/`execFileSync`): a pre-aborted signal fails
+     * the spawn with an `AbortError`; a later abort kills the child and
+     * emits `error` with `name = "AbortError"`, `code = "ABORT_ERR"`.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    signal?: AbortSignal;
+    /**
+     * Real user ID to run the child as (Unix only). Forwarded to the OS —
+     * never silently ignored; a refused privilege drop fails the spawn.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    uid?: number;
+    /**
+     * Real group ID to run the child as (Unix only).
+     *
+     * @since 0.0.0-alpha.2
+     */
+    gid?: number;
+    /**
+     * Supplementary group IDs for the child (Unix only).
+     *
+     * Auxiliary group switching is unsupported in vaeljs: passing any
+     * `groups` value (including an empty array) throws `ERR_UNSUPPORTED`
+     * instead of silently inheriting the parent's supplementary groups.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    groups?: readonly number[];
+    /**
+     * `argv[0]` for the child (Unix only).
+     *
+     * @since 0.0.0-alpha.2
+     */
+    argv0?: string;
+    /**
+     * Detached mode: async `spawn` also calls `unref()` on the child.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    detached?: boolean;
+    /**
+     * Accepted for compatibility; VaelJS always kills with SIGKILL on Unix
+     * (see `ChildProcess.kill`), so this value does not change the signal.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    killSignal?: string | number;
     /**
      * Maximum bytes captured per output stream (`stdout` and `stderr`, default 10 MiB).
      *
@@ -153,6 +212,19 @@ declare module "node:child_process" {
      * @since 0.0.0-alpha.0
      */
     timedOut: boolean;
+    /**
+     * OS process id of the spawned child, or `undefined` when the spawn
+     * failed before a process existed.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    pid: number | undefined;
+    /**
+     * `[null, stdout, stderr]` (mirrors Node's `output` slot layout).
+     *
+     * @since 0.0.0-alpha.2
+     */
+    output: [null, T, T];
   }
 
   /**
@@ -527,6 +599,25 @@ declare module "node:child_process" {
      */
     unref(): void;
     /**
+     * Send a message over the IPC channel. IPC is not implemented in
+     * VaelJS, so this always throws `ERR_UNSUPPORTED`.
+     *
+     * @throws {Error} with `code = "ERR_UNSUPPORTED"` always.
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     *
+     * const child = spawn("echo", { stdio: "ignore" });
+     * try {
+     *   child.send({ hello: "world" });
+     * } catch (err) {
+     *   console.log((err as { code?: string }).code); // "ERR_UNSUPPORTED"
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    send(message: unknown, sendHandle?: unknown, options?: unknown, callback?: (error: Error | null) => void): boolean;
+    /**
      * Register a listener for `'spawn'`, `'exit'`, `'close'`, `'error'`, or any other event.
      *
      * `'exit'` and `'close'` receive `(code, signal)`. `'error'` receives an `Error`.
@@ -794,7 +885,7 @@ declare module "node:child_process" {
    * ```
    * @since 0.0.0-alpha.14
    */
-  export function execSync(command: string, options?: ChildProcessOptions): Uint8Array | string | null;
+  export function execSync(command: string, options?: ChildProcessOptions): never;
 
   /**
    * Execute a shell command string (disabled by VaelJS security policy).
@@ -825,7 +916,31 @@ declare module "node:child_process" {
     command: string,
     optionsOrCallback?: ChildProcessOptions | ((error: Error | null, stdout: Uint8Array | string | null, stderr: Uint8Array | string | null) => void),
     callback?: (error: Error | null, stdout: Uint8Array | string | null, stderr: Uint8Array | string | null) => void,
-  ): ChildProcess | Promise<{ stdout: Uint8Array | string | null; stderr: Uint8Array | string | null }> | undefined;
+  ): never;
+
+  /**
+   * Fork a Node.js child process with an IPC channel (not implemented).
+   *
+   * VaelJS has no IPC transport, so this always throws `ERR_UNSUPPORTED`
+   * with a clear diagnostic instead of failing as an undefined export.
+   *
+   * @param modulePath Path to the module to run in the child.
+   * @param args Argument list passed to the child.
+   * @param options Fork options (only validated before the throw).
+   * @throws {Error} with `code = "ERR_UNSUPPORTED"` always.
+   * @example
+   * ```ts
+   * import { fork } from "node:child_process";
+   *
+   * try {
+   *   fork("worker.mjs");
+   * } catch (err) {
+   *   console.log((err as { code?: string }).code); // "ERR_UNSUPPORTED"
+   * }
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function fork(modulePath: string, args?: readonly string[], options?: ChildProcessOptions): never;
 
   /**
    * Default export mirroring `node:child_process` named exports.
@@ -847,6 +962,8 @@ declare module "node:child_process" {
     spawn: typeof spawn;
     /** Streaming child class. @since 0.0.0-alpha.12 */
     ChildProcess: typeof ChildProcess;
+    /** Fork with IPC (always throws `ERR_UNSUPPORTED`). @since 0.0.0-alpha.2 */
+    fork: typeof fork;
   };
   /**
    * Default export object providing `{ spawnSync, execFileSync, execFile }`.

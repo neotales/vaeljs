@@ -173,7 +173,7 @@ pub mod win32;
 pub(crate) fn windows_file_is_regular_disk(file: &std::fs::File) -> bool {
     use std::os::windows::io::AsRawHandle as _;
 
-    unsafe extern "C" {
+    unsafe extern "system" {
         fn GetFileType(handle: *mut std::ffi::c_void) -> u32;
     }
     const FILE_TYPE_DISK: u32 = 1;

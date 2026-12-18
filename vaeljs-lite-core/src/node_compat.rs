@@ -42,7 +42,8 @@ use vaeljs_node_core::buffer::{
     is_ascii as buf_is_ascii, is_utf8 as buf_is_utf8, try_encode as buf_try_encode, utf16le_units,
 };
 use vaeljs_node_core::child_process::{
-    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, SpawnOutput, StdioMode, spawn_sync,
+    ChildBufferReservation, DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, SpawnOutput,
+    StdioMode, spawn_sync, spawn_sync_with_budget,
 };
 use vaeljs_node_core::crypto::Zeroizing;
 use vaeljs_node_core::crypto::cipher::{
@@ -488,6 +489,8 @@ const CHILD_PROCESS_EXPORTS: &[&str] = &[
     "spawn",
     #[cfg(not(target_arch = "wasm32"))]
     "ChildProcess",
+    #[cfg(not(target_arch = "wasm32"))]
+    "fork",
 ];
 const BUFFER_EXPORTS: &[&str] = &[
     "Buffer",
@@ -4314,7 +4317,66 @@ fn parse_spawn_options<'js>(
         let Some(ms) = timeout_val.as_number() else {
             return Err(Exception::throw_type(ctx, "timeout must be a number"));
         };
-        spawn_opts.timeout_ms = Some(ms as u64);
+        // NCP-15: timeout 0 means no timeout.
+        if ms > 0.0 {
+            spawn_opts.timeout_ms = Some(ms as u64);
+        }
+    }
+
+    // NCP-01/R3-L1: forward privilege-drop/identity options, never drop
+    // them, and never saturating-truncate: only finite integers in
+    // `0..=u32::MAX` may become a `uid`/`gid` (4294967296 must NOT wrap
+    // to root 0, 1.5 must NOT truncate to 1).
+    for (field, target) in [("uid", &mut spawn_opts.uid), ("gid", &mut spawn_opts.gid)] {
+        let val: Value<'js> = opts_obj.get(field)?;
+        if !val.is_undefined() && !val.is_null() {
+            let Some(n) = val.as_number() else {
+                return Err(Exception::throw_type(
+                    ctx,
+                    &format!("options.{field} must be a number"),
+                ));
+            };
+            if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 || n.fract() != 0.0 {
+                return Err(throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    &format!(
+                        "The value of \"options.{field}\" is out of range. It must be an integer in the range 0..4294967295"
+                    ),
+                ));
+            }
+            *target = Some(n as u32);
+        }
+    }
+    // R3-L1: reject ANY non-undefined/non-null `groups` immediately,
+    // WITHOUT looping 0..count (a fake `{length: 1e9}` must not spin):
+    // non-arrays fail type validation; arrays throw ERR_UNSUPPORTED
+    // because supplementary groups cannot be applied (never silently
+    // inherit the parent's groups).
+    let groups_val: Value<'js> = opts_obj.get("groups")?;
+    if !groups_val.is_undefined() && !groups_val.is_null() {
+        if !groups_val.is_array() {
+            return Err(throw_with_code(
+                ctx,
+                Some("TypeError"),
+                Some("ERR_INVALID_ARG_TYPE"),
+                "The \"options.groups\" property must be of type array",
+            ));
+        }
+        return Err(throw_with_code(
+            ctx,
+            None,
+            Some("ERR_UNSUPPORTED"),
+            "options.groups is not supported in vaeljs",
+        ));
+    }
+    let argv0_val: Value<'js> = opts_obj.get("argv0")?;
+    if !argv0_val.is_undefined() && !argv0_val.is_null() {
+        let Some(s) = argv0_val.as_string() else {
+            return Err(Exception::throw_type(ctx, "argv0 must be a string"));
+        };
+        spawn_opts.argv0 = Some(s.to_string()?);
     }
 
     let max_buf_val: Value<'js> = opts_obj.get("maxBuffer")?;
@@ -4343,7 +4405,8 @@ fn spawn_outcome_to_js<'js>(
     let res_obj = Object::new(ctx.clone())?;
     match outcome {
         Ok(out) => {
-            match out.status {
+            // NCP-16: truncated output is ENOBUFS with `status: null`.
+            match if out.truncated { None } else { out.status } {
                 Some(code) => res_obj.set("status", code)?,
                 None => res_obj.set("status", Value::new_null(ctx.clone()))?,
             }
@@ -4353,7 +4416,14 @@ fn spawn_outcome_to_js<'js>(
             }
             res_obj.set("stdout", TypedArray::<u8>::new(ctx.clone(), out.stdout)?)?;
             res_obj.set("stderr", TypedArray::<u8>::new(ctx.clone(), out.stderr)?)?;
-            if out.timed_out {
+            if out.budget_exceeded {
+                // R3-H2: shared-budget exhaustion (not per-child maxBuffer).
+                res_obj.set("errorCode", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")?;
+                res_obj.set("errorMessage", "child stdio exceeded maximum total buffer")?;
+            } else if out.truncated {
+                res_obj.set("errorCode", "ENOBUFS")?;
+                res_obj.set("errorMessage", "child stdio exceeded maxBuffer")?;
+            } else if out.timed_out {
                 res_obj.set("errorCode", "ETIMEDOUT")?;
                 res_obj.set("errorMessage", "Command timed out")?;
             } else {
@@ -4361,6 +4431,8 @@ fn spawn_outcome_to_js<'js>(
                 res_obj.set("errorMessage", Value::new_null(ctx.clone()))?;
             }
             res_obj.set("timedOut", out.timed_out)?;
+            res_obj.set("truncated", out.truncated)?;
+            res_obj.set("pid", out.pid)?;
             Ok(Ok(res_obj))
         }
         Err(err)
@@ -4379,6 +4451,8 @@ fn spawn_outcome_to_js<'js>(
             res_obj.set("errorCode", node_error_code_str(&err))?;
             res_obj.set("errorMessage", err.to_string())?;
             res_obj.set("timedOut", false)?;
+            res_obj.set("truncated", false)?;
+            res_obj.set("pid", 0u32)?;
             Ok(Ok(res_obj))
         }
         Err(err) => Ok(Err(err)),
@@ -7584,13 +7658,16 @@ fn post_child_read<'js>(
     crate::node_child_spawn::note_op(child, op_id);
     drop(reactor_ref);
     let poster_completions = Arc::clone(&completions);
+    let poster_child = Arc::clone(child);
     let poster = Box::new(move |chunk| {
         poster_completions.push_resolve(op_id, Box::new(move |ctx| read_chunk_to_js(ctx, chunk)));
+        crate::node_child_spawn::forget_op(&poster_child, op_id);
     });
     if let crate::node_child_spawn::ArmRead::Ready(chunk) =
         crate::node_child_spawn::arm_read(child, which, poster)
     {
         completions.push_resolve(op_id, Box::new(move |ctx| read_chunk_to_js(ctx, chunk)));
+        crate::node_child_spawn::forget_op(child, op_id);
     }
     Ok(promise.into_value())
 }
@@ -7609,15 +7686,23 @@ fn post_child_wait<'js>(
     crate::node_child_spawn::note_op(child, op_id);
     drop(reactor_ref);
     let poster_completions = Arc::clone(&completions);
+    let poster_child = Arc::clone(child);
     let poster = Box::new(move |waited| {
         poster_completions.push_resolve(op_id, Box::new(move |ctx| wait_result_to_js(ctx, waited)));
+        crate::node_child_spawn::forget_op(&poster_child, op_id);
     });
     if let Some(waited) = crate::node_child_spawn::arm_wait(child, poster) {
         completions.push_resolve(op_id, Box::new(move |ctx| wait_result_to_js(ctx, waited)));
+        crate::node_child_spawn::forget_op(child, op_id);
     }
     Ok(promise.into_value())
 }
 
+/// Runs blocking child work (currently stdin writes) on a dedicated
+/// thread that posts its completion directly (NCP-06: a write blocked on
+/// a slow child must not pin a shared worker-pool thread other async
+/// operations depend on). Writable serializes writes per child, so at
+/// most one such thread runs per child at a time.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_child_worker<'js, T: Send + 'static>(
     ctx: &Ctx<'js>,
@@ -7631,19 +7716,25 @@ fn spawn_child_worker<'js, T: Send + 'static>(
     let (op_id, promise) =
         reactor_ref.create_promise(ctx, crate::node_child_spawn::is_unref(child), None)?;
     crate::node_child_spawn::note_op(child, op_id);
-    let job = Box::new(move || {
-        let output = work();
-        completions.push_resolve(op_id, Box::new(move |ctx| to_js(ctx, output)));
-    });
-    if let Err(err) = reactor_ref.spawn_worker(job) {
+    drop(reactor_ref);
+    let done_child = Arc::clone(child);
+    let spawned = std::thread::Builder::new()
+        .name("vael-lite-child-write".to_owned())
+        .spawn(move || {
+            let output = work();
+            completions.push_resolve(op_id, Box::new(move |ctx| to_js(ctx, output)));
+            crate::node_child_spawn::forget_op(&done_child, op_id);
+        });
+    if let Err(err) = spawned {
+        let mut reactor_ref = reactor.borrow_mut();
         let _ = reactor_ref.cancel_op(op_id);
-        let msg = match err {
-            crate::reactor::WorkerDispatchError::QueueFull => {
-                "too many pending asynchronous operations"
-            }
-            crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
-        };
-        let val = make_error_value(ctx, None, Some("EAGAIN"), msg)?;
+        crate::node_child_spawn::forget_op(child, op_id);
+        let val = make_error_value(
+            ctx,
+            None,
+            Some("EAGAIN"),
+            &format!("failed to spawn child writer thread: {err}"),
+        )?;
         return rejected_promise(ctx, val);
     }
     Ok(promise.into_value())
@@ -7654,6 +7745,10 @@ fn read_chunk_to_js<'js>(
     ctx: &Ctx<'js>,
     chunk: crate::node_child_spawn::ReadChunk,
 ) -> Result<crate::reactor::JsOutcome<'js>> {
+    // R3-H2: keep the reservation alive until the `TypedArray` below
+    // has been constructed — the charge is released only when this
+    // completion closure returns.
+    let _reservation = chunk.reservation;
     let obj = Object::new(ctx.clone())?;
     match chunk.bytes {
         Some(bytes) => obj.set("chunk", TypedArray::<u8>::new(ctx.clone(), bytes)?)?,
@@ -7777,12 +7872,31 @@ fn host_child_stdin_write<'js>(
             make_error_value(&ctx, None, Some("EPIPE"), "child stdin is closed")?,
         );
     };
+    // SEC-H4.3/R3-H3: at most one native writer thread per child.
+    // Looping `child.stdin._write(...)` against a non-reading child
+    // rejects with EAGAIN instead of spawning unbounded OS threads.
+    // The RAII guard moves into the worker closure, so `create_promise`
+    // or thread-spawn failure still resets `stdin_write_inflight`.
+    let Some(stdin_guard) = crate::node_child_spawn::try_acquire_stdin_write(&child) else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(
+                &ctx,
+                None,
+                Some("EAGAIN"),
+                "child stdin write already in flight",
+            )?,
+        );
+    };
     let worker = Arc::clone(&child);
     spawn_child_worker(
         &ctx,
         reactor,
         &child,
-        move || crate::node_child_spawn::write_stdin(&worker, &bytes),
+        move || {
+            let _stdin_guard = stdin_guard;
+            crate::node_child_spawn::write_stdin(&worker, &bytes)
+        },
         |ctx, res| match res {
             Ok(n) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_int(
                 ctx.clone(),
@@ -7892,20 +8006,73 @@ fn host_child_set_ref(
 fn host_child_exec_file_async<'js>(
     ctx: Ctx<'js>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
     command: String,
     args: Array<'js>,
     opts_obj: Object<'js>,
 ) -> Result<Value<'js>> {
     let (args_vec, spawn_opts) = parse_spawn_options(&ctx, args, opts_obj)?;
-    spawn_node_async(
-        &ctx,
-        reactor,
-        move || spawn_sync(&command, &args_vec, &spawn_opts),
-        |ctx, outcome| match spawn_outcome_to_js(ctx, outcome)? {
-            Ok(obj) => Ok(crate::reactor::JsOutcome::Resolve(obj.into_value())),
-            Err(err) => core_error_outcome(ctx, err),
-        },
-    )
+    // NCP-05: run the (potentially long-lived) child on a dedicated
+    // thread that posts its completion, NOT on the shared worker pool —
+    // a fan-out of `execFile` calls previously pinned every pool worker
+    // for the children's lifetimes and starved fs/DNS/crypto completions.
+    // In-flight execFile operations are capped with streaming children.
+    // SEC-H4.2/R3-H2+H3: the RAII slot guard moves into the worker
+    // thread (any failure drops it and releases the slot), and readers
+    // charge ACTUAL retained bytes against the ONE shared 64 MiB
+    // `total_buffered` counter. The buffer reservation moves into the
+    // CompletionQueue closure, staying charged until the JS callback
+    // has consumed and converted the output.
+    let (exec_guard, budget) = {
+        let guard = table.lock().unwrap_or_else(|err| err.into_inner());
+        match guard.try_acquire_exec_slot() {
+            Some(slot) => (slot, guard.total_budget()),
+            None => {
+                let val = make_error_value(&ctx, None, Some("EMFILE"), "too many child processes")?;
+                return rejected_promise(&ctx, val);
+            }
+        }
+    };
+    let mut reactor_ref = reactor.borrow_mut();
+    let completions = reactor_ref.completions_handle();
+    let (op_id, promise) = reactor_ref.create_promise(&ctx, false, None)?;
+    drop(reactor_ref);
+    let spawned = std::thread::Builder::new()
+        .name("vael-lite-execfile".to_owned())
+        .spawn(move || {
+            let _exec_guard = exec_guard;
+            let (outcome, reservation): (
+                std::result::Result<SpawnOutput, NodeCoreError>,
+                ChildBufferReservation,
+            ) = match spawn_sync_with_budget(&command, &args_vec, &spawn_opts, Some(&budget)) {
+                Ok((out, reservation)) => (Ok(out), reservation),
+                Err(err) => (Err(err), ChildBufferReservation::empty()),
+            };
+            completions.push_resolve(
+                op_id,
+                Box::new(move |ctx| {
+                    let _reservation = reservation;
+                    match spawn_outcome_to_js(ctx, outcome)? {
+                        Ok(obj) => Ok(crate::reactor::JsOutcome::Resolve(obj.into_value())),
+                        Err(err) => core_error_outcome(ctx, err),
+                    }
+                }),
+            );
+        });
+    if let Err(err) = spawned {
+        // The closure (and its slot guard) was dropped by the failed
+        // spawn, releasing the slot exactly once.
+        let mut reactor_ref = reactor.borrow_mut();
+        let _ = reactor_ref.cancel_op(op_id);
+        let val = make_error_value(
+            &ctx,
+            None,
+            Some("EAGAIN"),
+            &format!("failed to spawn execFile thread: {err}"),
+        )?;
+        return rejected_promise(&ctx, val);
+    }
+    Ok(promise.into_value())
 }
 
 // ---------------------------------------------------------------------------
@@ -10196,6 +10363,16 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
+    // SEC-M1: pass `blockedBuiltins` BEFORE `factory.call` (matching V8)
+    // so `node_compat.js` populates the blocked set that
+    // `timers.promises` / `util.promisify.custom` gating reads.
+    {
+        let blocked_list = rquickjs::Array::new(ctx.clone())?;
+        for (index, specifier) in blocked_builtins.iter().enumerate() {
+            blocked_list.set(index, rquickjs::String::from_str(ctx.clone(), specifier)?)?;
+        }
+        host.set("blockedBuiltins", blocked_list)?;
+    }
     {
         // Register AsyncLocalStorage capture/restore pairs into the private
         // telemetry promise-hook multiplexer so ALS and vael:trace contexts
@@ -11339,12 +11516,29 @@ pub(super) fn install<'js>(
             )?;
         }
 
-        bind_reactor!(
-            "childExecFileAsync",
-            |ctx, r, command: String, args: Array<'js>, opts_obj: Object<'js>| {
-                host_child_exec_file_async(ctx, r, command, args, opts_obj)
-            }
-        );
+        {
+            let table = Arc::clone(&child_table);
+            let reactor_exec = Rc::clone(reactor);
+            host.set(
+                "childExecFileAsync",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          command: String,
+                          args: Array<'js>,
+                          opts_obj: Object<'js>| {
+                        host_child_exec_file_async(
+                            ctx,
+                            &reactor_exec,
+                            &table,
+                            command,
+                            args,
+                            opts_obj,
+                        )
+                    },
+                )?,
+            )?;
+        }
         {
             let table = Arc::clone(&child_table);
             host.set(
@@ -12169,6 +12363,9 @@ pub(super) fn install_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let root = Object::new(ctx.clone())?;
     root.set("node:process", state.process.clone().restore(ctx)?)?;
     root.set("node:buffer", state.buffer.clone().restore(ctx)?)?;
+    // NTIM-01: blocklist-aware lookup so the node-globals installer can
+    // drop `setImmediate`/`clearImmediate` when `node:timers` is blocked.
+    root.set("__vaelGetBuiltin", state.get_builtin.clone().restore(ctx)?)?;
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
     root.set("node:timers", state.timers.clone().restore(ctx)?)?;
     static NODE_GLOBALS_SCRIPT: OnceLock<&'static str> = OnceLock::new();

@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use rquickjs::{Ctx, Exception, Function, Persistent, Result};
+use rquickjs::{Ctx, Exception, Function, Persistent, Result, object::Property};
 
 /// Maximum number of concurrently active host timers per QuickJS runtime.
 #[cfg_attr(
@@ -62,9 +62,45 @@ struct TimerEntry {
 
 #[derive(Debug)]
 struct ImmediateEntry {
-    id: u64,
     callback: Persistent<Function<'static>>,
     unref: bool,
+}
+
+/// Throws the shared active-timer cap error (NTIM-19): a `RangeError`
+/// carrying `code: "ERR_OUT_OF_RANGE"` on both engines (V8's op error
+/// already uses this code), instead of a bare message-only RangeError.
+fn throw_timer_limit<'js>(ctx: &Ctx<'js>, message: &str) -> rquickjs::Error {
+    let _ = Exception::throw_range(ctx, message);
+    if ctx.has_exception() {
+        let exc = ctx.catch();
+        if let Some(obj) = exc.as_object() {
+            let _ = obj.prop(
+                "code",
+                Property::from("ERR_OUT_OF_RANGE")
+                    .writable()
+                    .enumerable()
+                    .configurable(),
+            );
+            let _ = obj.prop(
+                "resource",
+                Property::from("timers")
+                    .writable()
+                    .enumerable()
+                    .configurable(),
+            );
+            // R3-L2: define (not set) so a polluted Object.prototype
+            // setter cannot intercept the cap value on the error object.
+            let _ = obj.prop(
+                "limit",
+                Property::from(MAX_ACTIVE_TIMERS)
+                    .enumerable()
+                    .writable()
+                    .configurable(),
+            );
+        }
+        return ctx.throw(exc);
+    }
+    Exception::throw_range(ctx, message)
 }
 
 /// Bounded min-heap timer and FIFO immediate table storing rooted QuickJS callbacks.
@@ -76,7 +112,10 @@ struct ImmediateEntry {
 pub(crate) struct TimerQueue {
     callbacks: HashMap<u64, TimerEntry>,
     heap: BinaryHeap<Reverse<TimerDeadline>>,
-    immediates: VecDeque<ImmediateEntry>,
+    /// NTIM-06: immediates live in a map (O(1) cancel/set-unref) plus a
+    /// FIFO id order queue; cancelled ids are skipped when popped.
+    immediate_order: VecDeque<u64>,
+    immediate_entries: HashMap<u64, ImmediateEntry>,
     next_id: u64,
     refed_count: usize,
 }
@@ -93,10 +132,15 @@ impl TimerQueue {
         Self {
             callbacks: HashMap::new(),
             heap: BinaryHeap::new(),
-            immediates: VecDeque::new(),
+            immediate_order: VecDeque::new(),
+            immediate_entries: HashMap::new(),
             next_id: 1,
             refed_count: 0,
         }
+    }
+
+    fn active_immediates_len(&self) -> usize {
+        self.immediate_entries.len()
     }
 
     fn parse_timer_id(id: f64) -> Option<u64> {
@@ -152,8 +196,8 @@ impl TimerQueue {
             ));
         }
         let repeat_ms = repeat_ms.map(|ms| ms.clamp(1, MAX_DELAY_MS));
-        if self.callbacks.len() + self.immediates.len() >= MAX_ACTIVE_TIMERS {
-            return Err(Exception::throw_range(
+        if self.callbacks.len() + self.active_immediates_len() >= MAX_ACTIVE_TIMERS {
+            return Err(throw_timer_limit(
                 ctx,
                 "too many active timers (limit 4096)",
             ));
@@ -210,8 +254,8 @@ impl TimerQueue {
         callback: Function<'js>,
         unref: bool,
     ) -> Result<f64> {
-        if self.callbacks.len() + self.immediates.len() >= MAX_ACTIVE_TIMERS {
-            return Err(Exception::throw_range(
+        if self.callbacks.len() + self.active_immediates_len() >= MAX_ACTIVE_TIMERS {
+            return Err(throw_timer_limit(
                 ctx,
                 "too many active timers (limit 4096)",
             ));
@@ -223,13 +267,23 @@ impl TimerQueue {
         let id = self.next_id;
         self.next_id += 1;
 
-        self.immediates.push_back(ImmediateEntry {
+        self.immediate_entries.insert(
             id,
-            callback: Persistent::save(ctx, callback),
-            unref,
-        });
+            ImmediateEntry {
+                callback: Persistent::save(ctx, callback),
+                unref,
+            },
+        );
+        self.immediate_order.push_back(id);
         if !unref {
             self.refed_count += 1;
+        }
+        // Bound cancelled-id tombstones in the order queue (mirrors the
+        // heap compaction in `schedule_with_repeat`).
+        if self.immediate_order.len() > self.immediate_entries.len().saturating_mul(2).max(64) {
+            let live = &self.immediate_entries;
+            self.immediate_order
+                .retain(|queued| live.contains_key(queued));
         }
 
         Ok(id as f64)
@@ -255,9 +309,9 @@ impl TimerQueue {
             }
             return true;
         }
-        if let Some(pos) = self.immediates.iter().position(|entry| entry.id == id)
-            && let Some(entry) = self.immediates.remove(pos)
-        {
+        // NTIM-06: O(1) map removal; the stale id in the order queue is
+        // skipped (and its slot freed) when popped.
+        if let Some(entry) = self.immediate_entries.remove(&id) {
             if !entry.unref {
                 self.refed_count = self.refed_count.saturating_sub(1);
             }
@@ -285,7 +339,7 @@ impl TimerQueue {
             }
             return true;
         }
-        if let Some(entry) = self.immediates.iter_mut().find(|entry| entry.id == id) {
+        if let Some(entry) = self.immediate_entries.get_mut(&id) {
             if entry.unref != unref {
                 entry.unref = unref;
                 if unref {
@@ -318,9 +372,9 @@ impl TimerQueue {
                 ids.push(*id);
             }
         }
-        for entry in &self.immediates {
+        for (id, entry) in &self.immediate_entries {
             if !entry.unref {
-                ids.push(entry.id);
+                ids.push(*id);
             }
         }
         ids.sort_unstable();
@@ -330,13 +384,13 @@ impl TimerQueue {
     /// Returns `true` if at least one active timer or immediate has not yet
     /// fired or been cancelled.
     pub(crate) fn has_active(&self) -> bool {
-        !self.callbacks.is_empty() || !self.immediates.is_empty()
+        !self.callbacks.is_empty() || !self.immediate_entries.is_empty()
     }
 
     /// Returns `true` if at least one immediate callback is queued.
     #[allow(dead_code)]
     pub(crate) fn has_immediates(&self) -> bool {
-        !self.immediates.is_empty()
+        !self.immediate_entries.is_empty()
     }
 
     /// Returns the newest queued immediate ID, marking the boundary of the
@@ -347,16 +401,21 @@ impl TimerQueue {
     /// within the boundary stay in the live queue and remain cancellable via
     /// [`TimerQueue::cancel`] until popped.
     pub(crate) fn immediate_turn_boundary(&self) -> Option<u64> {
-        self.immediates.back().map(|entry| entry.id)
+        self.immediate_order.back().copied()
     }
 
-    /// Pops the next queued immediate callback in FIFO order.
+    /// Pops the next queued immediate callback in FIFO order, skipping ids
+    /// cancelled since they were queued (NTIM-06 tombstones).
     pub(crate) fn pop_next_immediate(&mut self) -> Option<Persistent<Function<'static>>> {
-        let entry = self.immediates.pop_front()?;
-        if !entry.unref {
-            self.refed_count = self.refed_count.saturating_sub(1);
+        while let Some(id) = self.immediate_order.pop_front() {
+            if let Some(entry) = self.immediate_entries.remove(&id) {
+                if !entry.unref {
+                    self.refed_count = self.refed_count.saturating_sub(1);
+                }
+                return Some(entry.callback);
+            }
         }
-        Some(entry.callback)
+        None
     }
 
     /// Pops the next queued immediate callback if its ID is at or before
@@ -368,10 +427,17 @@ impl TimerQueue {
         &mut self,
         boundary: u64,
     ) -> Option<Persistent<Function<'static>>> {
-        if self.immediates.front()?.id > boundary {
-            return None;
+        // Skip cancelled tombstones at/below the boundary first.
+        while let Some(front) = self.immediate_order.front().copied()
+            && front <= boundary
+            && !self.immediate_entries.contains_key(&front)
+        {
+            self.immediate_order.pop_front();
         }
-        self.pop_next_immediate()
+        match self.immediate_order.front().copied() {
+            Some(front) if front <= boundary => self.pop_next_immediate(),
+            _ => None,
+        }
     }
 
     /// Pops any cancelled/stale tombstones from the top of the heap and returns
@@ -430,7 +496,8 @@ impl TimerQueue {
     pub(crate) fn clear(&mut self) {
         self.callbacks.clear();
         self.heap.clear();
-        self.immediates.clear();
+        self.immediate_order.clear();
+        self.immediate_entries.clear();
         self.refed_count = 0;
     }
 }

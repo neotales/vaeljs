@@ -1570,6 +1570,10 @@ impl Tables {
                 writable_all,
                 tls,
             } => {
+                // On non-unix targets the chmod-mode flags below are
+                // unused (the `Unix` listen arm is cfg'd out).
+                #[cfg(not(unix))]
+                let _ = (readable_all, writable_all);
                 let listening = (|| {
                     let (listener_stream, address, unix_info) = match addr {
                         ListenAddr::Tcp(socket_addr) => {
@@ -1612,7 +1616,10 @@ impl Tables {
                             (
                                 ListenerStream::Tcp(std_listener),
                                 json!(ServerAddressInfo::from(local)),
-                                None,
+                                // Turbofish: on non-unix targets the
+                                // `Unix` arm below is cfg'd out, leaving
+                                // this `None` without an inferred type.
+                                None::<(String, Option<(u64, u64)>)>,
                             )
                         }
                         #[cfg(unix)]
@@ -1646,6 +1653,8 @@ impl Tables {
                             )
                         }
                     };
+                    #[cfg(not(unix))]
+                    let _ = &unix_info;
                     let bind_result = (|| -> NetResult<()> {
                         listener_stream.set_nonblocking()?;
                         let mut state = control.lock();

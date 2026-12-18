@@ -18,6 +18,10 @@
     const evFnApply = fnCallBind(Function.prototype.apply);
     const evFnCall = fnCallBind(Function.prototype.call);
     const evPromiseCtor = bootProtos.NativePromise;
+    // R3-M1: boot-captured dispose symbol — `addAbortListener` returns
+    // are built at CALL time (after guest code), so the live
+    // `Symbol.dispose` global must never be read there.
+    const evDisposeSymbol = bootProtos.NativeSymbol.dispose;
     const evMapGet = bootProtos.mapGetIntrinsic;
     const evMapSet = bootProtos.mapSetIntrinsic;
     const evMapHas = bootProtos.mapHasIntrinsic;
@@ -558,7 +562,7 @@
                 if (!disposed) resource({ type: "abort", target: signal });
             });
             return {
-                [Symbol.dispose]() { disposed = true; },
+                [evDisposeSymbol]() { disposed = true; },
             };
         }
         let removed = false;
@@ -577,10 +581,16 @@
         } catch {
             algoUnsubscribe = null;
         }
+        // NTIM-09: `disposed` is tracked separately from the handler-fired
+        // `removed` flag so disposing from inside the abort handler still
+        // unsubscribes — cleanup must not depend on the signal honouring
+        // `{ once: true }` (duck-typed AbortSignalLike in the d.ts).
+        let disposed = false;
         if (algoUnsubscribe !== null && algoUnsubscribe !== undefined) {
             return {
-                [Symbol.dispose]() {
-                    if (!removed) {
+                [evDisposeSymbol]() {
+                    if (!disposed) {
+                        disposed = true;
                         removed = true;
                         try { algoUnsubscribe(); } catch { /* ignore */ }
                     }
@@ -589,8 +599,9 @@
         }
         signal.addEventListener("abort", handler, { once: true });
         return {
-            [Symbol.dispose]() {
-                if (!removed) {
+            [evDisposeSymbol]() {
+                if (!disposed) {
+                    disposed = true;
                     removed = true;
                     if (typeof signal.removeEventListener === "function") {
                         signal.removeEventListener("abort", handler);
@@ -616,7 +627,7 @@
         return new evPromiseCtor((resolve, reject) => {
             let abortSub = null;
             const cleanup = () => {
-                if (abortSub) abortSub[Symbol.dispose]();
+                if (abortSub) abortSub[evDisposeSymbol]();
                 if (isNodeEmitter(emitter)) {
                     removeEmitterListener(emitter, name, onEvent);
                     if (name !== "error") {
@@ -785,7 +796,7 @@
         const cleanup = () => {
             finished = true;
             if (abortSub) {
-                abortSub[Symbol.dispose]();
+                abortSub[evDisposeSymbol]();
                 abortSub = null;
             }
             if (isNodeEmitter(emitter)) {
@@ -1289,6 +1300,12 @@
 
     // Effective `process.env` entries: host entries minus deletions, plus overrides.
     // Called later by `parseChildArgs` so child processes see the same map reads and keys do.
+    //
+    // NCP-25 (documented limitation): the inherited environment is rebuilt
+    // from JS strings, so POSIX env values that are not valid UTF-8 are
+    // lossily replaced (U+FFFD) on their way to children, whereas Node
+    // passes `envp` bytes through untouched. Explicit `options.env`
+    // string values are unaffected.
     function snapshotProcessEnv() {
         refreshEnvCache();
         const entries = [];

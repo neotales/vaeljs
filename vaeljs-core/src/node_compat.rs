@@ -57,7 +57,8 @@ use vaeljs_node_core::buffer::{
     encode_output_estimate, try_encode as buf_try_encode, utf8_lossy_lengths, utf16le_units,
 };
 use vaeljs_node_core::child_process::{
-    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, StdioMode, spawn_sync,
+    ChildBufferReservation, DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, StdioMode,
+    spawn_sync_with_budget,
 };
 use vaeljs_node_core::crypto::cipher::{
     CipherBudget, CipherDirection, CipherError, CipherErrorCode, CipherLimits, CipherTable,
@@ -479,10 +480,16 @@ impl NodeTimerTable {
         loop {
             let candidate = self.next_id;
             self.next_id = self.next_id.wrapping_add(1);
-            if self.next_id == 0 {
+            // NTIM-20: ids must stay inside the signed `#[smi]` range the
+            // wait/cancel ops accept; wrap at 2^31-1 (collision-scanned)
+            // instead of growing into wrapped negatives after ~2^31 timers.
+            if self.next_id == 0 || self.next_id > 2_147_483_647 {
                 self.next_id = 1;
             }
-            if candidate != 0 && !self.entries.contains_key(&candidate) {
+            if candidate != 0
+                && candidate <= 2_147_483_647
+                && !self.entries.contains_key(&candidate)
+            {
                 self.entries.insert(
                     candidate,
                     TimerEntry {
@@ -1566,6 +1573,10 @@ struct SpawnOptsDto {
     stdin_mode: Option<String>,
     stdout_mode: Option<String>,
     stderr_mode: Option<String>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    groups: Option<Vec<u32>>,
+    argv0: Option<String>,
 }
 
 /// Reads `field` (`"value"` / `"get"`) from an own-property descriptor
@@ -1943,6 +1954,10 @@ struct SpawnResultDto {
     error_code: Option<&'static str>,
     error_message: Option<String>,
     timed_out: bool,
+    /// NCP-16: `maxBuffer` overflow must surface as ENOBUFS, never status 0.
+    truncated: bool,
+    /// NCP-22: Node's `spawnSync` result carries the child `pid`.
+    pid: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -5607,11 +5622,16 @@ fn build_spawn_options(dto: SpawnOptsDto, stdin: Option<Vec<u8>>) -> SpawnOption
         env: dto.env,
         clear_env,
         stdin,
-        timeout_ms: dto.timeout_ms,
+        // NCP-15 defence in depth: timeout 0 means no timeout.
+        timeout_ms: dto.timeout_ms.filter(|ms| *ms > 0),
         max_buffer: dto.max_buffer.unwrap_or(DEFAULT_MAX_BUFFER),
         stdin_mode: parse_stdio_mode(dto.stdin_mode.as_deref()),
         stdout_mode: parse_stdio_mode(dto.stdout_mode.as_deref()),
         stderr_mode: parse_stdio_mode(dto.stderr_mode.as_deref()),
+        uid: dto.uid,
+        gid: dto.gid,
+        groups: dto.groups,
+        argv0: dto.argv0,
     }
 }
 
@@ -5647,25 +5667,50 @@ fn spawn_impl(
     cmd: &str,
     args: &[String],
     opts: &SpawnOptions,
-) -> Result<SpawnResultDto, NodeOpError> {
-    match spawn_sync(cmd, args, opts) {
-        Ok(out) => Ok(SpawnResultDto {
-            status: out.status,
-            signal: out.signal,
-            stdout: out.stdout.into(),
-            stderr: out.stderr.into(),
-            error_code: if out.timed_out {
-                Some("ETIMEDOUT")
-            } else {
-                None
-            },
-            error_message: if out.timed_out {
-                Some("Command timed out".to_owned())
-            } else {
-                None
-            },
-            timed_out: out.timed_out,
-        }),
+    budget: Option<Arc<AtomicUsize>>,
+) -> (Result<SpawnResultDto, NodeOpError>, ChildBufferReservation) {
+    // R3-H2: when a shared budget is supplied, readers charge ACTUAL
+    // retained bytes against the same 64 MiB counter streaming pipes
+    // use; the reservation stays alive in the caller until the DTO has
+    // been built for JS conversion.
+    match spawn_sync_with_budget(cmd, args, opts, budget.as_ref()) {
+        Ok((out, reservation)) => {
+            // NCP-16: truncated output is an ENOBUFS failure with
+            // `status: null` — never a silent status-0 success. Shared
+            // budget exhaustion surfaces as ERR_CHILD_PROCESS_STDIO_MAXBUFFER.
+            let truncated = out.truncated;
+            let budget_exceeded = out.budget_exceeded;
+            (
+                Ok(SpawnResultDto {
+                    status: if truncated { None } else { out.status },
+                    signal: out.signal,
+                    stdout: out.stdout.into(),
+                    stderr: out.stderr.into(),
+                    error_code: if budget_exceeded {
+                        Some("ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+                    } else if truncated {
+                        Some("ENOBUFS")
+                    } else if out.timed_out {
+                        Some("ETIMEDOUT")
+                    } else {
+                        None
+                    },
+                    error_message: if budget_exceeded {
+                        Some("child stdio exceeded maximum total buffer".to_owned())
+                    } else if truncated {
+                        Some(format!("spawnSync {cmd} ENOBUFS"))
+                    } else if out.timed_out {
+                        Some("Command timed out".to_owned())
+                    } else {
+                        None
+                    },
+                    timed_out: out.timed_out,
+                    truncated,
+                    pid: out.pid,
+                }),
+                reservation,
+            )
+        }
         Err(err)
             if matches!(
                 err.code(),
@@ -5675,17 +5720,25 @@ fn spawn_impl(
                     | NodeCoreErrorCode::ProcessError
             ) =>
         {
-            Ok(SpawnResultDto {
-                status: None,
-                signal: None,
-                stdout: Vec::new().into(),
-                stderr: Vec::new().into(),
-                error_code: Some(node_error_code_str(&err)),
-                error_message: Some(err.to_string()),
-                timed_out: false,
-            })
+            (
+                Ok(SpawnResultDto {
+                    status: None,
+                    signal: None,
+                    stdout: Vec::new().into(),
+                    stderr: Vec::new().into(),
+                    error_code: Some(node_error_code_str(&err)),
+                    error_message: Some(err.to_string()),
+                    timed_out: false,
+                    truncated: false,
+                    pid: 0,
+                }),
+                ChildBufferReservation::empty(),
+            )
         }
-        Err(err) => Err(NodeOpError::from_core(err)),
+        Err(err) => (
+            Err(NodeOpError::from_core(err)),
+            ChildBufferReservation::empty(),
+        ),
     }
 }
 
@@ -5707,12 +5760,15 @@ fn op_node_child_spawn_sync<'s, 'i>(
         "input must be a TypedArray or DataView",
     )?;
     let spawn_opts = build_spawn_options(opts, stdin);
-    spawn_impl(&command, &args, &spawn_opts)
+    // Synchronous spawn: no shared-budget charge (single-threaded JS;
+    // per-child max_buffer still caps each stream).
+    spawn_impl(&command, &args, &spawn_opts, None).0
 }
 
 #[op2]
 #[serde]
 async fn op_node_child_exec_file_async(
+    state: Rc<RefCell<OpState>>,
     #[string] command: String,
     #[serde] args: Vec<String>,
     #[serde] opts: SpawnOptsDto,
@@ -5720,9 +5776,33 @@ async fn op_node_child_exec_file_async(
     #[buffer(copy)] input: Vec<u8>,
 ) -> Result<SpawnResultDto, NodeOpError> {
     validate_child_limits(&args, &opts)?;
+    // SEC-H4.2/R3-H2+H3: `execFile` shares the 256-slot cap with
+    // streaming spawn via an RAII slot guard (released on ANY early
+    // return or future drop), and its readers charge ACTUAL retained
+    // bytes against the ONE shared 64 MiB `total_buffered` counter.
+    // The buffer reservation is held here until the DTO is built for
+    // JS conversion (the op's final return), so completed output
+    // cannot pile up uncounted.
+    let (exec_guard, budget) = {
+        let state = state.borrow();
+        let table = state.borrow::<crate::node_child_spawn::NodeChildTable>();
+        match table.try_acquire_exec_slot() {
+            Some(guard) => (guard, table.total_budget()),
+            None => {
+                return Err(NodeOpError::new(
+                    "Error",
+                    Some("EMFILE"),
+                    "too many child processes",
+                ));
+            }
+        }
+    };
+    let _exec_guard = exec_guard;
     let stdin = if has_input { Some(input) } else { None };
     let spawn_opts = build_spawn_options(opts, stdin);
-    run_blocking(move || spawn_impl(&command, &args, &spawn_opts)).await
+    let (outcome, _reservation) =
+        run_blocking(move || Ok(spawn_impl(&command, &args, &spawn_opts, Some(budget)))).await?;
+    outcome
 }
 
 #[derive(Serialize)]
@@ -5739,6 +5819,12 @@ struct ChildSpawnHandleDto {
 struct ChildReadDto {
     chunk: Option<deno_core::ToJsBuffer>,
     overflow: bool,
+    /// R3-H2: never serialized; keeps the chunk's shared-budget charge
+    /// alive inside the async op until the DTO has been converted for
+    /// JS (`TypedArray`/`Buffer` construction), then drops it.
+    #[serde(skip)]
+    #[allow(dead_code)]
+    reservation: ChildBufferReservation,
 }
 
 #[derive(Serialize)]
@@ -5801,13 +5887,18 @@ async fn op_node_child_read(
         return Ok(ChildReadDto {
             chunk: None,
             overflow: false,
+            reservation: ChildBufferReservation::empty(),
         });
     };
     let which = u8::try_from(which).unwrap_or(0);
     let read = crate::node_child_spawn::read_child(&child, which).await;
+    // R3-H2: the reservation rides along in the DTO (serde-skipped), so
+    // the shared-budget charge stays alive until JS conversion of the
+    // returned chunk finishes — zero uncounted streaming chunks.
     Ok(ChildReadDto {
         chunk: read.bytes.map(Into::into),
         overflow: read.overflow,
+        reservation: read.reservation,
     })
 }
 
@@ -5897,6 +5988,15 @@ fn op_node_child_release(state: &mut OpState, #[smi] id: u32) {
     state
         .borrow_mut::<crate::node_child_spawn::NodeChildTable>()
         .release(id);
+}
+
+/// NCP-19: records `unref()` on the native child so runtime shutdown
+/// detaches it instead of killing it with the rest of the table.
+#[op2(fast)]
+fn op_node_child_set_unref(state: &mut OpState, #[smi] id: u32, unref: bool) {
+    state
+        .borrow::<crate::node_child_spawn::NodeChildTable>()
+        .set_unref(id, unref);
 }
 
 // ---------------------------------------------------------------------------
@@ -8862,6 +8962,7 @@ deno_core::extension!(
         op_node_child_wait,
         op_node_child_kill,
         op_node_child_release,
+        op_node_child_set_unref,
         op_node_crypto_random_bytes,
         op_node_crypto_random_bytes_async,
         op_node_crypto_asymmetric,
@@ -9368,6 +9469,7 @@ const CHILD_PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("execFile"),
     ascii_str!("spawn"),
     ascii_str!("ChildProcess"),
+    ascii_str!("fork"),
 ];
 
 const BUFFER_EXPORTS: &[FastStaticString] = &[
@@ -10494,6 +10596,24 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     const __vaelDvByteLength = fnCallBind(Function.prototype.call, Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength").get);
     const weakMapGet = fnCallBind(Function.prototype.call, WeakMap.prototype.get);
     const weakMapSet = fnCallBind(Function.prototype.call, WeakMap.prototype.set);
+    // R3-M1: boot-captured Map/Set/Number primordials. Timer, watcher,
+    // and child-ref tracking must NEVER invoke live `.get`/`.set`/
+    // `.delete`/`.add`/Number.isInteger on user-mutable prototypes.
+    const mapGet = fnCallBind(Function.prototype.call, Map.prototype.get);
+    const mapSet = fnCallBind(Function.prototype.call, Map.prototype.set);
+    const mapDelete = fnCallBind(Function.prototype.call, Map.prototype.delete);
+    const setAdd = fnCallBind(Function.prototype.call, Set.prototype.add);
+    const setDelete = fnCallBind(Function.prototype.call, Set.prototype.delete);
+    const setHas = fnCallBind(Function.prototype.call, Set.prototype.has);
+    const setClear = fnCallBind(Function.prototype.call, Set.prototype.clear);
+    // R3-M2: boot-captured constructors + `Set.prototype.forEach` so
+    // child-ref tracking and `childExecFileAsync` never invoke live
+    // `Set`/`Number`/`Uint8Array` bindings or iterate a live Set.
+    const NativeSet = Set;
+    const setForEach = fnCallBind(Function.prototype.call, Set.prototype.forEach);
+    const NativeUint8Array = Uint8Array;
+    const NativeNumber = Number;
+    const numberIsInteger = Number.isInteger;
     const getBackingBuffer = (v) => {{
         try {{ return getTaBuffer(v); }} catch {{}}
         try {{ return getDvBuffer(v); }} catch {{}}
@@ -10530,26 +10650,41 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             if (holdId) ops.op_node_timer_cancel(holdId);
         }}
     }}
-    function startTimer(delayMs, isRepeat, isImmediate, cb) {{
+    function startTimer(delayMs, isRepeat, cb) {{
         const id = ops.op_node_timer_create();
         const entry = {{ cancelled: false, hasRef: true, promise: null }};
-        activeTimers.set(id, entry);
+        try {{
+            mapSet(activeTimers, id, entry);
+        }} catch (err) {{
+            // R3-M1: never leak the native slot if registration fails.
+            ops.op_node_timer_cancel(id);
+            throw err;
+        }}
         (async () => {{
             try {{
+                let waitPromise = ops.op_node_timer_wait(id, delayMs);
+                entry.promise = waitPromise;
+                if (!entry.hasRef) {{
+                    unrefOpPromise(waitPromise);
+                }}
                 while (!entry.cancelled) {{
-                    const p = ops.op_node_timer_wait(id, isImmediate ? 0 : delayMs);
-                    entry.promise = p;
-                    if (!entry.hasRef) {{
-                        unrefOpPromise(p);
-                    }}
-                    const fired = await p;
+                    const fired = await waitPromise;
                     if (!fired || entry.cancelled) {{
                         break;
                     }}
                     if (!isRepeat) {{
                         entry.cancelled = true;
-                        activeTimers.delete(id);
+                        mapDelete(activeTimers, id);
                         ops.op_node_timer_cancel(id);
+                    }} else {{
+                        // NTIM-18: pre-schedule the next tick BEFORE invoking
+                        // the callback so the period is `delayMs` (like Node
+                        // and Lite), not `delayMs + callback duration`.
+                        waitPromise = ops.op_node_timer_wait(id, delayMs);
+                        entry.promise = waitPromise;
+                        if (!entry.hasRef) {{
+                            unrefOpPromise(waitPromise);
+                        }}
                     }}
                     try {{
                         cb();
@@ -10559,7 +10694,21 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
                         // ref'd 0ms op across the bootstrap-captured reject so
                         // vael:test settle cannot return before the rejection is dispatched.
                         await reportTimerCallbackFailure(err);
-                        break;
+                        // SEC-L1: reaching this bootstrap catch means the
+                        // throw was UNHANDLED (timers.js handled throws go
+                        // to `uncaughtException` and keep ticking per
+                        // NTIM-15; a throwing listener also lands here).
+                        // Stop the repeating interval cleanly instead of
+                        // looping (and rejecting) forever.
+                        if (isRepeat) {{
+                            entry.cancelled = true;
+                            mapDelete(activeTimers, id);
+                            ops.op_node_timer_cancel(id);
+                            break;
+                        }}
+                        if (entry.cancelled) {{
+                            break;
+                        }}
                     }}
                     if (!isRepeat) {{
                         break;
@@ -10567,37 +10716,195 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
                 }}
             }} finally {{
                 entry.cancelled = true;
-                activeTimers.delete(id);
+                mapDelete(activeTimers, id);
                 ops.op_node_timer_cancel(id);
             }}
         }})();
         return id;
     }}
+    // NTIM-05: immediates share one 0ms host wait per batch instead of a
+    // Tokio timer + promise per immediate. Each immediate still owns a
+    // host-table id (allocation only) for cancel/ref/unref targeting.
+    const immediateQueue = [];
+    let immediateDrainPromise = null;
+    // SEC-H5: O(1) counters replace the per-call `immediateQueue.some(...)`
+    // O(N) scans (tombstone O(N^2) DoS); the queue is compacted whenever
+    // tombstones dominate so create/cancel churn stays O(1) memory.
+    let refedImmediateCount = 0;
+    let activeImmediateCount = 0;
+    let immediateDraining = false;
+    function compactImmediateQueue() {{
+        if (immediateQueue.length <= activeImmediateCount * 2) return;
+        let write = 0;
+        for (let read = 0; read < immediateQueue.length; read++) {{
+            const item = immediateQueue[read];
+            if (!item.entry.cancelled) {{
+                // R3-M2: define the slot directly so a polluted
+                // `Array.prototype[0]` setter cannot intercept the write.
+                __vaelBootDefineProperty(immediateQueue, write, {{ __proto__: null, value: item, writable: true, enumerable: true, configurable: true }});
+                write++;
+            }}
+        }}
+        immediateQueue.length = write;
+    }}
+    function updateImmediateDrainRef() {{
+        if (immediateDrainPromise === null) return;
+        if (refedImmediateCount > 0) {{
+            refOpPromise(immediateDrainPromise);
+        }} else {{
+            unrefOpPromise(immediateDrainPromise);
+        }}
+    }}
+    async function drainImmediateBatch() {{
+        // SEC-L2: re-entry guard — a concurrent drain must never reorder
+        // FIFO callbacks; the running drain picks up the remainder at
+        // its tail check below.
+        if (immediateDraining) return;
+        immediateDraining = true;
+        try {{
+            // R5-L1: copy into a fresh array explicitly instead of
+            // `Array.prototype.splice`, which would consult
+            // `Array[Symbol.species]` (guest-poisonable: a throwing
+            // getter must not steal internal records or wedge the queue).
+            const batch = [];
+            for (let i = 0; i < immediateQueue.length; i++) {{
+                __vaelBootDefineProperty(batch, i, {{ __proto__: null, value: immediateQueue[i], writable: true, enumerable: true, configurable: true }});
+            }}
+            immediateQueue.length = 0;
+            for (let i = 0; i < batch.length; i++) {{
+                const item = batch[i];
+                if (item.entry.cancelled) {{
+                    continue;
+                }}
+                item.entry.cancelled = true;
+                activeImmediateCount--;
+                if (item.entry.hasRef) refedImmediateCount--;
+                mapDelete(activeTimers, item.id);
+                ops.op_node_timer_cancel(item.id);
+                try {{
+                    item.cb();
+                }} catch (err) {{
+                    await reportTimerCallbackFailure(err);
+                }}
+            }}
+        }} finally {{
+            immediateDraining = false;
+        }}
+        if (immediateQueue.length > 0) {{
+            scheduleImmediateDrain();
+        }}
+    }}
+    function scheduleImmediateDrain() {{
+        if (immediateDrainPromise !== null) {{
+            updateImmediateDrainRef();
+            return;
+        }}
+        const holdId = ops.op_node_timer_create();
+        const p = ops.op_node_timer_wait(holdId, 0);
+        immediateDrainPromise = p;
+        // SEC-M3: shield the hold promise so a poisoned
+        // `Object.prototype.then`/`constructor` cannot hijack settlement.
+        __vaelBootDefineProperty(p, "constructor", {{ __proto__: null, value: undefined, writable: true, configurable: true }});
+        if (refedImmediateCount <= 0) {{
+            unrefOpPromise(p);
+        }}
+        // Species-free reaction attach: `op_node_timer_wait` resolves a
+        // bool and never rejects in practice; the rejection handler
+        // only clears the drain hold without draining.
+        ops.op_node_util_attach_promise_reaction(p, (fired) => {{
+            ops.op_node_timer_cancel(holdId);
+            immediateDrainPromise = null;
+            if (fired) {{
+                drainImmediateBatch();
+            }}
+        }}, () => {{
+            ops.op_node_timer_cancel(holdId);
+            immediateDrainPromise = null;
+        }});
+    }}
+    function startImmediate(cb) {{
+        const id = ops.op_node_timer_create();
+        // R3-M2: the rollback `try` opens IMMEDIATELY after the native
+        // slot allocation, so even `compactImmediateQueue()` (or the
+        // drain-hold allocation at the 4096-slot cap) throwing cannot
+        // leak the just-created timer slot.
+        let entry = null;
+        let counted = false;
+        try {{
+            entry = {{ cancelled: false, hasRef: true, promise: null, queued: true }};
+            mapSet(activeTimers, id, entry);
+            activeImmediateCount++;
+            refedImmediateCount++;
+            counted = true;
+            __vaelBootDefineProperty(immediateQueue, immediateQueue.length, {{ __proto__: null, value: {{ id, cb, entry }}, writable: true, enumerable: true, configurable: true }});
+            compactImmediateQueue();
+            scheduleImmediateDrain();
+        }} catch (err) {{
+            if (entry !== null) {{
+                entry.cancelled = true;
+                if (counted) {{
+                    activeImmediateCount--;
+                    refedImmediateCount--;
+                }}
+                mapDelete(activeTimers, id);
+            }}
+            ops.op_node_timer_cancel(id);
+            if (entry !== null) {{
+                try {{ compactImmediateQueue(); }} catch {{}}
+            }}
+            throw err;
+        }}
+        return id;
+    }}
 
     function timerCancel(id) {{
-        const numId = typeof id === "string" ? Number(id) : id;
-        if (!Number.isInteger(numId) || numId <= 0 || numId > 0xffffffff) return;
-        const entry = activeTimers.get(numId);
+        const numId = typeof id === "string" ? NativeNumber(id) : id;
+        if (!numberIsInteger(numId) || numId <= 0 || numId > 0x7fffffff) return;
+        const entry = mapGet(activeTimers, numId);
         if (entry) {{
+            if (entry.queued && !entry.cancelled) {{
+                activeImmediateCount--;
+                if (entry.hasRef) refedImmediateCount--;
+            }}
             entry.cancelled = true;
-            activeTimers.delete(numId);
+            mapDelete(activeTimers, numId);
         }}
         ops.op_node_timer_cancel(numId);
+        if (entry && entry.queued) {{
+            compactImmediateQueue();
+        }}
+        updateImmediateDrainRef();
     }}
 
     function timerRef(id) {{
-        const entry = activeTimers.get(id);
+        const entry = mapGet(activeTimers, id);
         if (entry && !entry.cancelled) {{
-            entry.hasRef = true;
-            if (entry.promise !== null) refOpPromise(entry.promise);
+            if (entry.queued) {{
+                if (!entry.hasRef) refedImmediateCount++;
+                entry.hasRef = true;
+                updateImmediateDrainRef();
+            }} else {{
+                entry.hasRef = true;
+                if (entry.promise !== null) {{
+                    refOpPromise(entry.promise);
+                }}
+            }}
         }}
     }}
 
     function timerUnref(id) {{
-        const entry = activeTimers.get(id);
+        const entry = mapGet(activeTimers, id);
         if (entry && !entry.cancelled) {{
-            entry.hasRef = false;
-            if (entry.promise !== null) unrefOpPromise(entry.promise);
+            if (entry.queued) {{
+                if (entry.hasRef) refedImmediateCount--;
+                entry.hasRef = false;
+                updateImmediateDrainRef();
+            }} else {{
+                entry.hasRef = false;
+                if (entry.promise !== null) {{
+                    unrefOpPromise(entry.promise);
+                }}
+            }}
         }}
     }}
 
@@ -10607,7 +10914,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         const recursive = Boolean(opts?.recursive);
         const id = ops.op_node_fs_watch_create(targetPath, recursive);
         const entry = {{ closed: false, hasRef: persistent, promise: null }};
-        activeWatchers.set(id, entry);
+        mapSet(activeWatchers, id, entry);
         (async () => {{
             try {{
                 while (!entry.closed) {{
@@ -10622,7 +10929,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
                     }} catch (err) {{
                         if (!entry.closed) {{
                             entry.closed = true;
-                            activeWatchers.delete(id);
+                            mapDelete(activeWatchers, id);
                             ops.op_node_fs_watch_close(id);
                             onEvent(undefined, undefined, err);
                         }}
@@ -10640,7 +10947,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             }} finally {{
                 if (!entry.closed) {{
                     entry.closed = true;
-                    activeWatchers.delete(id);
+                    mapDelete(activeWatchers, id);
                     ops.op_node_fs_watch_close(id);
                 }}
             }}
@@ -10649,16 +10956,16 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     }}
 
     function fsWatchClose(id) {{
-        const entry = activeWatchers.get(id);
+        const entry = mapGet(activeWatchers, id);
         if (entry) {{
             entry.closed = true;
-            activeWatchers.delete(id);
+            mapDelete(activeWatchers, id);
         }}
         ops.op_node_fs_watch_close(id);
     }}
 
     function fsWatchRef(id) {{
-        const entry = activeWatchers.get(id);
+        const entry = mapGet(activeWatchers, id);
         if (entry && !entry.closed) {{
             entry.hasRef = true;
             if (entry.promise !== null) refOpPromise(entry.promise);
@@ -10666,7 +10973,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     }}
 
     function fsWatchUnref(id) {{
-        const entry = activeWatchers.get(id);
+        const entry = mapGet(activeWatchers, id);
         if (entry && !entry.closed) {{
             entry.hasRef = false;
             if (entry.promise !== null) unrefOpPromise(entry.promise);
@@ -10750,18 +11057,18 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     }};
     const childRefStates = new Map();
     function childRefState(id) {{
-        let entry = childRefStates.get(id);
+        let entry = mapGet(childRefStates, id);
         if (!entry) {{
-            entry = {{ hasRef: true, pending: new Set() }};
-            childRefStates.set(id, entry);
+            entry = {{ hasRef: true, pending: new NativeSet() }};
+            mapSet(childRefStates, id, entry);
         }}
         return entry;
     }}
     function trackChildPromise(id, promise) {{
         const entry = childRefState(id);
-        entry.pending.add(promise);
+        setAdd(entry.pending, promise);
         if (!entry.hasRef) unrefOpPromise(promise);
-        const drop = () => entry.pending.delete(promise);
+        const drop = () => setDelete(entry.pending, promise);
         // Species-free reaction attach (R4): the caller ignores the
         // derived promise and receives the original, so the
         // fire-and-forget op is correct here - `Promise.prototype.then`
@@ -10772,10 +11079,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     function refTrackedRead(op) {{
         const states = new Map();
         const get = (id) => {{
-            let entry = states.get(id);
+            let entry = mapGet(states, id);
             if (!entry) {{
-                entry = {{ hasRef: true, pending: new Set() }};
-                states.set(id, entry);
+                entry = {{ hasRef: true, pending: new NativeSet() }};
+                mapSet(states, id, entry);
             }}
             return entry;
         }};
@@ -10784,8 +11091,8 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
                 const entry = get(id);
                 const promise = op(id);
                 if (!entry.hasRef) unrefOpPromise(promise);
-                entry.pending.add(promise);
-                const drop = () => entry.pending.delete(promise);
+                setAdd(entry.pending, promise);
+                const drop = () => setDelete(entry.pending, promise);
                 // Species-free reaction attach (R4): the caller ignores
                 // the derived promise and receives the original tracked
                 // read promise, so the fire-and-forget op preserves the
@@ -10797,12 +11104,12 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             setRef(id, refed) {{
                 const entry = get(id);
                 entry.hasRef = refed;
-                for (const promise of entry.pending) {{
+                setForEach(entry.pending, (promise) => {{
                     if (refed) refOpPromise(promise);
                     else unrefOpPromise(promise);
-                }}
+                }});
             }},
-            clear(id) {{ states.delete(id); }},
+            clear(id) {{ mapDelete(states, id); }},
         }};
     }}
     const tcpReads = refTrackedRead(ops.op_node_net_socket_read);
@@ -11084,24 +11391,27 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         }},
         childKill: (id) => ops.op_node_child_kill(id),
         childRelease: (id) => {{
-            childRefStates.delete(id);
+            mapDelete(childRefStates, id);
             ops.op_node_child_release(id);
         }},
         childRef: (id) => {{
+            ops.op_node_child_set_unref(id, false);
             const entry = childRefState(id);
             entry.hasRef = true;
-            for (const p of entry.pending) refOpPromise(p);
+            setForEach(entry.pending, (p) => refOpPromise(p));
         }},
         childUnref: (id) => {{
+            // NCP-19: also detach natively so shutdown does not kill it.
+            ops.op_node_child_set_unref(id, true);
             const entry = childRefState(id);
             entry.hasRef = false;
-            for (const p of entry.pending) unrefOpPromise(p);
+            setForEach(entry.pending, (p) => unrefOpPromise(p));
         }},
         childExecFileAsync: (cmd, args, opts) => {{
             const input = opts?.input;
             return (input !== undefined && input !== null)
                 ? ops.op_node_child_exec_file_async(cmd, args, opts, true, rejectSab(input))
-                : ops.op_node_child_exec_file_async(cmd, args, opts, false, new Uint8Array(0));
+                : ops.op_node_child_exec_file_async(cmd, args, opts, false, new NativeUint8Array(0));
         }},
         cryptoRandomBytes: ops.op_node_crypto_random_bytes,
         cryptoAsymmetric: ops.op_node_crypto_asymmetric,
@@ -11163,8 +11473,8 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         zlibStreamFinish: (id) => ops.op_node_zlib_stream_finish(id),
         zlibStreamFlush: (id, kind) => ops.op_node_zlib_stream_flush(id, kind),
         zlibStreamDestroy: (id) => ops.op_node_zlib_stream_destroy(id),
-        timerSchedule: (delayMs, isRepeat, cb) => startTimer(delayMs, Boolean(isRepeat), false, cb),
-        timerImmediate: (cb) => startTimer(0, false, true, cb),
+        timerSchedule: (delayMs, isRepeat, cb) => startTimer(delayMs, Boolean(isRepeat), cb),
+        timerImmediate: (cb) => startImmediate(cb),
         timerCancel,
         timerRef,
         timerUnref,

@@ -310,6 +310,7 @@ pub fn setgid_by_name(name: &str) -> Result<(), UnixError> {
 }
 
 /// Internal credential-change request dispatched by the public wrappers.
+#[cfg_attr(not(unix), allow(dead_code))]
 enum Scw {
     SetUid(u32),
     SetEUid(u32),

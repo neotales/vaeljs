@@ -274,8 +274,10 @@ fn strip_one_trailing_separator(path: PathBuf) -> PathBuf {
     {
         use std::os::windows::ffi::OsStrExt as _;
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.len() > 3 && matches!(wide[wide.len() - 1], b'\\' as u16 | b'/' as u16) {
-            let trimmed: String = String::from_utf16_lossy(&wide[..wide.len() - 1]).into_owned();
+        if wide.len() > 3
+            && (wide[wide.len() - 1] == u16::from(b'\\') || wide[wide.len() - 1] == u16::from(b'/'))
+        {
+            let trimmed: String = String::from_utf16_lossy(&wide[..wide.len() - 1]);
             return PathBuf::from(trimmed);
         }
         path

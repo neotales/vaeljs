@@ -623,6 +623,7 @@ pub struct ProcessResourceUsage {
 /// Returns this process's resource usage (`process.resourceUsage()`),
 /// with zeroed fields on platforms that cannot report them.
 #[must_use]
+#[cfg_attr(target_os = "windows", allow(unreachable_code))]
 pub fn resource_usage() -> ProcessResourceUsage {
     #[cfg(unix)]
     {
@@ -681,7 +682,9 @@ pub fn thread_cpu_times() -> (u64, u64) {
 /// on Unix the `RLIMIT_AS` soft limit is also consulted. The smallest
 /// finite cap wins.
 #[must_use]
+#[cfg_attr(not(any(target_os = "linux", unix)), allow(unused_mut))]
 pub fn constrained_memory() -> u64 {
+    #[cfg_attr(not(any(target_os = "linux", unix)), allow(dead_code))]
     fn consider(limit: &mut Option<u64>, candidate: Option<u64>) {
         if let Some(value) = candidate.filter(|v| *v > 0) {
             *limit = Some(limit.map_or(value, |current| current.min(value)));

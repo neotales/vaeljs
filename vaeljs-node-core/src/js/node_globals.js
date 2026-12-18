@@ -111,7 +111,14 @@ function installNodeGlobals(nodeModules) {
     const bufferMod = readModule("node:buffer");
     defineReplaceable("Buffer", readExport(bufferMod, "Buffer"), false);
 
-    const timersMod = readModule("node:timers");
+    // NTIM-01: resolve `node:timers` through the blocklist-aware
+    // `__vaelGetBuiltin` when present so blocking `node:timers` also
+    // removes the `setImmediate`/`clearImmediate` globals.
+    let timersMod = readModule("node:timers");
+    const getBuiltinForGlobals = readModule("__vaelGetBuiltin");
+    if (typeof getBuiltinForGlobals === "function") {
+        timersMod = getBuiltinForGlobals("node:timers") ?? undefined;
+    }
     defineGlobal("setImmediate", readExport(timersMod, "setImmediate"), true);
     defineGlobal("clearImmediate", readExport(timersMod, "clearImmediate"), true);
 }

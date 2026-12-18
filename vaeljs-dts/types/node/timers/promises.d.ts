@@ -95,7 +95,7 @@ declare module "node:timers/promises" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    wait(delay?: number, options?: { signal?: AbortSignalLike }): Promise<void>;
+    wait(delay?: number, options?: { signal?: AbortSignalLike; ref?: boolean }): Promise<void>;
     /**
      * Yield control to the event loop and resolve on a subsequent turn.
      *

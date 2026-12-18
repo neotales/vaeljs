@@ -312,12 +312,8 @@
     "parallel/test-timers-promises.mjs": {
       "module": "node:timers/promises",
       "mode": "adapted-esm",
-      "vjs": "skip",
-      "vjsLite": "skip",
-      "vjsExpectedError": "cannot resolve `node:test`",
-      "vjsLiteExpectedError": "Error resolving module 'node:test'",
-      "category": "unsupported-module",
-      "reason": "Depends on node:test (Not Planned); node:timers/promises is also V8-only (omitted in Lite)"
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-timers-clearImmediate.mjs": {
       "module": "node:timers",

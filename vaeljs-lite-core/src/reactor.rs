@@ -1708,7 +1708,12 @@ impl HostReactor {
         match earliest {
             Some(deadline) => {
                 let rem = deadline.saturating_duration_since(Instant::now());
-                if !self.pending_promises.is_empty() || !self.streams.is_empty() {
+                // NTIM-07: only registered stream callbacks may need periodic
+                // polling. A pending host promise is woken by its completion
+                // posting to the queue (which notifies the condvar), so the
+                // mere presence of pending promises must not cap the park at
+                // `max_slice` (previously 20 wakeups/s beside a 1-hour timer).
+                if !self.streams.is_empty() {
                     rem.min(max_slice)
                 } else {
                     rem

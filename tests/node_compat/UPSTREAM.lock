@@ -43,7 +43,7 @@
     "node/parallel/test-string-decoder.mjs": "cad3c39666cd37a1eb4342ed6e5d254158470b0c5e4315a9589d725711654871",
     "node/parallel/test-timers-clearImmediate.mjs": "20d293bee7452e13d29b57dfcedeb30eda07b8431d2027aea1364d2312d8af77",
     "node/parallel/test-timers-immediate.mjs": "80967d5b8640e82ed63dc179d1a77cfeb087484b792ea6eeb2121f4127dd605b",
-    "node/parallel/test-timers-promises.mjs": "18cbf23f973136f2d8bb8cba4a7515f27cd9131d4d578d9eae2e4a4501cf702a",
+    "node/parallel/test-timers-promises.mjs": "13975bf7676b1278fa9bb99608170406ce8106a36c03eea22084c448fd63ff94",
     "node/parallel/test-timers-zero-timeout.mjs": "65c9a6ecd1f90bf459af50dab9cd2d3e0667686aa970a80d2fc6f0b9d91af2fd",
     "node/parallel/test-url-format.mjs": "af308b65f6d321865053b0b868c5e59f5f671179ad8bb07709b42eff4e584d57",
     "node/parallel/test-url-parse-invalid-input.mjs": "0f14861d3a66ace6232589027b38748577006097dc7538995ba364b8c86271e7",

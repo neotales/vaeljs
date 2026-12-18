@@ -3745,6 +3745,7 @@ const NODE_CHILD_PROCESS_EXPORTS: ModuleExports = ModuleExports {
         "execFile",
         "spawn",
         "ChildProcess",
+        "fork",
     ],
     has_default: true,
 };

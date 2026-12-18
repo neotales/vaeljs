@@ -1,6 +1,9 @@
 //! Safe, bounded synchronous child process execution backing `node:child_process`.
 //!
-//! * Never invokes a shell (`sh -c` or `cmd.exe /c`): executes `program` directly.
+//! * Never invokes a shell (`sh -c` or `cmd.exe /c`): executes `program`
+//!   directly. On Windows, `.bat`/`.cmd` batch files are refused outright
+//!   (Node CVE-2024-27980 hardening) instead of being handed to `cmd.exe`
+//!   by the std runtime's batch-file detection.
 //! * Drains `stdout` and `stderr` concurrently on scoped reader threads capped at
 //!   [`SpawnOptions::max_buffer`] so noisy children cannot OOM the host or deadlock pipes.
 //! * Writes optional `stdin` concurrently on a scoped writer thread.
@@ -16,7 +19,7 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,6 +34,12 @@ pub const MAX_MAX_BUFFER: usize = 64 * 1024 * 1024;
 
 /// Maximum simultaneously active streaming children per isolate.
 pub const MAX_STREAMING_CHILDREN: usize = 256;
+
+/// Aggregate streaming-output budget per isolate (NCP-10): the sum of bytes
+/// currently buffered in every streaming child's pipes. Exceeding it fails
+/// the offending child's streams with `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`
+/// instead of letting 256 children each retain a full `max_buffer`.
+pub const MAX_TOTAL_CHILD_BUFFER: usize = 64 * 1024 * 1024;
 
 /// How one of a child's standard streams is connected.
 ///
@@ -115,6 +124,21 @@ pub struct SpawnOptions {
     pub stdout_mode: StdioMode,
     /// How the child's standard error is connected. Defaults to [`StdioMode::Pipe`].
     pub stderr_mode: StdioMode,
+    /// Real user ID to run the child as (Unix only; `None` inherits).
+    ///
+    /// Forwarded to `Command` via `CommandExt::uid` — never silently
+    /// dropped (NCP-01). A privilege drop the OS refuses surfaces as a
+    /// spawn failure (`EPERM`/`EACCES`), matching Node.
+    pub uid: Option<u32>,
+    /// Real group ID to run the child as (Unix only; `None` inherits).
+    pub gid: Option<u32>,
+    /// Supplementary group IDs for the child. Any `Some(..)` value
+    /// (including an empty list) is rejected by
+    /// [`validate_spawn_inputs`] (std cannot apply them without libc;
+    /// accepting `[]` would silently inherit parent groups).
+    pub groups: Option<Vec<u32>>,
+    /// `argv[0]` for the child (Unix only; `None` uses the program path).
+    pub argv0: Option<String>,
 }
 
 impl Default for SpawnOptions {
@@ -129,6 +153,10 @@ impl Default for SpawnOptions {
             stdin_mode: StdioMode::Pipe,
             stdout_mode: StdioMode::Pipe,
             stderr_mode: StdioMode::Pipe,
+            uid: None,
+            gid: None,
+            groups: None,
+            argv0: None,
         }
     }
 }
@@ -148,6 +176,111 @@ pub struct SpawnOutput {
     pub timed_out: bool,
     /// `true` when `stdout` or `stderr` exceeded `max_buffer` and excess bytes were discarded.
     pub truncated: bool,
+    /// OS process ID of the spawned child (`0` when unavailable).
+    ///
+    /// Surfaced to JS as `spawnSync`'s `pid` (NCP-22).
+    pub pid: u32,
+    /// `true` when retained output would have exceeded the shared
+    /// isolate-wide [`MAX_TOTAL_CHILD_BUFFER`] budget and the child was
+    /// killed. Hosts surface this as `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`.
+    pub budget_exceeded: bool,
+}
+
+/// RAII charge against the shared isolate-wide child-output budget
+/// ([`MAX_TOTAL_CHILD_BUFFER`]).
+///
+/// Bytes are charged incrementally as readers retain output; dropping the
+/// reservation releases every charged byte exactly once. Async `execFile`
+/// hosts keep the reservation alive until the captured output has been
+/// converted for JS, so completed outputs queued for delivery cannot pile
+/// up uncounted against the budget.
+#[derive(Debug, Default)]
+pub struct ChildBufferReservation {
+    counter: Option<Arc<AtomicUsize>>,
+    bytes: usize,
+}
+
+impl ChildBufferReservation {
+    /// An empty reservation that charges nothing (plain [`spawn_sync`]).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Creates an empty reservation charging `counter` (hosts use this to
+    /// charge individual streaming chunks against the shared budget).
+    pub fn with_counter(counter: Option<Arc<AtomicUsize>>) -> Self {
+        Self { counter, bytes: 0 }
+    }
+
+    /// Bytes currently charged by this reservation.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Charges `additional` bytes against the shared budget; returns
+    /// `false` (charging nothing) when the budget would be exceeded.
+    pub fn try_grow(&mut self, additional: usize) -> bool {
+        if additional == 0 {
+            return true;
+        }
+        let Some(counter) = &self.counter else {
+            self.bytes = self.bytes.saturating_add(additional);
+            return true;
+        };
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current.saturating_add(additional) > MAX_TOTAL_CHILD_BUFFER {
+                return false;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + additional,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.bytes += additional;
+                    return true;
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn absorb(&mut self, mut other: Self) {
+        let other_bytes = other.bytes;
+        other.bytes = 0;
+        if self.counter.is_none() {
+            self.counter = other.counter.take();
+        }
+        self.bytes = self.bytes.saturating_add(other_bytes);
+    }
+}
+
+impl Drop for ChildBufferReservation {
+    fn drop(&mut self) {
+        let Some(counter) = &self.counter else {
+            return;
+        };
+        let amount = self.bytes;
+        let mut current = counter.load(Ordering::Acquire);
+        if amount > 0 {
+            loop {
+                let next = current.saturating_sub(amount);
+                match counter.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(observed) => current = observed,
+                }
+            }
+        }
+    }
 }
 
 /// Spawns `program` directly with `args` (never via a shell) and waits for completion.
@@ -170,6 +303,38 @@ pub fn spawn_sync(
     args: &[String],
     opts: &SpawnOptions,
 ) -> Result<SpawnOutput, NodeCoreError> {
+    Ok(spawn_sync_with_budget(program, args, opts, None)?.0)
+}
+
+/// Like [`spawn_sync`], but charges retained stdout/stderr bytes against a
+/// shared isolate-wide budget (ceiling [`MAX_TOTAL_CHILD_BUFFER`]) when
+/// `budget` is present.
+///
+/// Reader threads charge actual retained bytes incrementally via CAS; when
+/// the shared budget would be exceeded the child is killed immediately,
+/// retained output is truncated, and [`SpawnOutput::budget_exceeded`] is
+/// set. The returned [`ChildBufferReservation`] keeps the retained bytes
+/// charged until the caller has converted the output (for example the
+/// JS completion callback); dropping it releases the charge.
+///
+/// # Example
+///
+/// ```no_run
+/// use std::sync::{Arc, atomic::AtomicUsize};
+/// use vaeljs_node_core::child_process::{SpawnOptions, spawn_sync_with_budget};
+///
+/// let budget = Arc::new(AtomicUsize::new(0));
+/// let (out, _reservation) =
+///     spawn_sync_with_budget("echo", &["hello".to_owned()], &SpawnOptions::default(), Some(&budget))
+///         .unwrap();
+/// assert_eq!(out.status, Some(0));
+/// ```
+pub fn spawn_sync_with_budget(
+    program: &str,
+    args: &[String],
+    opts: &SpawnOptions,
+    budget: Option<&Arc<AtomicUsize>>,
+) -> Result<(SpawnOutput, ChildBufferReservation), NodeCoreError> {
     validate_spawn_inputs(program, args, opts)?;
 
     let resolved_program = resolve_program_for_spawn(program, opts)?;
@@ -187,9 +352,25 @@ pub fn spawn_sync(
             cmd.env(key, val);
         }
     }
+    // NCP-01: apply privilege-drop/identity options on Unix. On other
+    // platforms `validate_spawn_inputs` has already rejected them loudly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        if let Some(uid) = opts.uid {
+            cmd.uid(uid);
+        }
+        if let Some(gid) = opts.gid {
+            cmd.gid(gid);
+        }
+        if let Some(argv0) = &opts.argv0 {
+            cmd.arg0(argv0);
+        }
+    }
 
     let max_buf = opts.max_buffer;
     let truncated = Arc::new(AtomicBool::new(false));
+    let budget_exceeded = Arc::new(AtomicBool::new(false));
     let stdin_cancel = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
 
@@ -242,10 +423,24 @@ pub fn spawn_sync(
             .zip(opts.stdin.as_deref())
             .map(|(pipe, data)| spawn_unix_writer(pipe, data.to_vec(), Arc::clone(&stdin_cancel)));
         let stdout_handle = parent_out.map(|stream| {
-            spawn_unix_reader(stream, max_buf, Arc::clone(&truncated), Arc::clone(&cancel))
+            spawn_unix_reader(
+                stream,
+                max_buf,
+                Arc::clone(&truncated),
+                Arc::clone(&cancel),
+                budget.cloned(),
+                Arc::clone(&budget_exceeded),
+            )
         });
         let stderr_handle = parent_err.map(|stream| {
-            spawn_unix_reader(stream, max_buf, Arc::clone(&truncated), Arc::clone(&cancel))
+            spawn_unix_reader(
+                stream,
+                max_buf,
+                Arc::clone(&truncated),
+                Arc::clone(&cancel),
+                budget.cloned(),
+                Arc::clone(&budget_exceeded),
+            )
         });
 
         (child, stdin_handle, stdout_handle, stderr_handle)
@@ -285,14 +480,28 @@ pub fn spawn_sync(
             .map(|(pipe, data)| spawn_writer(pipe, data.to_vec(), Arc::clone(&stdin_cancel)));
         let stdout_handle = if opts.stdout_mode == StdioMode::Pipe {
             stdout_pipe.map(|pipe| {
-                spawn_reader(pipe, max_buf, Arc::clone(&truncated), Arc::clone(&cancel))
+                spawn_reader(
+                    pipe,
+                    max_buf,
+                    Arc::clone(&truncated),
+                    Arc::clone(&cancel),
+                    budget.cloned(),
+                    Arc::clone(&budget_exceeded),
+                )
             })
         } else {
             None
         };
         let stderr_handle = if opts.stderr_mode == StdioMode::Pipe {
             stderr_pipe.map(|pipe| {
-                spawn_reader(pipe, max_buf, Arc::clone(&truncated), Arc::clone(&cancel))
+                spawn_reader(
+                    pipe,
+                    max_buf,
+                    Arc::clone(&truncated),
+                    Arc::clone(&cancel),
+                    budget.cloned(),
+                    Arc::clone(&budget_exceeded),
+                )
             })
         } else {
             None
@@ -300,11 +509,12 @@ pub fn spawn_sync(
         (child, stdin_handle, stdout_handle, stderr_handle)
     };
 
+    let pid = child.id();
     let mut timed_out = false;
     let mut exit_status: Option<ExitStatus> = None;
     let mut wait_error: Option<io::Error> = None;
 
-    match wait_with_timeout(&mut child, opts.timeout_ms) {
+    match wait_with_timeout(&mut child, opts.timeout_ms, &budget_exceeded) {
         Ok((status, did_timeout)) => {
             exit_status = Some(status);
             timed_out = did_timeout;
@@ -316,32 +526,45 @@ pub fn spawn_sync(
         }
     }
 
-    let grace_deadline = if timed_out || wait_error.is_some() {
-        Instant::now().checked_add(PIPE_DRAIN_GRACE)
-    } else {
-        None
-    };
+    let grace_deadline =
+        if timed_out || wait_error.is_some() || budget_exceeded.load(Ordering::Acquire) {
+            Instant::now().checked_add(PIPE_DRAIN_GRACE)
+        } else {
+            None
+        };
 
     if let Some(ref handle) = stdin_handle {
         let stdin_deadline = Instant::now().checked_add(PIPE_DRAIN_GRACE);
         wait_for_done(&handle.signal, stdin_deadline);
     }
 
+    // R3-L2: signal cancellation BEFORE collecting the streams on
+    // timeout/wait-error/budget-overflow, so a still-running reader
+    // observes `cancel` at its next loop iteration and cannot refill
+    // `state.buf` uncounted after `collect_stream` detached the
+    // buffered bytes (see `collect_stream`).
+    if grace_deadline.is_some() {
+        cancel.store(true, Ordering::Release);
+    }
+
     let mut read_error: Option<io::Error> = None;
+    let mut reservation = ChildBufferReservation::empty();
     let stdout = if let Some(ref handle) = stdout_handle {
-        let (buf, err) = collect_stream(&handle.signal, grace_deadline);
+        let (buf, err, stream_reservation) = collect_stream(&handle.signal, grace_deadline);
         if read_error.is_none() {
             read_error = err;
         }
+        reservation.absorb(stream_reservation);
         buf
     } else {
         Vec::new()
     };
     let stderr = if let Some(ref handle) = stderr_handle {
-        let (buf, err) = collect_stream(&handle.signal, grace_deadline);
+        let (buf, err, stream_reservation) = collect_stream(&handle.signal, grace_deadline);
         if read_error.is_none() {
             read_error = err;
         }
+        reservation.absorb(stream_reservation);
         buf
     } else {
         Vec::new()
@@ -385,14 +608,19 @@ pub fn spawn_sync(
         source: None,
     })?;
 
-    Ok(SpawnOutput {
-        status: exit_status.code(),
-        signal: extract_signal(&exit_status),
-        stdout,
-        stderr,
-        timed_out,
-        truncated: truncated.load(Ordering::Relaxed),
-    })
+    Ok((
+        SpawnOutput {
+            status: exit_status.code(),
+            signal: extract_signal(&exit_status),
+            stdout,
+            stderr,
+            timed_out,
+            truncated: truncated.load(Ordering::Relaxed),
+            pid,
+            budget_exceeded: budget_exceeded.load(Ordering::Acquire),
+        },
+        reservation,
+    ))
 }
 
 /// Rejects empty or NUL-containing program names, arguments, working directories,
@@ -467,6 +695,31 @@ pub fn validate_spawn_inputs(
     if let Some(ms) = opts.timeout_ms {
         deadline_from_duration(Instant::now(), Duration::from_millis(ms))?;
     }
+    if let Some(argv0) = &opts.argv0
+        && (argv0.is_empty() || argv0.contains('\0'))
+    {
+        return Err(NodeCoreError::InvalidInput {
+            reason: "argv0 must be non-empty and must not contain a NUL byte",
+        });
+    }
+    // NCP-01: `uid`/`gid`/`argv0` exist only on Unix; refuse them loudly
+    // elsewhere instead of silently inheriting credentials. `groups`
+    // cannot be applied with std alone (`CommandExt::groups` is unstable
+    // and no libc dependency is available), so a non-empty list is
+    // rejected loudly on every platform rather than silently dropped.
+    #[cfg(not(unix))]
+    if opts.uid.is_some() || opts.gid.is_some() || opts.argv0.is_some() {
+        return Err(NodeCoreError::InvalidInput {
+            reason: "uid/gid/argv0 options are not supported on this platform",
+        });
+    }
+    // SEC-H2: reject ANY `groups` value (even `[]`) — accepting an empty
+    // list would silently inherit the parent's supplementary groups.
+    if opts.groups.is_some() {
+        return Err(NodeCoreError::InvalidInput {
+            reason: "options.groups is not supported on this platform",
+        });
+    }
     Ok(())
 }
 
@@ -477,6 +730,30 @@ fn is_bare_program_name(program: &str) -> bool {
     !program.contains('/') && !program.contains('\\') && !has_drive
 }
 
+/// SEC-H3: Windows strips trailing spaces/dots from file names, so
+/// `evil.cmd.`, `evil.bat ` and `PATHEXT=".BAT ;.CMD."` must be treated
+/// as batch files exactly like `evil.cmd` / `.BAT` / `.CMD`.
+#[cfg(any(windows, test))]
+fn strip_trailing_space_dot(value: &str) -> &str {
+    value.trim_end_matches([' ', '.'])
+}
+
+#[cfg(any(windows, test))]
+fn has_batch_extension(name: &str) -> bool {
+    let stripped = strip_trailing_space_dot(name);
+    Path::new(stripped)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
+#[cfg(any(windows, test))]
+fn path_has_batch_extension(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(has_batch_extension)
+}
+
 #[cfg(any(windows, test))]
 fn resolve_bare_program_in_path(
     program: &str,
@@ -485,17 +762,36 @@ fn resolve_bare_program_in_path(
     path_sep: char,
 ) -> Option<PathBuf> {
     let path_str = path_var?.to_str()?;
-    let raw_pathext = pathext_var
-        .and_then(|v| v.to_str())
-        .unwrap_or(".COM;.EXE;.BAT;.CMD");
-    let parsed_pathext: Vec<&str> = raw_pathext.split(';').filter(|s| !s.is_empty()).collect();
+    // NCP-02: `.bat`/`.cmd` targets make Rust's Windows backend invoke
+    // `cmd.exe` implicitly, contradicting the no-shell policy (Node
+    // CVE-2024-27980 hardening refuses batch files without `shell`).
+    // Exclude batch extensions from probing entirely and refuse a bare
+    // batch program name outright.
+    fn is_batch_ext(ext: &str) -> bool {
+        let stripped = strip_trailing_space_dot(ext);
+        stripped.eq_ignore_ascii_case(".bat") || stripped.eq_ignore_ascii_case(".cmd")
+    }
+    // SEC-H3: strip trailing spaces/dots before every batch check and
+    // before probing the filesystem, mirroring Windows name resolution.
+    let program_stripped = strip_trailing_space_dot(program);
+    if has_batch_extension(program_stripped) {
+        return None;
+    }
+    let raw_pathext = pathext_var.and_then(|v| v.to_str()).unwrap_or(".COM;.EXE");
+    let parsed_pathext: Vec<&str> = raw_pathext
+        .split(';')
+        .map(strip_trailing_space_dot)
+        .filter(|s| !s.is_empty() && !is_batch_ext(s))
+        .collect();
     let pathext_list: Vec<&str> = if parsed_pathext.is_empty() {
-        vec![".COM", ".EXE", ".BAT", ".CMD"]
+        vec![".COM", ".EXE"]
     } else {
         parsed_pathext
     };
 
-    let program_ext = Path::new(program).extension().and_then(|e| e.to_str());
+    let program_ext = Path::new(program_stripped)
+        .extension()
+        .and_then(|e| e.to_str());
     let has_pathext = program_ext.is_some_and(|ext| {
         pathext_list.iter().any(|candidate| {
             let trimmed = candidate.strip_prefix('.').unwrap_or(candidate);
@@ -516,8 +812,9 @@ fn resolve_bare_program_in_path(
             continue;
         }
         if program_ext.is_some() {
-            let exact = dir.join(program);
-            if exact.is_file() {
+            let exact = dir.join(program_stripped);
+            // SEC-H3: re-check the final resolved path before returning.
+            if exact.is_file() && !path_has_batch_extension(&exact) {
                 return Some(exact);
             }
             if has_pathext {
@@ -525,8 +822,8 @@ fn resolve_bare_program_in_path(
             }
         }
         for ext in &pathext_list {
-            let candidate = dir.join(format!("{program}{ext}"));
-            if candidate.is_file() {
+            let candidate = dir.join(format!("{program_stripped}{ext}"));
+            if candidate.is_file() && !path_has_batch_extension(&candidate) {
                 return Some(candidate);
             }
         }
@@ -556,8 +853,23 @@ pub fn resolve_program_for_spawn(
 ) -> Result<PathBuf, NodeCoreError> {
     #[cfg(windows)]
     {
+        // NCP-02 / SEC-H3: a direct `.bat`/`.cmd` path would make std build
+        // a `cmd.exe /c` command line; refuse it like Node (no shell option
+        // exists in vaeljs to opt in). Trailing spaces/dots are stripped
+        // first, mirroring Windows name resolution (`evil.cmd.`/`evil.bat `).
+        if has_batch_extension(program) {
+            return Err(NodeCoreError::InvalidInput {
+                reason: "batch files (.bat/.cmd) are not supported without a shell",
+            });
+        }
         if !is_bare_program_name(program) {
-            return Ok(PathBuf::from(program));
+            let resolved = PathBuf::from(program);
+            if path_has_batch_extension(&resolved) {
+                return Err(NodeCoreError::InvalidInput {
+                    reason: "batch files (.bat/.cmd) are not supported without a shell",
+                });
+            }
+            return Ok(resolved);
         }
         let env_lookup = |target: &str| -> Option<std::ffi::OsString> {
             if let Some(env) = &opts.env {
@@ -579,13 +891,23 @@ pub fn resolve_program_for_spawn(
         };
         let path_var = env_lookup("PATH");
         let pathext_var = env_lookup("PATHEXT");
-        resolve_bare_program_in_path(program, path_var.as_deref(), pathext_var.as_deref(), ';')
-            .ok_or_else(|| NodeCoreError::NotFound {
-                source: io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "executable not found on absolute PATH entries",
-                ),
-            })
+        let resolved_bare =
+            resolve_bare_program_in_path(program, path_var.as_deref(), pathext_var.as_deref(), ';');
+        // SEC-H3: re-check the final resolved `PathBuf` (trailing
+        // spaces/dots stripped) before returning it to the spawner.
+        if let Some(resolved) = &resolved_bare
+            && path_has_batch_extension(resolved)
+        {
+            return Err(NodeCoreError::InvalidInput {
+                reason: "batch files (.bat/.cmd) are not supported without a shell",
+            });
+        }
+        resolved_bare.ok_or_else(|| NodeCoreError::NotFound {
+            source: io::Error::new(
+                io::ErrorKind::NotFound,
+                "executable not found on absolute PATH entries",
+            ),
+        })
     }
     #[cfg(not(windows))]
     {
@@ -606,6 +928,9 @@ struct StreamState {
     buf: Vec<u8>,
     done: bool,
     err: Option<io::Error>,
+    /// Live charge for `buf` against the shared budget; transferred to
+    /// the caller by `collect_stream` and released on drop otherwise.
+    reservation: ChildBufferReservation,
 }
 
 struct WorkerHandle<T> {
@@ -704,8 +1029,16 @@ fn spawn_unix_reader(
     max_buffer: usize,
     truncated: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
+    budget: Option<Arc<AtomicUsize>>,
+    budget_exceeded: Arc<AtomicBool>,
 ) -> WorkerHandle<StreamState> {
-    let signal = Arc::new((Mutex::new(StreamState::default()), Condvar::new()));
+    let signal = Arc::new((
+        Mutex::new(StreamState {
+            reservation: ChildBufferReservation::with_counter(budget),
+            ..StreamState::default()
+        }),
+        Condvar::new(),
+    ));
     let worker_signal = Arc::clone(&signal);
     let worker_cancel = Arc::clone(&cancel);
     let _ = stream.set_read_timeout(Some(STREAM_POLL_INTERVAL));
@@ -733,7 +1066,15 @@ fn spawn_unix_reader(
                     let remaining = max_buffer.saturating_sub(state.buf.len());
                     if remaining > 0 {
                         let take = n.min(remaining);
-                        state.buf.extend_from_slice(&chunk[..take]);
+                        if state.reservation.try_grow(take) {
+                            state.buf.extend_from_slice(&chunk[..take]);
+                        } else {
+                            // Shared budget exhausted: flag the waiter to
+                            // kill the child immediately and stop retaining.
+                            budget_exceeded.store(true, Ordering::Release);
+                            truncated.store(true, Ordering::Relaxed);
+                            worker_cancel.store(true, Ordering::Release);
+                        }
                         if take < n {
                             truncated.store(true, Ordering::Relaxed);
                         }
@@ -777,12 +1118,34 @@ fn spawn_reader(
     max_buffer: usize,
     truncated: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
+    budget: Option<Arc<AtomicUsize>>,
+    budget_exceeded: Arc<AtomicBool>,
 ) -> WorkerHandle<StreamState> {
-    let signal = Arc::new((Mutex::new(StreamState::default()), Condvar::new()));
+    let signal = Arc::new((
+        Mutex::new(StreamState {
+            reservation: ChildBufferReservation::with_counter(budget),
+            ..StreamState::default()
+        }),
+        Condvar::new(),
+    ));
     let worker_signal = Arc::clone(&signal);
+    let worker_cancel = Arc::clone(&cancel);
     let join = std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
         loop {
+            // NCP-14 (partial): non-Unix pipes have no read timeout, so the
+            // reader can only observe cancellation between chunks; a reader
+            // blocked in `read` behind a surviving grandchild still leaks
+            // until the pipe drains. `finish(force_stop)` therefore does
+            // not join such readers (unchanged), but flowing pipes drain
+            // promptly after cancellation instead of buffering forever.
+            if worker_cancel.load(Ordering::Acquire) {
+                let (lock, cvar) = &*worker_signal;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.done = true;
+                cvar.notify_all();
+                break;
+            }
             match reader.read(&mut chunk) {
                 Ok(0) => {
                     let (lock, cvar) = &*worker_signal;
@@ -797,7 +1160,15 @@ fn spawn_reader(
                     let remaining = max_buffer.saturating_sub(state.buf.len());
                     if remaining > 0 {
                         let take = n.min(remaining);
-                        state.buf.extend_from_slice(&chunk[..take]);
+                        if state.reservation.try_grow(take) {
+                            state.buf.extend_from_slice(&chunk[..take]);
+                        } else {
+                            // Shared budget exhausted: flag the waiter to
+                            // kill the child immediately and stop retaining.
+                            budget_exceeded.store(true, Ordering::Release);
+                            truncated.store(true, Ordering::Relaxed);
+                            worker_cancel.store(true, Ordering::Release);
+                        }
                         if take < n {
                             truncated.store(true, Ordering::Relaxed);
                         }
@@ -843,7 +1214,7 @@ fn wait_for_done(signal: &(Mutex<bool>, Condvar), deadline: Option<Instant>) {
 fn collect_stream(
     shared: &(Mutex<StreamState>, Condvar),
     deadline: Option<Instant>,
-) -> (Vec<u8>, Option<io::Error>) {
+) -> (Vec<u8>, Option<io::Error>, ChildBufferReservation) {
     let (lock, cvar) = shared;
     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut state = match deadline {
@@ -861,26 +1232,45 @@ fn collect_stream(
             }
         }
     };
-    (std::mem::take(&mut state.buf), state.err.take())
+    // R3-L2: detach ONLY the currently buffered bytes' charge. The
+    // returned reservation keeps the same counter, while
+    // `state.reservation` keeps its counter (with `bytes` zeroed) so a
+    // reader that is still running charges any refill against the
+    // shared budget instead of growing an uncounted (counter-less)
+    // reservation; its charge is released when the worker's
+    // `StreamState` drops.
+    let detached = ChildBufferReservation {
+        counter: state.reservation.counter.clone(),
+        bytes: state.reservation.bytes,
+    };
+    state.reservation.bytes = 0;
+    (std::mem::take(&mut state.buf), state.err.take(), detached)
 }
 
 fn s_done(state: &StreamState) -> bool {
     state.done
 }
 
-fn wait_with_timeout(child: &mut Child, timeout_ms: Option<u64>) -> io::Result<(ExitStatus, bool)> {
-    let Some(ms) = timeout_ms else {
-        return Ok((child.wait()?, false));
+fn wait_with_timeout(
+    child: &mut Child,
+    timeout_ms: Option<u64>,
+    kill_flag: &AtomicBool,
+) -> io::Result<(ExitStatus, bool)> {
+    // NCP-15 defence in depth: `Some(0)` means "no timeout" (Node treats
+    // `timeout <= 0` as unset), never an already-expired deadline.
+    let deadline = match timeout_ms.filter(|ms| *ms > 0) {
+        Some(ms) => Some(
+            Instant::now()
+                .checked_add(Duration::from_millis(ms))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "timeout_ms overflows monotonic clock",
+                    )
+                })?,
+        ),
+        None => None,
     };
-
-    let deadline = Instant::now()
-        .checked_add(Duration::from_millis(ms))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "timeout_ms overflows monotonic clock",
-            )
-        })?;
     let mut sleep_dur = Duration::from_millis(1);
 
     loop {
@@ -888,15 +1278,26 @@ fn wait_with_timeout(child: &mut Child, timeout_ms: Option<u64>) -> io::Result<(
             return Ok((status, false));
         }
 
+        // Shared-budget exhaustion kills the child immediately instead of
+        // letting it keep producing unretained output.
+        if kill_flag.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let status = child.wait()?;
+            return Ok((status, false));
+        }
+
         let now = Instant::now();
-        if now >= deadline {
+        if deadline.is_some_and(|at| now >= at) {
             let _ = child.kill();
             let status = child.wait()?;
             return Ok((status, true));
         }
 
-        let remaining = deadline.saturating_duration_since(now);
-        std::thread::sleep(sleep_dur.min(remaining));
+        let sleep = match deadline {
+            Some(at) => sleep_dur.min(at.saturating_duration_since(now)),
+            None => sleep_dur,
+        };
+        std::thread::sleep(sleep);
         sleep_dur = (sleep_dur * 2).min(Duration::from_millis(10));
     }
 }
@@ -1116,6 +1517,120 @@ mod tests {
     }
 
     #[test]
+    fn resolve_bare_program_in_path_refuses_batch_files() {
+        // NCP-02: `.cmd`/`.bat` matches must never resolve (std would run
+        // them through `cmd.exe`); `.exe` in the same dir still resolves.
+        let tmp = tempfile::tempdir().unwrap();
+        let abs_bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&abs_bin).unwrap();
+        std::fs::write(abs_bin.join("mytool.cmd"), b"stub").unwrap();
+        std::fs::write(abs_bin.join("mytool.bat"), b"stub").unwrap();
+        let mixed = abs_bin.display().to_string();
+        let pathext = OsStr::new(".com;.exe;.bat;.cmd");
+        assert_eq!(
+            resolve_bare_program_in_path("mytool", Some(OsStr::new(&mixed)), Some(pathext), ';'),
+            None
+        );
+        assert_eq!(
+            resolve_bare_program_in_path(
+                "mytool.cmd",
+                Some(OsStr::new(&mixed)),
+                Some(pathext),
+                ';'
+            ),
+            None
+        );
+        std::fs::write(abs_bin.join("mytool.exe"), b"stub").unwrap();
+        assert_eq!(
+            resolve_bare_program_in_path("mytool", Some(OsStr::new(&mixed)), Some(pathext), ';'),
+            Some(abs_bin.join("mytool.exe"))
+        );
+    }
+
+    #[test]
+    fn batch_detection_strips_trailing_spaces_and_dots() {
+        // SEC-H3: Windows strips trailing spaces/dots, so these spellings
+        // are batch files and must never resolve or spawn.
+        assert!(has_batch_extension(r"C:\dir\evil.cmd."));
+        assert!(has_batch_extension(r"C:\dir\evil.bat "));
+        assert!(has_batch_extension("evil.cmd."));
+        assert!(has_batch_extension("evil.BAT "));
+        assert!(has_batch_extension("evil.cmd...  "));
+        assert!(!has_batch_extension("evil.exe."));
+        assert!(!has_batch_extension("evil.txt "));
+        assert!(path_has_batch_extension(Path::new(r"C:\dir\evil.cmd.")));
+        assert!(!path_has_batch_extension(Path::new(r"C:\dir\evil.exe.")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let abs_bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&abs_bin).unwrap();
+        std::fs::write(abs_bin.join("mytool.cmd"), b"stub").unwrap();
+        std::fs::write(abs_bin.join("mytool.exe"), b"stub").unwrap();
+        // REV-3 (R3): the ".BAT ;.CMD." -> None assertion needs a dir
+        // with NO mytool.exe: filtering batch PATHEXT entries falls back
+        // to .COM/.EXE probing, which finds mytool.exe in `mixed` on
+        // every platform (incl. Windows CI).
+        let batch_only = tmp.path().join("batch_only");
+        std::fs::create_dir_all(&batch_only).unwrap();
+        std::fs::write(batch_only.join("mytool.bat"), b"stub").unwrap();
+        std::fs::write(batch_only.join("mytool.cmd"), b"stub").unwrap();
+        let mixed = abs_bin.display().to_string();
+        // Trailing-space/dot spellings of the batch name refuse outright.
+        assert_eq!(
+            resolve_bare_program_in_path(
+                "mytool.cmd.",
+                Some(OsStr::new(&mixed)),
+                Some(OsStr::new(".COM;.EXE")),
+                ';'
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_bare_program_in_path(
+                "mytool.bat ",
+                Some(OsStr::new(&mixed)),
+                Some(OsStr::new(".COM;.EXE")),
+                ';'
+            ),
+            None
+        );
+        // PATHEXT entries with trailing spaces/dots are still batch-filtered.
+        let batch_only_path = batch_only.display().to_string();
+        assert_eq!(
+            resolve_bare_program_in_path(
+                "mytool",
+                Some(OsStr::new(&batch_only_path)),
+                Some(OsStr::new(".BAT ;.CMD.")),
+                ';'
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_bare_program_in_path(
+                "mytool",
+                Some(OsStr::new(&mixed)),
+                Some(OsStr::new(".BAT;.exe.")),
+                ';'
+            ),
+            Some(abs_bin.join("mytool.exe"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_zero_means_no_timeout() {
+        // NCP-15: `Some(0)` must not become an expired deadline.
+        let opts = SpawnOptions {
+            timeout_ms: Some(0),
+            ..SpawnOptions::default()
+        };
+        let out = spawn_sync("true", &[], &opts).expect("true should spawn");
+        assert_eq!(out.status, Some(0));
+        assert!(!out.timed_out);
+        assert!(out.pid > 0);
+    }
+
+    #[test]
     fn stdio_mode_parse_rejects_ipc_and_defaults_to_pipe() {
         assert_eq!(StdioMode::parse("pipe"), Some(StdioMode::Pipe));
         assert_eq!(StdioMode::parse("inherit"), Some(StdioMode::Inherit));
@@ -1123,6 +1638,49 @@ mod tests {
         assert_eq!(StdioMode::parse("ipc"), None);
         assert_eq!(StdioMode::default(), StdioMode::Pipe);
         assert_eq!(SpawnOptions::default().stdout_mode, StdioMode::Pipe);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_budget_exceeded_truncates_and_reservation_releases() {
+        // Pre-charge the shared budget to within 10 bytes of the ceiling;
+        // echoing 101 bytes must trip budget_exceeded instead of retaining.
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut precharge = ChildBufferReservation::with_counter(Some(Arc::clone(&counter)));
+        assert!(precharge.try_grow(MAX_TOTAL_CHILD_BUFFER - 10));
+        let arg = "x".repeat(100);
+        let (out, reservation) =
+            spawn_sync_with_budget("echo", &[arg], &SpawnOptions::default(), Some(&counter))
+                .expect("echo should spawn");
+        assert!(out.budget_exceeded, "shared budget must flag exceedance");
+        assert!(out.truncated);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            MAX_TOTAL_CHILD_BUFFER - 10 + reservation.bytes(),
+            "retained bytes stay charged until the reservation drops"
+        );
+        drop(reservation);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            MAX_TOTAL_CHILD_BUFFER - 10,
+            "dropping the reservation releases every charged byte"
+        );
+        // Small output under a fresh budget succeeds and charges exactly
+        // the retained bytes.
+        let counter2 = Arc::new(AtomicUsize::new(0));
+        let (out2, reservation2) = spawn_sync_with_budget(
+            "echo",
+            &["hi".to_owned()],
+            &SpawnOptions {
+                max_buffer: MAX_MAX_BUFFER,
+                ..SpawnOptions::default()
+            },
+            Some(&counter2),
+        )
+        .expect("small echo should succeed");
+        assert!(!out2.budget_exceeded);
+        assert_eq!(out2.stdout, b"hi\n");
+        assert_eq!(reservation2.bytes(), out2.stdout.len() + out2.stderr.len());
     }
 
     #[cfg(unix)]

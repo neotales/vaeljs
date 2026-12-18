@@ -3,8 +3,12 @@
  *
  * Available in `vjs` and native `vjs-lite` builds with `timers` (not
  * available on `wasm32`). Enabled by default unless `--no-node-compat` is
- * passed. Never installed on `globalThis` — import explicitly from
- * `"node:timers"`.
+ * passed. The callback primitives are also installed on `globalThis`
+ * (`setTimeout`/`clearTimeout`/`setInterval`/`clearInterval`, plus
+ * `setImmediate`/`clearImmediate` with `--node-globals`); blocking
+ * `"node:timers"` via embedder `blocked_builtins` removes those globals
+ * as well. At most 4096 timers/immediates may be active at once; the
+ * 4097th fails with `ERR_OUT_OF_RANGE`.
  *
  * @example
  * ```ts
@@ -143,6 +147,38 @@ declare module "node:timers" {
      */
     refresh(): this;
     /**
+     * Cancel the timer (equivalent to `clearTimeout(this)`).
+     *
+     * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { setTimeout } from "node:timers";
+     *
+     * const timer = setTimeout(() => console.log("never"), 50);
+     * timer.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    close(): this;
+    /**
+     * Coerce to the numeric timer id and register it for
+     * `clearTimeout(Number(timer))` / `` clearTimeout(`${timer}`) ``.
+     *
+     * Only ids obtained this way (Node's known-timers table) cancel by
+     * number/string; guessed sequential ids are ignored.
+     *
+     * @returns The numeric timer id.
+     * @example
+     * ```ts
+     * import { setTimeout, clearTimeout } from "node:timers";
+     *
+     * const timer = setTimeout(() => console.log("never"), 50);
+     * clearTimeout(Number(timer));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    [Symbol.toPrimitive](hint?: string): number;
+    /**
      * Cancel the timer when disposed via `using`.
      *
      * @example
@@ -243,7 +279,7 @@ declare module "node:timers" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    wait(delay?: number, options?: { signal?: AbortSignalLike }): Promise<void>;
+    wait(delay?: number, options?: { signal?: AbortSignalLike; ref?: boolean }): Promise<void>;
     /**
      * Yield control to the event loop and resolve on a subsequent turn.
      *
