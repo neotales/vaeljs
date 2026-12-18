@@ -342,8 +342,9 @@ function installVaelDb(host) {
         // submitted unguarded; any descriptor already installed is
         // restored before the failure propagates. Species is installed
         // first so its rollback arm is reachable when the constructor
-        // install then fails (and vice versa below).
-        let ctorInstalled = false;
+        // install then fails. The constructor install is second, so no
+        // rollback arm is needed for it: if it throws, its descriptor was
+        // never installed, and if it succeeds the try block exits cleanly.
         let speciesInstalled = false;
         try {
             if (speciesChanged) {
@@ -352,7 +353,6 @@ function installVaelDb(host) {
             }
             if (ctorChanged) {
                 dbDefineProperty(dbPromiseProto, "constructor", bootPromisePrototypeConstructorDesc);
-                ctorInstalled = true;
             }
         } catch (installError) {
             if (speciesInstalled) {
@@ -361,17 +361,6 @@ function installVaelDb(host) {
                         delete dbPromise[bootSymbolSpecies];
                     } else {
                         dbDefineProperty(dbPromise, bootSymbolSpecies, speciesRestoreDesc);
-                    }
-                } catch {
-                    // Preserve the install failure below.
-                }
-            }
-            if (ctorInstalled) {
-                try {
-                    if (ctorRestoreDesc === null) {
-                        delete dbPromiseProto.constructor;
-                    } else {
-                        dbDefineProperty(dbPromiseProto, "constructor", ctorRestoreDesc);
                     }
                 } catch {
                     // Preserve the install failure below.

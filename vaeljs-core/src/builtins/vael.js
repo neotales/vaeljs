@@ -2722,7 +2722,6 @@
         const cronRangeError = RangeError;
         const cronDate = Date;
         const cronGetTime = Function.prototype.call.bind(Date.prototype.getTime);
-        const cronPromise = Promise;
         const cronFreeze = Object.freeze;
         const cronDefineProperty = Object.defineProperty;
         const cronObjectKeys = Object.keys;

@@ -271,7 +271,7 @@ function createVaelS3(host) {
         if (typeof data === "string" || data instanceof uint8 || data instanceof arrayBufferCtor) {
             return toBytes(data, label);
         }
-        if (typeof data === "object" && data !== null) {
+        if (data && typeof data === "object") {
             if (typeof data.arrayBuffer === "function" && typeof data.size === "number") {
                 return toBytes(await data.arrayBuffer(), label);
             }

@@ -126,10 +126,6 @@ function createVaelTest(host, intrinsics) {
         Function.prototype.call.bind(Object.prototype.hasOwnProperty),
     );
 
-    const OBSERVE_PENDING = NativeSymbol("test.pending");
-    const OBSERVE_FULFILLED = NativeSymbol("test.fulfilled");
-    const OBSERVE_REJECTED = NativeSymbol("test.rejected");
-    const OBSERVE_FAILED = NativeSymbol("test.inspection-failed");
     const nodeTestResult = symbolFor("vael.internal.nodeTestResult");
 
     const TEST_MAX = 10000;

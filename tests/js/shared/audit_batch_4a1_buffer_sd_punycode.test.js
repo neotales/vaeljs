@@ -1243,3 +1243,98 @@ test("R4-9 punycode decode accepts worst-case encodings of 4096 code points", ()
         assert.ok(e instanceof RangeError);
     });
 });
+
+test("R5 StringDecoder is immune to Object.prototype.encoding pollution", () => {
+    const restore = () => { delete Object.prototype.encoding; };
+    try {
+        Object.defineProperty(Object.prototype, "encoding", {
+            configurable: true,
+            get() { return "bogus"; },
+            set() { throw new Error("encoding setter hijacked"); },
+        });
+        const decoder = new StringDecoder("utf8");
+        assert.equal(decoder.encoding, "utf8");
+        assert.equal(decoder.write(Buffer.from("hi")), "hi");
+        throwsWith(() => new StringDecoder("invalid"), (e) => {
+            assert.ok(e instanceof TypeError);
+            assert.equal(e.code, "ERR_UNKNOWN_ENCODING");
+        });
+    } finally {
+        restore();
+    }
+    try {
+        Object.defineProperty(Object.prototype, "encoding", {
+            configurable: true,
+            writable: false,
+            enumerable: false,
+            value: "bogus",
+        });
+        const decoder2 = new StringDecoder("utf8");
+        assert.equal(decoder2.encoding, "utf8");
+        assert.equal(decoder2.write(Buffer.from("hi")), "hi");
+        throwsWith(() => new StringDecoder("invalid"), (e) => {
+            assert.ok(e instanceof TypeError);
+            assert.equal(e.code, "ERR_UNKNOWN_ENCODING");
+        });
+    } finally {
+        restore();
+    }
+    assert.equal(new StringDecoder("utf8").encoding, "utf8");
+});
+
+test("R5 StringDecoder.call with Symbol/primitive receivers throws TypeError", () => {
+    for (const receiver of [Symbol("x"), null, undefined, 42, "utf8"]) {
+        throwsWith(() => StringDecoder.call(receiver, "utf8"), (e) => {
+            assert.ok(e instanceof TypeError);
+        });
+    }
+    throwsWith(() => StringDecoder("utf8"), (e) => assert.ok(e instanceof TypeError));
+    const plain = {};
+    StringDecoder.call(plain, "utf8");
+    assert.equal(plain.encoding, "utf8");
+    const plainBad = {};
+    throwsWith(() => StringDecoder.call(plainBad, "test"), (e) => {
+        assert.equal(e.code, "ERR_UNKNOWN_ENCODING");
+    });
+    assert.ok(Object.prototype.hasOwnProperty.call(plainBad, "encoding"));
+    assert.equal(plainBad.encoding, undefined);
+});
+
+test("R5 StringDecoder.call preserves writable non-configurable own encoding", () => {
+    const obj = {};
+    Object.defineProperty(obj, "encoding", {
+        value: "unset",
+        writable: true,
+        enumerable: false,
+        configurable: false,
+    });
+    StringDecoder.call(obj, "utf8");
+    assert.equal(obj.encoding, "utf8");
+    const desc = Object.getOwnPropertyDescriptor(obj, "encoding");
+    assert.equal(desc.writable, true);
+    assert.equal(desc.enumerable, false);
+    assert.equal(desc.configurable, false);
+});
+
+test("R5 decoder.lastChar transfer cannot corrupt private pending state", () => {
+    const decoder = new StringDecoder("utf8");
+    assert.equal(decoder.write(Buffer.from([0xe2])), "");
+    const lc = decoder.lastChar;
+    assert.equal(lc.equals(new Uint8Array([0xe2, 0, 0, 0])), true);
+    assert.equal(lc.equals(Buffer.from([0xe2, 0, 0, 0])), true);
+    assert.ok(decoder.lastChar !== decoder.lastChar);
+    if (lc.buffer && typeof lc.buffer.transfer === "function") {
+        lc.buffer.transfer();
+    }
+    assert.deepEqual(Array.from(decoder.lastChar), [0xe2, 0, 0, 0]);
+    assert.equal(decoder.lastChar.equals(new Uint8Array([0xe2, 0, 0, 0])), true);
+    assert.equal(decoder.write(Buffer.from([0x82, 0xac])), "€");
+    assert.equal(decoder.end(), "");
+});
+
+test("R5 Buffer.prototype.copy brand-checks receiver before offset coercion", () => {
+    throwsWith(() => Buffer.prototype.copy.call({}, Buffer.alloc(4), -1), (e) => {
+        assert.ok(e instanceof TypeError);
+        assert.equal(e.code, "ERR_INVALID_ARG_TYPE");
+    });
+});

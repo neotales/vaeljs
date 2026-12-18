@@ -77,8 +77,6 @@ function createVaelHttp(deps) {
         (httpBoot && httpBoot.responseHeadersGet) || intrinsics.httpResponseHeadersGet || null;
     const httpResponseBodyGet =
         (httpBoot && httpBoot.responseBodyGet) || intrinsics.httpResponseBodyGet || null;
-    const httpResponseArrayBufferFn =
-        (httpBoot && httpBoot.responseArrayBuffer) || intrinsics.httpResponseArrayBuffer || null;
     const httpHeadersGetFn =
         (httpBoot && httpBoot.headersGet) || intrinsics.httpHeadersGet || null;
     const httpHeadersForEachFn =
@@ -101,10 +99,6 @@ function createVaelHttp(deps) {
         (httpBoot && httpBoot.readerCancel) || intrinsics.httpReaderCancel || null;
     const httpReaderReleaseLockFn =
         (httpBoot && httpBoot.readerReleaseLock) || intrinsics.httpReaderReleaseLock || null;
-    const httpArrayBufferByteLengthGet =
-        (httpBoot && httpBoot.arrayBufferByteLengthGet) ||
-        intrinsics.httpArrayBufferByteLengthGet ||
-        null;
     const typedArrayBufferGet = intrinsics.typedArrayBufferOf || null;
     const typedArrayByteOffsetGet = intrinsics.typedArrayByteOffsetOf || null;
     // Captured `%TypedArray%.prototype` `buffer`/`byteOffset` getters:

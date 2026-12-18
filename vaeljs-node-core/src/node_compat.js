@@ -1493,7 +1493,7 @@
                 super(taBufferOf(arr));
                 return;
             }
-            throw new makeNodeError(
+            throw makeNodeError(
                 makeTypeError,
                 "ERR_INVALID_ARG_TYPE",
                 `The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object.${formatArgTypeReceived(arg)}`,
@@ -1793,11 +1793,10 @@
         }
 
         copy(target, targetStart = 0, sourceStart = 0, sourceEnd = undefined) {
+            receiverByteLength(this);
             if (!isUint8View(target)) {
                 throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"target\" argument must be an instance of Buffer or Uint8Array");
             }
-            const selfLen = receiverByteLength(this);
-            const targetLen = taByteLengthOf(target);
             const copyOffset = (value, name) => {
                 const coerced = numberCoerce(value);
                 let v = numberIsNaN(coerced) ? 0 : mathTrunc(coerced);
@@ -2367,12 +2366,8 @@
     BufferImpl.prototype.writeBigUint64LE = BufferImpl.prototype.writeBigUInt64LE;
     BufferImpl.prototype.readUintLE = BufferImpl.prototype.readUIntLE;
     BufferImpl.prototype.readUintBE = BufferImpl.prototype.readUIntBE;
-    BufferImpl.prototype.readIntLE = BufferImpl.prototype.readIntLE;
-    BufferImpl.prototype.readIntBE = BufferImpl.prototype.readIntBE;
     BufferImpl.prototype.writeUintLE = BufferImpl.prototype.writeUIntLE;
     BufferImpl.prototype.writeUintBE = BufferImpl.prototype.writeUIntBE;
-    BufferImpl.prototype.writeIntLE = BufferImpl.prototype.writeIntLE;
-    BufferImpl.prototype.writeIntBE = BufferImpl.prototype.writeIntBE;
 
     function Buffer(arg, encodingOrOffset, length) {
         // Dense literal construction (never `arrayPushIntrinsic` on

@@ -281,12 +281,13 @@
         class QuicError extends makeError {
             constructor(message, options) {
                 super(message);
-                this.name = "QuicError";
+                defineDataProp(this, "name", "QuicError");
                 const opts = options !== null && typeof options === "object" ? options : {};
-                this.code = typeof ownOpt(opts, "code") === "string" ? ownOpt(opts, "code") : "ERR_QUIC";
-                this.errno = this.code;
-                this.errorCode = ownOpt(opts, "errorCode") ?? 0;
-                this.remote = ownOpt(opts, "remote") === true;
+                const code = typeof ownOpt(opts, "code") === "string" ? ownOpt(opts, "code") : "ERR_QUIC";
+                defineDataProp(this, "code", code);
+                defineDataProp(this, "errno", code);
+                defineDataProp(this, "errorCode", ownOpt(opts, "errorCode") ?? 0);
+                defineDataProp(this, "remote", ownOpt(opts, "remote") === true);
             }
         }
 
@@ -962,6 +963,7 @@
             #direction;
             #local;
             #closed = false;
+            #stoppedCode = null;
             #destroyed = false;
             #ended = false;
             #ending = false;
@@ -1043,6 +1045,7 @@
                 // The native engine stops Quinn's receive half and retires the
                 // stream slot when STOP_SENDING arrives, including when no read
                 // is pending. This wrapper only drops the JS object.
+                this.#stoppedCode = code;
                 this.#ended = true;
                 this.#readEnded = true;
                 this.#closed = true;
@@ -1115,14 +1118,12 @@
                     }
                     this.#reading = null;
                     if (raw !== null && raw.stopped !== undefined && raw.stopped !== null) {
-                        this.#readEnded = true;
+                        this.#stoppedCode = raw.stopped;
                         this.#closed = true;
+                        this.#readEnded = true;
+                        this.#ended = true;
                         this.#maybeRetire();
-                        throw new QuicError("Peer stopped the stream", {
-                            code: "ERR_QUIC_STOPPED",
-                            errorCode: raw.stopped,
-                            remote: true,
-                        });
+                        throw this.#stoppedError();
                     }
                     if (this.#destroyed || this.#readEnded) return null;
                     if (raw === null) return null;
@@ -1155,14 +1156,42 @@
                 }
             }
 
+            #stoppedError() {
+                return new QuicError("Peer stopped the stream", {
+                    code: "ERR_QUIC_STOPPED",
+                    errorCode: this.#stoppedCode,
+                    remote: true,
+                });
+            }
+
             async write(data) {
+                if (this.#destroyed) throw closedError();
+                if (this.#stoppedCode !== null) throw this.#stoppedError();
                 if (this.#closed || this.#ended) throw closedError();
                 const bytes = toQuicBytes(data);
-                const result = parseResult(
-                    await this.#session._track(
-                        invoke("quicWrite", this.#session.id, this.#id, bytes),
-                    ),
-                );
+                let result;
+                try {
+                    result = parseResult(
+                        await this.#session._track(
+                            invoke("quicWrite", this.#session.id, this.#id, bytes),
+                        ),
+                    );
+                } catch (error) {
+                    // A write submitted just before STOP_SENDING delivery
+                    // can be executed natively after the engine has
+                    // retired the stream slot (and Quinn has forgotten
+                    // its stop reason once RESET_STREAM is ACKed), which
+                    // surfaces as ERR_QUIC_STREAM_CLOSED natively. Once
+                    // this wrapper has observed the stop, the stopped
+                    // error is the deterministic mapping for that write.
+                    const codeDesc = error !== null && typeof error === "object"
+                        ? getOwnPropertyDescriptor(error, "code")
+                        : undefined;
+                    if (this.#stoppedCode !== null && codeDesc !== undefined && hasOwn(codeDesc, "value") && codeDesc.value === "ERR_QUIC_STREAM_CLOSED") {
+                        throw this.#stoppedError();
+                    }
+                    throw error;
+                }
                 const buffered = result !== null && typeof result.buffered === "number"
                     ? result.buffered
                     : 0;

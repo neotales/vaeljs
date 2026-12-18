@@ -1891,6 +1891,21 @@ impl Engine {
             return Err(QuicError::closed());
         };
         let Some(state) = slot.streams.get_mut(&stream) else {
+            // The slot is retired, so the stop reason Quinn still
+            // remembers is transient: once our RESET_STREAM is ACKed,
+            // Quinn forgets the stream and `stopped()` reports
+            // `ClosedStream` instead. A stop code retained for a parked
+            // read is authoritative and stable; peek at it without
+            // consuming it (the parked read owns consumption), so a
+            // write racing STOP_SENDING retirement maps to
+            // `ERR_QUIC_STOPPED` deterministically instead of depending
+            // on Quinn's ACK/GC timing.
+            if let Some(code) = slot.retired_stops.get(&stream) {
+                return Err(QuicError::new(
+                    "ERR_QUIC_STOPPED",
+                    format!("Peer stopped the stream with code {code}"),
+                ));
+            }
             let id = stream_id(stream);
             if (id.dir() == Dir::Bi || id.initiator() == slot.conn.side())
                 && let Ok(Some(code)) = slot.conn.send_stream(id).stopped()

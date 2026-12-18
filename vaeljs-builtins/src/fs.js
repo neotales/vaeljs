@@ -1037,7 +1037,6 @@ function installFs(host) {
             return;
         }
         const cursor = nativeCursor;
-        const followSymlinks = !!opts.followSymlinks;
         const baseLookup = root.lookup ?? root.path;
         const baseDisplay = root.path;
         const preserveParents = !!root.nativeLookup && hasParentSegment(baseDisplay);

@@ -353,24 +353,27 @@ test("stream reset and stopSending surface clean errors", async () => {
             const serverSecond = await nextServerStream();
             const stopped = new Promise((resolve) => second.once("error", resolve));
             serverSecond.stopSending(3);
-            // Attach the rejection handler synchronously, before awaiting anything
-            // else: on some runtimes (e.g. macOS arm64 Lite) the peer's STOP_SENDING
-            // can reject this write concurrently, and an unhandled rejection (or a
-            // throw that skips the cleanup below) flakes as "1 unsettled". Convert
-            // the outcome to a value so `Promise.all` can await both settlements.
-            const writeOutcome = second.write("blocked by peer").then(
+            // Synchronize on STOP_SENDING delivery before writing again.
+            // This write used to race delivery of the STOP_SENDING packet
+            // (and, on Lite/macOS, the driver thread's subsequent
+            // STOP_SENDING -> RESET_STREAM -> ACK cleanup, after which
+            // the native slot and Quinn's stop reason are both retired),
+            // so the identical write could succeed, reject with
+            // ERR_QUIC_STOPPED, or reject with ERR_QUIC_STREAM_CLOSED
+            // depending purely on driver scheduling latency. Awaiting
+            // the peer-stop error first makes the write deterministically
+            // take the stopped-stream path; the assertions are unchanged
+            // in strength (same codes, plus the write errorCode).
+            const stopError = await stopped;
+            assert.strictEqual(stopError.code, "ERR_QUIC_STOPPED");
+            assert.strictEqual(stopError.errorCode, 3);
+            const writeError = await second.write("blocked by peer").then(
                 () => null,
                 (error) => error,
             );
-            const [stopError, writeError] = await Promise.all([stopped, writeOutcome]);
-            assert.strictEqual(stopError.code, "ERR_QUIC_STOPPED");
-            assert.strictEqual(stopError.errorCode, 3);
-            // The write may either have been buffered locally before the stop
-            // took effect or reject cleanly with the same stopped error; a
-            // rejection with any other error is a failure.
-            if (writeError !== null) {
-                assert.strictEqual(writeError.code, "ERR_QUIC_STOPPED");
-            }
+            assert.ok(writeError !== null, "write after peer STOP_SENDING must reject");
+            assert.strictEqual(writeError.code, "ERR_QUIC_STOPPED");
+            assert.strictEqual(writeError.errorCode, 3);
         } catch (error) {
             primaryError = error;
         } finally {

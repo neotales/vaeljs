@@ -98,7 +98,6 @@ function installVaelRepl(host) {
     const hostGetEnv = typeof host.getEnv === "function" ? host.getEnv : function () { return undefined; };
     const realGlobal = host.global !== undefined ? host.global : globalThis;
 
-    const fmtModule = host.fmt || null;
     const ansiModule = host.ansi || null;
 
     const MARKER = "__VAEL_REPL_STYLE_MARKER__";

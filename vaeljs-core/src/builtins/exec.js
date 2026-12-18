@@ -93,8 +93,6 @@ function createVaelExec(deps) {
     const EDGE_UNDERSCORE_RE = makeRegExp("^_+|_+$", "g");
 
     const typedArrayProto = getPrototypeOf(Uint8Array.prototype);
-    const typedArraySet = Function.prototype.call.bind(Uint8Array.prototype.set);
-    const typedArrayIndexOf = Function.prototype.call.bind(typedArrayProto.indexOf);
     const typedArrayByteLength = Function.prototype.call.bind(
         getOwnPropertyDescriptor(typedArrayProto, "byteLength").get,
     );

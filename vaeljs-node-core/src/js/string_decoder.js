@@ -32,31 +32,72 @@
         return state;
     }
 
+    // Node.js semantics (lib/string_decoder.js, verified against Node
+    // v26): `this.encoding = normalizeEncoding(encoding)` is the first
+    // operation, before unknown-encoding validation, and validation
+    // reads `this.encoding` back. That single assignment reproduces
+    // every receiver edge: a plain call (`this` is `undefined` in this
+    // strict scope) throws "Cannot set properties of undefined
+    // (setting 'encoding')", a null/primitive receiver throws the
+    // matching TypeError, a frozen or non-extensible receiver throws
+    // "Cannot add/assign to...", an `encoding` setter on the receiver
+    // is invoked, and `StringDecoder.call(plainObject)` initializes
+    // that object (the vendor test-space case). There is deliberately
+    // no `instanceof`/`new.target` redirect to `new StringDecoder()`:
+    // Node throws on a plain call instead of allocating an instance.
+    // Unknown encodings normalize to `undefined` here (like Node's
+    // internal normalize) so the assignment still lands — leaving
+    // `encoding: undefined` on the receiver — before the check throws.
     function StringDecoder(encoding) {
-        if (!new.target) {
-            const recv = this === undefined ? "undefined" : this === null ? "null" : stringCoerce(this);
-            throw new makeTypeError(`Cannot set properties of ${recv} (setting 'encoding')`);
+        if (this === null || (typeof this !== "object" && typeof this !== "function")) {
+            throw new makeTypeError(`Cannot set properties of ${this === null ? "null" : this === undefined ? "undefined" : typeof this} (setting 'encoding')`);
         }
-        let encName = encoding;
-        if (encName === undefined || encName === null || encName === "") {
-            encName = "utf8";
-        } else if (typeof encName !== "string") {
-            throw makeNodeError(makeTypeError, "ERR_UNKNOWN_ENCODING", `Unknown encoding: ${stringCoerce(encName)}`);
+        let enc;
+        if (encoding === undefined || encoding === null || encoding === "") {
+            enc = "utf8";
+        } else if (typeof encoding !== "string") {
+            enc = undefined;
+        } else {
+            try {
+                enc = normalizeEncoding(encoding, "utf8");
+            } catch (_err) {
+                enc = undefined;
+            }
         }
-        const enc = normalizeEncoding(encName, "utf8");
+        const ownDesc = getOwnPropertyDescriptor(this, "encoding");
+        let assigned;
+        if (ownDesc !== undefined) {
+            this.encoding = enc;
+            assigned = this.encoding;
+        } else {
+            defineDataProp(this, "encoding", enc);
+            assigned = enc;
+        }
+        if (assigned === undefined) {
+            throw makeNodeError(makeTypeError, "ERR_UNKNOWN_ENCODING", `Unknown encoding: ${stringCoerce(encoding)}`);
+        }
+        // Dispatch encoding is canonicalized from the assigned value
+        // (identical to `enc` for a plain data property, as on every
+        // `new StringDecoder()` instance); a non-canonical accessor
+        // result falls back to "utf8", matching Node's native init.
+        let dispatchEnc = enc;
+        if (assigned !== enc) {
+            dispatchEnc = "utf8";
+            if (typeof assigned === "string") {
+                try {
+                    dispatchEnc = normalizeEncoding(assigned, "utf8");
+                } catch (_err) {
+                    dispatchEnc = "utf8";
+                }
+            }
+        }
         const state = {
-            encoding: enc,
+            encoding: dispatchEnc,
             lastChar: new makeUint8Array(4),
             lastNeed: 0,
             lastTotal: 0,
         };
         weakMapSet(sdState, this, state);
-        objectDefineProperty(this, "encoding", {
-            value: enc,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-        });
     }
 
     function sdWriteBase64(state, view, enc) {
@@ -330,7 +371,14 @@
     });
     objectDefineProperty(StringDecoder.prototype, "lastChar", {
         get: function lastChar() {
-            return uint8ViewSlice(requireSdState(this).lastChar, 0, 4);
+            // Node.js returns a Buffer view over the pending-byte
+            // storage (the vendor suite calls `.equals()` on it), not a
+            // plain Uint8Array. Copy the pending bytes into a fresh
+            // buffer so detaching the returned buffer cannot corrupt
+            // private state, while still returning a genuine Buffer.
+            const copy = new makeUint8Array(4);
+            typedArraySet(copy, requireSdState(this).lastChar, 0);
+            return new Buffer(taBufferOf(copy), 0, 4);
         },
         enumerable: false,
         configurable: true,

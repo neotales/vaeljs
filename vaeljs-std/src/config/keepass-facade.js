@@ -2,7 +2,6 @@ function createVaelConfigKeepass(host) {
   "use strict";
   const freeze = host.objectFreeze ?? Object.freeze;
   const WeakMapCtor = host.WeakMap ?? WeakMap;
-  const wmGetFn = WeakMapCtor.prototype.get;
   const wmSetFn = WeakMapCtor.prototype.set;
   const wmHasFn = WeakMapCtor.prototype.has;
   const wmDeleteFn = WeakMapCtor.prototype.delete;
