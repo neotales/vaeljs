@@ -1541,10 +1541,27 @@ mod tests {
             assert_eq!(uv_backslash, ["uv", "run", "./foo\\bar"]);
         }
 
+        for (input, expected) in [("./rel.py", "./rel.py"), ("../rel.py", "../rel.py")] {
+            let uv =
+                preview_runner_command(ScriptRunner::Uv, RunnerInputKind::File, input, &[], None)
+                    .expect("uv preview");
+            assert_eq!(uv, ["uv", "run", expected], "{input}");
+        }
+
+        #[cfg(unix)]
+        {
+            let (input, expected) = ("/abs/path.py", "/abs/path.py");
+            let uv =
+                preview_runner_command(ScriptRunner::Uv, RunnerInputKind::File, input, &[], None)
+                    .expect("uv preview");
+            assert_eq!(uv, ["uv", "run", expected], "{input}");
+        }
+
+        #[cfg(windows)]
         for (input, expected) in [
-            ("/abs/path.py", "/abs/path.py"),
-            ("./rel.py", "./rel.py"),
-            ("../rel.py", "../rel.py"),
+            ("C:\\abs\\path.py", "C:\\abs\\path.py"),
+            (".\\rel.py", ".\\rel.py"),
+            ("..\\rel.py", "..\\rel.py"),
         ] {
             let uv =
                 preview_runner_command(ScriptRunner::Uv, RunnerInputKind::File, input, &[], None)

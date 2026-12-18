@@ -1334,7 +1334,6 @@ function installVaelDbMigrate(host) {
     function ledgerDdl(dialect, names) {
         const hist = qualifiedLedgerTable(dialect, names, names.table);
         const meta = qualifiedLedgerTable(dialect, names, names.metaTable);
-        const q = (name) => quoteIdent(dialect, name);
         if (dialect === "postgres") {
             return [
                 `CREATE TABLE IF NOT EXISTS ${hist} (module text NOT NULL, version bigint NOT NULL, checksum text NOT NULL, fingerprint text NOT NULL, barrier bigint, barrier_checksum text, PRIMARY KEY (module, version))`,

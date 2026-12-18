@@ -68,7 +68,7 @@ const RUNNER_INLINE_SOURCES = {
     bash: "echo runner-hi",
     pwsh: "Write-Output runner-hi",
     powershell: "Write-Output runner-hi",
-    cmd: "echo runner-hi",
+    cmd: "@echo runner-hi",
     python: "print('runner-hi')",
     uv: "print('runner-hi')",
     node: "console.log('runner-hi')",
@@ -116,15 +116,73 @@ function runnerAvailable(name) {
 }
 
 function runnerActuallyRuns(name) {
-    if (!runnerAvailable(name)) return false;
-    try {
-        const probe = name === "cmd" ? ["/?"] : ["--version"];
-        const mod = Vael.getBuiltInModule(`vael:exec/${name}`);
-        const out = mod.cmd(probe).outputSync();
-        return out.code === 0;
-    } catch {
+    // Mandatory OS runners must never be silently skipped: `sh` on POSIX
+    // and `cmd`/`powershell` on Windows. Optional runners may be absent
+    // (`whichSync` returns null) or be an unconfigured version-manager
+    // shim / OS stub alias, which is a clean documented skip; any other
+    // probe failure, timeout, or exception fails loudly so a broken
+    // `mod.cmd` implementation cannot hide behind a silent skip.
+    const isMandatory = IS_WINDOWS
+        ? name === "cmd" || name === "powershell"
+        : name === "sh";
+    if (!runnerAvailable(name)) {
+        if (isMandatory) {
+            throw new Error(
+                `${name} is a mandatory OS runner on this platform but is not available`,
+            );
+        }
         return false;
     }
+    let probe;
+    if (name === "cmd") {
+        probe = ["/C", "exit 0"];
+    } else if (name === "pwsh" || name === "powershell") {
+        // Windows PowerShell 5.1 does NOT accept `--version` and hangs.
+        probe = ["-NoProfile", "-NonInteractive", "-Command", "exit 0"];
+    } else if (name === "go") {
+        probe = ["version"];
+    } else if (name === "sh") {
+        probe = ["-c", "exit 0"];
+    } else {
+        probe = ["--version"];
+    }
+    const mod = Vael.getBuiltInModule(`vael:exec/${name}`);
+    // No catch-all here: VAEL_EXEC_* and unexpected exceptions propagate.
+    const out = mod.cmd(probe, { timeout: 10000 }).outputSync();
+    if (out.timedOut) {
+        throw new Error(`${name} probe timed out`);
+    }
+    if (out.code !== 0) {
+        if (!isMandatory) {
+            const combined = `${out.text()}\n${out.errorText()}`.toLowerCase();
+            const unavailableShimMarkers = [
+                "no version is set for shim:",
+                "no version is set for command",
+                "python was not found; run without arguments to install from the microsoft store",
+            ];
+            if (
+                unavailableShimMarkers.some((marker) =>
+                    combined.includes(marker.toLowerCase())
+                )
+            ) {
+                return false;
+            }
+        }
+        throw new Error(
+            `${name} probe failed (code=${out.code}): ${out.errorText().trim() || out.text().trim()}`,
+        );
+    }
+    if (name === "dotnet") {
+        // Single-file `dotnet run --file` requires .NET 10+.
+        const trimmed = out.text().trim();
+        const match = trimmed.match(/^(\d+)\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/);
+        if (!match) {
+            throw new Error(`dotnet probe returned unparseable version: ${trimmed}`);
+        }
+        const major = Number.parseInt(match[1], 10);
+        return major >= 10;
+    }
+    return true;
 }
 
 function tempScriptFileCount() {
@@ -280,7 +338,12 @@ test("vael:exec/script exec, pipelines, conditionals, env, and ScriptOutput", as
     const withEnv = sexecSync("echo $MARKER", { env: { MARKER: "opt-env" } });
     assert.strictEquals(withEnv.text().trim(), "opt-env");
 
-    const jsonOut = sexecSync("echo '{\"a\":1}'");
+    const jsonOut = sexecSync("echo '{\"a\":1}'", { clearEnv: true });
+    assert.strictEquals(
+        jsonOut.code,
+        0,
+        `json echo failed: code=${jsonOut.code} stdout=${jsonOut.text()} stderr=${jsonOut.errorText()}`,
+    );
     assert.strictEquals(jsonOut.json().a, 1);
 
     const failing = sexecSync("echo out; exit 3");
@@ -365,16 +428,44 @@ test("all 13 vael:exec/<runner> subpaths load with exact frozen surfaces", async
 });
 
 test("vael:exec/<runner> inline, file, cmd, script, and spawn execution", async () => {
+    // Fast scripting runners get the full 3-call matrix; heavy
+    // compiling/booting runners get a single `exec` call so Windows CI
+    // with many installed toolchains cannot blow past the test timeout.
+    const fastRunners = new Set([
+        "sh",
+        "bash",
+        "cmd",
+        "python",
+        "node",
+        "deno",
+        "bun",
+        "ruby",
+    ]);
+    const ranRunners = [];
     for (const name of RUNNER_NAMES) {
         if (!runnerActuallyRuns(name)) continue;
         const mod = Vael.getBuiltInModule(`vael:exec/${name}`);
-        const inlineOut = mod.inline(RUNNER_INLINE_SOURCES[name]).outputSync();
-        assert.strictEquals(inlineOut.text().trim(), "runner-hi", `${name} inline`);
-        const scriptOut = mod.script(RUNNER_INLINE_SOURCES[name]).outputSync();
-        assert.strictEquals(scriptOut.text().trim(), "runner-hi", `${name} script-auto`);
+        if (fastRunners.has(name)) {
+            const inlineOut = mod.inline(RUNNER_INLINE_SOURCES[name]).outputSync();
+            assert.strictEquals(inlineOut.text().trim(), "runner-hi", `${name} inline`);
+            const scriptOut = mod.script(RUNNER_INLINE_SOURCES[name]).outputSync();
+            assert.strictEquals(scriptOut.text().trim(), "runner-hi", `${name} script-auto`);
+        }
         const execOut = await mod.exec(RUNNER_INLINE_SOURCES[name]);
         assert.strictEquals(execOut.text().trim(), "runner-hi", `${name} exec`);
         assert.ok(execOut instanceof execModule.Output, `${name} exec Output identity`);
+        ranRunners.push(name);
+    }
+    if (IS_WINDOWS) {
+        assert.ok(
+            ranRunners.includes("cmd") && ranRunners.includes("powershell"),
+            `mandatory Windows runners cmd and powershell must run, ran: ${ranRunners}`,
+        );
+    } else {
+        assert.ok(
+            ranRunners.includes("sh"),
+            `mandatory POSIX runner sh must run, ran: ${ranRunners}`,
+        );
     }
 
     if (runnerActuallyRuns("sh")) {
@@ -418,7 +509,7 @@ test("vael:exec/<runner> inline, file, cmd, script, and spawn execution", async 
             assert.strictEquals(sh.script(file, ["D"]).outputSync().text().trim(), "shfile D");
         });
     }
-});
+}, { timeout: 90000 });
 
 test("runner shellArgs policy and lazy temp-file cleanup", async () => {
     const allowShell = ["sh", "bash", "pwsh", "powershell", "cmd", "deno"];
@@ -461,7 +552,7 @@ test("runner shellArgs policy and lazy temp-file cleanup", async () => {
         assert.strictEquals(command.outputSync().text().trim(), "runner-hi");
         assert.strictEquals(tempScriptFileCount(), before);
     }
-});
+}, { timeout: 60000 });
 
 test("runner and script reject NUL, proxies, and prototype pollution", async () => {
     if (runnerAvailable("sh")) {

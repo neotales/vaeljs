@@ -16,7 +16,6 @@ function createVaelExec(host) {
     const freeze = boot.objectFreeze;
     const defineProperty = boot.objectDefineProperty;
     const getOwnPropertyDescriptor = boot.getOwnPropertyDescriptor;
-    const getPrototypeOf = boot.objectGetPrototypeOf;
     const objectCreate = boot.objectCreate;
     const arrayIsArray = boot.arrayIsArray;
     const numberIsInteger = boot.isInteger;

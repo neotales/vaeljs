@@ -78,7 +78,6 @@ function createVaelExec(deps) {
     const freeze = deps.freeze;
     const defineProperty = deps.defineProperty;
     const getOwnPropertyDescriptor = deps.objectGetOwnPropertyDescriptor;
-    const getPrototypeOf = deps.objectGetPrototypeOf;
     const makeMap = primordials.Map;
     const mapGet = primordials.mapGet;
     const mapSet = primordials.mapSet;
