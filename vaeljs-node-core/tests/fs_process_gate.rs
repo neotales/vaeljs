@@ -23,7 +23,7 @@ fn concurrent_mask_queries_and_fd_creation() {
         scope.spawn(|| {
             for i in 0..200 {
                 let path = temp.path().join(i.to_string());
-                let mut table = table.lock().unwrap();
+                let table = table.lock().unwrap();
                 let fd = table
                     .open(&path, O_CREAT | O_EXCL | O_WRONLY, 0o666)
                     .unwrap();

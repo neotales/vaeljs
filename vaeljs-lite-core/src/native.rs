@@ -1014,6 +1014,18 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
             "SharedArrayBuffer-backed inputs are not supported",
         ));
     }
+    // Immutable backing stores are rejected before any byte is written:
+    // JS is forbidden to mutate them, so writing through the raw pointer
+    // would silently corrupt an immutable buffer (SEC-R2-1). This single
+    // check covers every mutable-view consumer (sync and async reads).
+    // SAFETY: `resolved._buf` is a live ArrayBuffer retained by the
+    // resolved view for the duration of this call.
+    if unsafe { qjs::JS_IsImmutableArrayBuffer(resolved._buf.as_raw()) } == 1 {
+        return Err(Exception::throw_type(
+            ctx,
+            "ArrayBufferView buffer is immutable",
+        ));
+    }
     // SAFETY: `resolved.ptr` is valid for `resolved.buf_size` bytes, `resolved.end <= resolved.buf_size`,
     // QuickJS is single-threaded here, and no JavaScript executes while `slice` is alive.
     let slice = unsafe {

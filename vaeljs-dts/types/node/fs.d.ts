@@ -64,16 +64,138 @@ declare module "node:fs" {
    */
   export type FsCallback<T = undefined> = (err: Error | null, result?: T) => void;
 
+
+  /** Options for `stat*`/`fstat*` (NFS-20). */
+  export interface StatOptions {
+    /** Return `BigIntStats` with `bigint` fields when true. */
+    bigint?: boolean;
+    /** Return `undefined` instead of throwing when the entry is missing (default true). */
+    throwIfNoEntry?: boolean;
+  }
+
+  /** `Stats` variant with `bigint` numeric fields (`{ bigint: true }`). */
+  export interface BigIntStats {
+    readonly dev: bigint;
+    readonly mode: bigint;
+    readonly nlink: bigint;
+    readonly uid: bigint;
+    readonly gid: bigint;
+    readonly rdev: bigint;
+    readonly blksize: bigint;
+    readonly ino: bigint;
+    readonly size: bigint;
+    readonly blocks: bigint;
+    readonly atimeMs: bigint;
+    readonly mtimeMs: bigint;
+    readonly ctimeMs: bigint;
+    readonly birthtimeMs: bigint;
+    readonly atimeNs: bigint;
+    readonly mtimeNs: bigint;
+    readonly ctimeNs: bigint;
+    readonly birthtimeNs: bigint;
+    readonly atime: Date;
+    readonly mtime: Date;
+    readonly ctime: Date;
+    readonly birthtime: Date;
+    /**
+     * Return whether the entry is a isFile entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp", { bigint: true }).isFile());
+     * ```
+     */
+    isFile(): boolean;
+    /**
+     * Return whether the entry is a isDirectory entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp", { bigint: true }).isFile());
+     * ```
+     */
+    isDirectory(): boolean;
+    /**
+     * Return whether the entry is a isSymbolicLink entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp", { bigint: true }).isFile());
+     * ```
+     */
+    isSymbolicLink(): boolean;
+    /**
+     * Return whether the entry is a isFIFO entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp", { bigint: true }).isFile());
+     * ```
+     */
+    isFIFO(): boolean;
+    /**
+     * Return whether the entry is a isSocket entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp", { bigint: true }).isFile());
+     * ```
+     */
+    isSocket(): boolean;
+    /**
+     * Return whether the entry is a isBlockDevice entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp", { bigint: true }).isFile());
+     * ```
+     */
+    isBlockDevice(): boolean;
+    /**
+     * Return whether the entry is a isCharacterDevice entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp", { bigint: true }).isFile());
+     * ```
+     */
+    isCharacterDevice(): boolean;
+  }
+
+  /** Filesystem statistics returned by `statfsSync`/`statfs`. */
+  export interface StatFs {
+    readonly type: number;
+    readonly bsize: number;
+    readonly frsize: number;
+    readonly blocks: number;
+    readonly bfree: number;
+    readonly bavail: number;
+    readonly files: number;
+    readonly ffree: number;
+  }
+
   /**
    * File write options. Mode applies only on Unix when a file is created and
    * is filtered by the process umask.
    * @since 0.0.0-alpha.16
    */
+  /** Options for `readFile`/`readFileSync`. */
+  export interface ReadFileOptions {
+    encoding?: TextEncoding | null;
+    flag?: string | number;
+    mode?: number | string;
+    signal?: AbortSignalLike;
+  }
+
   export interface WriteFileOptions {
     /** Encoding for string data (default UTF-8). @since 0.0.0-alpha.16 */
     encoding?: TextEncoding | null;
     /** Creation mode as a number or octal string (default `0o666`). @since 0.0.0-alpha.16 */
     mode?: number | string;
+    /** Open flag: string or numeric `fs.constants` bitmask (default `"w"`, or `"a"` for appendFile). */
+    flag?: string | number;
+    /** Aborts the operation when the signal fires. */
+    signal?: AbortSignalLike;
   }
 
   /**
@@ -433,7 +555,60 @@ declare module "node:fs" {
      *
      * @since 0.0.0-alpha.0
      */
-    readonly COPYFILE_FICLONE_FORCE: number;
+    readonly COPYFILE_FICLONE_FORCE: number;    readonly UV_FS_SYMLINK_DIR: number;
+    readonly UV_FS_SYMLINK_JUNCTION: number;
+    readonly O_RDONLY: number;
+    readonly O_WRONLY: number;
+    readonly O_RDWR: number;
+    readonly UV_DIRENT_UNKNOWN: number;
+    readonly UV_DIRENT_FILE: number;
+    readonly UV_DIRENT_DIR: number;
+    readonly UV_DIRENT_LINK: number;
+    readonly UV_DIRENT_FIFO: number;
+    readonly UV_DIRENT_SOCKET: number;
+    readonly UV_DIRENT_CHAR: number;
+    readonly UV_DIRENT_BLOCK: number;
+    readonly S_IFMT: number;
+    readonly S_IFREG: number;
+    readonly S_IFDIR: number;
+    readonly S_IFCHR: number;
+    readonly S_IFBLK: number;
+    readonly S_IFIFO: number;
+    readonly S_IFLNK: number;
+    readonly S_IFSOCK: number;
+    readonly O_CREAT: number;
+    readonly O_EXCL: number;
+    readonly UV_FS_O_FILEMAP: number;
+    readonly UV_FS_O_TEMPORARY: number;
+    readonly UV_FS_O_SHORT_LIVED: number;
+    readonly UV_FS_O_SEQUENTIAL: number;
+    readonly UV_FS_O_RANDOM: number;
+    readonly O_NOCTTY: number;
+    readonly O_TRUNC: number;
+    readonly O_APPEND: number;
+    readonly O_DIRECTORY: number;
+    readonly O_NOATIME: number;
+    readonly O_NOFOLLOW: number;
+    readonly O_SYNC: number;
+    readonly O_DSYNC: number;
+    readonly O_DIRECT: number;
+    readonly O_NONBLOCK: number;
+    readonly S_IRWXU: number;
+    readonly S_IRUSR: number;
+    readonly S_IWUSR: number;
+    readonly S_IXUSR: number;
+    readonly S_IRWXG: number;
+    readonly S_IRGRP: number;
+    readonly S_IWGRP: number;
+    readonly S_IXGRP: number;
+    readonly S_IRWXO: number;
+    readonly S_IROTH: number;
+    readonly S_IWOTH: number;
+    readonly S_IXOTH: number;
+    readonly UV_FS_COPYFILE_EXCL: number;
+    readonly UV_FS_COPYFILE_FICLONE: number;
+    readonly UV_FS_COPYFILE_FICLONE_FORCE: number;
+
   }
 
   /**
@@ -1141,9 +1316,9 @@ declare module "node:fs" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    readFile(options?: { encoding?: null | undefined } | null): Promise<Uint8Array>;
+    readFile(options?: ReadFileOptions | null): Promise<Uint8Array>;
     /** Read remaining contents of the handle as a decoded string. @since 0.0.0-alpha.2 */
-    readFile(options: TextEncoding | { encoding: TextEncoding }): Promise<string>;
+    readFile(options: TextEncoding | ReadFileOptions): Promise<string>;
     /**
      * Write `data` to the file handle.
      *
@@ -1304,7 +1479,7 @@ declare module "node:fs" {
      * ```
      * @since 0.0.0-alpha.0
      */
-    readFile(path: PathInput, options?: { encoding?: null | undefined } | null): Promise<Uint8Array>;
+    readFile(path: PathInput, options?: ReadFileOptions | null): Promise<Uint8Array>;
     /**
      * Asynchronously read the entire contents of `path` as an encoded string.
      *
@@ -1315,7 +1490,7 @@ declare module "node:fs" {
      * @throws {Error} with `code` `"ENOENT"`, `"EACCES"`, `"EISDIR"`, `"EINVAL"`, `"ERR_FS_FILE_TOO_LARGE"`, or `"EIO"`.
      * @since 0.0.0-alpha.0
      */
-    readFile(path: PathInput, options: TextEncoding | { encoding: TextEncoding }): Promise<string>;
+    readFile(path: PathInput, options: TextEncoding | ReadFileOptions): Promise<string>;
     /**
      * Asynchronously write `data` to `path`, replacing the file if it already exists.
      *
@@ -1717,7 +1892,7 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function readFileSync(path: PathInput, options?: { encoding?: null | undefined } | null): Uint8Array;
+  export function readFileSync(path: PathInput, options?: ReadFileOptions | null): Uint8Array;
   /**
    * Synchronously read the entire contents of `path` as an encoded string.
    *
@@ -1728,7 +1903,7 @@ declare module "node:fs" {
    * @throws {Error} with `code` `"ENOENT"`, `"EACCES"`, `"EISDIR"`, `"EINVAL"`, `"ERR_FS_FILE_TOO_LARGE"`, or `"EIO"`.
    * @since 0.0.0-alpha.0
    */
-  export function readFileSync(path: PathInput, options: TextEncoding | { encoding: TextEncoding }): string;
+  export function readFileSync(path: PathInput, options: TextEncoding | ReadFileOptions): string;
   /**
    * Synchronously write `data` to `path`, replacing the file if it already exists.
    *
@@ -1796,7 +1971,8 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function statSync(path: PathInput): Stats;
+  export function statSync(path: PathInput, options: StatOptions & { bigint: true }): BigIntStats;
+  export function statSync(path: PathInput, options?: StatOptions): Stats;
   /**
    * Synchronously return `Stats` for `path`, without following symbolic links.
    *
@@ -1813,7 +1989,8 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function lstatSync(path: PathInput): Stats;
+  export function lstatSync(path: PathInput, options: StatOptions & { bigint: true }): BigIntStats;
+  export function lstatSync(path: PathInput, options?: StatOptions): Stats;
   /**
    * Synchronously read directory entry names.
    *
@@ -2147,7 +2324,8 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.2
    */
-  export function fstatSync(fd: number, options?: { bigint?: false } | null): Stats;
+  export function fstatSync(fd: number, options: StatOptions & { bigint: true }): BigIntStats;
+  export function fstatSync(fd: number, options?: StatOptions | null): Stats;
   /**
    * Synchronously flush all modified file data and metadata for `fd` to storage.
    *
@@ -2448,7 +2626,7 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.12
    */
-  export function readFile(path: PathInput, options: TextEncoding | { encoding?: TextEncoding | null }, callback: FsCallback<string | Uint8Array>): void;
+  export function readFile(path: PathInput, options: TextEncoding | ReadFileOptions, callback: FsCallback<string | Uint8Array>): void;
   /**
    * Asynchronously write a file and invoke `callback(err)`.
    *
@@ -2899,7 +3077,7 @@ declare module "node:fs" {
    * fstat(fd, {}, (error, info) => { close(fd); if (!error) console.log(info?.size); });
    * ```
    */
-  export function fstat(fd: number, options: { bigint?: false } | null | undefined, callback: FsCallback<Stats>): void;
+  export function fstat(fd: number, options: StatOptions | null | undefined, callback: FsCallback<Stats | BigIntStats>): void;
   /**
    * Flush a descriptor's pending writes to storage.
    * @example
@@ -2983,7 +3161,7 @@ declare module "node:fs" {
    * readlink("note-link", "utf8", (error, target) => { if (!error) console.log(target); });
    * ```
    */
-  export function readlink(path: PathInput, options: TextEncoding | { encoding?: TextEncoding | null } | null | undefined, callback: FsCallback<string>): void;
+  export function readlink(path: PathInput, options: TextEncoding | ReadFileOptions | null | undefined, callback: FsCallback<string>): void;
   /**
    * Read a symbolic link target into a `Buffer`.
    * @example
@@ -3514,10 +3692,688 @@ declare module "node:fs" {
     /** Callback form of `utimes`. @since 0.0.0-alpha.12 */
     utimes: typeof utimes;
     /** Filesystem access and copy mode constants. @since 0.0.0-alpha.0 */
+    chownSync: typeof chownSync;
+    lchownSync: typeof lchownSync;
+    fchownSync: typeof fchownSync;
+    lchmodSync: typeof lchmodSync;
+    lutimesSync: typeof lutimesSync;
+    futimesSync: typeof futimesSync;
+    fdatasyncSync: typeof fdatasyncSync;
+    fchmodSync: typeof fchmodSync;
+    linkSync: typeof linkSync;
+    statfsSync: typeof statfsSync;
+    readvSync: typeof readvSync;
+    writevSync: typeof writevSync;
+    openAsBlobSync: typeof openAsBlobSync;
+    mkstempSync: typeof mkstempSync;
+    mkdtempDisposableSync: typeof mkdtempDisposableSync;
+    opendirSync: typeof opendirSync;
+    globSync: typeof globSync;
+    chown: typeof chown;
+    lchown: typeof lchown;
+    fchown: typeof fchown;
+    lchmod: typeof lchmod;
+    lutimes: typeof lutimes;
+    futimes: typeof futimes;
+    fdatasync: typeof fdatasync;
+    fchmod: typeof fchmod;
+    link: typeof link;
+    statfs: typeof statfs;
+    readv: typeof readv;
+    writev: typeof writev;
+    exists: typeof exists;
+    openAsBlob: typeof openAsBlob;
+    mkstemp: typeof mkstemp;
+    opendir: typeof opendir;
+    glob: typeof glob;
+    watchFile: typeof watchFile;
+    unwatchFile: typeof unwatchFile;
+    Dir: typeof Dir;
+    StatWatcher: typeof StatWatcher;
+    Stats: typeof Stats;
+    StatFs: typeof StatFs;
+    ReadStream: typeof ReadStream;
+    WriteStream: typeof WriteStream;
+    FileReadStream: typeof FileReadStream;
+    FileWriteStream: typeof FileWriteStream;
+    FSWatcher: typeof FSWatcher;
     readonly constants: FsConstants;
     /** Promise-based filesystem API (`node:fs/promises`). @since 0.0.0-alpha.0 */
     readonly promises: FsPromises;
   };
+
+  /**
+   * Synchronously change file ownership.
+   * @example
+   * ```ts
+   * import { chownSync } from "node:fs";
+   * chownSync("/tmp/file", 1000, 1000);
+   * ```
+   */
+  export function chownSync(path: PathInput, uid: number, gid: number): void;
+  /**
+   * Asynchronously change file ownership.
+   * @example
+   * ```ts
+   * import { chown } from "node:fs";
+   * chown("/tmp/file", 1000, 1000, (err) => {});
+   * ```
+   */
+  export function chown(path: PathInput, uid: number, gid: number, callback: FsCallback): void;
+  /**
+   * Synchronously change ownership of a symlink itself.
+   * @example
+   * ```ts
+   * import { lchownSync } from "node:fs";
+   * lchownSync("/tmp/link", 1000, 1000);
+   * ```
+   */
+  export function lchownSync(path: PathInput, uid: number, gid: number): void;
+  /**
+   * Asynchronously change ownership of a symlink itself.
+   * @example
+   * ```ts
+   * import { lchown } from "node:fs";
+   * lchown("/tmp/link", 1000, 1000, (err) => {});
+   * ```
+   */
+  export function lchown(path: PathInput, uid: number, gid: number, callback: FsCallback): void;
+  /**
+   * Synchronously change ownership of an open file.
+   * @example
+   * ```ts
+   * import { fchownSync, openSync } from "node:fs";
+   * const fd = openSync("/tmp/file", "r");
+   * fchownSync(fd, 1000, 1000);
+   * ```
+   */
+  export function fchownSync(fd: number, uid: number, gid: number): void;
+  /**
+   * Asynchronously change ownership of an open file.
+   * @example
+   * ```ts
+   * import { fchown, openSync } from "node:fs";
+   * const fd = openSync("/tmp/file", "r");
+   * fchown(fd, 1000, 1000, (err) => {});
+   * ```
+   */
+  export function fchown(fd: number, uid: number, gid: number, callback: FsCallback): void;
+  /**
+   * Synchronously change permissions of a symlink itself.
+   * @example
+   * ```ts
+   * import { lchmodSync } from "node:fs";
+   * lchmodSync("/tmp/link", 0o777);
+   * ```
+   */
+  export function lchmodSync(path: PathInput, mode: number | string): void;
+  /**
+   * Asynchronously change permissions of a symlink itself.
+   * @example
+   * ```ts
+   * import { lchmod } from "node:fs";
+   * lchmod("/tmp/link", 0o777, (err) => {});
+   * ```
+   */
+  export function lchmod(path: PathInput, mode: number | string, callback: FsCallback): void;
+  /**
+   * Synchronously set access/modification times of a symlink itself.
+   * @example
+   * ```ts
+   * import { lutimesSync } from "node:fs";
+   * lutimesSync("/tmp/link", new Date(), new Date());
+   * ```
+   */
+  export function lutimesSync(path: PathInput, atime: Date | number | string, mtime: Date | number | string): void;
+  /**
+   * Asynchronously set times of a symlink itself.
+   * @example
+   * ```ts
+   * import { lutimes } from "node:fs";
+   * lutimes("/tmp/link", new Date(), new Date(), (err) => {});
+   * ```
+   */
+  export function lutimes(path: PathInput, atime: Date | number | string, mtime: Date | number | string, callback: FsCallback): void;
+  /**
+   * Synchronously set times of an open file.
+   * @example
+   * ```ts
+   * import { futimesSync, openSync } from "node:fs";
+   * const fd = openSync("/tmp/file", "r");
+   * futimesSync(fd, new Date(), new Date());
+   * ```
+   */
+  export function futimesSync(fd: number, atime: Date | number | string, mtime: Date | number | string): void;
+  /**
+   * Asynchronously set times of an open file.
+   * @example
+   * ```ts
+   * import { futimes, openSync } from "node:fs";
+   * const fd = openSync("/tmp/file", "r");
+   * futimes(fd, new Date(), new Date(), (err) => {});
+   * ```
+   */
+  export function futimes(fd: number, atime: Date | number | string, mtime: Date | number | string, callback: FsCallback): void;
+  /**
+   * Synchronously flush file data to storage.
+   * @example
+   * ```ts
+   * import { fdatasyncSync, openSync } from "node:fs";
+   * fdatasyncSync(openSync("/tmp/file", "r"));
+   * ```
+   */
+  export function fdatasyncSync(fd: number): void;
+  /**
+   * Asynchronously flush file data to storage.
+   * @example
+   * ```ts
+   * import { fdatasync, openSync } from "node:fs";
+   * fdatasync(openSync("/tmp/file", "r"), (err) => {});
+   * ```
+   */
+  export function fdatasync(fd: number, callback: FsCallback): void;
+  /**
+   * Synchronously change permissions of an open file.
+   * @example
+   * ```ts
+   * import { fchmodSync, openSync } from "node:fs";
+   * fchmodSync(openSync("/tmp/file", "r"), 0o644);
+   * ```
+   */
+  export function fchmodSync(fd: number, mode: number | string): void;
+  /**
+   * Asynchronously change permissions of an open file.
+   * @example
+   * ```ts
+   * import { fchmod, openSync } from "node:fs";
+   * fchmod(openSync("/tmp/file", "r"), 0o644, (err) => {});
+   * ```
+   */
+  export function fchmod(fd: number, mode: number | string, callback: FsCallback): void;
+  /**
+   * Synchronously create a hard link.
+   * @example
+   * ```ts
+   * import { linkSync } from "node:fs";
+   * linkSync("/tmp/a.txt", "/tmp/b.txt");
+   * ```
+   */
+  export function linkSync(existingPath: PathInput, newPath: PathInput): void;
+  /**
+   * Asynchronously create a hard link.
+   * @example
+   * ```ts
+   * import { link } from "node:fs";
+   * link("/tmp/a.txt", "/tmp/b.txt", (err) => {});
+   * ```
+   */
+  export function link(existingPath: PathInput, newPath: PathInput, callback: FsCallback): void;
+  /**
+   * Synchronously return filesystem statistics.
+   * @example
+   * ```ts
+   * import { statfsSync } from "node:fs";
+   * const stats = statfsSync("/tmp");
+   * console.log(stats.bsize);
+   * ```
+   */
+  export function statfsSync(path: PathInput): StatFs;
+  /**
+   * Asynchronously return filesystem statistics.
+   * @example
+   * ```ts
+   * import { statfs } from "node:fs";
+   * statfs("/tmp", (err, stats) => {});
+   * ```
+   */
+  export function statfs(path: PathInput, callback: FsCallback<StatFs>): void;
+  /**
+   * Asynchronously return filesystem statistics with options.
+   * @example
+   * ```ts
+   * import { statfs } from "node:fs";
+   * statfs("/tmp", {}, (err, stats) => {});
+   * ```
+   */
+  export function statfs(path: PathInput, options: object, callback: FsCallback<StatFs>): void;
+  /**
+   * Synchronously read into multiple buffers.
+   * @example
+   * ```ts
+   * import { readvSync, openSync } from "node:fs";
+   * const buf = new Uint8Array(4);
+   * readvSync(openSync("/tmp/file", "r"), [buf], 0);
+   * ```
+   */
+  export function readvSync(fd: number, buffers: ArrayBufferView[], position?: number | bigint | null): number;
+  /**
+   * Asynchronously read into multiple buffers.
+   * @example
+   * ```ts
+   * import { readv, openSync } from "node:fs";
+   * readv(openSync("/tmp/file", "r"), [new Uint8Array(4)], 0, (err, n) => {});
+   * ```
+   */
+  export function readv(fd: number, buffers: ArrayBufferView[], position: number | bigint | null, callback: (err: Error | null, bytesRead: number, buffers: ArrayBufferView[]) => void): void;
+  /**
+   * Synchronously write multiple buffers.
+   * @example
+   * ```ts
+   * import { writevSync, openSync } from "node:fs";
+   * writevSync(openSync("/tmp/file", "w"), [new Uint8Array([1])], 0);
+   * ```
+   */
+  export function writevSync(fd: number, buffers: ArrayBufferView[], position?: number | bigint | null): number;
+  /**
+   * Asynchronously write multiple buffers.
+   * @example
+   * ```ts
+   * import { writev, openSync } from "node:fs";
+   * writev(openSync("/tmp/file", "w"), [new Uint8Array([1])], 0, (err, n) => {});
+   * ```
+   */
+  export function writev(fd: number, buffers: ArrayBufferView[], position: number | bigint | null, callback: (err: Error | null, bytesWritten: number, buffers: ArrayBufferView[]) => void): void;
+  /**
+   * Test whether a path exists, via callback.
+   * @example
+   * ```ts
+   * import { exists } from "node:fs";
+   * exists("/tmp/file", (found) => {});
+   * ```
+   */
+  export function exists(path: PathInput, callback: (exists: boolean) => void): void;
+  /**
+   * Synchronously open a file as a `Blob`.
+   * @example
+   * ```ts
+   * import { openAsBlobSync } from "node:fs";
+   * const blob = openAsBlobSync("/tmp/file");
+   * ```
+   */
+  export function openAsBlobSync(path: PathInput, options?: { type?: string; start?: number; end?: number }): Blob;
+  /**
+   * Open a file as a `Blob` (promise).
+   * @example
+   * ```ts
+   * import { openAsBlob } from "node:fs";
+   * const blob = await openAsBlob("/tmp/file");
+   * ```
+   */
+  export function openAsBlob(path: PathInput, options?: { type?: string; start?: number; end?: number }): Promise<Blob>;
+  /**
+   * Synchronously create a unique temp file from a prefix.
+   * @example
+   * ```ts
+   * import { mkstempSync } from "node:fs";
+   * const fd = mkstempSync("/tmp/tmp-");
+   * ```
+   */
+  export function mkstempSync(prefix: string): { path: string; fd: number };
+  /**
+   * Asynchronously create a unique temp file from a prefix.
+   * @example
+   * ```ts
+   * import { mkstemp } from "node:fs";
+   * mkstemp("/tmp/tmp-", (err, fd) => {});
+   * ```
+   */
+  export function mkstemp(prefix: string, callback: FsCallback<{ path: string; fd: number }>): void;
+  /**
+   * Synchronously create a disposable temp directory.
+   * @example
+   * ```ts
+   * import { mkdtempDisposableSync } from "node:fs";
+   * const dir = mkdtempDisposableSync("/tmp/dir-");
+   * ```
+   */
+  export function mkdtempDisposableSync(prefix: string): { path: string; remove(): void; [Symbol.dispose](): void };
+  /**
+   * Watch a file for changes by polling.
+   * @example
+   * ```ts
+   * import { watchFile } from "node:fs";
+   * const watcher = watchFile("/tmp/file", (curr, prev) => {});
+   * ```
+   */
+  export function watchFile(path: PathInput, options: object | ((curr: Stats, prev: Stats) => void), listener?: (curr: Stats, prev: Stats) => void): StatWatcher;
+  /**
+   * Stop watching a file with `watchFile`.
+   * @example
+   * ```ts
+   * import { unwatchFile } from "node:fs";
+   * unwatchFile("/tmp/file");
+   * ```
+   */
+  export function unwatchFile(path: PathInput, listener?: (curr: Stats, prev: Stats) => void): void;
+  /**
+   * `StatWatcher` returned by `watchFile`.
+   * @example
+   * ```ts
+   * import { watchFile } from "node:fs";
+   * const watcher = watchFile("/tmp/file", () => {});
+   * ```
+   */
+  export class StatWatcher {
+    /**
+     * Allow the process to exit even while watching.
+     * @example
+     * ```ts
+     * import { watchFile } from "node:fs";
+     * watchFile("/tmp/file", () => {}).unref();
+     * ```
+     */
+    unref(): this;
+    /**
+     * Keep the process alive while watching.
+     * @example
+     * ```ts
+     * import { watchFile } from "node:fs";
+     * watchFile("/tmp/file", () => {}).ref();
+     * ```
+     */
+    ref(): this;
+    /**
+     * Stop watching the file: clear the polling timer, remove the path
+     * from the watcher registry, and emit `"stop"`.
+     * @example
+     * ```ts
+     * import { watchFile } from "node:fs";
+     * watchFile("/tmp/file", () => {}).stop();
+     * ```
+     */
+    stop(): void;
+  }
+  /**
+   * `Stats` class.
+   * @example
+   * ```ts
+   * import { Stats } from "node:fs";
+   * console.log(typeof Stats);
+   * ```
+   */
+  export class Stats {
+    readonly size: number;
+    readonly mode: number;
+    readonly uid: number;
+    readonly gid: number;
+    readonly dev: number;
+    readonly ino: number;
+    readonly nlink: number;
+    readonly rdev: number;
+    readonly blksize: number;
+    readonly blocks: number;
+    readonly atimeMs: number;
+    readonly mtimeMs: number;
+    readonly ctimeMs: number;
+    readonly birthtimeMs: number;
+    readonly atime: Date;
+    readonly mtime: Date;
+    readonly ctime: Date;
+    readonly birthtime: Date;
+    /**
+     * Return whether the entry is a isFile entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp").isFile());
+     * ```
+     */
+    isFile(): boolean;
+    /**
+     * Return whether the entry is a isDirectory entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp").isFile());
+     * ```
+     */
+    isDirectory(): boolean;
+    /**
+     * Return whether the entry is a isSymbolicLink entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp").isFile());
+     * ```
+     */
+    isSymbolicLink(): boolean;
+    /**
+     * Return whether the entry is a isFIFO entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp").isFile());
+     * ```
+     */
+    isFIFO(): boolean;
+    /**
+     * Return whether the entry is a isSocket entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp").isFile());
+     * ```
+     */
+    isSocket(): boolean;
+    /**
+     * Return whether the entry is a isBlockDevice entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp").isFile());
+     * ```
+     */
+    isBlockDevice(): boolean;
+    /**
+     * Return whether the entry is a isCharacterDevice entry.
+     * @example
+     * ```ts
+     * import { statSync } from "node:fs";
+     * console.log(statSync("/tmp").isFile());
+     * ```
+     */
+    isCharacterDevice(): boolean;
+  }
+  /**
+   * `StatFs` class.
+   * @example
+   * ```ts
+   * import { StatFs } from "node:fs";
+   * console.log(typeof StatFs);
+   * ```
+   */
+  export class StatFs {
+    readonly type: number;
+    readonly bsize: number;
+    readonly frsize: number;
+    readonly blocks: number;
+    readonly bfree: number;
+    readonly bavail: number;
+    readonly files: number;
+    readonly ffree: number;
+  }
+  /**
+   * `Dir` returned by `opendirSync`/`opendir`.
+   * @example
+   * ```ts
+   * import { opendirSync } from "node:fs";
+   * const dir = opendirSync("/tmp");
+   * ```
+   */
+  export class Dir {
+    readonly path: string;
+    /**
+     * Synchronously read the next directory entry.
+     * @example
+     * ```ts
+     * import { opendirSync } from "node:fs";
+     * const dir = opendirSync("/tmp");
+     * console.log(dir.readSync()?.name);
+     * ```
+     */
+    readSync(): Dirent | null;
+    /**
+     * Asynchronously read the next directory entry.
+     * @example
+     * ```ts
+     * import { opendirSync } from "node:fs";
+     * const dir = opendirSync("/tmp");
+     * const entry = await dir.read();
+     * ```
+     */
+    read(callback?: (err: Error | null, dirent: Dirent | null) => void): Promise<Dirent | null> | void;
+    /**
+     * Synchronously close the directory.
+     * @example
+     * ```ts
+     * import { opendirSync } from "node:fs";
+     * opendirSync("/tmp").closeSync();
+     * ```
+     */
+    closeSync(): void;
+    /**
+     * Asynchronously close the directory.
+     * @example
+     * ```ts
+     * import { opendirSync } from "node:fs";
+     * await opendirSync("/tmp").close();
+     * ```
+     */
+    close(): Promise<void>;
+    /**
+     * Iterate directory entries asynchronously.
+     * @example
+     * ```ts
+     * import { opendirSync } from "node:fs";
+     * for await (const entry of opendirSync("/tmp")) {}
+     * ```
+     */
+    [Symbol.asyncIterator](): AsyncIterator<Dirent>;
+  }
+  /**
+   * Synchronously open a directory for iteration.
+   * @example
+   * ```ts
+   * import { opendirSync } from "node:fs";
+   * const dir = opendirSync("/tmp");
+   * ```
+   */
+  export function opendirSync(path: PathInput, options?: { encoding?: string | null }): Dir;
+  /**
+   * Asynchronously open a directory for iteration.
+   * @example
+   * ```ts
+   * import { opendir } from "node:fs";
+   * opendir("/tmp", (err, dir) => {});
+   * ```
+   */
+  export function opendir(path: PathInput, callback: FsCallback<Dir>): void;
+  /**
+   * Asynchronously open a directory with options.
+   * @example
+   * ```ts
+   * import { opendir } from "node:fs";
+   * opendir("/tmp", {}, (err, dir) => {});
+   * ```
+   */
+  export function opendir(path: PathInput, options: object, callback: FsCallback<Dir>): void;
+  /**
+   * Synchronously match filesystem paths against a glob pattern.
+   * @example
+   * ```ts
+   * import { globSync } from "node:fs";
+   * const files = globSync("/tmp/*.txt");
+   * ```
+   */
+  export function globSync(pattern: string | string[], options: { cwd?: string | URL; withFileTypes: true; exclude?: string[] | ((entry: string | Dirent) => boolean) }): Dirent[];
+  export function globSync(pattern: string | string[], options?: { cwd?: string | URL; withFileTypes?: boolean; exclude?: string[] | ((entry: string | Dirent) => boolean) }): string[];
+  /**
+   * Match filesystem paths against a glob pattern (callback form).
+   * @example
+   * ```ts
+   * import { glob } from "node:fs";
+   * glob("/tmp/*.txt", (err, files) => {});
+   * ```
+   */
+  export function glob(pattern: string | string[], callback: FsCallback<string[]>): void;
+  export function glob(pattern: string | string[], options: { cwd?: string | URL; withFileTypes?: boolean; exclude?: string[] | ((entry: string | Dirent) => boolean) }, callback: FsCallback<string[]>): void;
+  /**
+   * `ReadStream` class.
+   * @example
+   * ```ts
+   * import { ReadStream } from "node:fs";
+   * console.log(typeof ReadStream);
+   * ```
+   */
+  export class ReadStream {
+  }
+  /**
+   * `WriteStream` class.
+   * @example
+   * ```ts
+   * import { WriteStream } from "node:fs";
+   * console.log(typeof WriteStream);
+   * ```
+   */
+  export class WriteStream {
+  }
+  /**
+   * `FileReadStream` class.
+   * @example
+   * ```ts
+   * import { FileReadStream } from "node:fs";
+   * console.log(typeof FileReadStream);
+   * ```
+   */
+  export class FileReadStream {
+  }
+  /**
+   * `FileWriteStream` class.
+   * @example
+   * ```ts
+   * import { FileWriteStream } from "node:fs";
+   * console.log(typeof FileWriteStream);
+   * ```
+   */
+  export class FileWriteStream {
+  }
+  /**
+   * `FSWatcher` returned by `watch`.
+   * @example
+   * ```ts
+   * import { watch } from "node:fs";
+   * const watcher = watch("/tmp/file", () => {});
+   * ```
+   */
+  export class FSWatcher {
+    /**
+     * Close the watcher.
+     * @example
+     * ```ts
+     * import { watch } from "node:fs";
+     * watch("/tmp/file", () => {}).close();
+     * ```
+     */
+    close(): void;
+    /**
+     * Keep the process alive while watching.
+     * @example
+     * ```ts
+     * import { watch } from "node:fs";
+     * watch("/tmp/file", () => {}).ref();
+     * ```
+     */
+    ref(): this;
+    /**
+     * Allow the process to exit while watching.
+     * @example
+     * ```ts
+     * import { watch } from "node:fs";
+     * watch("/tmp/file", () => {}).unref();
+     * ```
+     */
+    unref(): this;
+  }
   /**
    * Default export object providing all `node:fs` functions, `constants`, and `promises`.
    *

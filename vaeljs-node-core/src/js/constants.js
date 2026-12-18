@@ -3,38 +3,75 @@
     // -------------------------------------------------------------------------
     // Named factory so the declaration is not a discarded expression (CodeQL
     // js/useless-expression). Merges the same groups Node publishes on
-    // `node:constants`: `os.constants` (errno, signals, priority, dlopen, and
-    // top-level UV numbers), `fs.constants`, and `crypto.constants`.
+    // `node:constants`, in Node's `ObjectAssign` order (NCONST-11):
+    // `os.constants.dlopen`, `os.constants.errno`, `os.constants.priority`,
+    // `os.constants.signals`, `fs.constants`, then `crypto.constants`.
+    // Later groups win on duplicate keys, exactly like Node. The
+    // `UV_UDP_REUSEADDR` field of `os.constants` is NOT promoted to the top
+    // level (NCONST-10); it stays available on `node:os` only.
+    //
+    // When `fsModule` is null (the lazy group deliberately does not load
+    // `node:fs` just to read seven-plus inert numbers — NCONST-01/02/04),
+    // the fs group is built from the shared platform table.
+    //
+    // SEC-H6: no `Map`/`Object.fromEntries` round-trip — a guest that
+    // poisons `Map.prototype[Symbol.iterator]` before this factory runs
+    // must not be able to corrupt the merged table. Accumulation happens
+    // on a null-prototype object via `defineDataProp` (immune to
+    // `Object.prototype` setters), then own keys are copied onto a
+    // normal-prototype object the same way and frozen.
     function createConstantsModule(osModule, fsModule, cryptoModule) {
-        // Object.prototype is intentional: npm uses constants.hasOwnProperty().
-        // Own keys stay immutable via null-prototype descriptors and freezing.
-        const merged = {};
+        const merged = objectCreate(null);
 
         function assignGroup(source) {
             if (source === null || source === undefined || typeof source !== "object") {
                 return;
             }
-            const keys = Object.keys(source);
+            const keys = objectKeys(source);
             for (let i = 0; i < keys.length; i++) {
                 const key = keys[i];
-                const value = source[key];
+                // Read through the own-property descriptor only: the source
+                // groups are frozen trusted tables, but never invoke a
+                // getter or walk a prototype for a leaf value.
+                const desc = getOwnPropertyDescriptor(source, key);
+                const value = desc !== undefined && "value" in desc ? desc.value : source[key];
                 if (value !== null && typeof value === "object") {
                     assignGroup(value);
                 } else {
-                    const desc = objectCreate(null);
-                    desc.value = value;
-                    desc.enumerable = true;
-                    desc.writable = false;
-                    desc.configurable = false;
-                    objectDefineProperty(merged, key, desc);
+                    defineDataProp(merged, key, value);
                 }
             }
         }
 
-        if (osModule && typeof osModule === "object") assignGroup(osModule.constants);
-        if (fsModule && typeof fsModule === "object") assignGroup(fsModule.constants);
+        const osConstants = osModule && typeof osModule === "object" ? osModule.constants : null;
+        if (osConstants && typeof osConstants === "object") {
+            assignGroup(osConstants.dlopen);
+            assignGroup(osConstants.errno);
+            assignGroup(osConstants.priority);
+            assignGroup(osConstants.signals);
+        }
+        if (fsModule && typeof fsModule === "object" && fsModule.constants) {
+            assignGroup(fsModule.constants);
+        } else if (typeof vaelMakeFsConstants === "function") {
+            const platform = osMeta && typeof osMeta === "object" ? osMeta.platform : "linux";
+            let hostFlags = null;
+            try {
+                if (host !== null && host !== undefined && typeof host.fsOpenConstants === "function") {
+                    hostFlags = host.fsOpenConstants();
+                }
+            } catch {
+                hostFlags = null;
+            }
+            assignGroup(vaelMakeFsConstants(platform, hostFlags));
+        }
         if (cryptoModule && typeof cryptoModule === "object") assignGroup(cryptoModule.constants);
-        return objectFreeze(merged);
+        const out = {};
+        const mergedKeys = objectKeys(merged);
+        for (let i = 0; i < mergedKeys.length; i++) {
+            const key = mergedKeys[i];
+            defineDataProp(out, key, merged[key]);
+        }
+        return objectFreeze(out);
     }
 
     const constantsMod = createConstantsModule(osMod, fsMod, cryptoMod);

@@ -61,6 +61,7 @@ mod process_ctx;
 mod resource;
 mod types;
 mod walk;
+mod watch;
 pub use parity::{
     copy_file_with_options, read_text_file_cancellable, symlink_with_options,
     write_text_file_cancellable,
@@ -85,20 +86,23 @@ pub use walk::{NativeWalk, NativeWalkOptions, WalkEntry, WalkError};
 
 pub use error::{FsError, FsErrorCode};
 pub use fd::{
-    FIRST_VIRTUAL_FD, FdTable, MAX_OPEN_FDS, O_ACCMODE, O_APPEND, O_CREAT, O_EXCL, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY, parse_open_flags,
+    FIRST_VIRTUAL_FD, FdTable, MAX_OPEN_FDS, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT,
+    O_DIRECTORY, O_DSYNC, O_EXCL, O_NOATIME, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR,
+    O_SYNC, O_TRUNC, O_WRONLY, forwardable_open_flags_mask, known_open_flags_mask,
+    open_flag_constants, parse_open_flags,
 };
 pub use ops::{
     F_OK, MAX_CP_DEPTH, MAX_CP_ENTRIES, MAX_READDIR_DEPTH, MAX_READDIR_ENTRIES, R_OK, W_OK, X_OK,
-    access, chmod, copy_file, cp, exists, lstat, mkdir, read_dir, read_dir_recursive,
-    read_dir_recursive_with_limits, read_file, read_regular_file, read_text_file, readlink,
-    realpath, remove, rename, stat, symlink, truncate, utimes, write_file, write_file_atomic,
-    write_file_with_creation_mode, write_text_file,
+    access, chmod, copy_file, cp, exists, lchmod, lchown, lstat, lutimes, mkdir, read_dir,
+    read_dir_recursive, read_dir_recursive_with_limits, read_file, read_regular_file,
+    read_text_file, readlink, realpath, remove, rename, stat, statfs, symlink, truncate, utimes,
+    write_file, write_file_atomic, write_file_with_creation_mode, write_text_file,
 };
 pub use types::{
-    AtomicWriteOptions, CopyOptions, CpOptions, DirEntry, FileInfo, FsStat, MkdirOptions,
+    AtomicWriteOptions, CopyOptions, CpOptions, DirEntry, FileInfo, FsStat, FsStatFs, MkdirOptions,
     ReadOptions, RecursiveDirEntry, RemoveOptions, SymlinkKind, WriteOptions,
 };
+pub use watch::{FsNativeWatch, NativeWatchEvent};
 
 /// The canonical `vael:fs` import specifier and module registry key.
 pub const SPECIFIER: &str = "vael:fs";

@@ -59,14 +59,18 @@ use vaeljs_node_core::crypto::scrypt::{
     ScryptError, ScryptErrorCode, scrypt_derive as core_scrypt_derive,
 };
 use vaeljs_node_core::fs::{
-    CopyOptions, CpOptions, DirEntry, FdTable, FileInfo, FsError, FsErrorCode, ReadOptions,
-    RemoveOptions, SymlinkKind, WriteOptions, access, chmod, copy_file, cp, exists, lstat,
-    mkdir_with_mode, parse_open_flags, read_dir, read_dir_recursive, read_file, readlink, realpath,
-    remove, rename, stat, symlink, truncate, utimes, write_file_with_creation_mode,
+    CopyOptions, CpOptions, DirEntry, FdTable, FileInfo, FsError, FsErrorCode, FsNativeWatch,
+    FsStatFs, ReadOptions, RemoveOptions, SymlinkKind, WriteOptions, access, chmod, chown,
+    copy_file, cp, exists, lchmod, lchown, link, lstat, lutimes, mkdir_with_mode,
+    open_flag_constants, parse_open_flags, read_dir, read_dir_recursive, read_file, readlink,
+    realpath, remove, rename, stat, statfs, symlink, truncate, utimes,
+    write_file_with_creation_mode,
 };
+#[cfg(all(feature = "npm", not(target_arch = "wasm32")))]
+use vaeljs_node_core::helpers::NPM_VIRTUAL_AGGREGATE_READ_BYTES;
 use vaeljs_node_core::helpers::{
-    DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, node_error_code_str, random_uuid,
-    timing_safe_equal,
+    DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, mkstemp, node_error_code_str,
+    random_uuid, timing_safe_equal,
 };
 use vaeljs_node_core::os::{
     arch as os_arch, available_parallelism, cpus_count, dev_null, endianness, eol, homedir,
@@ -108,7 +112,6 @@ use vaeljs_std::fetch::{
     RedirectPolicy, fetch_stream_open_with_budget,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::native::{freeze_native, make_coded_error, set_null_proto};
 use crate::native::{
     own_array_element, throw_coded_error, throw_coded_type_error, with_two_uint8_array_bytes,
@@ -283,6 +286,56 @@ const FS_EXPORTS: &[&str] = &[
     "copyFile",
     "realpath",
     "utimes",
+    "chownSync",
+    "lchownSync",
+    "fchownSync",
+    "lchmodSync",
+    "lutimesSync",
+    "futimesSync",
+    "fdatasyncSync",
+    "fchmodSync",
+    "linkSync",
+    "statfsSync",
+    "opendirSync",
+    "Dir",
+    "globSync",
+    "openAsBlobSync",
+    "mkstempSync",
+    "mkdtempDisposableSync",
+    "watchFile",
+    "unwatchFile",
+    "StatWatcher",
+    "Stats",
+    "StatFs",
+    "readvSync",
+    "writevSync",
+    "chown",
+    "lchown",
+    "fchown",
+    "lchmod",
+    "lutimes",
+    "futimes",
+    "fdatasync",
+    "fchmod",
+    "link",
+    "statfs",
+    "opendir",
+    "glob",
+    "openAsBlob",
+    "mkstemp",
+    "readv",
+    "writev",
+    "exists",
+    #[cfg(not(target_arch = "wasm32"))]
+    "ReadStream",
+    #[cfg(not(target_arch = "wasm32"))]
+    "WriteStream",
+    #[cfg(not(target_arch = "wasm32"))]
+    "FileReadStream",
+    #[cfg(not(target_arch = "wasm32"))]
+    "FileWriteStream",
+    #[cfg(not(target_arch = "wasm32"))]
+    "FSWatcher",
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -311,6 +364,16 @@ const FS_PROMISES_EXPORTS: &[&str] = &[
     "watch",
     "constants",
     "utimes",
+    "chown",
+    "lchown",
+    "lchmod",
+    "lutimes",
+    "link",
+    "statfs",
+    "opendir",
+    "glob",
+    "mkdtempDisposable",
+    "mkstemp",
 ];
 
 const CHILD_PROCESS_EXPORTS: &[&str] = &[
@@ -677,13 +740,103 @@ const ZLIB_EXPORTS: &[&str] = &[
     "codes",
 ];
 const CONSTANTS_EXPORTS: &[&str] = &[
-    "UV_UDP_REUSEADDR",
+    "RTLD_LAZY",
+    "RTLD_NOW",
+    "RTLD_GLOBAL",
+    "RTLD_LOCAL",
+    "RTLD_DEEPBIND",
+    "E2BIG",
+    "EACCES",
+    "EADDRINUSE",
+    "EADDRNOTAVAIL",
+    "EAFNOSUPPORT",
+    "EAGAIN",
+    "EALREADY",
+    "EBADF",
+    "EBADMSG",
+    "EBUSY",
+    "ECANCELED",
+    "ECHILD",
+    "ECONNABORTED",
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "EDEADLK",
+    "EDESTADDRREQ",
+    "EDOM",
+    "EDQUOT",
+    "EEXIST",
+    "EFAULT",
+    "EFBIG",
+    "EHOSTUNREACH",
+    "EIDRM",
+    "EILSEQ",
+    "EINPROGRESS",
+    "EINTR",
+    "EINVAL",
+    "EIO",
+    "EISCONN",
+    "EISDIR",
+    "ELOOP",
+    "EMFILE",
+    "EMLINK",
+    "EMSGSIZE",
+    "EMULTIHOP",
+    "ENAMETOOLONG",
+    "ENETDOWN",
+    "ENETRESET",
+    "ENETUNREACH",
+    "ENFILE",
+    "ENOBUFS",
+    "ENODATA",
+    "ENODEV",
+    "ENOENT",
+    "ENOEXEC",
+    "ENOLCK",
+    "ENOLINK",
+    "ENOMEM",
+    "ENOMSG",
+    "ENOPROTOOPT",
+    "ENOSPC",
+    "ENOSR",
+    "ENOSTR",
+    "ENOSYS",
+    "ENOTCONN",
+    "ENOTDIR",
+    "ENOTEMPTY",
+    "ENOTSOCK",
+    "ENOTSUP",
+    "ENOTTY",
+    "ENXIO",
+    "EOPNOTSUPP",
+    "EOVERFLOW",
+    "EPERM",
+    "EPIPE",
+    "EPROTO",
+    "EPROTONOSUPPORT",
+    "EPROTOTYPE",
+    "ERANGE",
+    "EROFS",
+    "ESPIPE",
+    "ESRCH",
+    "ESTALE",
+    "ETIME",
+    "ETIMEDOUT",
+    "ETXTBSY",
+    "EWOULDBLOCK",
+    "EXDEV",
+    "PRIORITY_LOW",
+    "PRIORITY_BELOW_NORMAL",
+    "PRIORITY_NORMAL",
+    "PRIORITY_ABOVE_NORMAL",
+    "PRIORITY_HIGH",
+    "PRIORITY_HIGHEST",
     "SIGHUP",
     "SIGINT",
     "SIGQUIT",
     "SIGILL",
     "SIGTRAP",
     "SIGABRT",
+    "SIGIOT",
     "SIGBUS",
     "SIGFPE",
     "SIGKILL",
@@ -694,78 +847,138 @@ const CONSTANTS_EXPORTS: &[&str] = &[
     "SIGALRM",
     "SIGTERM",
     "SIGCHLD",
+    "SIGSTKFLT",
     "SIGCONT",
     "SIGSTOP",
     "SIGTSTP",
-    "EPERM",
-    "ENOENT",
-    "ESRCH",
-    "EINTR",
-    "EIO",
-    "ENXIO",
-    "E2BIG",
-    "ENOEXEC",
-    "EBADF",
-    "ECHILD",
-    "EAGAIN",
-    "ENOMEM",
-    "EACCES",
-    "EFAULT",
-    "EBUSY",
-    "EEXIST",
-    "EXDEV",
-    "ENODEV",
-    "ENOTDIR",
-    "EISDIR",
-    "EINVAL",
-    "ENFILE",
-    "EMFILE",
-    "ENOTTY",
-    "EFBIG",
-    "ENOSPC",
-    "ESPIPE",
-    "EROFS",
-    "EPIPE",
-    "ERANGE",
-    "ENOSYS",
-    "ENOTEMPTY",
-    "ELOOP",
-    "ETIMEDOUT",
-    "ECONNREFUSED",
-    "PRIORITY_LOW",
-    "PRIORITY_BELOW_NORMAL",
-    "PRIORITY_NORMAL",
-    "PRIORITY_ABOVE_NORMAL",
-    "PRIORITY_HIGH",
-    "PRIORITY_HIGHEST",
-    "RTLD_LAZY",
-    "RTLD_NOW",
-    "RTLD_GLOBAL",
-    "RTLD_LOCAL",
+    "SIGTTIN",
+    "SIGTTOU",
+    "SIGURG",
+    "SIGXCPU",
+    "SIGXFSZ",
+    "SIGVTALRM",
+    "SIGPROF",
+    "SIGWINCH",
+    "SIGIO",
+    "SIGPOLL",
+    "SIGPWR",
+    "SIGSYS",
+    "UV_FS_SYMLINK_DIR",
+    "UV_FS_SYMLINK_JUNCTION",
+    "O_RDONLY",
+    "O_WRONLY",
+    "O_RDWR",
+    "UV_DIRENT_UNKNOWN",
+    "UV_DIRENT_FILE",
+    "UV_DIRENT_DIR",
+    "UV_DIRENT_LINK",
+    "UV_DIRENT_FIFO",
+    "UV_DIRENT_SOCKET",
+    "UV_DIRENT_CHAR",
+    "UV_DIRENT_BLOCK",
+    "S_IFMT",
+    "S_IFREG",
+    "S_IFDIR",
+    "S_IFCHR",
+    "S_IFBLK",
+    "S_IFIFO",
+    "S_IFLNK",
+    "S_IFSOCK",
+    "O_CREAT",
+    "O_EXCL",
+    "UV_FS_O_FILEMAP",
+    "UV_FS_O_TEMPORARY",
+    "UV_FS_O_SHORT_LIVED",
+    "UV_FS_O_SEQUENTIAL",
+    "UV_FS_O_RANDOM",
+    "O_NOCTTY",
+    "O_TRUNC",
+    "O_APPEND",
+    "O_DIRECTORY",
+    "O_NOATIME",
+    "O_NOFOLLOW",
+    "O_SYNC",
+    "O_DSYNC",
+    "O_DIRECT",
+    "O_NONBLOCK",
+    "S_IRWXU",
+    "S_IRUSR",
+    "S_IWUSR",
+    "S_IXUSR",
+    "S_IRWXG",
+    "S_IRGRP",
+    "S_IWGRP",
+    "S_IXGRP",
+    "S_IRWXO",
+    "S_IROTH",
+    "S_IWOTH",
+    "S_IXOTH",
     "F_OK",
     "R_OK",
     "W_OK",
     "X_OK",
+    "UV_FS_COPYFILE_EXCL",
     "COPYFILE_EXCL",
+    "UV_FS_COPYFILE_FICLONE",
     "COPYFILE_FICLONE",
+    "UV_FS_COPYFILE_FICLONE_FORCE",
     "COPYFILE_FICLONE_FORCE",
     "OPENSSL_VERSION_NUMBER",
     "SSL_OP_ALL",
+    "SSL_OP_ALLOW_NO_DHE_KEX",
+    "SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION",
+    "SSL_OP_CIPHER_SERVER_PREFERENCE",
+    "SSL_OP_CISCO_ANYCONNECT",
+    "SSL_OP_COOKIE_EXCHANGE",
+    "SSL_OP_CRYPTOPRO_TLSEXT_BUG",
+    "SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS",
+    "SSL_OP_LEGACY_SERVER_CONNECT",
+    "SSL_OP_NO_COMPRESSION",
+    "SSL_OP_NO_ENCRYPT_THEN_MAC",
+    "SSL_OP_NO_QUERY_MTU",
+    "SSL_OP_NO_RENEGOTIATION",
+    "SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION",
     "SSL_OP_NO_SSLv2",
     "SSL_OP_NO_SSLv3",
+    "SSL_OP_NO_TICKET",
     "SSL_OP_NO_TLSv1",
     "SSL_OP_NO_TLSv1_1",
     "SSL_OP_NO_TLSv1_2",
     "SSL_OP_NO_TLSv1_3",
+    "SSL_OP_PRIORITIZE_CHACHA",
+    "SSL_OP_TLS_ROLLBACK_BUG",
+    "ENGINE_METHOD_RSA",
+    "ENGINE_METHOD_DSA",
+    "ENGINE_METHOD_DH",
+    "ENGINE_METHOD_RAND",
+    "ENGINE_METHOD_EC",
+    "ENGINE_METHOD_CIPHERS",
+    "ENGINE_METHOD_DIGESTS",
+    "ENGINE_METHOD_PKEY_METHS",
+    "ENGINE_METHOD_PKEY_ASN1_METHS",
+    "ENGINE_METHOD_ALL",
+    "ENGINE_METHOD_NONE",
+    "DH_CHECK_P_NOT_SAFE_PRIME",
+    "DH_CHECK_P_NOT_PRIME",
+    "DH_UNABLE_TO_CHECK_GENERATOR",
+    "DH_NOT_SUITABLE_GENERATOR",
     "RSA_PKCS1_PADDING",
+    "RSA_SSLV23_PADDING",
+    "RSA_NO_PADDING",
     "RSA_PKCS1_OAEP_PADDING",
+    "RSA_X931_PADDING",
     "RSA_PKCS1_PSS_PADDING",
     "RSA_PSS_SALTLEN_DIGEST",
     "RSA_PSS_SALTLEN_MAX_SIGN",
     "RSA_PSS_SALTLEN_AUTO",
+    "defaultCoreCipherList",
+    "TLS1_VERSION",
+    "TLS1_1_VERSION",
+    "TLS1_2_VERSION",
+    "TLS1_3_VERSION",
     "POINT_CONVERSION_COMPRESSED",
     "POINT_CONVERSION_UNCOMPRESSED",
-    "defaultCoreCipherList",
+    "POINT_CONVERSION_HYBRID",
     "defaultCipherList",
 ];
 const V8_NODE_EXPORTS: &[&str] = &[
@@ -1248,7 +1461,7 @@ pub(super) struct NodeCompatState {
     /// `Arc` the host closures capture, kept here so `Drop` can clear
     /// the OS subscription when the context goes away.
     trace_sigint: Option<Arc<LiteTraceSigIntState>>,
-    pub(super) fd_table: Arc<Mutex<FdTable>>,
+    pub(super) fd_table: Arc<FdTable>,
     pub(super) digest_table: RefCell<DigestTable>,
     pub(super) cipher_table: RefCell<CipherTable>,
     pub(super) zlib_streams: RefCell<ZlibStreamTable>,
@@ -1479,6 +1692,24 @@ fn stat_to_js<'js>(ctx: &Ctx<'js>, info: FileInfo) -> Result<Object<'js>> {
     set_opt_f64(ctx, &obj, "mtimeMs", info.modified_ms.map(|ms| ms as f64))?;
     set_opt_f64(ctx, &obj, "ctimeMs", info.ctime_ms)?;
     set_opt_f64(ctx, &obj, "birthtimeMs", info.birthtime_ms)?;
+    obj.set("atimeNs", info.atime_ns.map(|ns| ns.to_string()))?;
+    obj.set("mtimeNs", info.mtime_ns.map(|ns| ns.to_string()))?;
+    obj.set("ctimeNs", info.ctime_ns.map(|ns| ns.to_string()))?;
+    obj.set("birthtimeNs", info.birthtime_ns.map(|ns| ns.to_string()))?;
+    Ok(obj)
+}
+
+fn statfs_to_js<'js>(ctx: &Ctx<'js>, info: FsStatFs) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set_prototype(None)?;
+    obj.set("type", info.fs_type)?;
+    obj.set("bsize", info.bsize)?;
+    obj.set("frsize", info.frsize)?;
+    obj.set("blocks", info.blocks)?;
+    obj.set("bfree", info.bfree)?;
+    obj.set("bavail", info.bavail)?;
+    obj.set("files", info.files)?;
+    obj.set("ffree", info.ffree)?;
     Ok(obj)
 }
 
@@ -2529,18 +2760,45 @@ fn host_fs_read_file_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<TypedArray
     TypedArray::<u8>::new(ctx, bytes)
 }
 
+fn parse_write_file_flags(ctx: &Ctx<'_>, flags: Opt<Value<'_>>) -> Result<(bool, bool, bool, u32)> {
+    let (mut create, mut create_new, mut truncate, mut open_flags) = (true, false, true, 0u32);
+    if let Some(value) = flags.0
+        && value.is_object()
+    {
+        let obj = value.as_object().ok_or(rquickjs::Error::Unknown)?;
+        if let Some(v) = obj.get::<_, Option<bool>>("create")? {
+            create = v;
+        }
+        if let Some(v) = obj.get::<_, Option<bool>>("createNew")? {
+            create_new = v;
+        }
+        if let Some(v) = obj.get::<_, Option<bool>>("truncate")? {
+            truncate = v;
+        }
+        if let Some(v) = obj.get::<_, Option<u32>>("openFlags")? {
+            open_flags = v;
+        }
+    }
+    let _ = ctx;
+    Ok((create, create_new, truncate, open_flags))
+}
+
 fn host_fs_write_file_sync<'js>(
     ctx: Ctx<'js>,
     path: String,
     data: Value<'js>,
     append: bool,
     mode: u32,
+    flags: Opt<Value<'js>>,
 ) -> Result<()> {
+    let (create, create_new, truncate, open_flags) = parse_write_file_flags(&ctx, flags)?;
     let bytes = read_bytes(&ctx, &data, "data must be a Uint8Array")?;
     let opts = WriteOptions {
-        create: true,
-        create_new: false,
+        create,
+        create_new,
         append,
+        truncate,
+        open_flags,
     };
     write_file_with_creation_mode(path, &bytes, opts, mode).map_err(|e| throw_fs_error(&ctx, e))
 }
@@ -2636,6 +2894,47 @@ fn host_fs_mkdtemp_sync(ctx: Ctx<'_>, prefix: String) -> Result<String> {
         .and_then(|p| path_to_string(&ctx, p))
 }
 
+fn mkstemp_result_to_js<'js>(
+    ctx: &Ctx<'js>,
+    res: std::result::Result<(u32, std::path::PathBuf), vaeljs_node_core::error::NodeCoreError>,
+) -> Result<Object<'js>> {
+    let (fd, path) = res.map_err(|e| throw_core_error(ctx, e))?;
+    // On path conversion failure, close the registered descriptor and
+    // remove the created file so neither leaks (SEC-R2-8).
+    let path_str = match path_to_string(ctx, path.clone()) {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(state) = ctx.userdata::<NodeCompatState>() {
+                let _ = state.fd_table.close(fd);
+            }
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+    };
+    let obj = Object::new(ctx.clone())?;
+    obj.set_prototype(None)?;
+    obj.set("fd", fd)?;
+    obj.set("path", path_str)?;
+    Ok(obj)
+}
+
+fn host_fs_mkstemp_sync<'js>(ctx: Ctx<'js>, prefix: String) -> Result<Object<'js>> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let res = mkstemp(&prefix, &state.fd_table);
+    mkstemp_result_to_js(&ctx, res)
+}
+
+fn host_fs_open_constants<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set_prototype(None)?;
+    for (name, value) in open_flag_constants() {
+        obj.set(name, value)?;
+    }
+    Ok(obj)
+}
+
 fn parse_open_args<'js>(
     ctx: &Ctx<'js>,
     flags: Value<'js>,
@@ -2692,8 +2991,8 @@ fn host_fs_open_sync<'js>(
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let mut table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
-    table
+    state
+        .fd_table
         .open(path, flag_bits, mode_bits)
         .map_err(|e| throw_fs_error(&ctx, e))
 }
@@ -2714,8 +3013,8 @@ fn host_fs_read_sync<'js>(
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
-        let mut table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
-        table
+        state
+            .fd_table
             .read(fd, slice, pos)
             .map_err(|e| throw_fs_error(&ctx, e))
     })
@@ -2736,8 +3035,8 @@ fn host_fs_write_sync<'js>(
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
-        let mut table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
-        table
+        state
+            .fd_table
             .write(fd, slice, pos)
             .map_err(|e| throw_fs_error(&ctx, e))
     })
@@ -2748,8 +3047,10 @@ fn host_fs_close_sync(ctx: Ctx<'_>, fd: f64) -> Result<()> {
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let mut table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
-    table.close(fd).map_err(|e| throw_fs_error(&ctx, e))
+    state
+        .fd_table
+        .close(fd)
+        .map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_fstat_sync<'js>(ctx: Ctx<'js>, fd: f64) -> Result<Object<'js>> {
@@ -2758,8 +3059,10 @@ fn host_fs_fstat_sync<'js>(ctx: Ctx<'js>, fd: f64) -> Result<Object<'js>> {
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
-        let table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
-        table.fstat(fd).map_err(|e| throw_fs_error(&ctx, e))?
+        state
+            .fd_table
+            .fstat(fd)
+            .map_err(|e| throw_fs_error(&ctx, e))?
     };
     stat_to_js(&ctx, info)
 }
@@ -2769,8 +3072,10 @@ fn host_fs_fsync_sync(ctx: Ctx<'_>, fd: f64) -> Result<()> {
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
-    table.fsync(fd).map_err(|e| throw_fs_error(&ctx, e))
+    state
+        .fd_table
+        .fsync(fd)
+        .map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_ftruncate_sync(ctx: Ctx<'_>, fd: f64, len: f64) -> Result<()> {
@@ -2779,8 +3084,8 @@ fn host_fs_ftruncate_sync(ctx: Ctx<'_>, fd: f64, len: f64) -> Result<()> {
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let mut table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
-    table
+    state
+        .fd_table
         .ftruncate(fd, len)
         .map_err(|e| throw_fs_error(&ctx, e))
 }
@@ -2843,6 +3148,25 @@ fn parse_mode_u32(ctx: &Ctx<'_>, mode: f64) -> Result<u32> {
     })
 }
 
+fn parse_owner_id<'js>(ctx: &Ctx<'js>, value: Opt<Value<'js>>, name: &str) -> Result<Option<u32>> {
+    match value.0 {
+        None => Ok(None),
+        Some(v) if v.is_undefined() || v.is_null() => Ok(None),
+        Some(v) => parse_opt_non_neg_u64(ctx, v, name)?
+            .map(|n| {
+                u32::try_from(n).map_err(|_| {
+                    throw_with_code(
+                        ctx,
+                        Some("RangeError"),
+                        Some("ERR_OUT_OF_RANGE"),
+                        "id out of range",
+                    )
+                })
+            })
+            .transpose(),
+    }
+}
+
 fn host_fs_chmod_sync(ctx: Ctx<'_>, path: String, mode: f64) -> Result<()> {
     let mode_u32 = parse_mode_u32(&ctx, mode)?;
     chmod(path, mode_u32).map_err(|e| throw_fs_error(&ctx, e))
@@ -2855,6 +3179,7 @@ fn parse_cp_options<'js>(opts_obj: &Object<'js>) -> Result<CpOptions> {
         error_on_exist: opts_obj.get("errorOnExist")?,
         dereference: opts_obj.get("dereference")?,
         verbatim_symlinks: opts_obj.get("verbatimSymlinks")?,
+        preserve_timestamps: opts_obj.get("preserveTimestamps")?,
     })
 }
 
@@ -2866,6 +3191,98 @@ fn host_fs_cp_sync<'js>(
 ) -> Result<()> {
     let cp_opts = parse_cp_options(&opts_obj)?;
     cp(src, dest, &cp_opts).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_link_sync(ctx: Ctx<'_>, existing_path: String, new_path: String) -> Result<()> {
+    link(existing_path, new_path).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_chown_sync<'js>(
+    ctx: Ctx<'js>,
+    path: String,
+    uid: Opt<Value<'js>>,
+    gid: Opt<Value<'js>>,
+) -> Result<()> {
+    let uid = parse_owner_id(&ctx, uid, "uid")?;
+    let gid = parse_owner_id(&ctx, gid, "gid")?;
+    chown(path, uid, gid).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_lchown_sync<'js>(
+    ctx: Ctx<'js>,
+    path: String,
+    uid: Opt<Value<'js>>,
+    gid: Opt<Value<'js>>,
+) -> Result<()> {
+    let uid = parse_owner_id(&ctx, uid, "uid")?;
+    let gid = parse_owner_id(&ctx, gid, "gid")?;
+    lchown(path, uid, gid).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_lchmod_sync(ctx: Ctx<'_>, path: String, mode: f64) -> Result<()> {
+    let mode_u32 = parse_mode_u32(&ctx, mode)?;
+    lchmod(path, mode_u32).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_lutimes_sync(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Result<()> {
+    lutimes(path, atime, mtime).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_statfs_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Object<'js>> {
+    let info = statfs(path).map_err(|e| throw_fs_error(&ctx, e))?;
+    statfs_to_js(&ctx, info)
+}
+
+fn host_fs_fdatasync_sync(ctx: Ctx<'_>, fd: f64) -> Result<()> {
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state
+        .fd_table
+        .fdatasync(fd)
+        .map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_fchmod_sync(ctx: Ctx<'_>, fd: f64, mode: f64) -> Result<()> {
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let mode_u32 = parse_mode_u32(&ctx, mode)?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state
+        .fd_table
+        .fchmod(fd, mode_u32)
+        .map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_fchown_sync<'js>(
+    ctx: Ctx<'js>,
+    fd: f64,
+    uid: Opt<Value<'js>>,
+    gid: Opt<Value<'js>>,
+) -> Result<()> {
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let uid = parse_owner_id(&ctx, uid, "uid")?;
+    let gid = parse_owner_id(&ctx, gid, "gid")?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state
+        .fd_table
+        .fchown(fd, uid, gid)
+        .map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_futimes_sync(ctx: Ctx<'_>, fd: f64, atime: f64, mtime: f64) -> Result<()> {
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state
+        .fd_table
+        .futimes(fd, atime, mtime)
+        .map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn read_stdio_mode<'js>(ctx: &Ctx<'js>, opts_obj: &Object<'js>, key: &str) -> Result<StdioMode> {
@@ -4715,7 +5132,7 @@ fn host_fs_npm_read_async<'js>(
         let reservation = completions
             .reserve_bytes_with_cap(
                 file.size().max(4096) as usize,
-                DEFAULT_MAX_FS_READ_BYTES as usize,
+                NPM_VIRTUAL_AGGREGATE_READ_BYTES as usize,
             )
             .map_err(|_| {
                 throw_with_code(
@@ -4757,8 +5174,10 @@ fn host_fs_write_file_async<'js>(
     data: Value<'js>,
     append: bool,
     mode: u32,
+    flags: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
+        let (create, create_new, truncate, open_flags) = parse_write_file_flags(ctx, flags)?;
         let bytes = read_bytes(ctx, &data, "data must be a Uint8Array")?;
         spawn_node_async(
             ctx,
@@ -4768,9 +5187,11 @@ fn host_fs_write_file_async<'js>(
                     path,
                     &bytes,
                     WriteOptions {
-                        create: true,
-                        create_new: false,
+                        create,
+                        create_new,
                         append,
+                        truncate,
+                        open_flags,
                     },
                     mode,
                 )
@@ -5046,6 +5467,30 @@ fn host_fs_mkdtemp_async<'js>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn host_fs_mkstemp_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    prefix: String,
+) -> Result<Value<'js>> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let fd_table = Arc::clone(&state.fd_table);
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || mkstemp(&prefix, &fd_table),
+        |ctx, res| match mkstemp_result_to_js(ctx, res) {
+            Ok(obj) => Ok(crate::reactor::JsOutcome::Resolve(obj.into_value())),
+            Err(_) => {
+                let exc = ctx.catch();
+                Ok(crate::reactor::JsOutcome::Reject(exc))
+            }
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn host_fs_open_async<'js>(
     ctx: Ctx<'js>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
@@ -5062,10 +5507,7 @@ fn host_fs_open_async<'js>(
         spawn_node_async(
             ctx,
             reactor,
-            move || {
-                let mut table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
-                table.open(path, flag_bits, mode_bits)
-            },
+            move || fd_table.open(path, flag_bits, mode_bits),
             |ctx, res| match res {
                 Ok(fd) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_number(
                     ctx.clone(),
@@ -5100,10 +5542,12 @@ fn host_fs_read_async<'js>(
             (Some(value), None) => parse_opt_non_neg_u64(ctx, value, "position")?,
             (None, None) => None,
         };
+        // Pre-flight mutability validation (SEC-L6): reject shared /
+        // immutable buffers BEFORE dispatching the read, so file
+        // offsets and pipes are never advanced for a target that
+        // completion-time re-validation would reject anyway.
         let max_len =
-            with_uint8_array_bytes_non_shared(ctx, &target_view, "expected Uint8Array", |s| {
-                Ok(s.len())
-            })?;
+            with_uint8_array_bytes_mut(ctx, &target_view, "expected Uint8Array", |s| Ok(s.len()))?;
         validate_read_position(ctx, pos, max_len)?;
         let state = ctx
             .userdata::<NodeCompatState>()
@@ -5131,8 +5575,7 @@ fn host_fs_read_async<'js>(
                     )
                 })?;
                 buf.resize(max_len, 0);
-                let mut table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
-                let n = table
+                let n = fd_table
                     .read(fd, &mut buf, pos)
                     .map_err(|e| (None, Some(fs_error_code_str(&e)), e.to_string()))?;
                 buf.truncate(n);
@@ -5155,21 +5598,32 @@ fn host_fs_read_async<'js>(
                                 )?;
                                 return Ok(crate::reactor::JsOutcome::Reject(val));
                             };
-                            let view = root.restore(ctx)?;
-                            let copy_len = with_uint8_array_bytes_mut(
-                                ctx,
-                                &view,
-                                "expected Uint8Array",
-                                |slice| {
-                                    let len = data.len().min(slice.len());
-                                    slice[..len].copy_from_slice(&data[..len]);
-                                    Ok(len)
-                                },
-                            )?;
-                            Ok(crate::reactor::JsOutcome::Resolve(Value::new_number(
-                                ctx.clone(),
-                                copy_len as f64,
-                            )))
+                            // Re-validate the target at completion time
+                            // (detached/immutable/shared): failures reject
+                            // the promise instead of escaping the reactor
+                            // as an uncaught exception.
+                            let copy_result = (|| -> Result<usize> {
+                                let view = root.restore(ctx)?;
+                                with_uint8_array_bytes_mut(
+                                    ctx,
+                                    &view,
+                                    "expected Uint8Array",
+                                    |slice| {
+                                        let len = data.len().min(slice.len());
+                                        slice[..len].copy_from_slice(&data[..len]);
+                                        Ok(len)
+                                    },
+                                )
+                            })();
+                            match copy_result {
+                                Ok(copy_len) => Ok(crate::reactor::JsOutcome::Resolve(
+                                    Value::new_number(ctx.clone(), copy_len as f64),
+                                )),
+                                Err(_) => {
+                                    let exc = ctx.catch();
+                                    Ok(crate::reactor::JsOutcome::Reject(exc))
+                                }
+                            }
                         }
                         Err((kind, code, msg)) => {
                             let val = make_error_value(ctx, kind, code, &msg)?;
@@ -5202,12 +5656,21 @@ fn host_fs_write_async<'js>(
     fd: f64,
     data: Value<'js>,
     position: Opt<Value<'js>>,
+    big_position: Opt<Option<String>>,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
         let fd = parse_fd_arg(ctx, fd)?;
-        let pos = match position.0 {
-            Some(v) => parse_opt_non_neg_u64(ctx, v, "position")?,
-            None => None,
+        let pos = match (position.0, big_position.0.flatten()) {
+            (_, Some(text)) => Some(text.parse::<u64>().map_err(|_| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "position is out of range",
+                )
+            })?),
+            (Some(value), None) => parse_opt_non_neg_u64(ctx, value, "position")?,
+            (None, None) => None,
         };
         let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
         let state = ctx
@@ -5217,10 +5680,7 @@ fn host_fs_write_async<'js>(
         spawn_node_async(
             ctx,
             reactor,
-            move || {
-                let mut table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
-                table.write(fd, &bytes, pos)
-            },
+            move || fd_table.write(fd, &bytes, pos),
             |ctx, res| match res {
                 Ok(n) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_number(
                     ctx.clone(),
@@ -5247,10 +5707,7 @@ fn host_fs_close_async<'js>(
         spawn_node_async(
             ctx,
             reactor,
-            move || {
-                let mut table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
-                table.close(fd)
-            },
+            move || fd_table.close(fd),
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -5276,10 +5733,7 @@ fn host_fs_fstat_async<'js>(
         spawn_node_async(
             ctx,
             reactor,
-            move || {
-                let table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
-                table.fstat(fd)
-            },
+            move || fd_table.fstat(fd),
             |ctx, res| match res {
                 Ok(info) => Ok(crate::reactor::JsOutcome::Resolve(
                     stat_to_js(ctx, info)?.into_value(),
@@ -5305,10 +5759,7 @@ fn host_fs_fsync_async<'js>(
         spawn_node_async(
             ctx,
             reactor,
-            move || {
-                let table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
-                table.fsync(fd)
-            },
+            move || fd_table.fsync(fd),
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -5336,10 +5787,7 @@ fn host_fs_ftruncate_async<'js>(
         spawn_node_async(
             ctx,
             reactor,
-            move || {
-                let mut table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
-                table.ftruncate(fd, len)
-            },
+            move || fd_table.ftruncate(fd, len),
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -5367,10 +5815,7 @@ fn host_fs_fchmod_async<'js>(
         spawn_node_async(
             ctx,
             reactor,
-            move || {
-                let table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
-                table.fchmod(fd, mode_u32)
-            },
+            move || fd_table.fchmod(fd, mode_u32),
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -5517,6 +5962,227 @@ fn host_fs_cp_async<'js>(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_link_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    existing_path: String,
+    new_path: String,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || link(existing_path, new_path),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_chown_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    uid: Opt<Value<'js>>,
+    gid: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let uid = parse_owner_id(ctx, uid, "uid")?;
+        let gid = parse_owner_id(ctx, gid, "gid")?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || chown(path, uid, gid),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_lchown_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    uid: Opt<Value<'js>>,
+    gid: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let uid = parse_owner_id(ctx, uid, "uid")?;
+        let gid = parse_owner_id(ctx, gid, "gid")?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || lchown(path, uid, gid),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_lchmod_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    mode: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let mode_u32 = parse_mode_u32(ctx, mode)?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || lchmod(path, mode_u32),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_lutimes_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || lutimes(path, atime, mtime),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_statfs_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || statfs(path),
+        |ctx, res| match res {
+            Ok(info) => Ok(crate::reactor::JsOutcome::Resolve(
+                statfs_to_js(ctx, info)?.into_value(),
+            )),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_fchown_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    fd: f64,
+    uid: Opt<Value<'js>>,
+    gid: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let fd = parse_fd_arg(ctx, fd)?;
+        let uid = parse_owner_id(ctx, uid, "uid")?;
+        let gid = parse_owner_id(ctx, gid, "gid")?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || fd_table.fchown(fd, uid, gid),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_futimes_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    fd: f64,
+    atime: f64,
+    mtime: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let fd = parse_fd_arg(ctx, fd)?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || fd_table.futimes(fd, atime, mtime),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_fdatasync_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    fd: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let fd = parse_fd_arg(ctx, fd)?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || fd_table.fdatasync(fd),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
 // ---------------------------------------------------------------------------
 // node:fs / node:fs/promises polling watcher (non-wasm32)
 // ---------------------------------------------------------------------------
@@ -5543,6 +6209,7 @@ struct WatchState {
     path: PathBuf,
     recursive: bool,
     snapshot: WatchTargetSnap,
+    native: Option<FsNativeWatch>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5602,17 +6269,27 @@ fn scan_dir_snapshot(
                 continue;
             };
             let is_dir = meta.is_dir();
-            if map.len() < MAX_WATCH_ENTRIES {
-                map.insert(
-                    rel.clone(),
-                    WatchFileSnap {
-                        is_dir,
-                        modified: meta.modified().ok(),
-                        len: meta.len(),
-                    },
-                );
+            if map.len() >= MAX_WATCH_ENTRIES {
+                return Err((
+                    "ERR_OUT_OF_RANGE",
+                    format!("watch tree exceeds maximum entries ({MAX_WATCH_ENTRIES})"),
+                ));
             }
-            if recursive && is_dir && depth < MAX_WATCH_DEPTH && map.len() < MAX_WATCH_ENTRIES {
+            map.insert(
+                rel.clone(),
+                WatchFileSnap {
+                    is_dir,
+                    modified: meta.modified().ok(),
+                    len: meta.len(),
+                },
+            );
+            if recursive && is_dir {
+                if depth >= MAX_WATCH_DEPTH {
+                    return Err((
+                        "ERR_OUT_OF_RANGE",
+                        format!("watch tree exceeds maximum depth ({MAX_WATCH_DEPTH})"),
+                    ));
+                }
                 stack.push((entry_path, rel, depth + 1));
             }
         }
@@ -5651,6 +6328,22 @@ fn take_initial_snapshot(
 fn poll_watch_diff(
     state: &mut WatchState,
 ) -> std::result::Result<Vec<WatchEvent>, (&'static str, String)> {
+    if let Some(native) = state.native.as_mut() {
+        let native_events = native
+            .poll_events()
+            .map_err(|e| (fs_error_code_str(&e), e.to_string()))?;
+        return Ok(native_events
+            .into_iter()
+            .map(|ev| WatchEvent {
+                event_type: if ev.event_type == "change" {
+                    "change"
+                } else {
+                    "rename"
+                },
+                filename: ev.filename,
+            })
+            .collect());
+    }
     let mut events = Vec::new();
     let path = state.path.clone();
     let recursive = state.recursive;
@@ -5766,8 +6459,22 @@ fn host_fs_watch<'js>(
         .unwrap_or(false);
     let path_buf =
         std::path::absolute(&target_path).unwrap_or_else(|_| PathBuf::from(&target_path));
-    let snapshot = take_initial_snapshot(&path_buf, recursive)
-        .map_err(|(code, msg)| throw_with_code(&ctx, None, Some(code), &msg))?;
+    let (native, snapshot) = match FsNativeWatch::start(&path_buf, recursive) {
+        Ok(watcher) => (Some(watcher), WatchTargetSnap::Dir(BTreeMap::new())),
+        Err(err) if err.code() == FsErrorCode::Unsupported => {
+            let snapshot = take_initial_snapshot(&path_buf, recursive)
+                .map_err(|(code, msg)| throw_with_code(&ctx, None, Some(code), &msg))?;
+            (None, snapshot)
+        }
+        Err(err) => {
+            return Err(throw_with_code(
+                &ctx,
+                None,
+                Some(fs_error_code_str(&err)),
+                &err.to_string(),
+            ));
+        }
+    };
 
     let state = ctx
         .userdata::<NodeCompatState>()
@@ -5778,7 +6485,7 @@ fn host_fs_watch<'js>(
         if cur >= MAX_OPEN_WATCHERS {
             return Err(throw_with_code(
                 &ctx,
-                Some("RangeError"),
+                Some("Error"),
                 Some("EMFILE"),
                 &format!("too many open watchers (limit {MAX_OPEN_WATCHERS})"),
             ));
@@ -5812,6 +6519,7 @@ fn host_fs_watch<'js>(
         path: path_buf,
         recursive,
         snapshot,
+        native,
     };
     let spawn_res = std::thread::Builder::new()
         .name(format!("vael-lite-watch-{op_id}"))
@@ -9038,6 +9746,14 @@ pub(super) fn install<'js>(
         "fsMkdtempSync",
         Function::new(ctx.clone(), host_fs_mkdtemp_sync)?,
     )?;
+    host.set(
+        "fsMkstempSync",
+        Function::new(ctx.clone(), host_fs_mkstemp_sync)?,
+    )?;
+    host.set(
+        "fsOpenConstants",
+        Function::new(ctx.clone(), host_fs_open_constants)?,
+    )?;
     host.set("fsOpenSync", Function::new(ctx.clone(), host_fs_open_sync)?)?;
     host.set("fsReadSync", Function::new(ctx.clone(), host_fs_read_sync)?)?;
     host.set(
@@ -9081,6 +9797,43 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_fs_chmod_sync)?,
     )?;
     host.set("fsCpSync", Function::new(ctx.clone(), host_fs_cp_sync)?)?;
+    host.set("fsLinkSync", Function::new(ctx.clone(), host_fs_link_sync)?)?;
+    host.set(
+        "fsChownSync",
+        Function::new(ctx.clone(), host_fs_chown_sync)?,
+    )?;
+    host.set(
+        "fsLchownSync",
+        Function::new(ctx.clone(), host_fs_lchown_sync)?,
+    )?;
+    host.set(
+        "fsLchmodSync",
+        Function::new(ctx.clone(), host_fs_lchmod_sync)?,
+    )?;
+    host.set(
+        "fsLutimesSync",
+        Function::new(ctx.clone(), host_fs_lutimes_sync)?,
+    )?;
+    host.set(
+        "fsStatfsSync",
+        Function::new(ctx.clone(), host_fs_statfs_sync)?,
+    )?;
+    host.set(
+        "fsFdatasyncSync",
+        Function::new(ctx.clone(), host_fs_fdatasync_sync)?,
+    )?;
+    host.set(
+        "fsFchmodSync",
+        Function::new(ctx.clone(), host_fs_fchmod_sync)?,
+    )?;
+    host.set(
+        "fsFchownSync",
+        Function::new(ctx.clone(), host_fs_fchown_sync)?,
+    )?;
+    host.set(
+        "fsFutimesSync",
+        Function::new(ctx.clone(), host_fs_futimes_sync)?,
+    )?;
 
     host.set(
         "childSpawnSync",
@@ -9278,8 +10031,14 @@ pub(super) fn install<'js>(
         });
         bind_reactor!(
             "fsWriteFileAsync",
-            |ctx, r, path: String, data: Value<'js>, append: bool, mode: u32| {
-                host_fs_write_file_async(ctx, r, path, data, append, mode)
+            |ctx,
+             r,
+             path: String,
+             data: Value<'js>,
+             append: bool,
+             mode: u32,
+             flags: Opt<Value<'js>>| {
+                host_fs_write_file_async(ctx, r, path, data, append, mode, flags)
             }
         );
         bind_reactor!("fsStatAsync", |ctx, r, path: String, follow: bool| {
@@ -9330,6 +10089,9 @@ pub(super) fn install<'js>(
         bind_reactor!("fsMkdtempAsync", |ctx, r, prefix: String| {
             host_fs_mkdtemp_async(ctx, r, prefix)
         });
+        bind_reactor!("fsMkstempAsync", |ctx, r, prefix: String| {
+            host_fs_mkstemp_async(ctx, r, prefix)
+        });
         bind_reactor!(
             "fsOpenAsync",
             |ctx, r, path: String, flags: Value<'js>, mode: Opt<Value<'js>>| {
@@ -9349,8 +10111,13 @@ pub(super) fn install<'js>(
         );
         bind_reactor!(
             "fsWriteAsync",
-            |ctx, r, fd: f64, data: Value<'js>, pos: Opt<Value<'js>>| {
-                host_fs_write_async(ctx, r, fd, data, pos)
+            |ctx,
+             r,
+             fd: f64,
+             data: Value<'js>,
+             pos: Opt<Value<'js>>,
+             big_pos: Opt<Option<String>>| {
+                host_fs_write_async(ctx, r, fd, data, pos, big_pos)
             }
         );
         bind_reactor!("fsCloseAsync", |ctx, r, fd: f64| {
@@ -9363,7 +10130,7 @@ pub(super) fn install<'js>(
             host_fs_fsync_async(ctx, r, fd)
         });
         bind_reactor!("fsFdatasyncAsync", |ctx, r, fd: f64| {
-            host_fs_fsync_async(ctx, r, fd)
+            host_fs_fdatasync_async(ctx, r, fd)
         });
         bind_reactor!("fsFtruncateAsync", |ctx, r, fd: f64, len: f64| {
             host_fs_ftruncate_async(ctx, r, fd, len)
@@ -9393,6 +10160,48 @@ pub(super) fn install<'js>(
             "fsCpAsync",
             |ctx, r, src: String, dest: String, opts_obj: Object<'js>| {
                 host_fs_cp_async(ctx, r, src, dest, opts_obj)
+            }
+        );
+        bind_reactor!(
+            "fsLinkAsync",
+            |ctx, r, existing_path: String, new_path: String| {
+                host_fs_link_async(ctx, r, existing_path, new_path)
+            }
+        );
+        bind_reactor!(
+            "fsChownAsync",
+            |ctx, r, path: String, uid: Opt<Value<'js>>, gid: Opt<Value<'js>>| {
+                host_fs_chown_async(ctx, r, path, uid, gid)
+            }
+        );
+        bind_reactor!(
+            "fsLchownAsync",
+            |ctx, r, path: String, uid: Opt<Value<'js>>, gid: Opt<Value<'js>>| {
+                host_fs_lchown_async(ctx, r, path, uid, gid)
+            }
+        );
+        bind_reactor!("fsLchmodAsync", |ctx, r, path: String, mode: f64| {
+            host_fs_lchmod_async(ctx, r, path, mode)
+        });
+        bind_reactor!(
+            "fsLutimesAsync",
+            |ctx, r, path: String, atime: f64, mtime: f64| {
+                host_fs_lutimes_async(ctx, r, path, atime, mtime)
+            }
+        );
+        bind_reactor!("fsStatfsAsync", |ctx, r, path: String| {
+            host_fs_statfs_async(ctx, r, path)
+        });
+        bind_reactor!(
+            "fsFchownAsync",
+            |ctx, r, fd: f64, uid: Opt<Value<'js>>, gid: Opt<Value<'js>>| {
+                host_fs_fchown_async(ctx, r, fd, uid, gid)
+            }
+        );
+        bind_reactor!(
+            "fsFutimesAsync",
+            |ctx, r, fd: f64, atime: f64, mtime: f64| {
+                host_fs_futimes_async(ctx, r, fd, atime, mtime)
             }
         );
         bind_reactor!(
@@ -10060,7 +10869,7 @@ pub(super) fn install<'js>(
         process_env: RefCell::new(None),
         is_worker,
         trace_sigint: Some(trace_sigint_state),
-        fd_table: Arc::new(Mutex::new(FdTable::new())),
+        fd_table: Arc::new(FdTable::new()),
         digest_table: RefCell::new(DigestTable::default()),
         cipher_table: RefCell::new(CipherTable::new(CipherLimits::default(), cipher_budget)),
         zlib_streams: RefCell::new(ZlibStreamTable::default()),
@@ -10291,8 +11100,20 @@ fn resolve_lazy_module<'js>(
 }
 
 fn export_module_obj<'js>(exports: &Exports<'js>, names: &[&str], obj: Object<'js>) -> Result<()> {
+    // NCONST-01: capture named exports through an own-property gate like
+    // the V8 facade (`__vael_get_own`). A plain `obj.get` walks the
+    // prototype chain and would serve a polluted `Object.prototype`
+    // value for a name the module object does not actually own.
+    let own_names: std::collections::HashSet<String> = obj
+        .own_keys::<String>(rquickjs::Filter::new().string())
+        .filter_map(|key| key.ok())
+        .collect();
     for name in names {
-        let value: Value<'js> = obj.get(*name)?;
+        let value: Value<'js> = if own_names.contains(*name) {
+            obj.get(*name)?
+        } else {
+            Value::new_undefined(obj.ctx().clone())
+        };
         exports.export(*name, value)?;
     }
     exports.export("default", obj)?;

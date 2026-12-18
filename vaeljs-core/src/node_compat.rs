@@ -71,14 +71,17 @@ use vaeljs_node_core::crypto::scrypt::{
     ScryptError, ScryptErrorCode, scrypt_derive as core_scrypt_derive,
 };
 use vaeljs_node_core::fs::{
-    CopyOptions, CpOptions, FdTable, FsErrorCode, ReadOptions, RemoveOptions, SymlinkKind,
-    WriteOptions, access, chmod, copy_file, cp, exists, lstat, mkdir_with_mode, parse_open_flags,
-    read_dir, read_dir_recursive, read_file, readlink, realpath, remove, rename, stat, symlink,
+    CopyOptions, CpOptions, FdTable, FsErrorCode, FsNativeWatch, FsStatFs, ReadOptions,
+    RemoveOptions, SymlinkKind, WriteOptions, access, chmod, chown, copy_file, cp, exists, lchmod,
+    lchown, link, lstat, lutimes, mkdir_with_mode, open_flag_constants, parse_open_flags, read_dir,
+    read_dir_recursive, read_file, readlink, realpath, remove, rename, stat, statfs, symlink,
     truncate, utimes, write_file_with_creation_mode,
 };
+#[cfg(feature = "npm")]
+use vaeljs_node_core::helpers::NPM_VIRTUAL_AGGREGATE_READ_BYTES;
 use vaeljs_node_core::helpers::{
-    DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, node_error_code_str, random_uuid,
-    timing_safe_equal,
+    DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, mkstemp, node_error_code_str,
+    random_uuid, timing_safe_equal,
 };
 use vaeljs_node_core::os::{
     arch as os_arch, available_parallelism, cpus_count, dev_null, endianness, eol, homedir,
@@ -338,16 +341,14 @@ impl Resource for NodeDigestResource {
 
 /// Per-isolate virtual file descriptor table (`MAX_OPEN_FDS = 256`), closed
 /// automatically when `OpState` drops.
-#[derive(Default)]
-struct FdTableState {
-    table: FdTable,
-}
-
-struct NodeFdTable(Arc<Mutex<FdTableState>>);
+// The shared `FdTable` carries its own per-descriptor locks (NFS-06), so
+// engine ops hold only an `Arc` clone and never a table mutex across a
+// blocking syscall.
+struct NodeFdTable(Arc<FdTable>);
 
 impl Default for NodeFdTable {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(FdTableState::default())))
+        Self(Arc::new(FdTable::default()))
     }
 }
 
@@ -959,6 +960,9 @@ struct WatchState {
     path: PathBuf,
     recursive: bool,
     snapshot: WatchTargetSnap,
+    // NFS-05: kernel-backed watcher on Linux (`inotify`); `None` falls
+    // back to the polling snapshot implementation.
+    native: Option<FsNativeWatch>,
 }
 
 struct WatchEntry {
@@ -984,7 +988,8 @@ impl Default for NodeWatcherTable {
 impl NodeWatcherTable {
     fn insert(&mut self, entry: WatchEntry) -> Result<u32, NodeOpError> {
         if self.entries.len() >= MAX_OPEN_WATCHERS {
-            return Err(NodeOpError::range_err(
+            return Err(NodeOpError::new(
+                "Error",
                 Some("EMFILE"),
                 format!("too many open watchers (limit {MAX_OPEN_WATCHERS})"),
             ));
@@ -1001,7 +1006,8 @@ impl NodeWatcherTable {
                 return Ok(candidate);
             }
             if self.next_id == start {
-                return Err(NodeOpError::range_err(
+                return Err(NodeOpError::new(
+                    "Error",
                     Some("EMFILE"),
                     "too many open watchers",
                 ));
@@ -1087,6 +1093,13 @@ fn parse_opt_signed_i32(val: Option<f64>, name: &str) -> Result<Option<i32>, Nod
             Some("ERR_OUT_OF_RANGE"),
             format!("{name} must be a signed 32-bit integer"),
         )),
+    }
+}
+
+fn parse_opt_owner_id(value: Option<f64>) -> Result<Option<u32>, NodeOpError> {
+    match value {
+        None => Ok(None),
+        Some(v) => Ok(Some(parse_nonneg_u32(v, "id")?)),
     }
 }
 
@@ -1266,6 +1279,10 @@ struct StatDto {
     rdev: f64,
     blksize: f64,
     blocks: f64,
+    atime_ns: Option<String>,
+    mtime_ns: Option<String>,
+    ctime_ns: Option<String>,
+    birthtime_ns: Option<String>,
 }
 
 impl From<vaeljs_node_core::fs::FileInfo> for StatDto {
@@ -1292,6 +1309,39 @@ impl From<vaeljs_node_core::fs::FileInfo> for StatDto {
             rdev: info.rdev as f64,
             blksize: info.blksize as f64,
             blocks: info.blocks as f64,
+            atime_ns: info.atime_ns.map(|ns| ns.to_string()),
+            mtime_ns: info.mtime_ns.map(|ns| ns.to_string()),
+            ctime_ns: info.ctime_ns.map(|ns| ns.to_string()),
+            birthtime_ns: info.birthtime_ns.map(|ns| ns.to_string()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatFsDto {
+    #[serde(rename = "type")]
+    fs_type: u64,
+    bsize: u64,
+    frsize: u64,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+}
+
+impl From<FsStatFs> for StatFsDto {
+    fn from(info: FsStatFs) -> Self {
+        Self {
+            fs_type: info.fs_type,
+            bsize: info.bsize,
+            frsize: info.frsize,
+            blocks: info.blocks,
+            bfree: info.bfree,
+            bavail: info.bavail,
+            files: info.files,
+            ffree: info.ffree,
         }
     }
 }
@@ -1343,12 +1393,67 @@ struct RecursiveDirEntryDto {
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+struct WriteFileOptsDto {
+    create: Option<bool>,
+    create_new: Option<bool>,
+    truncate: Option<bool>,
+    open_flags: Option<u32>,
+}
+
+/// Result of `mkstemp`: the registered virtual descriptor and its path.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MkstempDto {
+    fd: u32,
+    path: String,
+}
+
+/// Target-exact `O_*` open-flag constants exported to the JS layer.
+#[derive(Serialize, Default)]
+struct FsOpenConstantsDto {
+    #[serde(rename = "O_RDONLY", skip_serializing_if = "Option::is_none")]
+    o_rdonly: Option<u32>,
+    #[serde(rename = "O_WRONLY", skip_serializing_if = "Option::is_none")]
+    o_wronly: Option<u32>,
+    #[serde(rename = "O_RDWR", skip_serializing_if = "Option::is_none")]
+    o_rdwr: Option<u32>,
+    #[serde(rename = "O_CREAT", skip_serializing_if = "Option::is_none")]
+    o_creat: Option<u32>,
+    #[serde(rename = "O_EXCL", skip_serializing_if = "Option::is_none")]
+    o_excl: Option<u32>,
+    #[serde(rename = "O_TRUNC", skip_serializing_if = "Option::is_none")]
+    o_trunc: Option<u32>,
+    #[serde(rename = "O_APPEND", skip_serializing_if = "Option::is_none")]
+    o_append: Option<u32>,
+    #[serde(rename = "O_NOFOLLOW", skip_serializing_if = "Option::is_none")]
+    o_nofollow: Option<u32>,
+    #[serde(rename = "O_DIRECTORY", skip_serializing_if = "Option::is_none")]
+    o_directory: Option<u32>,
+    #[serde(rename = "O_NONBLOCK", skip_serializing_if = "Option::is_none")]
+    o_nonblock: Option<u32>,
+    #[serde(rename = "O_SYNC", skip_serializing_if = "Option::is_none")]
+    o_sync: Option<u32>,
+    #[serde(rename = "O_DSYNC", skip_serializing_if = "Option::is_none")]
+    o_dsync: Option<u32>,
+    #[serde(rename = "O_CLOEXEC", skip_serializing_if = "Option::is_none")]
+    o_cloexec: Option<u32>,
+    #[serde(rename = "O_NOCTTY", skip_serializing_if = "Option::is_none")]
+    o_noctty: Option<u32>,
+    #[serde(rename = "O_DIRECT", skip_serializing_if = "Option::is_none")]
+    o_direct: Option<u32>,
+    #[serde(rename = "O_NOATIME", skip_serializing_if = "Option::is_none")]
+    o_noatime: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 struct CpOptsDto {
     recursive: bool,
     force: bool,
     error_on_exist: bool,
     dereference: bool,
     verbatim_symlinks: bool,
+    preserve_timestamps: bool,
 }
 
 impl From<CpOptsDto> for CpOptions {
@@ -1359,6 +1464,7 @@ impl From<CpOptsDto> for CpOptions {
             error_on_exist: dto.error_on_exist,
             dereference: dto.dereference,
             verbatim_symlinks: dto.verbatim_symlinks,
+            preserve_timestamps: dto.preserve_timestamps,
         }
     }
 }
@@ -1543,23 +1649,20 @@ fn read_v8_bytes<'s, 'i>(
     bytes
         .try_reserve_exact(length)
         .map_err(|_| NodeOpError::new("RangeError", Some("ENOMEM"), "buffer allocation failed"))?;
-    bytes.resize(length, 0);
-    if length <= i32::MAX as usize {
-        if view.copy_contents(&mut bytes) != length {
-            return Err(NodeOpError::type_err(
-                "ArrayBufferView buffer is detached or out of bounds",
-            ));
-        }
-    } else {
-        let offset = view.byte_offset();
-        let end = offset.checked_add(length).ok_or_else(|| {
-            NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
-        })?;
-        // Raw-pointer read: `BackingStore::get` derefs to an empty slice
-        // for non-shared resizable stores, so it cannot be used here.
-        let slice = v8_store_slice(&store, offset, end)?;
-        bytes.copy_from_slice(slice);
-    }
+    // SEC-H1: never cast `&mut [MaybeUninit<u8>]` to `&mut [u8]` (UB and
+    // failed allocation panics). The store is already validated
+    // non-detached, non-shared, and in-bounds above, so read through
+    // `v8_store_slice` for all lengths and initialize the spare
+    // capacity with the safe `write_copy_of_slice` on initialized-by-
+    // write `MaybeUninit` slots before extending the length.
+    let offset = view.byte_offset();
+    let end = offset.checked_add(length).ok_or_else(|| {
+        NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
+    })?;
+    let slice = v8_store_slice(&store, offset, end)?;
+    bytes.spare_capacity_mut()[..length].write_copy_of_slice(slice);
+    // SAFETY: `write_copy_of_slice` initialized all `length` bytes.
+    unsafe { bytes.set_len(length) };
     Ok(bytes)
 }
 
@@ -1632,6 +1735,24 @@ fn v8_store_slice(
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
+/// Mutable counterpart of [`v8_store_slice`] for read-into-guest-buffer
+/// paths (NFS-04). The caller must not run JavaScript while the slice is
+/// live, and the store must be non-shared (checked by callers).
+#[allow(
+    clippy::mut_from_ref,
+    reason = "the store is non-shared and exclusively borrowed by the caller for the read duration"
+)]
+fn v8_store_slice_mut(
+    store: &v8::BackingStore,
+    offset: usize,
+    end: usize,
+) -> Result<&mut [u8], NodeOpError> {
+    let (ptr, len) = v8_store_bytes_ptr(store, offset, end)?;
+    // SAFETY: validated by `v8_store_bytes_ptr` above; the store is
+    // caller-checked non-shared and no JS runs while this slice is live.
+    Ok(unsafe { std::slice::from_raw_parts_mut(ptr.cast_mut(), len) })
+}
+
 /// Resolves a view to `(backing_store, start, end)` for a non-detached,
 /// non-shared view without copying its bytes, validating the range against
 /// the store's raw `byte_length()` (not the `Deref` slice, which is empty
@@ -1651,6 +1772,52 @@ fn v8_view_store_slice<'s, 'i>(
     };
     if buffer.was_detached() {
         return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
+    }
+    let store = buffer.get_backing_store();
+    if store.is_shared() {
+        return Err(NodeOpError::type_err(
+            "SharedArrayBuffer-backed inputs are not supported",
+        ));
+    }
+    if v8_view_is_detached_or_oob(scope, validators, view, buffer) {
+        return Err(NodeOpError::type_err(
+            "ArrayBufferView buffer is detached or out of bounds",
+        ));
+    }
+    let offset = view.byte_offset();
+    let end = offset.checked_add(view.byte_length()).ok_or_else(|| {
+        NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
+    })?;
+    if end > store.byte_length() {
+        return Err(NodeOpError::type_err(
+            "ArrayBufferView buffer is detached or out of bounds",
+        ));
+    }
+    Ok((store, offset, end))
+}
+
+/// Resolves a view for direct (write-into-guest) access, centralizing
+/// detached, immutable, shared, and bounds checks so no direct-write
+/// op can omit one (SEC-H2). Immutable backing stores are rejected:
+/// writing through the raw store pointer would silently mutate bytes
+/// JS is forbidden to touch.
+fn v8_view_store_slice_mut<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    validators: Option<&PristineViewValidators>,
+    value: v8::Local<'s, v8::Value>,
+    type_msg: &'static str,
+) -> Result<(v8::SharedRef<v8::BackingStore>, usize, usize), NodeOpError> {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
+        return Err(NodeOpError::type_err(type_msg));
+    };
+    let Some(buffer) = view.buffer(scope) else {
+        return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
+    };
+    if buffer.was_detached() {
+        return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
+    }
+    if buffer.is_immutable() {
+        return Err(NodeOpError::type_err("ArrayBufferView buffer is immutable"));
     }
     let store = buffer.get_backing_store();
     if store.is_shared() {
@@ -2452,6 +2619,9 @@ fn op_node_reject_sab<'s, 'i>(
         if buffer.was_detached() {
             return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
         }
+        if buffer.is_immutable() {
+            return Err(NodeOpError::type_err("ArrayBufferView buffer is immutable"));
+        }
         if buffer.get_backing_store().is_shared() {
             return Err(NodeOpError::type_err(
                 "SharedArrayBuffer-backed inputs are not supported",
@@ -3014,7 +3184,7 @@ impl Default for NpmReadBudget {
     fn default() -> Self {
         Self {
             jobs: Arc::new(Semaphore::new(64)),
-            bytes: Arc::new(Semaphore::new(DEFAULT_MAX_FS_READ_BYTES as usize)),
+            bytes: Arc::new(Semaphore::new(NPM_VIRTUAL_AGGREGATE_READ_BYTES as usize)),
         }
     }
 }
@@ -3144,21 +3314,18 @@ fn rm_impl(path: &str, recursive: bool, force: bool) -> Result<(), NodeOpError> 
 }
 
 fn open_in_table(
-    fd_table: &Arc<Mutex<FdTableState>>,
+    fd_table: &Arc<FdTable>,
     path: &str,
     flags: u32,
     mode: u32,
 ) -> Result<u32, NodeOpError> {
-    let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .table
+    fd_table
         .open(path, flags, mode)
         .map_err(NodeOpError::from_fs)
 }
 
-fn close_in_table(fd_table: &Arc<Mutex<FdTableState>>, fd: u32) -> Result<(), NodeOpError> {
-    let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-    guard.table.close(fd).map_err(NodeOpError::from_fs)
+fn close_in_table(fd_table: &Arc<FdTable>, fd: u32) -> Result<(), NodeOpError> {
+    fd_table.close(fd).map_err(NodeOpError::from_fs)
 }
 
 fn map_readdir_entries(path: &str) -> Result<Vec<DirEntryDto>, NodeOpError> {
@@ -3202,7 +3369,7 @@ fn op_node_fs_read_file_sync(#[string] path: String) -> Result<Vec<u8>, NodeOpEr
     .map_err(NodeOpError::from_fs)
 }
 
-#[op2(nofast)]
+#[op2]
 fn op_node_fs_write_file_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
@@ -3210,6 +3377,7 @@ fn op_node_fs_write_file_sync<'s, 'i>(
     data: v8::Local<'s, v8::Value>,
     append: bool,
     mode: u32,
+    #[serde] opts: WriteFileOptsDto,
 ) -> Result<(), NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
@@ -3218,9 +3386,11 @@ fn op_node_fs_write_file_sync<'s, 'i>(
         "data must be a TypedArray or DataView",
     )?;
     let opts = WriteOptions {
-        create: true,
-        create_new: false,
+        create: opts.create.unwrap_or(true),
+        create_new: opts.create_new.unwrap_or(false),
         append,
+        truncate: opts.truncate.unwrap_or(true),
+        open_flags: opts.open_flags.unwrap_or(0),
     };
     write_file_with_creation_mode(path, &bytes, opts, mode).map_err(NodeOpError::from_fs)
 }
@@ -3320,6 +3490,65 @@ fn op_node_fs_mkdtemp_sync(#[string] prefix: String) -> Result<String, NodeOpErr
         .and_then(path_to_string)
 }
 
+/// Converts a `mkstemp` result to its DTO; when the path cannot be
+/// represented as a string, the registered descriptor is closed and the
+/// created file removed so neither leaks (SEC-R2-8).
+fn mkstemp_result(
+    fd_table: &Arc<FdTable>,
+    res: Result<(u32, std::path::PathBuf), vaeljs_node_core::error::NodeCoreError>,
+) -> Result<MkstempDto, NodeOpError> {
+    let (fd, path) = res.map_err(NodeOpError::from_core)?;
+    match path_to_string(path.clone()) {
+        Ok(path_string) => Ok(MkstempDto {
+            fd,
+            path: path_string,
+        }),
+        Err(err) => {
+            let _ = fd_table.close(fd);
+            let _ = std::fs::remove_file(&path);
+            Err(err)
+        }
+    }
+}
+
+#[op2]
+#[serde]
+fn op_node_fs_mkstemp_sync(
+    state: &mut OpState,
+    #[string] prefix: String,
+) -> Result<MkstempDto, NodeOpError> {
+    let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    mkstemp_result(&fd_table, mkstemp(&prefix, &fd_table))
+}
+
+#[op2]
+#[serde]
+fn op_node_fs_open_constants() -> FsOpenConstantsDto {
+    let mut dto = FsOpenConstantsDto::default();
+    for (name, value) in open_flag_constants() {
+        match name {
+            "O_RDONLY" => dto.o_rdonly = Some(value),
+            "O_WRONLY" => dto.o_wronly = Some(value),
+            "O_RDWR" => dto.o_rdwr = Some(value),
+            "O_CREAT" => dto.o_creat = Some(value),
+            "O_EXCL" => dto.o_excl = Some(value),
+            "O_TRUNC" => dto.o_trunc = Some(value),
+            "O_APPEND" => dto.o_append = Some(value),
+            "O_NOFOLLOW" => dto.o_nofollow = Some(value),
+            "O_DIRECTORY" => dto.o_directory = Some(value),
+            "O_NONBLOCK" => dto.o_nonblock = Some(value),
+            "O_SYNC" => dto.o_sync = Some(value),
+            "O_DSYNC" => dto.o_dsync = Some(value),
+            "O_CLOEXEC" => dto.o_cloexec = Some(value),
+            "O_NOCTTY" => dto.o_noctty = Some(value),
+            "O_DIRECT" => dto.o_direct = Some(value),
+            "O_NOATIME" => dto.o_noatime = Some(value),
+            _ => {}
+        }
+    }
+    dto
+}
+
 #[op2(fast)]
 fn op_node_fs_open_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -3359,61 +3588,23 @@ fn op_node_fs_read_sync<'s, 'i>(
 ) -> Result<usize, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let pos = parse_opt_nonneg_u64(position, "position")?;
-    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(target_view) else {
-        return Err(NodeOpError::type_err(
-            "buffer must be a TypedArray or DataView",
-        ));
-    };
-    let Some(buffer) = view.buffer(scope) else {
-        return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
-    };
-    if buffer.was_detached() {
-        return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
-    }
-    let store = buffer.get_backing_store();
-    if store.is_shared() {
-        return Err(NodeOpError::type_err(
-            "SharedArrayBuffer-backed inputs are not supported",
-        ));
-    }
-    let length = view.byte_length();
-    validate_read_position(pos, length)?;
-    let offset = view.byte_offset();
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(length).map_err(|_| {
-        NodeOpError::new(
-            "RangeError",
-            Some("ENOMEM"),
-            "read buffer allocation failed",
-        )
-    })?;
-    buf.resize(length, 0);
-
-    let n = {
-        let fd_table = state.borrow::<NodeFdTable>().0.clone();
-        let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .table
-            .read(fd, &mut buf, pos)
-            .map_err(NodeOpError::from_fs)?
-    };
-
-    if n > 0 {
-        let end = offset.checked_add(n).ok_or_else(|| {
-            NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
-        })?;
-        // `as_slice_unchecked` (not `store.get`, whose `Deref` slice is
-        // empty for resizable stores): no JavaScript runs during the copy,
-        // so the non-shared store cannot shrink underneath the slice.
-        let slice = unsafe { store.as_slice_unchecked() }
-            .get(offset..end)
-            .ok_or_else(|| {
-                NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
-            })?;
-        for (dst, &src) in slice.iter().zip(&buf[..n]) {
-            dst.set(src);
-        }
-    }
+    let (store, offset, end) = v8_view_store_slice_mut(
+        scope,
+        pristine_view_validators(state),
+        target_view,
+        "buffer must be a TypedArray or DataView",
+    )?;
+    validate_read_position(pos, end - offset)?;
+    // NFS-04: read directly into the guest backing store. No staging
+    // allocation, no zeroing, and no byte-wise copy — a huge caller
+    // buffer no longer forces a second native buffer of the same size.
+    // No JavaScript runs between slice formation and the read, so the
+    // non-shared store cannot shrink underneath the slice.
+    let slice = v8_store_slice_mut(&store, offset, end)?;
+    let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    let n = fd_table
+        .read(fd, slice, pos)
+        .map_err(NodeOpError::from_fs)?;
     Ok(n)
 }
 
@@ -3435,9 +3626,7 @@ fn op_node_fs_write_sync<'s, 'i>(
         "data must be a TypedArray or DataView",
     )?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
-    let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .table
+    fd_table
         .write(fd, &bytes, pos)
         .map_err(NodeOpError::from_fs)
 }
@@ -3454,9 +3643,7 @@ fn op_node_fs_close_sync(state: &mut OpState, fd: f64) -> Result<(), NodeOpError
 fn op_node_fs_fstat_sync(state: &mut OpState, fd: f64) -> Result<StatDto, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
-    let guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .table
+    fd_table
         .fstat(fd)
         .map(StatDto::from)
         .map_err(NodeOpError::from_fs)
@@ -3466,8 +3653,7 @@ fn op_node_fs_fstat_sync(state: &mut OpState, fd: f64) -> Result<StatDto, NodeOp
 fn op_node_fs_fsync_sync(state: &mut OpState, fd: f64) -> Result<(), NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
-    let guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-    guard.table.fsync(fd).map_err(NodeOpError::from_fs)
+    fd_table.fsync(fd).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
@@ -3475,8 +3661,7 @@ fn op_node_fs_ftruncate_sync(state: &mut OpState, fd: f64, len: f64) -> Result<(
     let fd = parse_nonneg_u32(fd, "fd")?;
     let len = parse_nonneg_u64(len, "len")?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
-    let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-    guard.table.ftruncate(fd, len).map_err(NodeOpError::from_fs)
+    fd_table.ftruncate(fd, len).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
@@ -3521,6 +3706,102 @@ fn op_node_fs_cp_sync(
 ) -> Result<(), NodeOpError> {
     let cp_opts = CpOptions::from(opts);
     cp(src, dest, &cp_opts).map_err(NodeOpError::from_fs)
+}
+
+#[op2(fast)]
+fn op_node_fs_link_sync(
+    #[string] existing_path: String,
+    #[string] new_path: String,
+) -> Result<(), NodeOpError> {
+    link(existing_path, new_path).map_err(NodeOpError::from_fs)
+}
+
+#[op2]
+fn op_node_fs_chown_sync(
+    #[string] path: String,
+    uid: Option<f64>,
+    gid: Option<f64>,
+) -> Result<(), NodeOpError> {
+    let uid = parse_opt_owner_id(uid)?;
+    let gid = parse_opt_owner_id(gid)?;
+    chown(path, uid, gid).map_err(NodeOpError::from_fs)
+}
+
+#[op2]
+fn op_node_fs_lchown_sync(
+    #[string] path: String,
+    uid: Option<f64>,
+    gid: Option<f64>,
+) -> Result<(), NodeOpError> {
+    let uid = parse_opt_owner_id(uid)?;
+    let gid = parse_opt_owner_id(gid)?;
+    lchown(path, uid, gid).map_err(NodeOpError::from_fs)
+}
+
+#[op2(fast)]
+fn op_node_fs_lchmod_sync(#[string] path: String, mode: f64) -> Result<(), NodeOpError> {
+    let mode = parse_nonneg_u32(mode, "mode")?;
+    lchmod(path, mode).map_err(NodeOpError::from_fs)
+}
+
+#[op2(fast)]
+fn op_node_fs_lutimes_sync(
+    #[string] path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), NodeOpError> {
+    lutimes(path, atime, mtime).map_err(NodeOpError::from_fs)
+}
+
+#[op2]
+#[serde]
+fn op_node_fs_statfs_sync(#[string] path: String) -> Result<StatFsDto, NodeOpError> {
+    statfs(path)
+        .map(StatFsDto::from)
+        .map_err(NodeOpError::from_fs)
+}
+
+#[op2(fast)]
+fn op_node_fs_fdatasync_sync(state: &mut OpState, fd: f64) -> Result<(), NodeOpError> {
+    let fd = parse_nonneg_u32(fd, "fd")?;
+    let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    fd_table.fdatasync(fd).map_err(NodeOpError::from_fs)
+}
+
+#[op2(fast)]
+fn op_node_fs_fchmod_sync(state: &mut OpState, fd: f64, mode: f64) -> Result<(), NodeOpError> {
+    let fd = parse_nonneg_u32(fd, "fd")?;
+    let mode = parse_nonneg_u32(mode, "mode")?;
+    let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    fd_table.fchmod(fd, mode).map_err(NodeOpError::from_fs)
+}
+
+#[op2]
+fn op_node_fs_fchown_sync(
+    state: &mut OpState,
+    fd: f64,
+    uid: Option<f64>,
+    gid: Option<f64>,
+) -> Result<(), NodeOpError> {
+    let fd = parse_nonneg_u32(fd, "fd")?;
+    let uid = parse_opt_owner_id(uid)?;
+    let gid = parse_opt_owner_id(gid)?;
+    let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    fd_table.fchown(fd, uid, gid).map_err(NodeOpError::from_fs)
+}
+
+#[op2(fast)]
+fn op_node_fs_futimes_sync(
+    state: &mut OpState,
+    fd: f64,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), NodeOpError> {
+    let fd = parse_nonneg_u32(fd, "fd")?;
+    let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    fd_table
+        .futimes(fd, atime, mtime)
+        .map_err(NodeOpError::from_fs)
 }
 
 // ---------------------------------------------------------------------------
@@ -3583,12 +3864,15 @@ async fn op_node_fs_write_file_async(
     #[buffer(copy)] bytes: Vec<u8>,
     append: bool,
     mode: u32,
+    #[serde] opts: WriteFileOptsDto,
 ) -> Result<(), NodeOpError> {
     run_blocking(move || {
         let opts = WriteOptions {
-            create: true,
-            create_new: false,
+            create: opts.create.unwrap_or(true),
+            create_new: opts.create_new.unwrap_or(false),
             append,
+            truncate: opts.truncate.unwrap_or(true),
+            open_flags: opts.open_flags.unwrap_or(0),
         };
         write_file_with_creation_mode(path, &bytes, opts, mode).map_err(NodeOpError::from_fs)
     })
@@ -3705,10 +3989,21 @@ async fn op_node_fs_mkdtemp_async(#[string] prefix: String) -> Result<String, No
     .await
 }
 
+#[op2]
+#[scoped]
+async fn op_node_fs_mkstemp_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] prefix: String,
+) -> Result<AsyncFsResult<MkstempDto>, NodeOpError> {
+    let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
+    run_blocking(move || mkstemp_result(&fd_table, mkstemp(&prefix, &fd_table)).map(AsyncFsResult))
+        .await
+}
+
 /// Retains ownership across the blocking job and the isolate's completion queue.
 /// A dropped result (including isolate shutdown) closes the unhanded-off fd.
 struct PendingOpenFd {
-    table: Arc<Mutex<FdTableState>>,
+    table: Arc<FdTable>,
     fd: Option<u32>,
 }
 
@@ -3726,6 +4021,20 @@ struct PendingFsOpens {
     // Keep V8 handles in isolate-owned op state. Deno clears this state before
     // disposing the isolate, even if a queued completion never runs.
     resolvers: BTreeMap<u64, v8::Global<v8::PromiseResolver>>,
+}
+
+/// In-flight async-read results keyed by a numeric handle. The async op
+/// resolves with only the numeric id (a primitive, so promise resolution
+/// never performs thenable assimilation on a guest-visible object); the
+/// synchronous store op retrieves and removes the bytes.
+const MAX_PENDING_FS_READS: usize = 256;
+const MAX_PENDING_FS_READ_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Default)]
+struct PendingFsReads {
+    next_id: u64,
+    results: BTreeMap<u64, Vec<u8>>,
+    total_bytes: usize,
 }
 
 struct FsOpenEventLoopRef(ExternalOpsTracker);
@@ -3834,15 +4143,83 @@ fn validate_read_position(position: Option<u64>, len: usize) -> Result<(), NodeO
     Ok(())
 }
 
+/// Validated byte length of a mutable read target (detached, immutable,
+/// shared, and out-of-bounds views are all rejected here, before any
+/// async work starts).
+#[op2(nofast)]
+#[number]
+fn op_node_fs_read_target_len<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    target_view: v8::Local<'s, v8::Value>,
+) -> Result<usize, NodeOpError> {
+    let (_store, offset, end) = v8_view_store_slice_mut(
+        scope,
+        pristine_view_validators(state),
+        target_view,
+        "buffer must be a TypedArray or DataView",
+    )?;
+    Ok(end - offset)
+}
+
+/// Copies async-read bytes into the target view in a synchronous op that
+/// re-validates detached/immutable/shared/bounds state at store time, so
+/// a buffer transferred to immutable or detached while the read was in
+/// flight is never mutated (SEC-R2-1).
+#[op2(nofast)]
+#[number]
+fn op_node_fs_read_store<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    target_view: v8::Local<'s, v8::Value>,
+    result_id: f64,
+) -> Result<usize, NodeOpError> {
+    // Remove the parked bytes FIRST (SEC-M1): if the target view was
+    // detached/immutable/shrunk during `.await`, re-validation below
+    // fails but the `Vec<u8>` has already been taken out of the map
+    // and is dropped with this call instead of leaking in
+    // `PendingFsReads` forever.
+    if !result_id.is_finite()
+        || result_id.fract() != 0.0
+        || result_id < 0.0
+        || result_id > 9_007_199_254_740_991.0
+    {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("EIO"),
+            "async read result is missing",
+        ));
+    }
+    let data = {
+        let pending = state.borrow_mut::<PendingFsReads>();
+        let removed = pending.results.remove(&(result_id as u64)).ok_or_else(|| {
+            NodeOpError::new("Error", Some("EIO"), "async read result is missing")
+        })?;
+        pending.total_bytes = pending.total_bytes.saturating_sub(removed.len());
+        removed
+    };
+    let validators = pristine_view_validators(state);
+    let (store, offset, end) = v8_view_store_slice_mut(
+        scope,
+        validators,
+        target_view,
+        "buffer must be a TypedArray or DataView",
+    )?;
+    let slice = v8_store_slice_mut(&store, offset, end)?;
+    let copy_len = data.len().min(slice.len());
+    slice[..copy_len].copy_from_slice(&data[..copy_len]);
+    Ok(copy_len)
+}
+
 #[op2]
 #[number]
 async fn op_node_fs_read_async(
     state: Rc<RefCell<OpState>>,
     fd: f64,
-    #[buffer] mut target: JsBuffer,
+    len: f64,
     position: Option<f64>,
     #[string] big_position: Option<String>,
-) -> Result<usize, NodeOpError> {
+) -> Result<u64, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let pos = match big_position {
         Some(text) => Some(text.parse::<u64>().map_err(|_| {
@@ -3850,10 +4227,15 @@ async fn op_node_fs_read_async(
         })?),
         None => parse_opt_nonneg_u64(position, "position")?,
     };
-    let max_len = target.len();
+    let max_len = parse_nonneg_u32(len, "length")? as usize;
     validate_read_position(pos, max_len)?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
 
+    // Read into an owned `Vec<u8>` and park it under a numeric handle;
+    // the guest buffer is only written by the synchronous
+    // `op_node_fs_read_store` after re-validation, never through a
+    // buffer retained across `.await`, and the numeric resolution value
+    // undergoes no thenable assimilation.
     let data = run_blocking(move || {
         let mut buf = Vec::new();
         buf.try_reserve_exact(max_len).map_err(|_| {
@@ -3864,19 +4246,36 @@ async fn op_node_fs_read_async(
             )
         })?;
         buf.resize(max_len, 0);
-        let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-        let n = guard
-            .table
+        let n = fd_table
             .read(fd, &mut buf, pos)
             .map_err(NodeOpError::from_fs)?;
         buf.truncate(n);
         Ok(buf)
     })
     .await?;
-
-    let copy_len = data.len().min(target.len());
-    target[..copy_len].copy_from_slice(&data[..copy_len]);
-    Ok(copy_len)
+    let mut state_ref = state.borrow_mut();
+    let pending = state_ref.borrow_mut::<PendingFsReads>();
+    // Hard entry & aggregate byte cap (SEC-M1): `PendingFsReads` is
+    // unconditionally bounded even if a completion is never stored.
+    if pending.results.len() >= MAX_PENDING_FS_READS
+        || pending
+            .total_bytes
+            .checked_add(data.len())
+            .is_none_or(|total| total > MAX_PENDING_FS_READ_BYTES)
+    {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ENOMEM"),
+            "too many pending async fs reads",
+        ));
+    }
+    let id = pending.next_id;
+    pending.next_id = id
+        .checked_add(1)
+        .ok_or_else(|| NodeOpError::new("Error", Some("EIO"), "async read result id exhausted"))?;
+    pending.total_bytes += data.len();
+    pending.results.insert(id, data);
+    Ok(id)
 }
 
 #[op2]
@@ -3886,14 +4285,18 @@ async fn op_node_fs_write_async(
     fd: f64,
     #[buffer(copy)] bytes: Vec<u8>,
     position: Option<f64>,
+    #[string] big_position: Option<String>,
 ) -> Result<usize, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
-    let pos = parse_opt_nonneg_u64(position, "position")?;
+    let pos = match big_position {
+        Some(text) => Some(text.parse::<u64>().map_err(|_| {
+            NodeOpError::range_err(Some("ERR_OUT_OF_RANGE"), "position is out of range")
+        })?),
+        None => parse_opt_nonneg_u64(position, "position")?,
+    };
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
     run_blocking(move || {
-        let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .table
+        fd_table
             .write(fd, &bytes, pos)
             .map_err(NodeOpError::from_fs)
     })
@@ -3916,9 +4319,7 @@ async fn op_node_fs_fstat_async(
     let fd = parse_nonneg_u32(fd, "fd")?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
     run_blocking(move || {
-        let guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .table
+        fd_table
             .fstat(fd)
             .map(StatDto::from)
             .map(AsyncFsResult)
@@ -3931,11 +4332,7 @@ async fn op_node_fs_fstat_async(
 async fn op_node_fs_fsync_async(state: Rc<RefCell<OpState>>, fd: f64) -> Result<(), NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
-    run_blocking(move || {
-        let guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-        guard.table.fsync(fd).map_err(NodeOpError::from_fs)
-    })
-    .await
+    run_blocking(move || fd_table.fsync(fd).map_err(NodeOpError::from_fs)).await
 }
 
 #[op2]
@@ -3945,11 +4342,7 @@ async fn op_node_fs_fdatasync_async(
 ) -> Result<(), NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
-    run_blocking(move || {
-        let guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-        guard.table.fsync(fd).map_err(NodeOpError::from_fs)
-    })
-    .await
+    run_blocking(move || fd_table.fdatasync(fd).map_err(NodeOpError::from_fs)).await
 }
 
 #[op2]
@@ -3961,11 +4354,7 @@ async fn op_node_fs_ftruncate_async(
     let fd = parse_nonneg_u32(fd, "fd")?;
     let len = parse_nonneg_u64(len, "len")?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
-    run_blocking(move || {
-        let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-        guard.table.ftruncate(fd, len).map_err(NodeOpError::from_fs)
-    })
-    .await
+    run_blocking(move || fd_table.ftruncate(fd, len).map_err(NodeOpError::from_fs)).await
 }
 
 #[op2]
@@ -3977,11 +4366,7 @@ async fn op_node_fs_fchmod_async(
     let fd = parse_nonneg_u32(fd, "fd")?;
     let mode = parse_nonneg_u32(mode, "mode")?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
-    run_blocking(move || {
-        let guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-        guard.table.fchmod(fd, mode).map_err(NodeOpError::from_fs)
-    })
-    .await
+    run_blocking(move || fd_table.fchmod(fd, mode).map_err(NodeOpError::from_fs)).await
 }
 
 #[op2]
@@ -4026,6 +4411,96 @@ async fn op_node_fs_cp_async(
 ) -> Result<(), NodeOpError> {
     let cp_opts = CpOptions::from(opts);
     run_blocking(move || cp(src, dest, &cp_opts).map_err(NodeOpError::from_fs)).await
+}
+
+#[op2]
+async fn op_node_fs_link_async(
+    #[string] existing_path: String,
+    #[string] new_path: String,
+) -> Result<(), NodeOpError> {
+    run_blocking(move || link(existing_path, new_path).map_err(NodeOpError::from_fs)).await
+}
+
+#[op2]
+async fn op_node_fs_chown_async(
+    #[string] path: String,
+    uid: Option<f64>,
+    gid: Option<f64>,
+) -> Result<(), NodeOpError> {
+    let uid = parse_opt_owner_id(uid)?;
+    let gid = parse_opt_owner_id(gid)?;
+    run_blocking(move || chown(path, uid, gid).map_err(NodeOpError::from_fs)).await
+}
+
+#[op2]
+async fn op_node_fs_lchown_async(
+    #[string] path: String,
+    uid: Option<f64>,
+    gid: Option<f64>,
+) -> Result<(), NodeOpError> {
+    let uid = parse_opt_owner_id(uid)?;
+    let gid = parse_opt_owner_id(gid)?;
+    run_blocking(move || lchown(path, uid, gid).map_err(NodeOpError::from_fs)).await
+}
+
+#[op2]
+async fn op_node_fs_lchmod_async(#[string] path: String, mode: f64) -> Result<(), NodeOpError> {
+    let mode = parse_nonneg_u32(mode, "mode")?;
+    run_blocking(move || lchmod(path, mode).map_err(NodeOpError::from_fs)).await
+}
+
+#[op2]
+async fn op_node_fs_lutimes_async(
+    #[string] path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), NodeOpError> {
+    run_blocking(move || lutimes(path, atime, mtime).map_err(NodeOpError::from_fs)).await
+}
+
+#[op2]
+#[scoped]
+async fn op_node_fs_statfs_async(
+    #[string] path: String,
+) -> Result<AsyncFsResult<StatFsDto>, NodeOpError> {
+    run_blocking(move || {
+        statfs(path)
+            .map(StatFsDto::from)
+            .map(AsyncFsResult)
+            .map_err(NodeOpError::from_fs)
+    })
+    .await
+}
+
+#[op2]
+async fn op_node_fs_fchown_async(
+    state: Rc<RefCell<OpState>>,
+    fd: f64,
+    uid: Option<f64>,
+    gid: Option<f64>,
+) -> Result<(), NodeOpError> {
+    let fd = parse_nonneg_u32(fd, "fd")?;
+    let uid = parse_opt_owner_id(uid)?;
+    let gid = parse_opt_owner_id(gid)?;
+    let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
+    run_blocking(move || fd_table.fchown(fd, uid, gid).map_err(NodeOpError::from_fs)).await
+}
+
+#[op2]
+async fn op_node_fs_futimes_async(
+    state: Rc<RefCell<OpState>>,
+    fd: f64,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), NodeOpError> {
+    let fd = parse_nonneg_u32(fd, "fd")?;
+    let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
+    run_blocking(move || {
+        fd_table
+            .futimes(fd, atime, mtime)
+            .map_err(NodeOpError::from_fs)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -4073,17 +4548,29 @@ fn scan_dir_snapshot(
                 continue;
             };
             let is_dir = meta.is_dir();
-            if map.len() < MAX_WATCH_ENTRIES {
-                map.insert(
-                    rel.clone(),
-                    FileSnap {
-                        is_dir,
-                        modified: meta.modified().ok(),
-                        len: meta.len(),
-                    },
-                );
+            // NFS-30: fail loudly instead of silently truncating the
+            // snapshot at the entry/depth caps.
+            if map.len() >= MAX_WATCH_ENTRIES {
+                return Err(NodeOpError::range_err(
+                    Some("ERR_OUT_OF_RANGE"),
+                    format!("watch tree exceeds maximum entries ({MAX_WATCH_ENTRIES})"),
+                ));
             }
-            if recursive && is_dir && depth < MAX_WATCH_DEPTH && map.len() < MAX_WATCH_ENTRIES {
+            map.insert(
+                rel.clone(),
+                FileSnap {
+                    is_dir,
+                    modified: meta.modified().ok(),
+                    len: meta.len(),
+                },
+            );
+            if recursive && is_dir {
+                if depth >= MAX_WATCH_DEPTH {
+                    return Err(NodeOpError::range_err(
+                        Some("ERR_OUT_OF_RANGE"),
+                        format!("watch tree exceeds maximum depth ({MAX_WATCH_DEPTH})"),
+                    ));
+                }
                 stack.push((entry_path, rel, depth + 1));
             }
         }
@@ -4115,6 +4602,20 @@ fn take_initial_snapshot(path: &Path, recursive: bool) -> Result<WatchTargetSnap
 }
 
 fn poll_watch_diff(state: &mut WatchState) -> Result<Vec<WatchEventDto>, NodeOpError> {
+    if let Some(native) = state.native.as_mut() {
+        let native_events = native.poll_events().map_err(NodeOpError::from_fs)?;
+        return Ok(native_events
+            .into_iter()
+            .map(|ev| WatchEventDto {
+                event_type: if ev.event_type == "change" {
+                    "change"
+                } else {
+                    "rename"
+                },
+                filename: ev.filename,
+            })
+            .collect());
+    }
     let mut events = Vec::new();
     let path = state.path.clone();
     let recursive = state.recursive;
@@ -4212,12 +4713,22 @@ fn op_node_fs_watch_create(
         ));
     }
     let path_buf = std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(&path));
-    let snapshot = take_initial_snapshot(&path_buf, recursive)?;
+    // NFS-05/NFS-30: prefer the kernel watcher; only `Unsupported` (no
+    // inotify on this platform) falls back to polling snapshots. Cap
+    // overflows and missing paths fail at creation.
+    let (native, snapshot) = match FsNativeWatch::start(&path_buf, recursive) {
+        Ok(watcher) => (Some(watcher), WatchTargetSnap::Dir(BTreeMap::new())),
+        Err(err) if err.code() == FsErrorCode::Unsupported => {
+            (None, take_initial_snapshot(&path_buf, recursive)?)
+        }
+        Err(err) => return Err(NodeOpError::from_fs(err)),
+    };
     let entry = WatchEntry {
         state: Arc::new(Mutex::new(WatchState {
             path: path_buf,
             recursive,
             snapshot,
+            native,
         })),
         cancel: Arc::new(Notify::new()),
         closed: Arc::new(AtomicBool::new(false)),
@@ -7429,6 +7940,8 @@ deno_core::extension!(
         op_node_fs_copy_file_sync,
         op_node_fs_realpath_sync,
         op_node_fs_mkdtemp_sync,
+        op_node_fs_mkstemp_sync,
+        op_node_fs_open_constants,
         op_node_fs_open_sync,
         op_node_fs_read_sync,
         op_node_fs_write_sync,
@@ -7442,6 +7955,16 @@ deno_core::extension!(
         op_node_fs_readlink_sync,
         op_node_fs_chmod_sync,
         op_node_fs_cp_sync,
+        op_node_fs_link_sync,
+        op_node_fs_chown_sync,
+        op_node_fs_lchown_sync,
+        op_node_fs_lchmod_sync,
+        op_node_fs_lutimes_sync,
+        op_node_fs_statfs_sync,
+        op_node_fs_fdatasync_sync,
+        op_node_fs_fchmod_sync,
+        op_node_fs_fchown_sync,
+        op_node_fs_futimes_sync,
         op_node_fs_read_file_async,
         op_node_fs_write_file_async,
         op_node_fs_stat_async,
@@ -7455,8 +7978,11 @@ deno_core::extension!(
         op_node_fs_copy_file_async,
         op_node_fs_realpath_async,
         op_node_fs_mkdtemp_async,
+        op_node_fs_mkstemp_async,
         op_node_fs_open_async,
         op_node_fs_read_async,
+        op_node_fs_read_target_len,
+        op_node_fs_read_store,
         op_node_fs_write_async,
         op_node_fs_close_async,
         op_node_fs_fstat_async,
@@ -7470,6 +7996,14 @@ deno_core::extension!(
         op_node_fs_readlink_async,
         op_node_fs_chmod_async,
         op_node_fs_cp_async,
+        op_node_fs_link_async,
+        op_node_fs_chown_async,
+        op_node_fs_lchown_async,
+        op_node_fs_lchmod_async,
+        op_node_fs_lutimes_async,
+        op_node_fs_statfs_async,
+        op_node_fs_fchown_async,
+        op_node_fs_futimes_async,
         op_node_fs_watch_create,
         op_node_fs_watch_poll,
         op_node_fs_watch_close,
@@ -7626,6 +8160,7 @@ deno_core::extension!(
         state.put(NativeAddonsAllowed(options.allow_native));
         state.put(NodeFdTable::default());
         state.put(PendingFsOpens::default());
+        state.put(PendingFsReads::default());
         state.put(NodeCipherTable::default());
         state.put(AsymmetricBudget::default());
         state.put(Arc::new(CryptoAsyncBudget::default()));
@@ -7834,6 +8369,51 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("copyFile"),
     ascii_str!("realpath"),
     ascii_str!("utimes"),
+    ascii_str!("chownSync"),
+    ascii_str!("lchownSync"),
+    ascii_str!("fchownSync"),
+    ascii_str!("lchmodSync"),
+    ascii_str!("lutimesSync"),
+    ascii_str!("futimesSync"),
+    ascii_str!("fdatasyncSync"),
+    ascii_str!("fchmodSync"),
+    ascii_str!("linkSync"),
+    ascii_str!("statfsSync"),
+    ascii_str!("opendirSync"),
+    ascii_str!("Dir"),
+    ascii_str!("globSync"),
+    ascii_str!("openAsBlobSync"),
+    ascii_str!("mkstempSync"),
+    ascii_str!("mkdtempDisposableSync"),
+    ascii_str!("watchFile"),
+    ascii_str!("unwatchFile"),
+    ascii_str!("StatWatcher"),
+    ascii_str!("Stats"),
+    ascii_str!("StatFs"),
+    ascii_str!("readvSync"),
+    ascii_str!("writevSync"),
+    ascii_str!("chown"),
+    ascii_str!("lchown"),
+    ascii_str!("fchown"),
+    ascii_str!("lchmod"),
+    ascii_str!("lutimes"),
+    ascii_str!("futimes"),
+    ascii_str!("fdatasync"),
+    ascii_str!("fchmod"),
+    ascii_str!("link"),
+    ascii_str!("statfs"),
+    ascii_str!("opendir"),
+    ascii_str!("glob"),
+    ascii_str!("openAsBlob"),
+    ascii_str!("mkstemp"),
+    ascii_str!("readv"),
+    ascii_str!("writev"),
+    ascii_str!("exists"),
+    ascii_str!("ReadStream"),
+    ascii_str!("WriteStream"),
+    ascii_str!("FileReadStream"),
+    ascii_str!("FileWriteStream"),
+    ascii_str!("FSWatcher"),
 ];
 
 const FS_PROMISES_EXPORTS: &[FastStaticString] = &[
@@ -7861,6 +8441,16 @@ const FS_PROMISES_EXPORTS: &[FastStaticString] = &[
     ascii_str!("watch"),
     ascii_str!("constants"),
     ascii_str!("utimes"),
+    ascii_str!("chown"),
+    ascii_str!("lchown"),
+    ascii_str!("lchmod"),
+    ascii_str!("lutimes"),
+    ascii_str!("link"),
+    ascii_str!("statfs"),
+    ascii_str!("opendir"),
+    ascii_str!("glob"),
+    ascii_str!("mkdtempDisposable"),
+    ascii_str!("mkstemp"),
 ];
 
 const CHILD_PROCESS_EXPORTS: &[FastStaticString] = &[
@@ -8491,13 +9081,103 @@ const TTY_EXPORTS: &[FastStaticString] = &[
 ];
 
 const CONSTANTS_EXPORTS: &[FastStaticString] = &[
-    ascii_str!("UV_UDP_REUSEADDR"),
+    ascii_str!("RTLD_LAZY"),
+    ascii_str!("RTLD_NOW"),
+    ascii_str!("RTLD_GLOBAL"),
+    ascii_str!("RTLD_LOCAL"),
+    ascii_str!("RTLD_DEEPBIND"),
+    ascii_str!("E2BIG"),
+    ascii_str!("EACCES"),
+    ascii_str!("EADDRINUSE"),
+    ascii_str!("EADDRNOTAVAIL"),
+    ascii_str!("EAFNOSUPPORT"),
+    ascii_str!("EAGAIN"),
+    ascii_str!("EALREADY"),
+    ascii_str!("EBADF"),
+    ascii_str!("EBADMSG"),
+    ascii_str!("EBUSY"),
+    ascii_str!("ECANCELED"),
+    ascii_str!("ECHILD"),
+    ascii_str!("ECONNABORTED"),
+    ascii_str!("ECONNREFUSED"),
+    ascii_str!("ECONNRESET"),
+    ascii_str!("EDEADLK"),
+    ascii_str!("EDESTADDRREQ"),
+    ascii_str!("EDOM"),
+    ascii_str!("EDQUOT"),
+    ascii_str!("EEXIST"),
+    ascii_str!("EFAULT"),
+    ascii_str!("EFBIG"),
+    ascii_str!("EHOSTUNREACH"),
+    ascii_str!("EIDRM"),
+    ascii_str!("EILSEQ"),
+    ascii_str!("EINPROGRESS"),
+    ascii_str!("EINTR"),
+    ascii_str!("EINVAL"),
+    ascii_str!("EIO"),
+    ascii_str!("EISCONN"),
+    ascii_str!("EISDIR"),
+    ascii_str!("ELOOP"),
+    ascii_str!("EMFILE"),
+    ascii_str!("EMLINK"),
+    ascii_str!("EMSGSIZE"),
+    ascii_str!("EMULTIHOP"),
+    ascii_str!("ENAMETOOLONG"),
+    ascii_str!("ENETDOWN"),
+    ascii_str!("ENETRESET"),
+    ascii_str!("ENETUNREACH"),
+    ascii_str!("ENFILE"),
+    ascii_str!("ENOBUFS"),
+    ascii_str!("ENODATA"),
+    ascii_str!("ENODEV"),
+    ascii_str!("ENOENT"),
+    ascii_str!("ENOEXEC"),
+    ascii_str!("ENOLCK"),
+    ascii_str!("ENOLINK"),
+    ascii_str!("ENOMEM"),
+    ascii_str!("ENOMSG"),
+    ascii_str!("ENOPROTOOPT"),
+    ascii_str!("ENOSPC"),
+    ascii_str!("ENOSR"),
+    ascii_str!("ENOSTR"),
+    ascii_str!("ENOSYS"),
+    ascii_str!("ENOTCONN"),
+    ascii_str!("ENOTDIR"),
+    ascii_str!("ENOTEMPTY"),
+    ascii_str!("ENOTSOCK"),
+    ascii_str!("ENOTSUP"),
+    ascii_str!("ENOTTY"),
+    ascii_str!("ENXIO"),
+    ascii_str!("EOPNOTSUPP"),
+    ascii_str!("EOVERFLOW"),
+    ascii_str!("EPERM"),
+    ascii_str!("EPIPE"),
+    ascii_str!("EPROTO"),
+    ascii_str!("EPROTONOSUPPORT"),
+    ascii_str!("EPROTOTYPE"),
+    ascii_str!("ERANGE"),
+    ascii_str!("EROFS"),
+    ascii_str!("ESPIPE"),
+    ascii_str!("ESRCH"),
+    ascii_str!("ESTALE"),
+    ascii_str!("ETIME"),
+    ascii_str!("ETIMEDOUT"),
+    ascii_str!("ETXTBSY"),
+    ascii_str!("EWOULDBLOCK"),
+    ascii_str!("EXDEV"),
+    ascii_str!("PRIORITY_LOW"),
+    ascii_str!("PRIORITY_BELOW_NORMAL"),
+    ascii_str!("PRIORITY_NORMAL"),
+    ascii_str!("PRIORITY_ABOVE_NORMAL"),
+    ascii_str!("PRIORITY_HIGH"),
+    ascii_str!("PRIORITY_HIGHEST"),
     ascii_str!("SIGHUP"),
     ascii_str!("SIGINT"),
     ascii_str!("SIGQUIT"),
     ascii_str!("SIGILL"),
     ascii_str!("SIGTRAP"),
     ascii_str!("SIGABRT"),
+    ascii_str!("SIGIOT"),
     ascii_str!("SIGBUS"),
     ascii_str!("SIGFPE"),
     ascii_str!("SIGKILL"),
@@ -8508,78 +9188,138 @@ const CONSTANTS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("SIGALRM"),
     ascii_str!("SIGTERM"),
     ascii_str!("SIGCHLD"),
+    ascii_str!("SIGSTKFLT"),
     ascii_str!("SIGCONT"),
     ascii_str!("SIGSTOP"),
     ascii_str!("SIGTSTP"),
-    ascii_str!("EPERM"),
-    ascii_str!("ENOENT"),
-    ascii_str!("ESRCH"),
-    ascii_str!("EINTR"),
-    ascii_str!("EIO"),
-    ascii_str!("ENXIO"),
-    ascii_str!("E2BIG"),
-    ascii_str!("ENOEXEC"),
-    ascii_str!("EBADF"),
-    ascii_str!("ECHILD"),
-    ascii_str!("EAGAIN"),
-    ascii_str!("ENOMEM"),
-    ascii_str!("EACCES"),
-    ascii_str!("EFAULT"),
-    ascii_str!("EBUSY"),
-    ascii_str!("EEXIST"),
-    ascii_str!("EXDEV"),
-    ascii_str!("ENODEV"),
-    ascii_str!("ENOTDIR"),
-    ascii_str!("EISDIR"),
-    ascii_str!("EINVAL"),
-    ascii_str!("ENFILE"),
-    ascii_str!("EMFILE"),
-    ascii_str!("ENOTTY"),
-    ascii_str!("EFBIG"),
-    ascii_str!("ENOSPC"),
-    ascii_str!("ESPIPE"),
-    ascii_str!("EROFS"),
-    ascii_str!("EPIPE"),
-    ascii_str!("ERANGE"),
-    ascii_str!("ENOSYS"),
-    ascii_str!("ENOTEMPTY"),
-    ascii_str!("ELOOP"),
-    ascii_str!("ETIMEDOUT"),
-    ascii_str!("ECONNREFUSED"),
-    ascii_str!("PRIORITY_LOW"),
-    ascii_str!("PRIORITY_BELOW_NORMAL"),
-    ascii_str!("PRIORITY_NORMAL"),
-    ascii_str!("PRIORITY_ABOVE_NORMAL"),
-    ascii_str!("PRIORITY_HIGH"),
-    ascii_str!("PRIORITY_HIGHEST"),
-    ascii_str!("RTLD_LAZY"),
-    ascii_str!("RTLD_NOW"),
-    ascii_str!("RTLD_GLOBAL"),
-    ascii_str!("RTLD_LOCAL"),
+    ascii_str!("SIGTTIN"),
+    ascii_str!("SIGTTOU"),
+    ascii_str!("SIGURG"),
+    ascii_str!("SIGXCPU"),
+    ascii_str!("SIGXFSZ"),
+    ascii_str!("SIGVTALRM"),
+    ascii_str!("SIGPROF"),
+    ascii_str!("SIGWINCH"),
+    ascii_str!("SIGIO"),
+    ascii_str!("SIGPOLL"),
+    ascii_str!("SIGPWR"),
+    ascii_str!("SIGSYS"),
+    ascii_str!("UV_FS_SYMLINK_DIR"),
+    ascii_str!("UV_FS_SYMLINK_JUNCTION"),
+    ascii_str!("O_RDONLY"),
+    ascii_str!("O_WRONLY"),
+    ascii_str!("O_RDWR"),
+    ascii_str!("UV_DIRENT_UNKNOWN"),
+    ascii_str!("UV_DIRENT_FILE"),
+    ascii_str!("UV_DIRENT_DIR"),
+    ascii_str!("UV_DIRENT_LINK"),
+    ascii_str!("UV_DIRENT_FIFO"),
+    ascii_str!("UV_DIRENT_SOCKET"),
+    ascii_str!("UV_DIRENT_CHAR"),
+    ascii_str!("UV_DIRENT_BLOCK"),
+    ascii_str!("S_IFMT"),
+    ascii_str!("S_IFREG"),
+    ascii_str!("S_IFDIR"),
+    ascii_str!("S_IFCHR"),
+    ascii_str!("S_IFBLK"),
+    ascii_str!("S_IFIFO"),
+    ascii_str!("S_IFLNK"),
+    ascii_str!("S_IFSOCK"),
+    ascii_str!("O_CREAT"),
+    ascii_str!("O_EXCL"),
+    ascii_str!("UV_FS_O_FILEMAP"),
+    ascii_str!("UV_FS_O_TEMPORARY"),
+    ascii_str!("UV_FS_O_SHORT_LIVED"),
+    ascii_str!("UV_FS_O_SEQUENTIAL"),
+    ascii_str!("UV_FS_O_RANDOM"),
+    ascii_str!("O_NOCTTY"),
+    ascii_str!("O_TRUNC"),
+    ascii_str!("O_APPEND"),
+    ascii_str!("O_DIRECTORY"),
+    ascii_str!("O_NOATIME"),
+    ascii_str!("O_NOFOLLOW"),
+    ascii_str!("O_SYNC"),
+    ascii_str!("O_DSYNC"),
+    ascii_str!("O_DIRECT"),
+    ascii_str!("O_NONBLOCK"),
+    ascii_str!("S_IRWXU"),
+    ascii_str!("S_IRUSR"),
+    ascii_str!("S_IWUSR"),
+    ascii_str!("S_IXUSR"),
+    ascii_str!("S_IRWXG"),
+    ascii_str!("S_IRGRP"),
+    ascii_str!("S_IWGRP"),
+    ascii_str!("S_IXGRP"),
+    ascii_str!("S_IRWXO"),
+    ascii_str!("S_IROTH"),
+    ascii_str!("S_IWOTH"),
+    ascii_str!("S_IXOTH"),
     ascii_str!("F_OK"),
     ascii_str!("R_OK"),
     ascii_str!("W_OK"),
     ascii_str!("X_OK"),
+    ascii_str!("UV_FS_COPYFILE_EXCL"),
     ascii_str!("COPYFILE_EXCL"),
+    ascii_str!("UV_FS_COPYFILE_FICLONE"),
     ascii_str!("COPYFILE_FICLONE"),
+    ascii_str!("UV_FS_COPYFILE_FICLONE_FORCE"),
     ascii_str!("COPYFILE_FICLONE_FORCE"),
     ascii_str!("OPENSSL_VERSION_NUMBER"),
     ascii_str!("SSL_OP_ALL"),
+    ascii_str!("SSL_OP_ALLOW_NO_DHE_KEX"),
+    ascii_str!("SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION"),
+    ascii_str!("SSL_OP_CIPHER_SERVER_PREFERENCE"),
+    ascii_str!("SSL_OP_CISCO_ANYCONNECT"),
+    ascii_str!("SSL_OP_COOKIE_EXCHANGE"),
+    ascii_str!("SSL_OP_CRYPTOPRO_TLSEXT_BUG"),
+    ascii_str!("SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS"),
+    ascii_str!("SSL_OP_LEGACY_SERVER_CONNECT"),
+    ascii_str!("SSL_OP_NO_COMPRESSION"),
+    ascii_str!("SSL_OP_NO_ENCRYPT_THEN_MAC"),
+    ascii_str!("SSL_OP_NO_QUERY_MTU"),
+    ascii_str!("SSL_OP_NO_RENEGOTIATION"),
+    ascii_str!("SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION"),
     ascii_str!("SSL_OP_NO_SSLv2"),
     ascii_str!("SSL_OP_NO_SSLv3"),
+    ascii_str!("SSL_OP_NO_TICKET"),
     ascii_str!("SSL_OP_NO_TLSv1"),
     ascii_str!("SSL_OP_NO_TLSv1_1"),
     ascii_str!("SSL_OP_NO_TLSv1_2"),
     ascii_str!("SSL_OP_NO_TLSv1_3"),
+    ascii_str!("SSL_OP_PRIORITIZE_CHACHA"),
+    ascii_str!("SSL_OP_TLS_ROLLBACK_BUG"),
+    ascii_str!("ENGINE_METHOD_RSA"),
+    ascii_str!("ENGINE_METHOD_DSA"),
+    ascii_str!("ENGINE_METHOD_DH"),
+    ascii_str!("ENGINE_METHOD_RAND"),
+    ascii_str!("ENGINE_METHOD_EC"),
+    ascii_str!("ENGINE_METHOD_CIPHERS"),
+    ascii_str!("ENGINE_METHOD_DIGESTS"),
+    ascii_str!("ENGINE_METHOD_PKEY_METHS"),
+    ascii_str!("ENGINE_METHOD_PKEY_ASN1_METHS"),
+    ascii_str!("ENGINE_METHOD_ALL"),
+    ascii_str!("ENGINE_METHOD_NONE"),
+    ascii_str!("DH_CHECK_P_NOT_SAFE_PRIME"),
+    ascii_str!("DH_CHECK_P_NOT_PRIME"),
+    ascii_str!("DH_UNABLE_TO_CHECK_GENERATOR"),
+    ascii_str!("DH_NOT_SUITABLE_GENERATOR"),
     ascii_str!("RSA_PKCS1_PADDING"),
+    ascii_str!("RSA_SSLV23_PADDING"),
+    ascii_str!("RSA_NO_PADDING"),
     ascii_str!("RSA_PKCS1_OAEP_PADDING"),
+    ascii_str!("RSA_X931_PADDING"),
     ascii_str!("RSA_PKCS1_PSS_PADDING"),
     ascii_str!("RSA_PSS_SALTLEN_DIGEST"),
     ascii_str!("RSA_PSS_SALTLEN_MAX_SIGN"),
     ascii_str!("RSA_PSS_SALTLEN_AUTO"),
+    ascii_str!("defaultCoreCipherList"),
+    ascii_str!("TLS1_VERSION"),
+    ascii_str!("TLS1_1_VERSION"),
+    ascii_str!("TLS1_2_VERSION"),
+    ascii_str!("TLS1_3_VERSION"),
     ascii_str!("POINT_CONVERSION_COMPRESSED"),
     ascii_str!("POINT_CONVERSION_UNCOMPRESSED"),
-    ascii_str!("defaultCoreCipherList"),
+    ascii_str!("POINT_CONVERSION_HYBRID"),
     ascii_str!("defaultCipherList"),
 ];
 
@@ -8821,6 +9561,8 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     // Timer callback failures must reject through this primitive, not the live binding.
     const __vaelBootPromise = Promise;
     const __vaelBootReject = Function.prototype.call.bind(Promise.reject);
+    const __vaelBootThen = fnCallBind(Function.prototype.call, Promise.prototype.then);
+    const __vaelBootDefineProperty = Object.defineProperty;
     const taProto = Object.getPrototypeOf(Uint8Array.prototype);
     const getTaBuffer = fnCallBind(
         Function.prototype.call,
@@ -9222,6 +9964,8 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         fsCopyFileSync: ops.op_node_fs_copy_file_sync,
         fsRealpathSync: ops.op_node_fs_realpath_sync,
         fsMkdtempSync: ops.op_node_fs_mkdtemp_sync,
+        fsMkstempSync: ops.op_node_fs_mkstemp_sync,
+        fsOpenConstants: ops.op_node_fs_open_constants,
         fsOpenSync: ops.op_node_fs_open_sync,
         fsReadSync: ops.op_node_fs_read_sync,
         fsWriteSync: ops.op_node_fs_write_sync,
@@ -9236,7 +9980,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         fsChmodSync: ops.op_node_fs_chmod_sync,
         fsCpSync: ops.op_node_fs_cp_sync,
         fsReadFileAsync: ops.op_node_fs_read_file_async,
-        fsWriteFileAsync: (path, data, append, mode) => ops.op_node_fs_write_file_async(path, rejectSab(data), append, mode),
+        fsWriteFileAsync: (path, data, append, mode, opts) => ops.op_node_fs_write_file_async(path, rejectSab(data), append, mode, opts),
         fsStatAsync: ops.op_node_fs_stat_async,
         fsReaddirAsync: ops.op_node_fs_readdir_async,
         fsReaddirRecursiveAsync: ops.op_node_fs_readdir_recursive_async,
@@ -9248,6 +9992,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         fsCopyFileAsync: ops.op_node_fs_copy_file_async,
         fsRealpathAsync: ops.op_node_fs_realpath_async,
         fsMkdtempAsync: ops.op_node_fs_mkdtemp_async,
+        fsMkstempAsync: ops.op_node_fs_mkstemp_async,
         fsOpenAsync: (path, flags, mode) => {{
             if (typeof flags === "string") {{
                 return ops.op_node_fs_open_async(path, flags, null, mode);
@@ -9257,8 +10002,20 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             }}
             throw new TypeError("flags must be a string or non-negative integer");
         }},
-        fsReadAsync: (fd, targetView, pos, bigPos) => ops.op_node_fs_read_async(fd, rejectSab(targetView), pos, bigPos),
-        fsWriteAsync: (fd, dataView, pos) => ops.op_node_fs_write_async(fd, rejectSab(dataView), pos),
+        fsReadAsync: (fd, targetView, pos, bigPos) => {{
+            const len = ops.op_node_fs_read_target_len(rejectSab(targetView));
+            const dataPromise = ops.op_node_fs_read_async(fd, len, pos, bigPos);
+            // Shield BEFORE chaining (SEC-M1): a throwing
+            // `Promise[Symbol.species]` / `Promise.prototype.constructor`
+            // getter must not abort synchronously and leak the parked
+            // read bytes.
+            try {{ __vaelBootDefineProperty(dataPromise, "constructor", {{ __proto__: null, value: undefined, writable: true, configurable: true }}); }} catch {{}}
+            // Pristine-then chaining (never `await`): thenable
+            // assimilation would consult a polluted
+            // `Object.prototype.then`.
+            return __vaelBootThen(dataPromise, (resultId) => ops.op_node_fs_read_store(targetView, resultId));
+        }},
+        fsWriteAsync: (fd, dataView, pos, bigPos) => ops.op_node_fs_write_async(fd, rejectSab(dataView), pos, bigPos),
         fsCloseAsync: ops.op_node_fs_close_async,
         fsFstatAsync: ops.op_node_fs_fstat_async,
         fsFsyncAsync: ops.op_node_fs_fsync_async,
@@ -9271,6 +10028,24 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         fsReadlinkAsync: ops.op_node_fs_readlink_async,
         fsChmodAsync: ops.op_node_fs_chmod_async,
         fsCpAsync: ops.op_node_fs_cp_async,
+        fsLinkSync: ops.op_node_fs_link_sync,
+        fsLinkAsync: ops.op_node_fs_link_async,
+        fsChownSync: ops.op_node_fs_chown_sync,
+        fsChownAsync: ops.op_node_fs_chown_async,
+        fsLchownSync: ops.op_node_fs_lchown_sync,
+        fsLchownAsync: ops.op_node_fs_lchown_async,
+        fsLchmodSync: ops.op_node_fs_lchmod_sync,
+        fsLchmodAsync: ops.op_node_fs_lchmod_async,
+        fsLutimesSync: ops.op_node_fs_lutimes_sync,
+        fsLutimesAsync: ops.op_node_fs_lutimes_async,
+        fsStatfsSync: ops.op_node_fs_statfs_sync,
+        fsStatfsAsync: ops.op_node_fs_statfs_async,
+        fsFdatasyncSync: ops.op_node_fs_fdatasync_sync,
+        fsFchmodSync: ops.op_node_fs_fchmod_sync,
+        fsFchownSync: ops.op_node_fs_fchown_sync,
+        fsFchownAsync: ops.op_node_fs_fchown_async,
+        fsFutimesSync: ops.op_node_fs_futimes_sync,
+        fsFutimesAsync: ops.op_node_fs_futimes_async,
         fsWatch,
         fsWatchClose,
         fsWatchRef,

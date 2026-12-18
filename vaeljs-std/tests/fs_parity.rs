@@ -118,12 +118,18 @@ fn rich_metadata_and_legacy_struct_literals() {
         rdev: 0,
         blksize: 0,
         blocks: 0,
+        atime_ns: None,
+        mtime_ns: None,
+        ctime_ns: None,
+        birthtime_ns: None,
     };
     let _ = ReadOptions { max_bytes: None };
     let _ = WriteOptions {
         create: true,
         create_new: false,
         append: false,
+        truncate: true,
+        open_flags: 0,
     };
     let _ = AtomicWriteOptions {
         sync: true,
@@ -138,6 +144,7 @@ fn rich_metadata_and_legacy_struct_literals() {
         error_on_exist: false,
         dereference: false,
         verbatim_symlinks: false,
+        preserve_timestamps: false,
     };
     assert_eq!(EXPORTS, JS_EXPORTS);
     assert_eq!(JS_EXPORTS.len(), 87);

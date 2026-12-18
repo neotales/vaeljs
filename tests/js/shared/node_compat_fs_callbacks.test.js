@@ -649,14 +649,9 @@ test("node:fs sibling callbacks dispatch native operations and preserve argument
             assert.strictEquals((await callbackArgs(fs.fsync, fd)).length, 1);
             assert.strictEquals((await callbackValue(fs.fstat, [fd, {}])).size, 6);
             assert.strictEquals((await callbackValue(fs.fstat, [fd, { bigint: false }])).size, 6);
-            for (const run of [
-                (cb) => fs.fstat(fd, { bigint: true }, cb),
-                () => fs.fstatSync(fd, { bigint: true }),
-            ]) {
-                const error = assertSyncThrow(run);
-                assert.ok(error instanceof TypeError);
-                expectCode(error, "ERR_NOT_IMPLEMENTED");
-            }
+            // NFS-20: bigint fstat now returns BigIntStats instead of throwing.
+            assert.strictEquals(typeof fs.fstatSync(fd, { bigint: true }).size, "bigint");
+            assert.strictEquals((await callbackValue(fs.fstat, [fd, { bigint: true }])).size, 6n);
             await callbackValue(fs.ftruncate, [fd, 2]);
             assert.strictEquals((await callbackValue(fs.fstat, [fd])).size, 2);
             await callbackValue(fs.ftruncate, [fd]);

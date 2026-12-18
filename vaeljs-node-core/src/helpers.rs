@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use vaeljs_builtins::web_intrinsics::{STREAM_WEB_JS, WEB_GLOBALS_JS};
 use vaeljs_std::crypto::envelope::random_bytes;
-use vaeljs_std::fs::{FsError, FsErrorCode};
+use vaeljs_std::fs::{FdTable, FsError, FsErrorCode};
 
 use crate::error::{NodeCoreError, NodeCoreErrorCode, map_io_error};
 
@@ -42,6 +42,8 @@ macro_rules! build_node_compat_factory {
         concat_sources!(
             "(host, web) => {\n",
             include_str!("node_compat.js"),
+            "\n",
+            include_str!("js/fs_constants.js"),
             "\n",
             include_str!("js/fs.js"),
             "\n",
@@ -354,6 +356,12 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = build_node_compat_factory!(concat!(
 ));
 
 /// Shared eager factory. The Lite runtime itself loads groups on demand.
+///
+/// NCONST-15: neither shipped runtime evaluates this eager factory (or
+/// its eager `node:constants` construction); both `vaeljs-core` and
+/// `vaeljs-lite-core` evaluate [`NODE_COMPAT_CORE_FACTORY_SOURCE`], where
+/// `node:constants`/`node:fs` are lazy groups built on first access.
+/// This eager source is retained for embedders and tests only.
 pub const NODE_COMPAT_LITE_FACTORY_SOURCE: &str = NODE_COMPAT_FACTORY_SOURCE;
 
 macro_rules! lazy_group_factory {
@@ -374,7 +382,7 @@ macro_rules! lazy_group_factory {
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
-        objectDefineProperty, objectFreeze, objectKeys, objectSetPrototypeOf, osMeta, osMod, ownOpt, inheritedOpt, pathMod,
+        objectDefineProperty, objectFreeze, objectFromEntries, objectKeys, objectSetPrototypeOf, osMeta, osMod, ownOpt, inheritedOpt, pathMod,
         processMod, promiseThen, bootPromiseThen, bootArraySort, setForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringCoerce, stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
@@ -391,6 +399,7 @@ macro_rules! lazy_group_factory {
         bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
         bootstrapConsole,
         bootstrapConsoleMethods,
+        bootUrlHrefGet, bootUrlProtocolGet,
         Object, Math, JSON, Reflect, Symbol,
         WeakMap, WeakSet, Map, Set, Promise, Array, Number, String, Boolean, Date, RegExp,
         Error, TypeError, RangeError, ArrayBuffer, Uint8Array, DataView, SharedArrayBuffer,
@@ -597,6 +606,22 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         construct: Reflect.construct,
     });
     const bootSymbolFacade = objectAssignSymbol();
+    // `bootUrlHrefGet`/`bootUrlProtocolGet` are first defined in
+    // `node_compat.js` (included above) so the eager factory shares
+    // the same boot captures (SEC-L7). Re-capture them here, after
+    // `url.js` has run, because the URL implementation installed by
+    // then is the one that brands loader-created URLs (e.g.
+    // `npm:` asset URLs); the early capture alone would reject
+    // those. Reassignment (not redeclaration) keeps a single
+    // binding handed to lazy groups through `coreDeps` below.
+    try {
+        const desc = getOwnPropertyDescriptor(URL.prototype, "href");
+        if (desc && typeof desc.get === "function") bootUrlHrefGet = fnCallBind(desc.get);
+    } catch {}
+    try {
+        const desc = getOwnPropertyDescriptor(URL.prototype, "protocol");
+        if (desc && typeof desc.get === "function") bootUrlProtocolGet = fnCallBind(desc.get);
+    } catch {}
     function objectAssignSymbol() {
         const sym = (...args) => reflectApplyIntrinsic(NativeSymbolCtor, undefined, args);
         sym.asyncDispose = NativeSymbolCtor.asyncDispose;
@@ -604,6 +629,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         sym.dispose = NativeSymbolCtor.dispose;
         sym.for = NativeSymbolCtor.for.bind(NativeSymbolCtor);
         sym.iterator = NativeSymbolCtor.iterator;
+        sym.toStringTag = NativeSymbolCtor.toStringTag;
         return objectFreeze(sym);
     }
 
@@ -659,7 +685,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked: isBuiltinBlocked,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
-        objectDefineProperty, objectFreeze, objectKeys, objectSetPrototypeOf, osMeta, osMod, ownOpt, inheritedOpt, pathMod,
+        objectDefineProperty, objectFreeze, objectFromEntries, objectKeys, objectSetPrototypeOf, osMeta, osMod, ownOpt, inheritedOpt, pathMod,
         processMod, nativeDlopen, promiseThen, bootPromiseThen, bootArraySort, setForEach: bootSetForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringCoerce, stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
@@ -679,6 +705,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         JSON: bootJsonFacade,
         Reflect: bootReflectFacade,
         Symbol: bootSymbolFacade,
+        bootUrlHrefGet,
+        bootUrlProtocolGet,
         WeakMap: bootProtos.NativeWeakMap,
         WeakSet: bootProtos.NativeWeakSet,
         Map: bootProtos.NativeMap,
@@ -870,7 +898,11 @@ const LAZY_GROUP_FS_SOURCE: &str = lazy_group_factory!(
         Writable: deps._getBuiltin("node:stream").Writable,
         kReadableState: deps._getInternal("stream").kReadableState,
     });"#,
-    include_str!("js/fs.js"),
+    concat!(
+        include_str!("js/fs_constants.js"),
+        "\n",
+        include_str!("js/fs.js"),
+    ),
     r#"(() => {
         const modules = { "node:fs": fsMod };
         if (hasFsPromises) modules["node:fs/promises"] = fsPromisesMod;
@@ -920,8 +952,16 @@ const LAZY_GROUP_QUERYSTRING_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_CONSTANTS_SOURCE: &str = lazy_group_factory!(
-    "    const fsMod = deps._getBuiltin(\"node:fs\");",
-    include_str!("js/constants.js"),
+    // NCONST-02/NCONST-04: constants are inert numbers. Do not force the
+    // whole `node:fs` group (and do not couple availability to the fs
+    // blocklist); `constants.js` builds the fs group from the shared
+    // `vaelMakeFsConstants` table when `fsMod` is null.
+    "    const fsMod = null;",
+    concat!(
+        include_str!("js/fs_constants.js"),
+        "\n",
+        include_str!("js/constants.js"),
+    ),
     r#"{ modules: { "node:constants": constantsMod } }"#
 );
 
@@ -1192,8 +1232,15 @@ pub const NPM_CJS_RUNTIME_SPECIFIER: &str = "vael-npm-cjs:runtime";
 /// name the constant still compile; the runtime no longer accepts it.
 pub const NPM_CJS_RUNNER_SPECIFIER: &str = "vael-npm-cjs:runner";
 
-/// Default maximum file size read by `node:fs` `readFileSync` / `promises.readFile` (`64 MiB`).
-pub const DEFAULT_MAX_FS_READ_BYTES: u64 = 64 * 1024 * 1024;
+/// Default maximum file size read by `node:fs` `readFileSync` /
+/// `promises.readFile`. Matches Node's `kMaxLength` bound (`2 GiB - 1`,
+/// NFS-18) instead of the former 64 MiB cap.
+pub const DEFAULT_MAX_FS_READ_BYTES: u64 = 2_147_483_647;
+
+/// Aggregate staging budget for concurrent npm virtual-FS reads. Virtual
+/// snapshots are fully materialized by the loader, so this aggregate
+/// stays bounded independently of the native per-file read cap above.
+pub const NPM_VIRTUAL_AGGREGATE_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 const MKDTEMP_ATTEMPTS: usize = 16;
 const MKDTEMP_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -1249,6 +1296,75 @@ pub fn mkdtemp(prefix: &str) -> Result<PathBuf, NodeCoreError> {
     })
 }
 
+const MKSTEMP_ATTEMPTS: usize = 32;
+
+/// Creates a unique temporary file whose path starts with `prefix` + 6
+/// random ASCII characters, matching `fs.mkstempSync(prefix)` (SEC-L13).
+///
+/// Entropy comes from the OS CSPRNG and creation fails closed when it
+/// is unavailable (never a time-based fallback). The file is created
+/// with `O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW` and mode `0o600` on
+/// Unix, then registered in `fd_table`; returns `(virtual_fd, path)`.
+pub fn mkstemp(prefix: &str, fd_table: &FdTable) -> Result<(u32, PathBuf), NodeCoreError> {
+    if prefix.is_empty() {
+        return Err(NodeCoreError::InvalidPath {
+            reason: "mkstemp prefix must not be empty",
+        });
+    }
+    if prefix.as_bytes().contains(&0) {
+        return Err(NodeCoreError::InvalidPath {
+            reason: "mkstemp prefix must not contain a NUL byte",
+        });
+    }
+
+    for _ in 0..MKSTEMP_ATTEMPTS {
+        let entropy = random_bytes(6).map_err(|_| NodeCoreError::Unavailable {
+            reason: "operating system random number generator failed",
+        })?;
+        let mut candidate = String::with_capacity(prefix.len() + 6);
+        candidate.push_str(prefix);
+        for byte in entropy {
+            let idx = usize::from(byte) % MKDTEMP_ALPHABET.len();
+            candidate.push(char::from(MKDTEMP_ALPHABET[idx]));
+        }
+        let path = PathBuf::from(&candidate);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+            let nofollow = i32::try_from(vaeljs_std::fs::O_NOFOLLOW).unwrap_or(0);
+            let cloexec = i32::try_from(vaeljs_std::fs::O_CLOEXEC).unwrap_or(0);
+            opts.custom_flags(nofollow | cloexec);
+        }
+        match opts.open(&path) {
+            Ok(file) => {
+                // Registration failure (e.g. EMFILE) must not orphan the
+                // freshly created file on disk.
+                let fd = match fd_table.register_file(file, true, true, false) {
+                    Ok(fd) => fd,
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(NodeCoreError::Fs(err));
+                    }
+                };
+                return Ok((fd, path));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(map_io_error("create temporary file", err)),
+        }
+    }
+
+    Err(NodeCoreError::Io {
+        context: "create temporary file",
+        source: io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate a unique temporary file",
+        ),
+    })
+}
+
 /// Generates a lowercase RFC 9562 version 4 UUID from the OS CSPRNG.
 pub fn random_uuid() -> Result<String, NodeCoreError> {
     let mut bytes = random_bytes(16).map_err(|_| NodeCoreError::Unavailable {
@@ -1300,6 +1416,16 @@ pub const fn fs_error_code_str(err: &FsError) -> &'static str {
             "EINVAL"
         }
         FsErrorCode::TooLarge => "ERR_FS_FILE_TOO_LARGE",
+        FsErrorCode::CrossDevice => "EXDEV",
+        FsErrorCode::StorageFull => "ENOSPC",
+        FsErrorCode::FilesystemLoop => "ELOOP",
+        FsErrorCode::NameTooLong => "ENAMETOOLONG",
+        FsErrorCode::ResourceBusy => "EBUSY",
+        FsErrorCode::ReadOnlyFilesystem => "EROFS",
+        FsErrorCode::TooManyOpenFiles => "EMFILE",
+        FsErrorCode::FileTooLarge => "EFBIG",
+        FsErrorCode::QuotaExceeded => "EDQUOT",
+        FsErrorCode::Unsupported => "ENOSYS",
         _ => "EIO",
     }
 }
@@ -1359,6 +1485,41 @@ mod tests {
                 .unwrap()
                 .starts_with("node-tmp-")
         );
+    }
+
+    #[test]
+    fn mkstemp_creates_unique_file_and_validates_prefix() {
+        let table = FdTable::new();
+        assert_eq!(
+            mkstemp("", &table).unwrap_err().code(),
+            NodeCoreErrorCode::InvalidPath
+        );
+        assert_eq!(
+            mkstemp("bad\0prefix", &table).unwrap_err().code(),
+            NodeCoreErrorCode::InvalidPath
+        );
+        let base = tempfile::tempdir().unwrap();
+        let prefix = base.path().join("node-tmp-");
+        let (fd, created) = mkstemp(prefix.to_str().unwrap(), &table).unwrap();
+        assert!(created.is_file());
+        assert!(
+            created
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("node-tmp-")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = std::fs::metadata(&created).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        let mut buf = [0u8; 4];
+        assert_eq!(table.read(fd, &mut buf, None).unwrap(), 0);
+        table.write(fd, b"xy", None).unwrap();
+        table.close(fd).unwrap();
     }
 
     #[test]

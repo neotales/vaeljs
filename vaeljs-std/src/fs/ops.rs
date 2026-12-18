@@ -139,56 +139,10 @@ pub(crate) fn map_open_file_error(path: &Path, err: io::Error) -> FsError {
 
 #[cfg(unix)]
 const fn unix_o_nofollow() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        )
-    ))]
-    {
-        0x8000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        ))
-    ))]
-    {
-        0x20000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        0x20000
-    }
+    // Target-exact value from libc (correct per OS and architecture);
+    // a hand-rolled table here previously grouped aarch64 with the
+    // wrong encoding.
+    libc::O_NOFOLLOW
 }
 
 pub(crate) fn is_symlink_or_reparse(meta: &Metadata) -> bool {
@@ -204,12 +158,21 @@ pub(crate) fn is_symlink_or_reparse(meta: &Metadata) -> bool {
 }
 
 /// Serialize only exclusive creation, never an open of an existing FIFO.
+///
+/// `extra_flags` carries the caller's forwarded Unix `O_*` bits (for
+/// example `O_NOFOLLOW`); the dangling-symlink fallback below must preserve
+/// them instead of replacing the caller's flags with a bare `O_NONBLOCK`.
+/// With `O_NOFOLLOW` set, a symlink occupying the name on the `EEXIST` race
+/// branch fails with `ELOOP` and is never followed.
 pub(crate) fn open_with_creation_gate(
     open: &OpenOptions,
     path: &Path,
     create: bool,
     create_new: bool,
+    extra_flags: u32,
 ) -> io::Result<File> {
+    #[cfg(not(unix))]
+    let _ = extra_flags;
     if create_new {
         let _gate = super::creation_gate();
         return open.open(path);
@@ -241,9 +204,18 @@ pub(crate) fn open_with_creation_gate(
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::OpenOptionsExt;
+                        // The caller asked for `O_NOFOLLOW`: a symlink (even
+                        // a dangling one) occupying the name is `ELOOP`,
+                        // never a symlink-following fallback open.
+                        if extra_flags & u32::try_from(libc::O_NOFOLLOW).unwrap_or(0) != 0 {
+                            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                        }
+                        let extra_i32 = libc::c_int::try_from(extra_flags).unwrap_or(0);
                         let result = {
                             let _gate = super::creation_gate();
-                            open.clone().custom_flags(libc::O_NONBLOCK).open(path)
+                            open.clone()
+                                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | extra_i32)
+                                .open(path)
                         };
                         match result {
                             Err(err) if err.raw_os_error() == Some(libc::ENXIO) => continue,
@@ -917,6 +889,16 @@ fn system_time_to_ms(time: SystemTime) -> Option<i64> {
     }
 }
 
+fn system_time_to_ns(time: SystemTime) -> Option<i128> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i128::try_from(duration.as_nanos()).ok(),
+        Err(err) => {
+            let ns = i128::try_from(err.duration().as_nanos()).ok()?;
+            Some(-ns)
+        }
+    }
+}
+
 fn system_time_to_ms_f64(time: SystemTime) -> Option<f64> {
     match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => Some(duration.as_secs_f64() * 1000.0),
@@ -1011,6 +993,14 @@ pub(crate) fn file_info_from_metadata(meta: &Metadata) -> FileInfo {
         )
     };
 
+    #[cfg(unix)]
+    let ctime_ns = {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128))
+    };
+    #[cfg(not(unix))]
+    let ctime_ns = meta.modified().ok().and_then(system_time_to_ns);
+
     FileInfo {
         is_file: file_type.is_file(),
         is_directory: file_type.is_dir(),
@@ -1022,6 +1012,10 @@ pub(crate) fn file_info_from_metadata(meta: &Metadata) -> FileInfo {
         atime_ms: meta.accessed().ok().and_then(system_time_to_ms_f64),
         ctime_ms,
         birthtime_ms: meta.created().ok().and_then(system_time_to_ms_f64),
+        atime_ns: meta.accessed().ok().and_then(system_time_to_ns),
+        mtime_ns: meta.modified().ok().and_then(system_time_to_ns),
+        ctime_ns,
+        birthtime_ns: meta.created().ok().and_then(system_time_to_ns),
         is_fifo,
         is_socket,
         is_block_device,
@@ -1273,8 +1267,9 @@ pub fn read_text_file(path: impl AsRef<Path>, options: ReadOptions) -> Result<St
 ///
 /// By default (`WriteOptions::default()`), creates the file if missing and
 /// truncates any existing file. Rejects empty/NUL paths with
-/// [`crate::fs::FsErrorCode::InvalidPath`] and rejects conflicting
-/// `create_new + append` options with [`crate::fs::FsErrorCode::InvalidArgument`].
+/// [`crate::fs::FsErrorCode::InvalidPath`]. `create_new + append` is the
+/// exclusive-append combination and fails with `AlreadyExists` on an
+/// existing file.
 ///
 /// This is a direct, non-atomic write: an I/O failure mid-write can leave a
 /// truncated or partially written destination file. Use [`write_file_atomic`]
@@ -1294,10 +1289,10 @@ pub fn read_text_file(path: impl AsRef<Path>, options: ReadOptions) -> Result<St
 /// let err = write_file(
 ///     &path,
 ///     b"x",
-///     WriteOptions { create: true, create_new: true, append: true },
+///     WriteOptions { create: true, create_new: true, append: true, ..Default::default() },
 /// )
 /// .unwrap_err();
-/// assert_eq!(err.code(), FsErrorCode::InvalidArgument);
+/// assert_eq!(err.code(), FsErrorCode::AlreadyExists);
 /// ```
 pub fn write_file(
     path: impl AsRef<Path>,
@@ -1318,11 +1313,16 @@ pub fn write_file_with_creation_mode(
     let path = path.as_ref();
     validate_path(path)?;
 
-    if options.create_new && options.append {
+    // Forwarded O_* bits must all be recognized on this platform;
+    // unknown bits fail instead of being silently dropped (SEC-H4).
+    let extra_flags = options.open_flags;
+    if extra_flags & !crate::fs::fd::forwardable_open_flags_mask() != 0 {
         return Err(FsError::InvalidArgument {
-            reason: "create_new and append cannot both be enabled",
+            reason: "unrecognized file open flag bits",
         });
     }
+    #[cfg(not(unix))]
+    let _ = extra_flags;
 
     let mut open_opts = OpenOptions::new();
     open_opts
@@ -1333,22 +1333,35 @@ pub fn write_file_with_creation_mode(
     // Truncate only after the opened fd is known to be a regular file.
     #[cfg(not(unix))]
     {
-        open_opts.truncate(!options.append && !options.create_new);
+        open_opts.truncate(options.truncate && !options.append && !options.create_new);
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         open_opts.mode(mode & 0o7777);
-        open_opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+        // Always nonblocking+cloexec internally (the regular-file gate
+        // below clears NONBLOCK), plus the caller's forwarded O_* bits
+        // such as O_NOFOLLOW/O_SYNC/O_DSYNC (SEC-H4).
+        let extra_i32 = libc::c_int::try_from(extra_flags).unwrap_or(0);
+        open_opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | extra_i32);
     }
     #[cfg(not(unix))]
     let _ = mode;
 
-    let mut file = open_with_creation_gate(&open_opts, path, options.create, options.create_new)
-        .map_err(|err| map_open_file_error(path, err))?;
+    let mut file = open_with_creation_gate(
+        &open_opts,
+        path,
+        options.create,
+        options.create_new,
+        extra_flags,
+    )
+    .map_err(|err| map_open_file_error(path, err))?;
     #[cfg(unix)]
-    require_regular_then_prepare(&file, !options.append && !options.create_new)?;
+    require_regular_then_prepare(
+        &file,
+        options.truncate && !options.append && !options.create_new,
+    )?;
     file.write_all(bytes.as_ref()).map_err(map_io_error)?;
     Ok(())
 }
@@ -1525,6 +1538,10 @@ pub fn exists(path: impl AsRef<Path>) -> Result<bool, FsError> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             // On Windows, traversing through a regular file (e.g. `real.txt\child`)
             // fails with `ERROR_PATH_NOT_FOUND` (`NotFound`) instead of `NotADirectory`.
+            // Note: Node's `existsSync` never-throws contract (NFS-25) is
+            // enforced at the JS facade, which maps every failure here to
+            // `false`; this Rust API keeps surfacing `NotADirectory` /
+            // `PermissionDenied` for `vael:fs` callers.
             #[cfg(windows)]
             for anc in path.ancestors().skip(1) {
                 if anc.as_os_str().is_empty() {
@@ -1612,12 +1629,9 @@ pub fn lstat(path: impl AsRef<Path>) -> Result<FileInfo, FsError> {
 /// metadata read is `symlink_metadata`, matching `cp`, and does not follow the
 /// reparse point.
 fn dir_entry_from_std(entry: fs::DirEntry) -> Result<DirEntry, FsError> {
-    let name = entry
-        .file_name()
-        .into_string()
-        .map_err(|_| FsError::InvalidUtf8 {
-            reason: "directory entry name is not valid UTF-8",
-        })?;
+    // Node decodes names as UTF-8 with replacement characters; one
+    // non-UTF-8 entry must not fail the whole listing (NFS-24).
+    let name = entry.file_name().to_string_lossy().into_owned();
     let file_type = entry.file_type().map_err(map_io_error)?;
     let is_link = dir_entry_is_link(&entry, &file_type)?;
     Ok(DirEntry {
@@ -1642,14 +1656,15 @@ fn dir_entry_is_link(entry: &fs::DirEntry, file_type: &fs::FileType) -> Result<b
     }
 }
 
-/// Lists direct entries in the directory at `path`, sorted deterministically by
-/// [`DirEntry::name`].
+/// Lists direct entries in the directory at `path` in operating-system
+/// order (NFS-09; Node makes no ordering guarantee for `readdir`).
 ///
 /// Does not include `.` or `..` and does not follow symbolic links. On Windows,
 /// directory junctions and other reparse points are classified as symbolic links
 /// (not directories) via `is_symlink_or_reparse`, so callers do not treat them
-/// as descendable directories. Fails closed with
-/// [`crate::fs::FsErrorCode::InvalidUtf8`] if any entry name is not valid UTF-8.
+/// as descendable directories. Names that are not valid UTF-8 are decoded with
+/// U+FFFD replacement characters, matching Node's default string decoding, so
+/// one legacy entry does not fail the whole listing (NFS-24).
 ///
 /// # Example
 ///
@@ -1661,7 +1676,8 @@ fn dir_entry_is_link(entry: &fs::DirEntry, file_type: &fs::FileType) -> Result<b
 /// write_file(dir.path().join("a.txt"), b"", WriteOptions::default()).unwrap();
 ///
 /// let entries = read_dir(dir.path()).unwrap();
-/// let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+/// let mut names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+/// names.sort_unstable();
 /// assert_eq!(names, ["a.txt", "b.txt"]);
 ///
 /// let err = read_dir(dir.path().join("a.txt")).unwrap_err();
@@ -1678,7 +1694,6 @@ pub fn read_dir(path: impl AsRef<Path>) -> Result<Vec<DirEntry>, FsError> {
         entries.push(dir_entry_from_std(item.map_err(map_io_error)?)?);
     }
 
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
 }
 
@@ -2334,7 +2349,12 @@ pub fn realpath(path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
 }
 
 /// Checks caller accessibility for `path` against a bitmask of [`F_OK`],
-/// [`R_OK`], [`W_OK`], and [`X_OK`] without using `unsafe`.
+/// [`R_OK`], [`W_OK`], and [`X_OK`].
+///
+/// On Unix this is the kernel's own `faccessat(AT_EACCESS)` probe (NFS-01),
+/// so ownership, group membership, ACLs, and the caller's effective identity
+/// are honoured exactly as the OS evaluates them. Other platforms fall back
+/// to open-based probes per entry kind.
 pub fn access(path: impl AsRef<Path>, mode: u32) -> Result<(), FsError> {
     let path = path.as_ref();
     validate_path(path)?;
@@ -2345,6 +2365,44 @@ pub fn access(path: impl AsRef<Path>, mode: u32) -> Result<(), FsError> {
         });
     }
 
+    #[cfg(unix)]
+    {
+        access_unix(path, mode)
+    }
+
+    #[cfg(not(unix))]
+    access_fallback(path, mode)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn access_unix(path: &Path, mode: u32) -> Result<(), FsError> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = path.as_os_str().as_bytes().to_vec();
+    bytes.push(0);
+    let c_path = std::ffi::CStr::from_bytes_with_nul(&bytes).map_err(|_| FsError::InvalidPath {
+        reason: "path must not contain a NUL byte",
+        source: None,
+    })?;
+    // SAFETY: `c_path` is NUL-terminated for the call and `AT_FDCWD` needs no
+    // borrowed descriptor. `faccessat` with `AT_EACCESS` consults the real
+    // effective identity, matching `access(2)` semantics in Node/libuv.
+    let rc = unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            mode as libc::c_int,
+            libc::AT_EACCESS,
+        )
+    };
+    if rc != 0 {
+        return Err(map_io_error(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn access_fallback(path: &Path, mode: u32) -> Result<(), FsError> {
     let meta = fs::metadata(path).map_err(map_io_error)?;
     if mode == F_OK {
         return Ok(());
@@ -2472,6 +2530,237 @@ pub fn chmod(path: impl AsRef<Path>, mode: u32) -> Result<(), FsError> {
         let mut perms = fs::metadata(path).map_err(map_io_error)?.permissions();
         perms.set_readonly((mode & 0o200) == 0);
         fs::set_permissions(path, perms).map_err(map_io_error)
+    }
+}
+
+#[allow(dead_code)]
+fn path_c_string(path: &Path) -> Result<std::ffi::CString, FsError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| FsError::InvalidPath {
+            reason: "path must not contain a NUL byte",
+            source: None,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(FsError::unsupported("byte paths"))
+    }
+}
+
+/// Changes ownership of the symlink at `path` itself, without following it.
+#[allow(unsafe_code)]
+pub fn lchown(path: impl AsRef<Path>, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+    if uid == Some(u32::MAX) || gid == Some(u32::MAX) {
+        return Err(FsError::InvalidArgument {
+            reason: "ownership ID out of range",
+        });
+    }
+    #[cfg(unix)]
+    {
+        let c_path = path_c_string(path)?;
+        // SAFETY: `c_path` is NUL-terminated for the call; `lchown` never
+        // follows the terminal symlink.
+        let rc = unsafe {
+            libc::lchown(
+                c_path.as_ptr(),
+                uid.unwrap_or(u32::MAX) as libc::uid_t,
+                gid.unwrap_or(u32::MAX) as libc::gid_t,
+            )
+        };
+        if rc != 0 {
+            return Err(map_io_error(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (uid, gid);
+        if uid.is_none() && gid.is_none() {
+            // Confirm the entry exists so missing targets still fail.
+            let _gate = fs::symlink_metadata(path).map_err(map_io_error)?;
+            Ok(())
+        } else {
+            Err(FsError::unsupported("ownership"))
+        }
+    }
+}
+
+/// Changes permissions of the symlink at `path` itself, without following it.
+/// Linux reports `ENOSYS` for symlinks, matching libuv.
+#[allow(unsafe_code)]
+pub fn lchmod(path: impl AsRef<Path>, mode: u32) -> Result<(), FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+    #[cfg(unix)]
+    {
+        let c_path = path_c_string(path)?;
+        // SAFETY: `c_path` is NUL-terminated for the call; the
+        // `AT_SYMLINK_NOFOLLOW` flag targets the link itself.
+        let rc = unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                (mode & 0o7777) as libc::mode_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(map_io_error(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        Err(FsError::unsupported("lchmod"))
+    }
+}
+
+/// Sets access/modification times of the symlink at `path` itself, without
+/// following it. Times are Unix seconds (fractional and pre-epoch allowed).
+#[allow(unsafe_code)]
+pub fn lutimes(path: impl AsRef<Path>, atime_secs: f64, mtime_secs: f64) -> Result<(), FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+    #[cfg(unix)]
+    {
+        let atime = system_time_from_unix_secs(atime_secs)?;
+        let mtime = system_time_from_unix_secs(mtime_secs)?;
+        fn to_timespec(t: std::time::SystemTime) -> libc::timespec {
+            match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => libc::timespec {
+                    tv_sec: d.as_secs() as libc::time_t,
+                    tv_nsec: d.subsec_nanos() as libc::c_long,
+                },
+                Err(e) => {
+                    let d = e.duration();
+                    let secs = d.as_secs() as libc::time_t;
+                    let nsec = d.subsec_nanos() as libc::c_long;
+                    if nsec == 0 {
+                        libc::timespec {
+                            tv_sec: -secs,
+                            tv_nsec: 0,
+                        }
+                    } else {
+                        libc::timespec {
+                            tv_sec: -secs - 1,
+                            tv_nsec: 1_000_000_000 - nsec,
+                        }
+                    }
+                }
+            }
+        }
+        let c_path = path_c_string(path)?;
+        let times = [to_timespec(atime), to_timespec(mtime)];
+        // SAFETY: `c_path` is NUL-terminated and `times` outlives the call.
+        let rc = unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(map_io_error(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (atime_secs, mtime_secs);
+        Err(FsError::unsupported("lutimes"))
+    }
+}
+
+/// Filesystem type ID from a `statfs` result.
+///
+/// `f_type` is a plain integer only on Linux and macOS/iOS; the BSDs
+/// carry a type *name* string there, so they report `0` (unknown).
+#[cfg(unix)]
+const fn statfs_f_type(st: &libc::statfs) -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+    {
+        st.f_type as u64
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+    {
+        let _ = st;
+        0
+    }
+}
+
+/// Returns filesystem statistics for `path`, mirroring Node's `fs.statfs`.
+#[allow(unsafe_code)]
+pub fn statfs(path: impl AsRef<Path>) -> Result<crate::fs::FsStatFs, FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+    #[cfg(unix)]
+    {
+        let c_path = path_c_string(path)?;
+        // Sizes come from `statvfs` (portable); the type ID comes from
+        // `statfs`, because `statvfs` has no `f_type` field on
+        // macOS/BSD (E0609 there) — see `statfs_f_type`.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated and `st` is a valid out-pointer.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            return Err(map_io_error(io::Error::last_os_error()));
+        }
+        let fs_type = {
+            let mut fst: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_path` is NUL-terminated and `fst` is a valid out-pointer.
+            let rc2 = unsafe { libc::statfs(c_path.as_ptr(), &mut fst) };
+            if rc2 == 0 { statfs_f_type(&fst) } else { 0 }
+        };
+        Ok(crate::fs::FsStatFs {
+            fs_type,
+            bsize: st.f_bsize as u64,
+            frsize: st.f_frsize as u64,
+            blocks: st.f_blocks as u64,
+            bfree: st.f_bfree as u64,
+            bavail: st.f_bavail as u64,
+            files: st.f_files as u64,
+            ffree: st.f_ffree as u64,
+        })
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let text = path.to_str().ok_or(FsError::InvalidPath {
+            reason: "path encoding is invalid",
+            source: None,
+        })?;
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        let (mut total, mut free_avail, mut total_free) = (0u64, 0u64, 0u64);
+        // SAFETY: `wide` is NUL-terminated for the call and the three
+        // out-pointers address live `u64` locals.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
+        };
+        if ok == 0 {
+            return Err(map_io_error(io::Error::last_os_error()));
+        }
+        Ok(crate::fs::FsStatFs {
+            fs_type: 0,
+            bsize: 0,
+            frsize: 0,
+            blocks: total,
+            bfree: total_free,
+            bavail: free_avail,
+            files: 0,
+            ffree: 0,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(FsError::unsupported("statfs"))
     }
 }
 
@@ -2671,11 +2960,23 @@ pub fn cp(
         });
     }
 
-    let mut entries = 0usize;
-    let mut active_dirs = std::collections::HashSet::new();
-    cp_recursive(src, dest, options, 0, &mut entries, &mut active_dirs)
+    // Pinned openat descent: no path is re-resolved after the root
+    // parents are opened, so an entry swapped mid-copy cannot
+    // redirect reads, writes, chmod, or utimes (SEC-M8). Roots with
+    // no final component (`.`, `..`, `/`) take the same pinned path
+    // via `cp_pinned_root`'s direct root-descriptor opening instead
+    // of falling back to the unpinned walker.
+    #[cfg(unix)]
+    return cp_pinned_root(src, dest, options);
+    #[cfg(not(unix))]
+    {
+        let mut entries = 0usize;
+        let mut active_dirs = std::collections::HashSet::new();
+        cp_recursive(src, dest, options, 0, &mut entries, &mut active_dirs)
+    }
 }
 
+#[cfg(not(unix))]
 fn cp_recursive(
     src: &Path,
     dest: &Path,
@@ -2707,7 +3008,7 @@ fn cp_recursive(
     let src_ft = src_meta.file_type();
 
     if src_ft.is_symlink() {
-        return cp_symlink(src, dest, options);
+        return cp_symlink(src, dest, options, &src_meta);
     }
 
     if src_ft.is_dir() {
@@ -2754,9 +3055,7 @@ fn cp_recursive(
                 Err(err) => return Err(map_io_error(err)),
             }
 
-            for item in fs::read_dir(src).map_err(map_io_error)? {
-                let item = item.map_err(map_io_error)?;
-                let name = item.file_name();
+            for name in cp_dir_child_names(src, options.dereference)? {
                 cp_recursive(
                     &src.join(&name),
                     &dest.join(&name),
@@ -2765,6 +3064,12 @@ fn cp_recursive(
                     entries,
                     active_dirs,
                 )?;
+            }
+            // Match the source directory mode (after copying children, so
+            // a read-only source mode cannot block the copy itself).
+            fs::set_permissions(dest, src_meta.permissions()).map_err(map_io_error)?;
+            if options.preserve_timestamps {
+                apply_preserved_times(dest, &src_meta)?;
             }
             Ok(())
         })();
@@ -2809,10 +3114,556 @@ fn cp_recursive(
         CopyOptions {
             overwrite: options.force,
         },
+    )?;
+    if options.preserve_timestamps {
+        apply_preserved_times(dest, &src_meta)?;
+    }
+    Ok(())
+}
+
+/// Converts a `stat` seconds+nanoseconds pair to a [`SystemTime`].
+///
+/// Extreme inode timestamps must never panic: the addition/subtraction is
+/// checked and falls back to `UNIX_EPOCH` when the result is out of range
+/// for `SystemTime`.
+#[cfg(unix)]
+fn stat_time(sec: i64, nsec: u32) -> SystemTime {
+    let total = i128::from(sec) * 1_000_000_000 + i128::from(nsec);
+    if total >= 0 {
+        let secs = u64::try_from(total / 1_000_000_000).unwrap_or(u64::MAX);
+        let nanos = u32::try_from(total % 1_000_000_000).unwrap_or(0);
+        UNIX_EPOCH
+            .checked_add(Duration::new(secs, nanos))
+            .unwrap_or(UNIX_EPOCH)
+    } else {
+        let abs = -total;
+        let secs = u64::try_from(abs / 1_000_000_000).unwrap_or(u64::MAX);
+        let nanos = u32::try_from(abs % 1_000_000_000).unwrap_or(0);
+        UNIX_EPOCH
+            .checked_sub(Duration::new(secs, nanos))
+            .unwrap_or(UNIX_EPOCH)
+    }
+}
+
+/// Sets access/modification times on an already-open file (pinned copy).
+#[cfg(unix)]
+fn set_times_from_stat(file: &File, st: &rustix::fs::Stat) -> Result<(), FsError> {
+    let times = fs::FileTimes::new()
+        .set_accessed(stat_time(st.st_atime, st.st_atime_nsec as u32))
+        .set_modified(stat_time(st.st_mtime, st.st_mtime_nsec as u32));
+    file.set_times(times).map_err(map_io_error)
+}
+
+/// Sets times on a symlink relative to a pinned parent directory.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn lutimes_pinned(parent: &File, name: &Path, st: &rustix::fs::Stat) -> Result<(), FsError> {
+    use std::os::fd::{AsFd, AsRawFd};
+    fn to_timespec(t: SystemTime) -> libc::timespec {
+        match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => libc::timespec {
+                tv_sec: d.as_secs() as libc::time_t,
+                tv_nsec: d.subsec_nanos() as libc::c_long,
+            },
+            Err(e) => {
+                let d = e.duration();
+                let secs = d.as_secs() as libc::time_t;
+                let nsec = d.subsec_nanos() as libc::c_long;
+                if nsec == 0 {
+                    libc::timespec {
+                        tv_sec: -secs,
+                        tv_nsec: 0,
+                    }
+                } else {
+                    libc::timespec {
+                        tv_sec: -secs - 1,
+                        tv_nsec: 1_000_000_000 - nsec,
+                    }
+                }
+            }
+        }
+    }
+    let c_name = path_c_string(name)?;
+    let times = [
+        to_timespec(stat_time(st.st_atime, st.st_atime_nsec as u32)),
+        to_timespec(stat_time(st.st_mtime, st.st_mtime_nsec as u32)),
+    ];
+    // SAFETY: `c_name` is NUL-terminated single component, `parent` is a
+    // live directory fd, and `times` outlives the call.
+    let rc = unsafe {
+        libc::utimensat(
+            parent.as_fd().as_raw_fd(),
+            c_name.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(map_io_error(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Opens (creating when needed) the destination directory for a pinned
+/// copy. Returns `Ok(None)` when `force` is false and a non-directory
+/// destination already exists (existing-walker skip semantics).
+#[cfg(unix)]
+fn cp_dest_open_dir(
+    dst_parent: &File,
+    dst_name: &Path,
+    options: &CpOptions,
+) -> Result<Option<File>, FsError> {
+    use rustix::fd::AsFd;
+    use rustix::fs::{AtFlags, FileType, Mode, mkdirat, unlinkat};
+    match pinned::lstat(dst_parent.as_fd(), dst_name) {
+        Ok(dm) => {
+            if FileType::from_raw_mode(dm.st_mode) == FileType::Directory {
+                let file =
+                    pinned::open_dir(dst_parent.as_fd(), dst_name).map_err(pinned::fs_error)?;
+                pinned::verify(&rustix::fs::fstat(&file).map_err(pinned::fs_error)?, &dm)?;
+                return Ok(Some(file));
+            }
+            if !options.force {
+                if options.error_on_exist {
+                    return Err(FsError::AlreadyExists {
+                        source: io::Error::from(io::ErrorKind::AlreadyExists),
+                    });
+                }
+                return Ok(None);
+            }
+            unlinkat(dst_parent.as_fd(), dst_name, AtFlags::empty()).map_err(pinned::fs_error)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(pinned::fs_error(err)),
+    }
+    mkdirat(dst_parent.as_fd(), dst_name, Mode::from_raw_mode(0o777)).map_err(pinned::fs_error)?;
+    let file = pinned::open_dir(dst_parent.as_fd(), dst_name).map_err(pinned::fs_error)?;
+    Ok(Some(file))
+}
+
+/// Pinned-`openat` recursive copy (Unix). Parents are opened once by
+/// [`cp_pinned_root`]; every entry below is reached relative to a live
+/// directory descriptor and verified against its classified stat.
+#[cfg(unix)]
+fn cp_pinned_root(src: &Path, dest: &Path, options: &CpOptions) -> Result<(), FsError> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let open_dir = |p: &Path| -> Result<File, FsError> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(p)
+            .map_err(map_io_error)
+    };
+    // Pin one end of the copy. A path with a final component is reached
+    // from its opened parent; a root path without one (`.`, `..`, `/`)
+    // is itself opened as the pinned directory and reached as `.`
+    // relative to that descriptor, so the pinned walker covers it
+    // instead of falling back to an unpinned path walk.
+    let pin_end = |path: &Path| -> Result<(File, std::ffi::OsString, PathBuf), FsError> {
+        match path.file_name() {
+            Some(name) => {
+                let parent_path = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
+                    .to_path_buf();
+                let parent = open_dir(&parent_path)?;
+                Ok((parent, name.to_os_string(), parent_path))
+            }
+            None => {
+                let root: File = openat(
+                    CWD,
+                    path,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(pinned::fs_error)?
+                .into();
+                Ok((root, std::ffi::OsString::from("."), path.to_path_buf()))
+            }
+        }
+    };
+    let (src_parent, src_name, src_parent_path) = pin_end(src)?;
+    let (dst_parent, dst_name, _dst_parent_path) = pin_end(dest)?;
+    let mut entries = 0usize;
+    let mut active_dirs = std::collections::HashSet::new();
+    cp_pinned(
+        &src_parent,
+        &src_name,
+        &src_parent_path,
+        &dst_parent,
+        &dst_name,
+        options,
+        0,
+        &mut entries,
+        &mut active_dirs,
     )
 }
 
-fn cp_symlink(src: &Path, dest: &Path, options: &CpOptions) -> Result<(), FsError> {
+/// One pinned copy step; see [`cp_pinned_root`] for the invariant.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::useless_conversion)] // stat field widths differ per-target (dev/mode)
+fn cp_pinned(
+    src_parent: &File,
+    src_name: &std::ffi::OsStr,
+    src_parent_path: &Path,
+    dst_parent: &File,
+    dst_name: &std::ffi::OsStr,
+    options: &CpOptions,
+    depth: usize,
+    entries: &mut usize,
+    active_dirs: &mut std::collections::HashSet<(u64, u64)>,
+) -> Result<(), FsError> {
+    use rustix::fd::AsFd;
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat, unlinkat};
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if depth > MAX_CP_DEPTH {
+        return Err(FsError::InvalidArgument {
+            reason: "cp exceeded maximum directory depth",
+        });
+    }
+    *entries = entries.saturating_add(1);
+    if *entries > MAX_CP_ENTRIES {
+        return Err(FsError::TooLarge {
+            limit: MAX_CP_ENTRIES as u64,
+            actual: Some(*entries as u64),
+        });
+    }
+    let src_rel = Path::new(src_name);
+    let dst_rel = Path::new(dst_name);
+    let mut expected = pinned::lstat(src_parent.as_fd(), src_rel).map_err(pinned::fs_error)?;
+    let mut ft = FileType::from_raw_mode(expected.st_mode);
+    let follow_link = options.dereference && ft == FileType::Symlink;
+    if follow_link {
+        expected =
+            statat(src_parent.as_fd(), src_rel, AtFlags::empty()).map_err(pinned::fs_error)?;
+        ft = FileType::from_raw_mode(expected.st_mode);
+    }
+
+    if ft == FileType::Symlink {
+        return cp_symlink_pinned(
+            src_parent,
+            src_rel,
+            src_parent_path,
+            dst_parent,
+            dst_rel,
+            options,
+            &expected,
+        );
+    }
+
+    if ft == FileType::Directory {
+        if !options.recursive {
+            return Err(FsError::IsADirectory {
+                source: io::Error::from(io::ErrorKind::IsADirectory),
+            });
+        }
+        let active_key = if options.dereference {
+            let key = (
+                u64::try_from(expected.st_dev).unwrap_or(u64::MAX),
+                expected.st_ino,
+            );
+            if !active_dirs.insert(key) {
+                return Err(FsError::InvalidArgument {
+                    reason: "cp detected directory symlink cycle",
+                });
+            }
+            Some(key)
+        } else {
+            None
+        };
+        let result = (|| -> Result<(), FsError> {
+            let src_dir: File = if follow_link || options.dereference {
+                openat(
+                    src_parent.as_fd(),
+                    src_rel,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(pinned::fs_error)?
+                .into()
+            } else {
+                pinned::open_dir(src_parent.as_fd(), src_rel).map_err(pinned::fs_error)?
+            };
+            pinned::verify(&fstat(&src_dir).map_err(pinned::fs_error)?, &expected)?;
+            let Some(dst_dir) = cp_dest_open_dir(dst_parent, dst_rel, options)? else {
+                return Ok(());
+            };
+            let src_child_parent = src_parent_path.join(src_rel);
+            // Stream entries one at a time against the remaining
+            // `MAX_CP_ENTRIES` budget instead of collecting the whole
+            // directory first: a directory with unboundedly many
+            // entries can never force an unbounded allocation before
+            // the budget check in the recursive call fires.
+            for item in rustix::fs::Dir::read_from(&src_dir).map_err(pinned::fs_error)? {
+                let item = item.map_err(pinned::fs_error)?;
+                let raw = item.file_name();
+                if matches!(raw.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                if *entries >= MAX_CP_ENTRIES {
+                    return Err(FsError::TooLarge {
+                        limit: MAX_CP_ENTRIES as u64,
+                        actual: Some((*entries + 1) as u64),
+                    });
+                }
+                let name = std::ffi::OsString::from_vec(raw.to_bytes().to_vec());
+                cp_pinned(
+                    &src_dir,
+                    &name,
+                    &src_child_parent,
+                    &dst_dir,
+                    &name,
+                    options,
+                    depth + 1,
+                    entries,
+                    active_dirs,
+                )?;
+            }
+            dst_dir
+                .set_permissions(fs::Permissions::from_mode(
+                    u32::try_from(expected.st_mode).unwrap_or(0) & 0o777,
+                ))
+                .map_err(map_io_error)?;
+            if options.preserve_timestamps {
+                set_times_from_stat(&dst_dir, &expected)?;
+            }
+            Ok(())
+        })();
+        if let Some(key) = active_key {
+            active_dirs.remove(&key);
+        }
+        return result;
+    }
+
+    if ft != FileType::RegularFile {
+        return Err(FsError::InvalidArgument {
+            reason: "cp only supports regular files, directories, and symbolic links",
+        });
+    }
+
+    // Copy contents from a pinned descriptor: with `!dereference` the
+    // source is opened O_NOFOLLOW relative to the pinned parent, so a
+    // swapped-in symlink is never followed (ELOOP instead).
+    let mut src_flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    if !follow_link && !options.dereference {
+        src_flags |= OFlags::NOFOLLOW;
+    }
+    let mut src_file: File = openat(src_parent.as_fd(), src_rel, src_flags, Mode::empty())
+        .map_err(pinned::fs_error)?
+        .into();
+    pinned::verify(&fstat(&src_file).map_err(pinned::fs_error)?, &expected)?;
+
+    match pinned::lstat(dst_parent.as_fd(), dst_rel) {
+        Ok(dm) => {
+            let dft = FileType::from_raw_mode(dm.st_mode);
+            if dft == FileType::Directory {
+                return Err(FsError::IsADirectory {
+                    source: io::Error::from(io::ErrorKind::IsADirectory),
+                });
+            }
+            if !options.force {
+                if options.error_on_exist {
+                    return Err(FsError::AlreadyExists {
+                        source: io::Error::from(io::ErrorKind::AlreadyExists),
+                    });
+                }
+                return Ok(());
+            }
+            if pinned::same_entry(&dm, &expected) {
+                return Err(FsError::InvalidArgument {
+                    reason: "cannot copy an entry onto itself",
+                });
+            }
+            if dft == FileType::Symlink {
+                unlinkat(dst_parent.as_fd(), dst_rel, AtFlags::empty())
+                    .map_err(pinned::fs_error)?;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(pinned::fs_error(err)),
+    }
+
+    // Destination writes go through a pinned O_NOFOLLOW descriptor, so
+    // swapping the destination entry to a symlink can never redirect
+    // the write (or the chmod/utimes below) into the link target.
+    // Opened without `O_TRUNC` and with `O_NONBLOCK`: truncation only
+    // happens after the opened descriptor is verified to be a regular
+    // file other than the source itself, so a swapped-in FIFO or the
+    // source entry can never be truncated or written through.
+    let mut dst_flags =
+        OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    if !options.force {
+        dst_flags |= OFlags::EXCL;
+    }
+    let mut dst_file: File = openat(
+        dst_parent.as_fd(),
+        dst_rel,
+        dst_flags,
+        Mode::from_raw_mode((expected.st_mode & 0o777) | 0o200),
+    )
+    .map_err(pinned::fs_error)?
+    .into();
+    let dst_meta = fstat(&dst_file).map_err(pinned::fs_error)?;
+    if FileType::from_raw_mode(dst_meta.st_mode) != FileType::RegularFile {
+        return Err(FsError::InvalidArgument {
+            reason: "cp destination is not a regular file",
+        });
+    }
+    if pinned::same_entry(&dst_meta, &expected) {
+        return Err(FsError::InvalidArgument {
+            reason: "cannot copy an entry onto itself",
+        });
+    }
+    if options.force {
+        dst_file.set_len(0).map_err(map_io_error)?;
+    }
+    clear_nonblock(&dst_file)?;
+    io::copy(&mut src_file, &mut dst_file).map_err(map_io_error)?;
+    dst_file
+        .set_permissions(fs::Permissions::from_mode(
+            u32::try_from(expected.st_mode).unwrap_or(0) & 0o777,
+        ))
+        .map_err(map_io_error)?;
+    if options.preserve_timestamps {
+        set_times_from_stat(&dst_file, &expected)?;
+    }
+    Ok(())
+}
+
+/// Pinned symlink copy: target read and link creation are relative to
+/// pinned parent descriptors.
+#[cfg(unix)]
+fn cp_symlink_pinned(
+    src_parent: &File,
+    src_rel: &Path,
+    src_parent_path: &Path,
+    dst_parent: &File,
+    dst_rel: &Path,
+    options: &CpOptions,
+    expected: &rustix::fs::Stat,
+) -> Result<(), FsError> {
+    use rustix::fd::AsFd;
+    use rustix::fs::{AtFlags, FileType, symlinkat, unlinkat};
+    use std::os::unix::ffi::OsStringExt as _;
+    match pinned::lstat(dst_parent.as_fd(), dst_rel) {
+        Ok(dm) => {
+            if FileType::from_raw_mode(dm.st_mode) == FileType::Directory {
+                return Err(FsError::IsADirectory {
+                    source: io::Error::from(io::ErrorKind::IsADirectory),
+                });
+            }
+            if !options.force {
+                if options.error_on_exist {
+                    return Err(FsError::AlreadyExists {
+                        source: io::Error::from(io::ErrorKind::AlreadyExists),
+                    });
+                }
+                return Ok(());
+            }
+            unlinkat(dst_parent.as_fd(), dst_rel, AtFlags::empty()).map_err(pinned::fs_error)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(pinned::fs_error(err)),
+    }
+    let raw_c = rustix::fs::readlinkat(src_parent.as_fd(), src_rel, Vec::new())
+        .map_err(pinned::fs_error)?;
+    let raw_target = Path::new(&std::ffi::OsString::from_vec(raw_c.into_bytes())).to_path_buf();
+    let target = if !options.verbatim_symlinks && raw_target.is_relative() {
+        std::path::absolute(src_parent_path.join(&raw_target)).map_err(map_io_error)?
+    } else {
+        raw_target
+    };
+    symlinkat(&target, dst_parent.as_fd(), dst_rel).map_err(pinned::fs_error)?;
+    if options.preserve_timestamps {
+        lutimes_pinned(dst_parent, dst_rel, expected)?;
+    }
+    Ok(())
+}
+
+/// Applies the source entry's access/modification times to a copied
+/// file or directory destination (NFS-22).
+#[cfg(not(unix))]
+fn apply_preserved_times(dest: &Path, meta: &Metadata) -> Result<(), FsError> {
+    let mut times = fs::FileTimes::new();
+    if let Ok(atime) = meta.accessed() {
+        times = times.set_accessed(atime);
+    }
+    if let Ok(mtime) = meta.modified() {
+        times = times.set_modified(mtime);
+    }
+    let file = open_for_utimes(dest)?;
+    file.set_times(times).map_err(map_io_error)
+}
+
+/// Lists child names of `src` (NFS-03).
+///
+/// On Unix with `dereference == false` the directory is opened once with
+/// `O_NOFOLLOW|O_DIRECTORY` and its identity is verified against a fresh
+/// `lstat`, so a symlink swapped in after classification is never descended.
+/// Listing reads from the pinned descriptor.
+#[cfg(unix)]
+#[allow(dead_code)]
+fn cp_dir_child_names(src: &Path, dereference: bool) -> Result<Vec<std::ffi::OsString>, FsError> {
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let expected = if dereference {
+        fs::metadata(src).map_err(map_io_error)?
+    } else {
+        fs::symlink_metadata(src).map_err(map_io_error)?
+    };
+    let mut flags = libc::O_DIRECTORY | libc::O_CLOEXEC;
+    if !dereference {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(src)
+        .map_err(map_io_error)?;
+    let opened = file.metadata().map_err(map_io_error)?;
+    if opened.dev() != expected.dev()
+        || opened.ino() != expected.ino()
+        || opened.file_type() != expected.file_type()
+    {
+        return Err(FsError::InvalidPath {
+            reason: "directory entry changed during copy",
+            source: None,
+        });
+    }
+    let mut names = Vec::new();
+    for item in rustix::fs::Dir::read_from(&file).map_err(pinned::fs_error)? {
+        let item = item.map_err(pinned::fs_error)?;
+        let name = item.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        names.push(std::ffi::OsString::from_vec(name.to_bytes().to_vec()));
+    }
+    Ok(names)
+}
+
+#[cfg(not(unix))]
+fn cp_dir_child_names(src: &Path, _dereference: bool) -> Result<Vec<std::ffi::OsString>, FsError> {
+    let mut names = Vec::new();
+    for item in fs::read_dir(src).map_err(map_io_error)? {
+        let item = item.map_err(map_io_error)?;
+        names.push(item.file_name());
+    }
+    Ok(names)
+}
+
+#[cfg(not(unix))]
+fn cp_symlink(
+    src: &Path,
+    dest: &Path,
+    options: &CpOptions,
+    src_meta: &Metadata,
+) -> Result<(), FsError> {
     match fs::symlink_metadata(dest) {
         Ok(dest_meta) => {
             if dest_meta.is_dir() {
@@ -2850,7 +3701,32 @@ fn cp_symlink(src: &Path, dest: &Path, options: &CpOptions) -> Result<(), FsErro
     } else {
         SymlinkKind::File
     };
-    symlink(target, dest, kind)
+    symlink(target, dest, kind)?;
+    if options.preserve_timestamps {
+        apply_preserved_times_no_follow(dest, src_meta)?;
+    }
+    Ok(())
+}
+
+/// Applies source times to a copied symlink itself (never its target) on
+/// Unix; other platforms leave link times unchanged.
+#[cfg(unix)]
+#[allow(dead_code)]
+fn apply_preserved_times_no_follow(dest: &Path, meta: &Metadata) -> Result<(), FsError> {
+    let atime = meta.accessed().map_err(map_io_error)?;
+    let mtime = meta.modified().map_err(map_io_error)?;
+    fn secs(t: std::time::SystemTime) -> f64 {
+        match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs_f64(),
+            Err(e) => -(e.duration().as_secs_f64()),
+        }
+    }
+    lutimes(dest, secs(atime), secs(mtime))
+}
+
+#[cfg(not(unix))]
+fn apply_preserved_times_no_follow(_dest: &Path, _meta: &Metadata) -> Result<(), FsError> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3046,6 +3922,36 @@ mod tests {
         );
         assert_eq!(fs::read(&dir_link).unwrap(), b"replaced");
         assert_eq!(fs::read(&target_keep).unwrap(), b"untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_with_o_nofollow_rejects_dangling_symlink_without_creating_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("missing-target.txt");
+        let link = dir.path().join("dangling.txt");
+        symlink(&target, &link, SymlinkKind::File).unwrap();
+        let err = write_file_with_creation_mode(
+            &link,
+            b"payload",
+            WriteOptions {
+                open_flags: u32::try_from(libc::O_NOFOLLOW).unwrap_or(0),
+                ..WriteOptions::default()
+            },
+            0o666,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), FsErrorCode::FilesystemLoop);
+        assert!(
+            !target.exists(),
+            "the dangling symlink target must not be created"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

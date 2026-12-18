@@ -218,7 +218,8 @@ fn read_and_write_files_with_bounds_and_utf8_checks() {
         FsErrorCode::AlreadyExists,
     );
 
-    // Conflicting create_new + append fails with InvalidArgument.
+    // Exclusive append (create_new + append, Node flag "ax") fails with
+    // AlreadyExists on an existing file and creates a fresh file otherwise.
     assert_code(
         write_file(
             &txt,
@@ -227,9 +228,10 @@ fn read_and_write_files_with_bounds_and_utf8_checks() {
                 create: true,
                 create_new: true,
                 append: true,
+                ..Default::default()
             },
         ),
-        FsErrorCode::InvalidArgument,
+        FsErrorCode::AlreadyExists,
     );
     assert_code(
         write_text_file(
@@ -239,10 +241,24 @@ fn read_and_write_files_with_bounds_and_utf8_checks() {
                 create: true,
                 create_new: true,
                 append: true,
+                ..Default::default()
             },
         ),
-        FsErrorCode::InvalidArgument,
+        FsErrorCode::AlreadyExists,
     );
+    let fresh = dir.path().join("fresh.txt");
+    write_file(
+        &fresh,
+        b"new",
+        WriteOptions {
+            create: true,
+            create_new: true,
+            append: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&fresh).unwrap(), b"new");
 
     // Invalid UTF-8 bytes fail closed with InvalidUtf8.
     let bad_utf8 = dir.path().join("bad.utf8");
@@ -487,7 +503,9 @@ fn read_dir_is_sorted_and_handles_errors() {
     mkdir(dir.path().join("mid-dir"), MkdirOptions::default()).unwrap();
     create_symlink(&dir.path().join("alpha.txt"), &dir.path().join("beta-link")).unwrap();
 
-    let entries = read_dir(dir.path()).unwrap();
+    // OS order is unspecified (NFS-09); compare as a sorted set.
+    let mut entries = read_dir(dir.path()).unwrap();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["alpha.txt", "beta-link", "mid-dir", "zeta.txt"]);
 
@@ -514,7 +532,12 @@ fn read_dir_rejects_non_utf8_entry_names() {
     let bad_name = OsStr::from_bytes(b"bad-\xff-name");
     std::fs::write(dir.path().join(bad_name), b"x").unwrap();
 
-    assert_code(read_dir(dir.path()), FsErrorCode::InvalidUtf8);
+    // Node decodes with replacement characters instead of failing the
+    // whole listing (NFS-24).
+    let entries = read_dir(dir.path()).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].name.contains('\u{fffd}'), "{}", entries[0].name);
+    assert!(entries[0].is_file);
 }
 
 #[test]

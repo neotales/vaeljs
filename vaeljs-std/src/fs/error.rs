@@ -43,6 +43,24 @@ pub enum FsErrorCode {
     InvalidUtf8,
     /// File size exceeds the configured `max_bytes` read limit.
     TooLarge,
+    /// Cross-device move (`EXDEV`).
+    CrossDevice,
+    /// No storage space left (`ENOSPC`).
+    StorageFull,
+    /// Symbolic-link loop (`ELOOP`).
+    FilesystemLoop,
+    /// File name too long (`ENAMETOOLONG`).
+    NameTooLong,
+    /// Resource busy or locked (`EBUSY`).
+    ResourceBusy,
+    /// Read-only filesystem (`EROFS`).
+    ReadOnlyFilesystem,
+    /// Too many open files (`EMFILE` / `ENFILE`).
+    TooManyOpenFiles,
+    /// File too large (`EFBIG`).
+    FileTooLarge,
+    /// Disk quota exceeded (`EDQUOT`).
+    QuotaExceeded,
     /// Other operating-system I/O or CSPRNG failure.
     Io,
 }
@@ -65,6 +83,15 @@ impl FsErrorCode {
             Self::InvalidArgument => "VAEL_FS_INVALID_ARGUMENT",
             Self::InvalidUtf8 => "VAEL_FS_INVALID_UTF8",
             Self::TooLarge => "VAEL_FS_TOO_LARGE",
+            Self::CrossDevice => "VAEL_FS_CROSS_DEVICE",
+            Self::StorageFull => "VAEL_FS_STORAGE_FULL",
+            Self::FilesystemLoop => "VAEL_FS_FILESYSTEM_LOOP",
+            Self::NameTooLong => "VAEL_FS_NAME_TOO_LONG",
+            Self::ResourceBusy => "VAEL_FS_RESOURCE_BUSY",
+            Self::ReadOnlyFilesystem => "VAEL_FS_READ_ONLY_FILESYSTEM",
+            Self::TooManyOpenFiles => "VAEL_FS_TOO_MANY_OPEN_FILES",
+            Self::FileTooLarge => "VAEL_FS_FILE_TOO_LARGE",
+            Self::QuotaExceeded => "VAEL_FS_QUOTA_EXCEEDED",
             Self::Io => "VAEL_FS_IO",
         }
     }
@@ -171,6 +198,69 @@ pub enum FsError {
         /// Observed size from file metadata when available before streaming.
         actual: Option<u64>,
     },
+    /// Cross-device operation (rename across filesystems).
+    #[error("cross-device link not permitted")]
+    CrossDevice {
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
+    /// No space left on the device.
+    #[error("no space left on device")]
+    StorageFull {
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
+    /// Too many levels of symbolic links.
+    #[error("too many levels of symbolic links")]
+    FilesystemLoop {
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
+    /// File name too long.
+    #[error("file name too long")]
+    NameTooLong {
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
+    /// Device or resource busy.
+    #[error("device or resource busy")]
+    ResourceBusy {
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
+    /// Read-only filesystem.
+    #[error("read-only file system")]
+    ReadOnlyFilesystem {
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
+    /// Too many open files in the descriptor table or the process.
+    #[error("too many open files")]
+    TooManyOpenFiles {
+        /// Underlying OS error when reported by the operating system.
+        #[source]
+        source: Option<io::Error>,
+    },
+    /// File too large for the filesystem or process limit.
+    #[error("file too large")]
+    FileTooLarge {
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
+    /// Disk quota exceeded.
+    #[error("disk quota exceeded")]
+    QuotaExceeded {
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
     /// Any other operating-system I/O or entropy failure.
     #[error("filesystem I/O error: {reason}")]
     Io {
@@ -201,14 +291,24 @@ impl FsError {
             Self::InvalidArgument { .. } => FsErrorCode::InvalidArgument,
             Self::InvalidUtf8 { .. } => FsErrorCode::InvalidUtf8,
             Self::TooLarge { .. } => FsErrorCode::TooLarge,
+            Self::CrossDevice { .. } => FsErrorCode::CrossDevice,
+            Self::StorageFull { .. } => FsErrorCode::StorageFull,
+            Self::FilesystemLoop { .. } => FsErrorCode::FilesystemLoop,
+            Self::NameTooLong { .. } => FsErrorCode::NameTooLong,
+            Self::ResourceBusy { .. } => FsErrorCode::ResourceBusy,
+            Self::ReadOnlyFilesystem { .. } => FsErrorCode::ReadOnlyFilesystem,
+            Self::TooManyOpenFiles { .. } => FsErrorCode::TooManyOpenFiles,
+            Self::FileTooLarge { .. } => FsErrorCode::FileTooLarge,
+            Self::QuotaExceeded { .. } => FsErrorCode::QuotaExceeded,
             Self::Io { .. } => FsErrorCode::Io,
         }
     }
 
     /// Whether the preserved OS cause is EXDEV; never parse public messages.
     pub fn is_cross_device(&self) -> bool {
-        matches!(self, Self::Io { source: Some(error), .. }
-            if error.kind() == io::ErrorKind::CrossesDevices)
+        matches!(self, Self::CrossDevice { .. })
+            || matches!(self, Self::Io { source: Some(error), .. }
+                if error.kind() == io::ErrorKind::CrossesDevices)
     }
 
     /// Constructs a path-redacted capability failure.
@@ -217,7 +317,80 @@ impl FsError {
     }
 }
 
+/// Specific FS error classes distinguished by raw errno (NFS-17).
+#[cfg(any(unix, windows))]
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // several variants are Unix-errno-only (unused on Windows)
+enum SpecificKind {
+    CrossDevice,
+    StorageFull,
+    FilesystemLoop,
+    NameTooLong,
+    ResourceBusy,
+    ReadOnlyFilesystem,
+    TooManyOpenFiles,
+    FileTooLarge,
+    QuotaExceeded,
+}
+
+#[cfg(any(unix, windows))]
+impl SpecificKind {
+    fn into_error(self, err: io::Error) -> FsError {
+        match self {
+            Self::CrossDevice => FsError::CrossDevice { source: err },
+            Self::StorageFull => FsError::StorageFull { source: err },
+            Self::FilesystemLoop => FsError::FilesystemLoop { source: err },
+            Self::NameTooLong => FsError::NameTooLong { source: err },
+            Self::ResourceBusy => FsError::ResourceBusy { source: err },
+            Self::ReadOnlyFilesystem => FsError::ReadOnlyFilesystem { source: err },
+            Self::TooManyOpenFiles => FsError::TooManyOpenFiles { source: Some(err) },
+            Self::FileTooLarge => FsError::FileTooLarge { source: err },
+            Self::QuotaExceeded => FsError::QuotaExceeded { source: err },
+        }
+    }
+}
+
+/// Maps a raw OS errno to a specific class on Unix, preserving the
+/// distinctions `io::ErrorKind` collapses (NFS-17).
+#[cfg(unix)]
+fn specific_kind_from_unix_errno(code: Option<i32>) -> Option<SpecificKind> {
+    match code {
+        Some(c) if c == libc::ELOOP => Some(SpecificKind::FilesystemLoop),
+        Some(c) if c == libc::ENAMETOOLONG => Some(SpecificKind::NameTooLong),
+        Some(c) if c == libc::EBUSY => Some(SpecificKind::ResourceBusy),
+        Some(c) if c == libc::EROFS => Some(SpecificKind::ReadOnlyFilesystem),
+        Some(c) if c == libc::EMFILE || c == libc::ENFILE => Some(SpecificKind::TooManyOpenFiles),
+        Some(c) if c == libc::EFBIG => Some(SpecificKind::FileTooLarge),
+        Some(c) if c == libc::EDQUOT => Some(SpecificKind::QuotaExceeded),
+        Some(c) if c == libc::EXDEV => Some(SpecificKind::CrossDevice),
+        Some(c) if c == libc::ENOSPC => Some(SpecificKind::StorageFull),
+        _ => None,
+    }
+}
+
+/// Maps a raw OS error code to a specific class on Windows.
+#[cfg(windows)]
+fn specific_kind_from_windows_code(code: Option<i32>) -> Option<SpecificKind> {
+    match code {
+        // Winsock EMFILE / ENFILE.
+        Some(10024 | 10023) => Some(SpecificKind::TooManyOpenFiles),
+        // ERROR_NOT_SAME_DEVICE.
+        Some(0x0011) => Some(SpecificKind::CrossDevice),
+        // ERROR_DISK_FULL / ERROR_HANDLE_DISK_FULL.
+        Some(0x0070 | 0x027B) => Some(SpecificKind::StorageFull),
+        _ => None,
+    }
+}
+
 pub(crate) fn map_io_error(err: io::Error) -> FsError {
+    #[cfg(unix)]
+    if let Some(kind) = specific_kind_from_unix_errno(err.raw_os_error()) {
+        return kind.into_error(err);
+    }
+    #[cfg(windows)]
+    if let Some(kind) = specific_kind_from_windows_code(err.raw_os_error()) {
+        return kind.into_error(err);
+    }
     match err.kind() {
         io::ErrorKind::NotFound => FsError::NotFound { source: err },
         io::ErrorKind::AlreadyExists => FsError::AlreadyExists { source: err },
@@ -225,6 +398,10 @@ pub(crate) fn map_io_error(err: io::Error) -> FsError {
         io::ErrorKind::IsADirectory => FsError::IsADirectory { source: err },
         io::ErrorKind::NotADirectory => FsError::NotADirectory { source: err },
         io::ErrorKind::DirectoryNotEmpty => FsError::DirectoryNotEmpty { source: err },
+        io::ErrorKind::CrossesDevices => FsError::CrossDevice { source: err },
+        io::ErrorKind::StorageFull => FsError::StorageFull { source: err },
+        io::ErrorKind::FileTooLarge => FsError::FileTooLarge { source: err },
+        io::ErrorKind::QuotaExceeded => FsError::QuotaExceeded { source: err },
         io::ErrorKind::Unsupported => FsError::unsupported("operating system capability"),
         io::ErrorKind::InvalidFilename => FsError::InvalidPath {
             reason: "invalid filename or path component",

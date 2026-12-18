@@ -515,6 +515,7 @@ fn macos_root_read_link(comp: &str) -> Option<PathBuf> {
 /// no-op on every other platform. The rewrite touches only that root
 /// component; all remaining components and the final filename remain
 /// subject to strict `O_NOFOLLOW` pinning and post-open verification.
+#[allow(unreachable_code)] // macOS+libc builds always take the early return above.
 fn apply_macos_root_symlink_normalization(path: &Path) -> Cow<'_, Path> {
     #[cfg(all(
         target_os = "macos",

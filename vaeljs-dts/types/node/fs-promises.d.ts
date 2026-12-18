@@ -53,6 +53,124 @@ declare module "node:fs/promises" {
    */
   export type TimeLike = Date | number | string;
 
+
+  /** Options for `stat*`/`fstat*` (NFS-20). */
+  /** Options for `readFile`/`readFileSync`. */
+  export interface ReadFileOptions {
+    encoding?: TextEncoding | null;
+    flag?: string | number;
+    mode?: number | string;
+    signal?: AbortSignalLike;
+  }
+
+  export interface StatOptions {
+    /** Return `BigIntStats` with `bigint` fields when true. */
+    bigint?: boolean;
+    /** Return `undefined` instead of throwing when the entry is missing (default true). */
+    throwIfNoEntry?: boolean;
+  }
+
+  /** `Stats` variant with `bigint` numeric fields (`{ bigint: true }`). */
+  export interface BigIntStats {
+    readonly dev: bigint;
+    readonly mode: bigint;
+    readonly nlink: bigint;
+    readonly uid: bigint;
+    readonly gid: bigint;
+    readonly rdev: bigint;
+    readonly blksize: bigint;
+    readonly ino: bigint;
+    readonly size: bigint;
+    readonly blocks: bigint;
+    readonly atimeMs: bigint;
+    readonly mtimeMs: bigint;
+    readonly ctimeMs: bigint;
+    readonly birthtimeMs: bigint;
+    readonly atimeNs: bigint;
+    readonly mtimeNs: bigint;
+    readonly ctimeNs: bigint;
+    readonly birthtimeNs: bigint;
+    readonly atime: Date;
+    readonly mtime: Date;
+    readonly ctime: Date;
+    readonly birthtime: Date;
+    /**
+     * Return whether the entry is a isFile entry.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     * console.log((await stat("/tmp", { bigint: true })).isFile());
+     * ```
+     */
+    isFile(): boolean;
+    /**
+     * Return whether the entry is a isDirectory entry.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     * console.log((await stat("/tmp", { bigint: true })).isFile());
+     * ```
+     */
+    isDirectory(): boolean;
+    /**
+     * Return whether the entry is a isSymbolicLink entry.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     * console.log((await stat("/tmp", { bigint: true })).isFile());
+     * ```
+     */
+    isSymbolicLink(): boolean;
+    /**
+     * Return whether the entry is a isFIFO entry.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     * console.log((await stat("/tmp", { bigint: true })).isFile());
+     * ```
+     */
+    isFIFO(): boolean;
+    /**
+     * Return whether the entry is a isSocket entry.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     * console.log((await stat("/tmp", { bigint: true })).isFile());
+     * ```
+     */
+    isSocket(): boolean;
+    /**
+     * Return whether the entry is a isBlockDevice entry.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     * console.log((await stat("/tmp", { bigint: true })).isFile());
+     * ```
+     */
+    isBlockDevice(): boolean;
+    /**
+     * Return whether the entry is a isCharacterDevice entry.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     * console.log((await stat("/tmp", { bigint: true })).isFile());
+     * ```
+     */
+    isCharacterDevice(): boolean;
+  }
+
+  /** Filesystem statistics returned by `statfsSync`/`statfs`. */
+  export interface StatFs {
+    readonly type: number;
+    readonly bsize: number;
+    readonly frsize: number;
+    readonly blocks: number;
+    readonly bfree: number;
+    readonly bavail: number;
+    readonly files: number;
+    readonly ffree: number;
+  }
+
   /**
    * File metadata returned by `stat` and `lstat`.
    *
@@ -344,7 +462,60 @@ declare module "node:fs/promises" {
      *
      * @since 0.0.0-alpha.0
      */
-    readonly COPYFILE_FICLONE_FORCE: number;
+    readonly COPYFILE_FICLONE_FORCE: number;    readonly UV_FS_SYMLINK_DIR: number;
+    readonly UV_FS_SYMLINK_JUNCTION: number;
+    readonly O_RDONLY: number;
+    readonly O_WRONLY: number;
+    readonly O_RDWR: number;
+    readonly UV_DIRENT_UNKNOWN: number;
+    readonly UV_DIRENT_FILE: number;
+    readonly UV_DIRENT_DIR: number;
+    readonly UV_DIRENT_LINK: number;
+    readonly UV_DIRENT_FIFO: number;
+    readonly UV_DIRENT_SOCKET: number;
+    readonly UV_DIRENT_CHAR: number;
+    readonly UV_DIRENT_BLOCK: number;
+    readonly S_IFMT: number;
+    readonly S_IFREG: number;
+    readonly S_IFDIR: number;
+    readonly S_IFCHR: number;
+    readonly S_IFBLK: number;
+    readonly S_IFIFO: number;
+    readonly S_IFLNK: number;
+    readonly S_IFSOCK: number;
+    readonly O_CREAT: number;
+    readonly O_EXCL: number;
+    readonly UV_FS_O_FILEMAP: number;
+    readonly UV_FS_O_TEMPORARY: number;
+    readonly UV_FS_O_SHORT_LIVED: number;
+    readonly UV_FS_O_SEQUENTIAL: number;
+    readonly UV_FS_O_RANDOM: number;
+    readonly O_NOCTTY: number;
+    readonly O_TRUNC: number;
+    readonly O_APPEND: number;
+    readonly O_DIRECTORY: number;
+    readonly O_NOATIME: number;
+    readonly O_NOFOLLOW: number;
+    readonly O_SYNC: number;
+    readonly O_DSYNC: number;
+    readonly O_DIRECT: number;
+    readonly O_NONBLOCK: number;
+    readonly S_IRWXU: number;
+    readonly S_IRUSR: number;
+    readonly S_IWUSR: number;
+    readonly S_IXUSR: number;
+    readonly S_IRWXG: number;
+    readonly S_IRGRP: number;
+    readonly S_IWGRP: number;
+    readonly S_IXGRP: number;
+    readonly S_IRWXO: number;
+    readonly S_IROTH: number;
+    readonly S_IWOTH: number;
+    readonly S_IXOTH: number;
+    readonly UV_FS_COPYFILE_EXCL: number;
+    readonly UV_FS_COPYFILE_FICLONE: number;
+    readonly UV_FS_COPYFILE_FICLONE_FORCE: number;
+
   }
 
   /**
@@ -494,7 +665,7 @@ declare module "node:fs/promises" {
       buffer: T,
       offset?: number | null,
       length?: number | null,
-      position?: number | null,
+      position?: number | bigint | null,
     ): Promise<FileReadResult<T>>;
     /**
      * Write bytes from `buffer` to the file handle.
@@ -521,10 +692,10 @@ declare module "node:fs/promises" {
       buffer: T,
       offset?: number | null,
       length?: number | null,
-      position?: number | null,
+      position?: number | bigint | null,
     ): Promise<FileWriteResult<T>>;
     /** Write string `data` to the file handle. @since 0.0.0-alpha.2 */
-    write(data: string, position?: number | null, encoding?: TextEncoding): Promise<FileWriteResult<string>>;
+    write(data: string, position?: number | bigint | null, encoding?: TextEncoding): Promise<FileWriteResult<string>>;
     /**
      * Read remaining contents of the handle as bytes.
      *
@@ -546,9 +717,9 @@ declare module "node:fs/promises" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    readFile(options?: { encoding?: null | undefined } | null): Promise<Uint8Array>;
+    readFile(options?: ReadFileOptions | null): Promise<Uint8Array>;
     /** Read remaining contents of the handle as a decoded string. @since 0.0.0-alpha.2 */
-    readFile(options: TextEncoding | { encoding: TextEncoding }): Promise<string>;
+    readFile(options: TextEncoding | ReadFileOptions): Promise<string>;
     /**
      * Write `data` to the file handle.
      *
@@ -593,7 +764,87 @@ declare module "node:fs/promises" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    stat(): Promise<Stats>;
+    stat(options?: StatOptions): Promise<Stats | BigIntStats>;
+    /**
+     * Change ownership of the open file.
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     * const handle = await open("/tmp/file", "r");
+     * await handle.chown(1000, 1000);
+     * ```
+     */
+    chown(uid: number, gid: number): Promise<void>;
+    /**
+     * Set access/modification times of the open file.
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     * const handle = await open("/tmp/file", "r");
+     * await handle.utimes(new Date(), new Date());
+     * ```
+     */
+    utimes(atime: Date | number | string, mtime: Date | number | string): Promise<void>;
+    /**
+     * Read into multiple buffers.
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     * const handle = await open("/tmp/file", "r");
+     * await handle.readv([new Uint8Array(4)], 0);
+     * ```
+     */
+    readv(buffers: ArrayBufferView[], position?: number | bigint | null): Promise<{ bytesRead: number; buffers: ArrayBufferView[] }>;
+    /**
+     * Write multiple buffers.
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     * const handle = await open("/tmp/file", "w");
+     * await handle.writev([new Uint8Array([1])], 0);
+     * ```
+     */
+    writev(buffers: ArrayBufferView[], position?: number | bigint | null): Promise<{ bytesWritten: number; buffers: ArrayBufferView[] }>;
+    /**
+     * Create a read stream from this handle.
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     * const handle = await open("/tmp/file", "r");
+     * const stream = handle.createReadStream();
+     * ```
+     */
+    createReadStream(options?: object): unknown;
+    /**
+     * Create a write stream from this handle.
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     * const handle = await open("/tmp/file", "w");
+     * const stream = handle.createWriteStream();
+     * ```
+     */
+    createWriteStream(options?: object): unknown;
+    /**
+     * Return a web `ReadableStream` over this handle.
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     * const handle = await open("/tmp/file", "r");
+     * const stream = handle.readableWebStream();
+     * ```
+     */
+    readableWebStream(options?: object): ReadableStream;
+    /**
+     * Iterate lines of the file asynchronously.
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     * const handle = await open("/tmp/file", "r");
+     * for await (const line of handle.readLines()) {}
+     * ```
+     */
+    readLines(options?: object): AsyncIterable<string>;
     /**
      * Flush modified file data and metadata to disk.
      *
@@ -703,7 +954,7 @@ declare module "node:fs/promises" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function readFile(path: PathInput, options?: { encoding?: null | undefined } | null): Promise<Uint8Array>;
+  export function readFile(path: PathInput, options?: ReadFileOptions | null): Promise<Uint8Array>;
   /**
    * Asynchronously read the entire contents of `path` as an encoded string.
    *
@@ -714,7 +965,7 @@ declare module "node:fs/promises" {
    * @throws {Error} with `code` `"ENOENT"`, `"EACCES"`, `"EISDIR"`, `"EINVAL"`, `"ERR_FS_FILE_TOO_LARGE"`, or `"EIO"`.
    * @since 0.0.0-alpha.0
    */
-  export function readFile(path: PathInput, options: TextEncoding | { encoding: TextEncoding }): Promise<string>;
+  export function readFile(path: PathInput, options: TextEncoding | ReadFileOptions): Promise<string>;
   /**
    * Asynchronously write `data` to `path`, replacing the file if it already exists.
    *
@@ -768,7 +1019,8 @@ declare module "node:fs/promises" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function stat(path: PathInput): Promise<Stats>;
+  export function stat(path: PathInput, options: StatOptions & { bigint: true }): Promise<BigIntStats>;
+  export function stat(path: PathInput, options?: StatOptions): Promise<Stats>;
   /**
    * Asynchronously return `Stats` for `path`, without following symbolic links.
    *
@@ -785,7 +1037,8 @@ declare module "node:fs/promises" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function lstat(path: PathInput): Promise<Stats>;
+  export function lstat(path: PathInput, options: StatOptions & { bigint: true }): Promise<BigIntStats>;
+  export function lstat(path: PathInput, options?: StatOptions): Promise<Stats>;
   /**
    * Asynchronously read directory entry names.
    *
@@ -1209,8 +1462,111 @@ declare module "node:fs/promises" {
     /** Change file access and modification times. @since 0.0.0-alpha.12 */
     utimes: typeof utimes;
     /** Filesystem access and copy mode constants. @since 0.0.0-alpha.0 */
+    chown: typeof chown;
+    lchown: typeof lchown;
+    lchmod: typeof lchmod;
+    lutimes: typeof lutimes;
+    link: typeof link;
+    statfs: typeof statfs;
+    opendir: typeof opendir;
+    glob: typeof glob;
+    mkdtempDisposable: typeof mkdtempDisposable;
+    mkstemp: typeof mkstemp;
     readonly constants: FsConstants;
   };
+
+  /**
+   * Change file ownership.
+   * @example
+   * ```ts
+   * import { chown } from "node:fs/promises";
+   * await chown("/tmp/file", 1000, 1000);
+   * ```
+   */
+  export function chown(path: PathInput, uid: number, gid: number): Promise<void>;
+  /**
+   * Change ownership of a symlink itself.
+   * @example
+   * ```ts
+   * import { lchown } from "node:fs/promises";
+   * await lchown("/tmp/link", 1000, 1000);
+   * ```
+   */
+  export function lchown(path: PathInput, uid: number, gid: number): Promise<void>;
+  /**
+   * Change permissions of a symlink itself.
+   * @example
+   * ```ts
+   * import { lchmod } from "node:fs/promises";
+   * await lchmod("/tmp/link", 0o777);
+   * ```
+   */
+  export function lchmod(path: PathInput, mode: number | string): Promise<void>;
+  /**
+   * Set times of a symlink itself.
+   * @example
+   * ```ts
+   * import { lutimes } from "node:fs/promises";
+   * await lutimes("/tmp/link", new Date(), new Date());
+   * ```
+   */
+  export function lutimes(path: PathInput, atime: Date | number | string, mtime: Date | number | string): Promise<void>;
+  /**
+   * Create a hard link.
+   * @example
+   * ```ts
+   * import { link } from "node:fs/promises";
+   * await link("/tmp/a.txt", "/tmp/b.txt");
+   * ```
+   */
+  export function link(existingPath: PathInput, newPath: PathInput): Promise<void>;
+  /**
+   * Return filesystem statistics.
+   * @example
+   * ```ts
+   * import { statfs } from "node:fs/promises";
+   * const stats = await statfs("/tmp");
+   * ```
+   */
+  export function statfs(path: PathInput): Promise<StatFs>;
+  /**
+   * Open a directory for iteration.
+   * @example
+   * ```ts
+   * import { opendir } from "node:fs/promises";
+   * const dir = await opendir("/tmp");
+   * ```
+   */
+  export function opendir(path: PathInput, options?: { encoding?: string | null }): Promise<Dir>;
+  /**
+   * Match paths against a glob pattern. Returns an async iterable
+   * directly (not a promise), matching Node.
+   * @example
+   * ```ts
+   * import { glob } from "node:fs/promises";
+   * for await (const file of glob("/tmp/*.txt")) {}
+   * ```
+   */
+  export function glob(pattern: string | string[], options: { cwd?: string | URL; withFileTypes: true; exclude?: string[] | ((entry: string | Dirent) => boolean) }): AsyncIterableIterator<Dirent>;
+  export function glob(pattern: string | string[], options?: { cwd?: string | URL; withFileTypes?: boolean; exclude?: string[] | ((entry: string | Dirent) => boolean) }): AsyncIterableIterator<string>;
+  /**
+   * Create a disposable temp directory.
+   * @example
+   * ```ts
+   * import { mkdtempDisposable } from "node:fs/promises";
+   * const dir = await mkdtempDisposable("/tmp/dir-");
+   * ```
+   */
+  export function mkdtempDisposable(prefix: string): Promise<{ path: string; remove(): Promise<void>; [Symbol.asyncDispose](): Promise<void> }>;
+  /**
+   * Create a unique temp file, returning a handle.
+   * @example
+   * ```ts
+   * import { mkstemp } from "node:fs/promises";
+   * const handle = await mkstemp("/tmp/tmp-");
+   * ```
+   */
+  export function mkstemp(prefix: string): Promise<{ path: string; handle: FileHandle }>;
   /**
    * Default export object providing all `node:fs/promises` functions and `constants`.
    *

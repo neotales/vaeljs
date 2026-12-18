@@ -14,10 +14,10 @@ pub struct ReadOptions {
 
 /// Options controlling [`crate::fs::write_file`] and [`crate::fs::write_text_file`].
 ///
-/// Default values are `create: true`, `create_new: false`, and `append: false`,
-/// which creates the file if missing and truncates it if it already exists.
-/// Setting both `create_new` and `append` to `true` is rejected with
-/// [`crate::fs::FsErrorCode::InvalidArgument`].
+/// Default values are `create: true`, `create_new: false`, `append: false`,
+/// and `truncate: true`, which creates the file if missing and truncates it
+/// if it already exists. `create_new` combined with `append` is the
+/// exclusive-append combination (`"ax"`) and is permitted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WriteOptions {
     /// Create the file if it does not already exist (default: `true`).
@@ -27,6 +27,16 @@ pub struct WriteOptions {
     pub create_new: bool,
     /// Append writes to the end of the file instead of truncating it (default: `false`).
     pub append: bool,
+    /// Truncate an existing regular file to zero bytes before writing
+    /// (default: `true`). Ignored when `append` or `create_new` is set.
+    pub truncate: bool,
+    /// Extra platform `O_*` bits (`O_NOFOLLOW`, `O_DIRECTORY`,
+    /// `O_NONBLOCK`, `O_SYNC`, `O_DSYNC`, `O_CLOEXEC`, `O_NOCTTY`, and on
+    /// Linux `O_DIRECT`/`O_NOATIME`) forwarded verbatim to the host open
+    /// on Unix (default: `0`). Unrecognized bits fail with
+    /// [`crate::fs::FsErrorCode::InvalidArgument`] instead of being
+    /// silently discarded.
+    pub open_flags: u32,
 }
 
 impl Default for WriteOptions {
@@ -35,6 +45,8 @@ impl Default for WriteOptions {
             create: true,
             create_new: false,
             append: false,
+            truncate: true,
+            open_flags: 0,
         }
     }
 }
@@ -124,6 +136,9 @@ pub struct CpOptions {
     /// Preserve relative symlink target strings verbatim rather than resolving
     /// them against `src`'s parent directory (default: `false`).
     pub verbatim_symlinks: bool,
+    /// Copy access/modification timestamps from each source entry to its
+    /// destination (default: `false`).
+    pub preserve_timestamps: bool,
 }
 
 impl Default for CpOptions {
@@ -134,8 +149,31 @@ impl Default for CpOptions {
             error_on_exist: false,
             dereference: false,
             verbatim_symlinks: false,
+            preserve_timestamps: false,
         }
     }
+}
+
+/// Filesystem statistics returned by [`crate::fs::statfs`], mirroring Node's
+/// `fs.statfs` result fields.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FsStatFs {
+    /// Filesystem type ID.
+    pub fs_type: u64,
+    /// Preferred block size in bytes.
+    pub bsize: u64,
+    /// Fundamental block size in bytes.
+    pub frsize: u64,
+    /// Total data blocks.
+    pub blocks: u64,
+    /// Free blocks.
+    pub bfree: u64,
+    /// Free blocks available to unprivileged users.
+    pub bavail: u64,
+    /// Total file nodes.
+    pub files: u64,
+    /// Free file nodes.
+    pub ffree: u64,
 }
 
 /// Snapshot metadata returned by [`crate::fs::stat`], [`crate::fs::lstat`], and [`crate::fs::FdTable::fstat`].
@@ -186,6 +224,14 @@ pub struct FileInfo {
     pub blksize: u64,
     /// Allocated block count on Unix; `0` on Windows.
     pub blocks: u64,
+    /// Last access time in nanoseconds since the Unix epoch (NFS-20).
+    pub atime_ns: Option<i128>,
+    /// Last modification time in nanoseconds since the Unix epoch (NFS-20).
+    pub mtime_ns: Option<i128>,
+    /// Last status-change time in nanoseconds since the Unix epoch (NFS-20).
+    pub ctime_ns: Option<i128>,
+    /// Creation time in nanoseconds since the Unix epoch (NFS-20).
+    pub birthtime_ns: Option<i128>,
 }
 
 /// Type alias for [`FileInfo`] for `node:fs` stat/fstat callers.
