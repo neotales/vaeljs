@@ -4956,6 +4956,30 @@
             vaelCaptureAbortGet();
             vaelCaptureEventAdd();
             vaelCaptureEventRemove();
+            // `vael:keepass` eagerly resolves `vael:results` `ok`/`fail`
+            // at its first import so later guest poisoning cannot break
+            // `try*` Result construction. Build the results module here —
+            // inside this one-shot hook, which Rust invokes unconditionally
+            // right after the Web globals install AbortSignal/EventTarget
+            // and strictly before any user code (and before the builtin
+            // registry hooks are removed) — never at top-level shim
+            // evaluation. `ensureLazyGroup` destructures the messaging
+            // capture getters from the intrinsics bag, so running it
+            // before this hook would permanently latch those captures to
+            // null (AbortSignal/EventTarget do not exist yet during shim
+            // evaluation). Only when both groups are compiled in (both
+            // were registered by the time this hook runs); failure is
+            // ignored and lazy resolution can retry on first import.
+            if (
+                mapGet(lazyBuilders, "vael:results") !== undefined &&
+                mapGet(lazyBuilders, "vael:keepass") !== undefined
+            ) {
+                try {
+                    ensureLazyGroup("results");
+                } catch {
+                    // Lazy resolution on first `vael:keepass`/`vael:results` use retries.
+                }
+            }
         },
         writable: false,
         enumerable: false,
@@ -5111,27 +5135,6 @@
         enumerable: false,
         configurable: true,
     });
-
-    // `vael:keepass` eagerly resolves `vael:results` `ok`/`fail` at its
-    // first import so later guest poisoning cannot break `try*` Result
-    // construction. Build the results module now, at the end of
-    // bootstrap (all intrinsics above are initialized) and still before
-    // any user code runs, so import-time resolution never evaluates the
-    // results installer under poisoned globals (e.g. a replaced
-    // `WeakSet.prototype.add` or `Function.prototype.call`). Mirrors
-    // Lite's eager `ensure_results`. Only when both groups are compiled
-    // in (both were registered above); failure is ignored and lazy
-    // resolution can retry on first import.
-    if (
-        mapGet(lazyBuilders, "vael:results") !== undefined &&
-        mapGet(lazyBuilders, "vael:keepass") !== undefined
-    ) {
-        try {
-            ensureLazyGroup("results");
-        } catch {
-            // Lazy resolution on first `vael:keepass`/`vael:results` use retries.
-        }
-    }
 
     Object.defineProperty(globalThis, "Vael", {
         value: Object.freeze({ engine, getBuiltInModule, getBuiltInModulesList }),

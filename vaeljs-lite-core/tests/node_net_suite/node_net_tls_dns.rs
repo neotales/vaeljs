@@ -962,6 +962,7 @@ fn quic_datagram_receive_pressure_stays_bounded() {
     let ready_file = path_js("ready");
     let fresh_file = path_js("fresh");
     let done_file = path_js("done");
+    let fail_file = path_js("fail");
 
     let receiver_script = format!(
         r#"
@@ -974,6 +975,7 @@ const addrFile = {addr_file};
 const readyFile = {ready_file};
 const freshFile = {fresh_file};
 const doneFile = {done_file};
+const failFile = {fail_file};
 
 function sleep(ms) {{
     return new Promise((resolve) => timers.setTimeout(resolve, ms));
@@ -989,11 +991,20 @@ function withTimeout(promise, ms, message) {{
     }});
 }}
 
+// Atomic signal files: rename a fully-written temp file over the
+// target so a polling peer never observes an empty partial write.
+function writeAtomic(file, data) {{
+    const tmp = `${{file}}.tmp`;
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, file);
+}}
+let endpoint = null;
+try {{
 let resolveServerSession;
 const serverSessionPromise = new Promise((resolve) => {{ resolveServerSession = resolve; }});
 let resolveGrow;
 const growDone = new Promise((resolve) => {{ resolveGrow = resolve; }});
-const endpoint = await listen((session) => {{
+endpoint = await listen((session) => {{
     session.on("error", () => {{}});
     session.on("stream", (stream) => {{
         stream.on("error", () => {{}});
@@ -1009,7 +1020,7 @@ const endpoint = await listen((session) => {{
     certs: [{cert_js}],
     keys: [{key_js}],
 }});
-fs.writeFileSync(addrFile, endpoint.address);
+writeAtomic(addrFile, endpoint.address);
 const serverSession = await serverSessionPromise;
 await serverSession.opened;
 await growDone;
@@ -1021,10 +1032,14 @@ const onBurstDatagram = (data) => {{
     burstBytes += data.byteLength;
 }};
 serverSession.on("datagram", onBurstDatagram);
-fs.writeFileSync(readyFile, "1");
+writeAtomic(readyFile, "1");
 // Receiver is not draining while the independent sender pumps the burst.
 const spinUntil = Date.now() + 1600;
-while (Date.now() < spinUntil) {{}}
+while (Date.now() < spinUntil) {{
+    if (fs.existsSync(failFile)) break;
+}}
+const senderFailure = fs.existsSync(failFile) ? fs.readFileSync(failFile, "utf8") : "";
+assert.equal(senderFailure, "", `sender failed before the burst settled: ${{senderFailure}}`);
 let lastCount = -1;
 let stable = 0;
 for (let i = 0; i < 200 && stable < 3; i++) {{
@@ -1047,13 +1062,22 @@ assert.ok(
 await sleep(300);
 
 const freshPromise = new Promise((resolve) => serverSession.once("datagram", resolve));
-fs.writeFileSync(freshFile, "1");
+writeAtomic(freshFile, "1");
 const fresh = await withTimeout(freshPromise, 5000, "fresh datagram timed out");
 assert.equal(fresh.byteLength, 1024);
 assert.equal(fresh[0], 0);
 assert.equal(fresh[fresh.length - 1], 0xff);
-fs.writeFileSync(doneFile, "1");
-await endpoint.close();
+writeAtomic(doneFile, "1");
+}} catch (error) {{
+    try {{ writeAtomic(failFile, String(error && error.message || error)); }} catch {{}}
+    throw error;
+}} finally {{
+    if (endpoint !== null) {{
+        try {{
+            await withTimeout(endpoint.close(), 5000, "receiver endpoint close timed out");
+        }} catch {{}}
+    }}
+}}
 "#
     );
 
@@ -1067,21 +1091,40 @@ const addrFile = {addr_file};
 const readyFile = {ready_file};
 const freshFile = {fresh_file};
 const doneFile = {done_file};
+const failFile = {fail_file};
 
+// Atomic signal files: rename a fully-written temp file over the
+// target so a polling peer never observes an empty partial write.
+function writeAtomic(file, data) {{
+    const tmp = `${{file}}.tmp`;
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, file);
+}}
 function sleep(ms) {{
     return new Promise((resolve) => timers.setTimeout(resolve, ms));
 }}
+function receiverFailure() {{
+    return fs.existsSync(failFile) ? fs.readFileSync(failFile, "utf8") : null;
+}}
 async function waitForFile(file, label) {{
     for (let i = 0; i < 1000; i++) {{
-        if (fs.existsSync(file)) return;
+        const failure = receiverFailure();
+        if (failure !== null) throw new Error(`receiver failed: ${{failure}}`);
+        // addrFile carries data, not just presence: never hand an
+        // empty (still-being-written) address to connect().
+        if (fs.existsSync(file) && (file !== addrFile || fs.readFileSync(file, "utf8").length > 0)) return;
         await sleep(10);
     }}
+    const failure = receiverFailure();
+    if (failure !== null) throw new Error(`receiver failed: ${{failure}}`);
     throw new Error(`timed out waiting for ${{label}}`);
 }}
 
+let session = null;
+try {{
 await waitForFile(addrFile, "address");
 const address = fs.readFileSync(addrFile, "utf8");
-const session = await connect(address, {{
+session = await connect(address, {{
     alpn: "vael-quic-pressure",
     ca: [{ca_js}],
     servername: "localhost",
@@ -1110,7 +1153,16 @@ const freshPayload = new Uint8Array(1024);
 for (let i = 0; i < freshPayload.length; i++) freshPayload[i] = i & 0xff;
 await session.sendDatagram(freshPayload);
 await waitForFile(doneFile, "done");
-await session.close();
+}} catch (error) {{
+    try {{ writeAtomic(failFile, String(error && error.message || error)); }} catch {{}}
+    throw error;
+}} finally {{
+    if (session !== null) {{
+        try {{
+            await session.close();
+        }} catch {{}}
+    }}
+}}
 "#
     );
 

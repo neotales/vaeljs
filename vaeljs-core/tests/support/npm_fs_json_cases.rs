@@ -32,7 +32,7 @@ fn npm_virtual_fs_is_confined_and_read_only() {
                     throw new Error("inconsistent CommonJS filename or cache key");
                 }
                 const manifest = require.resolve("./package.json");
-                if (manifest !== path.posix.join(__dirname, "package.json") ||
+                if (manifest !== path.join(__dirname, "package.json") ||
                     JSON.parse(fs.readFileSync(manifest, "utf8")).name !== "@fixture/fs") {
                     throw new Error("require.resolve did not return a readable virtual filename");
                 }

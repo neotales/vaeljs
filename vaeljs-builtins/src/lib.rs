@@ -316,6 +316,19 @@ mod tests {
             assert_eq!(module("vael:log").map(|b| b.specifier), Some("vael:log"));
             assert!(module("log").is_none());
             assert_eq!(telemetry::LOG_MODULE.backend, Backend::Ecmascript);
+            assert_eq!(
+                module("vael:log/json").map(|b| b.specifier),
+                Some("vael:log/json")
+            );
+            assert_eq!(telemetry::LOG_JSON_MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+        {
+            assert_eq!(
+                module("vael:log/file").map(|b| b.specifier),
+                Some("vael:log/file")
+            );
+            assert_eq!(telemetry::LOG_FILE_MODULE.backend, Backend::Ecmascript);
         }
         #[cfg(not(feature = "vael-log"))]
         {
@@ -680,6 +693,8 @@ mod tests {
                 | "vael:slices"
                 | "vael:test"
                 | "vael:log"
+                | "vael:log/json"
+                | "vael:log/file"
                 | "vael:trace"
                 | "vael:metrics"
                 | "vael:otel" => {

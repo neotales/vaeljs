@@ -36,6 +36,7 @@
 //!   the entry broken: later writes/flushes return an I/O error
 //!   instead of panicking.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Write as _};
@@ -227,6 +228,11 @@ impl LogFileTable {
     /// * Fails with [`LogFileError::TooManyHandles`] at the bound.
     pub fn open(&mut self, path: &Path, opts: &LogFileOptions) -> Result<u32> {
         let opts = opts.validated()?;
+        // Rewrite only macOS's immutable root symlinks (`/var`, `/tmp`,
+        // `/etc`) before any ancestor validation; every remaining
+        // component is still pinned and verified below.
+        let normalized = apply_macos_root_symlink_normalization(path);
+        let path: &Path = &normalized;
         validate_path(path)?;
         if self.handles.len() >= MAX_LOG_FILE_HANDLES {
             return Err(LogFileError::TooManyHandles);
@@ -349,6 +355,190 @@ fn path_is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| is_symlink_or_reparse(&meta))
 }
 
+/// Pure prefix rewrite for macOS's OS-immutable root symlinks.
+///
+/// Only an absolute path whose first normal component is literally
+/// `var`, `tmp`, or `etc` is rewritten (`/<comp>/rest` ->
+/// `/private/<comp>/rest`); every other path is returned untouched.
+/// This helper performs no filesystem access, so it is unit-testable on
+/// any platform; the runtime filesystem check that gates its use on
+/// macOS lives in [`apply_macos_root_symlink_normalization`]. No other
+/// symlink anywhere in the path is followed or canonicalized here:
+/// every component under the rewritten prefix and the final filename
+/// are still walked and pinned with strict `O_NOFOLLOW` checks.
+#[cfg(any(
+    test,
+    all(
+        target_os = "macos",
+        any(
+            feature = "archive",
+            feature = "env",
+            feature = "exec",
+            feature = "fetch",
+            feature = "fs",
+            feature = "os",
+            feature = "unix",
+            feature = "linux",
+            feature = "freebsd",
+            feature = "darwin-plist",
+            feature = "win32-pe",
+            feature = "keepass"
+        )
+    )
+))]
+fn normalize_macos_root_symlink(path: &Path) -> Cow<'_, Path> {
+    if !path.is_absolute() {
+        return Cow::Borrowed(path);
+    }
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Cow::Borrowed(path);
+    }
+    let Some(Component::Normal(first)) = components.next() else {
+        return Cow::Borrowed(path);
+    };
+    let Some(first) = first.to_str() else {
+        return Cow::Borrowed(path);
+    };
+    if !matches!(first, "var" | "tmp" | "etc") {
+        return Cow::Borrowed(path);
+    }
+    let rest = path
+        .strip_prefix(format!("/{first}"))
+        .unwrap_or_else(|_| Path::new(""));
+    let mut rewritten = PathBuf::from("/private");
+    rewritten.push(first);
+    rewritten.push(rest);
+    Cow::Owned(rewritten)
+}
+
+/// Applies [`normalize_macos_root_symlink`] only when the injectable
+/// `read_link` reports that `/<comp>` is a symlink to `private/<comp>`
+/// (written either relative or absolute). A non-symlink (`None`) or a
+/// symlink to anywhere else fails closed with the path untouched, so
+/// this helper never widens accepted prefixes on its own. Testable on
+/// any platform via the closure; production passes
+/// `macos_root_read_link`.
+#[cfg(any(
+    test,
+    all(
+        target_os = "macos",
+        any(
+            feature = "archive",
+            feature = "env",
+            feature = "exec",
+            feature = "fetch",
+            feature = "fs",
+            feature = "os",
+            feature = "unix",
+            feature = "linux",
+            feature = "freebsd",
+            feature = "darwin-plist",
+            feature = "win32-pe",
+            feature = "keepass"
+        )
+    )
+))]
+fn normalize_macos_root_symlink_with<F>(path: &Path, mut read_link: F) -> Cow<'_, Path>
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
+    if !path.is_absolute() {
+        return Cow::Borrowed(path);
+    }
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Cow::Borrowed(path);
+    }
+    let Some(Component::Normal(first)) = components.next() else {
+        return Cow::Borrowed(path);
+    };
+    let Some(first) = first.to_str() else {
+        return Cow::Borrowed(path);
+    };
+    if !matches!(first, "var" | "tmp" | "etc") {
+        return Cow::Borrowed(path);
+    }
+    match read_link(first) {
+        Some(target)
+            if target == Path::new(&format!("private/{first}"))
+                || target == Path::new(&format!("/private/{first}")) =>
+        {
+            normalize_macos_root_symlink(path)
+        }
+        _ => Cow::Borrowed(path),
+    }
+}
+
+/// Production `read_link` for [`normalize_macos_root_symlink_with`]:
+/// `Some(target)` only when `/<comp>` exists and is a symlink,
+/// otherwise `None` (missing, unreadable, or not a symlink).
+#[cfg(all(
+    target_os = "macos",
+    any(
+        feature = "archive",
+        feature = "env",
+        feature = "exec",
+        feature = "fetch",
+        feature = "fs",
+        feature = "os",
+        feature = "unix",
+        feature = "linux",
+        feature = "freebsd",
+        feature = "darwin-plist",
+        feature = "win32-pe",
+        feature = "keepass"
+    )
+))]
+fn macos_root_read_link(comp: &str) -> Option<PathBuf> {
+    let root = format!("/{comp}");
+    let meta = std::fs::symlink_metadata(&root).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    std::fs::read_link(&root).ok()
+}
+
+/// Applies [`normalize_macos_root_symlink`] on macOS only when the
+/// first component is verified at runtime to be the OS-immutable root
+/// symlink (`/var` -> `/private/var`, `/tmp` -> `/private/tmp`,
+/// `/etc` -> `/private/etc`) AND the `libc` dirfd-pinned
+/// implementation (`pin_parent_libc`) is compiled in — the exact same
+/// `#[cfg(all(target_os = "macos", any(feature = "archive",
+/// feature = "env", feature = "exec", feature = "fetch",
+/// feature = "fs", feature = "os", feature = "unix",
+/// feature = "linux", feature = "freebsd",
+/// feature = "darwin-plist", feature = "win32-pe",
+/// feature = "keepass")))]` predicate. In macOS builds without
+/// `libc` this fails closed (`Cow::Borrowed(path)`) so the
+/// path-based fallback never widens accepted prefixes; it is also a
+/// no-op on every other platform. The rewrite touches only that root
+/// component; all remaining components and the final filename remain
+/// subject to strict `O_NOFOLLOW` pinning and post-open verification.
+fn apply_macos_root_symlink_normalization(path: &Path) -> Cow<'_, Path> {
+    #[cfg(all(
+        target_os = "macos",
+        any(
+            feature = "archive",
+            feature = "env",
+            feature = "exec",
+            feature = "fetch",
+            feature = "fs",
+            feature = "os",
+            feature = "unix",
+            feature = "linux",
+            feature = "freebsd",
+            feature = "darwin-plist",
+            feature = "win32-pe",
+            feature = "keepass"
+        )
+    ))]
+    {
+        return normalize_macos_root_symlink_with(path, macos_root_read_link);
+    }
+    Cow::Borrowed(path)
+}
+
 /// Post-open verification shared by open and rotation reopen:
 /// regular file only, never a symlink/reparse point, single link.
 fn verify_opened_file(file: &File) -> Result<Metadata> {
@@ -389,6 +579,8 @@ fn verify_opened_file(file: &File) -> Result<Metadata> {
     )
 )))]
 fn verify_ancestors(path: &Path) -> Result<()> {
+    let normalized = apply_macos_root_symlink_normalization(path);
+    let path: &Path = &normalized;
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     let mut current = PathBuf::new();
     for component in parent.components() {
@@ -429,6 +621,8 @@ fn verify_ancestors(path: &Path) -> Result<()> {
 
 /// Pins the parent directory of `path` at open time.
 fn pin_parent(path: &Path) -> Result<PinnedDir> {
+    let normalized = apply_macos_root_symlink_normalization(path);
+    let path: &Path = &normalized;
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     let parent_path = if parent.as_os_str().is_empty() {
         PathBuf::from(".")
@@ -558,6 +752,8 @@ fn pin_parent_libc(path: &Path) -> Result<std::os::fd::OwnedFd> {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    let normalized = apply_macos_root_symlink_normalization(path);
+    let path: &Path = &normalized;
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     let absolute = parent.is_absolute();
     let start = cstring(if absolute { b"/" } else { b"." })?;
@@ -1403,6 +1599,204 @@ mod tests {
             table.open(&dir.join("b.log"), &bad_files),
             Err(LogFileError::InvalidArgument { .. })
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_root_symlink_prefix_rewrite() {
+        // Only a leading `var`/`tmp`/`etc` component is rewritten.
+        assert_eq!(
+            normalize_macos_root_symlink(Path::new("/var/folders/x/app.log")).into_owned(),
+            PathBuf::from("/private/var/folders/x/app.log")
+        );
+        assert_eq!(
+            normalize_macos_root_symlink(Path::new("/tmp/app.log")).into_owned(),
+            PathBuf::from("/private/tmp/app.log")
+        );
+        assert_eq!(
+            normalize_macos_root_symlink(Path::new("/etc/app.log")).into_owned(),
+            PathBuf::from("/private/etc/app.log")
+        );
+        // Already-private, non-root, relative, and lookalike prefixes
+        // are left untouched.
+        for untouched in [
+            "/private/var/app.log",
+            "/users/var/app.log",
+            "var/app.log",
+            "/var2/app.log",
+        ] {
+            assert_eq!(
+                normalize_macos_root_symlink(Path::new(untouched)).into_owned(),
+                PathBuf::from(untouched),
+                "{untouched} must not be rewritten"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_root_symlink_prefix_edge_cases() {
+        // A bare root component or a trailing slash rewrites cleanly
+        // to `/private/<comp>` without panicking (no file component is
+        // invented and no `..`/empty component leaks through).
+        for (input, expected) in [
+            ("/var", "/private/var"),
+            ("/var/", "/private/var"),
+            ("/tmp", "/private/tmp"),
+            ("/tmp/", "/private/tmp"),
+            ("/etc", "/private/etc"),
+            ("/etc/", "/private/etc"),
+        ] {
+            assert_eq!(
+                normalize_macos_root_symlink(Path::new(input)).into_owned(),
+                PathBuf::from(expected),
+                "{input} must rewrite cleanly to {expected}"
+            );
+            assert_eq!(
+                normalize_macos_root_symlink_with(Path::new(input), |root| {
+                    Some(PathBuf::from(format!("private/{root}")))
+                })
+                .into_owned(),
+                PathBuf::from(expected),
+                "{input} through the gate must rewrite cleanly to {expected}"
+            );
+        }
+        // Directory targets are rejected cleanly, never panicked on:
+        // `validate_path` refuses a path naming no file, and `open`
+        // refuses the rewritten root directories themselves (they are
+        // directories on macOS and absent-as-files elsewhere).
+        assert!(matches!(
+            validate_path(Path::new("/")),
+            Err(LogFileError::InvalidArgument { .. })
+        ));
+        let mut table = LogFileTable::new();
+        for input in ["/var", "/var/", "/tmp/", "/etc/"] {
+            let normalized = normalize_macos_root_symlink(Path::new(input));
+            let err = table
+                .open(&normalized, &LogFileOptions::default())
+                .expect_err("rewritten root directory target must be rejected cleanly");
+            assert!(
+                matches!(
+                    err,
+                    LogFileError::InvalidArgument { .. } | LogFileError::Io(_)
+                ),
+                "{input} -> {} must fail cleanly, got {err:?}",
+                normalized.display()
+            );
+        }
+        // A plain temporary directory used as the log path is likewise
+        // rejected cleanly by `open`.
+        let dir = scratch_dir("dir-target-edge");
+        let err = table
+            .open(&dir, &LogFileOptions::default())
+            .expect_err("directory target must be rejected cleanly");
+        assert!(
+            matches!(
+                err,
+                LogFileError::InvalidArgument { .. } | LogFileError::Io(_)
+            ),
+            "got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(table.is_empty(), "rejected opens must not leak handles");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_root_symlink_gate_requires_os_symlink_target() {
+        let path = Path::new("/var/folders/x/app.log");
+        // (a) Symlink to `private/var` (relative or absolute) rewrites.
+        for target in ["private/var", "/private/var"] {
+            assert_eq!(
+                normalize_macos_root_symlink_with(path, |root| {
+                    assert_eq!(root, "var");
+                    Some(PathBuf::from(target))
+                })
+                .into_owned(),
+                PathBuf::from("/private/var/folders/x/app.log"),
+                "symlink to {target} must rewrite"
+            );
+        }
+        // The gated helper also honours the other root components.
+        assert_eq!(
+            normalize_macos_root_symlink_with(Path::new("/tmp/app.log"), |root| {
+                assert_eq!(root, "tmp");
+                Some(PathBuf::from(format!("private/{root}")))
+            })
+            .into_owned(),
+            PathBuf::from("/private/tmp/app.log")
+        );
+        // (b) Non-symlink (`None`) does NOT rewrite: fail closed.
+        assert_eq!(
+            normalize_macos_root_symlink_with(path, |_| None).into_owned(),
+            PathBuf::from("/var/folders/x/app.log"),
+            "non-symlink root must not be rewritten"
+        );
+        // (c) Symlink pointing elsewhere does NOT rewrite, even when
+        // the target merely ends in the same component name.
+        for target in [
+            "attacker/var",
+            "/private/attacker",
+            "private/tmp",
+            "../private/var",
+            "var",
+        ] {
+            assert_eq!(
+                normalize_macos_root_symlink_with(path, |_| Some(PathBuf::from(target)))
+                    .into_owned(),
+                PathBuf::from("/var/folders/x/app.log"),
+                "symlink to {target} must not be rewritten"
+            );
+        }
+        // A non-root component is never rewritten, whatever the
+        // injected read_link reports.
+        assert_eq!(
+            normalize_macos_root_symlink_with(Path::new("/users/var/app.log"), |_| Some(
+                PathBuf::from("private/users")
+            ))
+            .into_owned(),
+            PathBuf::from("/users/var/app.log")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_symlink_inside_temp_dir_is_refused_on_open() {
+        // `scratch_dir` lives under `std::env::temp_dir()` — on macOS
+        // that is `/var/folders/...`, which the gate rewrites to
+        // `/private/var/folders/...` before pinning. A user-created
+        // symlink directory or leaf symlink *inside* that (rewritten)
+        // tree must still fail with `SymlinkRefused`: only the
+        // immutable root component is exempted, nothing beneath it.
+        let dir = scratch_dir("temp-symlink-guard");
+        let real = dir.join("real");
+        std::fs::create_dir(&real).expect("create real dir");
+        let target = dir.join("real.log");
+        std::fs::write(&target, "secret\n").expect("seed target");
+        let mut table = LogFileTable::new();
+        // Leaf symlink inside the temp dir.
+        let leaf = dir.join("leaf.log");
+        std::os::unix::fs::symlink(&target, &leaf).expect("create leaf symlink");
+        let err = table
+            .open(&leaf, &LogFileOptions::default())
+            .expect_err("leaf symlink in temp dir must be refused");
+        assert!(matches!(err, LogFileError::SymlinkRefused), "got {err:?}");
+        // Symlink-directory ancestor inside the temp dir.
+        let link_dir = dir.join("linkdir");
+        std::os::unix::fs::symlink(&real, &link_dir).expect("create dir symlink");
+        let err = table
+            .open(&link_dir.join("app.log"), &LogFileOptions::default())
+            .expect_err("symlink ancestor in temp dir must be refused");
+        assert!(matches!(err, LogFileError::SymlinkRefused), "got {err:?}");
+        assert!(
+            !real.join("app.log").exists(),
+            "no file created through the symlinked dir"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target intact"),
+            "secret\n"
+        );
+        assert!(table.is_empty(), "refused opens must not leak handles");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

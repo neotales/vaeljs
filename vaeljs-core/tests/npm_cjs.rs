@@ -3237,7 +3237,7 @@ if (!res.strictMod || !res.strictMod.strictBareThis) throw new Error("directive 
 for (const mod of [res, res.strictMod]) {
     if (!mod.self || mod.ok !== 1 || mod.buffer !== "function"
         || typeof mod.file !== "string" || !mod.file.endsWith(".js")
-        || typeof mod.dir !== "string" || !mod.file.startsWith(mod.dir + "/")) {
+        || typeof mod.dir !== "string" || !(mod.file.startsWith(mod.dir + "/") || mod.file.startsWith(mod.dir + "\\"))) {
         throw new Error("bare var wrapper binding redeclaration failed");
     }
 }

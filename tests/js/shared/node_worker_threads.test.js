@@ -2240,6 +2240,30 @@ workerTest("TypedArray.prototype length getter never observes private claimed bi
         `,
         { eval: true },
     );
+    // Attach the first-message listener synchronously, in the same turn
+    // as `new Worker(...)` and before the poisoned `length` getter or
+    // the synchronous receiveMessageOnPort section below. The worker
+    // posts its first message as soon as it starts; attaching
+    // `eventOnce` only after that section (as before) races worker
+    // startup — on Windows Lite the message could be dispatched before
+    // any listener existed and was lost, hanging this test until its
+    // 20s timeout. The local `eventOnce` helper never rejects, so race
+    // it against an `error` promise (and record the error explicitly)
+    // so a startup failure surfaces here instead of as a bare timeout.
+    // The `taProto.length` poison installed below intentionally stays
+    // in effect across the awaited decode: asserting `seen` stays empty
+    // after this message is exactly what this test checks.
+    let workerError = null;
+    const firstMsgPromise = Promise.race([
+        eventOnce(worker, "message"),
+        eventOnce(worker, "error").then(([err]) => {
+            workerError = err;
+            throw err;
+        }),
+    ]);
+    worker.on("error", (err) => {
+        workerError = err;
+    });
 
     const seen = [];
     Object.defineProperty(taProto, "length", {
@@ -2265,7 +2289,8 @@ workerTest("TypedArray.prototype length getter never observes private claimed bi
         assert.strictEquals(ack && ack.message, "ok-claimed");
         expectCode(() => unclaimedPort.port2.postMessage("probe"), "ERR_CLOSED_MESSAGE_PORT");
 
-        const [wmsg] = await eventOnce(worker, "message");
+        const [wmsg] = await firstMsgPromise;
+        assert.strictEquals(workerError, null);
         assert.strictEquals(seen.length, 0, "worker decode leaked private claimed/filled Uint8Array");
         assert.ok(wmsg && wmsg.used);
         wmsg.used.postMessage("ack");

@@ -109,6 +109,12 @@ fn fixture_traces_batch() -> Batch {
             message: Some("boom".to_owned()),
         }),
         flags: 1,
+        scope: Scope {
+            name: "vael:trace".to_owned(),
+            version: None,
+            attributes: Vec::new(),
+            dropped_attributes_count: 0,
+        },
     };
     let span2 = EndedSpan {
         trace_id: decode_hex("0a0b0c0d0e0f10111213141516171819")
@@ -132,6 +138,12 @@ fn fixture_traces_batch() -> Batch {
             message: None,
         }),
         flags: 0,
+        scope: Scope {
+            name: "worker".to_owned(),
+            version: Some("2.0.0".to_owned()),
+            attributes: vec![kv("scope.attr", AttrValue::String("v".to_owned()))],
+            dropped_attributes_count: 1,
+        },
     };
     Batch::Traces {
         resource: res,

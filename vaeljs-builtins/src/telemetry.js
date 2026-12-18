@@ -54,7 +54,6 @@ function installVaelTelemetry(host, promiseHooks) {
     const arraySort = P.arraySort || Function.prototype.call.bind(Array.prototype.sort);
     const arrayJoin = P.arrayJoin || Function.prototype.call.bind(Array.prototype.join);
     const arrayIncludes = P.arrayIncludes || Function.prototype.call.bind(Array.prototype.includes);
-    const arrayFrom = P.arrayFrom || Array.from;
     const mapGet = P.mapGet || Function.prototype.call.bind(Map.prototype.get);
     const mapSet = P.mapSet || Function.prototype.call.bind(Map.prototype.set);
     const mapHas = P.mapHas || Function.prototype.call.bind(Map.prototype.has);
@@ -104,7 +103,6 @@ function installVaelTelemetry(host, promiseHooks) {
     const stringSplit = P.stringSplit || Function.prototype.call.bind(String.prototype.split);
     const stringReplace = P.stringReplace || Function.prototype.call.bind(String.prototype.replace);
     const stringPadEnd = P.stringPadEnd || Function.prototype.call.bind(String.prototype.padEnd);
-    const stringPadStart = P.stringPadStart || Function.prototype.call.bind(String.prototype.padStart);
     const stringFromCharCode = P.stringFromCharCode || String.fromCharCode;
     const dateToIsoString = P.dateToIsoString || Function.prototype.call.bind(Date.prototype.toISOString);
     const DateCtor = P.Date || Date;
