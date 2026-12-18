@@ -25,11 +25,11 @@
 //!   post-open verification runs in both open and rotation reopen.
 //! * **Owner-only creation.** New files are created with mode `0o600`
 //!   on Unix.
-//! * **Bounded handles.** At most [`MAX_LOG_FILE_HANDLES`] files may be
+//! * **Bounded handles.** At most `MAX_LOG_FILE_HANDLES` files may be
 //!   open in one table; surplus opens fail closed. Handles are closed
 //!   by `close`, `close_all`, or table drop (runtime teardown).
 //! * **Bounded writes.** Each `write` is capped at
-//!   [`MAX_LOG_LINE_BYTES`] bytes; larger lines are rejected cleanly.
+//!   `MAX_LOG_LINE_BYTES` bytes; larger lines are rejected cleanly.
 //! * **Bounded rotation.** Optional size-based rotation renames
 //!   `path` -> `path.1` -> ... -> `path.N` (`max_bytes` in
 //!   `1024..=1 GiB`, `max_files` in `1..=20`). A failed rotation marks
@@ -1602,6 +1602,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn macos_root_symlink_prefix_rewrite() {
         // Only a leading `var`/`tmp`/`etc` component is rewritten.

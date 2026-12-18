@@ -1546,7 +1546,7 @@ if (driver.asyncCode !== "ERR_REQUIRE_ASYNC_MODULE") throw new Error("async " + 
 if (shim.fromUrl !== "box" || shim.fromVirtual !== "box") {
   throw new Error("createRequire " + shim.fromUrl + " " + shim.fromVirtual);
 }
-if (!shim.dir.includes("/__vael_npm__/")) throw new Error("virtual dir " + shim.dir);
+if (!shim.dir.replaceAll("\\", "/").includes("/__vael_npm__/")) throw new Error("virtual dir " + shim.dir);
 const scheme = shim.badScheme();
 if (!scheme.includes("ERR_INVALID_URL_SCHEME")) throw new Error("scheme " + scheme);
 let userDenied = false;

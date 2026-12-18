@@ -9,6 +9,11 @@ const asset = join(root, "data", "nested", "message.txt");
 const backslashes = asset.replaceAll("/", "\\");
 const manifest = join(root, "package.json");
 const slashRoot = root.replaceAll("\\", "/");
+const slashAsset = asset.replaceAll("\\", "/");
+// On Windows `slashRoot` is `D:/__vael_npm__/...`; strip the drive
+// letter before building rooted `/./...` paths so no `:` is sliced
+// into the middle of the path (`/./:/__vael_npm__/...` is invalid).
+const virtualNoDrive = slashRoot.replace(/^[A-Za-z]:/, "");
 const missing = `${slashRoot}/../0/data/nested/message.txt`;
 const callback = (fn, ...args) => new Promise((resolve, reject) => {
     fn(...args, (error, value) => error ? reject(error) : resolve(value));
@@ -29,7 +34,7 @@ async function rejects(code, operation) {
 check(fs.readFileSync(backslashes, "utf8") === "hello", "sync read");
 check(fs.readFileSync(new URL("./data/nested/message.txt", import.meta.url), "utf8") === "hello", "URL read");
 check(await callback(fs.readFile, asset, "utf8") === "hello", "callback read");
-check(await promises.readFile(`${root}/data/../data/./nested/message.txt`, "utf8") === "hello", "promise read");
+check(await promises.readFile(`${slashRoot}/data/../data/./nested/message.txt`, "utf8") === "hello", "promise read");
 const stat = fs.statSync(asset);
 check(stat.isFile() && stat.size === 5 && (stat.mode & 0o777) === 0o444, "file stat");
 const dir = await callback(fs.lstat, join(root, "data"));
@@ -38,12 +43,12 @@ check((await promises.stat(root)).isDirectory(), "package root stat");
 check(fs.existsSync(manifest) && !fs.existsSync(missing), "exists");
 await rejects("ENOENT", () => promises.stat(missing));
 await rejects("ENOENT", () => promises.readFile("/__vael_npm__"));
-await rejects("ENOENT", () => promises.stat(`/./${slashRoot.slice(1)}/package.json`));
-await rejects("ENOENT", () => promises.readFile(slashRoot.replace("/0", "/p00000000000000000000000000000000") + "/package.json"));
-await rejects("ENOENT", () => promises.readFile(`${root}/not-present`));
+await rejects("ENOENT", () => promises.stat(`/./${virtualNoDrive.slice(1)}/package.json`));
+await rejects("ENOENT", () => promises.readFile(slashRoot.replace(/\/0$/, "/p00000000000000000000000000000000") + "/package.json"));
+await rejects("ENOENT", () => promises.readFile(`${slashRoot}/not-present`));
 for (const suffix of ["/.", "/child"]) {
-    await rejects("ENOTDIR", () => fs.statSync(asset + suffix));
-    await rejects("ENOTDIR", () => promises.stat(asset + suffix));
+    await rejects("ENOTDIR", () => fs.statSync(slashAsset + suffix));
+    await rejects("ENOTDIR", () => promises.stat(slashAsset + suffix));
 }
 fs.accessSync(asset, fs.constants.R_OK);
 await callback(fs.access, root, fs.constants.X_OK);
@@ -53,10 +58,10 @@ const names = fs.readdirSync(root);
 check(names.join(",") === "check.cjs,data,index.mjs,package.json", "direct sorted readdir");
 const entries = await callback(fs.readdir, root, { recursive: true, withFileTypes: true });
 check(entries.map(e => e.name).join(",") === "check.cjs,data,nested,message.txt,index.mjs,package.json", "recursive sorted readdir");
-check(entries[2].isDirectory() && entries[3].isFile() && entries[3].parentPath.endsWith("/data/nested"), "recursive dirents");
-check((await promises.readdir(`${root}/data`, { recursive: true })).join(",") === "nested,nested/message.txt", "recursive relative names");
+check(entries[2].isDirectory() && entries[3].isFile() && entries[3].parentPath.replaceAll("\\", "/").endsWith("/data/nested"), "recursive dirents");
+check((await promises.readdir(`${slashRoot}/data`, { recursive: true })).join(",").replaceAll("\\", "/") === "nested,nested/message.txt", "recursive relative names");
 const canonical = fileURLToPath(new URL("./data/nested/message.txt", import.meta.url));
-check(await callback(fs.realpath, `${root}/./data/nested/message.txt`) === canonical, "canonical realpath");
+check((await callback(fs.realpath, `${slashRoot}/./data/nested/message.txt`)).replaceAll("\\", "/") === canonical.replaceAll("\\", "/"), "canonical realpath");
 const bytes = new Uint8Array(3);
 const fd = fs.openSync(asset, "r");
 try {
@@ -128,7 +133,7 @@ try {
     snapshot = await promises.open(asset);
     for (const recursive of [false, true]) {
         const listing = await callback(fs.readdir, join(root, "data"), { recursive });
-        check(listing?.join(",") === (recursive ? "nested,nested/message.txt" : "nested"),
+        check(listing?.join(",")?.replaceAll("\\", "/") === (recursive ? "nested,nested/message.txt" : "nested"),
             "async npm readdir ignores inherited then");
     }
 } finally {
@@ -142,11 +147,11 @@ try {
 for (const operation of [
     () => fs.writeFileSync(asset, "changed"),
     () => callback(fs.appendFile, asset, "changed"),
-    () => promises.mkdir(`${root}/new`),
-    () => promises.rm(`${root}/missing`, { force: true }),
+    () => promises.mkdir(`${slashRoot}/new`),
+    () => promises.rm(`${slashRoot}/missing`, { force: true }),
     () => fs.rmdirSync(root),
     () => promises.unlink(asset),
-    () => callback(fs.rename, manifest, `${root}/moved`),
+    () => callback(fs.rename, manifest, `${slashRoot}/moved`),
     () => promises.copyFile("missing-source", missing),
     () => promises.cp("missing-source", missing),
     () => promises.cp(asset, missing, { filter: () => { throw new Error("filter ran"); } }),
