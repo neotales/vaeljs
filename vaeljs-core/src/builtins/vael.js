@@ -4558,6 +4558,9 @@
             : typeof coreCancelTimer === "function"
               ? (timer) => coreCancelTimer(timer)
               : null;
+    // Captured at bootstrap (before user code) for lazy `vael:db`
+    // host bags, which must never read the live `Math.random`.
+    const primMathRandomFn = Math.random;
     const vaelIntrinsics = freeze({
         __proto__: null,
         NativeError: makeError,
@@ -4893,6 +4896,11 @@
         RegExp,
         Number,
         String,
+        BigInt: primBigInt,
+        dateNow: primDateNow,
+        setTimeoutFn: primHttpSetTimeoutFn,
+        clearTimeoutFn: primHttpClearTimeoutFn,
+        mathRandomFn: primMathRandomFn,
         promiseHooks,
         redisErrorSymbol: vaelRedisErrorSymbol,
         reflectApply: primReflectApply,

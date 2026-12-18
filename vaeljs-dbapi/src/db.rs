@@ -29,6 +29,7 @@ use neotales_dbapi::{
 ))]
 use neotales_dbapi::{
     Pool as DbPool, QueryOptions, Session as DbSession, Transaction as DbTransaction, TxOptions,
+    Value as ProviderValue,
 };
 
 use crate::Params;
@@ -41,6 +42,8 @@ use crate::Params;
 ))]
 use crate::bind::{CompiledSql, compile_segments, compile_with_unused_params};
 use crate::bind::{Dialect, SqlSegment};
+#[cfg(feature = "sqlite")]
+use crate::config::SqlitePragmas;
 use crate::config::{DbConfig, Driver};
 use crate::error::Error;
 
@@ -652,6 +655,91 @@ fn build_segments_options(
     Ok((sql, options))
 }
 
+/// Fetch-shaping mode for [`render_ast_query_for_mode`]: the SQL-level
+/// counterpart of the native `query_first_ast` / `query_one_ast` /
+/// `query_strict_one_ast` / `exists_ast` operations, for embedders (the
+/// JS custom-provider compiler) that render SQL + parameters without
+/// executing it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AstFetchMode {
+    /// Render the query unchanged.
+    #[default]
+    All,
+    /// Clamp the top-level limit to one row (`LIMIT 1` / `TOP (1)`).
+    First,
+    /// Clamp the top-level limit to two rows so cardinality overflow is
+    /// detectable by the caller.
+    One,
+    /// Render an existence probe (`SELECT 1 WHERE EXISTS (...)`).
+    Exists,
+}
+
+impl AstFetchMode {
+    /// Parses a fetch mode from its wire name (`query`, `first`, `one`,
+    /// `exists`).
+    #[must_use]
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        match name {
+            "query" => Some(Self::All),
+            "first" => Some(Self::First),
+            "one" => Some(Self::One),
+            "exists" => Some(Self::Exists),
+            _ => None,
+        }
+    }
+}
+
+/// Renders `query` for `provider_dialect` under `mode` into SQL plus
+/// ordered bound values, using exactly the native clamped-fetch and
+/// exists-probe rendering helpers. The row/byte limits used for the
+/// internal `QueryOptions` are the compile-time maxima; execution-time
+/// enforcement belongs to the caller that runs the SQL.
+///
+/// # Errors
+/// Returns the underlying render error.
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+pub fn render_ast_query_for_mode(
+    provider_dialect: ProviderDialect,
+    query: &dyn Query,
+    mode: AstFetchMode,
+) -> Result<(String, Vec<ProviderValue>), Error> {
+    let (sql, options) = match mode {
+        AstFetchMode::All => {
+            let built = query.render(provider_dialect).map_err(Error::from)?;
+            built.into_sql_and_options()
+        }
+        AstFetchMode::First => build_ast_clamped_fetch_options(
+            provider_dialect,
+            query,
+            RowLimit::new(1, 33_554_432)?,
+            None,
+            1,
+        )?,
+        AstFetchMode::One => build_ast_clamped_fetch_options(
+            provider_dialect,
+            query,
+            RowLimit::new(2, 33_554_432)?,
+            None,
+            2,
+        )?,
+        AstFetchMode::Exists => {
+            build_ast_exists_options(provider_dialect, query, RowLimit::new(1, 33_554_432)?, None)?
+        }
+    };
+    let values = options
+        .parameters
+        .iter()
+        .map(|parameter| parameter.value().clone())
+        .collect();
+    Ok((sql, values))
+}
+
 fn take_single_row(mut rows: Vec<Row>) -> Result<Option<Row>, Error> {
     match rows.len() {
         0 => Ok(None),
@@ -702,8 +790,11 @@ impl Db {
                                 neotales_dbapi::ErrorKind::InvalidArgument,
                             )));
                         }
-                        let provider = InMemoryPoolHandle::open(options.busy_timeout())
-                            .map_err(Error::from)?;
+                        let provider = InMemoryPoolHandle::open_with_pragmas(
+                            options.busy_timeout(),
+                            options.pragmas().clone(),
+                        )
+                        .map_err(Error::from)?;
                         return Ok(Self {
                             driver: Driver::Sqlite,
                             dialect: Dialect::Sqlite,
@@ -720,14 +811,23 @@ impl Db {
                     )
                     .await
                     .map_err(Error::from)?;
-                    Ok(Self {
+                    let db = Self {
                         driver: Driver::Sqlite,
                         dialect: Dialect::Sqlite,
                         provider_dialect: ProviderDialect::Sqlite,
                         database_name: None,
                         max_connections: options.max_connections(),
                         backend: BackendHandle::Sqlite(Arc::new(provider)),
-                    })
+                    };
+                    // File-backed pools own per-connection setup inside the
+                    // provider; apply the allowlisted `options` pragmas
+                    // through the pool so the persistent journal mode (and
+                    // the pooled connection's session pragmas) reflect the
+                    // configuration. The in-memory path above applies the
+                    // same pragmas deterministically on its single
+                    // connection in the worker.
+                    db.apply_sqlite_pragmas(options.pragmas()).await?;
+                    Ok(db)
                 }
                 #[cfg(not(feature = "sqlite"))]
                 {
@@ -812,6 +912,42 @@ impl Db {
                 }
             }
         }
+    }
+
+    /// Applies allowlisted SQLite `options` pragmas through a file-backed
+    /// pool. Every interpolated value was matched against a fixed
+    /// allowlist during configuration parsing (and is re-matched here),
+    /// so no caller-supplied text can inject SQL.
+    #[cfg(feature = "sqlite")]
+    async fn apply_sqlite_pragmas(&self, pragmas: &SqlitePragmas) -> Result<(), Error> {
+        // PRAGMA assignments return the new value as a row, so they go
+        // through query() (execute() rejects result-returning statements).
+        if let Some(mode) = pragmas.journal_mode() {
+            let mode = match mode {
+                "WAL" | "DELETE" | "TRUNCATE" | "PERSIST" | "MEMORY" | "OFF" => mode,
+                _ => return Err(Error::config("options.journalMode is not recognized")),
+            };
+            self.query(&format!("PRAGMA journal_mode={mode}"), &Params::none())
+                .await?;
+        }
+        if let Some(enabled) = pragmas.foreign_keys() {
+            let value = if enabled { "ON" } else { "OFF" };
+            self.query(&format!("PRAGMA foreign_keys={value}"), &Params::none())
+                .await?;
+        }
+        if let Some(level) = pragmas.synchronous() {
+            let level = match level {
+                "OFF" | "NORMAL" | "FULL" | "EXTRA" => level,
+                _ => return Err(Error::config("options.synchronous is not recognized")),
+            };
+            self.query(&format!("PRAGMA synchronous={level}"), &Params::none())
+                .await?;
+        }
+        if let Some(size) = pragmas.cache_size() {
+            self.query(&format!("PRAGMA cache_size={size}"), &Params::none())
+                .await?;
+        }
+        Ok(())
     }
 
     /// Parses strict JSON configuration and opens a pool.

@@ -119,6 +119,70 @@ pub enum Param {
     Json(String),
 }
 
+/// Maximum number of expanded parameters a single compilation may produce.
+///
+/// Named placeholders on SQLite/MySQL expand to one bound parameter per
+/// occurrence, so repeating `@a` many times must fail closed long before the
+/// expanded parameter list can amplify memory (a shared 16 MiB buffer
+/// repeated 10,000 times would otherwise allocate ~160 GiB of clones).
+pub const MAX_EXPANDED_PARAMS: usize = 32_768;
+
+/// Maximum cumulative expanded parameter bytes a single compilation may
+/// produce, counting every pushed parameter occurrence against the budget
+/// (string/bytes payload length plus a fixed per-parameter overhead).
+pub const MAX_EXPANDED_PARAM_BYTES: usize = 16 * 1024 * 1024;
+
+/// Fixed per-parameter overhead charged against the expanded-byte budget.
+const EXPANDED_PARAM_OVERHEAD: usize = 32;
+
+/// Expanded-byte cost of one [`Param`] occurrence (payload plus overhead).
+fn param_expanded_bytes(value: &Param) -> usize {
+    let payload = match value {
+        Param::Text(text) | Param::Decimal(text) | Param::Json(text) => text.len(),
+        Param::Bytes(bytes) => bytes.len(),
+        Param::Uuid(_) => 16,
+        _ => 0,
+    };
+    payload.saturating_add(EXPANDED_PARAM_OVERHEAD)
+}
+
+/// Expanded-byte cost of one bound [`Value`] occurrence (payload plus
+/// overhead); unknown future variants cost only the overhead.
+fn value_expanded_bytes(value: &Value) -> usize {
+    let payload = match value {
+        Value::Text(text) | Value::Decimal(text) | Value::Json(text) => text.len(),
+        Value::Bytes(bytes) => bytes.len(),
+        Value::Uuid(_) => 16,
+        _ => 0,
+    };
+    payload.saturating_add(EXPANDED_PARAM_OVERHEAD)
+}
+
+/// Re-checks the expanded-parameter caps over an already-compiled value
+/// list. `op_vael_db_compile` (core/lite) calls this before handing
+/// compiled `(sql, params)` to JS so the guard holds even if a future
+/// compiler path forgets to charge during compilation.
+///
+/// # Errors
+/// Returns [`crate::ErrorKind::Parameter`] when the count exceeds
+/// [`MAX_EXPANDED_PARAMS`] or the cumulative expanded bytes exceed
+/// [`MAX_EXPANDED_PARAM_BYTES`].
+pub fn assert_expanded_params_within_caps(values: &[Value]) -> Result<(), Error> {
+    if values.len() > MAX_EXPANDED_PARAMS {
+        return Err(Error::parameter("expanded parameter count exceeds limit"));
+    }
+    let mut total = 0usize;
+    for value in values {
+        total = total
+            .checked_add(value_expanded_bytes(value))
+            .ok_or_else(|| Error::parameter("expanded parameter bytes exceed limit"))?;
+        if total > MAX_EXPANDED_PARAM_BYTES {
+            return Err(Error::parameter("expanded parameter bytes exceed limit"));
+        }
+    }
+    Ok(())
+}
+
 impl Param {
     /// Converts a [`neotales_dbapi::Value`] into a [`Param`].
     #[must_use]
@@ -482,6 +546,9 @@ pub fn compile_segments(
     let mut saw_terminator = false;
     let mut in_line_comment = false;
     let mut raw_unclosed_line_comment = false;
+    // Cumulative expanded-parameter bytes across every segment (the
+    // amplification guard shared with `Compiler::charge_expanded`).
+    let mut segment_expanded_bytes = 0usize;
     // Whether the previous emitted segment was raw text (Text/Raw). Adjacent
     // raw text pieces must not merge across the boundary into a comment
     // (`-` + `-`, `/` + `*`), a string delimiter, or a placeholder
@@ -521,6 +588,7 @@ pub fn compile_segments(
                     start_index: parameters.len(),
                     saw_terminator,
                     in_line_comment,
+                    expanded_bytes: 0,
                 };
                 if saw_terminator {
                     let check_start = if in_line_comment {
@@ -578,6 +646,15 @@ pub fn compile_segments(
                 if max_params.is_some_and(|max| parameters.len() >= max) {
                     return Err(Error::parameter("parameter count exceeds dialect limit"));
                 }
+                if parameters.len() >= MAX_EXPANDED_PARAMS {
+                    return Err(Error::parameter("expanded parameter count exceeds limit"));
+                }
+                segment_expanded_bytes = segment_expanded_bytes
+                    .checked_add(param_expanded_bytes(param_val))
+                    .ok_or_else(|| Error::parameter("expanded parameter bytes exceed limit"))?;
+                if segment_expanded_bytes > MAX_EXPANDED_PARAM_BYTES {
+                    return Err(Error::parameter("expanded parameter bytes exceed limit"));
+                }
                 let param = param_val.to_parameter()?;
                 let idx = parameters.len() + 1;
                 sql_dialect
@@ -620,6 +697,17 @@ pub fn compile_segments(
                 if max_params.is_some_and(|max| parameters.len() + compiled.parameters.len() > max)
                 {
                     return Err(Error::parameter("parameter count exceeds dialect limit"));
+                }
+                if parameters.len() + compiled.parameters.len() > MAX_EXPANDED_PARAMS {
+                    return Err(Error::parameter("expanded parameter count exceeds limit"));
+                }
+                for compiled_param in &compiled.parameters {
+                    segment_expanded_bytes = segment_expanded_bytes
+                        .checked_add(value_expanded_bytes(compiled_param.value()))
+                        .ok_or_else(|| Error::parameter("expanded parameter bytes exceed limit"))?;
+                    if segment_expanded_bytes > MAX_EXPANDED_PARAM_BYTES {
+                        return Err(Error::parameter("expanded parameter bytes exceed limit"));
+                    }
                 }
                 push_raw_piece(
                     &mut out,
@@ -698,6 +786,7 @@ fn compile_raw_fragment_internal(
         start_index,
         saw_terminator: false,
         in_line_comment: false,
+        expanded_bytes: 0,
     };
     compiler.run()?;
     compiler.finish()?;
@@ -776,6 +865,7 @@ fn compile_inner(
         start_index: 0,
         saw_terminator: false,
         in_line_comment: false,
+        expanded_bytes: 0,
     };
     compiler.run()?;
     compiler.finish()?;
@@ -803,6 +893,7 @@ struct Compiler<'a> {
     start_index: usize,
     saw_terminator: bool,
     in_line_comment: bool,
+    expanded_bytes: usize,
 }
 
 /// How a quoted string interprets backslashes.
@@ -1238,6 +1329,24 @@ impl Compiler<'_> {
         }
     }
 
+    /// Charges one about-to-be-pushed parameter occurrence against the
+    /// expanded count/byte caps BEFORE the value is cloned, so repeated
+    /// `@name` occurrences of a large shared buffer fail closed instead
+    /// of amplifying allocation.
+    fn charge_expanded(&mut self, bytes: usize) -> Result<(), Error> {
+        if self.parameters.len() >= MAX_EXPANDED_PARAMS {
+            return Err(Error::parameter("expanded parameter count exceeds limit"));
+        }
+        self.expanded_bytes = self
+            .expanded_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| Error::parameter("expanded parameter bytes exceed limit"))?;
+        if self.expanded_bytes > MAX_EXPANDED_PARAM_BYTES {
+            return Err(Error::parameter("expanded parameter bytes exceed limit"));
+        }
+        Ok(())
+    }
+
     fn bind_named(&mut self, name: &str) -> Result<(), Error> {
         let Params::Named(values) = self.params else {
             return Err(Error::parameter(
@@ -1247,9 +1356,12 @@ impl Compiler<'_> {
         let value = values
             .get(name)
             .ok_or_else(|| Error::parameter("a named placeholder has no supplied value"))?;
-        let parameter = value.to_parameter()?;
         match self.dialect {
             Dialect::Sqlite | Dialect::MySql => {
+                // One expanded parameter per occurrence: charge BEFORE
+                // cloning the (potentially large) value.
+                self.charge_expanded(param_expanded_bytes(value))?;
+                let parameter = value.to_parameter()?;
                 self.out.push('?');
                 self.parameters.push(parameter);
             }
@@ -1265,6 +1377,8 @@ impl Compiler<'_> {
                     .or_insert(next_index);
                 push_indexed(&mut self.out, self.dialect, index, self.mssql_uppercase);
                 if index == next_index {
+                    self.charge_expanded(param_expanded_bytes(value))?;
+                    let parameter = value.to_parameter()?;
                     self.parameters.push(parameter);
                 }
             }
@@ -1283,6 +1397,7 @@ impl Compiler<'_> {
             Error::parameter("SQL contains more placeholders than supplied parameters")
         })?;
         self.next_positional += 1;
+        self.charge_expanded(param_expanded_bytes(value))?;
         let parameter = value.to_parameter()?;
         match self.dialect {
             Dialect::Sqlite | Dialect::MySql => self.out.push('?'),
@@ -1416,6 +1531,50 @@ fn is_pg_ident_cont(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_parameter_amplification_is_capped() {
+        // Repeating one named placeholder bound to a large buffer must
+        // fail closed at the expanded-byte cap instead of cloning the
+        // buffer once per occurrence (the OOM amplification guard).
+        let big = vec![0u8; 1024 * 1024];
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("a".to_owned(), Param::Bytes(big));
+        let named = Params::Named(params);
+        // 32 occurrences of a 1 MiB buffer exceed the 16 MiB cap.
+        let sql = format!("SELECT {}", "@a, ".repeat(32));
+        let err = compile_with_unused_params(&sql, &named, Dialect::Sqlite, false)
+            .expect_err("amplified named parameter must fail closed");
+        assert_eq!(err.kind(), crate::error::ErrorKind::Parameter);
+
+        // The same guard applies through the plain compile entry point
+        // and to a single over-cap expansion via segments.
+        let err = compile(&sql, &named, Dialect::MySql)
+            .expect_err("amplification must fail on MySQL too");
+        assert_eq!(err.kind(), crate::error::ErrorKind::Parameter);
+
+        // A small repetition stays within the caps and expands fully.
+        let small_sql = format!("SELECT {}", "@a, ".repeat(4));
+        let compiled = compile(&small_sql, &named, Dialect::Sqlite)
+            .expect("small repetition within caps compiles");
+        assert_eq!(compiled.parameters().len(), 4);
+
+        // Postgres/MSSQL dedupe repeated named parameters to one bound
+        // value, so the same SQL compiles but still respects the caps
+        // when many distinct large parameters are bound.
+        let compiled = compile(&sql, &named, Dialect::Postgres)
+            .expect("postgres dedupes named occurrences to one parameter");
+        assert_eq!(compiled.parameters().len(), 1);
+
+        // Count cap: more than MAX_EXPANDED_PARAMS tiny occurrences fail.
+        let mut tiny = std::collections::BTreeMap::new();
+        tiny.insert("a".to_owned(), Param::I64(1));
+        let tiny_params = Params::Named(tiny);
+        let many_sql = format!("SELECT {}", "@a, ".repeat(MAX_EXPANDED_PARAMS + 1));
+        let err = compile(&many_sql, &tiny_params, Dialect::Sqlite)
+            .expect_err("over-count expansion must fail");
+        assert_eq!(err.kind(), crate::error::ErrorKind::Parameter);
+    }
 
     #[test]
     fn huge_start_index_errors_instead_of_overflowing() {

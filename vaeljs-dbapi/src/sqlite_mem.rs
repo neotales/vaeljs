@@ -32,6 +32,8 @@ use rusqlite::{
     Batch, Connection, Error as SqliteError, InterruptHandle, Statement, ffi::ErrorCode,
 };
 
+use crate::config::SqlitePragmas;
+
 // ---------------------------------------------------------------------------
 // Pure-std async synchronization (vaeljs-dbapi has no tokio dependency under
 // default `sqlite`-only features).
@@ -439,18 +441,34 @@ pub(crate) struct InMemorySqlitePool {
 }
 
 impl InMemorySqlitePool {
+    #[allow(dead_code)]
     pub(crate) fn open(busy_timeout: Duration) -> Result<Arc<Self>, DbError> {
-        Self::open_target(OpenTarget::Memory, busy_timeout)
+        Self::open_with_pragmas(busy_timeout, SqlitePragmas::default())
+    }
+
+    pub(crate) fn open_with_pragmas(
+        busy_timeout: Duration,
+        pragmas: SqlitePragmas,
+    ) -> Result<Arc<Self>, DbError> {
+        Self::open_target(OpenTarget::Memory, busy_timeout, pragmas)
     }
 
     pub(crate) fn open_readonly_file(
         path: &std::path::Path,
         busy_timeout: Duration,
     ) -> Result<Arc<Self>, DbError> {
-        Self::open_target(OpenTarget::ReadOnlyFile(path.to_path_buf()), busy_timeout)
+        Self::open_target(
+            OpenTarget::ReadOnlyFile(path.to_path_buf()),
+            busy_timeout,
+            SqlitePragmas::default(),
+        )
     }
 
-    fn open_target(target: OpenTarget, busy_timeout: Duration) -> Result<Arc<Self>, DbError> {
+    fn open_target(
+        target: OpenTarget,
+        busy_timeout: Duration,
+        pragmas: SqlitePragmas,
+    ) -> Result<Arc<Self>, DbError> {
         let timeout_ms = busy_timeout.as_millis();
         if timeout_ms == 0 || timeout_ms > i32::MAX as u128 {
             return Err(DbError::new(ErrorKind::InvalidArgument));
@@ -475,6 +493,7 @@ impl InMemorySqlitePool {
                     worker_main(
                         target,
                         busy_timeout,
+                        pragmas,
                         open_tx,
                         cmd_rx,
                         &w_active,
@@ -624,8 +643,16 @@ impl InMemorySqlitePool {
 pub(crate) struct InMemoryPoolHandle(pub(crate) Arc<InMemorySqlitePool>);
 
 impl InMemoryPoolHandle {
+    #[allow(dead_code)]
     pub(crate) fn open(busy_timeout: Duration) -> Result<Self, DbError> {
         InMemorySqlitePool::open(busy_timeout).map(Self)
+    }
+
+    pub(crate) fn open_with_pragmas(
+        busy_timeout: Duration,
+        pragmas: SqlitePragmas,
+    ) -> Result<Self, DbError> {
+        InMemorySqlitePool::open_with_pragmas(busy_timeout, pragmas).map(Self)
     }
 
     pub(crate) fn open_readonly_file(
@@ -1448,6 +1475,7 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
 fn worker_main(
     target: OpenTarget,
     busy_timeout: Duration,
+    pragmas: SqlitePragmas,
     open_tx: mpsc::Sender<Result<InterruptHandle, DbError>>,
     cmd_rx: mpsc::Receiver<Command>,
     active_op_id: &Arc<AtomicU64>,
@@ -1472,9 +1500,53 @@ fn worker_main(
         let _ = open_tx.send(Err(map_sqlite_error(&err)));
         return;
     }
-    if !is_readonly && let Err(err) = conn.pragma_update(None, "foreign_keys", "ON") {
-        let _ = open_tx.send(Err(map_sqlite_error(&err)));
-        return;
+    if !is_readonly {
+        // Driver-specific `options` pragmas. Every string value was
+        // matched against a fixed allowlist during config parsing; the
+        // matches below re-validate defensively so no caller-supplied
+        // text can ever reach the PRAGMA statement.
+        let foreign_keys = if pragmas.foreign_keys() == Some(false) {
+            "OFF"
+        } else {
+            "ON"
+        };
+        if let Err(err) = conn.pragma_update(None, "foreign_keys", foreign_keys) {
+            let _ = open_tx.send(Err(map_sqlite_error(&err)));
+            return;
+        }
+        if let Some(mode) = pragmas.journal_mode() {
+            let mode = match mode {
+                "WAL" | "DELETE" | "TRUNCATE" | "PERSIST" | "MEMORY" | "OFF" => mode,
+                _ => {
+                    let _ = open_tx.send(Err(DbError::new(ErrorKind::InvalidArgument)));
+                    return;
+                }
+            };
+            let sql = format!("PRAGMA journal_mode={mode}");
+            if let Err(err) = conn.query_row(&sql, [], |_| Ok(())) {
+                let _ = open_tx.send(Err(map_sqlite_error(&err)));
+                return;
+            }
+        }
+        if let Some(level) = pragmas.synchronous() {
+            let level = match level {
+                "OFF" | "NORMAL" | "FULL" | "EXTRA" => level,
+                _ => {
+                    let _ = open_tx.send(Err(DbError::new(ErrorKind::InvalidArgument)));
+                    return;
+                }
+            };
+            if let Err(err) = conn.pragma_update(None, "synchronous", level) {
+                let _ = open_tx.send(Err(map_sqlite_error(&err)));
+                return;
+            }
+        }
+        if let Some(size) = pragmas.cache_size()
+            && let Err(err) = conn.pragma_update(None, "cache_size", size.to_string())
+        {
+            let _ = open_tx.send(Err(map_sqlite_error(&err)));
+            return;
+        }
     }
     let interrupt = conn.get_interrupt_handle();
     let p_active = Arc::clone(active_op_id);

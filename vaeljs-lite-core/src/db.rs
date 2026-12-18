@@ -62,7 +62,8 @@ pub(crate) const MAX_SQL_LEN: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_CONFIG_JSON_LEN: usize = 64 * 1024;
 
 const MAX_CONFIG_DEPTH: usize = 4;
-const MAX_CONFIG_KEYS: usize = 32;
+/// Mirrors `MAX_DRIVER_OPTIONS_KEYS` in vaeljs-dbapi (64).
+const MAX_CONFIG_KEYS: usize = 64;
 
 /// Hard ceiling on per-query `maxRows`.
 const MAX_QUERY_ROWS: usize = 100_000;
@@ -3385,11 +3386,145 @@ fn op_vael_db_query_to_sql<'js>(
                 None => return Err(DbOpError::invalid_param("unsupported AST query")),
             },
         };
-        let values = parameters.into_iter().map(|p| p.value().clone()).collect();
+        let values: Vec<vaeljs_dbapi::Value> =
+            parameters.into_iter().map(|p| p.value().clone()).collect();
         Ok(DbOpOutcome::Rendered {
             sql,
             params: values,
         })
+    })();
+    match outcome {
+        Ok(o) => o.into_js_value(&ctx),
+        Err(e) => DbOpOutcome::Err(e).into_js_value(&ctx),
+    }
+}
+
+/// Shared synchronous SQL compiler for custom JS database providers.
+/// Mirrors V8 `op_vael_db_compile` exactly: compiles a query-builder
+/// AST / `sql` fragment (kind `"ast"`) or a raw portable SQL string
+/// (kind `"raw"`, honoring `allowUnusedParams`) for any dialect into
+/// dialect SQL plus ordered positional parameters.
+fn op_vael_db_compile<'js>(ctx: Ctx<'js>, input_val: Opt<Value<'js>>) -> QjsResult<Value<'js>> {
+    let outcome = (|| -> Result<DbOpOutcome, DbOpError> {
+        let input = input_val
+            .0
+            .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        let entries = own_enumerable_string_entries(
+            &ctx,
+            &input,
+            DbErrorCode::InvalidParam,
+            "compile request must be a plain object",
+        )?;
+        let mut dialect_name: Option<String> = None;
+        let mut kind: Option<String> = None;
+        let mut mode_name: Option<String> = None;
+        let mut ast_value: Option<Value<'js>> = None;
+        let mut params_value: Option<Value<'js>> = None;
+        let mut sql_value: Option<Value<'js>> = None;
+        let mut allow_unused = false;
+        for (key, entry_value) in entries {
+            match key.as_str() {
+                "dialect" => dialect_name = Some(read_sql_text(&ctx, &entry_value)?),
+                "kind" => kind = Some(read_sql_text(&ctx, &entry_value)?),
+                "mode" => mode_name = Some(read_sql_text(&ctx, &entry_value)?),
+                "ast" => ast_value = Some(entry_value),
+                "params" => params_value = Some(entry_value),
+                "sql" => sql_value = Some(entry_value),
+                "allowUnusedParams" => {
+                    allow_unused = entry_value.as_bool().ok_or_else(|| {
+                        DbOpError::invalid_param("compile allowUnusedParams must be a boolean")
+                    })?;
+                }
+                _ => {
+                    return Err(DbOpError::invalid_param(
+                        "compile request contains an unknown field",
+                    ));
+                }
+            }
+        }
+        let dialect_name = dialect_name
+            .ok_or_else(|| DbOpError::invalid_param("compile request requires a dialect"))?;
+        let provider_dialect = provider_dialect_from_str(&dialect_name)?;
+        let mode =
+            vaeljs_dbapi::AstFetchMode::from_wire_name(mode_name.as_deref().unwrap_or("query"))
+                .ok_or_else(|| {
+                    DbOpError::invalid_param("compile mode must be query, first, one, or exists")
+                })?;
+        match kind.as_deref() {
+            Some("ast") => {
+                let ast_value = ast_value
+                    .ok_or_else(|| DbOpError::invalid_param("compile request requires ast"))?;
+                let params_value = params_value
+                    .ok_or_else(|| DbOpError::invalid_param("compile request requires params"))?;
+                let query = ParsedJsQuery {
+                    ast: decode_ast(&ctx, &ast_value)?,
+                    params: decode_value_list(&ctx, &params_value)?,
+                };
+                let compiled = compile_ast(query, provider_dialect)?;
+                let (sql, values) = match compiled {
+                    CompiledJsQuery::SqlSegments(segs) => {
+                        // Fragment segments have no AST to clamp/exists-wrap;
+                        // the JS custom runner enforces first/one/exists by
+                        // row clamping on the rendered SQL.
+                        let (sql, parameters) =
+                            compile_segments(&segs, provider_dialect)?.into_parts();
+                        let values: Vec<vaeljs_dbapi::Value> =
+                            parameters.into_iter().map(|p| p.value().clone()).collect();
+                        (sql, values)
+                    }
+                    other => match other.as_query() {
+                        Some(q) => {
+                            vaeljs_dbapi::render_ast_query_for_mode(provider_dialect, q, mode)?
+                        }
+                        None => {
+                            return Err(DbOpError::invalid_param("unsupported AST query"));
+                        }
+                    },
+                };
+                vaeljs_dbapi::assert_expanded_params_within_caps(&values)?;
+                Ok(DbOpOutcome::Rendered {
+                    sql,
+                    params: values,
+                })
+            }
+            Some("raw") => {
+                let sql_value = sql_value
+                    .ok_or_else(|| DbOpError::invalid_param("compile request requires sql"))?;
+                let sql = read_sql_text(&ctx, &sql_value)?;
+                let params = match &params_value {
+                    Some(params_value) => parse_params(&ctx, params_value)?,
+                    None => Params::none(),
+                };
+                let bind_dialect = match provider_dialect {
+                    ProviderDialect::Sqlite | ProviderDialect::LibSql | ProviderDialect::D1 => {
+                        vaeljs_dbapi::Dialect::Sqlite
+                    }
+                    ProviderDialect::Postgres => vaeljs_dbapi::Dialect::Postgres,
+                    ProviderDialect::MySql | ProviderDialect::MariaDb => {
+                        vaeljs_dbapi::Dialect::MySql
+                    }
+                    ProviderDialect::Mssql => vaeljs_dbapi::Dialect::Mssql,
+                    _ => {
+                        return Err(DbOpError::invalid_param("compile dialect is not supported"));
+                    }
+                };
+                let compiled = vaeljs_dbapi::compile_with_unused_params(
+                    &sql,
+                    &params,
+                    bind_dialect,
+                    allow_unused,
+                )?;
+                let (sql, parameters) = compiled.into_parts();
+                let values: Vec<vaeljs_dbapi::Value> =
+                    parameters.into_iter().map(|p| p.value().clone()).collect();
+                vaeljs_dbapi::assert_expanded_params_within_caps(&values)?;
+                Ok(DbOpOutcome::Rendered {
+                    sql,
+                    params: values,
+                })
+            }
+            _ => Err(DbOpError::invalid_param("compile kind must be ast or raw")),
+        }
     })();
     match outcome {
         Ok(o) => o.into_js_value(&ctx),
@@ -3819,6 +3954,12 @@ pub(crate) fn install_modules<'js>(ctx: &Ctx<'js>) -> QjsResult<(Object<'js>, Ob
     define_own_prop(
         ctx,
         &ops,
+        "op_vael_db_compile",
+        Function::new(ctx.clone(), op_vael_db_compile)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_query_execute",
         Function::new(ctx.clone(), |ctx, rid, is_tx, ast, params, opts| {
             dispatch_ast_query(ctx, AstOpKind::Execute, rid, is_tx, ast, params, opts)
@@ -3915,6 +4056,16 @@ pub(crate) fn install_modules<'js>(ctx: &Ctx<'js>) -> QjsResult<(Object<'js>, Ob
             dbHost.bootObjectKeys = boot.bootObjectKeys ?? boot.objectKeys;
             dbHost.bootObjectHasOwn = boot.bootObjectHasOwn ?? boot.hasOwn;
             dbHost.bootArrayIsArray = boot.bootArrayIsArray ?? boot.isArray ?? boot.arrayIsArray;
+            dbHost.bootNumber = boot.toNativeNumber;
+            dbHost.bootString = boot.String ?? boot.toNativeString;
+            dbHost.bootBigInt = boot.NativeBigInt;
+            dbHost.bootObjectCreate = boot.objectCreate ?? boot.create;
+            dbHost.bootWeakMap = boot.makeWeakMap;
+            dbHost.bootDateNow = boot.dateNow;
+            dbHost.bootSetTimeout = boot.setTimeout;
+            dbHost.bootClearTimeout = boot.clearTimeout;
+            dbHost.bootNumberIsSafeInteger = boot.bootNumberIsSafeInteger ?? boot.isSafeInteger;
+            dbHost.bootMathRandom = boot.mathRandom;
             const dbInternalBridge = boot.objectCreate(null);
             dbHost.dbInternalBridge = dbInternalBridge;
             dbHost.registerHandle = (handle, meta) => weakSet(dbHandles, handle, meta);
@@ -3934,6 +4085,22 @@ pub(crate) fn install_modules<'js>(ctx: &Ctx<'js>) -> QjsResult<(Object<'js>, Ob
             dbHost.unregisterFinalizer = (token) => {
                 if (dbFinalizers !== null && token !== null && token !== undefined && boot.registryUnregister) boot.registryUnregister(dbFinalizers, token);
             };
+            const dbCustomFinalizers = typeof boot.FinalizationRegistry === "function"
+                ? new boot.FinalizationRegistry((cleanup) => {
+                    try {
+                        cleanup();
+                    } catch {}
+                })
+                : null;
+            dbHost.registerCustomFinalizer = (handle, cleanup) => {
+                if (dbCustomFinalizers === null || !boot.registryRegister) return null;
+                const token = { __proto__: null };
+                boot.registryRegister(dbCustomFinalizers, handle, cleanup, token);
+                return token;
+            };
+            dbHost.unregisterCustomFinalizer = (token) => {
+                if (dbCustomFinalizers !== null && token !== null && token !== undefined && boot.registryUnregister) boot.registryUnregister(dbCustomFinalizers, token);
+            };
             const db = installDb(boot.objectFreeze(dbHost));
             const migrateHost = boot.objectCreate(null);
             migrateHost.ops = ops;
@@ -3945,6 +4112,26 @@ pub(crate) fn install_modules<'js>(ctx: &Ctx<'js>) -> QjsResult<(Object<'js>, Ob
             migrateHost.bootArrayIsArray = boot.bootArrayIsArray ?? boot.isArray ?? boot.arrayIsArray;
             migrateHost.callNativeOp = dbInternalBridge.callNativeOp;
             migrateHost.pinPromise = dbInternalBridge.pinPromise;
+            migrateHost.dbInternalBridge = dbInternalBridge;
+            migrateHost.bootObjectGetPrototypeOf = boot.bootObjectGetPrototypeOf ?? boot.objectGetPrototypeOf;
+            migrateHost.bootObjectKeys = boot.bootObjectKeys ?? boot.objectKeys;
+            migrateHost.bootObjectGetOwnPropertyDescriptor = boot.objectGetOwnPropertyDescriptor;
+            migrateHost.bootStringCharCodeAt = boot.bootStringCharCodeAt;
+            migrateHost.bootReflectApply = boot.reflectApply;
+            migrateHost.bootObjectDefineProperty = boot.objectDefineProperty;
+            migrateHost.bootNumber = boot.toNativeNumber;
+            migrateHost.bootString = boot.String ?? boot.toNativeString;
+            migrateHost.bootBigInt = boot.NativeBigInt;
+            migrateHost.bootObjectCreate = boot.objectCreate ?? boot.create;
+            migrateHost.bootWeakMap = boot.makeWeakMap;
+            migrateHost.bootDateNow = boot.dateNow;
+            migrateHost.weakMapGet = boot.weakMapGet;
+            migrateHost.weakMapSet = boot.weakMapSet;
+            migrateHost.bootSetTimeout = boot.setTimeout;
+            migrateHost.bootClearTimeout = boot.clearTimeout;
+            migrateHost.bootNumberIsSafeInteger = boot.bootNumberIsSafeInteger ?? boot.isSafeInteger;
+            migrateHost.bootMathRandom = boot.mathRandom;
+            migrateHost.bootPromise = boot.Promise;
             migrateHost.getHandle = (handle) => weakGet(dbHandles, handle);
             const migrate = installMigrate(boot.objectFreeze(migrateHost));
             return { __proto__: null, db, migrate };

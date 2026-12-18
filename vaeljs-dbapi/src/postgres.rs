@@ -36,12 +36,31 @@ pub(crate) fn build_postgres_config(
         .host(normalize_host(config.host()))
         .port(config.port())
         .dbname(config.database())
-        .user(config.user());
+        .user(config.user())
+        .connect_timeout(config.connect_timeout());
     if let Some(password) = config.password_secret() {
         pg_cfg.password(password);
     }
+    // Genuinely wired PostgreSQL `options`: application_name is a typed
+    // startup parameter, and search_path / statement_timeout are
+    // interpolated only from strictly allowlisted values (validated SQL
+    // identifiers / an integer millisecond bound) into the `-c` startup
+    // options string the upstream driver sends verbatim.
+    if let Some(application_name) = config.application_name() {
+        pg_cfg.application_name(application_name);
+    }
+    let mut startup_options: Vec<String> = Vec::new();
+    if let Some(search_path) = config.search_path() {
+        startup_options.push(format!("-c search_path={search_path}"));
+    }
+    if let Some(statement_timeout_ms) = config.statement_timeout_ms() {
+        startup_options.push(format!("-c statement_timeout={statement_timeout_ms}"));
+    }
+    if !startup_options.is_empty() {
+        pg_cfg.options(startup_options.join(" "));
+    }
 
-    let tls_mode = match config.tls_mode() {
+    let tls_mode = match config.effective_tls_mode() {
         TlsMode::VerifyFull => {
             let roots = match config.ca_file() {
                 Some(path) => TrustRoots::PemFile(path.to_path_buf()),

@@ -20,14 +20,18 @@ fn module_identity_and_specifier_resolution() {
 import {
     DbError,
     col,
+    defineDbProvider,
     deleteFrom,
     func,
     insertInto,
+    listDbProviders,
     open,
     openSqlite,
+    registerDbProvider,
     select,
     sql,
     table,
+    unregisterDbProvider,
     update,
 } from "vael:db";
 import * as ns from "vael:db";
@@ -55,6 +59,10 @@ for (const [name, val] of [
     ["insertInto", insertInto],
     ["update", update],
     ["deleteFrom", deleteFrom],
+    ["defineDbProvider", defineDbProvider],
+    ["registerDbProvider", registerDbProvider],
+    ["unregisterDbProvider", unregisterDbProvider],
+    ["listDbProviders", listDbProviders],
 ]) {
     if (dyn[name] !== val || reg[name] !== val) {
         throw new Error(`${name} identity mismatch`);
@@ -62,7 +70,7 @@ for (const [name, val] of [
 }
 if (
     Object.keys(ns).sort().join(",") !==
-    "DbError,col,deleteFrom,func,insertInto,open,openSqlite,select,sql,table,update"
+    "DbError,col,defineDbProvider,deleteFrom,func,insertInto,listDbProviders,open,openSqlite,registerDbProvider,select,sql,table,unregisterDbProvider,update"
 ) {
     throw new Error(`unexpected exports: ${Object.keys(ns).sort().join(",")}`);
 }
@@ -2067,6 +2075,86 @@ if (db !== null) {
         throw new Error(`expected no rows after rejected savepoint, got ${rows.length}`);
     }
     await db.close();
+}
+"##,
+    );
+}
+
+#[test]
+fn reflect_apply_descriptor_and_math_min_poison_before_first_import_cannot_affect_db() {
+    // R3: the lazy `db`/`dbMigrate` host bags must receive the
+    // bootstrap-captured `Reflect.apply` and
+    // `Object.getOwnPropertyDescriptor` (from `vaelEnv`), never the
+    // mutable globals read at factory-invocation time. Poisoning
+    // those globals (plus `Math.min`) BEFORE the first dynamic
+    // import in a fresh runtime must not change `vael:db` /
+    // `vael:db/migrate` behavior: custom-provider migrations and
+    // capped `first()` queries run on the captured intrinsics.
+    run_js(
+        r##"
+const originalReflectApply = Reflect.apply;
+const originalGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const originalMin = Math.min;
+Reflect.apply = () => {
+    throw new Error("poisoned Reflect.apply");
+};
+Object.getOwnPropertyDescriptor = () => {
+    throw new Error("poisoned Object.getOwnPropertyDescriptor");
+};
+Math.min = () => {
+    throw new Error("poisoned Math.min");
+};
+let db = null;
+let inner = null;
+let appliedCount = -1;
+let statusApplied = -1;
+let firstId = -1;
+try {
+    const dbMod = await import("vael:db");
+    const migrateMod = await import("vael:db/migrate");
+    if (typeof dbMod.openSqlite !== "function" || typeof dbMod.defineDbProvider !== "function") {
+        throw new Error("vael:db exports missing under Reflect/Descriptor poison");
+    }
+    if (typeof migrateMod.up !== "function" || typeof migrateMod.status !== "function") {
+        throw new Error("vael:db/migrate exports missing under Reflect/Descriptor poison");
+    }
+    inner = await dbMod.openSqlite(":memory:");
+    const provider = dbMod.defineDbProvider({
+        name: "reflect-poison",
+        dialect: "sqlite",
+        open: async () => ({
+            query: (s, p, o) => inner.query(s, p ?? [], o),
+            execute: (s, p, o) => inner.execute(s, p ?? [], o),
+        }),
+    });
+    db = await dbMod.open({ provider, options: {} });
+    const migrations = [{
+        version: 1,
+        name: "create_rp_t",
+        upSql: "CREATE TABLE rp_t (id INTEGER PRIMARY KEY);",
+        downSql: "DROP TABLE rp_t;",
+        checksum: "",
+        hasDown: true,
+        baseline: false,
+    }];
+    const applied = await migrateMod.up(db, migrations, { step: 1 });
+    appliedCount = applied.appliedCount;
+    const st = await migrateMod.status(db, migrations);
+    statusApplied = st.applied.length;
+    await db.execute("INSERT INTO rp_t (id) VALUES (7)");
+    const firstRow = await db.from("rp_t").orderBy("id").first();
+    firstId = firstRow === null ? -1 : firstRow.id;
+    await db.close();
+    db = null;
+    await inner.close();
+    inner = null;
+} finally {
+    Reflect.apply = originalReflectApply;
+    Object.getOwnPropertyDescriptor = originalGetOwnPropertyDescriptor;
+    Math.min = originalMin;
+}
+if (appliedCount !== 1 || statusApplied !== 1 || firstId !== 7) {
+    throw new Error(`expected applied=1 status=1 first.id=7 under poison, got applied=${appliedCount} status=${statusApplied} first=${firstId}`);
 }
 "##,
     );

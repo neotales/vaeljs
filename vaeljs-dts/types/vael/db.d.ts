@@ -20,6 +20,31 @@
  * await db.insertInto("users").values({ name: "Ada" }).execute();
  * const users = await db.from("users").select("id", "name").all();
  * const one = await db.sql`SELECT id, name FROM users WHERE name = ${"Ada"}`.first();
+ * const byId = await db.sql`SELECT * FROM users WHERE id = ${1}`.first();
+ * const frag = sql`SELECT * FROM users WHERE id = ${1}`;
+ * console.log(frag.toSql("postgres")); // SELECT * FROM users WHERE id = $1
+ * ```
+ *
+ * Driver-specific connection `options` and vanilla-JS custom providers:
+ *
+ * @example
+ * ```ts
+ * import { defineDbProvider, open, registerDbProvider } from "vael:db";
+ *
+ * const d1 = defineDbProvider<{ accountId: string; databaseId: string; apiToken: string }>({
+ *   name: "cloudflare-d1",
+ *   dialect: "sqlite",
+ *   open: async (config) => ({
+ *     query: (sqlText, params) => fetchD1Query(config.options, sqlText, params),
+ *     execute: (sqlText, params) => fetchD1Execute(config.options, sqlText, params),
+ *   }),
+ * });
+ * registerDbProvider(d1);
+ * await using db = await open({
+ *   driver: "cloudflare-d1",
+ *   options: { accountId: "acc", databaseId: "db", apiToken: "secret" },
+ * });
+ * const rows = await db.sql`SELECT * FROM users WHERE id = ${1}`.all();
  * ```
  *
  * @since 0.0.0-alpha.0
@@ -166,6 +191,104 @@ declare module "vael:db" {
     busy_timeout_ms?: number;
     /** Maximum connection pool size (defaults to `1` for `":memory:"`). @since 0.0.0-alpha.0 */
     max_connections?: number;
+    /**
+     * Driver-specific SQLite connection options, applied as validated
+     * connection pragmas at pool setup. Only the documented keys are
+     * accepted; values are matched against fixed allowlists before any
+     * SQL is constructed, and option values are never echoed in errors.
+     *
+     * @example
+     * ```ts
+     * import { open } from "vael:db";
+     *
+     * await using db = await open({
+     *   driver: "sqlite",
+     *   database: "./app.db",
+     *   options: { journalMode: "WAL", foreignKeys: true, synchronous: "NORMAL" },
+     * });
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    options?: SqliteDbOptions;
+  }
+
+  /**
+   * Built-in SQLite driver-specific `options` for `open({ driver: "sqlite", options })`.
+   *
+   * All fields are optional. Unknown keys, wrong types, and out-of-range
+   * values reject with `DbError` (`code === "CONFIG"`). The object itself
+   * must be a plain non-Proxy object with at most 64 keys and at most
+   * 16 KiB of plain data. Option values may be sensitive and are
+   * never echoed in error messages or `Debug` output.
+   *
+   * Session-scoped pragmas (`foreignKeys`, `synchronous`, `cacheSize`,
+   * and `journalMode: "MEMORY" | "OFF"`) exist only on the physical
+   * connection that applies them. On file-backed databases they
+   * therefore need `max_connections: 1` (or `:memory:`) and reject
+   * with `CONFIG` on multi-connection pools rather than silently
+   * applying to one pooled connection only. Database-persistent
+   * journal modes and `busyTimeoutMs` work on any pool size.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface SqliteDbOptions {
+    /** SQLite journal mode pragma (`"WAL"` is the usual choice for file databases). @since 0.0.0-alpha.24 */
+    journalMode?: "WAL" | "DELETE" | "TRUNCATE" | "PERSIST" | "MEMORY" | "OFF";
+    /** Enable SQLite foreign-key enforcement (`PRAGMA foreign_keys`). @since 0.0.0-alpha.24 */
+    foreignKeys?: boolean;
+    /** SQLite synchronous level pragma. @since 0.0.0-alpha.24 */
+    synchronous?: "OFF" | "NORMAL" | "FULL" | "EXTRA";
+    /** SQLite busy timeout in milliseconds (`1..=2147483647`); equivalent to `busy_timeout_ms`. @since 0.0.0-alpha.24 */
+    busyTimeoutMs?: number;
+    /** SQLite `cache_size` page count (`-64000..=-1` KiB, or `1..=10000` pages). @since 0.0.0-alpha.24 */
+    cacheSize?: number;
+  }
+
+  /**
+   * Built-in network driver-specific `options` for
+   * `open({ driver: "postgres" | "mysql" | "mariadb" | "mssql", options })`.
+   *
+   * Only genuinely wired keys are accepted, per driver:
+   *
+   * - every network driver: `connectTimeoutMs`, `trustServerCertificate`;
+   * - PostgreSQL only: `applicationName`, `statementTimeoutMs`,
+   *   `searchPath`.
+   *
+   * Any other key — including `charset`, which no built-in network
+   * driver configuration exposes — is rejected with a `CONFIG`
+   * `DbError` instead of being silently accepted and discarded.
+   * (Custom providers registered with `defineDbProvider` still accept
+   * arbitrary plain-object `options`.) Option values may hold
+   * credentials and are never echoed in errors.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface NetworkDbOptions {
+    /**
+     * Client application name reported to the server
+     * (PostgreSQL only; 1..=63 printable ASCII bytes without control
+     * characters). @since 0.0.0-alpha.24
+     */
+    applicationName?: string;
+    /** Connect/acquire timeout in milliseconds (`1..=300000`); equivalent to `connect_timeout_ms`. @since 0.0.0-alpha.24 */
+    connectTimeoutMs?: number;
+    /**
+     * Per-statement timeout in milliseconds (PostgreSQL only,
+     * `0..=300000`; `0` disables it). @since 0.0.0-alpha.24
+     */
+    statementTimeoutMs?: number;
+    /**
+     * Trust the server certificate without chain verification
+     * (`true` selects encrypted-but-unverified TLS, `false` selects
+     * verified TLS; conflicts with plaintext mode).
+     * @since 0.0.0-alpha.24
+     */
+    trustServerCertificate?: boolean;
+    /**
+     * Schema search path (PostgreSQL only; comma-separated SQL
+     * identifiers, e.g. `"app, public"`). @since 0.0.0-alpha.24
+     */
+    searchPath?: string;
   }
 
   /**
@@ -213,6 +336,30 @@ declare module "vael:db" {
     max_connections?: number;
     /** Connect/acquire timeout in milliseconds (`1..=300000`, defaults to `15000`). @since 0.0.0-alpha.2 */
     connect_timeout_ms?: number;
+    /**
+     * Driver-specific network connection options. Only genuinely
+     * wired keys are accepted (`connectTimeoutMs` and
+     * `trustServerCertificate` on every network driver;
+     * `applicationName`, `statementTimeoutMs`, and `searchPath` on
+     * PostgreSQL only); any other key is rejected with a `CONFIG`
+     * error. The object must be a plain non-Proxy object with at most
+     * 64 keys and at most 16 KiB of plain data.
+     *
+     * @example
+     * ```ts
+     * import { open } from "vael:db";
+     *
+     * await using db = await open({
+     *   driver: "postgres",
+     *   host: "127.0.0.1",
+     *   database: "app",
+     *   user: "app",
+     *   options: { applicationName: "vael-app", statementTimeoutMs: 5000 },
+     * });
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    options?: NetworkDbOptions;
   }
 
   /**
@@ -221,6 +368,385 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.0
    */
   export type DbConfig = SqliteDbConfig | NetworkDbConfig;
+
+  /**
+   * Opaque options bag forwarded to a custom provider's `transaction()`
+   * or `begin()` implementation. Keys are driver-specific; native
+   * drivers ignore this object. Providers receive a plain-object clone.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface TransactionOptions {
+    /** Driver-specific transaction options (provider-defined keys). @since 0.0.0-alpha.24 */
+    readonly [key: string]: unknown;
+  }
+
+  /**
+   * Result optionally returned by a custom provider `execute()`.
+   *
+   * `Database.execute()` surfaces only `rowsAffected` (matching native
+   * `DbExecuteResult`); `lastInsertId` is available to provider-internal
+   * callers and migrations that read the raw connection result.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface DbProviderExecuteResult {
+    /** Number of rows inserted, updated, or deleted. @since 0.0.0-alpha.24 */
+    rowsAffected: number;
+    /** Last inserted row id, when the provider reports one. @since 0.0.0-alpha.24 */
+    lastInsertId?: number | bigint | null;
+  }
+
+  /**
+   * Transaction connection passed to a custom provider's
+   * `transaction(fn)` callback, or returned by its `begin()`.
+   *
+   * `query`/`execute` receive dialect-compiled SQL and positional
+   * parameters exactly like `DbProviderConnection`. Callback-style
+   * transaction connections additionally expose
+   * `savepoint(name, fn)`; begin-style connections expose
+   * `commit()`/`rollback()` and optional one-shot savepoint primitives.
+   * When neither `transaction` nor `begin` exists on the pool
+   * connection, `Database.transaction()` rejects with
+   * `DbError` (`code === "DATABASE"`, `databaseKind === "Unsupported"`).
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface DbProviderTxConnection {
+    /**
+     * Run a dialect-compiled query and return rows (or `{ rows }`).
+     *
+     * @param sql Dialect SQL with positional placeholders for `params`.
+     * @param params Ordered bound parameter values.
+     * @param opts Per-query bounds (`maxRows`/`maxBytes`/`timeoutMs`).
+     * @example
+     * ```ts
+     * const rows = await tx.query("SELECT * FROM users WHERE id = ?", [1]);
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    query(
+      sql: string,
+      params: readonly DbParamValue[],
+      opts?: DbQueryOptions,
+    ): Promise<DbRow[] | { rows: DbRow[] }> | DbRow[] | { rows: DbRow[] };
+    /**
+     * Run a dialect-compiled write and report affected rows.
+     *
+     * @param sql Dialect SQL with positional placeholders for `params`.
+     * @param params Ordered bound parameter values.
+     * @param opts Per-query bounds (`timeoutMs`).
+     * @example
+     * ```ts
+     * const res = await tx.execute("UPDATE users SET active = ? WHERE id = ?", [true, 1]);
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    execute(
+      sql: string,
+      params: readonly DbParamValue[],
+      opts?: DbQueryOptions,
+    ): Promise<DbProviderExecuteResult> | DbProviderExecuteResult;
+    /**
+     * Commit a begin-style transaction.
+     * @example
+     * ```ts
+     * await tx.commit?.();
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    commit?(): Promise<void> | void;
+    /**
+     * Roll back a begin-style transaction.
+     * @example
+     * ```ts
+     * await tx.rollback?.();
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    rollback?(): Promise<void> | void;
+    /**
+     * Enter a named savepoint (begin-style one-shot primitive).
+     * @example
+     * ```ts
+     * await tx.savepoint?.("before_seed");
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    savepoint?(name: string): Promise<void> | void;
+    /**
+     * Release a named savepoint (begin-style one-shot primitive).
+     * @example
+     * ```ts
+     * await tx.releaseSavepoint?.("before_seed");
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    releaseSavepoint?(name: string): Promise<void> | void;
+    /**
+     * Roll back to a named savepoint (begin-style one-shot primitive).
+     * @example
+     * ```ts
+     * await tx.rollbackToSavepoint?.("before_seed");
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    rollbackToSavepoint?(name: string): Promise<void> | void;
+    /**
+     * Close the underlying connection, if owned by this handle.
+     * @example
+     * ```ts
+     * await tx.close?.();
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    close?(): Promise<void> | void;
+  }
+
+  /**
+   * Connection contract for a vanilla-JS custom database provider.
+   *
+   * Every statement reaching `query`/`execute` has already been compiled
+   * for the provider's `dialect` by the shared Rust SQL compiler
+   * (`op_vael_db_compile`): fluent builders, `db.sql` fragments,
+   * standalone `sql` fragments, and raw portable SQL all arrive as
+   * dialect SQL plus ordered positional parameters, with native
+   * placeholder numbering (`?`, `$1`, `@p1`), identifier quoting, and
+   * injection guards applied. Providers therefore contain zero SQL
+   * compiler logic — only transport (HTTP, embedded, WASM, ...).
+   *
+   * Results are normalized and bounded by `vael:db` itself: rows are
+   * cloned into plain objects, `maxRows`/`maxBytes` overflow rejects
+   * with `DbError` (`"DATABASE"` / `"Overflow"` / `"RowLimitExceeded"`),
+   * and provider errors are sanitized unless they are already
+   * `DbError`s. A provider with neither `transaction` nor `begin`
+   * rejects `Database.transaction()` cleanly as unsupported.
+   *
+   * @example
+   * ```ts
+   * import { defineDbProvider, open } from "vael:db";
+   *
+   * const turso = defineDbProvider<{ url: string; authToken: string }>({
+   *   name: "turso",
+   *   dialect: "sqlite",
+   *   open: async (config) => ({
+   *     // libSQL/Hrana-style HTTP transport: POST { sql, params } to the
+   *     // replica endpoint and map the JSON reply back to rows.
+   *     query: (sqlText, params) => tursoQuery(config.options, sqlText, params),
+   *     execute: (sqlText, params) => tursoExecute(config.options, sqlText, params),
+   *     batch: (statements) => tursoBatch(config.options, statements),
+   *   }),
+   * });
+   * await using db = await open({ provider: turso, options: { url: "libsql://x", authToken: "t" } });
+   * const rows = await db.sql`SELECT * FROM users WHERE id = ${1}`.all();
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export interface DbProviderConnection {
+    /**
+     * Execute a dialect-compiled read and return its rows.
+     *
+     * @param sql Dialect SQL with positional placeholders for `params`.
+     * @param params Ordered bound parameter values.
+     * @param opts Effective per-query bounds (`maxRows`, `maxBytes`,
+     *   `timeoutMs`, `unusedParams`); providers may honor or ignore them —
+     *   `vael:db` enforces row/byte bounds on the returned result either way.
+     * @example
+     * ```ts
+     * const rows = await conn.query("SELECT * FROM users WHERE id = ?", [1], { maxRows: 10 });
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    query(
+      sql: string,
+      params: readonly DbParamValue[],
+      opts?: DbQueryOptions,
+    ): Promise<DbRow[] | { rows: DbRow[] }> | DbRow[] | { rows: DbRow[] };
+    /**
+     * Execute a dialect-compiled write.
+     *
+     * @param sql Dialect SQL with positional placeholders for `params`.
+     * @param params Ordered bound parameter values.
+     * @param opts Per-query options (`timeoutMs`).
+     * @example
+     * ```ts
+     * const res = await conn.execute("INSERT INTO users (name) VALUES (?)", ["Ada"]);
+     * console.log(res.rowsAffected);
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    execute(
+      sql: string,
+      params: readonly DbParamValue[],
+      opts?: DbQueryOptions,
+    ): Promise<DbProviderExecuteResult> | DbProviderExecuteResult;
+    /**
+     * Run `fn` inside a provider transaction (`COMMIT` on resolve,
+     * `ROLLBACK` on reject). The callback receives a transaction
+     * connection with the same `query`/`execute` contract; it may also
+     * expose `savepoint(name, fn)` for nested savepoints.
+     * @example
+     * ```ts
+     * await conn.transaction?.(async (tx) => {
+     *   await tx.execute("INSERT INTO users (name) VALUES (?)", ["Ada"]);
+     * });
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    transaction?<T>(
+      fn: (tx: DbProviderTxConnection) => Promise<T> | T,
+      opts?: TransactionOptions,
+    ): Promise<T>;
+    /**
+     * Begin a provider transaction and return its connection
+     * (`commit()`/`rollback()` on the returned connection).
+     * Alternative to `transaction(fn)`; used when both are absent the
+     * handle rejects transactions as unsupported.
+     * @example
+     * ```ts
+     * const tx = await conn.begin?.();
+     * await tx?.execute("INSERT INTO users (name) VALUES (?)", ["Ada"]);
+     * await tx?.commit?.();
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    begin?(opts?: TransactionOptions): Promise<DbProviderTxConnection> | DbProviderTxConnection;
+    /**
+     * Execute several compiled statements as one provider batch
+     * (for example Cloudflare D1 `db.batch()` or a libSQL pipeline).
+     * Optional transport optimization; `vael:db` falls back to
+     * sequential `execute()` calls when absent.
+     * @example
+     * ```ts
+     * await conn.batch?.([{ sql: "INSERT INTO users (name) VALUES (?)", params: ["Ada"] }]);
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    batch?(
+      statements: ReadonlyArray<{ sql: string; params: readonly DbParamValue[] }>,
+    ): Promise<unknown> | unknown;
+    /**
+     * Close the underlying connection. Optional and idempotent by contract.
+     * @example
+     * ```ts
+     * const conn = await myProvider.open({ driver: "turso", options: {} });
+     * await conn.close?.();
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    close?(): Promise<void> | void;
+  }
+
+  /**
+   * Configuration passed to a custom provider's `open()` and accepted
+   * by `vael:db`'s `open()` for custom providers.
+   *
+   * In user code, identify the provider either by registered name
+   * (`{ driver: "cloudflare-d1", options: { ... } }`, after
+   * `registerDbProvider`) or inline
+   * (`{ provider: myProvider, options: { ... } }`, no registration
+   * needed). The object handed to the provider's `open()` is a frozen
+   * clone `{ driver, dialect, options }`; `options` is a plain-object
+   * deep clone (at most 64 top-level keys), so providers cannot mutate
+   * the caller's configuration object.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface CustomDbConfig<TOptions = Record<string, unknown>> {
+    /**
+     * Registered provider name, or (inside the provider's own `open()`)
+     * the provider's own name. Built-in driver names (`"sqlite"`,
+     * `"postgres"`, `"mysql"`, `"mariadb"`, `"mssql"`) always select the
+     * native drivers and can never name a custom provider.
+     * @since 0.0.0-alpha.24
+     */
+    driver: string;
+    /** SQL dialect the provider speaks; defaults to the provider's dialect. @since 0.0.0-alpha.24 */
+    dialect?: DbDialect;
+    /** Inline provider (branded `DbProvider` or plain spec); alternative to a registered `driver` name. @since 0.0.0-alpha.24 */
+    provider?: DbProvider<TOptions> | DbProviderSpec<TOptions>;
+    /** Provider-specific options (plain object, at most 64 top-level keys). @since 0.0.0-alpha.24 */
+    options?: TOptions;
+  }
+
+  /**
+   * Specification accepted by `defineDbProvider()` / `registerDbProvider()`.
+   *
+   * @example
+   * ```ts
+   * import { defineDbProvider } from "vael:db";
+   *
+   * const d1 = defineDbProvider({
+   *   name: "cloudflare-d1",
+   *   dialect: "sqlite",
+   *   open: async (config) => ({
+   *     query: (sqlText, params) => d1Query(config.options, sqlText, params),
+   *     execute: (sqlText, params) => d1Execute(config.options, sqlText, params),
+   *   }),
+   * });
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export interface DbProviderSpec<TOptions = Record<string, unknown>> {
+    /**
+     * Lowercase slug (`[a-z][a-z0-9._-]{0,63}`) identifying the provider.
+     * Must not collide with a built-in driver name.
+     * @since 0.0.0-alpha.24
+     */
+    name: string;
+    /**
+     * SQL dialect controlling AST/`sql` placeholder compilation and
+     * identifier quoting for every statement this provider receives
+     * (defaults to `"sqlite"`).
+     * @since 0.0.0-alpha.24
+     */
+    dialect?: DbDialect;
+    /**
+     * Open a connection for `config` (a frozen clone whose `options`
+     * carry the user-supplied provider options).
+     * @example
+     * ```ts
+     * const spec: DbProviderSpec = {
+     *   name: "turso",
+     *   open: async (config) => ({
+     *     query: (sqlText, params) => tursoQuery(config.options, sqlText, params),
+     *     execute: (sqlText, params) => tursoExecute(config.options, sqlText, params),
+     *   }),
+     * };
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    open(
+      config: CustomDbConfig<TOptions>,
+    ): DbProviderConnection | Promise<DbProviderConnection>;
+  }
+
+  /**
+   * Branded, frozen custom provider returned by `defineDbProvider()`
+   * and `registerDbProvider()`. Only genuine branded providers (or
+   * plain specs, which are branded on registration) are accepted by
+   * `open({ provider })` and `vael:db/migrate` custom targets.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface DbProvider<TOptions = Record<string, unknown>> {
+    /** Provider slug name. @since 0.0.0-alpha.24 */
+    readonly name: string;
+    /** SQL dialect this provider speaks. @since 0.0.0-alpha.24 */
+    readonly dialect: DbDialect;
+    /**
+     * Open a connection (see `DbProviderSpec.open`).
+     * @example
+     * ```ts
+     * const conn = await provider.open({ driver: "turso", options: { url: "libsql://x" } });
+     * const rows = await conn.query("SELECT * FROM users", []);
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    open(
+      config: CustomDbConfig<TOptions>,
+    ): DbProviderConnection | Promise<DbProviderConnection>;
+  }
 
   /**
    * Typed SQL parameter wrapper created by `sql.uuid`, `sql.date`, `sql.timestamp`,
@@ -4818,6 +5344,131 @@ declare module "vael:db" {
   export function open<DB = DbSchema>(
     config: DbConfig | string,
   ): Promise<Database<DB>>;
+
+  /**
+   * Open a database from a vanilla-JS custom provider, either by
+   * registered driver name or with an inline `provider`.
+   *
+   * The returned handle is a genuine `Database` with the identical
+   * surface as a native handle (`dialect`, `close()`, `[Symbol.asyncDispose]`,
+   * `from()`, `insertInto()`, `update()`, `deleteFrom()`, `sql` templates,
+   * `query()`/`queryOne()`/`execute()`/`run()`, `transaction()`, `stream()`,
+   * and builder `.options(...)`), compiled for the provider's dialect by
+   * the shared Rust compiler. The same handle (or this config object) is
+   * accepted directly by every `vael:db/migrate` operation.
+   *
+   * @throws {DbError} (`"CONFIG"`, `"DATABASE"`) on an unregistered driver
+   *   name, an invalid `options` object, an invalid provider connection,
+   *   or a provider `open()` failure.
+   * @example
+   * ```ts
+   * import { defineDbProvider, open, registerDbProvider } from "vael:db";
+   *
+   * const turso = defineDbProvider<{ url: string; authToken: string }>({
+   *   name: "turso",
+   *   dialect: "sqlite",
+   *   open: async (config) => ({
+   *     query: (sqlText, params) => tursoQuery(config.options, sqlText, params),
+   *     execute: (sqlText, params) => tursoExecute(config.options, sqlText, params),
+   *   }),
+   * });
+   * registerDbProvider(turso);
+   * await using byName = await open({ driver: "turso", options: { url: "libsql://x", authToken: "t" } });
+   * await using inline = await open({ provider: turso, options: { url: "libsql://x", authToken: "t" } });
+   * const user = await byName.sql`SELECT * FROM users WHERE id = ${1}`.first();
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function open<DB = DbSchema, TOptions = Record<string, unknown>>(
+    config: CustomDbConfig<TOptions>,
+  ): Promise<Database<DB>>;
+
+  /**
+   * Define a vanilla-JS custom database provider and return its branded,
+   * frozen `DbProvider` handle.
+   *
+   * The spec must be a plain non-Proxy object with a lowercase slug
+   * `name` (`[a-z][a-z0-9._-]{0,63}`) that does not collide with a
+   * built-in driver name (`"sqlite"`, `"postgres"`, `"mysql"`,
+   * `"mariadb"`, `"mssql"`), an optional `dialect` (default `"sqlite"`),
+   * and an `open(config)` factory. Defining a provider does not register
+   * it globally; pass it inline via `open({ provider })` or register it
+   * with `registerDbProvider()`.
+   *
+   * @throws {DbError} (`"CONFIG"`) on an invalid spec, name, dialect, or
+   *   a built-in driver name collision.
+   * @example
+   * ```ts
+   * import { defineDbProvider } from "vael:db";
+   *
+   * const d1 = defineDbProvider({
+   *   name: "cloudflare-d1",
+   *   dialect: "sqlite",
+   *   open: async (config) => ({
+   *     query: (sqlText, params) => d1Query(config.options, sqlText, params),
+   *     execute: (sqlText, params) => d1Execute(config.options, sqlText, params),
+   *   }),
+   * });
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function defineDbProvider<TOptions = Record<string, unknown>>(
+    spec: DbProviderSpec<TOptions>,
+  ): DbProvider<TOptions>;
+
+  /**
+   * Register a custom provider (branded handle or plain spec) under its
+   * `name` so it can be opened by driver name:
+   * `open({ driver: "turso", options: { ... } })`.
+   *
+   * The registry is bounded to 64 providers. Registering a duplicate
+   * name rejects unless `{ replace: true }` is passed. Built-in driver
+   * names can never be registered.
+   *
+   * @throws {DbError} (`"CONFIG"`) on an invalid provider, a duplicate
+   *   name without `replace`, or a full registry.
+   * @example
+   * ```ts
+   * import { defineDbProvider, open, registerDbProvider } from "vael:db";
+   *
+   * const turso = defineDbProvider({ name: "turso", open: async () => tursoConn() });
+   * registerDbProvider(turso);
+   * await using db = await open({ driver: "turso", options: { url: "libsql://x" } });
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function registerDbProvider<TOptions = Record<string, unknown>>(
+    provider: DbProvider<TOptions> | DbProviderSpec<TOptions>,
+    opts?: { readonly replace?: boolean },
+  ): DbProvider<TOptions>;
+
+  /**
+   * Remove a registered custom provider by name.
+   *
+   * @returns `true` when a provider was removed, `false` otherwise.
+   * @example
+   * ```ts
+   * import { unregisterDbProvider } from "vael:db";
+   *
+   * console.log(unregisterDbProvider("turso"));
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function unregisterDbProvider(name: string): boolean;
+
+  /**
+   * Return a frozen snapshot of the registered custom provider names,
+   * in registration order.
+   *
+   * @example
+   * ```ts
+   * import { listDbProviders } from "vael:db";
+   *
+   * console.log(listDbProviders());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function listDbProviders(): readonly string[];
 
   /**
    * Open a SQLite database (defaults to `":memory:"`).

@@ -24,7 +24,8 @@ use vaeljs_dbapi::migrate::{
     MigrationApplyResult, MigrationDef, MigrationFormat, MigrationPlan, MigrationSource,
     MigrationStatus, MigrationTarget, MigrationVerifyResult, PlanDirection, PlanOptions,
     PreparedFlattenBaseline, PreparedMigrations, ReconcileOutcome, UpOptions, down, flatten,
-    load_migrations_dir, plan, prepare_flatten_inputs, prepare_migrations, reconcile, status, up,
+    load_migrations_dir, load_single_baseline_file, plan, prepare_flatten_inputs,
+    prepare_migrations, reconcile, split_migration_batches, split_migration_statements, status, up,
     verify,
 };
 use vaeljs_dbapi::{Db, DbConfig, Driver, parse_dsn};
@@ -611,6 +612,69 @@ impl<'a> FromV8<'a> for MigrateLoadOptsInput {
     }
 }
 
+/// Options accepted by `op_vael_db_migrate_prepare`: the binding map and
+/// optional baseline version, decoded with the same strictness as
+/// `loadMigrations` options.
+struct MigratePrepareOptsInput(Result<(BTreeMap<String, String>, Option<u64>), MigrateOpError>);
+
+impl<'a> FromV8<'a> for MigratePrepareOptsInput {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        if value.is_undefined() || value.is_null() {
+            return Ok(Self(Ok((BTreeMap::new(), None))));
+        }
+        let res = (|| {
+            let entries = own_plain_keys(scope, value, "prepare options must be a plain object")?;
+            let mut bindings = BTreeMap::new();
+            let mut baseline_version: Option<u64> = None;
+            for (k, v) in entries {
+                if v.is_undefined() {
+                    continue;
+                }
+                match k.as_str() {
+                    "bindings" => bindings = decode_bindings(scope, v)?,
+                    "baselineVersion" => {
+                        if !v.is_null() {
+                            baseline_version = Some(read_u64_range(
+                                scope,
+                                v,
+                                1,
+                                i64::MAX as u64,
+                                "baselineVersion must be an integer >= 1",
+                            )?);
+                        }
+                    }
+                    _ => {
+                        return Err(MigrateOpError::invalid_param(
+                            "prepare options contains an unknown property",
+                        ));
+                    }
+                }
+            }
+            Ok((bindings, baseline_version))
+        })();
+        Ok(Self(res))
+    }
+}
+
+/// Dialect string decoded for `op_vael_db_migrate_prepare`.
+struct MigrateDialectInput(Result<String, MigrateOpError>);
+
+impl<'a> FromV8<'a> for MigrateDialectInput {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(read_string(scope, value, "dialect must be a string")))
+    }
+}
+
 struct MigrateSourceInput(Result<DecodedSource, MigrateOpError>);
 
 impl<'a> FromV8<'a> for MigrateSourceInput {
@@ -1135,9 +1199,45 @@ async fn prepare_flatten_inputs_nonblocking(
     }
 }
 
+/// One prepared migration returned by `op_vael_db_migrate_prepare`:
+/// bound + checksummed by the Rust loader, split into executable
+/// batches the JS custom-provider migration runner can execute
+/// through a vanilla-JS `Database` handle.
+struct PreparedOutcomeItem {
+    version: u64,
+    name: String,
+    checksum: String,
+    has_down: bool,
+    baseline: bool,
+    up_sql: String,
+    down_sql: Option<String>,
+    up_batches: Vec<String>,
+    down_batches: Vec<String>,
+    up_statements: Vec<Vec<String>>,
+    down_statements: Vec<Vec<String>>,
+}
+
+/// Splits one bound migration script into per-batch statement lists in
+/// Rust so the JS custom-provider runner never parses SQL.
+fn split_prepared_statements(
+    sql: &str,
+    driver: Driver,
+) -> Result<Vec<Vec<String>>, vaeljs_dbapi::migrate::MigrateError> {
+    let dialect = vaeljs_dbapi::Dialect::from(driver);
+    split_migration_batches(sql, driver)?
+        .iter()
+        .map(|batch| split_migration_statements(dialect, batch))
+        .collect()
+}
+
 enum MigrateOpOutcome {
     Unit,
     Loaded(Vec<MigrationDef>),
+    Prepared {
+        driver: Driver,
+        binding_fingerprint: String,
+        items: Vec<PreparedOutcomeItem>,
+    },
     Status(MigrationStatus),
     Plan(MigrationPlan),
     Apply(MigrationApplyResult),
@@ -1230,6 +1330,108 @@ impl<'a> ToV8<'a> for MigrateOpOutcome {
                 let arr = v8::Array::new_with_elements(scope, &js_items);
                 set(scope, obj, "ok", v8::Boolean::new(scope, true).into())?;
                 set(scope, obj, "value", arr.into())?;
+            }
+            Self::Prepared {
+                driver,
+                binding_fingerprint,
+                items,
+            } => {
+                let val = v8::Object::new(scope);
+                set_string(scope, val, "driver", driver_str(driver))?;
+                set_string(scope, val, "bindingFingerprint", &binding_fingerprint)?;
+                let mut items_js = Vec::with_capacity(items.len());
+                for item in items {
+                    let entry = v8::Object::new(scope);
+                    set_u64(scope, entry, "version", item.version)?;
+                    set_string(scope, entry, "name", &item.name)?;
+                    set_string(scope, entry, "checksum", &item.checksum)?;
+                    set(
+                        scope,
+                        entry,
+                        "hasDown",
+                        v8::Boolean::new(scope, item.has_down).into(),
+                    )?;
+                    set(
+                        scope,
+                        entry,
+                        "baseline",
+                        v8::Boolean::new(scope, item.baseline).into(),
+                    )?;
+                    set_string(scope, entry, "upSql", &item.up_sql)?;
+                    match &item.down_sql {
+                        Some(down_sql) => set_string(scope, entry, "downSql", down_sql)?,
+                        None => set(scope, entry, "downSql", v8::null(scope).into())?,
+                    }
+                    for (field, batches) in [
+                        ("upBatches", &item.up_batches),
+                        ("downBatches", &item.down_batches),
+                    ] {
+                        let mut js_batches = Vec::with_capacity(batches.len());
+                        let mut failed = false;
+                        for b in batches {
+                            match v8::String::new(scope, b) {
+                                Some(b_str) => js_batches.push(b_str.into()),
+                                None => {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if failed {
+                            set_migrate_failure(
+                                scope,
+                                obj,
+                                MigrateOpError::invalid_migration(
+                                    "prepared batch SQL could not be allocated in V8",
+                                ),
+                            )?;
+                            return Ok(obj.into());
+                        }
+                        let batches_arr = v8::Array::new_with_elements(scope, &js_batches);
+                        set(scope, entry, field, batches_arr.into())?;
+                    }
+                    for (field, statement_batches) in [
+                        ("upStatements", &item.up_statements),
+                        ("downStatements", &item.down_statements),
+                    ] {
+                        let mut js_batches = Vec::with_capacity(statement_batches.len());
+                        let mut failed = false;
+                        for batch in statement_batches {
+                            let mut js_statements = Vec::with_capacity(batch.len());
+                            for statement in batch {
+                                match v8::String::new(scope, statement) {
+                                    Some(s_str) => js_statements.push(s_str.into()),
+                                    None => {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if failed {
+                                break;
+                            }
+                            js_batches
+                                .push(v8::Array::new_with_elements(scope, &js_statements).into());
+                        }
+                        if failed {
+                            set_migrate_failure(
+                                scope,
+                                obj,
+                                MigrateOpError::invalid_migration(
+                                    "prepared statement SQL could not be allocated in V8",
+                                ),
+                            )?;
+                            return Ok(obj.into());
+                        }
+                        let batches_arr = v8::Array::new_with_elements(scope, &js_batches);
+                        set(scope, entry, field, batches_arr.into())?;
+                    }
+                    items_js.push(entry.into());
+                }
+                let items_arr = v8::Array::new_with_elements(scope, &items_js);
+                set(scope, val, "migrations", items_arr.into())?;
+                set(scope, obj, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, obj, "value", val.into())?;
             }
             Self::Status(st) => {
                 let val = v8::Object::new(scope);
@@ -1429,6 +1631,174 @@ async fn op_vael_db_migrate_load(
         Err(_) => MigrateOpOutcome::Err(MigrateOpError::config(
             "migration directory loading task failed",
         )),
+    }
+}
+
+/// Loads, binds, hashes, and batch-splits migrations for a fixed
+/// dialect and returns the structured prepared set. Used by the JS
+/// migration runner for custom (vanilla-JS) database providers so the
+/// deterministic Rust loader / binder / checksum / splitter stays the
+/// single source of truth while ledger execution runs through the
+/// custom `Database` handle in JS.
+#[op2]
+async fn op_vael_db_migrate_prepare(
+    #[scoped] source: MigrateSourceInput,
+    #[scoped] dialect: MigrateDialectInput,
+    #[scoped] opts: MigratePrepareOptsInput,
+) -> MigrateOpOutcome {
+    if let Err(err) = ensure_tokio_runtime() {
+        return MigrateOpOutcome::Err(err.into());
+    }
+    let source = match source.0 {
+        Ok(s) => s,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    let dialect_name = match dialect.0 {
+        Ok(d) => d,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    let driver = match parse_driver_str(&dialect_name) {
+        Ok(d) => d,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    let (bindings, baseline_version) = match opts.0 {
+        Ok(o) => o,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    let prepared = match prepare_migrations_nonblocking(
+        source,
+        bindings,
+        baseline_version,
+        Some(driver),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    // Batch splitting is pure CPU work on already-loaded strings; do it
+    // inline after the blocking preparation task has joined.
+    let mut items = Vec::with_capacity(prepared.items().len());
+    for def in prepared.items() {
+        let up_batches = match split_migration_batches(&def.up_sql, driver) {
+            Ok(b) => b,
+            Err(err) => return MigrateOpOutcome::Err(err.into()),
+        };
+        let down_batches = match &def.down_sql {
+            Some(down_sql) => match split_migration_batches(down_sql, driver) {
+                Ok(b) => b,
+                Err(err) => return MigrateOpOutcome::Err(err.into()),
+            },
+            None => Vec::new(),
+        };
+        let up_statements = match split_prepared_statements(&def.up_sql, driver) {
+            Ok(s) => s,
+            Err(err) => return MigrateOpOutcome::Err(err.into()),
+        };
+        let down_statements = match &def.down_sql {
+            Some(down_sql) => match split_prepared_statements(down_sql, driver) {
+                Ok(s) => s,
+                Err(err) => return MigrateOpOutcome::Err(err.into()),
+            },
+            None => Vec::new(),
+        };
+        items.push(PreparedOutcomeItem {
+            version: def.version,
+            name: def.name.clone(),
+            checksum: def.checksum.clone(),
+            has_down: def.has_down(),
+            baseline: def.baseline,
+            up_sql: def.up_sql.clone(),
+            down_sql: def.down_sql.clone(),
+            up_batches,
+            down_batches,
+            up_statements,
+            down_statements,
+        });
+    }
+    MigrateOpOutcome::Prepared {
+        driver,
+        binding_fingerprint: prepared.binding_fingerprint().to_owned(),
+        items,
+    }
+}
+
+/// Loads a single baseline migration file, binds/hashes it for
+/// `dialect`, and returns it as a one-item prepared set. Used by the
+/// JS custom-provider `flatten()` runner so baseline files keep the
+/// exact Rust loader semantics (symlink/size/filename checks).
+#[op2]
+async fn op_vael_db_migrate_baseline(
+    #[scoped] path: MigrateDirInput,
+    #[scoped] dialect: MigrateDialectInput,
+    #[scoped] opts: MigratePrepareOptsInput,
+) -> MigrateOpOutcome {
+    if let Err(err) = ensure_tokio_runtime() {
+        return MigrateOpOutcome::Err(err.into());
+    }
+    let path = match path.0 {
+        Ok(p) => p,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    let dialect_name = match dialect.0 {
+        Ok(d) => d,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    let driver = match parse_driver_str(&dialect_name) {
+        Ok(d) => d,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    let (bindings, _baseline_version) = match opts.0 {
+        Ok(o) => o,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    let joined = tokio::task::spawn_blocking(move || {
+        let def = load_single_baseline_file(&path)?;
+        prepare_migrations(
+            MigrationSource::Loaded(&[def]),
+            &bindings,
+            None,
+            Some(driver),
+        )
+    })
+    .await;
+    let prepared = match joined {
+        Ok(Ok(p)) => p,
+        Ok(Err(err)) => return MigrateOpOutcome::Err(err.into()),
+        Err(_) => {
+            return MigrateOpOutcome::Err(MigrateOpError::config(
+                "baseline migration preparation task failed",
+            ));
+        }
+    };
+    let mut items = Vec::with_capacity(prepared.items().len());
+    for def in prepared.items() {
+        let up_batches = match split_migration_batches(&def.up_sql, driver) {
+            Ok(b) => b,
+            Err(err) => return MigrateOpOutcome::Err(err.into()),
+        };
+        let up_statements = match split_prepared_statements(&def.up_sql, driver) {
+            Ok(s) => s,
+            Err(err) => return MigrateOpOutcome::Err(err.into()),
+        };
+        items.push(PreparedOutcomeItem {
+            version: def.version,
+            name: def.name.clone(),
+            checksum: def.checksum.clone(),
+            has_down: def.has_down(),
+            baseline: true,
+            up_sql: def.up_sql.clone(),
+            down_sql: None,
+            up_batches,
+            down_batches: Vec::new(),
+            up_statements,
+            down_statements: Vec::new(),
+        });
+    }
+    MigrateOpOutcome::Prepared {
+        driver,
+        binding_fingerprint: prepared.binding_fingerprint().to_owned(),
+        items,
     }
 }
 
@@ -1811,6 +2181,8 @@ deno_core::extension!(
     vaeljs_db_migrate,
     ops = [
         op_vael_db_migrate_load,
+        op_vael_db_migrate_prepare,
+        op_vael_db_migrate_baseline,
         op_vael_db_migrate_status,
         op_vael_db_migrate_plan,
         op_vael_db_migrate_up,

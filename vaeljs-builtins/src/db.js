@@ -43,6 +43,12 @@ function installVaelDb(host) {
             ? host.isProxy
             : dbOps.op_vael_db_is_proxy;
     const opQueryToSql = dbOps.op_vael_db_query_to_sql;
+    // Shared synchronous Rust SQL compiler used by vanilla-JS custom
+    // providers: compiles builder ASTs / sql fragments / raw portable
+    // SQL for any dialect into { sql, params } with the exact native
+    // safety rules. Absent only for embedders with a reduced host bag;
+    // AST compilation then falls back to opQueryToSql.
+    const rawOpCompile = dbOps.op_vael_db_compile;
     const rawOpQueryExecute = dbOps.op_vael_db_query_execute;
     const rawOpQueryAll = dbOps.op_vael_db_query_all;
     const rawOpQueryFirst = dbOps.op_vael_db_query_first;
@@ -55,11 +61,27 @@ function installVaelDb(host) {
         typeof host.registerFinalizer === "function" ? host.registerFinalizer : null;
     const unregisterFinalizer =
         typeof host.unregisterFinalizer === "function" ? host.unregisterFinalizer : null;
+    // Optional host-supplied FinalizationRegistry registration for
+    // vanilla-JS custom Database handles: the callback held by the
+    // registry unregisters the JS-side custom target when the handle
+    // is garbage-collected without an explicit close().
+    const registerCustomFinalizer =
+        typeof host.registerCustomFinalizer === "function" ? host.registerCustomFinalizer : null;
+    const unregisterCustomFinalizer =
+        typeof host.unregisterCustomFinalizer === "function"
+            ? host.unregisterCustomFinalizer
+            : null;
 
     const dbError = Error;
     const dbTypeError = TypeError;
     const dbFreeze = typeof host.objectFreeze === "function" ? host.objectFreeze : Object.freeze;
-    const dbCreate = Object.create;
+    const dbCreate =
+        typeof host.bootObjectCreate === "function" ? host.bootObjectCreate : Object.create;
+    // Bootstrap-captured Number/String constructors (host bags pass
+    // the pre-user-code captures; fallbacks capture the globals once
+    // at install instead of consulting them at every call site).
+    const dbNumberCtor = typeof host.bootNumber === "function" ? host.bootNumber : Number;
+    const dbStringCtorBoot = typeof host.bootString === "function" ? host.bootString : String;
     // Bootstrap-captured intrinsics (R6): the host bags (V8 `vaelEnv`
     // in `vael.js`/`builtins.rs`, Lite `boot` intrinsics in
     // `vael.rs`/`db.rs`) capture every intrinsic below BEFORE user
@@ -99,7 +121,18 @@ function installVaelDb(host) {
         typeof host.bootObjectGetPrototypeOf === "function"
             ? host.bootObjectGetPrototypeOf
             : Object.getPrototypeOf;
-    const dbIsSafeInteger = Number.isSafeInteger;
+    // R4: bootstrap-captured safe-integer check only; never read it
+    // off the live Number constructor at lazy-import time (user code
+    // may have replaced that property before the first import). The
+    // embedder fallback is a pure arithmetic check.
+    const dbIsSafeInteger =
+        typeof host.bootNumberIsSafeInteger === "function"
+            ? host.bootNumberIsSafeInteger
+            : (value) =>
+                  typeof value === "number" &&
+                  value >= -9007199254740991 &&
+                  value <= 9007199254740991 &&
+                  value % 1 === 0;
     // Captured intrinsics (prototype-poisoning hardening): internal query
     // construction must never dispatch through a (possibly poisoned)
     // Array.prototype / String.prototype / Object.prototype hook.
@@ -405,9 +438,24 @@ function installVaelDb(host) {
     // strictly within native-op dispatch; it never spans user code.
     const opOpen = (...args) => callNativeOp(rawOpOpen, args);
     const opOpenSqlite = (...args) => callNativeOp(rawOpOpenSqlite, args);
-    const opExecute = (...args) => callNativeOp(rawOpExecute, args);
-    const opQuery = (...args) => callNativeOp(rawOpQuery, args);
-    const opQueryOne = (...args) => callNativeOp(rawOpQueryOne, args);
+    // Custom-provider dispatch: handles opened from vanilla-JS providers
+    // carry synthetic negative ids registered in `customTargetsById`
+    // (declared below). Every builder/runner terminal funnels through
+    // these wrappers with the target id, so checking the registry here
+    // routes custom handles to the provider (after Rust compilation)
+    // while native handles keep the exact guarded native dispatch.
+    const opExecute = (...args) => {
+        const rec = getCustomTarget(args[0]);
+        return rec !== null ? customRawExecute(rec, args[1], args[2], args[3]) : callNativeOp(rawOpExecute, args);
+    };
+    const opQuery = (...args) => {
+        const rec = getCustomTarget(args[0]);
+        return rec !== null ? customRawQuery(rec, args[1], args[2], args[3]) : callNativeOp(rawOpQuery, args);
+    };
+    const opQueryOne = (...args) => {
+        const rec = getCustomTarget(args[0]);
+        return rec !== null ? customRawQueryOne(rec, args[1], args[2], args[3]) : callNativeOp(rawOpQueryOne, args);
+    };
     const opClose = (...args) => callNativeOp(rawOpClose, args);
     const opTxBegin = (...args) => callNativeOp(rawOpTxBegin, args);
     const opTxExecute = (...args) => callNativeOp(rawOpTxExecute, args);
@@ -416,12 +464,30 @@ function installVaelDb(host) {
     const opTxCommit = (...args) => callNativeOp(rawOpTxCommit, args);
     const opTxRollback = (...args) => callNativeOp(rawOpTxRollback, args);
     const opTxSavepoint = (...args) => callNativeOp(rawOpTxSavepoint, args);
-    const opQueryExecute = (...args) => callNativeOp(rawOpQueryExecute, args);
-    const opQueryAll = (...args) => callNativeOp(rawOpQueryAll, args);
-    const opQueryFirst = (...args) => callNativeOp(rawOpQueryFirst, args);
-    const opQueryStrictOne = (...args) => callNativeOp(rawOpQueryStrictOne, args);
-    const opQueryOneCardinality = (...args) => callNativeOp(rawOpQueryOneCardinality, args);
-    const opQueryExists = (...args) => callNativeOp(rawOpQueryExists, args);
+    const opQueryExecute = (...args) => {
+        const rec = getCustomTarget(args[0]);
+        return rec !== null ? customAstExecute(rec, args[2], args[3], args[4]) : callNativeOp(rawOpQueryExecute, args);
+    };
+    const opQueryAll = (...args) => {
+        const rec = getCustomTarget(args[0]);
+        return rec !== null ? customAstQuery(rec, args[2], args[3], args[4]) : callNativeOp(rawOpQueryAll, args);
+    };
+    const opQueryFirst = (...args) => {
+        const rec = getCustomTarget(args[0]);
+        return rec !== null ? customAstFirst(rec, args[2], args[3], args[4]) : callNativeOp(rawOpQueryFirst, args);
+    };
+    const opQueryStrictOne = (...args) => {
+        const rec = getCustomTarget(args[0]);
+        return rec !== null ? customAstStrictOne(rec, args[2], args[3], args[4]) : callNativeOp(rawOpQueryStrictOne, args);
+    };
+    const opQueryOneCardinality = (...args) => {
+        const rec = getCustomTarget(args[0]);
+        return rec !== null ? customAstOneCardinality(rec, args[2], args[3], args[4]) : callNativeOp(rawOpQueryOneCardinality, args);
+    };
+    const opQueryExists = (...args) => {
+        const rec = getCustomTarget(args[0]);
+        return rec !== null ? customAstExists(rec, args[2], args[3], args[4]) : callNativeOp(rawOpQueryExists, args);
+    };
     // R12: synchronous tx abort fallback. `rawOpTxAbortSync` is a
     // tiny native op that merely removes the tx handle (dropping
     // its sender and triggering immediate native actor rollback +
@@ -480,6 +546,28 @@ function installVaelDb(host) {
         try {
             host.dbInternalBridge.callNativeOp = callNativeOp;
             host.dbInternalBridge.pinPromise = pinPromise;
+            // Private bridge for `vael:db/migrate` (never public
+            // `vael:db` exports): detect and open custom-provider
+            // configs so migrate targets given as a custom `DbConfig`
+            // open through the exact same provider path as handles.
+            host.dbInternalBridge.isCustomDbConfig = (config) => isCustomProviderConfig(config);
+            host.dbInternalBridge.openDbConfig = (config) => open(config);
+            // Executor for a custom transaction handle, letting the
+            // migrate runner execute dialect-compiled ledger SQL
+            // inside `transaction()` without re-compiling through the
+            // raw path. Returns null for non-custom handles.
+            host.dbInternalBridge.getCustomExecutor = (handle) => {
+                const brand = getBrand(handle);
+                if (brand === undefined || brand.kind !== "tx_handle") return null;
+                const rec = getCustomTarget(brand.target.id);
+                if (rec === null) return null;
+                return {
+                    __proto__: null,
+                    dialect: rec.dialect,
+                    runQuery: (sql, params, opts) => customRunQuery(rec, sql, params, opts),
+                    runExecute: (sql, params, opts) => customRunExecute(rec, sql, params, opts),
+                };
+            };
         } catch {
             // A frozen bridge supplied by an embedder: the migrate
             // installer falls back to plain dispatch.
@@ -549,7 +637,7 @@ function installVaelDb(host) {
             ? host.bootStringCharCodeAt
             : String.prototype.charCodeAt;
     const dbStringToLowerCase = String.prototype.toLowerCase;
-    const dbStringCtor = String;
+    const dbStringCtor = dbStringCtorBoot;
     const dbObjectProto = Object.prototype;
     // R14: bootstrap-captured `Array.isArray` (`host.bootArrayIsArray`,
     // captured before user code ran) wins over the mutable global, so
@@ -593,6 +681,42 @@ function installVaelDb(host) {
 
     const dbBrandMap = new dbWeakMap();
     const brandedTypedParams = new dbWeakSet();
+    // Every DbError constructed by this module is branded here so
+    // provider-error sanitization can recognize genuine DbErrors in
+    // O(1) without trusting `instanceof` or a spoofable `name`.
+    const brandedDbErrors = new dbWeakSet();
+    // Vanilla-JS custom provider state: synthetic negative target ids
+    // (native resource ids are non-negative, so the two namespaces can
+    // never collide), the id -> executor registry consulted by the op
+    // wrappers above, and the bounded name -> provider registry.
+    const customTargetsById = dbCreate(null);
+    let nextCustomTargetId = -1;
+    const customProviderRegistry = dbCreate(null);
+    const customProviderNames = [];
+    const MAX_CUSTOM_PROVIDERS = 64;
+    const BUILTIN_DRIVER_NAMES = dbFreeze({
+        __proto__: null,
+        sqlite: true,
+        postgres: true,
+        mysql: true,
+        mariadb: true,
+        mssql: true,
+        // Reserved aliases: never available as custom provider names,
+        // and rejected by the native config parser as unrecognized
+        // drivers rather than silently routed to a custom provider.
+        postgresql: true,
+        pg: true,
+        sqlserver: true,
+        sqlite3: true,
+    });
+    const DB_DIALECT_NAMES = dbFreeze({
+        __proto__: null,
+        sqlite: true,
+        postgres: true,
+        mysql: true,
+        mariadb: true,
+        mssql: true,
+    });
     function markBrandedTypedParam(value) {
         try {
             dbWeakSetAdd(brandedTypedParams, value);
@@ -615,6 +739,11 @@ function installVaelDb(host) {
     class DbError extends dbError {
         constructor(code, message, databaseKind, reason, constraintKind) {
             super(message);
+            try {
+                dbWeakSetAdd(brandedDbErrors, this);
+            } catch {
+                // Brand bookkeeping must never fail construction.
+            }
             dbDefineProperty(this, "name", {
                 __proto__: null,
                 value: "DbError",
@@ -4321,7 +4450,7 @@ function installVaelDb(host) {
                     try {
                         const out = unwrap(await pinPromise(opPromise)).value;
                         const affected = out.rowsAffected;
-                        return typeof affected === "bigint" ? Number(affected) : affected;
+                        return typeof affected === "bigint" ? dbNumberCtor(affected) : affected;
                     } finally {
                         if (trackScope !== null && trackScope.activeLeafOp === opPromise) {
                             trackScope.activeLeafOp = null;
@@ -4329,6 +4458,47 @@ function installVaelDb(host) {
                     }
                 };
                 let totalAffected = 0;
+                const customChunkRec = !t.isTx ? getCustomTarget(t.id) : null;
+                if (customChunkRec !== null && customChunkRec.methods) {
+                    // Custom pool: run the chunk loop inside one provider
+                    // transaction (or sequentially when the provider has
+                    // no transaction support) instead of native tx ops.
+                    const runCustomChunks = async (execId) => {
+                        let affected = 0;
+                        for (let s = 0; s < totalRows; s += perStatement) {
+                            affected += await pinPromise(execSlice(
+                                execId,
+                                execId !== t.id,
+                                s,
+                                s + perStatement < totalRows ? s + perStatement : totalRows,
+                                null,
+                            ));
+                        }
+                        return affected;
+                    };
+                    if (
+                        customChunkRec.methods.transaction !== null ||
+                        customChunkRec.methods.begin !== null
+                    ) {
+                        totalAffected = await runCustomTransaction(
+                            customChunkRec.methods,
+                            customChunkRec.ensureUsable,
+                            t.dialect,
+                            async (tx) => {
+                                const txBrand = getBrand(tx);
+                                const txTargetId =
+                                    txBrand !== undefined && txBrand.kind === "tx_handle"
+                                        ? txBrand.target.id
+                                        : t.id;
+                                return await runCustomChunks(txTargetId);
+                            },
+                            undefined,
+                        );
+                    } else {
+                        totalAffected = await pinPromise(runCustomChunks(t.id));
+                    }
+                    return dbFreeze({ __proto__: null, rowsAffected: totalAffected });
+                }
                 if (t.isTx) {
                     const runChunks = async (chunkSp) => {
                         // The inline (or public) savepoint body passes
@@ -5771,6 +5941,1559 @@ function installVaelDb(host) {
         );
     }
 
+    // --- Vanilla-JS custom database providers ---------------------------
+    // Providers defined with `defineDbProvider` run entirely in JS, but
+    // every statement they receive is compiled by the shared Rust
+    // `op_vael_db_compile` for the provider's dialect, so custom
+    // providers inherit the fluent builders, `sql` fragments, dialect
+    // placeholder numbering, and all native safety guards unchanged.
+
+    function getCustomTarget(id) {
+        if (typeof id !== "number" || id >= 0) return null;
+        const rec = customTargetsById[dbStringCtor(id)];
+        return rec === undefined ? null : rec;
+    }
+
+    function registerCustomTarget(rec) {
+        const id = nextCustomTargetId;
+        nextCustomTargetId--;
+        rec.id = id;
+        dbDefineProperty(customTargetsById, dbStringCtor(id), {
+            __proto__: null,
+            value: rec,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        });
+        return id;
+    }
+
+    function unregisterCustomTarget(rec) {
+        try {
+            delete customTargetsById[dbStringCtor(rec.id)];
+        } catch {
+            // Best-effort registry cleanup.
+        }
+    }
+
+    function unregisterCustomTargetId(id) {
+        try {
+            delete customTargetsById[dbStringCtor(id)];
+        } catch {
+            // Best-effort registry cleanup.
+        }
+    }
+
+    function assertCustomSavepointName(name) {
+        let valid = name.length >= 1 && name.length <= 128;
+        if (valid) {
+            for (let i = 0; i < name.length; i++) {
+                const code = dbReflectApply(dbStringCharCodeAt, name, [i]);
+                const isAlpha = (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+                const isDigit = code >= 48 && code <= 57;
+                if (i === 0) {
+                    if (!isAlpha && code !== 95) valid = false;
+                } else if (!isAlpha && !isDigit && code !== 95) {
+                    valid = false;
+                }
+                if (!valid) break;
+            }
+        }
+        if (!valid) {
+            throw new DbError(
+                "DATABASE",
+                "savepoint name must be a valid identifier",
+                "InvalidArgument",
+                "InvalidIdentifier",
+            );
+        }
+    }
+
+    function compileAstForCustom(dialect, ast, params, mode) {
+        if (typeof rawOpCompile === "function") {
+            const input = dbFreeze({
+                __proto__: null,
+                kind: "ast",
+                dialect,
+                ast,
+                params,
+                mode: mode === undefined ? "query" : mode,
+            });
+            return unwrap(dbReflectApply(rawOpCompile, undefined, [input])).value;
+        }
+        return unwrap(opQueryToSql(dialect, ast, params)).value;
+    }
+
+    function compileRawForCustom(dialect, sql, params, opts) {
+        if (typeof rawOpCompile !== "function") {
+            throw new DbError(
+                "DATABASE",
+                "custom database provider compilation is unavailable",
+                "Unsupported",
+            );
+        }
+        const allowUnusedParams =
+            opts !== undefined &&
+            opts !== null &&
+            dbHasOwn(opts, "unusedParams") &&
+            opts.unusedParams === "ignore";
+        const input = {
+            __proto__: null,
+            kind: "raw",
+            dialect,
+            sql,
+            params: params === undefined ? null : params,
+            allowUnusedParams,
+        };
+        return unwrap(dbReflectApply(rawOpCompile, undefined, [input])).value;
+    }
+
+    function wrapProviderError(err) {
+        // Genuine DbErrors constructed by this module (branded in the
+        // constructor) propagate untouched; forged lookalikes
+        // (`err instanceof Error` with a spoofed name/code, or even a
+        // crafted DbError-prototype object) are sanitized like any
+        // other provider failure, never trusted.
+        if (
+            err !== null &&
+            (typeof err === "object" || typeof err === "function") &&
+            !opIsProxy(err)
+        ) {
+            try {
+                if (dbWeakSetHas(brandedDbErrors, err) === true) return err;
+            } catch {
+                // Fall through to the sanitized generic error.
+            }
+        }
+        return new DbError("DATABASE", "custom database provider operation failed");
+    }
+
+    function normalizeCustomQueryOptions(opts) {
+        const out = {
+            __proto__: null,
+            maxRows: 1000,
+            maxBytes: 1048576,
+            timeoutMs: undefined,
+            unusedParams: undefined,
+        };
+        if (opts === undefined || opts === null) return out;
+        if (dbHasOwn(opts, "maxRows")) {
+            const v = opts.maxRows;
+            if (!dbIsSafeInteger(v) || v < 1 || v > 100000) {
+                throw new DbError(
+                    "INVALID_PARAM",
+                    "maxRows must be an integer between 1 and 100000",
+                );
+            }
+            out.maxRows = v;
+        }
+        if (dbHasOwn(opts, "maxBytes")) {
+            const v = opts.maxBytes;
+            if (!dbIsSafeInteger(v) || v < 1 || v > 33554432) {
+                throw new DbError(
+                    "INVALID_PARAM",
+                    "maxBytes must be an integer between 1 and 33554432",
+                );
+            }
+            out.maxBytes = v;
+        }
+        if (dbHasOwn(opts, "timeoutMs")) {
+            const v = opts.timeoutMs;
+            if (!dbIsSafeInteger(v) || v < 1 || v > 300000) {
+                throw new DbError(
+                    "INVALID_PARAM",
+                    "timeoutMs must be an integer between 1 and 300000",
+                );
+            }
+            out.timeoutMs = v;
+        }
+        if (dbHasOwn(opts, "unusedParams")) {
+            const v = opts.unusedParams;
+            if (v !== "error" && v !== "ignore") {
+                throw new DbError(
+                    "INVALID_PARAM",
+                    'query options.unusedParams must be "error" or "ignore"',
+                );
+            }
+            out.unusedParams = v;
+        }
+        return out;
+    }
+
+    function providerOpts(norm) {
+        const out = { __proto__: null, maxRows: norm.maxRows, maxBytes: norm.maxBytes };
+        if (norm.timeoutMs !== undefined) out.timeoutMs = norm.timeoutMs;
+        if (norm.unusedParams !== undefined) out.unusedParams = norm.unusedParams;
+        return out;
+    }
+
+    const MAX_ROW_NODES = 65536;
+
+    // Single-pass plain-data clone of one custom-provider row value
+    // with the row budget charged DURING cloning: cumulative UTF-8
+    // bytes (strings and keys, counted with the capped UTF-8 counter —
+    // never UTF-16 `.length` heuristics) and cumulative node count are
+    // enforced before each allocation, ancestors-stack cycle detection
+    // uses `setArrayIndex` (never spread), genuine `Uint8Array`/`Date`
+    // payloads are recognized through the captured internal-slot
+    // getters BEFORE any copy, and every non-plain object (Map, Set,
+    // RegExp, class instances, proxies, functions, symbols) rejects
+    // cleanly instead of silently becoming `{}`. No post-hoc byte
+    // recount exists, so spoofed `byteLength` properties or nested
+    // BigInts can never bypass `maxBytes`.
+    function cloneRowValueWithBudget(value, budget) {
+        const ancestors = [];
+        function charge(bytes) {
+            budget.bytes += bytes;
+            if (budget.bytes > budget.maxBytes) throw rowLimitExceeded();
+        }
+        function cloneValue(current, depth) {
+            budget.nodes += 1;
+            if (budget.nodes > MAX_ROW_NODES) throw rowLimitExceeded();
+            if (current === null) return null;
+            const currentType = typeof current;
+            if (currentType === "string") {
+                charge(utf8ByteLengthCapped(current, budget.maxBytes - budget.bytes));
+                return current;
+            }
+            if (currentType === "number") {
+                charge(8);
+                return current;
+            }
+            if (currentType === "boolean") {
+                charge(1);
+                return current;
+            }
+            if (currentType === "bigint") {
+                charge(16);
+                return current;
+            }
+            if (currentType !== "object" || opIsProxy(current)) {
+                throw new DbError("DATABASE", "custom provider returned an invalid row value");
+            }
+            const uint8Len = genuineUint8ByteLength(current);
+            if (uint8Len !== null) {
+                // Budget first: an over-budget payload rejects before
+                // any copy is allocated.
+                charge(uint8Len);
+                const copy = new dbUint8Array(uint8Len);
+                try {
+                    dbReflectApply(dbUint8Set, copy, [current]);
+                } catch {
+                    throw new DbError(
+                        "DATABASE",
+                        "custom provider returned an invalid row value",
+                    );
+                }
+                return copy;
+            }
+            let dateTime;
+            let isDate = false;
+            try {
+                dateTime = dbReflectApply(dbDateGetTime, current, []);
+                isDate = true;
+            } catch {
+                // Not a genuine Date: fall through to plain-data rules.
+            }
+            if (isDate) {
+                charge(16);
+                return new dbDate(dateTime);
+            }
+            if (depth > 16) {
+                throw new DbError("DATABASE", "custom provider returned an invalid row value");
+            }
+            for (let i = 0; i < ancestors.length; i++) {
+                if (ancestors[i] === current) {
+                    throw new DbError(
+                        "DATABASE",
+                        "custom provider returned an invalid row value",
+                    );
+                }
+            }
+            if (dbIsArray(current)) {
+                const len = current.length;
+                if (len > MAX_ROW_NODES - budget.nodes) throw rowLimitExceeded();
+                const out = new Array(len);
+                setArrayIndex(ancestors, ancestors.length, current);
+                try {
+                    for (let i = 0; i < len; i++) {
+                        const desc = dbGetOwnPropDesc(current, dbStringCtor(i));
+                        if (!desc || !dbHasOwn(desc, "value")) {
+                            throw new DbError(
+                                "DATABASE",
+                                "custom provider returned an invalid row value",
+                            );
+                        }
+                        setArrayIndex(out, i, cloneValue(desc.value, depth + 1));
+                    }
+                } finally {
+                    arrayPop(ancestors);
+                }
+                return out;
+            }
+            if (!isPlainObject(current)) {
+                throw new DbError("DATABASE", "custom provider returned an invalid row value");
+            }
+            const keys = dbKeys(current);
+            if (keys.length > MAX_ROW_NODES - budget.nodes) throw rowLimitExceeded();
+            const out = {};
+            setArrayIndex(ancestors, ancestors.length, current);
+            try {
+                for (let i = 0; i < keys.length; i++) {
+                    const key = keys[i];
+                    charge(utf8ByteLengthCapped(key, budget.maxBytes - budget.bytes));
+                    const desc = dbGetOwnPropDesc(current, key);
+                    if (!desc || !dbHasOwn(desc, "value")) {
+                        throw new DbError(
+                            "DATABASE",
+                            "custom provider returned an invalid row value",
+                        );
+                    }
+                    // defineProperty (never [[Set]]) so a "__proto__"
+                    // column becomes a plain own data property, never a
+                    // prototype write.
+                    dbDefineProperty(out, key, {
+                        __proto__: null,
+                        value: cloneValue(desc.value, depth + 1),
+                        writable: true,
+                        enumerable: true,
+                        configurable: true,
+                    });
+                }
+            } finally {
+                arrayPop(ancestors);
+            }
+            return out;
+        }
+        return cloneValue(value, 0);
+    }
+
+    function rowLimitExceeded() {
+        return new DbError(
+            "DATABASE",
+            "query result exceeds maxRows or maxBytes limits",
+            "Overflow",
+            "RowLimitExceeded",
+        );
+    }
+
+    function normalizeCustomRows(result, norm) {
+        let rawRows;
+        // Proxy checks come BEFORE every `dbIsArray`: calling it (or
+        // any property read) on a Proxy would fire traps, and on a
+        // revoked Proxy it throws a raw TypeError instead of the
+        // sanitized DbError below.
+        if (
+            result !== null &&
+            typeof result === "object" &&
+            !opIsProxy(result) &&
+            dbIsArray(result)
+        ) {
+            rawRows = result;
+        } else if (result !== null && typeof result === "object" && !opIsProxy(result)) {
+            const desc = dbGetOwnPropDesc(result, "rows");
+            if (
+                !desc ||
+                !dbHasOwn(desc, "value") ||
+                opIsProxy(desc.value) ||
+                !dbIsArray(desc.value)
+            ) {
+                throw new DbError("DATABASE", "custom provider returned an invalid query result");
+            }
+            rawRows = desc.value;
+        } else {
+            throw new DbError("DATABASE", "custom provider returned an invalid query result");
+        }
+        if (rawRows.length > norm.maxRows) throw rowLimitExceeded();
+        const budget = {
+            __proto__: null,
+            maxBytes: norm.maxBytes,
+            bytes: 0,
+            nodes: 0,
+        };
+        const out = new Array(rawRows.length);
+        for (let i = 0; i < rawRows.length; i++) {
+            const desc = dbGetOwnPropDesc(rawRows, dbStringCtor(i));
+            if (!desc || !dbHasOwn(desc, "value")) {
+                throw new DbError("DATABASE", "custom provider returned an invalid row");
+            }
+            // A top-level row must be a plain column record: a
+            // Uint8Array/Date/class instance returned *as* the row
+            // (rather than as a field value) is invalid, even though
+            // those types clone fine as nested field values.
+            if (!isPlainObject(desc.value)) {
+                throw new DbError("DATABASE", "custom provider returned an invalid row");
+            }
+            const cloned = cloneRowValueWithBudget(desc.value, budget);
+            if (cloned === null || typeof cloned !== "object" || dbIsArray(cloned)) {
+                throw new DbError("DATABASE", "custom provider returned an invalid row");
+            }
+            setArrayIndex(out, i, cloned);
+        }
+        return out;
+    }
+
+    function normalizeCustomExecute(result) {
+        if (result === null || typeof result !== "object" || opIsProxy(result)) {
+            throw new DbError("DATABASE", "custom provider returned an invalid execute result");
+        }
+        const desc = dbGetOwnPropDesc(result, "rowsAffected");
+        if (!desc || !dbHasOwn(desc, "value")) {
+            throw new DbError("DATABASE", "custom provider returned an invalid execute result");
+        }
+        let rowsAffected = desc.value;
+        if (typeof rowsAffected === "bigint") {
+            if (rowsAffected > 9007199254740991n || rowsAffected < 0n) {
+                throw new DbError("DATABASE", "custom provider returned an invalid execute result");
+            }
+            rowsAffected = dbNumberCtor(rowsAffected);
+        }
+        if (!dbIsSafeInteger(rowsAffected) || rowsAffected < 0) {
+            throw new DbError("DATABASE", "custom provider returned an invalid execute result");
+        }
+        const out = {};
+        dbDefineProperty(out, "rowsAffected", {
+            __proto__: null,
+            value: rowsAffected,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        });
+        return dbFreeze(out);
+    }
+
+    async function customRunQuery(rec, sql, params, opts) {
+        rec.ensureUsable();
+        const norm = normalizeCustomQueryOptions(opts);
+        let result;
+        try {
+            result = await pinPromise(rec.queryFn(sql, params, providerOpts(norm)));
+        } catch (err) {
+            throw wrapProviderError(err);
+        }
+        return normalizeCustomRows(result, norm);
+    }
+
+    async function customRunQueryCapped(rec, sql, params, opts, rowCap) {
+        rec.ensureUsable();
+        const norm = normalizeCustomQueryOptions(opts);
+        // Honor the caller's normalized budgets strictly: maxBytes is
+        // never widened, and maxRows is clamped to the cardinality the
+        // caller actually asked for (1 for first/exists, 2 for one).
+        const capped = {
+            __proto__: null,
+            maxRows: rowCap === undefined ? norm.maxRows : norm.maxRows < rowCap ? norm.maxRows : rowCap,
+            maxBytes: norm.maxBytes,
+            timeoutMs: norm.timeoutMs,
+            unusedParams: norm.unusedParams,
+        };
+        let result;
+        try {
+            result = await pinPromise(rec.queryFn(sql, params, providerOpts(capped)));
+        } catch (err) {
+            throw wrapProviderError(err);
+        }
+        return normalizeCustomRows(result, capped);
+    }
+
+    async function customRunExecute(rec, sql, params, opts) {
+        rec.ensureUsable();
+        const norm = normalizeCustomQueryOptions(opts);
+        let result;
+        try {
+            result = await pinPromise(rec.executeFn(sql, params, providerOpts(norm)));
+        } catch (err) {
+            throw wrapProviderError(err);
+        }
+        return normalizeCustomExecute(result);
+    }
+
+    async function customAstQuery(rec, ast, params, opts) {
+        const compiled = compileAstForCustom(rec.dialect, ast, params);
+        const rows = await customRunQuery(rec, compiled.sql, compiled.params, opts);
+        return { ok: true, value: rows };
+    }
+
+    async function customAstExecute(rec, ast, params, opts) {
+        const compiled = compileAstForCustom(rec.dialect, ast, params);
+        const result = await customRunExecute(rec, compiled.sql, compiled.params, opts);
+        return { ok: true, value: result };
+    }
+
+    async function customAstFirst(rec, ast, params, opts) {
+        const compiled = compileAstForCustom(rec.dialect, ast, params, "first");
+        const rows = await customRunQueryCapped(rec, compiled.sql, compiled.params, opts, 1);
+        return { ok: true, value: rows.length > 0 ? rows[0] : null };
+    }
+
+    async function customAstStrictOne(rec, ast, params, opts) {
+        const compiled = compileAstForCustom(rec.dialect, ast, params, "one");
+        const rows = await customRunQueryCapped(rec, compiled.sql, compiled.params, opts, 2);
+        if (rows.length === 0) {
+            throw new DbError("CARDINALITY", "expected exactly one row, got none", "NoRows");
+        }
+        if (rows.length > 1) {
+            throw new DbError("CARDINALITY", "expected exactly one row, got more than one", "TooManyRows");
+        }
+        return { ok: true, value: rows[0] };
+    }
+
+    async function customAstOneCardinality(rec, ast, params, opts) {
+        const compiled = compileAstForCustom(rec.dialect, ast, params, "one");
+        const rows = await customRunQueryCapped(rec, compiled.sql, compiled.params, opts, 2);
+        if (rows.length > 1) {
+            throw new DbError("CARDINALITY", "expected at most one row, got more than one", "TooManyRows");
+        }
+        return { ok: true, value: rows.length > 0 ? rows[0] : null };
+    }
+
+    async function customAstExists(rec, ast, params, opts) {
+        const compiled = compileAstForCustom(rec.dialect, ast, params, "exists");
+        const rows = await customRunQueryCapped(rec, compiled.sql, compiled.params, opts, 1);
+        return { ok: true, value: rows.length > 0 };
+    }
+
+    async function customRawQuery(rec, sql, params, opts) {
+        const compiled = compileRawForCustom(rec.dialect, sql, params, opts);
+        const rows = await customRunQuery(rec, compiled.sql, compiled.params, opts);
+        return { ok: true, value: rows };
+    }
+
+    async function customRawExecute(rec, sql, params, opts) {
+        const compiled = compileRawForCustom(rec.dialect, sql, params, opts);
+        const result = await customRunExecute(rec, compiled.sql, compiled.params, opts);
+        return { ok: true, value: result };
+    }
+
+    async function customRawQueryOne(rec, sql, params, opts) {
+        const compiled = compileRawForCustom(rec.dialect, sql, params, opts);
+        const rows = await customRunQueryCapped(rec, compiled.sql, compiled.params, opts, 2);
+        if (rows.length > 1) {
+            throw new DbError("CARDINALITY", "expected at most one row, got more than one", "TooManyRows");
+        }
+        return { ok: true, value: rows.length > 0 ? rows[0] : null };
+    }
+
+    function snapshotProviderMethod(conn, name) {
+        let cur = conn;
+        // The prototype walk stops BEFORE `Object.prototype`: methods
+        // inherited from there (including a poisoned
+        // `Object.prototype.transaction`) are never provider methods.
+        // A Proxy anywhere on the chain — or a Proxy method value —
+        // rejects as present-but-invalid instead of firing traps.
+        for (
+            let depth = 0;
+            depth < 12 && cur !== null && cur !== undefined && cur !== dbObjectProto;
+            depth++
+        ) {
+            if (opIsProxy(cur)) return { present: true, fn: null };
+            const desc = dbGetOwnPropDesc(cur, name);
+            if (desc !== undefined && desc !== null) {
+                if (!dbHasOwn(desc, "value")) return { present: true, fn: null };
+                if (opIsProxy(desc.value)) return { present: true, fn: null };
+                return {
+                    present: true,
+                    fn: typeof desc.value === "function" ? desc.value : null,
+                };
+            }
+            cur = dbGetProto(cur);
+        }
+        return { present: false, fn: null };
+    }
+
+    function snapshotProviderConnection(conn, label) {
+        if (conn === null || typeof conn !== "object" || opIsProxy(conn)) {
+            throw new DbError("CONFIG", `${label} must return a connection object`);
+        }
+        const queryM = snapshotProviderMethod(conn, "query");
+        const executeM = snapshotProviderMethod(conn, "execute");
+        if (queryM.fn === null || executeM.fn === null) {
+            throw new DbError("CONFIG", `${label} connection must provide query() and execute()`);
+        }
+        const optional = dbCreate(null);
+        const optionalNames = [
+            "transaction",
+            "begin",
+            "batch",
+            "close",
+            "commit",
+            "rollback",
+            "savepoint",
+            "releaseSavepoint",
+            "rollbackToSavepoint",
+        ];
+        for (let i = 0; i < optionalNames.length; i++) {
+            const name = optionalNames[i];
+            const m = snapshotProviderMethod(conn, name);
+            if (m.present && m.fn === null) {
+                throw new DbError("CONFIG", `${label} connection method ${name} must be a function`);
+            }
+            dbDefineProperty(optional, name, {
+                __proto__: null,
+                value: m.fn,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
+        }
+        const wrap2 = (fn) => (a, b) => dbReflectApply(fn, conn, [a, b]);
+        const wrap1 = (fn) => (a) => dbReflectApply(fn, conn, [a]);
+        const wrap0 = (fn) => () => dbReflectApply(fn, conn, []);
+        const out = {
+            __proto__: null,
+            conn,
+            query: (sql, params, opts) => dbReflectApply(queryM.fn, conn, [sql, params, opts]),
+            execute: (sql, params, opts) => dbReflectApply(executeM.fn, conn, [sql, params, opts]),
+            transaction: optional.transaction !== null ? wrap2(optional.transaction) : null,
+            begin: optional.begin !== null ? wrap1(optional.begin) : null,
+            batch: optional.batch !== null ? wrap1(optional.batch) : null,
+            close: optional.close !== null ? wrap0(optional.close) : null,
+            commit: optional.commit !== null ? wrap0(optional.commit) : null,
+            rollback: optional.rollback !== null ? wrap0(optional.rollback) : null,
+            savepoint: optional.savepoint !== null ? wrap1(optional.savepoint) : null,
+            savepointArity: optional.savepoint !== null ? optional.savepoint.length : 0,
+            savepointWithCallback:
+                optional.savepoint !== null && optional.savepoint.length >= 2
+                    ? (name, cb) => dbReflectApply(optional.savepoint, conn, [name, cb])
+                    : null,
+            releaseSavepoint: optional.releaseSavepoint !== null ? wrap1(optional.releaseSavepoint) : null,
+            rollbackToSavepoint: optional.rollbackToSavepoint !== null ? wrap1(optional.rollbackToSavepoint) : null,
+        };
+        return out;
+    }
+
+    function readConfigDataField(obj, key) {
+        if (!dbHasOwn(obj, key)) return undefined;
+        const desc = dbGetOwnPropDesc(obj, key);
+        if (!desc || !dbHasOwn(desc, "value")) {
+            throw new DbError("CONFIG", "configuration field must be a data property");
+        }
+        return desc.value;
+    }
+
+    const MAX_OPTIONS_NODES = 256;
+    const MAX_OPTIONS_BYTES = 16384;
+    const MAX_OPTIONS_DEPTH = 16;
+    // Built-in driver configs are converted to JSON in Rust with a
+    // total nesting depth budget (config -> options -> ...), so the
+    // built-in options walker is stricter than the custom-provider one.
+    const MAX_BUILTIN_OPTIONS_DEPTH = 3;
+
+    // Single-pass plain-data options clone/validate with cumulative
+    // budgets charged DURING the walk: node count, UTF-8 bytes
+    // (strings and keys via the capped counter, never `.length`), and
+    // depth. Ancestors are tracked with `setArrayIndex` (never spread,
+    // so a DAG counts every occurrence against the budgets). Proxies,
+    // accessors, BigInt, functions, symbols, and non-plain objects
+    // reject cleanly — no `JSON.stringify`, so no `toJSON()` hook or
+    // getter ever fires.
+    function cloneOptionsValueWithBudget(value, budget, ancestors, depth) {
+        budget.nodes += 1;
+        if (budget.nodes > budget.maxNodes) {
+            throw new DbError("CONFIG", "options exceeds the maximum number of fields");
+        }
+        if (depth > budget.maxDepth) {
+            throw new DbError("CONFIG", "options nesting exceeds limit");
+        }
+        if (value === null) return null;
+        const valueType = typeof value;
+        if (valueType === "string") {
+            budget.bytes += utf8ByteLengthCapped(value, budget.maxBytes - budget.bytes);
+            if (budget.bytes > budget.maxBytes) {
+                throw new DbError("CONFIG", "options exceeds the maximum size");
+            }
+            return value;
+        }
+        if (valueType === "number" || valueType === "boolean") {
+            budget.bytes += 16;
+            if (budget.bytes > budget.maxBytes) {
+                throw new DbError("CONFIG", "options exceeds the maximum size");
+            }
+            return value;
+        }
+        if (valueType === "undefined") return undefined;
+        if (valueType !== "object" || opIsProxy(value)) {
+            throw new DbError("CONFIG", "options must contain only plain data");
+        }
+        for (let i = 0; i < ancestors.length; i++) {
+            if (ancestors[i] === value) {
+                throw new DbError("CONFIG", "options must not contain cycles");
+            }
+        }
+        if (dbIsArray(value)) {
+            const len = value.length;
+            if (len > budget.maxNodes - budget.nodes) {
+                throw new DbError("CONFIG", "options exceeds the maximum number of fields");
+            }
+            const out = new Array(len);
+            setArrayIndex(ancestors, ancestors.length, value);
+            try {
+                for (let i = 0; i < len; i++) {
+                    const desc = dbGetOwnPropDesc(value, dbStringCtor(i));
+                    if (!desc || !dbHasOwn(desc, "value")) {
+                        throw new DbError(
+                            "CONFIG",
+                            "options array entries must be data properties",
+                        );
+                    }
+                    setArrayIndex(
+                        out,
+                        i,
+                        cloneOptionsValueWithBudget(desc.value, budget, ancestors, depth + 1),
+                    );
+                }
+            } finally {
+                arrayPop(ancestors);
+            }
+            return out;
+        }
+        if (!isPlainObject(value)) {
+            throw new DbError("CONFIG", "options must contain only plain data");
+        }
+        const keys = dbKeys(value);
+        if (keys.length > budget.maxNodes - budget.nodes) {
+            throw new DbError("CONFIG", "options exceeds the maximum number of fields");
+        }
+        const out = dbCreate(null);
+        setArrayIndex(ancestors, ancestors.length, value);
+        try {
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                budget.bytes += utf8ByteLengthCapped(key, budget.maxBytes - budget.bytes);
+                if (budget.bytes > budget.maxBytes) {
+                    throw new DbError("CONFIG", "options exceeds the maximum size");
+                }
+                const desc = dbGetOwnPropDesc(value, key);
+                if (!desc || !dbHasOwn(desc, "value")) {
+                    throw new DbError("CONFIG", "options fields must be data properties");
+                }
+                dbDefineProperty(out, key, {
+                    __proto__: null,
+                    value: cloneOptionsValueWithBudget(
+                        desc.value,
+                        budget,
+                        ancestors,
+                        depth + 1,
+                    ),
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                });
+            }
+        } finally {
+            arrayPop(ancestors);
+        }
+        return out;
+    }
+
+    function validateAndCloneOptions(optionsVal) {
+        if (optionsVal === undefined) return dbCreate(null);
+        if (opIsProxy(optionsVal) || !isPlainObject(optionsVal)) {
+            throw new DbError("CONFIG", "options must be a plain object");
+        }
+        const keys = dbKeys(optionsVal);
+        if (keys.length > 64) {
+            throw new DbError("CONFIG", "options exceeds the maximum number of fields");
+        }
+        const budget = {
+            __proto__: null,
+            nodes: 0,
+            bytes: 0,
+            maxNodes: MAX_OPTIONS_NODES,
+            maxBytes: MAX_OPTIONS_BYTES,
+            maxDepth: MAX_OPTIONS_DEPTH,
+        };
+        return cloneOptionsValueWithBudget(optionsVal, budget, [], 0);
+    }
+
+    function validateBuiltinConfigOptions(config) {
+        if (!dbHasOwn(config, "options")) return;
+        const optionsVal = readConfigDataField(config, "options");
+        if (optionsVal === undefined) return;
+        if (opIsProxy(optionsVal) || !isPlainObject(optionsVal)) {
+            throw new DbError("CONFIG", "options must be a plain object");
+        }
+        const keys = dbKeys(optionsVal);
+        if (keys.length > 64) {
+            throw new DbError("CONFIG", "options exceeds the maximum number of fields");
+        }
+        const budget = {
+            __proto__: null,
+            nodes: 0,
+            bytes: 0,
+            maxNodes: MAX_OPTIONS_NODES,
+            maxBytes: MAX_OPTIONS_BYTES,
+            maxDepth: MAX_BUILTIN_OPTIONS_DEPTH,
+        };
+        cloneOptionsValueWithBudget(optionsVal, budget, [], 0);
+    }
+
+    function isValidProviderName(name) {
+        if (typeof name !== "string") return false;
+        if (name.length < 1 || name.length > 64) return false;
+        for (let i = 0; i < name.length; i++) {
+            const code = dbReflectApply(dbStringCharCodeAt, name, [i]);
+            const isLower = code >= 97 && code <= 122;
+            const isDigit = code >= 48 && code <= 57;
+            if (i === 0) {
+                if (!isLower) return false;
+            } else if (!isLower && !isDigit && code !== 46 && code !== 95 && code !== 45) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function defineDbProvider(spec) {
+        if (spec === null || typeof spec !== "object" || opIsProxy(spec) || !isPlainObject(spec)) {
+            throw new DbError("CONFIG", "provider spec must be a plain object");
+        }
+        const keys = dbKeys(spec);
+        let name;
+        let dialect = "sqlite";
+        let openFn;
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            if (key !== "name" && key !== "dialect" && key !== "open") {
+                throw new DbError("CONFIG", "provider spec contains an unknown field");
+            }
+            const desc = dbGetOwnPropDesc(spec, key);
+            if (!desc || !dbHasOwn(desc, "value")) {
+                throw new DbError("CONFIG", "provider spec fields must be data properties");
+            }
+            if (key === "name") name = desc.value;
+            else if (key === "dialect") dialect = desc.value;
+            else openFn = desc.value;
+        }
+        if (!isValidProviderName(name)) {
+            throw new DbError(
+                "CONFIG",
+                "provider name must be a lowercase slug matching [a-z][a-z0-9._-]{0,63}",
+            );
+        }
+        if (BUILTIN_DRIVER_NAMES[name] === true) {
+            throw new DbError("CONFIG", "provider name collides with a built-in driver name");
+        }
+        if (typeof dialect !== "string" || DB_DIALECT_NAMES[dialect] !== true) {
+            throw new DbError("CONFIG", "provider dialect is not recognized");
+        }
+        if (typeof openFn !== "function" || opIsProxy(openFn)) {
+            throw new DbError("CONFIG", "provider open must be a function");
+        }
+        const provider = {
+            __proto__: null,
+            name,
+            dialect,
+            open: openFn,
+        };
+        dbFreeze(provider);
+        return setBrand(
+            provider,
+            dbFreeze({ __proto__: null, kind: "db_provider", name, dialect, openFn, provider }),
+        );
+    }
+
+    function providerMetaFrom(value) {
+        const brand = getBrand(value);
+        if (brand !== undefined && brand.kind === "db_provider") return brand;
+        if (value !== null && typeof value === "object" && isPlainObject(value)) {
+            const provider = defineDbProvider(value);
+            return getBrand(provider);
+        }
+        throw new DbError("CONFIG", "expected a provider returned by defineDbProvider or a provider spec");
+    }
+
+    function registerDbProvider(providerOrSpec, opts) {
+        const meta = providerMetaFrom(providerOrSpec);
+        let replace = false;
+        if (opts !== undefined) {
+            if (opts === null || typeof opts !== "object" || opIsProxy(opts) || !isPlainObject(opts)) {
+                throw new DbError("CONFIG", "register options must be a plain object");
+            }
+            const entries = readOwnDataEntries(opts, "register options must be a plain object");
+            for (let i = 0; i < entries.length; i++) {
+                if (entries[i][0] !== "replace") {
+                    throw new DbError("CONFIG", "register options contain an unknown field");
+                }
+                if (typeof entries[i][1] !== "boolean") {
+                    throw new DbError("CONFIG", "register option replace must be a boolean");
+                }
+                replace = entries[i][1];
+            }
+        }
+        const existing = customProviderRegistry[meta.name];
+        if (existing !== undefined && !replace) {
+            throw new DbError("CONFIG", "a provider with this name is already registered");
+        }
+        if (existing === undefined && customProviderNames.length >= MAX_CUSTOM_PROVIDERS) {
+            throw new DbError("CONFIG", "custom provider registry limit exceeded");
+        }
+        if (existing === undefined) {
+            arrayPush(customProviderNames, meta.name);
+        }
+        dbDefineProperty(customProviderRegistry, meta.name, {
+            __proto__: null,
+            value: meta,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        });
+        return meta.provider;
+    }
+
+    function unregisterDbProvider(name) {
+        if (typeof name !== "string") return false;
+        if (customProviderRegistry[name] === undefined) return false;
+        delete customProviderRegistry[name];
+        removeArrayItem(customProviderNames, name);
+        return true;
+    }
+
+    function listDbProviders() {
+        const out = new Array(customProviderNames.length);
+        for (let i = 0; i < customProviderNames.length; i++) {
+            setArrayIndex(out, i, customProviderNames[i]);
+        }
+        return dbFreeze(out);
+    }
+
+    function isCustomProviderConfig(config) {
+        if (config === null || typeof config !== "object" || opIsProxy(config) || dbIsArray(config)) {
+            return false;
+        }
+        if (dbHasOwn(config, "provider")) return true;
+        if (dbHasOwn(config, "driver")) {
+            const desc = dbGetOwnPropDesc(config, "driver");
+            if (desc && dbHasOwn(desc, "value")) {
+                const driver = desc.value;
+                if (typeof driver === "string" && BUILTIN_DRIVER_NAMES[driver] !== true) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    async function openCustomDatabase(meta, config) {
+        if (!isPlainObject(config)) {
+            throw new DbError("CONFIG", "configuration must be a plain object");
+        }
+        if (dbHasOwn(config, "driver") && dbHasOwn(config, "provider")) {
+            throw new DbError(
+                "CONFIG",
+                "configuration must not specify both driver and provider",
+            );
+        }
+        const configKeys = dbKeys(config);
+        for (let i = 0; i < configKeys.length; i++) {
+            const key = configKeys[i];
+            if (key !== "driver" && key !== "provider" && key !== "options") {
+                throw new DbError("CONFIG", "configuration contains an unknown field");
+            }
+        }
+        const optionsVal = dbHasOwn(config, "options")
+            ? readConfigDataField(config, "options")
+            : undefined;
+        const options = validateAndCloneOptions(optionsVal);
+        const providerConfig = dbFreeze({
+            __proto__: null,
+            driver: meta.name,
+            dialect: meta.dialect,
+            options: dbFreeze(options),
+        });
+        let connRaw;
+        try {
+            connRaw = await dbReflectApply(meta.openFn, undefined, [providerConfig]);
+        } catch (err) {
+            throw wrapProviderError(err);
+        }
+        const methods = snapshotProviderConnection(connRaw, "custom provider open()");
+        return makeCustomDatabase(meta, methods);
+    }
+
+    function cloneTransactionOptions(opts) {
+        if (opts === undefined) return undefined;
+        return validateAndCloneOptions(opts);
+    }
+
+    function makeCustomTxHandle(txMethods, dialect, isClosedFn, poolEnsureUsable, state) {
+        const myState =
+            state !== undefined && state !== null
+                ? state
+                : { __proto__: null, closed: false, pendingPublicSavepoints: 0 };
+        if (myState.pendingPublicSavepoints === undefined) myState.pendingPublicSavepoints = 0;
+        function ensureUsable() {
+            if (myState.closed || isClosedFn()) {
+                throw new DbError("CLOSED", "database transaction is closed");
+            }
+            if (typeof poolEnsureUsable === "function") poolEnsureUsable();
+        }
+        const rec = {
+            __proto__: null,
+            id: 0,
+            dialect,
+            queryFn: txMethods.query,
+            executeFn: txMethods.execute,
+            ensureUsable,
+            methods: txMethods,
+        };
+        const txId = registerCustomTarget(rec);
+        const handleHolder = { __proto__: null, handle: null };
+        const target = dbFreeze({
+            __proto__: null,
+            id: txId,
+            isTx: true,
+            dialect,
+            ensureOpen: ensureUsable,
+            ensureAccepting: ensureUsable,
+            // Chunked pool inserts inside this transaction consult
+            // `target.savepoint` to wrap their chunk loop in an
+            // implicit savepoint (matching the native tx target).
+            savepoint: (spName, spFn) => savepoint(spName, spFn),
+            handleHolder,
+        });
+
+        async function savepoint(name, fn) {
+            ensureUsable();
+            if (typeof name !== "string") {
+                throw new DbError(
+                    "INVALID_PARAM",
+                    "savepoint name must be a string",
+                    "InvalidArgument",
+                    "InvalidIdentifier",
+                );
+            }
+            if (typeof fn !== "function") {
+                throw new dbTypeError("savepoint callback must be a function");
+            }
+            assertCustomSavepointName(name);
+            // Track pending public savepoints on this handle's state,
+            // matching the native Tx accounting.
+            myState.pendingPublicSavepoints = (myState.pendingPublicSavepoints || 0) + 1;
+            try {
+            // Callback-style savepoint (e.g. a transaction connection
+            // backed by a native `tx.savepoint(name, fn)` handle):
+            // delegate enter/release/rollback-to to the provider's own
+            // savepoint machinery instead of raw SAVEPOINT SQL, which
+            // transactional drivers commonly reject.
+            if (
+                txMethods.savepointWithCallback !== null &&
+                txMethods.releaseSavepoint === null &&
+                txMethods.rollbackToSavepoint === null
+            ) {
+                let callbackResult;
+                let callbackError = null;
+                let callbackThrew = false;
+                const childState = { __proto__: null, closed: false };
+                try {
+                    await txMethods.savepointWithCallback(name, async (childConn) => {
+                        const childMethods = snapshotProviderConnection(
+                            childConn,
+                            "custom provider savepoint()",
+                        );
+                        const childHandle = makeCustomTxHandle(
+                            childMethods,
+                            dialect,
+                            () => myState.closed || isClosedFn(),
+                            poolEnsureUsable,
+                            childState,
+                        );
+                        try {
+                            callbackResult = await fn(childHandle);
+                            // An unawaited nested savepoint is still
+                            // pending on this child: releasing the
+                            // outer savepoint now would commit it with
+                            // the nested savepoint dangling. Throwing
+                            // here makes the provider roll back to the
+                            // outer savepoint instead of releasing it.
+                            if ((childState.pendingPublicSavepoints || 0) > 0) {
+                                throw new DbError(
+                                    "SQL",
+                                    "cannot commit transaction while nested savepoint is still pending",
+                                    undefined,
+                                    "SavepointsPending",
+                                );
+                            }
+                        } catch (callbackErr) {
+                            callbackThrew = true;
+                            callbackError = callbackErr;
+                            throw callbackErr;
+                        } finally {
+                            childState.closed = true;
+                            const childBrand = getBrand(childHandle);
+                            if (childBrand !== undefined && childBrand.kind === "tx_handle") {
+                                unregisterCustomTargetId(childBrand.target.id);
+                            }
+                        }
+                    });
+                } catch (err) {
+                    if (callbackThrew) throw callbackError;
+                    throw wrapProviderError(err);
+                }
+                return callbackResult;
+            }
+            const quoted = escapeQuotedIdent(name);
+            // MSSQL savepoint dialect: `SAVE TRANSACTION <sp>` /
+            // `ROLLBACK TRANSACTION <sp>`, and no RELEASE statement
+            // exists there (a committed savepoint simply dissolves
+            // with the transaction). sqlite/postgres/mysql/mariadb
+            // keep SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT.
+            const spEnter =
+                dialect === "mssql" ? `SAVE TRANSACTION ${quoted}` : `SAVEPOINT ${quoted}`;
+            const spRollbackTo =
+                dialect === "mssql"
+                    ? `ROLLBACK TRANSACTION ${quoted}`
+                    : `ROLLBACK TO SAVEPOINT ${quoted}`;
+            const spRelease = dialect === "mssql" ? null : `RELEASE SAVEPOINT ${quoted}`;
+            try {
+                if (txMethods.savepoint !== null) {
+                    await txMethods.savepoint(name);
+                } else {
+                    await customRunExecute(rec, spEnter, [], undefined);
+                }
+            } catch (err) {
+                throw wrapProviderError(err);
+            }
+            const childState = { __proto__: null, closed: false };
+            const child = makeCustomTxHandle(
+                txMethods,
+                dialect,
+                () => myState.closed || isClosedFn(),
+                poolEnsureUsable,
+                childState,
+            );
+            let result;
+            try {
+                result = await fn(child);
+                // An unawaited nested savepoint is still pending on
+                // this child: releasing the outer savepoint would
+                // silently commit over it. Throwing routes through
+                // the rollback-to-savepoint path below instead.
+                if ((childState.pendingPublicSavepoints || 0) > 0) {
+                    throw new DbError(
+                        "SQL",
+                        "cannot commit transaction while nested savepoint is still pending",
+                        undefined,
+                        "SavepointsPending",
+                    );
+                }
+            } catch (callbackError) {
+                try {
+                    if (txMethods.rollbackToSavepoint !== null) {
+                        await txMethods.rollbackToSavepoint(name);
+                    } else {
+                        await customRunExecute(rec, spRollbackTo, [], undefined);
+                    }
+                } catch {
+                    // Preserve the callback error below.
+                }
+                try {
+                    if (txMethods.releaseSavepoint !== null) {
+                        await txMethods.releaseSavepoint(name);
+                    } else if (spRelease !== null) {
+                        await customRunExecute(rec, spRelease, [], undefined);
+                    }
+                } catch {
+                    // Preserve the callback error below.
+                }
+                childState.closed = true;
+                const childBrand = getBrand(child);
+                if (childBrand !== undefined && childBrand.kind === "tx_handle") {
+                    unregisterCustomTargetId(childBrand.target.id);
+                }
+                throw callbackError;
+            }
+            try {
+                if (txMethods.releaseSavepoint !== null) {
+                    await txMethods.releaseSavepoint(name);
+                } else if (spRelease !== null) {
+                    await customRunExecute(rec, spRelease, [], undefined);
+                }
+            } catch (err) {
+                childState.closed = true;
+                const childBrand = getBrand(child);
+                if (childBrand !== undefined && childBrand.kind === "tx_handle") {
+                    unregisterCustomTargetId(childBrand.target.id);
+                }
+                throw wrapProviderError(err);
+            }
+            childState.closed = true;
+            const childBrand = getBrand(child);
+            if (childBrand !== undefined && childBrand.kind === "tx_handle") {
+                unregisterCustomTargetId(childBrand.target.id);
+            }
+            return result;
+            } finally {
+                if (myState.pendingPublicSavepoints > 0) myState.pendingPublicSavepoints--;
+            }
+        }
+
+        async function transaction() {
+            ensureUsable();
+            throw new DbError("SQL", "nested transactions are not supported");
+        }
+
+        async function close() {
+            ensureUsable();
+            throw new DbError("SQL", "cannot close a transaction handle directly");
+        }
+
+        const handle = {
+            __proto__: null,
+            savepoint,
+            transaction,
+            close,
+        };
+        addHandleBuilderMethods(handle, target, opExecute, opQuery, opQueryOne);
+        const frozenHandle = attachAsyncDispose(handle, async () => {});
+        handleHolder.handle = frozenHandle;
+        // The enclosing transaction flips its `isClosedFn` (and
+        // savepoint bodies flip their own state) to close this handle;
+        // the caller unregisters the target rec at finalization.
+        return setBrand(
+            frozenHandle,
+            dbFreeze({ __proto__: null, kind: "tx_handle", scope: null, target }),
+        );
+    }
+
+    // Best-effort cleanup of a provider transaction connection whose
+    // validation failed: prefer the snapshotted rollback()/close(),
+    // otherwise a raw own/prototype lookup (stopping before
+    // `Object.prototype`, proxy-safe) for rollback()/close()/
+    // [Symbol.asyncDispose](). Cleanup errors are swallowed; the
+    // validation error is what propagates.
+    async function cleanupProviderTxRaw(connRaw, txMethods) {
+        let cleanupFn = null;
+        if (txMethods !== null && txMethods !== undefined) {
+            if (txMethods.rollback !== null) cleanupFn = txMethods.rollback;
+            else if (txMethods.close !== null) cleanupFn = txMethods.close;
+        }
+        if (cleanupFn === null && connRaw !== null && typeof connRaw === "object") {
+            const rawNames = ["rollback", "close"];
+            for (let n = 0; n < rawNames.length && cleanupFn === null; n++) {
+                const methodName = rawNames[n];
+                let cur = connRaw;
+                for (
+                    let depth = 0;
+                    depth < 12 && cur !== null && cur !== undefined && cur !== dbObjectProto;
+                    depth++
+                ) {
+                    if (opIsProxy(cur)) break;
+                    const desc = dbGetOwnPropDesc(cur, methodName);
+                    if (desc !== undefined && desc !== null) {
+                        if (
+                            dbHasOwn(desc, "value") &&
+                            typeof desc.value === "function" &&
+                            !opIsProxy(desc.value)
+                        ) {
+                            const rawFn = desc.value;
+                            cleanupFn = () => dbReflectApply(rawFn, connRaw, []);
+                        }
+                        break;
+                    }
+                    cur = dbGetProto(cur);
+                }
+            }
+            if (cleanupFn === null && dbAsyncDispose !== null) {
+                let cur = connRaw;
+                for (
+                    let depth = 0;
+                    depth < 12 && cur !== null && cur !== undefined && cur !== dbObjectProto;
+                    depth++
+                ) {
+                    if (opIsProxy(cur)) break;
+                    const desc = dbGetOwnPropDesc(cur, dbAsyncDispose);
+                    if (desc !== undefined && desc !== null) {
+                        if (
+                            dbHasOwn(desc, "value") &&
+                            typeof desc.value === "function" &&
+                            !opIsProxy(desc.value)
+                        ) {
+                            const rawFn = desc.value;
+                            cleanupFn = () => dbReflectApply(rawFn, connRaw, []);
+                        }
+                        break;
+                    }
+                    cur = dbGetProto(cur);
+                }
+            }
+        }
+        if (cleanupFn !== null) {
+            try {
+                await cleanupFn();
+            } catch {
+                // Cleanup is best-effort; the validation error stands.
+            }
+        }
+    }
+
+    async function runCustomTransaction(poolMethods, poolEnsureUsable, dialect, fn, opts) {
+        if (typeof fn !== "function") {
+            throw new dbTypeError("transaction callback must be a function");
+        }
+        const txOpts = cloneTransactionOptions(opts);
+        if (poolMethods.transaction !== null) {
+            let callbackError = null;
+            let callbackThrew = false;
+            try {
+                return await poolMethods.transaction(async (txConnRaw) => {
+                    const txMethods = snapshotProviderConnection(
+                        txConnRaw,
+                        "custom provider transaction()",
+                    );
+                    let txClosed = false;
+                    // Shared state: the root handle's savepoints count
+                    // pending public savepoints here, and the commit
+                    // check below (like native Tx) rejects while > 0.
+                    const txState = {
+                        __proto__: null,
+                        closed: false,
+                        pendingPublicSavepoints: 0,
+                    };
+                    const txHandle = makeCustomTxHandle(
+                        txMethods,
+                        dialect,
+                        () => txClosed || txState.closed,
+                        poolEnsureUsable,
+                        txState,
+                    );
+                    try {
+                        const txResult = await fn(txHandle);
+                        if ((txState.pendingPublicSavepoints || 0) > 0) {
+                            // Throwing inside the provider transaction
+                            // callback rolls the whole transaction back.
+                            throw new DbError(
+                                "SQL",
+                                "cannot commit transaction while nested savepoint is still pending",
+                                undefined,
+                                "SavepointsPending",
+                            );
+                        }
+                        return txResult;
+                    } catch (err) {
+                        callbackThrew = true;
+                        callbackError = err;
+                        throw err;
+                    } finally {
+                        txClosed = true;
+                        txState.closed = true;
+                        const txBrand = getBrand(txHandle);
+                        if (txBrand !== undefined && txBrand.kind === "tx_handle") {
+                            unregisterCustomTargetId(txBrand.target.id);
+                        }
+                    }
+                }, txOpts);
+            } catch (err) {
+                if (callbackThrew) throw callbackError;
+                throw wrapProviderError(err);
+            }
+        }
+        if (poolMethods.begin !== null) {
+            let txConnRaw;
+            try {
+                txConnRaw = await poolMethods.begin(txOpts);
+            } catch (err) {
+                throw wrapProviderError(err);
+            }
+            let txMethods;
+            try {
+                txMethods = snapshotProviderConnection(txConnRaw, "custom provider begin()");
+            } catch (validationError) {
+                await cleanupProviderTxRaw(txConnRaw, null);
+                throw validationError;
+            }
+            if (txMethods.commit === null || txMethods.rollback === null) {
+                const validationError = new DbError(
+                    "CONFIG",
+                    "custom provider begin() connection must provide commit() and rollback()",
+                );
+                await cleanupProviderTxRaw(txConnRaw, txMethods);
+                throw validationError;
+            }
+            let txClosed = false;
+            const txState = {
+                __proto__: null,
+                closed: false,
+                pendingPublicSavepoints: 0,
+            };
+            const txHandle = makeCustomTxHandle(
+                txMethods,
+                dialect,
+                () => txClosed || txState.closed,
+                poolEnsureUsable,
+                txState,
+            );
+            const finishTxHandle = () => {
+                const txBrand = getBrand(txHandle);
+                if (txBrand !== undefined && txBrand.kind === "tx_handle") {
+                    unregisterCustomTargetId(txBrand.target.id);
+                }
+            };
+            let result;
+            try {
+                result = await fn(txHandle);
+            } catch (err) {
+                txClosed = true;
+                txState.closed = true;
+                finishTxHandle();
+                try {
+                    await txMethods.rollback();
+                } catch {
+                    // Preserve the callback error.
+                }
+                throw err;
+            }
+            if ((txState.pendingPublicSavepoints || 0) > 0) {
+                txClosed = true;
+                txState.closed = true;
+                finishTxHandle();
+                try {
+                    await txMethods.rollback();
+                } catch {
+                    // Preserve the SavepointsPending error below.
+                }
+                throw new DbError(
+                    "SQL",
+                    "cannot commit transaction while nested savepoint is still pending",
+                    undefined,
+                    "SavepointsPending",
+                );
+            }
+            txClosed = true;
+            txState.closed = true;
+            finishTxHandle();
+            try {
+                await txMethods.commit();
+            } catch (err) {
+                try {
+                    await txMethods.rollback();
+                } catch {
+                    // Preserve the commit error.
+                }
+                throw wrapProviderError(err);
+            }
+            return result;
+        }
+        throw new DbError(
+            "DATABASE",
+            "custom database provider does not support transactions",
+            "Unsupported",
+        );
+    }
+
+    function makeCustomDatabase(meta, methods) {
+        let closed = false;
+        let closePromise = null;
+        let customFinalizerToken = null;
+
+        function ensureOpen() {
+            if (closed || closePromise !== null) {
+                throw new DbError("CLOSED", "database handle is closed");
+            }
+        }
+
+        const rec = {
+            __proto__: null,
+            id: 0,
+            dialect: meta.dialect,
+            queryFn: methods.query,
+            executeFn: methods.execute,
+            ensureUsable: ensureOpen,
+            methods,
+        };
+        const customId = registerCustomTarget(rec);
+        const handleHolder = { __proto__: null, handle: null };
+        const target = dbFreeze({
+            __proto__: null,
+            id: customId,
+            isTx: false,
+            dialect: meta.dialect,
+            ensureOpen,
+            handleHolder,
+        });
+
+        async function transaction(fn, opts) {
+            ensureOpen();
+            return await runCustomTransaction(methods, ensureOpen, meta.dialect, fn, opts);
+        }
+
+        async function close() {
+            if (closed) return;
+            if (closePromise !== null) {
+                // R5: pin like native `makeDatabase.close()` so a
+                // poisoned `Promise.prototype.constructor` getter
+                // cannot abort a concurrent close.
+                await pinPromise(closePromise);
+                return;
+            }
+            const thisClosePromise = (async () => {
+                try {
+                    if (methods.close !== null) {
+                        await pinPromise(methods.close());
+                    }
+                } catch (err) {
+                    throw wrapProviderError(err);
+                } finally {
+                    closed = true;
+                    unregisterCustomTarget(rec);
+                    if (customFinalizerToken !== null) {
+                        const finalizerToken = customFinalizerToken;
+                        customFinalizerToken = null;
+                        if (unregisterCustomFinalizer !== null) {
+                            try {
+                                unregisterCustomFinalizer(finalizerToken);
+                            } catch {
+                                // Finalizer bookkeeping must never block close.
+                            }
+                        }
+                    }
+                }
+            })();
+            closePromise = thisClosePromise;
+            try {
+                await pinPromise(thisClosePromise);
+            } catch (err) {
+                closePromise = null;
+                throw err;
+            }
+        }
+
+        const handle = {
+            __proto__: null,
+            transaction,
+            close,
+        };
+        addHandleBuilderMethods(handle, target, opExecute, opQuery, opQueryOne);
+        const frozenHandle = attachAsyncDispose(handle, close);
+        if (registerHandle !== null) {
+            registerHandle(frozenHandle, {
+                __proto__: null,
+                id: customId,
+                isClosed: () => closed || closePromise !== null,
+                ensurePoolUsable: () => ensureOpen(),
+                isCustom: true,
+                dialect: meta.dialect,
+                providerName: meta.name,
+                runQuery: (sql, params, opts) => customRunQuery(rec, sql, params, opts),
+                runExecute: (sql, params, opts) => customRunExecute(rec, sql, params, opts),
+                batch: methods.batch,
+                hasTransaction:
+                    methods.transaction !== null || methods.begin !== null,
+            });
+        }
+        if (registerCustomFinalizer !== null) {
+            try {
+                customFinalizerToken = registerCustomFinalizer(frozenHandle, () =>
+                    unregisterCustomTargetId(customId),
+                );
+            } catch {
+                customFinalizerToken = null;
+            }
+        }
+        handleHolder.handle = frozenHandle;
+        return frozenHandle;
+    }
+
     function makeDatabase(id, dialect, maxConnections) {
         let closed = false;
         let closePromise = null;
@@ -6085,6 +7808,24 @@ function installVaelDb(host) {
     }
 
     async function open(config) {
+        if (config !== null && typeof config === "object" && !opIsProxy(config) && !dbIsArray(config)) {
+            if (dbHasOwn(config, "provider")) {
+                const meta = providerMetaFrom(readConfigDataField(config, "provider"));
+                return await openCustomDatabase(meta, config);
+            }
+            if (dbHasOwn(config, "driver")) {
+                const driver = readConfigDataField(config, "driver");
+                if (typeof driver === "string" && BUILTIN_DRIVER_NAMES[driver] !== true) {
+                    const meta = customProviderRegistry[driver];
+                    if (meta !== undefined) {
+                        return await openCustomDatabase(meta, config);
+                    }
+                    // Unregistered non-built-in driver: fall through to
+                    // the native path, which rejects with CONFIG.
+                }
+            }
+            validateBuiltinConfigOptions(config);
+        }
         const outcome = unwrap(await pinPromise(opOpen(config)));
         return makeDatabase(outcome.id, outcome.dialect, outcome.maxConnections);
     }
@@ -6110,5 +7851,9 @@ function installVaelDb(host) {
         insertInto,
         update,
         deleteFrom,
+        defineDbProvider,
+        registerDbProvider,
+        unregisterDbProvider,
+        listDbProviders,
     });
 }

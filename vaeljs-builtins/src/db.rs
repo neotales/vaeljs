@@ -19,14 +19,18 @@ pub const MIGRATE_SPECIFIER: &str = "vael:db/migrate";
 pub const EXPORTS: &[&str] = &[
     "DbError",
     "col",
+    "defineDbProvider",
     "deleteFrom",
     "func",
     "insertInto",
+    "listDbProviders",
     "open",
     "openSqlite",
+    "registerDbProvider",
     "select",
     "sql",
     "table",
+    "unregisterDbProvider",
     "update",
 ];
 
@@ -87,7 +91,7 @@ mod tests {
             ),
         ];
 
-        assert_eq!(EXPORTS.len(), 11);
+        assert_eq!(EXPORTS.len(), 15);
         assert_eq!(MIGRATE_EXPORTS.len(), 9);
         assert!(INSTALLER_SOURCE.contains("function installVaelDb(host)"));
         assert!(MIGRATE_INSTALLER_SOURCE.contains("function installVaelDbMigrate(host)"));

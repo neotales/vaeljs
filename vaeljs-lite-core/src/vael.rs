@@ -757,6 +757,86 @@ pub(super) fn install<'js>(
         .set("__vaelConsoleIsProxy", console_is_proxy_fn(ctx)?)?;
     ctx.globals()
         .set("__vaelConsoleRegExpParts", console_regexp_parts_fn(ctx)?)?;
+    // R4: the bootstrap timer pair is wired directly to the native
+    // reactor here. `vael::install` runs BEFORE `node_compat::install`
+    // installs the global `setTimeout`, so reading the global at this
+    // point would capture `undefined` even in timerful builds.
+    #[cfg(all(
+        feature = "timers",
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-concurrency",
+            feature = "vael-test",
+            feature = "vael-otel",
+            feature = "vael-db"
+        )
+    ))]
+    {
+        let schedule_reactor = Rc::clone(reactor);
+        ctx.globals().set(
+            "__vaelBootSetTimeout",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      callback: Opt<Value<'js>>,
+                      delay_ms: Opt<Value<'js>>|
+                      -> Result<f64> {
+                    let Some(callback) = callback.0.and_then(|v| v.into_function()) else {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "timer callback must be a function",
+                        ));
+                    };
+                    let ms_raw = delay_ms
+                        .0
+                        .and_then(|v| v.as_number().filter(|_| v.is_number()))
+                        .unwrap_or(0.0);
+                    let ms = if !ms_raw.is_finite() || ms_raw <= 0.0 {
+                        0.0
+                    } else {
+                        ms_raw.min(2_147_483_647.0)
+                    };
+                    schedule_reactor
+                        .borrow_mut()
+                        .schedule_timer(&ctx, ms, callback, false)
+                },
+            )?,
+        )?;
+        let cancel_reactor = Rc::clone(reactor);
+        ctx.globals().set(
+            "__vaelBootClearTimeout",
+            Function::new(ctx.clone(), move |id: Opt<Value<'js>>| -> bool {
+                let num = match id.0 {
+                    Some(v) => v.as_number().filter(|_| v.is_number()).or_else(|| {
+                        v.as_string()
+                            .and_then(|s| s.to_string().ok())
+                            .and_then(|text| text.trim().parse::<f64>().ok())
+                    }),
+                    None => None,
+                };
+                match num {
+                    Some(num) => cancel_reactor.borrow_mut().cancel_timer(num),
+                    None => false,
+                }
+            })?,
+        )?;
+    }
+    #[cfg(not(all(
+        feature = "timers",
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-concurrency",
+            feature = "vael-test",
+            feature = "vael-otel",
+            feature = "vael-db"
+        )
+    )))]
+    {
+        ctx.globals()
+            .set("__vaelBootSetTimeout", Value::new_undefined(ctx.clone()))?;
+        ctx.globals()
+            .set("__vaelBootClearTimeout", Value::new_undefined(ctx.clone()))?;
+    }
     let (boot_intrinsics, expand_limit_brand): (
         Persistent<Object<'static>>,
         Persistent<Object<'static>>,
@@ -1010,6 +1090,10 @@ pub(super) fn install<'js>(
                     joinArray: bind(Array.prototype.join),
                     sliceArray: bind(Array.prototype.slice),
                     String: String,
+                    setTimeout: globalThis.__vaelBootSetTimeout,
+                    clearTimeout: globalThis.__vaelBootClearTimeout,
+                    mathRandom: Math.random,
+                    bootNumberIsSafeInteger: Number.isSafeInteger,
                     reflectApply: Reflect.apply,
                     symbolDispose: Symbol.dispose,
                     symbolAsyncDispose: Symbol.asyncDispose,
@@ -1111,6 +1195,8 @@ pub(super) fn install<'js>(
     };
     let _ = ctx.globals().remove("__vaelConsoleIsProxy");
     let _ = ctx.globals().remove("__vaelConsoleRegExpParts");
+    let _ = ctx.globals().remove("__vaelBootSetTimeout");
+    let _ = ctx.globals().remove("__vaelBootClearTimeout");
     #[cfg(any(
         feature = "vael-html",
         feature = "vael-ssh",

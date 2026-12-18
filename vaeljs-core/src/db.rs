@@ -64,7 +64,8 @@ pub(crate) const MAX_SQL_LEN: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_CONFIG_JSON_LEN: usize = 64 * 1024;
 
 const MAX_CONFIG_DEPTH: usize = 4;
-const MAX_CONFIG_KEYS: usize = 32;
+/// Mirrors `MAX_DRIVER_OPTIONS_KEYS` in vaeljs-dbapi (64).
+const MAX_CONFIG_KEYS: usize = 64;
 
 /// Hard ceiling on per-query `maxRows`.
 const MAX_QUERY_ROWS: usize = 100_000;
@@ -554,6 +555,183 @@ impl<'a> FromV8<'a> for DbQueryOptionsInput {
         value: v8::Local<'a, v8::Value>,
     ) -> Result<Self, Self::Error> {
         Ok(Self(parse_query_options(scope, value)))
+    }
+}
+
+/// One compiled-SQL request for [`op_vael_db_compile`]: either a query
+/// builder AST plus its flat parameter list, or a raw SQL string plus
+/// portable parameters. Custom JS database providers consume the
+/// rendered `{ sql, params }` so they inherit the exact native compiler
+/// (placeholder numbering, identifier quoting, unused-parameter and
+/// arity guards) with zero duplicated SQL compilation in JS.
+enum DbCompileRequest {
+    Ast {
+        provider_dialect: ProviderDialect,
+        query: Box<ParsedJsQuery>,
+        mode: vaeljs_dbapi::AstFetchMode,
+    },
+    Raw {
+        bind_dialect: vaeljs_dbapi::Dialect,
+        sql: String,
+        params: Params,
+        allow_unused: bool,
+    },
+}
+
+/// `op_vael_db_compile` argument decoded synchronously from V8.
+struct DbCompileInput(Result<DbCompileRequest, DbOpError>);
+
+impl<'a> FromV8<'a> for DbCompileInput {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self((|| {
+            let entries = own_plain_entries(
+                scope,
+                value,
+                DbErrorCode::InvalidParam,
+                "compile request must be a plain object",
+                &mut None,
+            )?;
+            let mut dialect_name: Option<String> = None;
+            let mut kind: Option<String> = None;
+            let mut mode_name: Option<String> = None;
+            let mut ast_value: Option<v8::Local<'_, v8::Value>> = None;
+            let mut params_value: Option<v8::Local<'_, v8::Value>> = None;
+            let mut sql_value: Option<v8::Local<'_, v8::Value>> = None;
+            let mut allow_unused = false;
+            for (key, entry_value) in entries {
+                match key.as_str() {
+                    "dialect" => {
+                        let Ok(text) = v8::Local::<v8::String>::try_from(entry_value) else {
+                            return Err(DbOpError::invalid_param(
+                                "compile dialect must be a string",
+                            ));
+                        };
+                        dialect_name = Some(copy_v8_string(
+                            scope,
+                            text,
+                            DbErrorCode::InvalidParam,
+                            "compile dialect must be valid UTF-8",
+                        )?);
+                    }
+                    "kind" => {
+                        let Ok(text) = v8::Local::<v8::String>::try_from(entry_value) else {
+                            return Err(DbOpError::invalid_param("compile kind must be a string"));
+                        };
+                        kind = Some(copy_v8_string(
+                            scope,
+                            text,
+                            DbErrorCode::InvalidParam,
+                            "compile kind must be valid UTF-8",
+                        )?);
+                    }
+                    "mode" => {
+                        let Ok(text) = v8::Local::<v8::String>::try_from(entry_value) else {
+                            return Err(DbOpError::invalid_param("compile mode must be a string"));
+                        };
+                        mode_name = Some(copy_v8_string(
+                            scope,
+                            text,
+                            DbErrorCode::InvalidParam,
+                            "compile mode must be valid UTF-8",
+                        )?);
+                    }
+                    "ast" => ast_value = Some(entry_value),
+                    "params" => params_value = Some(entry_value),
+                    "sql" => sql_value = Some(entry_value),
+                    "allowUnusedParams" => {
+                        if !entry_value.is_boolean() {
+                            return Err(DbOpError::invalid_param(
+                                "compile allowUnusedParams must be a boolean",
+                            ));
+                        }
+                        allow_unused = entry_value.boolean_value(scope);
+                    }
+                    _ => {
+                        return Err(DbOpError::invalid_param(
+                            "compile request contains an unknown field",
+                        ));
+                    }
+                }
+            }
+            let dialect_name = dialect_name
+                .ok_or_else(|| DbOpError::invalid_param("compile request requires a dialect"))?;
+            let provider_dialect =
+                provider_dialect_from_str(&dialect_name).map_err(DbOpError::from)?;
+            let mode =
+                vaeljs_dbapi::AstFetchMode::from_wire_name(mode_name.as_deref().unwrap_or("query"))
+                    .ok_or_else(|| {
+                        DbOpError::invalid_param(
+                            "compile mode must be query, first, one, or exists",
+                        )
+                    })?;
+            match kind.as_deref() {
+                Some("ast") => {
+                    let ast_value = ast_value
+                        .ok_or_else(|| DbOpError::invalid_param("compile request requires ast"))?;
+                    let params_value = params_value.ok_or_else(|| {
+                        DbOpError::invalid_param("compile request requires params")
+                    })?;
+                    Ok(DbCompileRequest::Ast {
+                        provider_dialect,
+                        query: Box::new(ParsedJsQuery {
+                            ast: decode_ast(scope, ast_value)?,
+                            params: decode_value_list(scope, params_value)?,
+                        }),
+                        mode,
+                    })
+                }
+                Some("raw") => {
+                    let sql_value = sql_value
+                        .ok_or_else(|| DbOpError::invalid_param("compile request requires sql"))?;
+                    let Ok(sql_text) = v8::Local::<v8::String>::try_from(sql_value) else {
+                        return Err(DbOpError::invalid_param("compile sql must be a string"));
+                    };
+                    if sql_text.utf8_length(scope) > MAX_SQL_LEN {
+                        return Err(DbOpError::new(
+                            DbErrorCode::Sql,
+                            "SQL string argument exceeds 4 MiB limit",
+                        ));
+                    }
+                    let sql = copy_v8_string(
+                        scope,
+                        sql_text,
+                        DbErrorCode::Sql,
+                        "string argument is not valid UTF-8",
+                    )?;
+                    let params = match params_value {
+                        Some(params_value) => parse_params(scope, params_value)?,
+                        None => Params::none(),
+                    };
+                    let bind_dialect = match provider_dialect {
+                        ProviderDialect::Sqlite | ProviderDialect::LibSql | ProviderDialect::D1 => {
+                            vaeljs_dbapi::Dialect::Sqlite
+                        }
+                        ProviderDialect::Postgres => vaeljs_dbapi::Dialect::Postgres,
+                        ProviderDialect::MySql | ProviderDialect::MariaDb => {
+                            vaeljs_dbapi::Dialect::MySql
+                        }
+                        ProviderDialect::Mssql => vaeljs_dbapi::Dialect::Mssql,
+                        _ => {
+                            return Err(DbOpError::invalid_param(
+                                "compile dialect is not supported",
+                            ));
+                        }
+                    };
+                    Ok(DbCompileRequest::Raw {
+                        bind_dialect,
+                        sql,
+                        params,
+                        allow_unused,
+                    })
+                }
+                _ => Err(DbOpError::invalid_param("compile kind must be ast or raw")),
+            }
+        })()))
     }
 }
 
@@ -3064,10 +3242,100 @@ fn op_vael_db_query_to_sql(
             None => return DbOpOutcome::Err(DbOpError::invalid_param("unsupported AST query")),
         },
     };
-    let values = parameters.into_iter().map(|p| p.value().clone()).collect();
+    let values: Vec<vaeljs_dbapi::Value> =
+        parameters.into_iter().map(|p| p.value().clone()).collect();
     DbOpOutcome::Rendered {
         sql,
         params: values,
+    }
+}
+
+/// Shared synchronous SQL compiler for custom JS database providers.
+/// Compiles a query-builder AST / `sql` fragment (kind `"ast"`) or a raw
+/// portable SQL string (kind `"raw"`, honoring `allowUnusedParams`) for
+/// any dialect into dialect SQL plus ordered positional parameters,
+/// using exactly the native compiler and safety rules.
+#[op2]
+fn op_vael_db_compile(#[scoped] input: DbCompileInput) -> DbOpOutcome {
+    let request = match input.0 {
+        Ok(request) => request,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    match request {
+        DbCompileRequest::Ast {
+            provider_dialect,
+            query,
+            mode,
+        } => {
+            let compiled = match compile_ast(*query, provider_dialect) {
+                Ok(c) => c,
+                Err(err) => return DbOpOutcome::Err(err.into()),
+            };
+            let (sql, values) = match compiled {
+                CompiledJsQuery::SqlSegments(segs) => {
+                    // Fragment segments have no AST to clamp/exists-wrap;
+                    // the JS custom runner enforces first/one/exists by
+                    // row clamping on the rendered SQL.
+                    match compile_segments(&segs, provider_dialect) {
+                        Ok(built) => {
+                            let (sql, parameters) = built.into_parts();
+                            let values =
+                                parameters.into_iter().map(|p| p.value().clone()).collect();
+                            (sql, values)
+                        }
+                        Err(err) => return DbOpOutcome::Err(err.into()),
+                    }
+                }
+                other => match other.as_query() {
+                    Some(q) => {
+                        match vaeljs_dbapi::render_ast_query_for_mode(provider_dialect, q, mode) {
+                            Ok(pair) => pair,
+                            Err(err) => return DbOpOutcome::Err(err.into()),
+                        }
+                    }
+                    None => {
+                        return DbOpOutcome::Err(DbOpError::invalid_param("unsupported AST query"));
+                    }
+                },
+            };
+            // Re-check the expanded-parameter caps before handing the
+            // compiled pair to JS (defense in depth beside the bind-time
+            // guard in vaeljs-dbapi).
+            if let Err(err) = vaeljs_dbapi::assert_expanded_params_within_caps(&values) {
+                return DbOpOutcome::Err(err.into());
+            }
+            DbOpOutcome::Rendered {
+                sql,
+                params: values,
+            }
+        }
+        DbCompileRequest::Raw {
+            bind_dialect,
+            sql,
+            params,
+            allow_unused,
+        } => {
+            match vaeljs_dbapi::compile_with_unused_params(
+                &sql,
+                &params,
+                bind_dialect,
+                allow_unused,
+            ) {
+                Ok(compiled) => {
+                    let (sql, parameters) = compiled.into_parts();
+                    let values: Vec<vaeljs_dbapi::Value> =
+                        parameters.into_iter().map(|p| p.value().clone()).collect();
+                    if let Err(err) = vaeljs_dbapi::assert_expanded_params_within_caps(&values) {
+                        return DbOpOutcome::Err(err.into());
+                    }
+                    DbOpOutcome::Rendered {
+                        sql,
+                        params: values,
+                    }
+                }
+                Err(err) => DbOpOutcome::Err(err.into()),
+            }
+        }
     }
 }
 
@@ -3473,6 +3741,7 @@ deno_core::extension!(
         op_vael_db_tx_rollback,
         op_vael_db_tx_savepoint,
         op_vael_db_query_to_sql,
+        op_vael_db_compile,
         op_vael_db_query_execute,
         op_vael_db_query_all,
         op_vael_db_query_first,

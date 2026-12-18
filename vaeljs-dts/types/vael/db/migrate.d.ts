@@ -24,6 +24,31 @@
  * }
  * ```
  *
+ * Vanilla-JS custom provider handles and configs are accepted anywhere
+ * a native handle/config is:
+ *
+ * @example
+ * ```ts
+ * import { defineDbProvider, open, registerDbProvider } from "vael:db";
+ * import { status, up } from "vael:db/migrate";
+ *
+ * const d1 = defineDbProvider({
+ *   name: "cloudflare-d1",
+ *   dialect: "sqlite",
+ *   open: async (config) => ({
+ *     query: (sqlText, params) => d1Query(config.options, sqlText, params),
+ *     execute: (sqlText, params) => d1Execute(config.options, sqlText, params),
+ *   }),
+ * });
+ * registerDbProvider(d1);
+ * await using db = await open({ driver: "cloudflare-d1", options: { accountId: "a" } });
+ * console.log((await status(db, "./migrations")).pending.length);
+ * await up(db, "./migrations");
+ * // Or pass the config directly (opened and closed for the call):
+ * await up({ driver: "cloudflare-d1", options: { accountId: "a" } }, "./migrations");
+ * await up({ provider: d1, options: { accountId: "a" } }, "./migrations");
+ * ```
+ *
  * @since 0.0.0-alpha.2
  */
 declare module "vael:db/migrate" {
@@ -97,14 +122,28 @@ declare module "vael:db/migrate" {
 
   /**
    * Database target accepted by `vael:db/migrate` operations: an open
-   * `Database` handle, a `DbConfig` object, or a DSN string (`sqlite:`,
-   * `postgres://`, `mysql://`, `mariadb://`, `mssql://`).
+   * `Database` handle (native or from a vanilla-JS custom provider), a
+   * `DbConfig` object, a custom provider config
+   * (`{ driver: "cloudflare-d1", options }` by registered name, or
+   * `{ provider, options }` inline — opened and closed for the call), or
+   * a DSN string (`sqlite:`, `postgres://`, `mysql://`, `mariadb://`,
+   * `mssql://`).
+   *
+   * Custom targets run the identical prepared-migration pipeline
+   * (Rust loader/binder/`neotales-migration-v1` checksums/batch
+   * splitting) and ledger semantics as native targets, executing the
+   * `_vael_migrations` tracking table through the custom handle, and
+   * return the exact same frozen result shapes and `DbError` codes
+   * (`MIGRATION_DRIFT`, `MIGRATION_DIRTY`, `MIGRATION_MISSING_DOWN`,
+   * `MIGRATION_NOT_DIRTY`, ...). Structural `{ dialect, close }`
+   * lookalikes are still rejected at runtime (DB-12).
    *
    * @since 0.0.0-alpha.2
    */
   export type MigrationTarget =
     | MigrationDatabase
     | import("vael:db").DbConfig
+    | import("vael:db").CustomDbConfig
     | string;
 
   /**

@@ -8,7 +8,7 @@ use crate::config::{NetworkConfig, TlsMode};
 use crate::error::Error;
 
 pub(crate) fn build_mssql_config(config: &NetworkConfig) -> MssqlConfig {
-    let tls = match config.tls_mode() {
+    let tls = match config.effective_tls_mode() {
         TlsMode::VerifyFull => match config.ca_file() {
             Some(path) => MssqlTls::PinnedCertificate(path.to_path_buf()),
             None => MssqlTls::VerifyIdentity,

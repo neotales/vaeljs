@@ -418,6 +418,422 @@ pub struct PreparedMigrations {
     compiled: Arc<CompiledMigrations>,
 }
 
+impl PreparedMigrations {
+    /// Returns the resolved target driver these migrations were bound for.
+    #[must_use]
+    pub const fn driver(&self) -> Driver {
+        self.driver
+    }
+
+    /// Returns the SHA-256 binding fingerprint for the bindings these
+    /// migrations were compiled with (the `neotales-migration-v1` binding
+    /// identity persisted in the ledger).
+    #[must_use]
+    pub fn binding_fingerprint(&self) -> &str {
+        &self.compiled.binding_fingerprint
+    }
+
+    /// Returns the bound, hashed migration definitions in version order.
+    #[must_use]
+    pub fn items(&self) -> &[MigrationDef] {
+        &self.compiled.items
+    }
+}
+
+/// Splits one bound migration script into executable batches for
+/// `driver`: SQL Server scripts split on `GO` directives; every other
+/// dialect executes the script as a single batch.
+///
+/// # Errors
+/// Returns [`MigrateErrorCode::InvalidMigration`] when SQL Server batch
+/// splitting fails (unterminated quote/comment around a `GO` directive).
+pub fn split_migration_batches(sql: &str, driver: Driver) -> Result<Vec<String>, MigrateError> {
+    if driver == Driver::Mssql {
+        split_sql_server_batches(sql)
+            .map(|batches| batches.into_iter().map(str::to_owned).collect())
+            .map_err(|_| {
+                MigrateError::invalid(
+                    "SQL Server batch splitting failed (check GO directives and quotes)",
+                )
+            })
+    } else {
+        Ok(vec![sql.to_owned()])
+    }
+}
+
+/// Splits one migration batch into top-level statements for `dialect`.
+///
+/// This is the single statement splitter shared by every migration
+/// runner (native and vanilla-JS custom providers): semicolons inside
+/// string literals, quoted identifiers, comments, and PostgreSQL
+/// dollar-quoted bodies never split. Dialect rules are honored exactly:
+///
+/// - single-quoted strings with `''` escapes, plus backslash escapes on
+///   MySQL/MariaDB strings and PostgreSQL `E'…'`/`e'…'` strings;
+/// - double-quoted identifiers with `""` escapes; backtick identifiers
+///   only on MySQL/MariaDB and SQLite; `[…]` bracket identifiers only on
+///   SQLite/MSSQL;
+/// - on MSSQL the input is already one `GO`-separated batch (see
+///   [`split_migration_batches`]): semicolons inside a batch are
+///   statement terminators within that batch, not batch separators, so
+///   the whole non-empty batch is returned intact as a single item;
+/// - PostgreSQL dollar-quoting (`$$…$$`, `$tag$…$tag$`) only on Postgres;
+/// - `--` line comments (whitespace/control/EOF required after `--` on
+///   MySQL/MariaDB) and `#` line comments only on MySQL/MariaDB — never
+///   on PostgreSQL (`#>`/`#>>` operators) or MSSQL (`#temp` tables);
+/// - `/* … */` block comments with nesting on PostgreSQL and MSSQL.
+///
+/// # Errors
+/// Returns [`MigrateErrorCode::InvalidMigration`] on an unterminated
+/// string, quoted identifier, dollar-quoted body, or block comment:
+/// splitting fails closed instead of guessing.
+pub fn split_migration_statements(
+    dialect: crate::Dialect,
+    batch: &str,
+) -> Result<Vec<String>, MigrateError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Normal,
+        Single,
+        Double,
+        Backtick,
+        Bracket,
+        Dollar,
+        LineComment,
+        BlockComment,
+    }
+
+    let bytes = batch.as_bytes();
+    let len = bytes.len();
+    let nesting_blocks = matches!(dialect, crate::Dialect::Postgres | crate::Dialect::Mssql);
+    let mut state = State::Normal;
+    let mut backslash_escapes = false;
+    let mut block_depth = 0usize;
+    let mut dollar_tag = String::new();
+    let mut statements: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    // Pushes the slice `batch[start..end]` when it carries at least one
+    // code token (segments holding only whitespace, semicolons, or
+    // comments are dropped, so comment-only tails never reach a
+    // provider as empty statements).
+    fn push_statement(
+        statements: &mut Vec<String>,
+        batch: &str,
+        start: usize,
+        end: usize,
+        dialect: crate::Dialect,
+    ) -> Result<(), MigrateError> {
+        let Some(statement) = batch.get(start..end) else {
+            return Err(MigrateError::invalid(
+                "migration statement is not valid UTF-8",
+            ));
+        };
+        if segment_has_code(statement.as_bytes(), dialect) {
+            statements.push(statement.to_owned());
+        }
+        Ok(())
+    }
+
+    while i < len {
+        let byte = bytes[i];
+        match state {
+            State::Normal => match byte {
+                b'\'' => {
+                    backslash_escapes = dialect == crate::Dialect::MySql
+                        || (dialect == crate::Dialect::Postgres && is_e_string_prefix(bytes, i));
+                    state = State::Single;
+                    i += 1;
+                }
+                b'"' => {
+                    backslash_escapes = dialect == crate::Dialect::MySql;
+                    state = State::Double;
+                    i += 1;
+                }
+                b'`' if matches!(dialect, crate::Dialect::MySql | crate::Dialect::Sqlite) => {
+                    state = State::Backtick;
+                    i += 1;
+                }
+                b'[' if matches!(dialect, crate::Dialect::Sqlite | crate::Dialect::Mssql) => {
+                    state = State::Bracket;
+                    i += 1;
+                }
+                b'-' if bytes.get(i + 1) == Some(&b'-')
+                    && dash_starts_line_comment(dialect, bytes, i) =>
+                {
+                    state = State::LineComment;
+                    i += 2;
+                }
+                b'#' if dialect == crate::Dialect::MySql => {
+                    state = State::LineComment;
+                    i += 1;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    state = State::BlockComment;
+                    block_depth = 1;
+                    i += 2;
+                }
+                b'$' if dialect == crate::Dialect::Postgres => {
+                    // A `$` immediately after an identifier/digit byte is
+                    // part of that identifier (`foo$bar$`), never the
+                    // start of a dollar-quoted string (matching the
+                    // `bind.rs` identifier tokenizer). The previous byte
+                    // being alphanumeric/`_`/`$`/non-ASCII means we are
+                    // inside (or right after) an unquoted identifier.
+                    let previous_is_ident = i > 0
+                        && (bytes[i - 1].is_ascii_alphanumeric()
+                            || bytes[i - 1] == b'_'
+                            || bytes[i - 1] == b'$'
+                            || bytes[i - 1] >= 0x80);
+                    if previous_is_ident {
+                        i += 1;
+                    } else {
+                        match parse_dollar_quote_tag(bytes, i) {
+                            Some(tag_end) => {
+                                dollar_tag = batch[i..tag_end].to_owned();
+                                state = State::Dollar;
+                                i = tag_end;
+                            }
+                            None => i += 1,
+                        }
+                    }
+                }
+                b';' if dialect == crate::Dialect::Mssql => {
+                    // MSSQL batches were already split on `GO` by
+                    // `split_migration_batches`; a semicolon inside one
+                    // batch terminates a statement *within* the batch,
+                    // it does not separate batches. Keep the whole
+                    // batch intact (validated as a unit below).
+                    i += 1;
+                }
+                b';' => {
+                    push_statement(&mut statements, batch, start, i + 1, dialect)?;
+                    i += 1;
+                    start = i;
+                }
+                _ => i += 1,
+            },
+            State::Single | State::Double => {
+                let quote = if state == State::Single { b'\'' } else { b'"' };
+                if backslash_escapes && byte == b'\\' {
+                    i = (i + 2).min(len);
+                } else if byte == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::Backtick => {
+                if byte == b'`' {
+                    if bytes.get(i + 1) == Some(&b'`') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::Bracket => {
+                if byte == b']' {
+                    if bytes.get(i + 1) == Some(&b']') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::Dollar => {
+                // Compare raw bytes, NEVER `batch[i..]`: `i` advances
+                // one raw byte at a time and may sit inside a multi-byte
+                // UTF-8 codepoint (e.g. `$$café$$`); slicing there would
+                // panic. An ASCII `$` can never match inside a
+                // multi-byte sequence (continuation bytes are >= 0x80).
+                if bytes[i..].starts_with(dollar_tag.as_bytes()) {
+                    i += dollar_tag.len();
+                    state = State::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+            State::LineComment => {
+                if byte == b'\n' || byte == b'\r' {
+                    state = State::Normal;
+                }
+                i += 1;
+            }
+            State::BlockComment => {
+                if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    if nesting_blocks {
+                        block_depth += 1;
+                    }
+                    i += 2;
+                } else if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    block_depth = block_depth.saturating_sub(1);
+                    i += 2;
+                    if block_depth == 0 {
+                        state = State::Normal;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    match state {
+        State::Normal | State::LineComment => {}
+        State::BlockComment => {
+            return Err(MigrateError::invalid(
+                "unterminated block comment in migration statement",
+            ));
+        }
+        State::Dollar => {
+            return Err(MigrateError::invalid(
+                "unterminated dollar-quoted string in migration statement",
+            ));
+        }
+        State::Single => {
+            return Err(MigrateError::invalid(
+                "unterminated string literal in migration statement",
+            ));
+        }
+        State::Double | State::Backtick | State::Bracket => {
+            return Err(MigrateError::invalid(
+                "unterminated quoted identifier in migration statement",
+            ));
+        }
+    }
+    push_statement(&mut statements, batch, start, len, dialect)?;
+    Ok(statements)
+}
+
+/// Whether a slice carries any code token once whitespace, semicolons,
+/// and comments are stripped (dialect comment rules apply).
+fn segment_has_code(bytes: &[u8], dialect: crate::Dialect) -> bool {
+    let nesting_blocks = matches!(dialect, crate::Dialect::Postgres | crate::Dialect::Mssql);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            byte if byte.is_ascii_whitespace() || byte == b';' => i += 1,
+            b'-' if bytes.get(i + 1) == Some(&b'-')
+                && dash_starts_line_comment(dialect, bytes, i) =>
+            {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'#' if dialect == crate::Dialect::MySql => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if dialect == crate::Dialect::MySql
+                && bytes.get(i + 1) == Some(&b'*')
+                && (bytes.get(i + 2) == Some(&b'!')
+                    || (bytes.get(i + 2) == Some(&b'M') && bytes.get(i + 3) == Some(&b'!'))) =>
+            {
+                // MySQL/MariaDB conditional executable comments
+                // (`/*!40101 SET ... */`, `/*M! ... */`) are executed
+                // SQL, not comments: a segment holding only one must
+                // never be dropped as comment-only.
+                return true;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if nesting_blocks && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Whether the `'` at `quote_index` opens a PostgreSQL `E'…'` string:
+/// immediately preceded by `e`/`E` that is not part of a longer
+/// identifier.
+fn is_e_string_prefix(bytes: &[u8], quote_index: usize) -> bool {
+    if quote_index == 0 {
+        return false;
+    }
+    let previous = bytes[quote_index - 1];
+    if previous != b'e' && previous != b'E' {
+        return false;
+    }
+    quote_index < 2 || !is_dollar_tag_byte(bytes[quote_index - 2], true)
+}
+
+/// Whether a `--` at `index` opens a line comment for `dialect`.
+/// MySQL/MariaDB additionally require whitespace, a control character,
+/// or EOF after the dashes (`--foo` is two minus operators there).
+fn dash_starts_line_comment(dialect: crate::Dialect, bytes: &[u8], index: usize) -> bool {
+    if dialect != crate::Dialect::MySql {
+        return true;
+    }
+    match bytes.get(index + 2) {
+        None => true,
+        Some(byte) => byte.is_ascii_whitespace() || *byte < 0x20 || *byte == 0x7f,
+    }
+}
+
+/// Parses a PostgreSQL dollar-quote opening tag (`$$` or `$tag$`) at
+/// `index`, returning the offset just past the tag. The tag follows
+/// identifier rules (letter/underscore/non-ASCII first, then letters,
+/// digits, underscores, non-ASCII; never `$`).
+fn parse_dollar_quote_tag(bytes: &[u8], index: usize) -> Option<usize> {
+    let mut cursor = index + 1;
+    match bytes.get(cursor) {
+        Some(b'$') => Some(cursor + 1),
+        Some(&first) if is_dollar_tag_byte(first, false) => {
+            cursor += 1;
+            while let Some(&byte) = bytes.get(cursor) {
+                if !is_dollar_tag_byte(byte, true) {
+                    break;
+                }
+                cursor += 1;
+            }
+            if bytes.get(cursor) == Some(&b'$') {
+                Some(cursor + 1)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Dollar-quote tag byte class: `first` requires an identifier-start
+/// byte; continuation bytes additionally allow digits.
+fn is_dollar_tag_byte(byte: u8, continuation: bool) -> bool {
+    byte.is_ascii_alphabetic()
+        || byte == b'_'
+        || byte >= 0x80
+        || (continuation && byte.is_ascii_digit())
+}
+
 /// Source of migrations passed to runner functions.
 pub enum MigrationSource<'a> {
     /// Load and validate migrations from a directory path.
@@ -5735,6 +6151,134 @@ pub async fn flatten(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statement_splitter_honors_dialect_rules() {
+        use crate::Dialect;
+
+        // PostgreSQL dollar-quoted function body: inner semicolons and
+        // quotes never split.
+        let sql = "CREATE FUNCTION f() RETURNS void AS $body$ BEGIN PERFORM 1; PERFORM 'x;y'; END; $body$ LANGUAGE plpgsql; SELECT 2;";
+        let statements = split_migration_statements(Dialect::Postgres, sql).expect("pg split");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].contains("$body$"), "{statements:?}");
+        assert!(
+            statements[1].trim().starts_with("SELECT 2"),
+            "{statements:?}"
+        );
+
+        // PostgreSQL E-string: \' does not terminate the literal.
+        let sql = r"SELECT E'foo\'; DROP TABLE t;'; SELECT 1;";
+        let statements = split_migration_statements(Dialect::Postgres, sql).expect("pg e-string");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].contains("DROP TABLE t;"), "{statements:?}");
+
+        // PostgreSQL #> / #>> JSON operators are not comments.
+        let sql = "SELECT data #> '{a}', data #>> '{b}' FROM t; SELECT 1;";
+        let statements = split_migration_statements(Dialect::Postgres, sql).expect("pg json ops");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+
+        // MSSQL: the input is already one GO-separated batch, so
+        // semicolons inside it must NOT split it: the whole batch is
+        // returned intact as a single item (#temp names are not
+        // comments, nested block comments nest, and bracket
+        // identifiers may contain ';').
+        let sql = "SELECT * INTO #temp FROM t; /* outer /* inner ; */ still ; */ SELECT [semi;col] FROM t;";
+        let statements = split_migration_statements(Dialect::Mssql, sql).expect("mssql split");
+        assert_eq!(statements.len(), 1, "{statements:?}");
+        assert_eq!(statements[0], sql, "{statements:?}");
+        assert!(statements[0].contains("#temp"), "{statements:?}");
+        assert!(statements[0].contains("[semi;col]"), "{statements:?}");
+
+        // MySQL: `#` comments, `-- ` comments, backslash escapes, and
+        // backtick identifiers containing ';'.
+        let sql = "SELECT `a;b`, 'it\\'s;fine' FROM t; # comment ;\n-- trailing ;\nSELECT 2 --not-a-comment-minus;\nSELECT 3;";
+        let statements = split_migration_statements(Dialect::MySql, sql).expect("mysql split");
+        assert_eq!(statements.len(), 3, "{statements:?}");
+
+        // MySQL `--foo` (no whitespace after --) is NOT a comment, so
+        // the semicolon after it still splits.
+        let sql = "SELECT 1 --foo; SELECT 2;";
+        let statements = split_migration_statements(Dialect::MySql, sql).expect("mysql --foo");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+
+        // SQLite: bracket identifiers and '' escapes.
+        let sql = "SELECT [a;b] FROM t WHERE x = 'it''s;ok'; SELECT 2;";
+        let statements = split_migration_statements(Dialect::Sqlite, sql).expect("sqlite split");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].contains("[a;b]"), "{statements:?}");
+
+        // PostgreSQL nested block comments and '' escapes.
+        let sql = "SELECT /* a /* b ; */ c ; */ 'x'';y'; SELECT 2;";
+        let statements = split_migration_statements(Dialect::Postgres, sql).expect("pg nested");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+
+        // PostgreSQL dollar-quoted body holding multi-byte UTF-8 must
+        // not panic (raw-byte comparison in State::Dollar).
+        let sql = "SELECT $$café$$; SELECT 2;";
+        let statements =
+            split_migration_statements(Dialect::Postgres, sql).expect("pg utf8 dollar");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].contains("café"), "{statements:?}");
+
+        // PostgreSQL identifiers containing `$` never open a
+        // dollar-quoted string.
+        let sql = "SELECT foo$bar$ FROM t; SELECT 2;";
+        let statements =
+            split_migration_statements(Dialect::Postgres, sql).expect("pg ident dollar");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].contains("foo$bar$"), "{statements:?}");
+
+        // SQLite backtick identifiers may contain ';'.
+        let sql = "CREATE TABLE `a;b` (id INT); SELECT 2;";
+        let statements = split_migration_statements(Dialect::Sqlite, sql).expect("sqlite backtick");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].contains("`a;b`"), "{statements:?}");
+
+        // MSSQL: a procedure body inside one batch stays intact.
+        let sql = "CREATE PROCEDURE p AS SELECT 1; SELECT 2;";
+        let statements = split_migration_statements(Dialect::Mssql, sql).expect("mssql batch");
+        assert_eq!(statements.len(), 1, "{statements:?}");
+        assert_eq!(statements[0], sql, "{statements:?}");
+
+        // MySQL conditional executable comments are code, not comments.
+        let sql = "/*!40101 SET @x = 1 */; SELECT 2;";
+        let statements =
+            split_migration_statements(Dialect::MySql, sql).expect("mysql executable comment");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].contains("/*!40101"), "{statements:?}");
+        let statements = split_migration_statements(Dialect::MySql, "/*!40101 SET @x = 1 */;")
+            .expect("mysql executable comment alone");
+        assert_eq!(statements.len(), 1, "{statements:?}");
+    }
+
+    #[test]
+    fn statement_splitter_rejects_unterminated_constructs() {
+        use crate::Dialect;
+
+        for (dialect, sql) in [
+            (Dialect::Postgres, "SELECT 'unterminated"),
+            (Dialect::Postgres, "SELECT E'esc\\'"),
+            (Dialect::Postgres, "SELECT $$unterminated"),
+            (Dialect::Postgres, "SELECT /* unterminated"),
+            (Dialect::Postgres, "SELECT /* outer /* inner */"),
+            (Dialect::MySql, "SELECT `unterminated"),
+            (Dialect::MySql, "SELECT 'esc\\'"),
+            (Dialect::Sqlite, "SELECT [unterminated"),
+            (Dialect::Sqlite, "SELECT \"unterminated"),
+            (Dialect::Mssql, "SELECT /* outer /* inner */"),
+            (Dialect::Mssql, "SELECT N'unterminated"),
+        ] {
+            let err = split_migration_statements(dialect, sql)
+                .expect_err("unterminated construct must fail closed");
+            assert_eq!(err.code(), MigrateErrorCode::InvalidMigration, "{sql}");
+        }
+
+        // A line comment running to EOF is fine.
+        let statements = split_migration_statements(Dialect::MySql, "SELECT 1; -- tail")
+            .expect("line comment at EOF");
+        assert_eq!(statements.len(), 1);
+    }
 
     #[test]
     fn mysql_database_name_validation_rejects_unsafe_identifiers() {

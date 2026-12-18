@@ -1715,7 +1715,8 @@ impl HostReactor {
         any(
             feature = "vael-concurrency",
             feature = "vael-test",
-            feature = "vael-otel"
+            feature = "vael-otel",
+            feature = "vael-db"
         )
     ))]
     pub(crate) fn schedule_timer<'js>(
@@ -1763,7 +1764,8 @@ impl HostReactor {
             feature = "vael-concurrency",
             feature = "vael-test",
             feature = "node-compat",
-            feature = "vael-otel"
+            feature = "vael-otel",
+            feature = "vael-db"
         )
     ))]
     pub(crate) fn cancel_timer(&mut self, id: f64) -> bool {

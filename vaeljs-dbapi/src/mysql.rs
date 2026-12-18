@@ -22,7 +22,7 @@ pub(crate) fn build_mysql_config(config: &NetworkConfig) -> MySqlConfig {
     if let Some(password) = config.password_secret() {
         cfg = cfg.password(password);
     }
-    cfg = match config.tls_mode() {
+    cfg = match config.effective_tls_mode() {
         TlsMode::VerifyFull => {
             let mut c = cfg.tls(MySqlTls::VerifyIdentity);
             if let Some(ca_file) = config.ca_file() {
@@ -48,7 +48,7 @@ pub(crate) async fn connect_mysql(config: &NetworkConfig) -> Result<Arc<MySqlPoo
 
 #[cfg(feature = "mariadb")]
 pub(crate) fn build_mariadb_config(config: &NetworkConfig) -> Result<MariaDbConfig, Error> {
-    let mut maria = if config.tls_mode() == TlsMode::Plaintext {
+    let mut maria = if config.effective_tls_mode() == TlsMode::Plaintext {
         MariaDbConfig::plaintext_loopback(
             config.host(),
             config.port(),
@@ -63,7 +63,7 @@ pub(crate) fn build_mariadb_config(config: &NetworkConfig) -> Result<MariaDbConf
             config.user(),
             config.database(),
         );
-        match config.tls_mode() {
+        match config.effective_tls_mode() {
             TlsMode::VerifyFull => {
                 let mut c = m.tls(MariaDbTls::VerifyIdentity);
                 if let Some(ca_file) = config.ca_file() {

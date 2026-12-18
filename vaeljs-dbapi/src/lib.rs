@@ -43,11 +43,20 @@ mod postgres;
 mod sqlite_mem;
 
 pub use bind::{
-    CompiledSql, Dialect, Param, Params, SqlSegment, compile, compile_raw_fragment_for_dialect,
+    CompiledSql, Dialect, MAX_EXPANDED_PARAM_BYTES, MAX_EXPANDED_PARAMS, Param, Params, SqlSegment,
+    assert_expanded_params_within_caps, compile, compile_raw_fragment_for_dialect,
     compile_segments, compile_with_unused_params,
 };
-pub use config::{DbConfig, Driver, NetworkConfig, SqliteConfig, TlsMode};
-pub use db::{Connection, Db, Transaction};
+pub use config::{DbConfig, Driver, NetworkConfig, SqliteConfig, SqlitePragmas, TlsMode};
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+pub use db::render_ast_query_for_mode;
+pub use db::{AstFetchMode, Connection, Db, Transaction};
 pub use dsn::parse_dsn;
 pub use error::{Error, ErrorKind};
 pub use neotales_dbapi::ErrorKind as ProviderErrorKind;

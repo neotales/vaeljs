@@ -17,7 +17,8 @@ use vaeljs_dbapi::migrate::{
     MigrationApplyResult, MigrationDef, MigrationFormat, MigrationPlan, MigrationSource,
     MigrationStatus, MigrationTarget, MigrationVerifyResult, PlanDirection, PlanOptions,
     PreparedFlattenBaseline, PreparedMigrations, ReconcileOutcome, UpOptions, down, flatten,
-    load_migrations_dir, plan, prepare_flatten_inputs, prepare_migrations, reconcile, status, up,
+    load_migrations_dir, load_single_baseline_file, plan, prepare_flatten_inputs,
+    prepare_migrations, reconcile, split_migration_batches, split_migration_statements, status, up,
     verify,
 };
 use vaeljs_dbapi::{Db, DbConfig, Driver, parse_dsn};
@@ -999,9 +1000,44 @@ async fn prepare_flatten_inputs_nonblocking(
     }
 }
 
+/// One prepared migration returned by `op_vael_db_migrate_prepare`
+/// (mirrors the V8 op): bound + checksummed by the Rust loader, split
+/// into executable batches for the JS custom-provider runner.
+struct PreparedOutcomeItem {
+    version: u64,
+    name: String,
+    checksum: String,
+    has_down: bool,
+    baseline: bool,
+    up_sql: String,
+    down_sql: Option<String>,
+    up_batches: Vec<String>,
+    down_batches: Vec<String>,
+    up_statements: Vec<Vec<String>>,
+    down_statements: Vec<Vec<String>>,
+}
+
+/// Splits one bound migration script into per-batch statement lists in
+/// Rust so the JS custom-provider runner never parses SQL.
+fn split_prepared_statements(
+    sql: &str,
+    driver: Driver,
+) -> Result<Vec<Vec<String>>, vaeljs_dbapi::migrate::MigrateError> {
+    let dialect = vaeljs_dbapi::Dialect::from(driver);
+    split_migration_batches(sql, driver)?
+        .iter()
+        .map(|batch| split_migration_statements(dialect, batch))
+        .collect()
+}
+
 enum MigrateOpOutcome {
     Unit,
     Loaded(Vec<MigrationDef>),
+    Prepared {
+        driver: Driver,
+        binding_fingerprint: String,
+        items: Vec<PreparedOutcomeItem>,
+    },
     Status(MigrationStatus),
     Plan(MigrationPlan),
     Apply(MigrationApplyResult),
@@ -1083,6 +1119,67 @@ impl MigrateOpOutcome {
                 }
                 set(ctx, &obj, "ok", Value::new_bool(ctx.clone(), true))?;
                 set(ctx, &obj, "value", arr.into_value())?;
+            }
+            Self::Prepared {
+                driver,
+                binding_fingerprint,
+                items,
+            } => {
+                let val = Object::new(ctx.clone())?;
+                set_string(ctx, &val, "driver", driver_str(driver))?;
+                set_string(ctx, &val, "bindingFingerprint", &binding_fingerprint)?;
+                let migrations_arr = Array::new(ctx.clone())?;
+                for (idx, item) in items.into_iter().enumerate() {
+                    let entry = Object::new(ctx.clone())?;
+                    set_u64(ctx, &entry, "version", item.version)?;
+                    set_string(ctx, &entry, "name", &item.name)?;
+                    set_string(ctx, &entry, "checksum", &item.checksum)?;
+                    set(
+                        ctx,
+                        &entry,
+                        "hasDown",
+                        Value::new_bool(ctx.clone(), item.has_down),
+                    )?;
+                    set(
+                        ctx,
+                        &entry,
+                        "baseline",
+                        Value::new_bool(ctx.clone(), item.baseline),
+                    )?;
+                    set_string(ctx, &entry, "upSql", &item.up_sql)?;
+                    match &item.down_sql {
+                        Some(down_sql) => set_string(ctx, &entry, "downSql", down_sql)?,
+                        None => set(ctx, &entry, "downSql", Value::new_null(ctx.clone()))?,
+                    }
+                    let up_arr = Array::new(ctx.clone())?;
+                    for (b_idx, b) in item.up_batches.into_iter().enumerate() {
+                        up_arr.set(b_idx, b)?;
+                    }
+                    set(ctx, &entry, "upBatches", up_arr.into_value())?;
+                    let down_arr = Array::new(ctx.clone())?;
+                    for (b_idx, b) in item.down_batches.into_iter().enumerate() {
+                        down_arr.set(b_idx, b)?;
+                    }
+                    set(ctx, &entry, "downBatches", down_arr.into_value())?;
+                    for (field, statement_batches) in [
+                        ("upStatements", item.up_statements),
+                        ("downStatements", item.down_statements),
+                    ] {
+                        let batches_arr = Array::new(ctx.clone())?;
+                        for (batch_idx, batch) in statement_batches.into_iter().enumerate() {
+                            let statements_arr = Array::new(ctx.clone())?;
+                            for (stmt_idx, statement) in batch.into_iter().enumerate() {
+                                statements_arr.set(stmt_idx, statement)?;
+                            }
+                            batches_arr.set(batch_idx, statements_arr)?;
+                        }
+                        set(ctx, &entry, field, batches_arr.into_value())?;
+                    }
+                    migrations_arr.set(idx, entry)?;
+                }
+                set(ctx, &val, "migrations", migrations_arr.into_value())?;
+                set(ctx, &obj, "ok", Value::new_bool(ctx.clone(), true))?;
+                set(ctx, &obj, "value", val.into_value())?;
             }
             Self::Status(st) => {
                 let val = Object::new(ctx.clone())?;
@@ -1282,6 +1379,186 @@ fn op_load<'js>(
             Err(_) => MigrateOpOutcome::Err(MigrateOpError::config(
                 "migration directory loading task failed",
             )),
+        }
+    })
+}
+
+/// Mirrors V8 `op_vael_db_migrate_prepare`: load, bind, hash, and
+/// batch-split migrations for a fixed dialect for the JS
+/// custom-provider migration runner.
+fn op_prepare<'js>(
+    ctx: Ctx<'js>,
+    source: Opt<Value<'js>>,
+    dialect: Opt<Value<'js>>,
+    opts: Opt<Value<'js>>,
+) -> QjsResult<Value<'js>> {
+    let source_val = source
+        .0
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let dialect_val = dialect
+        .0
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let opts_val = opts.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let source = match decode_source(&ctx, &source_val) {
+        Ok(s) => s,
+        Err(e) => return immediate_err(&ctx, e),
+    };
+    let dialect_name = match read_js_string(
+        &ctx,
+        &dialect_val,
+        DbErrorCode::InvalidParam,
+        "dialect must be a string",
+    ) {
+        Ok(d) => d,
+        Err(e) => return immediate_err(&ctx, e.into()),
+    };
+    let driver = match parse_driver_str(&dialect_name) {
+        Ok(d) => d,
+        Err(e) => return immediate_err(&ctx, e),
+    };
+    let load_opts = match decode_load_opts(&ctx, &opts_val) {
+        Ok(o) => o,
+        Err(e) => return immediate_err(&ctx, e),
+    };
+    spawn_migrate_op(&ctx, async move {
+        let prepared = match prepare_migrations_nonblocking(
+            source,
+            load_opts.bindings.clone(),
+            load_opts.baseline_version,
+            Some(driver),
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => return MigrateOpOutcome::Err(e),
+        };
+        let mut items = Vec::with_capacity(prepared.items().len());
+        for def in prepared.items() {
+            let up_batches = match split_migration_batches(&def.up_sql, driver) {
+                Ok(b) => b,
+                Err(err) => return MigrateOpOutcome::Err(err.into()),
+            };
+            let down_batches = match &def.down_sql {
+                Some(down_sql) => match split_migration_batches(down_sql, driver) {
+                    Ok(b) => b,
+                    Err(err) => return MigrateOpOutcome::Err(err.into()),
+                },
+                None => Vec::new(),
+            };
+            let up_statements = match split_prepared_statements(&def.up_sql, driver) {
+                Ok(s) => s,
+                Err(err) => return MigrateOpOutcome::Err(err.into()),
+            };
+            let down_statements = match &def.down_sql {
+                Some(down_sql) => match split_prepared_statements(down_sql, driver) {
+                    Ok(s) => s,
+                    Err(err) => return MigrateOpOutcome::Err(err.into()),
+                },
+                None => Vec::new(),
+            };
+            items.push(PreparedOutcomeItem {
+                version: def.version,
+                name: def.name.clone(),
+                checksum: def.checksum.clone(),
+                has_down: def.has_down(),
+                baseline: def.baseline,
+                up_sql: def.up_sql.clone(),
+                down_sql: def.down_sql.clone(),
+                up_batches,
+                down_batches,
+                up_statements,
+                down_statements,
+            });
+        }
+        MigrateOpOutcome::Prepared {
+            driver,
+            binding_fingerprint: prepared.binding_fingerprint().to_owned(),
+            items,
+        }
+    })
+}
+
+/// Mirrors V8 `op_vael_db_migrate_baseline`.
+fn op_baseline<'js>(
+    ctx: Ctx<'js>,
+    path: Opt<Value<'js>>,
+    dialect: Opt<Value<'js>>,
+    opts: Opt<Value<'js>>,
+) -> QjsResult<Value<'js>> {
+    let path_val = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let dialect_val = dialect
+        .0
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let opts_val = opts.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let path = match decode_dir(&ctx, &path_val) {
+        Ok(p) => p,
+        Err(e) => return immediate_err(&ctx, e),
+    };
+    let dialect_name = match read_js_string(
+        &ctx,
+        &dialect_val,
+        DbErrorCode::InvalidParam,
+        "dialect must be a string",
+    ) {
+        Ok(d) => d,
+        Err(e) => return immediate_err(&ctx, e.into()),
+    };
+    let driver = match parse_driver_str(&dialect_name) {
+        Ok(d) => d,
+        Err(e) => return immediate_err(&ctx, e),
+    };
+    let load_opts = match decode_load_opts(&ctx, &opts_val) {
+        Ok(o) => o,
+        Err(e) => return immediate_err(&ctx, e),
+    };
+    spawn_migrate_op(&ctx, async move {
+        let joined = tokio::task::spawn_blocking(move || {
+            let def = load_single_baseline_file(&path)?;
+            prepare_migrations(
+                MigrationSource::Loaded(&[def]),
+                &load_opts.bindings,
+                None,
+                Some(driver),
+            )
+        })
+        .await;
+        let prepared = match joined {
+            Ok(Ok(p)) => p,
+            Ok(Err(err)) => return MigrateOpOutcome::Err(err.into()),
+            Err(_) => {
+                return MigrateOpOutcome::Err(MigrateOpError::config(
+                    "baseline migration preparation task failed",
+                ));
+            }
+        };
+        let mut items = Vec::with_capacity(prepared.items().len());
+        for def in prepared.items() {
+            let up_batches = match split_migration_batches(&def.up_sql, driver) {
+                Ok(b) => b,
+                Err(err) => return MigrateOpOutcome::Err(err.into()),
+            };
+            let up_statements = match split_prepared_statements(&def.up_sql, driver) {
+                Ok(s) => s,
+                Err(err) => return MigrateOpOutcome::Err(err.into()),
+            };
+            items.push(PreparedOutcomeItem {
+                version: def.version,
+                name: def.name.clone(),
+                checksum: def.checksum.clone(),
+                has_down: def.has_down(),
+                baseline: true,
+                up_sql: def.up_sql.clone(),
+                down_sql: None,
+                up_batches,
+                down_batches: Vec::new(),
+                up_statements,
+                down_statements: Vec::new(),
+            });
+        }
+        MigrateOpOutcome::Prepared {
+            driver,
+            binding_fingerprint: prepared.binding_fingerprint().to_owned(),
+            items,
         }
     })
 }
@@ -1703,6 +1980,18 @@ pub(super) fn register_ops<'js>(ctx: &Ctx<'js>, ops: &Object<'js>) -> QjsResult<
         ops,
         "op_vael_db_migrate_load",
         Function::new(ctx.clone(), op_load)?,
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        ops,
+        "op_vael_db_migrate_prepare",
+        Function::new(ctx.clone(), op_prepare)?,
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        ops,
+        "op_vael_db_migrate_baseline",
+        Function::new(ctx.clone(), op_baseline)?,
     )?;
     crate::native::define_own_prop(
         ctx,
