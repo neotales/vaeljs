@@ -3496,9 +3496,109 @@ try {
         const exported = Object.keys(ns).filter((k) => k !== "default").sort();
         const posixOnlyProcess = ["getuid", "geteuid", "getgid", "getegid", "getgroups"];
         const winProcess = spec === "node:process" && ns.default.platform === "win32";
+        // `node:constants`'s static ESM wrapper exports the union of all
+        // cross-OS constant names (`CONSTANTS_EXPORTS`), so host-absent
+        // constants are `undefined` on the namespace and absent from
+        // `default`. The exact absent set per platform is derived from
+        // the merge sources in `node:constants` (`createConstantsModule`:
+        // os dlopen/errno/priority/signals, then fs, then crypto):
+        // - dlopen/errno/signals tables (`node_compat.js`): linux has
+        //   every named key; darwin lacks `RTLD_DEEPBIND` (has
+        //   `RTLD_FIRST` instead), `ECANCELED`, `ETXTBSY`, `SIGSTKFLT`,
+        //   `SIGPWR`; win32 has an empty dlopen table, lacks `EMULTIHOP`
+        //   and every signal except SIGINT/SIGILL/SIGFPE/SIGSEGV/SIGTERM/
+        //   SIGABRT.
+        // - fs group (`vaelMakeFsConstants` in `fs_constants.js`, plus
+        //   the host `O_*` override, which adds no public key beyond
+        //   that table and filters `O_CLOEXEC`): linux adds
+        //   O_NOCTTY/O_DIRECTORY/O_NOATIME/O_NOFOLLOW/O_SYNC/O_DSYNC/
+        //   O_DIRECT/O_NONBLOCK; darwin-like lacks O_NOATIME/O_DIRECT
+        //   (`O_SYMLINK` is darwin-only in `default` but is NOT a named
+        //   export, so it is not in this allowlist); win32 lacks all
+        //   eight conditional `O_*` keys above.
+        // - priority and crypto groups are unconditional on every
+        //   platform, so no key from them is ever absent.
+        // Hence linux/android absent = [], darwin absent = 7 keys,
+        // win32 absent = 41 keys. Any other platform fails loudly
+        // rather than silently shrinking the allowlist.
+        const isConstants = spec === "node:constants";
+        let constantsAbsent = null;
+        if (isConstants) {
+            const procNs = await import("node:process");
+            const constantsPlatform = procNs.default.platform;
+            const absentByPlatform = {
+                linux: [],
+                android: [],
+                darwin: [
+                    "RTLD_DEEPBIND",
+                    "ECANCELED",
+                    "ETXTBSY",
+                    "SIGSTKFLT",
+                    "SIGPWR",
+                    "O_NOATIME",
+                    "O_DIRECT",
+                ],
+                win32: [
+                    "RTLD_LAZY",
+                    "RTLD_NOW",
+                    "RTLD_GLOBAL",
+                    "RTLD_LOCAL",
+                    "RTLD_DEEPBIND",
+                    "EMULTIHOP",
+                    "SIGHUP",
+                    "SIGQUIT",
+                    "SIGTRAP",
+                    "SIGIOT",
+                    "SIGBUS",
+                    "SIGKILL",
+                    "SIGUSR1",
+                    "SIGUSR2",
+                    "SIGPIPE",
+                    "SIGALRM",
+                    "SIGCHLD",
+                    "SIGSTKFLT",
+                    "SIGCONT",
+                    "SIGSTOP",
+                    "SIGTSTP",
+                    "SIGTTIN",
+                    "SIGTTOU",
+                    "SIGURG",
+                    "SIGXCPU",
+                    "SIGXFSZ",
+                    "SIGVTALRM",
+                    "SIGPROF",
+                    "SIGWINCH",
+                    "SIGIO",
+                    "SIGPOLL",
+                    "SIGPWR",
+                    "SIGSYS",
+                    "O_NOCTTY",
+                    "O_DIRECTORY",
+                    "O_NOATIME",
+                    "O_NOFOLLOW",
+                    "O_SYNC",
+                    "O_DSYNC",
+                    "O_DIRECT",
+                    "O_NONBLOCK",
+                ],
+            };
+            if (
+                !Object.prototype.hasOwnProperty.call(
+                    absentByPlatform,
+                    constantsPlatform,
+                )
+            ) {
+                throw new Error(
+                    `no exact node:constants absent allowlist for platform ${constantsPlatform}`,
+                );
+            }
+            constantsAbsent = absentByPlatform[constantsPlatform];
+        }
         const parityKeys = winProcess
             ? exported.filter((key) => !posixOnlyProcess.includes(key))
-            : exported;
+            : isConstants
+              ? exported.filter((key) => !constantsAbsent.includes(key))
+              : exported;
         // `node:console` copies extra Node exports onto the installed console as
         // non-enumerable own properties so `Object.keys(globalThis.console)` stays
         // the five `vael:console` methods. Every other module's default export is
@@ -3513,6 +3613,48 @@ try {
         for (const key of parityKeys) {
             if (ns[key] !== ns.default[key]) {
                 throw new Error(`export ${spec}.${key} does not match default.${key}`);
+            }
+        }
+        if (isConstants) {
+            // Every allowlisted key must stay a named export, be
+            // `undefined` on the namespace, and be absent from
+            // `default`; every other named export must be defined,
+            // present on `default`, and identical to it. Together
+            // these pin both sides: no constant can silently
+            // disappear from the namespace, `default`, or both.
+            for (const key of constantsAbsent) {
+                if (!exported.includes(key)) {
+                    throw new Error(
+                        `platform-absent export node:constants.${key} must remain a named export`
+                    );
+                }
+                if (ns[key] !== undefined) {
+                    throw new Error(
+                        `platform-absent export node:constants.${key} must be undefined on the namespace`
+                    );
+                }
+                if (Object.prototype.hasOwnProperty.call(ns.default, key)) {
+                    throw new Error(
+                        `platform-absent export node:constants.${key} must be absent from default`
+                    );
+                }
+            }
+            for (const key of parityKeys) {
+                if (ns[key] === undefined) {
+                    throw new Error(
+                        `export node:constants.${key} must be defined on this platform`
+                    );
+                }
+                if (!Object.prototype.hasOwnProperty.call(ns.default, key)) {
+                    throw new Error(
+                        `export node:constants.${key} must be present on default`
+                    );
+                }
+                if (ns[key] !== ns.default[key]) {
+                    throw new Error(
+                        `export node:constants.${key} does not match default.${key}`
+                    );
+                }
             }
         }
         if (winProcess) {

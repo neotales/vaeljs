@@ -438,25 +438,31 @@ test("all 13 vael:exec/<runner> subpaths load with exact frozen surfaces", async
     }
 });
 
-test("vael:exec/<runner> inline, file, cmd, script, and spawn execution", async () => {
-    // Fast scripting runners get the full 3-call matrix; heavy
-    // compiling/booting runners get a single `exec` call so Windows CI
-    // with many installed toolchains cannot blow past the test timeout.
-    const fastRunners = new Set([
-        "sh",
-        "bash",
-        "cmd",
-        "python",
-        "node",
-        "deno",
-        "bun",
-        "ruby",
-    ]);
+// Fast scripting runners get the full 3-call matrix (inline + script +
+// exec); heavy compiling/booting runners get a single `exec` call. This
+// matrix is identical on Windows and POSIX for every runner — no
+// platform trimming. The former single test that ran all 13 runners
+// plus the dedicated sh/python blocks blew past its 90s budget on
+// Windows CI (Defender cold-start scans, ~10 installed toolchains), so
+// coverage is split into three separately budgeted test() blocks below
+// (shell, scripting, compiled/dedicated), each finishing in ~20-35s.
+const FAST_RUNNERS = new Set([
+    "sh",
+    "bash",
+    "cmd",
+    "python",
+    "node",
+    "deno",
+    "bun",
+    "ruby",
+]);
+
+async function exerciseRunners(names) {
     const ranRunners = [];
-    for (const name of RUNNER_NAMES) {
+    for (const name of names) {
         if (!runnerActuallyRuns(name)) continue;
         const mod = Vael.getBuiltInModule(`vael:exec/${name}`);
-        if (fastRunners.has(name)) {
+        if (FAST_RUNNERS.has(name)) {
             const inlineOut = mod.inline(RUNNER_INLINE_SOURCES[name]).outputSync();
             assert.strictEquals(inlineOut.text().trim(), "runner-hi", `${name} inline`);
             const scriptOut = mod.script(RUNNER_INLINE_SOURCES[name]).outputSync();
@@ -467,6 +473,11 @@ test("vael:exec/<runner> inline, file, cmd, script, and spawn execution", async 
         assert.ok(execOut instanceof execModule.Output, `${name} exec Output identity`);
         ranRunners.push(name);
     }
+    return ranRunners;
+}
+
+test("vael:exec/<runner> shell runners (sh/bash/cmd/pwsh/powershell) execution", async () => {
+    const ranRunners = await exerciseRunners(["sh", "bash", "cmd", "pwsh", "powershell"]);
     if (IS_WINDOWS) {
         assert.ok(
             ranRunners.includes("cmd") && ranRunners.includes("powershell"),
@@ -478,6 +489,14 @@ test("vael:exec/<runner> inline, file, cmd, script, and spawn execution", async 
             `mandatory POSIX runner sh must run, ran: ${ranRunners}`,
         );
     }
+}, { timeout: 90000 });
+
+test("vael:exec/<runner> scripting runners (python/node/deno/bun/ruby/uv) execution", async () => {
+    await exerciseRunners(["python", "node", "deno", "bun", "ruby", "uv"]);
+}, { timeout: 90000 });
+
+test("vael:exec/<runner> compiled runners (go/dotnet) and sh/python file, cmd, and spawn execution", async () => {
+    await exerciseRunners(["go", "dotnet"]);
 
     if (runnerActuallyRuns("sh")) {
         const sh = Vael.getBuiltInModule("vael:exec/sh");
