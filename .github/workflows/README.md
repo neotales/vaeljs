@@ -78,7 +78,7 @@ Build & test speed and hardening highlights:
 
   | Lane(s) | Tier 1 | Tier 2A |
   | --- | --- | --- |
-  | `test-win-lite-core` "Windows Lite Tests (Lite + FFI + CLI/WPT)" | 18m18s (581s nextest + 39s `napi_cli` + 450s `vjs-lite` build/JS/WPT) | split: retained ID `test-win-lite-core` "Windows Lite Tests (Lite + FFI)" ~9m41s + new `test-win-lite-cli` "Windows Lite Tests (CLI + JS/WPT)" ~8m10s, in parallel |
+  | `test-win-lite-core` "Windows Lite Tests (Lite + FFI + CLI/WPT)" | 18m18s (581s nextest + 39s `napi_cli` + 450s `vjs-lite` build/JS/WPT) | split: retained ID `test-win-lite-core` "Windows Lite Tests (Lite + FFI)" ~10m20s (581s nextest + 39s `napi_cli`, returned there — see run `50196967275` note below) + new `test-win-lite-cli` "Windows Lite Tests (CLI + JS/WPT)" ~7m30s (450s production-shaped `vjs-lite` build + shared JS/TS & WPT URL tests only), in parallel |
   | `test-win-v8-default` / `test-win-v8-napi` | 15m54s / 4m56s | `vjs` CLI/WPT step (182s, `mbx build --locked -p vaeljs --bin vjs` **without** `native-addons` — the exact production-shaped non-native binary) moves default→napi: ~12m52s / ~7m58s, zero extra runners, job IDs stable, names now "(default)" / "(MSVC + N-API + CLI/WPT)", MSVC init still once before any compilation on both, `test-win-v8-default` still the sole Windows `gn_out` writer |
   | `test-shared-crates` (Linux) | 10m16s (287s `vaeljs-std` + 101s `vaeljs-dbapi` + 64s neutral + 91s builtins/remote/npm/policy/sqlite/messaging + 34s post) | split: `test-shared-std` "Test Shared Crates (vaeljs-std)" ~5m + `test-shared-core-data` "Test Shared Crates (core + data)" ~4m30s, in parallel |
   | `test-macos-v8` / `test-macos-lite` | 12m45s / 17m50s | engine-neutral `Test shared and engine-neutral core crates` step (108s: `vaeljs-dbapi`, `vaeljs-sqlite`, `vaeljs-manifest`, `vaeljs-remote`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-node-core` — verified by `cargo tree -e normal` to contain zero QuickJS/V8/`deno_*` crates) moves lite→v8: ~14m33s / ~15m50s, still exactly two `macos-15` jobs, one Cargo profile per job (`debug=0` everywhere; no per-step `opt-level` divergence, which would recompile deps twice) |
@@ -88,9 +88,25 @@ Build & test speed and hardening highlights:
   `MBX_SHARE_OUT_DIR=0`, `CARGO_PROFILE_DEV_DEBUG=0`,
   `CARGO_PROFILE_TEST_DEBUG=0`, the verified `install-mbx` composite, and
   the Windows `mbx.exe` DLL-shadowing guard; the CLI shard omits the
-  `cargo-nextest` install it never invokes (`mbx test` + `mbx build`
-  only). Estimated Tier 2A wall-clock: ~16m (from 19m02s), now bounded
+  `cargo-nextest` install it never invokes (`mbx build` only — the
+  `napi_cli` step moved back into `test-win-lite-core`, see below).
+  Estimated Tier 2A wall-clock: ~16m (from 19m02s), now bounded
   by `test-macos-lite` (~15m50s) instead of Windows Lite.
+
+  Follow-up rebalance (measured live run `50196967275`): `napi_cli`
+  (`mbx test --locked -p vaeljs-lite --test napi_cli`) lives in
+  `test-win-lite-core`, right after `Test vaeljs-lite-core and
+  vaeljs-lite` and before post cleanup, not in `test-win-lite-cli`.
+  In `test-win-lite-cli` it took **4m54s** cold — enabling
+  `dev-dependencies` (`test-support` on `vaeljs-lite-core`) — and then
+  forced `mbx build --locked -p vaeljs-lite --bin vjs-lite` to compile
+  `vaeljs-lite-core` a **second** time without `test-support`,
+  hitting the 10m timeout. In `test-win-lite-core`, `vaeljs-lite`
+  with `test-support` is already compiled by
+  `mbx nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite`,
+  so `napi_cli` takes only **39s**. `test-win-lite-cli` stays at
+  `timeout-minutes: 10` and now runs only the production-shaped
+  `vjs-lite` build + shared JS/TS & WPT URL tests once (~7m30s).
 - **Tier 2A audit — `security.yml` / `release.yml` / `ci-targeted.yml`
   (no changes)**: `security.yml` jobs are already independent and
   parallel with no `needs` barrier, and `release.yml` already builds
@@ -417,12 +433,19 @@ Jobs:
   (`--all-features` and engine-neutral crates).
 - **test-win-lite-core (`windows-latest`, local mbx, `shell: bash`)**:
   Tier 2A shard 1 "Windows Lite Tests (Lite + FFI)":
-  `vaeljs-lite-core` + `vaeljs-lite` nextest (+ `vaeljs-ffi`).
-- **test-win-lite-cli (`windows-latest`, local mbx, `shell: bash`)**:
-  Tier 2A shard 2 "Windows Lite Tests (CLI + JS/WPT)": the explicit
-  fail-closed native rejection (`vaeljs-lite/tests/napi_cli.rs`), then
-  builds `vjs-lite` once and runs `tests/js/shared/*.test.{js,ts}` plus
-  `tests/node_compat/wpt_url.test.js`.
+  `vaeljs-lite-core` + `vaeljs-lite` nextest (+ `vaeljs-ffi`), then the
+  explicit fail-closed native rejection (`vaeljs-lite/tests/napi_cli.rs`;
+  returned here per measured run `50196967275` — 39s reusing the
+  `test-support` artifacts the preceding nextest step already compiled,
+  vs 4m54s cold plus a second production compile in
+  `test-win-lite-cli`).
+- **test-win-lite-cli (`windows-latest`, local mbx, `shell: bash`,
+  `timeout-minutes: 10`)**:
+  Tier 2A shard 2 "Windows Lite Tests (CLI + JS/WPT)": builds the
+  production-shaped `vjs-lite` once and runs
+  `tests/js/shared/*.test.{js,ts}` plus
+  `tests/node_compat/wpt_url.test.js` only (~7m30s; `napi_cli` lives in
+  `test-win-lite-core`, above).
 - **test-macos-v8 (`macos-15`, local mbx, sole macOS `gn_out` writer,
   `shell: bash`)**: the former `test-cross-os-v8` macOS leg verbatim —
   default nextest (`--retries 1`), real Node-API fixtures, CLI build +

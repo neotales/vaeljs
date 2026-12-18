@@ -63,9 +63,16 @@
 # distinct generation) + `test-shared-core-data` (~260s, `backend: local`,
 # so the retained GitHub-cache lane count stays at six); the Windows
 # Lite job `test-win-lite-core` (18m18s) splits into the retained ID
-# `test-win-lite-core` = "Windows Lite Tests (Lite + FFI)" (~581s) + new
-# `test-win-lite-cli` = "Windows Lite Tests (CLI + JS/WPT)"
-# (napi_cli 39s + vjs-lite build/JS/WPT 450s); the `vjs` CLI/WPT step
+# `test-win-lite-core` = "Windows Lite Tests (Lite + FFI)" (~581s +
+# `napi_cli` 39s = ~620s) + new `test-win-lite-cli` = "Windows Lite
+# Tests (CLI + JS/WPT)" (vjs-lite build/JS/WPT 450s, ~7m30s; the
+# `napi_cli` step returned to `test-win-lite-core` — measured run
+# 50196967275: cold in `test-win-lite-cli` it took 4m54s (dev-dep
+# `test-support`) and forced a second `vaeljs-lite-core` compile
+# without `test-support` for the production build, hitting the 10m
+# timeout, whereas reusing the artifacts already compiled by the
+# preceding nextest step in `test-win-lite-core` it took only 39s);
+# the `vjs` CLI/WPT step
 # (182s, `mbx build --locked -p vaeljs --bin vjs` WITHOUT the
 # `native-addons` feature) moves from `test-win-v8-default` (15m54s) to
 # `test-win-v8-napi` (4m56s) — job IDs stable, display names updated,
@@ -2382,6 +2389,9 @@ jobs:
           mbx nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite
           mbx test --locked -p vaeljs-ffi
 
+      - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
+        run: mbx test --locked -p vaeljs-lite --test napi_cli
+
   test-win-lite-cli:
     name: Windows Lite Tests (CLI + JS/WPT)
     runs-on: windows-latest
@@ -2455,9 +2465,6 @@ jobs:
           if [ -d "${tool_dir}" ]; then
             find "${tool_dir}" -maxdepth 1 \( -type f -o -type l \) -iname '*.dll' -print -delete
           fi
-
-      - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
-        run: mbx test --locked -p vaeljs-lite --test napi_cli
 
       - name: Build vjs-lite binary and run shared JS/TS and WPT URL tests
         run: |
