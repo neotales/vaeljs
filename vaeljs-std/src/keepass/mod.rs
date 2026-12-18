@@ -37,7 +37,10 @@ mod limits;
 mod otp;
 mod uuid;
 
-pub use credentials::{CredentialInput, build_credentials};
+pub use credentials::{
+    CredentialInput, HandleEntry, OpenInProgressGuard, PendingSource, build_credentials,
+    resolve_key_file_once,
+};
 pub use database::{
     AttachmentInfo, DatabaseMeta, DeleteMode, DeleteOptions, EntryInfo, EntryInput, EntryPatch,
     FieldInfo, FieldInput, FindResult, GroupInfo, GroupInput, KeePassTimesInfo, ListOptions,
@@ -111,3 +114,5 @@ pub type CrateOuterCipher = neotales_keepass::KdbxOuterCipher;
 pub type CrateKdf = neotales_keepass::KdbxKdf;
 /// Re-exported compression enum alias for the bindings.
 pub type CrateCompression = neotales_keepass::KdbxCompression;
+/// Re-exported writer-options alias for the bindings (`SaveResult`).
+pub type CrateWriteOptions = neotales_keepass::KdbxWriteOptions;

@@ -8,8 +8,8 @@
 //! `VAEL_KEEPASS_UNSUPPORTED` in `virtual-fs` mode.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result, String as JsString, TypedArray, Value,
@@ -18,14 +18,15 @@ use rquickjs::{
 use vaeljs_std::keepass::json;
 use vaeljs_std::keepass::{
     self, CredentialInput, DeleteMode, DeleteOptions, EntryInput, EntryPatch, FieldInput,
-    GroupInput, KeePassError, KeePassLimits, KeePassLimitsProfile, Limits, ListOptions,
-    MergeStrategyOption, OtpAlgorithmOption, OtpDigitsOption, OtpEncoderOption, PathComparison,
-    SaveOptions, SavePreset, SecretInput, TotpParams, Vault,
+    GroupInput, HandleEntry, KeePassError, KeePassLimits, KeePassLimitsProfile, Limits,
+    ListOptions, MAX_PATH_BYTES, MergeStrategyOption, OtpAlgorithmOption, OtpDigitsOption,
+    OtpEncoderOption, PathComparison, PendingSource, SaveOptions, SavePreset, SecretInput,
+    TotpParams, Vault,
 };
 
 use crate::native::{
-    define_own_method, define_own_prop, freeze_native, new_null_proto_object, parse_options,
-    with_uint8_array_bytes_ex,
+    CheckedBytesError, define_own_method, define_own_prop, freeze_native, new_null_proto_object,
+    parse_options, with_uint8_array_bytes_checked,
 };
 
 /// Canonical module specifier.
@@ -58,8 +59,18 @@ const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 /// Maximum live decrypted vault handles retained per context.
 const MAX_OPEN_DATABASES: usize = 256;
-/// Maximum async saves in flight for one database handle.
-const MAX_INFLIGHT_SAVES: usize = 2;
+/// Maximum saves in flight for one database handle. Serialized: a second
+/// save (async or sync) on the same handle is rejected with
+/// `VAEL_KEEPASS_INVALID` until the first completes.
+const MAX_INFLIGHT_SAVES: usize = 1;
+/// Aggregate in-memory pending-source bytes retained across all pending
+/// handles, so 256 pending handles cannot pin gigabytes before any KDF.
+const MAX_PENDING_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+/// Async admission caps, mirroring the V8 host.
+const MAX_PENDING_KEEPASS_JOBS: usize = 64;
+const MAX_PENDING_KEEPASS_BYTES: usize = 80 * 1024 * 1024;
+/// Pre-copy bound for general string arguments, mirroring the V8 host.
+const MAX_GENERAL_STRING_BYTES: usize = 1024 * 1024;
 
 enum Boundary {
     Js(rquickjs::Error),
@@ -81,11 +92,25 @@ impl From<KeePassError> for Boundary {
 
 type KResult<T> = std::result::Result<T, Boundary>;
 
+/// Thread-safe admission counters shared outside the JS-thread-only
+/// handle table, so RAII guards dropped on worker threads can release
+/// their reservations without borrowing the `RefCell` table.
+#[derive(Default)]
+struct LiteJobState {
+    jobs: usize,
+    bytes: usize,
+    reserved_opens: usize,
+}
+
 /// Per-context handle table.
 pub(super) struct KeepassTable {
     next: u64,
-    handles: BTreeMap<u64, Option<Vault>>,
+    handles: BTreeMap<u64, HandleEntry>,
     inflight_saves: BTreeMap<u64, Arc<AtomicUsize>>,
+    closed_flags: BTreeMap<u64, Arc<AtomicBool>>,
+    write_gates: BTreeMap<u64, Arc<Mutex<()>>>,
+    pending_source_bytes: usize,
+    job_state: Arc<Mutex<LiteJobState>>,
 }
 
 impl KeepassTable {
@@ -94,25 +119,187 @@ impl KeepassTable {
             next: 0,
             handles: BTreeMap::new(),
             inflight_saves: BTreeMap::new(),
+            closed_flags: BTreeMap::new(),
+            write_gates: BTreeMap::new(),
+            pending_source_bytes: 0,
+            job_state: Arc::new(Mutex::new(LiteJobState::default())),
         }
     }
 
-    fn insert(&mut self, vault: Vault) -> KResult<u64> {
+    fn insert(&mut self, entry: HandleEntry) -> KResult<u64> {
+        let reserved_opens = self
+            .job_state
+            .lock()
+            .map(|state| state.reserved_opens)
+            .unwrap_or(0);
+        if self.handles.len() + reserved_opens >= MAX_OPEN_DATABASES {
+            return Err(Boundary::Keepass(KeePassError::new(
+                keepass::KeePassErrorCode::Limit,
+                "too many open KDBX databases",
+            )));
+        }
+        self.insert_reserved(entry)
+    }
+
+    /// Insert an entry whose open slot was already counted by an
+    /// [`OpenSlotReservation`].
+    fn insert_reserved(&mut self, entry: HandleEntry) -> KResult<u64> {
         if self.handles.len() >= MAX_OPEN_DATABASES {
             return Err(Boundary::Keepass(KeePassError::new(
                 keepass::KeePassErrorCode::Limit,
                 "too many open KDBX databases",
             )));
         }
+        let pending_bytes = entry.pending_source_bytes();
+        if self.pending_source_bytes.saturating_add(pending_bytes) > MAX_PENDING_SOURCE_BYTES {
+            return Err(Boundary::Keepass(KeePassError::new(
+                keepass::KeePassErrorCode::Limit,
+                "too many pending KDBX source bytes",
+            )));
+        }
         self.next = self.next.checked_add(1).ok_or(Boundary::Internal)?;
-        self.handles.insert(self.next, Some(vault));
+        let id = self.next;
+        self.handles.insert(id, entry);
         self.inflight_saves
-            .insert(self.next, Arc::new(AtomicUsize::new(0)));
-        Ok(self.next)
+            .insert(id, Arc::new(AtomicUsize::new(0)));
+        self.closed_flags
+            .insert(id, Arc::new(AtomicBool::new(false)));
+        self.write_gates.insert(id, Arc::new(Mutex::new(())));
+        self.pending_source_bytes = self.pending_source_bytes.saturating_add(pending_bytes);
+        Ok(id)
     }
 
     fn inflight_saves(&self, id: u64) -> Option<Arc<AtomicUsize>> {
         self.inflight_saves.get(&id).cloned()
+    }
+
+    fn closed_flag(&self, id: u64) -> Option<Arc<AtomicBool>> {
+        self.closed_flags.get(&id).cloned()
+    }
+
+    fn write_gate(&self, id: u64) -> Option<Arc<Mutex<()>>> {
+        self.write_gates.get(&id).cloned()
+    }
+
+    fn subtract_pending_source(&mut self, bytes: usize) {
+        self.pending_source_bytes = self.pending_source_bytes.saturating_sub(bytes);
+    }
+
+    fn job_state_arc(&self) -> Arc<Mutex<LiteJobState>> {
+        Arc::clone(&self.job_state)
+    }
+}
+
+fn credential_reserved_bytes(input: &CredentialInput) -> usize {
+    input
+        .password
+        .as_ref()
+        .map(String::len)
+        .unwrap_or(0)
+        .saturating_add(input.key_file.as_ref().map_or(0, |bytes| bytes.len()))
+}
+
+/// RAII hold on one async KeePass job admission slot. Reserved before a
+/// vault snapshot or pending source is cloned for a worker; dropped on
+/// the worker thread when the job finishes (or on the JS thread when
+/// setup fails), always releasing the counters.
+struct PendingJobGuard {
+    state: Arc<Mutex<LiteJobState>>,
+    bytes: usize,
+}
+
+impl PendingJobGuard {
+    fn try_reserve(ctx: &Ctx<'_>, bytes: usize) -> KResult<Self> {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(Boundary::Internal)?
+            .keepass_state
+            .borrow()
+            .job_state_arc();
+        {
+            let mut counters = state.lock().map_err(|_| Boundary::Internal)?;
+            if counters.jobs >= MAX_PENDING_KEEPASS_JOBS
+                || counters.bytes.saturating_add(bytes) > MAX_PENDING_KEEPASS_BYTES
+            {
+                return Err(Boundary::Keepass(KeePassError::new(
+                    keepass::KeePassErrorCode::Limit,
+                    "too many pending KDBX jobs",
+                )));
+            }
+            counters.jobs += 1;
+            counters.bytes = counters.bytes.saturating_add(bytes);
+        }
+        Ok(Self { state, bytes })
+    }
+}
+
+impl Drop for PendingJobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut counters) = self.state.lock() {
+            counters.jobs = counters.jobs.saturating_sub(1);
+            counters.bytes = counters.bytes.saturating_sub(self.bytes);
+        }
+    }
+}
+
+/// RAII hold on one reserved open-handle slot. [`Self::commit`] inserts
+/// the vault and releases the reservation together; dropping without
+/// committing releases it on its own. Preserves `VAEL_KEEPASS_LIMIT`
+/// instead of masking admission failures as internal errors.
+struct OpenSlotReservation {
+    state: Arc<Mutex<LiteJobState>>,
+    committed: bool,
+}
+
+impl OpenSlotReservation {
+    fn try_reserve(ctx: &Ctx<'_>) -> KResult<Self> {
+        let vael_state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(Boundary::Internal)?;
+        let (state, handles_len) = {
+            let table = vael_state.keepass_state.borrow();
+            (table.job_state_arc(), table.handles.len())
+        };
+        {
+            let mut counters = state.lock().map_err(|_| Boundary::Internal)?;
+            if handles_len + counters.reserved_opens >= MAX_OPEN_DATABASES {
+                return Err(Boundary::Keepass(KeePassError::new(
+                    keepass::KeePassErrorCode::Limit,
+                    "too many open KDBX databases",
+                )));
+            }
+            counters.reserved_opens += 1;
+        }
+        Ok(Self {
+            state,
+            committed: false,
+        })
+    }
+
+    fn commit(&mut self, ctx: &Ctx<'_>, entry: HandleEntry) -> KResult<u64> {
+        let vael_state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(Boundary::Internal)?;
+        let id = vael_state
+            .keepass_state
+            .borrow_mut()
+            .insert_reserved(entry)?;
+        if let Ok(mut counters) = self.state.lock() {
+            counters.reserved_opens = counters.reserved_opens.saturating_sub(1);
+        }
+        self.committed = true;
+        Ok(id)
+    }
+}
+
+impl Drop for OpenSlotReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Ok(mut counters) = self.state.lock() {
+            counters.reserved_opens = counters.reserved_opens.saturating_sub(1);
+        }
     }
 }
 
@@ -128,8 +315,8 @@ impl SaveInflightGuard {
             })
             .map_err(|_| {
                 Boundary::Keepass(KeePassError::new(
-                    keepass::KeePassErrorCode::Limit,
-                    "too many concurrent save operations",
+                    keepass::KeePassErrorCode::Invalid,
+                    "KDBX database save already in progress",
                 ))
             })?;
         Ok(Self {
@@ -153,17 +340,64 @@ fn read_string<'js>(ctx: &Ctx<'js>, value: &Value<'js>, message: &str) -> KResul
     Ok(std::mem::take(&mut *text))
 }
 
+/// Bounded form of [`read_string`]: rejects over-limit strings with
+/// `VAEL_KEEPASS_LIMIT` before copying whenever the length alone proves
+/// the excess (UTF-16 length is a lower bound for UTF-8 byte length).
+fn read_string_limited<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    message: &str,
+    limit: usize,
+    limit_message: &str,
+) -> KResult<String> {
+    let mut text = read_secret_string_limited(ctx, value, message, limit, limit_message)?;
+    Ok(std::mem::take(&mut *text))
+}
+
 /// Copies a JS string into a zeroizing buffer before NUL or syntax checks.
 fn read_secret_string<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     message: &str,
 ) -> KResult<zeroize::Zeroizing<String>> {
+    read_secret_string_limited(
+        ctx,
+        value,
+        message,
+        MAX_GENERAL_STRING_BYTES,
+        "string exceeds the configured limit",
+    )
+}
+
+/// Bounded form of [`read_secret_string`] with a pre-copy length check.
+fn read_secret_string_limited<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    message: &str,
+    limit: usize,
+    limit_message: &str,
+) -> KResult<zeroize::Zeroizing<String>> {
+    match crate::native::js_string_utf16_len(ctx, value) {
+        Some(len) if len > limit => {
+            return Err(Boundary::Keepass(KeePassError::new(
+                keepass::KeePassErrorCode::Limit,
+                limit_message,
+            )));
+        }
+        Some(_) => {}
+        None => return Err(type_error(ctx, message)),
+    }
     let text = JsString::from_value(value.clone())
         .map_err(|_| type_error(ctx, message))?
         .to_string()
         .map_err(|_| type_error(ctx, message))?;
     let text = zeroize::Zeroizing::new(text);
+    if text.len() > limit {
+        return Err(Boundary::Keepass(KeePassError::new(
+            keepass::KeePassErrorCode::Limit,
+            limit_message,
+        )));
+    }
     if text.contains('\0') {
         return Err(type_error(ctx, message));
     }
@@ -201,65 +435,38 @@ fn read_bool<'js>(ctx: &Ctx<'js>, value: &Value<'js>, message: &str) -> KResult<
     value.as_bool().ok_or_else(|| type_error(ctx, message))
 }
 
-fn backing_is_resizable<'js>(value: &Value<'js>) -> bool {
-    let Ok(view) = Object::from_value(value.clone()) else {
-        return false;
-    };
-    let Ok(buffer) = view.get::<_, Value>("buffer") else {
-        return false;
-    };
-    let Ok(buffer) = Object::from_value(buffer) else {
-        return false;
-    };
-    if buffer
-        .get::<_, Value>("resizable")
-        .ok()
-        .and_then(|flag| flag.as_bool())
-        == Some(true)
-    {
-        return true;
-    }
-    // QuickJS exposes `resize` on every ArrayBuffer prototype. A view is
-    // resizable only when its own max length exceeds the current length.
-    let max = buffer
-        .get::<_, Value>("maxByteLength")
-        .ok()
-        .and_then(|flag| flag.as_number());
-    let len = buffer
-        .get::<_, Value>("byteLength")
-        .ok()
-        .and_then(|flag| flag.as_number());
-    max.is_some_and(|max| len.is_some_and(|len| max > len))
+fn read_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>, message: &str) -> KResult<Vec<u8>> {
+    read_bytes_limited(ctx, value, message, MAX_PENDING_KEEPASS_BYTES)
 }
 
-fn read_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>, message: &str) -> KResult<Vec<u8>> {
-    if backing_is_resizable(value) {
-        return Err(type_error(
-            ctx,
-            "ResizableArrayBuffer-backed Uint8Array is not supported",
-        ));
-    }
-    with_uint8_array_bytes_ex(
-        ctx,
-        value,
-        message,
-        |ctx| Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds"),
-        |slice, is_shared| {
-            if is_shared {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "SharedArrayBuffer-backed Uint8Array is not supported",
-                ));
-            }
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(slice.len())
-                .map_err(|_| Exception::throw_range(ctx, "byte buffer exceeds allocation limit"))?;
-            bytes.extend_from_slice(slice);
-            Ok(bytes)
-        },
-    )
-    .map_err(Boundary::Js)
+/// Copies a `Uint8Array` with a pre-copy byte bound. The backing store
+/// is resolved through the bootstrap-captured pristine getters in
+/// `native` (never ordinary `.buffer`/`.resizable`/`.byteLength`
+/// property lookups, so shadowed properties and throwing getters on
+/// the view cannot run or spoof the resizable check), resizable and
+/// shared buffers are rejected, and over-limit views fail with
+/// `VAEL_KEEPASS_LIMIT` before any byte is copied.
+fn read_bytes_limited<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    message: &str,
+    limit: usize,
+) -> KResult<Vec<u8>> {
+    with_uint8_array_bytes_checked(ctx, value, message, limit, |slice| {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(slice.len())
+            .map_err(|_| Exception::throw_range(ctx, "byte buffer exceeds allocation limit"))?;
+        bytes.extend_from_slice(slice);
+        Ok(bytes)
+    })
+    .map_err(|error| match error {
+        CheckedBytesError::Js(error) => Boundary::Js(error),
+        CheckedBytesError::TooLarge => Boundary::Keepass(KeePassError::new(
+            keepass::KeePassErrorCode::Limit,
+            "KDBX input exceeds the configured limit",
+        )),
+    })
 }
 
 fn visit_object<'js>(
@@ -367,18 +574,21 @@ fn parse_credentials<'js>(
         |ctx, key, field| {
             match key {
                 "password" => {
-                    input.password = Some(read_string(
+                    input.password = Some(read_string_limited(
                         ctx,
                         field,
                         "credentials.password must be a string",
+                        keepass::MAX_SECRET_BYTES,
+                        "master password exceeds the configured limit",
                     )?);
                 }
                 "keyFile" => {
-                    input.key_file = Some(read_bytes(
+                    input.key_file = Some(zeroize::Zeroizing::new(read_bytes_limited(
                         ctx,
                         field,
                         "credentials.keyFile must be a Uint8Array",
-                    )?);
+                        keepass::MAX_KEY_FILE_BYTES,
+                    )?));
                 }
                 "keyFilePath" if allow_key_path => {
                     key_path = Some(read_string(
@@ -407,7 +617,33 @@ fn parse_credentials<'js>(
     if let Some(path) = key_path {
         input.key_file_path = Some(path);
     }
+    // In virtual-fs mode a key-file path must never reach the host
+    // filesystem: refuse before resolving it into bytes.
+    if input.key_file_path.is_some() && virtual_fs_refusal(ctx).is_some() {
+        return Err(Boundary::Keepass(KeePassError::new(
+            keepass::KeePassErrorCode::Unsupported,
+            "KDBX file helpers are unavailable in virtual-fs mode",
+        )));
+    }
+    // Resolve a key-file path into owned bytes exactly once, before the
+    // input can be retained by a handle: later file changes cannot
+    // substitute the key between open() and save().
+    keepass::resolve_key_file_once(&mut input)?;
     Ok(input)
+}
+
+/// Parses optional save credentials: `undefined` means "use the retained
+/// Rust credentials"; anything else must be a valid credentials object.
+fn parse_optional_credentials<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    allow_key_path: bool,
+) -> KResult<Option<CredentialInput>> {
+    if value.is_undefined() {
+        Ok(None)
+    } else {
+        Ok(Some(parse_credentials(ctx, value, allow_key_path)?))
+    }
 }
 
 fn parse_comparison<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> KResult<PathComparison> {
@@ -934,21 +1170,44 @@ fn hotp_params(parsed: &ParsedHotp) -> keepass::HotpParams {
 // State and dispatch
 // ---------------------------------------------------------------------------
 
-fn with_vault_mut<'js, R>(
+fn with_entry_mut<'js, R>(
     ctx: &Ctx<'js>,
     handle: u64,
-    operation: impl FnOnce(&mut Vault) -> KResult<R>,
+    operation: impl FnOnce(&mut HandleEntry) -> KResult<R>,
 ) -> KResult<R> {
     let state = ctx
         .userdata::<super::vael::VaelState>()
         .ok_or(Boundary::Internal)?;
     let mut table = state.keepass_state.borrow_mut();
-    let vault = table
+    let entry = table
         .handles
         .get_mut(&handle)
-        .and_then(|slot| slot.as_mut())
         .ok_or_else(|| Boundary::Keepass(KeePassError::closed()))?;
-    operation(vault)
+    operation(entry)
+}
+
+fn with_entry_ref<'js, R>(
+    ctx: &Ctx<'js>,
+    handle: u64,
+    operation: impl FnOnce(&HandleEntry) -> KResult<R>,
+) -> KResult<R> {
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(Boundary::Internal)?;
+    let table = state.keepass_state.borrow();
+    let entry = table
+        .handles
+        .get(&handle)
+        .ok_or_else(|| Boundary::Keepass(KeePassError::closed()))?;
+    operation(entry)
+}
+
+fn with_vault_mut<'js, R>(
+    ctx: &Ctx<'js>,
+    handle: u64,
+    operation: impl FnOnce(&mut Vault) -> KResult<R>,
+) -> KResult<R> {
+    with_entry_mut(ctx, handle, |entry| operation(entry.vault_mut()?))
 }
 
 fn with_vault<'js, R>(
@@ -956,28 +1215,149 @@ fn with_vault<'js, R>(
     handle: u64,
     operation: impl FnOnce(&Vault) -> KResult<R>,
 ) -> KResult<R> {
-    let state = ctx
-        .userdata::<super::vael::VaelState>()
-        .ok_or(Boundary::Internal)?;
-    let table = state.keepass_state.borrow();
-    let vault = table
-        .handles
-        .get(&handle)
-        .and_then(|slot| slot.as_ref())
-        .ok_or_else(|| Boundary::Keepass(KeePassError::closed()))?;
-    operation(vault)
+    with_entry_ref(ctx, handle, |entry| operation(entry.vault()?))
 }
 
 fn close_handle(ctx: &Ctx<'_>, handle: u64) -> KResult<()> {
     let state = ctx
         .userdata::<super::vael::VaelState>()
         .ok_or(Boundary::Internal)?;
-    let mut table = state.keepass_state.borrow_mut();
-    table.inflight_saves.remove(&handle);
-    if let Some(Some(mut vault)) = table.handles.remove(&handle) {
-        use zeroize::Zeroize;
-        vault.db.zeroize();
+    // Signal cancellation first (inside the table borrow): async workers
+    // check this flag before writing to disk and again at completion.
+    // Then synchronize with any in-flight disk write through the
+    // per-handle write gate: `close()` must not return while a write is
+    // in progress, and no write may start after it returns (a worker
+    // that acquires the gate later observes `closed` while holding it
+    // and writes nothing).
+    let (entry, write_gate) = {
+        let mut table = state.keepass_state.borrow_mut();
+        if let Some(flag) = table.closed_flags.remove(&handle) {
+            flag.store(true, Ordering::Release);
+        }
+        table.inflight_saves.remove(&handle);
+        let write_gate = table.write_gates.remove(&handle);
+        (table.handles.remove(&handle), write_gate)
+    };
+    if let Some(gate) = write_gate {
+        let _held = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     }
+    if let Some(entry) = entry {
+        let pending_bytes = entry.pending_source_bytes();
+        // Dropping the HandleEntry zeroizes the vault, the retained
+        // CredentialInput, and any pending input bytes.
+        drop(entry);
+        if pending_bytes > 0 {
+            state
+                .keepass_state
+                .borrow_mut()
+                .subtract_pending_source(pending_bytes);
+        }
+    }
+    Ok(())
+}
+
+fn closed_flag(ctx: &Ctx<'_>, handle: u64) -> KResult<Arc<AtomicBool>> {
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(Boundary::Internal)?;
+    state
+        .keepass_state
+        .borrow()
+        .closed_flag(handle)
+        .ok_or_else(|| Boundary::Keepass(KeePassError::closed()))
+}
+
+fn write_gate(ctx: &Ctx<'_>, handle: u64) -> KResult<Arc<Mutex<()>>> {
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(Boundary::Internal)?;
+    state
+        .keepass_state
+        .borrow()
+        .write_gate(handle)
+        .ok_or_else(|| Boundary::Keepass(KeePassError::closed()))
+}
+
+fn subtract_pending_source(ctx: &Ctx<'_>, bytes: usize) -> KResult<()> {
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(Boundary::Internal)?;
+    state
+        .keepass_state
+        .borrow_mut()
+        .subtract_pending_source(bytes);
+    Ok(())
+}
+
+/// Opens a pending entry in place (synchronous `openSync` on a handle).
+///
+/// Returns the pending-source bytes freed by installing the vault, for
+/// aggregate-cap accounting by the caller.
+fn open_pending_sync(ctx: &Ctx<'_>, entry: &mut HandleEntry) -> KResult<usize> {
+    let _open_guard = entry.try_begin_open()?;
+    if entry.pending_is_file() && virtual_fs_refusal(ctx).is_some() {
+        return Err(Boundary::Keepass(KeePassError::new(
+            keepass::KeePassErrorCode::Unsupported,
+            "KDBX file helpers are unavailable in virtual-fs mode",
+        )));
+    }
+    let (source, limits, input) = entry.pending_open_inputs()?;
+    let mut credentials = keepass::build_credentials(&input)?;
+    let vault = match &source {
+        PendingSource::File(path) => {
+            let bytes = keepass::file::read_vault(path, limits.read.max_input_bytes)?;
+            Vault::open(&bytes, &mut credentials, limits)?
+        }
+        PendingSource::Bytes(bytes) => Vault::open(bytes, &mut credentials, limits)?,
+    };
+    let freed = entry.pending_source_bytes();
+    entry.install_opened(vault)?;
+    Ok(freed)
+}
+
+/// Synchronous save to the bound file or an explicit path. Installs explicit
+/// credentials / rebinds the bound path only on success.
+fn save_sync_to_file(
+    ctx: &Ctx<'_>,
+    entry: &mut HandleEntry,
+    explicit: Option<CredentialInput>,
+    options: &SaveOptions,
+    target: Option<String>,
+) -> KResult<()> {
+    if virtual_fs_refusal(ctx).is_some() {
+        return Err(Boundary::Keepass(KeePassError::new(
+            keepass::KeePassErrorCode::Unsupported,
+            "KDBX file helpers are unavailable in virtual-fs mode",
+        )));
+    }
+    // Pending takes precedence, then the bound-path error, then credentials.
+    entry.vault()?;
+    let path = match target {
+        Some(path) => path,
+        None => entry.bound_path().map(str::to_owned).ok_or_else(|| {
+            Boundary::Keepass(KeePassError::new(
+                keepass::KeePassErrorCode::Invalid,
+                "database has no bound file path; use saveAs() or toBytes()",
+            ))
+        })?,
+    };
+    let effective = entry.effective_credentials(explicit.as_ref())?;
+    let mut credentials = keepass::build_credentials(&effective)?;
+    // Serialize without mutating the live vault's format state: only a
+    // successful write below may re-stamp it (e.g. a failed kdbx3 saveAs
+    // must not downgrade a KDBX 4.1 vault).
+    let outcome = entry
+        .vault_mut()?
+        .save_with_result(&mut credentials, options)?;
+    let (bytes, write_options, version, rounds, compression) = outcome.into_saved();
+    keepass::file::write_vault(&path, &bytes)?;
+    if let Some(input) = explicit {
+        entry.set_credentials(input);
+    }
+    entry.set_bound_path(path);
+    entry
+        .vault_mut()?
+        .apply_saved_format(write_options, version, rounds, compression);
     Ok(())
 }
 
@@ -993,11 +1373,98 @@ fn acquire_save_permit(ctx: &Ctx<'_>, handle: u64) -> KResult<SaveInflightGuard>
     SaveInflightGuard::try_acquire(&counter)
 }
 
-fn insert_vault(ctx: &Ctx<'_>, vault: Vault) -> KResult<u64> {
+fn insert_entry(ctx: &Ctx<'_>, entry: HandleEntry) -> KResult<u64> {
     let state = ctx
         .userdata::<super::vael::VaelState>()
         .ok_or(Boundary::Internal)?;
-    state.keepass_state.borrow_mut().insert(vault)
+    state.keepass_state.borrow_mut().insert(entry)
+}
+
+/// Measures async-save admission bytes without cloning the snapshot or
+/// credentials, reserves the job slot, and only then clones both for the
+/// worker. Returns the effective credentials, the snapshot, the save
+/// permit, the job guard, and the handle's closed flag.
+fn prepare_async_save<'js>(
+    ctx: &Ctx<'js>,
+    handle: u64,
+    explicit: &Option<CredentialInput>,
+    permit: SaveInflightGuard,
+) -> KResult<(
+    CredentialInput,
+    Vault,
+    SaveInflightGuard,
+    PendingJobGuard,
+    Arc<AtomicBool>,
+)> {
+    let closed = closed_flag(ctx, handle)?;
+    let pending = with_entry_mut(ctx, handle, |entry| {
+        let credential_bytes = match explicit {
+            Some(input) => credential_reserved_bytes(input),
+            None => entry.pending_reserved_bytes(),
+        };
+        let vault = entry.vault_mut()?;
+        vault.prepare_snapshot()?;
+        Ok(vault.estimated_job_bytes().saturating_add(credential_bytes))
+    })?;
+    let job = PendingJobGuard::try_reserve(ctx, pending)?;
+    let (effective, snapshot) = with_entry_mut(ctx, handle, |entry| {
+        let effective = entry.effective_credentials(explicit.as_ref())?;
+        let vault = entry.vault_mut()?;
+        Ok((effective, vault.snapshot()))
+    })?;
+    Ok((effective, snapshot, permit, job, closed))
+}
+
+/// Applies a completed save's format state and explicit credentials to
+/// the live handle. Propagates `VAEL_KEEPASS_CLOSED` when the handle was
+/// closed while the worker ran instead of silently discarding it.
+fn install_saved(
+    ctx: &Ctx<'_>,
+    handle: u64,
+    explicit: &Option<CredentialInput>,
+    saved: (
+        Option<keepass::CrateWriteOptions>,
+        Option<&'static str>,
+        Option<u64>,
+        Option<keepass::CrateCompression>,
+    ),
+    bound_path: Option<String>,
+) -> KResult<()> {
+    let (write_options, version, rounds, compression) = saved;
+    with_entry_mut(ctx, handle, |entry| {
+        if let Ok(vault) = entry.vault_mut() {
+            vault.apply_saved_format(write_options, version, rounds, compression);
+        }
+        if let Some(input) = explicit {
+            entry.set_credentials(input.clone());
+        }
+        if let Some(path) = bound_path {
+            entry.set_bound_path(path);
+        }
+        Ok(())
+    })
+}
+
+/// Maps an install outcome to the JSON envelope the facade expects:
+/// success, the `KeePassError` (including `VAEL_KEEPASS_CLOSED`), or a
+/// genuine JS exception.
+fn finish_installed<'js>(ctx: &Ctx<'js>, installed: KResult<()>) -> Result<Value<'js>> {
+    match installed {
+        Ok(()) => Ok(JsString::from_str(ctx.clone(), &json::ok_unit())?.into_value()),
+        Err(Boundary::Keepass(error)) => {
+            Ok(JsString::from_str(ctx.clone(), &json::error(&error))?.into_value())
+        }
+        Err(Boundary::Js(error)) => Err(error),
+        Err(Boundary::Internal) => Ok(JsString::from_str(
+            ctx.clone(),
+            &json::error(&KeePassError::internal()),
+        )?
+        .into_value()),
+    }
+}
+
+fn closed_outcome<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    Ok(JsString::from_str(ctx.clone(), &json::error(&KeePassError::closed()))?.into_value())
 }
 
 fn now_seconds() -> u64 {
@@ -1072,7 +1539,71 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
                 }
             }
             let vault = Vault::create(limits, name, description)?;
-            let id = insert_vault(ctx, vault)?;
+            let id = insert_entry(ctx, HandleEntry::opened(vault, None, None))?;
+            Ok(json::ok(&id.to_string()))
+        }
+        "createPending" => {
+            if !(3..=4).contains(&length) {
+                return Err(type_error(
+                    ctx,
+                    "createPending takes a source kind, source, credentials, and optional options",
+                ));
+            }
+            let kind_value: Value = args.get(0)?;
+            let kind = read_string(ctx, &kind_value, "source kind must be a string")?;
+            let source_value: Value = args.get(1)?;
+            let credentials_value: Value = args.get(2)?;
+            let options_value: Value = if length == 4 {
+                args.get(3)?
+            } else {
+                Value::new_undefined(ctx.clone())
+            };
+            let limits = parse_limits(ctx, &options_value)?;
+            let entry = match kind.as_str() {
+                "file" => {
+                    if virtual_fs_refusal(ctx).is_some() {
+                        return Err(Boundary::Keepass(KeePassError::new(
+                            keepass::KeePassErrorCode::Unsupported,
+                            "KDBX file helpers are unavailable in virtual-fs mode",
+                        )));
+                    }
+                    let path = read_string(ctx, &source_value, "path must be a string")?;
+                    if path.is_empty() || path.contains('\0') || path.len() > MAX_PATH_BYTES {
+                        return Err(Boundary::Keepass(KeePassError::new(
+                            keepass::KeePassErrorCode::Invalid,
+                            "invalid KDBX path",
+                        )));
+                    }
+                    let input = parse_credentials(ctx, &credentials_value, true)?;
+                    drop(keepass::build_credentials(&input)?);
+                    HandleEntry::pending(
+                        PendingSource::File(path.clone()),
+                        limits,
+                        input,
+                        Some(path),
+                    )
+                }
+                "bytes" => {
+                    let vault_limit =
+                        usize::try_from(limits.read.max_input_bytes).unwrap_or(usize::MAX);
+                    let bytes = read_bytes_limited(
+                        ctx,
+                        &source_value,
+                        "bytes must be a Uint8Array",
+                        vault_limit,
+                    )?;
+                    let input = parse_credentials(ctx, &credentials_value, false)?;
+                    drop(keepass::build_credentials(&input)?);
+                    HandleEntry::pending(
+                        PendingSource::Bytes(zeroize::Zeroizing::new(bytes)),
+                        limits,
+                        input,
+                        None,
+                    )
+                }
+                _ => return Err(type_error(ctx, "unknown pending source kind")),
+            };
+            let id = insert_entry(ctx, entry)?;
             Ok(json::ok(&id.to_string()))
         }
         "open" | "openFile" => {
@@ -1094,15 +1625,21 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
             };
             let input = parse_credentials(ctx, &credentials_value, method == "openFile")?;
             let limits = parse_limits(ctx, &options_value)?;
-            let bytes = if method == "openFile" {
-                let path = read_string(ctx, &first, "path must be a string")?;
-                keepass::file::read_vault(&path, limits.read.max_input_bytes)?
+            let bound_path = if method == "openFile" {
+                Some(read_string(ctx, &first, "path must be a string")?)
             } else {
-                read_bytes(ctx, &first, "bytes must be a Uint8Array")?
+                None
+            };
+            let bytes = if let Some(path) = &bound_path {
+                keepass::file::read_vault(path, limits.read.max_input_bytes)?
+            } else {
+                let vault_limit =
+                    usize::try_from(limits.read.max_input_bytes).unwrap_or(usize::MAX);
+                read_bytes_limited(ctx, &first, "bytes must be a Uint8Array", vault_limit)?
             };
             let mut credentials = keepass::build_credentials(&input)?;
             let vault = Vault::open(&bytes, &mut credentials, limits)?;
-            let id = insert_vault(ctx, vault)?;
+            let id = insert_entry(ctx, HandleEntry::opened(vault, Some(input), bound_path))?;
             Ok(json::ok(&id.to_string()))
         }
         "parseOtpUri" => {
@@ -1231,6 +1768,74 @@ fn method_call<'js>(
         "close" => {
             close_handle(ctx, handle)?;
             Ok(json::ok_unit())
+        }
+        "isOpened" => with_entry_ref(ctx, handle, |entry| Ok(json::ok_bool(entry.is_opened()))),
+        "openPending" => {
+            if length != 0 {
+                return Err(type_error(ctx, "openPending takes no arguments"));
+            }
+            let freed = with_entry_mut(ctx, handle, |entry| open_pending_sync(ctx, entry))?;
+            if freed > 0 {
+                subtract_pending_source(ctx, freed)?;
+            }
+            Ok(json::ok_unit())
+        }
+        "saveBoundSync" => {
+            if virtual_fs_refusal(ctx).is_some() {
+                return Err(Boundary::Keepass(KeePassError::new(
+                    keepass::KeePassErrorCode::Unsupported,
+                    "KDBX file helpers are unavailable in virtual-fs mode",
+                )));
+            }
+            if length > 2 {
+                return Err(type_error(ctx, "saveBoundSync takes zero to two arguments"));
+            }
+            let credentials_value: Value = if length >= 1 {
+                args.get(0)?
+            } else {
+                Value::new_undefined(ctx.clone())
+            };
+            let explicit = parse_optional_credentials(ctx, &credentials_value, true)?;
+            let options_value: Value = if length >= 2 {
+                args.get(1)?
+            } else {
+                Value::new_undefined(ctx.clone())
+            };
+            let options = parse_save_options(ctx, &options_value)?;
+            let _save_permit = acquire_save_permit(ctx, handle)?;
+            with_entry_mut(ctx, handle, |entry| {
+                save_sync_to_file(ctx, entry, explicit, &options, None)?;
+                Ok(json::ok_unit())
+            })
+        }
+        "saveAsSync" => {
+            if !(1..=3).contains(&length) {
+                return Err(type_error(ctx, "saveAsSync takes one to three arguments"));
+            }
+            if virtual_fs_refusal(ctx).is_some() {
+                return Err(Boundary::Keepass(KeePassError::new(
+                    keepass::KeePassErrorCode::Unsupported,
+                    "KDBX file helpers are unavailable in virtual-fs mode",
+                )));
+            }
+            let path = string_arg(0, "path must be a string")?;
+            let credentials_value: Value = if length >= 2 {
+                args.get(1)?
+            } else {
+                Value::new_undefined(ctx.clone())
+            };
+            let explicit = parse_optional_credentials(ctx, &credentials_value, true)?;
+            let options_value: Value = if length >= 3 {
+                args.get(2)?
+            } else {
+                Value::new_undefined(ctx.clone())
+            };
+            let options = parse_save_options(ctx, &options_value)?;
+            let _save_permit = acquire_save_permit(ctx, handle)?;
+            with_entry_mut(ctx, handle, |entry| {
+                save_sync_to_file(ctx, entry, explicit, &options, Some(path.clone()))?;
+                Ok(json::ok_unit())
+            })
         }
         "meta" => with_vault(ctx, handle, |vault| {
             Ok(json::ok(&json::database_meta(&vault.meta())))
@@ -1755,16 +2360,16 @@ fn parse_save_args<'js>(
     credentials: &Value<'js>,
     options: &Value<'js>,
     allow_key_path: bool,
-) -> KResult<(u64, CredentialInput, SaveOptions)> {
+) -> KResult<(u64, Option<CredentialInput>, SaveOptions)> {
     let handle = read_u64(ctx, handle, "handle must be a safe integer")?;
-    let input = parse_credentials(ctx, credentials, allow_key_path)?;
+    let input = parse_optional_credentials(ctx, credentials, allow_key_path)?;
     let options = parse_save_options(ctx, options)?;
     Ok((handle, input, options))
 }
 
-fn host_save_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+fn host_to_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
     let result = (|| -> KResult<Vec<u8>> {
-        let (handle, input, options) = parse_save_args(
+        let (handle, explicit, options) = parse_save_args(
             &ctx,
             args.0
                 .first()
@@ -1777,9 +2382,15 @@ fn host_save_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
                 .ok_or_else(|| type_error(&ctx, "options are required"))?,
             false,
         )?;
-        let mut credentials = keepass::build_credentials(&input)?;
-        with_vault_mut(&ctx, handle, |vault| {
-            Ok(vault.save(&mut credentials, &options)?)
+        let _save_permit = acquire_save_permit(&ctx, handle)?;
+        with_entry_mut(&ctx, handle, |entry| {
+            let effective = entry.effective_credentials(explicit.as_ref())?;
+            let mut built = keepass::build_credentials(&effective)?;
+            let bytes = entry.vault_mut()?.save(&mut built, &options)?;
+            if let Some(input) = &explicit {
+                entry.set_credentials(input.clone());
+            }
+            Ok(bytes)
         })
     })();
     finish_bytes(&ctx, result)
@@ -1817,41 +2428,6 @@ fn virtual_fs_refusal<'js>(ctx: &Ctx<'js>) -> Option<Result<Value<'js>>> {
         );
     }
     None
-}
-
-fn host_save_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
-    if let Some(result) = virtual_fs_refusal(&ctx) {
-        return result;
-    }
-    let result = (|| -> KResult<String> {
-        let (handle, input, options) = parse_save_args(
-            &ctx,
-            args.0
-                .first()
-                .ok_or_else(|| type_error(&ctx, "handle is required"))?,
-            args.0
-                .get(2)
-                .ok_or_else(|| type_error(&ctx, "credentials are required"))?,
-            args.0
-                .get(3)
-                .ok_or_else(|| type_error(&ctx, "options are required"))?,
-            true,
-        )?;
-        let path = read_string(
-            &ctx,
-            args.0
-                .get(1)
-                .ok_or_else(|| type_error(&ctx, "path is required"))?,
-            "path must be a string",
-        )?;
-        let mut credentials = keepass::build_credentials(&input)?;
-        let bytes = with_vault_mut(&ctx, handle, |vault| {
-            Ok(vault.save(&mut credentials, &options)?)
-        })?;
-        keepass::file::write_vault(&path, &bytes)?;
-        Ok(json::ok_unit())
-    })();
-    finish(&ctx, result)
 }
 
 // Async helpers -------------------------------------------------------------
@@ -1929,14 +2505,13 @@ fn spawn_keepass_op<'js, T: Send + 'static>(
 }
 
 fn host_open<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
-    let bytes = match read_bytes(
-        &ctx,
-        args.0
-            .first()
-            .ok_or_else(|| Exception::throw_type(&ctx, "bytes are required"))?,
-        "bytes must be a Uint8Array",
-    ) {
-        Ok(bytes) => bytes,
+    let options_value = args
+        .0
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let limits = match parse_limits(&ctx, &options_value) {
+        Ok(limits) => limits,
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
@@ -1951,27 +2526,55 @@ fn host_open<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
-    let options_value = args
-        .0
-        .get(2)
-        .cloned()
-        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-    let limits = match parse_limits(&ctx, &options_value) {
-        Ok(limits) => limits,
+    let vault_limit = usize::try_from(limits.read.max_input_bytes).unwrap_or(usize::MAX);
+    let bytes = match read_bytes_limited(
+        &ctx,
+        args.0
+            .first()
+            .ok_or_else(|| Exception::throw_type(&ctx, "bytes are required"))?,
+        "bytes must be a Uint8Array",
+        vault_limit,
+    ) {
+        Ok(bytes) => bytes,
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
+    let mut reservation = match OpenSlotReservation::try_reserve(&ctx) {
+        Ok(reservation) => reservation,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let pending = bytes
+        .len()
+        .saturating_add(credential_reserved_bytes(&input));
+    let job = match PendingJobGuard::try_reserve(&ctx, pending) {
+        Ok(job) => job,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let retained = input.clone();
     spawn_keepass_op(
         &ctx,
         move || {
+            let _job_guard = job;
             let mut credentials = keepass::build_credentials(&input)?;
             Ok(Vault::open(&bytes, &mut credentials, limits)?)
         },
-        |ctx, vault| {
-            let id = match insert_vault(ctx, vault) {
+        move |ctx, vault| {
+            let id = match reservation.commit(ctx, HandleEntry::opened(vault, Some(retained), None))
+            {
                 Ok(id) => id,
                 Err(Boundary::Js(error)) => return Err(error),
-                Err(_) => return Ok(JsString::from_str(ctx.clone(), "{\"ok\":false,\"code\":\"VAEL_KEEPASS_INTERNAL\",\"message\":\"KDBX operation failed\"}")?.into_value()),
+                Err(Boundary::Keepass(error)) => {
+                    return Ok(JsString::from_str(ctx.clone(), &json::error(&error))?.into_value());
+                }
+                Err(Boundary::Internal) => {
+                    return Ok(JsString::from_str(
+                        ctx.clone(),
+                        &json::error(&KeePassError::internal()),
+                    )?
+                    .into_value());
+                }
             };
             Ok(JsString::from_str(ctx.clone(), &json::ok(&id.to_string()))?.into_value())
         },
@@ -2014,26 +2617,151 @@ fn host_open_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
+    let mut reservation = match OpenSlotReservation::try_reserve(&ctx) {
+        Ok(reservation) => reservation,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let job = match PendingJobGuard::try_reserve(
+        &ctx,
+        path.len().saturating_add(credential_reserved_bytes(&input)),
+    ) {
+        Ok(job) => job,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let retained = input.clone();
+    let bound = path.clone();
     spawn_keepass_op(
         &ctx,
         move || {
+            let _job_guard = job;
             let bytes = keepass::file::read_vault(&path, limits.read.max_input_bytes)?;
             let mut credentials = keepass::build_credentials(&input)?;
             Ok(Vault::open(&bytes, &mut credentials, limits)?)
         },
-        |ctx, vault| {
-            let id = match insert_vault(ctx, vault) {
+        move |ctx, vault| {
+            let id = match reservation
+                .commit(ctx, HandleEntry::opened(vault, Some(retained), Some(bound)))
+            {
                 Ok(id) => id,
                 Err(Boundary::Js(error)) => return Err(error),
-                Err(_) => return Ok(JsString::from_str(ctx.clone(), "{\"ok\":false,\"code\":\"VAEL_KEEPASS_INTERNAL\",\"message\":\"KDBX operation failed\"}")?.into_value()),
+                Err(Boundary::Keepass(error)) => {
+                    return Ok(JsString::from_str(ctx.clone(), &json::error(&error))?.into_value());
+                }
+                Err(Boundary::Internal) => {
+                    return Ok(JsString::from_str(
+                        ctx.clone(),
+                        &json::error(&KeePassError::internal()),
+                    )?
+                    .into_value());
+                }
             };
             Ok(JsString::from_str(ctx.clone(), &json::ok(&id.to_string()))?.into_value())
         },
     )
 }
 
-fn host_save<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
-    let (handle, input, options) = match parse_save_args(
+fn host_open_handle<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    let handle = match read_u64(
+        &ctx,
+        args.0
+            .first()
+            .ok_or_else(|| Exception::throw_type(&ctx, "handle is required"))?,
+        "handle must be a safe integer",
+    ) {
+        Ok(handle) => handle,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    // Take the single-open guard and measure the pending reservation
+    // before cloning the source or credentials.
+    let (open_guard, pending) = match with_entry_mut(&ctx, handle, |entry| {
+        let guard = entry.try_begin_open()?;
+        if entry.pending_is_file() && virtual_fs_refusal(&ctx).is_some() {
+            return Err(Boundary::Keepass(KeePassError::new(
+                keepass::KeePassErrorCode::Unsupported,
+                "KDBX file helpers are unavailable in virtual-fs mode",
+            )));
+        }
+        Ok((guard, entry.pending_reserved_bytes()))
+    }) {
+        Ok(guarded) => guarded,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let job = match PendingJobGuard::try_reserve(&ctx, pending) {
+        Ok(job) => job,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let closed = match closed_flag(&ctx, handle) {
+        Ok(flag) => flag,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let (source, limits, input) =
+        match with_entry_ref(&ctx, handle, |entry| Ok(entry.pending_open_inputs()?)) {
+            Ok(inputs) => inputs,
+            Err(Boundary::Js(error)) => return Err(error),
+            Err(other) => return finish(&ctx, Err(other)),
+        };
+    let closed_worker = Arc::clone(&closed);
+    spawn_keepass_op(
+        &ctx,
+        move || {
+            let _job_guard = job;
+            let mut credentials = keepass::build_credentials(&input)?;
+            let vault = match &source {
+                PendingSource::File(path) => {
+                    let bytes = keepass::file::read_vault(path, limits.read.max_input_bytes)?;
+                    Vault::open(&bytes, &mut credentials, limits)?
+                }
+                PendingSource::Bytes(bytes) => Vault::open(bytes, &mut credentials, limits)?,
+            };
+            if closed_worker.load(Ordering::Acquire) {
+                return Err(Boundary::Keepass(KeePassError::closed()));
+            }
+            Ok(vault)
+        },
+        move |ctx, vault| {
+            // Held until the install attempt below has run.
+            let _open_guard = open_guard;
+            if closed.load(Ordering::Acquire) {
+                return closed_outcome(ctx);
+            }
+            let installed = with_entry_mut(ctx, handle, |entry| {
+                let freed = entry.pending_source_bytes();
+                entry.install_opened(vault)?;
+                Ok(freed)
+            });
+            match installed {
+                Ok(freed) => {
+                    if freed > 0 && subtract_pending_source(ctx, freed).is_err() {
+                        return Ok(JsString::from_str(
+                            ctx.clone(),
+                            &json::error(&KeePassError::internal()),
+                        )?
+                        .into_value());
+                    }
+                    Ok(JsString::from_str(ctx.clone(), &json::ok_unit())?.into_value())
+                }
+                Err(Boundary::Keepass(error)) => {
+                    Ok(JsString::from_str(ctx.clone(), &json::error(&error))?.into_value())
+                }
+                Err(Boundary::Js(error)) => Err(error),
+                Err(Boundary::Internal) => Ok(JsString::from_str(
+                    ctx.clone(),
+                    &json::error(&KeePassError::internal()),
+                )?
+                .into_value()),
+            }
+        },
+    )
+}
+
+fn host_to_bytes<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    let (handle, explicit, options) = match parse_save_args(
         &ctx,
         args.0
             .first()
@@ -2055,42 +2783,63 @@ fn host_save<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
-    let snapshot = match with_vault_mut(&ctx, handle, |vault| {
-        // Compact the live pool under the handle lock before cloning.
-        vault.prepare_snapshot()?;
-        Ok(vault.snapshot())
-    }) {
-        Ok(snapshot) => snapshot,
+    let prepared = match prepare_async_save(&ctx, handle, &explicit, permit) {
+        Ok(prepared) => prepared,
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
+    let (input, snapshot, permit, job, closed) = prepared;
+    let closed_worker = Arc::clone(&closed);
     spawn_keepass_op(
         &ctx,
         move || {
-            let _permit = permit;
+            let _job_guard = job;
             let mut snapshot = snapshot;
             let mut credentials = keepass::build_credentials(&input)?;
             let outcome = snapshot.save_with_result(&mut credentials, &options)?;
-            Ok(outcome.into_saved())
+            let saved = outcome.into_saved();
+            if closed_worker.load(Ordering::Acquire) {
+                return Err(Boundary::Keepass(KeePassError::closed()));
+            }
+            Ok(saved)
         },
         move |ctx, (bytes, write_options, version, rounds, compression)| {
-            let _ = with_vault_mut(ctx, handle, |vault| {
-                if let Some(write_options) = write_options {
-                    vault.store_write_options(write_options);
+            // Held until state installation below has run: a second save
+            // keeps failing fast for the whole flight.
+            let _permit = permit;
+            if closed.load(Ordering::Acquire) {
+                return closed_outcome(ctx);
+            }
+            match install_saved(
+                ctx,
+                handle,
+                &explicit,
+                (write_options, version, rounds, compression),
+                None,
+            ) {
+                Ok(()) => {}
+                Err(Boundary::Keepass(error)) => {
+                    return Ok(JsString::from_str(ctx.clone(), &json::error(&error))?.into_value());
                 }
-                vault.store_saved_format(version, rounds, compression);
-                Ok(())
-            });
+                Err(Boundary::Js(error)) => return Err(error),
+                Err(Boundary::Internal) => {
+                    return Ok(JsString::from_str(
+                        ctx.clone(),
+                        &json::error(&KeePassError::internal()),
+                    )?
+                    .into_value());
+                }
+            }
             ok_bytes(ctx, bytes)
         },
     )
 }
 
-fn host_save_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+fn host_save_as<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
     if let Some(result) = virtual_fs_refusal(&ctx) {
         return result;
     }
-    let (handle, input, options) = match parse_save_args(
+    let (handle, explicit, options) = match parse_save_args(
         &ctx,
         args.0
             .first()
@@ -2123,34 +2872,140 @@ fn host_save_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
-    let snapshot = match with_vault_mut(&ctx, handle, |vault| {
-        vault.prepare_snapshot()?;
-        Ok(vault.snapshot())
-    }) {
-        Ok(snapshot) => snapshot,
+    let prepared = match prepare_async_save(&ctx, handle, &explicit, permit) {
+        Ok(prepared) => prepared,
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
+    let (input, snapshot, permit, job, closed) = prepared;
+    let gate = match write_gate(&ctx, handle) {
+        Ok(gate) => gate,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let write_path = path.clone();
+    let closed_worker = Arc::clone(&closed);
     spawn_keepass_op(
         &ctx,
         move || {
-            let _permit = permit;
+            let _job_guard = job;
             let mut snapshot = snapshot;
             let mut credentials = keepass::build_credentials(&input)?;
             let outcome = snapshot.save_with_result(&mut credentials, &options)?;
             let saved = outcome.into_saved();
-            keepass::file::write_vault(&path, &saved.0)?;
+            // Hold the write gate across the closed check and the disk
+            // write so `close()` cannot return while this write runs.
+            let _gate = gate.lock().map_err(|_| Boundary::Internal)?;
+            if closed_worker.load(Ordering::Acquire) {
+                return Err(Boundary::Keepass(KeePassError::closed()));
+            }
+            keepass::file::write_vault(&write_path, &saved.0)?;
             Ok((saved.1, saved.2, saved.3, saved.4))
         },
         move |ctx, (write_options, version, rounds, compression)| {
-            let _ = with_vault_mut(ctx, handle, |vault| {
-                if let Some(write_options) = write_options {
-                    vault.store_write_options(write_options);
-                }
-                vault.store_saved_format(version, rounds, compression);
-                Ok(())
-            });
-            Ok(JsString::from_str(ctx.clone(), &json::ok_unit())?.into_value())
+            // Held until state installation below has run.
+            let _permit = permit;
+            if closed.load(Ordering::Acquire) {
+                return closed_outcome(ctx);
+            }
+            finish_installed(
+                ctx,
+                install_saved(
+                    ctx,
+                    handle,
+                    &explicit,
+                    (write_options, version, rounds, compression),
+                    Some(path.clone()),
+                ),
+            )
+        },
+    )
+}
+
+fn host_save_bound<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if let Some(result) = virtual_fs_refusal(&ctx) {
+        return result;
+    }
+    let (handle, explicit, options) = match parse_save_args(
+        &ctx,
+        args.0
+            .first()
+            .ok_or_else(|| Exception::throw_type(&ctx, "handle is required"))?,
+        args.0
+            .get(1)
+            .ok_or_else(|| Exception::throw_type(&ctx, "credentials are required"))?,
+        args.0
+            .get(2)
+            .ok_or_else(|| Exception::throw_type(&ctx, "options are required"))?,
+        true,
+    ) {
+        Ok(parts) => parts,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let permit = match acquire_save_permit(&ctx, handle) {
+        Ok(permit) => permit,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let bound = match with_entry_ref(&ctx, handle, |entry| {
+        entry.vault()?;
+        entry.bound_path().map(str::to_owned).ok_or_else(|| {
+            Boundary::Keepass(KeePassError::new(
+                keepass::KeePassErrorCode::Invalid,
+                "database has no bound file path; use saveAs() or toBytes()",
+            ))
+        })
+    }) {
+        Ok(bound) => bound,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let prepared = match prepare_async_save(&ctx, handle, &explicit, permit) {
+        Ok(prepared) => prepared,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let (input, snapshot, permit, job, closed) = prepared;
+    let gate = match write_gate(&ctx, handle) {
+        Ok(gate) => gate,
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
+    let closed_worker = Arc::clone(&closed);
+    spawn_keepass_op(
+        &ctx,
+        move || {
+            let _job_guard = job;
+            let mut snapshot = snapshot;
+            let mut credentials = keepass::build_credentials(&input)?;
+            let outcome = snapshot.save_with_result(&mut credentials, &options)?;
+            let saved = outcome.into_saved();
+            // Hold the write gate across the closed check and the disk
+            // write so `close()` cannot return while this write runs.
+            let _gate = gate.lock().map_err(|_| Boundary::Internal)?;
+            if closed_worker.load(Ordering::Acquire) {
+                return Err(Boundary::Keepass(KeePassError::closed()));
+            }
+            keepass::file::write_vault(&bound, &saved.0)?;
+            Ok((saved.1, saved.2, saved.3, saved.4))
+        },
+        move |ctx, (write_options, version, rounds, compression)| {
+            // Held until state installation below has run.
+            let _permit = permit;
+            if closed.load(Ordering::Acquire) {
+                return closed_outcome(ctx);
+            }
+            finish_installed(
+                ctx,
+                install_saved(
+                    ctx,
+                    handle,
+                    &explicit,
+                    (write_options, version, rounds, compression),
+                    None,
+                ),
+            )
         },
     )
 }
@@ -2169,16 +3024,9 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     define_own_method(
         ctx,
         &host,
-        "saveSync",
-        Function::new(ctx.clone(), host_save_sync)?,
+        "toBytesSync",
+        Function::new(ctx.clone(), host_to_bytes_sync)?,
         3,
-    )?;
-    define_own_method(
-        ctx,
-        &host,
-        "saveFileSync",
-        Function::new(ctx.clone(), host_save_file_sync)?,
-        4,
     )?;
     define_own_method(
         ctx,
@@ -2204,16 +3052,30 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     define_own_method(
         ctx,
         &host,
-        "save",
-        Function::new(ctx.clone(), host_save)?,
+        "toBytes",
+        Function::new(ctx.clone(), host_to_bytes)?,
         3,
     )?;
     define_own_method(
         ctx,
         &host,
-        "saveFile",
-        Function::new(ctx.clone(), host_save_file)?,
+        "saveAs",
+        Function::new(ctx.clone(), host_save_as)?,
         4,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
+        "saveBound",
+        Function::new(ctx.clone(), host_save_bound)?,
+        3,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
+        "openHandle",
+        Function::new(ctx.clone(), host_open_handle)?,
+        1,
     )?;
     let boot = super::vael::captured_boot_intrinsics(ctx)?;
     define_own_prop(
@@ -2270,6 +3132,38 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         "weakMapDelete",
         boot.get::<_, Value<'js>>("weakMapDelete")?,
     )?;
+    define_own_prop(ctx, &host, "hasOwn", boot.get::<_, Value<'js>>("hasOwn")?)?;
+    define_own_prop(
+        ctx,
+        &host,
+        "objectSetPrototypeOf",
+        boot.get::<_, Value<'js>>("objectSetPrototypeOf")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "WeakSet",
+        boot.get::<_, Value<'js>>("makeWeakSet")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "weakSetAdd",
+        boot.get::<_, Value<'js>>("weakSetAdd")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "weakSetHas",
+        boot.get::<_, Value<'js>>("weakSetHas")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "symbolHasInstance",
+        boot.get::<_, Value<'js>>("symbolHasInstance")?,
+    )?;
+    define_own_prop(ctx, &host, "Array", boot.get::<_, Value<'js>>("Array")?)?;
     define_own_prop(ctx, &host, "Promise", boot.get::<_, Value<'js>>("Promise")?)?;
     define_own_prop(
         ctx,
@@ -2305,6 +3199,21 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     if let Ok(dispose) = boot.get::<_, Value<'js>>("symbolDispose") {
         define_own_prop(ctx, &host, "symbolDispose", dispose)?;
     }
+    if let Ok(async_dispose) = boot.get::<_, Value<'js>>("symbolAsyncDispose") {
+        define_own_prop(ctx, &host, "symbolAsyncDispose", async_dispose)?;
+    }
+    // Genuine `vael:results` bridge for `try*`: returns the results module
+    // when compiled in, else undefined (the facade's frozen fallback then
+    // applies). Resolving lazily keeps feature isolation intact.
+    define_own_prop(
+        ctx,
+        &host,
+        "getResultsModule",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| -> Result<Value<'js>> {
+            let resolved = super::vael::resolve_builtin(&ctx, "vael:results")?;
+            Ok(resolved.unwrap_or_else(|| Value::new_undefined(ctx.clone())))
+        })?,
+    )?;
     freeze_native(ctx, &host)?;
     let object: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &object)?;

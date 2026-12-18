@@ -624,9 +624,9 @@ try {
     entryA = vaultA.createEntry(vaultA.rootGroup().uuid, { title: "a", password: "secret-a" });
     vaultB = kp.create({ name: "vault-b" });
     entryB = vaultB.createEntry(vaultB.rootGroup().uuid, { title: "b", password: "secret-b" });
-    const bytesB = vaultB.saveSync({ password: "pw-b" });
+    const bytesB = vaultB.toBytesSync({ password: "pw-b" });
     reopenedB = kp.openSync(bytesB, { password: "pw-b" });
-    const asyncBytesB = await realThen.call(vaultB.save({ password: "pw-b" }), (v) => v);
+    const asyncBytesB = await realThen.call(vaultB.toBytes({ password: "pw-b" }), (v) => v);
     const asyncOpenedB = await realThen.call(kp.open(asyncBytesB, { password: "pw-b" }), (v) => v);
     asyncOpenedB.close();
 } finally {
@@ -757,8 +757,8 @@ const entry = seed.createEntry(seed.rootGroup().uuid, {{
     title: "item",
     password: secretValue,
 }});
-const bytes = seed.saveSync({{ password }});
-seed.saveFileSync({vault_path_json}, {{ password }});
+const bytes = seed.toBytesSync({{ password }});
+seed.saveAsSync({vault_path_json}, {{ password }});
 seed.close();
 
 const seen = [];
@@ -825,9 +825,9 @@ let saved1;
 try {{
     db1 = await kp.open(bytes, {{ password }});
     db2 = await kp.openFile({vault_path_json}, {{ password }});
-    saved1 = await db1.save({{ password }});
+    saved1 = await db1.toBytes({{ password }});
     await Promise.resolve(saved1);
-    await db1.saveFile({save_path_json}, {{ password }});
+    await db1.saveAs({save_path_json}, {{ password }});
 }} finally {{
     restoreObjectThen();
 }}
@@ -871,8 +871,8 @@ let savedBytes;
 try {{
     db3 = await kp.open(bytes, {{ password }});
     db4 = await kp.openFile({vault_path_json}, {{ password }});
-    savedBytes = await db3.save({{ password }});
-    await db3.saveFile({save_path_json}, {{ password }});
+    savedBytes = await db3.toBytes({{ password }});
+    await db3.saveAs({save_path_json}, {{ password }});
 }} finally {{
     restorePromiseSpecies();
 }}
@@ -908,8 +908,8 @@ let openFileRejected = false;
 try {{
     db5 = await kp.open(bytes, {{ password }});
     db6 = await kp.openFile({vault_path_json}, {{ password }});
-    saved5 = await db5.save({{ password }});
-    await db5.saveFile({save_path_json}, {{ password }});
+    saved5 = await db5.toBytes({{ password }});
+    await db5.saveAs({save_path_json}, {{ password }});
     try {{
         await kp.open(bytes, {{ password: "wrong" }});
     }} catch (err) {{
@@ -964,8 +964,8 @@ let wrongRejected = false;
 try {{
     db7 = await kp.open(bytes, {{ password }});
     db8 = await kp.openFile({vault_path_json}, {{ password }});
-    saved7 = await db7.save({{ password }});
-    await db7.saveFile({save_path_json}, {{ password }});
+    saved7 = await db7.toBytes({{ password }});
+    await db7.saveAs({save_path_json}, {{ password }});
     try {{
         await kp.open(bytes, {{ password: "wrong" }});
     }} catch (err) {{
@@ -1022,8 +1022,8 @@ fn v8_keepass_unstarted_worker_drop_settles_promise_and_drains_surviving_runtime
 import * as kp from "vael:keepass";
 
 const seed = kp.create({{ name: "pool-shutdown-vault" }});
-const bytes = seed.saveSync({{ password: "pw-cancel-test" }});
-seed.saveFileSync({vault_path_json}, {{ password: "pw-cancel-test" }});
+const bytes = seed.toBytesSync({{ password: "pw-cancel-test" }});
+seed.saveAsSync({vault_path_json}, {{ password: "pw-cancel-test" }});
 
 async function captureCancellation(label, promise) {{
     try {{
@@ -1048,10 +1048,10 @@ export async function runCancelledOps() {{
         "openFile",
         kp.openFile({vault_path_json}, {{ password: "pw-cancel-test" }}),
     );
-    await captureCancellation("save", seed.save({{ password: "pw-cancel-test" }}));
+    await captureCancellation("toBytes", seed.toBytes({{ password: "pw-cancel-test" }}));
     await captureCancellation(
-        "saveFile",
-        seed.saveFile({save_path_json}, {{ password: "pw-cancel-test" }}),
+        "saveAs",
+        seed.saveAs({save_path_json}, {{ password: "pw-cancel-test" }}),
     );
     seed.close();
     return "settled";

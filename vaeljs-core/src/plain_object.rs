@@ -47,7 +47,8 @@ use deno_core::v8::ValueSerializerHelper as _;
         feature = "vael-freebsd",
         feature = "vael-os-facades",
         feature = "vael-win32",
-        feature = "vael-win32-pe"
+        feature = "vael-win32-pe",
+        feature = "vael-keepass"
     )),
     allow(dead_code)
 )]
@@ -135,6 +136,19 @@ pub(crate) fn is_plain_object_v8(
 
 /// Serializer delegate recording a data-clone rejection without
 /// leaving a pending exception (mirrors `crypto_hash::password`).
+#[cfg_attr(
+    not(any(
+        feature = "vael-unix",
+        feature = "vael-linux",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
+        feature = "vael-freebsd",
+        feature = "vael-os-facades",
+        feature = "vael-win32",
+        feature = "vael-win32-pe"
+    )),
+    allow(dead_code)
+)]
 struct CloneProbe {
     rejected: Rc<Cell<bool>>,
 }
@@ -208,13 +222,11 @@ pub(crate) fn is_plain_object_post_validate_v8(
     // BeginJSObject check below dependent on rejection timing.
     serializer.write_header();
     let wrote = serializer.write_value(scope.get_current_context(), object.into());
-    if !rejected.get() && wrote == Some(true) {
-        return true;
-    }
-    // Rejected somewhere: plain-top-level iff V8 already emitted
-    // the BeginJSObject tag at byte 2 (after `[0xFF, version]`).
-    let bytes = serializer.release();
-    bytes.len() > 2 && bytes[2] == 0x6F
+    let mut bytes = serializer.release();
+    let plain_top_level =
+        (!rejected.get() && wrote == Some(true)) || (bytes.len() > 2 && bytes[2] == 0x6F);
+    zeroize::Zeroize::zeroize(&mut bytes);
+    plain_top_level
 }
 /// The prototype of a fresh plain object (`Object.prototype`).
 pub(crate) fn plain_object_prototype_v8<'s>(

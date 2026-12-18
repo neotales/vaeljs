@@ -15,17 +15,17 @@
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use deno_core::{ExternalOpsTracker, JsRuntime, OpState, V8CrossThreadTaskSpawner, op2, v8};
 use vaeljs_std::keepass::json;
 use vaeljs_std::keepass::{
     self, CredentialInput, DeleteMode, DeleteOptions, EntryInput, EntryPatch, FieldInput,
-    GroupInput, KeePassError, KeePassErrorCode, KeePassLimits, KeePassLimitsProfile, Limits,
-    ListOptions, MAX_KEY_FILE_BYTES, MAX_SECRET_BYTES, MergeStrategyOption, OtpAlgorithmOption,
-    OtpDigitsOption, OtpEncoderOption, PathComparison, SaveOptions, SavePreset, SecretInput,
-    TotpParams, Vault,
+    GroupInput, HandleEntry, KeePassError, KeePassErrorCode, KeePassLimits, KeePassLimitsProfile,
+    Limits, ListOptions, MAX_KEY_FILE_BYTES, MAX_PATH_BYTES, MAX_SECRET_BYTES, MergeStrategyOption,
+    OtpAlgorithmOption, OtpDigitsOption, OtpEncoderOption, PathComparison, PendingSource,
+    SaveOptions, SavePreset, SecretInput, TotpParams, Vault,
 };
 
 use vaeljs_std::keepass::{HotpParams, build_credentials};
@@ -34,8 +34,13 @@ const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 /// Maximum live decrypted vault handles retained per isolate.
 const MAX_OPEN_DATABASES: usize = 256;
-/// Maximum async saves in flight for one database handle.
-const MAX_INFLIGHT_SAVES: usize = 2;
+/// Maximum saves in flight for one database handle. Serialized: a second
+/// save (async or sync) on the same handle is rejected with
+/// `VAEL_KEEPASS_INVALID` until the first completes.
+const MAX_INFLIGHT_SAVES: usize = 1;
+/// Aggregate in-memory pending-source bytes retained across all pending
+/// handles, so 256 pending handles cannot pin gigabytes before any KDF.
+const MAX_PENDING_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 enum BindingError {
@@ -72,37 +77,51 @@ const MAX_PENDING_KEEPASS_BYTES: usize = 80 * 1024 * 1024;
 #[derive(Default)]
 struct KeepassState {
     next: u64,
-    handles: BTreeMap<u64, Arc<Mutex<Option<Vault>>>>,
+    handles: BTreeMap<u64, Arc<Mutex<Option<HandleEntry>>>>,
     inflight_saves: BTreeMap<u64, Arc<AtomicUsize>>,
+    closed_flags: BTreeMap<u64, Arc<AtomicBool>>,
+    write_gates: BTreeMap<u64, Arc<Mutex<()>>>,
     pending_jobs: usize,
     pending_bytes: usize,
     reserved_opens: usize,
+    pending_source_bytes: usize,
 }
 
 impl KeepassState {
-    fn insert(&mut self, vault: Vault) -> Result<u64, BindingError> {
+    fn insert(&mut self, entry: HandleEntry) -> Result<u64, BindingError> {
         if self.handles.len() + self.reserved_opens >= MAX_OPEN_DATABASES {
             return Err(BindingError::Keepass(KeePassError::new(
                 KeePassErrorCode::Limit,
                 "too many open KDBX databases",
             )));
         }
-        self.insert_reserved(vault)
+        self.insert_reserved(entry)
     }
 
-    /// Insert a vault whose slot was already counted in `reserved_opens`.
-    fn insert_reserved(&mut self, vault: Vault) -> Result<u64, BindingError> {
+    /// Insert an entry whose slot was already counted in `reserved_opens`.
+    fn insert_reserved(&mut self, entry: HandleEntry) -> Result<u64, BindingError> {
         if self.handles.len() >= MAX_OPEN_DATABASES {
             return Err(BindingError::Keepass(KeePassError::new(
                 KeePassErrorCode::Limit,
                 "too many open KDBX databases",
             )));
         }
+        let pending_bytes = entry.pending_source_bytes();
+        if self.pending_source_bytes.saturating_add(pending_bytes) > MAX_PENDING_SOURCE_BYTES {
+            return Err(BindingError::Keepass(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "too many pending KDBX source bytes",
+            )));
+        }
         let id = self.next.checked_add(1).ok_or(BindingError::Internal)?;
         self.next = id;
-        self.handles.insert(id, Arc::new(Mutex::new(Some(vault))));
+        self.handles.insert(id, Arc::new(Mutex::new(Some(entry))));
         self.inflight_saves
             .insert(id, Arc::new(AtomicUsize::new(0)));
+        self.closed_flags
+            .insert(id, Arc::new(AtomicBool::new(false)));
+        self.write_gates.insert(id, Arc::new(Mutex::new(())));
+        self.pending_source_bytes = self.pending_source_bytes.saturating_add(pending_bytes);
         Ok(id)
     }
 
@@ -140,17 +159,35 @@ impl KeepassState {
         self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
     }
 
-    fn get(&self, id: u64) -> Option<Arc<Mutex<Option<Vault>>>> {
+    fn get(&self, id: u64) -> Option<Arc<Mutex<Option<HandleEntry>>>> {
         self.handles.get(&id).cloned()
     }
 
-    fn remove(&mut self, id: u64) -> Option<Arc<Mutex<Option<Vault>>>> {
+    fn remove(&mut self, id: u64) -> Option<Arc<Mutex<Option<HandleEntry>>>> {
         self.inflight_saves.remove(&id);
+        // Signal cancellation before the entry is dropped: async workers
+        // check this flag before writing to disk and again at completion.
+        if let Some(flag) = self.closed_flags.remove(&id) {
+            flag.store(true, Ordering::Release);
+        }
+        self.write_gates.remove(&id);
         self.handles.remove(&id)
     }
 
     fn inflight_saves(&self, id: u64) -> Option<Arc<AtomicUsize>> {
         self.inflight_saves.get(&id).cloned()
+    }
+
+    fn closed_flag(&self, id: u64) -> Option<Arc<AtomicBool>> {
+        self.closed_flags.get(&id).cloned()
+    }
+
+    fn write_gate(&self, id: u64) -> Option<Arc<Mutex<()>>> {
+        self.write_gates.get(&id).cloned()
+    }
+
+    fn subtract_pending_source(&mut self, bytes: usize) {
+        self.pending_source_bytes = self.pending_source_bytes.saturating_sub(bytes);
     }
 }
 
@@ -167,8 +204,8 @@ impl SaveInflightGuard {
             })
             .map_err(|_| {
                 BindingError::Keepass(KeePassError::new(
-                    KeePassErrorCode::Limit,
-                    "too many concurrent save operations",
+                    KeePassErrorCode::Invalid,
+                    "KDBX database save already in progress",
                 ))
             })?;
         Ok(Self {
@@ -202,9 +239,9 @@ impl OpenSlotReservation {
         })
     }
 
-    fn commit(&mut self, vault: Vault) -> Result<u64, BindingError> {
+    fn commit(&mut self, entry: HandleEntry) -> Result<u64, BindingError> {
         let mut table = self.handles.lock().map_err(internal)?;
-        let id = table.insert_reserved(vault)?;
+        let id = table.insert_reserved(entry)?;
         table.release_open_reservation();
         self.committed = true;
         Ok(id)
@@ -258,7 +295,7 @@ fn credential_reserved_bytes(input: &CredentialInput) -> usize {
         .as_ref()
         .map(String::len)
         .unwrap_or(0)
-        .saturating_add(input.key_file.as_ref().map(Vec::len).unwrap_or(0))
+        .saturating_add(input.key_file.as_ref().map_or(0, |bytes| bytes.len()))
 }
 
 #[derive(Clone)]
@@ -280,22 +317,50 @@ fn state_handle(
         .ok_or(BindingError::Internal)
 }
 
+fn entry_arc(
+    handles: &Arc<Mutex<KeepassState>>,
+    id: u64,
+) -> Result<Arc<Mutex<Option<HandleEntry>>>, BindingError> {
+    let table = handles.lock().map_err(internal)?;
+    table
+        .get(id)
+        .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))
+}
+
+fn with_entry<T>(
+    handles: &Arc<Mutex<KeepassState>>,
+    id: u64,
+    operation: impl FnOnce(&mut HandleEntry) -> Result<T, BindingError>,
+) -> Result<T, BindingError> {
+    let entry = entry_arc(handles, id)?;
+    let mut guard = entry.lock().map_err(internal)?;
+    let entry = guard
+        .as_mut()
+        .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?;
+    operation(entry)
+}
+
+fn with_entry_ref<T>(
+    handles: &Arc<Mutex<KeepassState>>,
+    id: u64,
+    operation: impl FnOnce(&HandleEntry) -> Result<T, BindingError>,
+) -> Result<T, BindingError> {
+    let entry = entry_arc(handles, id)?;
+    let guard = entry.lock().map_err(internal)?;
+    let entry = guard
+        .as_ref()
+        .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?;
+    operation(entry)
+}
+
 fn with_vault<T>(
     handles: &Arc<Mutex<KeepassState>>,
     id: u64,
     operation: impl FnOnce(&mut Vault) -> Result<T, BindingError>,
 ) -> Result<T, BindingError> {
-    let vault = {
-        let table = handles.lock().map_err(internal)?;
-        table
-            .get(id)
-            .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
-    };
-    let mut guard = vault.lock().map_err(internal)?;
-    let vault = guard
-        .as_mut()
-        .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?;
-    operation(vault)
+    with_entry(handles, id, |entry| {
+        operation(entry.vault_mut().map_err(BindingError::from)?)
+    })
 }
 
 fn with_vault_ref<T>(
@@ -303,17 +368,9 @@ fn with_vault_ref<T>(
     id: u64,
     operation: impl FnOnce(&Vault) -> Result<T, BindingError>,
 ) -> Result<T, BindingError> {
-    let vault = {
-        let table = handles.lock().map_err(internal)?;
-        table
-            .get(id)
-            .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
-    };
-    let guard = vault.lock().map_err(internal)?;
-    let vault = guard
-        .as_ref()
-        .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?;
-    operation(vault)
+    with_entry_ref(handles, id, |entry| {
+        operation(entry.vault().map_err(BindingError::from)?)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -521,15 +578,6 @@ fn bytes_value_limited<'s>(
     Ok(bytes)
 }
 
-fn plain_object_prototype<'s>(
-    scope: &v8::PinScope<'s, '_>,
-    message: &'static str,
-) -> Result<v8::Local<'s, v8::Value>, BindingError> {
-    v8::Object::new(scope)
-        .get_prototype(scope)
-        .ok_or_else(|| type_error(message))
-}
-
 fn own_descriptor_field<'s>(
     scope: &v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
@@ -575,16 +623,13 @@ fn visit_plain_object_own<'s>(
         v8::Local<'s, v8::Value>,
     ) -> Result<(), BindingError>,
 ) -> Result<(), BindingError> {
-    if !value.is_object() || value.is_proxy() || value.is_array() || value.is_function() {
+    // Brand-based plain-object check: a prototype-laundered exotic object
+    // (`Object.setPrototypeOf(new Date(), null)`) keeps its Date brand and
+    // is rejected here, exactly as on Lite.
+    if !crate::plain_object::is_plain_object_v8(scope, value) {
         return Err(type_error(message));
     }
     let object = v8::Local::<v8::Object>::try_from(value).map_err(|_| type_error(message))?;
-    let Some(prototype) = object.get_prototype(scope) else {
-        return Err(type_error(message));
-    };
-    if !prototype.is_null() && prototype != plain_object_prototype(scope, message)? {
-        return Err(type_error(message));
-    }
     let args = v8::GetPropertyNamesArgs {
         mode: v8::KeyCollectionMode::OwnOnly,
         property_filter: v8::PropertyFilter::ALL_PROPERTIES,
@@ -628,6 +673,15 @@ fn visit_plain_object_own<'s>(
             return Err(type_error(message));
         };
         on_field(scope, &key, field_value)?;
+    }
+    // End-of-validation brand probe: a prototype-laundered exotic
+    // object whose constructor name reads "Object" (e.g.
+    // `Object.setPrototypeOf("abc"[Symbol.iterator](), null)`) is
+    // rejected here, exactly as on Lite. Safe to run the serializer
+    // now: own-key allowlist and accessor checks above passed with
+    // zero side effects.
+    if !crate::plain_object::is_plain_object_post_validate_v8(scope, object) {
+        return Err(type_error(message));
     }
     Ok(())
 }
@@ -747,12 +801,12 @@ fn parse_credentials<'s>(
                     )?);
                 }
                 "keyFile" => {
-                    input.key_file = Some(bytes_value_limited(
+                    input.key_file = Some(zeroize::Zeroizing::new(bytes_value_limited(
                         scope,
                         field,
                         "credentials.keyFile must be a Uint8Array",
                         MAX_KEY_FILE_BYTES,
-                    )?);
+                    )?));
                 }
                 "keyFilePath" if allow_key_path => {
                     key_path = Some(string_value(
@@ -779,7 +833,25 @@ fn parse_credentials<'s>(
     if let Some(path) = key_path {
         input.key_file_path = Some(path);
     }
+    // Resolve a key-file path into owned bytes exactly once, before the
+    // input can be retained by a handle: later file changes cannot
+    // substitute the key between open() and save().
+    keepass::resolve_key_file_once(&mut input)?;
     Ok(input)
+}
+
+/// Parses optional save credentials: `undefined` means "use the retained
+/// Rust credentials"; anything else must be a valid credentials object.
+fn parse_optional_credentials<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    allow_key_path: bool,
+) -> Result<Option<CredentialInput>, BindingError> {
+    if value.is_undefined() {
+        Ok(None)
+    } else {
+        Ok(Some(parse_credentials(scope, value, allow_key_path)?))
+    }
 }
 
 fn parse_comparison<'s>(
@@ -1411,18 +1483,119 @@ fn encode_find(value: Option<keepass::FindResult>) -> String {
 }
 
 fn close_handle(handles: &Arc<Mutex<KeepassState>>, id: u64) -> Result<(), BindingError> {
-    let vault = {
+    // `remove` sets the per-handle closed flag first, so any in-flight
+    // async worker observes cancellation before its next write check.
+    // Then synchronize with any in-flight disk write through the
+    // per-handle write gate: `close()` must not return while a write is
+    // in progress, and no write may start after it returns (a worker
+    // that acquires the gate later observes `closed` while holding it
+    // and writes nothing).
+    let write_gate = {
+        let table = handles.lock().map_err(internal)?;
+        table.write_gate(id)
+    };
+    let entry = {
         let mut table = handles.lock().map_err(internal)?;
         table.remove(id)
     };
-    if let Some(vault) = vault {
-        let mut guard = vault.lock().map_err(internal)?;
-        if let Some(mut vault) = guard.take() {
-            use zeroize::Zeroize;
-            vault.db.zeroize();
+    if let Some(gate) = write_gate {
+        let _held = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    if let Some(entry) = entry {
+        let taken = {
+            let mut guard = entry.lock().map_err(internal)?;
+            guard.take()
+        };
+        if let Some(entry) = taken {
+            let pending_bytes = entry.pending_source_bytes();
+            // Dropping the HandleEntry zeroizes the vault, the retained
+            // CredentialInput, and any pending input bytes.
+            drop(entry);
+            if pending_bytes > 0 {
+                let mut table = handles.lock().map_err(internal)?;
+                table.subtract_pending_source(pending_bytes);
+            }
         }
     }
     Ok(())
+}
+
+/// Opens a pending entry in place (synchronous `openSync` on a handle).
+///
+/// Returns the pending-source bytes freed by installing the vault, for
+/// aggregate-cap accounting by the caller.
+fn open_pending_sync(entry: &mut HandleEntry) -> Result<usize, BindingError> {
+    let _open_guard = entry.try_begin_open()?;
+    let (source, limits, input) = entry.pending_open_inputs()?;
+    let mut credentials = build_credentials(&input)?;
+    let vault = match &source {
+        PendingSource::File(path) => {
+            let bytes = keepass::file::read_vault(path, limits.read.max_input_bytes)?;
+            Vault::open(&bytes, &mut credentials, limits)?
+        }
+        PendingSource::Bytes(bytes) => Vault::open(bytes, &mut credentials, limits)?,
+    };
+    let freed = entry.pending_source_bytes();
+    entry.install_opened(vault)?;
+    Ok(freed)
+}
+
+/// Synchronous save to the bound file (`saveSync`) or to an explicit path
+/// (`saveAsSync`): serialize, write atomically, then install explicit
+/// credentials / rebind the path only on success.
+fn save_sync_to_file(
+    entry: &mut HandleEntry,
+    explicit: Option<CredentialInput>,
+    options: &SaveOptions,
+    target: Option<String>,
+) -> Result<(), BindingError> {
+    // Pending takes precedence, then the bound-path error, then credentials:
+    // an unbound (but open) database reports its bound path, not its
+    // (possibly also missing) credentials.
+    entry.vault()?;
+    let path = match target {
+        Some(path) => path,
+        None => entry.bound_path().map(str::to_owned).ok_or_else(|| {
+            BindingError::Keepass(KeePassError::new(
+                KeePassErrorCode::Invalid,
+                "database has no bound file path; use saveAs() or toBytes()",
+            ))
+        })?,
+    };
+    let effective = entry.effective_credentials(explicit.as_ref())?;
+    let mut credentials = build_credentials(&effective)?;
+    // Serialize without mutating the live vault's format state: only a
+    // successful write below may re-stamp it (e.g. a failed kdbx3 saveAs
+    // must not downgrade a KDBX 4.1 vault).
+    let outcome = entry
+        .vault_mut()?
+        .save_with_result(&mut credentials, options)?;
+    let (bytes, write_options, version, rounds, compression) = outcome.into_saved();
+    keepass::file::write_vault(&path, &bytes)?;
+    if let Some(input) = explicit {
+        entry.set_credentials(input);
+    }
+    entry.set_bound_path(path);
+    entry
+        .vault_mut()?
+        .apply_saved_format(write_options, version, rounds, compression);
+    Ok(())
+}
+
+/// Takes the per-handle single-save permit for a synchronous save. The
+/// same counter guards async saves, so a sync save overlapping an async
+/// one (or vice versa) fails fast with `VAEL_KEEPASS_INVALID`.
+fn acquire_save_permit(
+    handles: &Arc<Mutex<KeepassState>>,
+    handle: u64,
+) -> Result<SaveInflightGuard, BindingError> {
+    let inflight = {
+        let table = handles.lock().map_err(internal)?;
+        table
+            .inflight_saves(handle)
+            .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
+    };
+    SaveInflightGuard::try_acquire(&inflight)
 }
 
 fn method_result(
@@ -1443,6 +1616,65 @@ fn method_result(
         "close" => {
             close_handle(handles, handle)?;
             Ok(json::ok_unit())
+        }
+        "isOpened" => with_entry_ref(handles, handle, |entry| {
+            Ok(json::ok_bool(entry.is_opened()))
+        }),
+        "openPending" => {
+            if length != 0 {
+                return Err(type_error("openPending takes no arguments"));
+            }
+            let freed = with_entry(handles, handle, open_pending_sync)?;
+            if freed > 0 {
+                handles
+                    .lock()
+                    .map_err(internal)?
+                    .subtract_pending_source(freed);
+            }
+            Ok(json::ok_unit())
+        }
+        "saveBoundSync" => {
+            if !(0..=2).contains(&length) {
+                return Err(type_error("saveBoundSync takes zero to two arguments"));
+            }
+            let explicit = parse_optional_credentials(
+                scope,
+                arg(scope, array, 0).unwrap_or_else(|| undefined_value(scope)),
+                true,
+            )?;
+            let options = parse_save_options(
+                scope,
+                arg(scope, array, 1).unwrap_or_else(|| undefined_value(scope)),
+            )?;
+            let _save_permit = acquire_save_permit(handles, handle)?;
+            with_entry(handles, handle, |entry| {
+                save_sync_to_file(entry, explicit, &options, None)?;
+                Ok(json::ok_unit())
+            })
+        }
+        "saveAsSync" => {
+            if !(1..=3).contains(&length) {
+                return Err(type_error("saveAsSync takes one to three arguments"));
+            }
+            let path = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "path must be a string",
+            )?;
+            let explicit = parse_optional_credentials(
+                scope,
+                arg(scope, array, 1).unwrap_or_else(|| undefined_value(scope)),
+                true,
+            )?;
+            let options = parse_save_options(
+                scope,
+                arg(scope, array, 2).unwrap_or_else(|| undefined_value(scope)),
+            )?;
+            let _save_permit = acquire_save_permit(handles, handle)?;
+            with_entry(handles, handle, |entry| {
+                save_sync_to_file(entry, explicit, &options, Some(path.clone()))?;
+                Ok(json::ok_unit())
+            })
         }
         "meta" => with_vault_ref(handles, handle, |vault| {
             Ok(json::ok(&json::database_meta(&vault.meta())))
@@ -1897,10 +2129,10 @@ fn method_result(
             // holding two vault locks across a fallible operation.
             let snapshot = {
                 let guard = source.lock().map_err(internal)?;
-                guard
+                let entry = guard
                     .as_ref()
-                    .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
-                    .snapshot()
+                    .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?;
+                entry.vault()?.snapshot()
             };
             with_vault(handles, handle, |vault| {
                 vault.merge(&snapshot, strategy)?;
@@ -2068,7 +2300,73 @@ fn module_call(
             let vault = Vault::create(limits, name, description)?;
             let id = {
                 let mut table = handles.lock().map_err(internal)?;
-                table.insert(vault)?
+                table.insert(HandleEntry::opened(vault, None, None))?
+            };
+            Ok(json::ok(&id.to_string()))
+        }
+        "createPending" => {
+            if !(3..=4).contains(&length) {
+                return Err(type_error(
+                    "createPending takes a source kind, source, credentials, and optional options",
+                ));
+            }
+            let kind = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "source kind must be a string",
+            )?;
+            let limits = parse_limits(
+                scope,
+                arg(scope, array, 3).unwrap_or_else(|| undefined_value(scope)),
+            )?;
+            let entry = match kind.as_str() {
+                "file" => {
+                    let path = string_value(
+                        scope,
+                        arg(scope, array, 1).unwrap(),
+                        "path must be a string",
+                    )?;
+                    if path.is_empty() || path.contains('\0') || path.len() > MAX_PATH_BYTES {
+                        return Err(BindingError::Keepass(KeePassError::new(
+                            KeePassErrorCode::Invalid,
+                            "invalid KDBX path",
+                        )));
+                    }
+                    let input = parse_credentials(scope, arg(scope, array, 2).unwrap(), true)?;
+                    // Eager credential validation; the built value is dropped
+                    // (and zeroized) here — the retained CredentialInput is
+                    // rebuilt at open/save time.
+                    drop(build_credentials(&input)?);
+                    HandleEntry::pending(
+                        PendingSource::File(path.clone()),
+                        limits,
+                        input,
+                        Some(path),
+                    )
+                }
+                "bytes" => {
+                    let vault_limit =
+                        usize::try_from(limits.read.max_input_bytes).unwrap_or(usize::MAX);
+                    let bytes = bytes_value_limited(
+                        scope,
+                        arg(scope, array, 1).unwrap(),
+                        "bytes must be a Uint8Array",
+                        vault_limit,
+                    )?;
+                    let input = parse_credentials(scope, arg(scope, array, 2).unwrap(), false)?;
+                    drop(build_credentials(&input)?);
+                    HandleEntry::pending(
+                        PendingSource::Bytes(zeroize::Zeroizing::new(bytes)),
+                        limits,
+                        input,
+                        None,
+                    )
+                }
+                _ => return Err(type_error("unknown pending source kind")),
+            };
+            let id = {
+                let mut table = handles.lock().map_err(internal)?;
+                table.insert(entry)?
             };
             Ok(json::ok(&id.to_string()))
         }
@@ -2092,7 +2390,7 @@ fn module_call(
             let vault = Vault::open(&bytes, &mut credentials, limits)?;
             let id = {
                 let mut table = handles.lock().map_err(internal)?;
-                table.insert(vault)?
+                table.insert(HandleEntry::opened(vault, Some(input), None))?
             };
             Ok(json::ok(&id.to_string()))
         }
@@ -2115,7 +2413,7 @@ fn module_call(
             let vault = Vault::open(&bytes, &mut credentials, limits)?;
             let id = {
                 let mut table = handles.lock().map_err(internal)?;
-                table.insert(vault)?
+                table.insert(HandleEntry::opened(vault, Some(input), Some(path)))?
             };
             Ok(json::ok(&id.to_string()))
         }
@@ -2247,7 +2545,7 @@ fn op_vael_keepass_call<'s, 'i>(
 }
 
 #[op2]
-fn op_vael_keepass_save_sync<'s, 'i>(
+fn op_vael_keepass_to_bytes_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: Rc<std::cell::RefCell<OpState>>,
     handle: v8::Local<'s, v8::Value>,
@@ -2257,13 +2555,18 @@ fn op_vael_keepass_save_sync<'s, 'i>(
     let result = (|| {
         let handles = state_handle(&state)?;
         let handle = handle_arg(scope, handle)?;
-        let input = parse_credentials(scope, credentials, false)?;
+        let explicit = parse_optional_credentials(scope, credentials, false)?;
         let options = parse_save_options(scope, options)?;
-        let mut credentials = build_credentials(&input)?;
-        let bytes = with_vault(&handles, handle, |vault| {
-            Ok(vault.save(&mut credentials, &options)?)
-        })?;
-        Ok(bytes)
+        let _save_permit = acquire_save_permit(&handles, handle)?;
+        with_entry(&handles, handle, |entry| {
+            let effective = entry.effective_credentials(explicit.as_ref())?;
+            let mut built = build_credentials(&effective)?;
+            let bytes = entry.vault_mut()?.save(&mut built, &options)?;
+            if let Some(input) = &explicit {
+                entry.set_credentials(input.clone());
+            }
+            Ok(bytes)
+        })
     })();
     bytes_outcome(scope, result)
 }
@@ -2286,31 +2589,6 @@ fn op_vael_keepass_reveal_attachment<'s, 'i>(
         })
     })();
     bytes_outcome(scope, result)
-}
-
-#[op2]
-fn op_vael_keepass_save_file_sync<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    state: Rc<std::cell::RefCell<OpState>>,
-    handle: v8::Local<'s, v8::Value>,
-    path: v8::Local<'s, v8::Value>,
-    credentials: v8::Local<'s, v8::Value>,
-    options: v8::Local<'s, v8::Value>,
-) -> v8::Local<'s, v8::Value> {
-    let result = (|| {
-        let handles = state_handle(&state)?;
-        let handle = handle_arg(scope, handle)?;
-        let path = string_value(scope, path, "path must be a string")?;
-        let input = parse_credentials(scope, credentials, true)?;
-        let options = parse_save_options(scope, options)?;
-        let mut credentials = build_credentials(&input)?;
-        let bytes = with_vault(&handles, handle, |vault| {
-            Ok(vault.save(&mut credentials, &options)?)
-        })?;
-        keepass::file::write_vault(&path, &bytes)?;
-        Ok(())
-    })();
-    json_outcome(scope, result.map(|()| json::ok_unit()))
 }
 
 fn bytes_outcome<'s>(
@@ -2660,16 +2938,18 @@ fn op_vael_keepass_open<'s, 'i>(
             .len()
             .saturating_add(credential_reserved_bytes(&input));
         let job = PendingJobGuard::try_reserve(Arc::clone(&handles), pending)?;
-        Ok((reservation, job, move || {
+        let retained = input.clone();
+        Ok((reservation, retained, job, move || {
             let mut credentials = build_credentials(&input)?;
             Vault::open(&bytes, &mut credentials, limits).map_err(BindingError::from)
         }))
     })();
     match setup {
-        Ok((mut reservation, job, work)) => {
+        Ok((mut reservation, retained, job, work)) => {
             spawn_keepass_op(scope, &state, job, work, move |scope, result| {
                 let text = match result.and_then(|vault| {
-                    let id = reservation.commit(vault)?;
+                    let id =
+                        reservation.commit(HandleEntry::opened(vault, Some(retained), None))?;
                     Ok(json::ok(&id.to_string()))
                 }) {
                     Ok(text) => text,
@@ -2700,18 +2980,27 @@ fn op_vael_keepass_open_file<'s, 'i>(
         let path = string_value(scope, path, "path must be a string")?;
         let input = parse_credentials(scope, credentials, true)?;
         let limits = parse_limits(scope, limits)?;
-        let job = PendingJobGuard::try_reserve(Arc::clone(&handles), path.len())?;
-        Ok((reservation, job, move || {
+        let job = PendingJobGuard::try_reserve(
+            Arc::clone(&handles),
+            path.len().saturating_add(credential_reserved_bytes(&input)),
+        )?;
+        let retained = input.clone();
+        let bound = path.clone();
+        Ok((reservation, retained, bound, job, move || {
             let bytes = keepass::file::read_vault(&path, limits.read.max_input_bytes)?;
             let mut credentials = build_credentials(&input)?;
             Vault::open(&bytes, &mut credentials, limits).map_err(BindingError::from)
         }))
     })();
     match setup {
-        Ok((mut reservation, job, work)) => {
+        Ok((mut reservation, retained, bound, job, work)) => {
             spawn_keepass_op(scope, &state, job, work, move |scope, result| {
                 let text = match result.and_then(|vault| {
-                    let id = reservation.commit(vault)?;
+                    let id = reservation.commit(HandleEntry::opened(
+                        vault,
+                        Some(retained),
+                        Some(bound),
+                    ))?;
                     Ok(json::ok(&id.to_string()))
                 }) {
                     Ok(text) => text,
@@ -2728,123 +3017,72 @@ fn op_vael_keepass_open_file<'s, 'i>(
 }
 
 #[op2]
-fn op_vael_keepass_save<'s, 'i>(
+fn op_vael_keepass_open_handle<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: Rc<std::cell::RefCell<OpState>>,
     handle: v8::Local<'s, v8::Value>,
-    credentials: v8::Local<'s, v8::Value>,
-    options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let handles = state_handle(&state);
     let setup = (|| {
         let handles = handles?;
         let handle = handle_arg(scope, handle)?;
-        let input = parse_credentials(scope, credentials, false)?;
-        let options = parse_save_options(scope, options)?;
-        let inflight = {
-            let table = handles.lock().map_err(internal)?;
-            table
-                .inflight_saves(handle)
-                .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
-        };
-        let permit = SaveInflightGuard::try_acquire(&inflight)?;
-        // Charge the live document before cloning. A rejected admission must
-        // not snapshot the vault.
-        let pending = with_vault(&handles, handle, |vault| {
-            vault.prepare_snapshot()?;
-            Ok(vault.estimated_job_bytes())
+        // Take the single-open guard and measure the pending reservation
+        // before cloning the source or credentials.
+        let (open_guard, pending) = with_entry(&handles, handle, |entry| {
+            let guard = entry.try_begin_open()?;
+            Ok((guard, entry.pending_reserved_bytes()))
         })?;
         let job = PendingJobGuard::try_reserve(Arc::clone(&handles), pending)?;
-        let snapshot = with_vault(&handles, handle, |vault| {
-            vault.prepare_snapshot()?;
-            Ok(vault.snapshot())
-        })?;
-        Ok((handles, handle, job, move || {
-            let _permit = permit;
-            let mut snapshot = snapshot;
+        let closed_flag = {
+            let table = handles.lock().map_err(internal)?;
+            table
+                .closed_flag(handle)
+                .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
+        };
+        let (source, limits, input) =
+            with_entry_ref(&handles, handle, |entry| Ok(entry.pending_open_inputs()?))?;
+        let closed_worker = Arc::clone(&closed_flag);
+        Ok((handles, handle, open_guard, closed_flag, job, move || {
             let mut credentials = build_credentials(&input)?;
-            let outcome = snapshot.save_with_result(&mut credentials, &options)?;
-            Ok(outcome.into_saved())
+            let vault = match &source {
+                PendingSource::File(path) => {
+                    let bytes = keepass::file::read_vault(path, limits.read.max_input_bytes)?;
+                    Vault::open(&bytes, &mut credentials, limits)
+                }
+                PendingSource::Bytes(bytes) => Vault::open(bytes, &mut credentials, limits),
+            }
+            .map_err(BindingError::from)?;
+            if closed_worker.load(Ordering::Acquire) {
+                return Err(BindingError::Keepass(KeePassError::closed()));
+            }
+            Ok(vault)
         }))
     })();
     match setup {
-        Ok((handles, handle, job, work)) => {
+        Ok((handles, handle, open_guard, closed_flag, job, work)) => {
             spawn_keepass_op(scope, &state, job, work, move |scope, result| {
-                let bytes_res =
-                    result.map(|(bytes, write_options, version, rounds, compression)| {
-                        let _ = with_vault(&handles, handle, |vault| {
-                            if let Some(write_options) = write_options {
-                                vault.store_write_options(write_options);
-                            }
-                            vault.store_saved_format(version, rounds, compression);
-                            Ok(())
-                        });
-                        bytes
-                    });
-                bytes_outcome(scope, bytes_res)
-            })
-        }
-        Err(error) => {
-            let value = bytes_outcome(scope, Err(error));
-            resolved_promise_value(scope, value)
-        }
-    }
-}
-
-#[op2]
-fn op_vael_keepass_save_file<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    state: Rc<std::cell::RefCell<OpState>>,
-    handle: v8::Local<'s, v8::Value>,
-    path: v8::Local<'s, v8::Value>,
-    credentials: v8::Local<'s, v8::Value>,
-    options: v8::Local<'s, v8::Value>,
-) -> v8::Local<'s, v8::Value> {
-    let handles = state_handle(&state);
-    let setup = (|| {
-        let handles = handles?;
-        let handle = handle_arg(scope, handle)?;
-        let path = string_value(scope, path, "path must be a string")?;
-        let input = parse_credentials(scope, credentials, true)?;
-        let options = parse_save_options(scope, options)?;
-        let inflight = {
-            let table = handles.lock().map_err(internal)?;
-            table
-                .inflight_saves(handle)
-                .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
-        };
-        let permit = SaveInflightGuard::try_acquire(&inflight)?;
-        let pending = with_vault(&handles, handle, |vault| {
-            vault.prepare_snapshot()?;
-            Ok(vault.estimated_job_bytes())
-        })?;
-        let job = PendingJobGuard::try_reserve(Arc::clone(&handles), pending)?;
-        let snapshot = with_vault(&handles, handle, |vault| {
-            vault.prepare_snapshot()?;
-            Ok(vault.snapshot())
-        })?;
-        Ok((handles, handle, job, move || {
-            let _permit = permit;
-            let mut snapshot = snapshot;
-            let mut credentials = build_credentials(&input)?;
-            let outcome = snapshot.save_with_result(&mut credentials, &options)?;
-            let saved = outcome.into_saved();
-            keepass::file::write_vault(&path, &saved.0)?;
-            Ok((saved.1, saved.2, saved.3, saved.4))
-        }))
-    })();
-    match setup {
-        Ok((handles, handle, job, work)) => {
-            spawn_keepass_op(scope, &state, job, work, move |scope, result| {
-                let text = match result.map(|(write_options, version, rounds, compression)| {
-                    let _ = with_vault(&handles, handle, |vault| {
-                        if let Some(write_options) = write_options {
-                            vault.store_write_options(write_options);
-                        }
-                        vault.store_saved_format(version, rounds, compression);
-                        Ok(())
-                    });
-                    json::ok_unit()
+                // Held until the install attempt below has run: a second
+                // open() keeps failing fast for the whole flight.
+                let _open_guard = open_guard;
+                // A closed handle always rejects with
+                // `VAEL_KEEPASS_CLOSED`, even if the cancelled worker
+                // itself failed: check before inspecting `result`.
+                if closed_flag.load(Ordering::Acquire) {
+                    let text = encode_error(&BindingError::Keepass(KeePassError::closed()));
+                    return json_outcome(scope, Ok(text));
+                }
+                let text = match result.and_then(|vault| {
+                    let freed = with_entry(&handles, handle, |entry| {
+                        let freed = entry.pending_source_bytes();
+                        entry.install_opened(vault)?;
+                        Ok(freed)
+                    })?;
+                    if freed > 0
+                        && let Ok(mut table) = handles.lock()
+                    {
+                        table.subtract_pending_source(freed);
+                    }
+                    Ok(json::ok_unit())
                 }) {
                     Ok(text) => text,
                     Err(error) => encode_error(&error),
@@ -2859,16 +3097,321 @@ fn op_vael_keepass_save_file<'s, 'i>(
     }
 }
 
+#[op2]
+fn op_vael_keepass_to_bytes<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<std::cell::RefCell<OpState>>,
+    handle: v8::Local<'s, v8::Value>,
+    credentials: v8::Local<'s, v8::Value>,
+    options: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let handles = state_handle(&state);
+    let setup = (|| {
+        let handles = handles?;
+        let handle = handle_arg(scope, handle)?;
+        let explicit = parse_optional_credentials(scope, credentials, false)?;
+        let options = parse_save_options(scope, options)?;
+        let (effective, snapshot, permit, job, closed_flag) =
+            async_snapshot(&handles, handle, &explicit)?;
+        let closed_worker = Arc::clone(&closed_flag);
+        Ok((
+            handles,
+            handle,
+            explicit,
+            permit,
+            closed_flag,
+            job,
+            move || {
+                let mut snapshot = snapshot;
+                let mut credentials = build_credentials(&effective)?;
+                let outcome = snapshot.save_with_result(&mut credentials, &options)?;
+                let saved = outcome.into_saved();
+                if closed_worker.load(Ordering::Acquire) {
+                    return Err(BindingError::Keepass(KeePassError::closed()));
+                }
+                Ok(saved)
+            },
+        ))
+    })();
+    match setup {
+        Ok((handles, handle, explicit, permit, closed_flag, job, work)) => {
+            spawn_keepass_op(scope, &state, job, work, move |scope, result| {
+                // Held until state installation below has run: a second
+                // save keeps failing fast for the whole flight.
+                let _permit = permit;
+                // Closed always rejects with `VAEL_KEEPASS_CLOSED`, even
+                // if the cancelled worker itself failed.
+                let bytes_res = if closed_flag.load(Ordering::Acquire) {
+                    Err(BindingError::Keepass(KeePassError::closed()))
+                } else {
+                    result.and_then(|(bytes, write_options, version, rounds, compression)| {
+                        with_entry(&handles, handle, |entry| {
+                            if let Ok(vault) = entry.vault_mut() {
+                                vault.apply_saved_format(
+                                    write_options,
+                                    version,
+                                    rounds,
+                                    compression,
+                                );
+                            }
+                            if let Some(input) = &explicit {
+                                entry.set_credentials(input.clone());
+                            }
+                            Ok(())
+                        })?;
+                        Ok(bytes)
+                    })
+                };
+                bytes_outcome(scope, bytes_res)
+            })
+        }
+        Err(error) => {
+            let value = bytes_outcome(scope, Err(error));
+            resolved_promise_value(scope, value)
+        }
+    }
+}
+
+#[op2]
+fn op_vael_keepass_save_as<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<std::cell::RefCell<OpState>>,
+    handle: v8::Local<'s, v8::Value>,
+    path: v8::Local<'s, v8::Value>,
+    credentials: v8::Local<'s, v8::Value>,
+    options: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let handles = state_handle(&state);
+    let setup = (|| {
+        let handles = handles?;
+        let handle = handle_arg(scope, handle)?;
+        let path = string_value(scope, path, "path must be a string")?;
+        let explicit = parse_optional_credentials(scope, credentials, true)?;
+        let options = parse_save_options(scope, options)?;
+        let (effective, snapshot, permit, job, closed_flag) =
+            async_snapshot(&handles, handle, &explicit)?;
+        let write_path = path.clone();
+        let gate = write_gate_for(&handles, handle)?;
+        let closed_worker = Arc::clone(&closed_flag);
+        Ok((
+            handles,
+            handle,
+            explicit,
+            path,
+            permit,
+            closed_flag,
+            job,
+            move || {
+                let mut snapshot = snapshot;
+                let mut credentials = build_credentials(&effective)?;
+                let outcome = snapshot.save_with_result(&mut credentials, &options)?;
+                let saved = outcome.into_saved();
+                // Hold the write gate across the closed check and the
+                // disk write so `close()` cannot return while this
+                // write runs, and no write starts after it returns.
+                let _gate = gate.lock().map_err(internal)?;
+                if closed_worker.load(Ordering::Acquire) {
+                    return Err(BindingError::Keepass(KeePassError::closed()));
+                }
+                keepass::file::write_vault(&write_path, &saved.0)?;
+                Ok((saved.1, saved.2, saved.3, saved.4))
+            },
+        ))
+    })();
+    match setup {
+        Ok((handles, handle, explicit, path, permit, closed_flag, job, work)) => {
+            spawn_keepass_op(scope, &state, job, work, move |scope, result| {
+                // Held until state installation below has run.
+                let _permit = permit;
+                // Closed always rejects with `VAEL_KEEPASS_CLOSED`, even
+                // if the cancelled worker itself failed.
+                if closed_flag.load(Ordering::Acquire) {
+                    let text = encode_error(&BindingError::Keepass(KeePassError::closed()));
+                    return json_outcome(scope, Ok(text));
+                }
+                let text = match result.and_then(|(write_options, version, rounds, compression)| {
+                    with_entry(&handles, handle, |entry| {
+                        if let Ok(vault) = entry.vault_mut() {
+                            vault.apply_saved_format(write_options, version, rounds, compression);
+                        }
+                        if let Some(input) = &explicit {
+                            entry.set_credentials(input.clone());
+                        }
+                        entry.set_bound_path(path.clone());
+                        Ok(())
+                    })?;
+                    Ok(json::ok_unit())
+                }) {
+                    Ok(text) => text,
+                    Err(error) => encode_error(&error),
+                };
+                json_outcome(scope, Ok(text))
+            })
+        }
+        Err(error) => {
+            let value = json_outcome(scope, Ok(encode_error(&error)));
+            resolved_promise_value(scope, value)
+        }
+    }
+}
+
+#[op2]
+fn op_vael_keepass_save_bound<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<std::cell::RefCell<OpState>>,
+    handle: v8::Local<'s, v8::Value>,
+    credentials: v8::Local<'s, v8::Value>,
+    options: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let handles = state_handle(&state);
+    let setup = (|| {
+        let handles = handles?;
+        let handle = handle_arg(scope, handle)?;
+        let explicit = parse_optional_credentials(scope, credentials, true)?;
+        let options = parse_save_options(scope, options)?;
+        // Pending first, then the bound-path error, then credentials (inside
+        // async_snapshot): an unbound open database reports its bound path.
+        let bound = with_entry_ref(&handles, handle, |entry| {
+            entry.vault()?;
+            entry.bound_path().map(str::to_owned).ok_or_else(|| {
+                BindingError::Keepass(KeePassError::new(
+                    KeePassErrorCode::Invalid,
+                    "database has no bound file path; use saveAs() or toBytes()",
+                ))
+            })
+        })?;
+        let (effective, snapshot, permit, job, closed_flag) =
+            async_snapshot(&handles, handle, &explicit)?;
+        let gate = write_gate_for(&handles, handle)?;
+        let closed_worker = Arc::clone(&closed_flag);
+        Ok((
+            handles,
+            handle,
+            explicit,
+            permit,
+            closed_flag,
+            job,
+            move || {
+                let mut snapshot = snapshot;
+                let mut credentials = build_credentials(&effective)?;
+                let outcome = snapshot.save_with_result(&mut credentials, &options)?;
+                let saved = outcome.into_saved();
+                // Hold the write gate across the closed check and the
+                // disk write so `close()` cannot return while this
+                // write runs, and no write starts after it returns.
+                let _gate = gate.lock().map_err(internal)?;
+                if closed_worker.load(Ordering::Acquire) {
+                    return Err(BindingError::Keepass(KeePassError::closed()));
+                }
+                keepass::file::write_vault(&bound, &saved.0)?;
+                Ok((saved.1, saved.2, saved.3, saved.4))
+            },
+        ))
+    })();
+    match setup {
+        Ok((handles, handle, explicit, permit, closed_flag, job, work)) => {
+            spawn_keepass_op(scope, &state, job, work, move |scope, result| {
+                // Held until state installation below has run.
+                let _permit = permit;
+                // Closed always rejects with `VAEL_KEEPASS_CLOSED`, even
+                // if the cancelled worker itself failed.
+                if closed_flag.load(Ordering::Acquire) {
+                    let text = encode_error(&BindingError::Keepass(KeePassError::closed()));
+                    return json_outcome(scope, Ok(text));
+                }
+                let text = match result.and_then(|(write_options, version, rounds, compression)| {
+                    with_entry(&handles, handle, |entry| {
+                        if let Ok(vault) = entry.vault_mut() {
+                            vault.apply_saved_format(write_options, version, rounds, compression);
+                        }
+                        if let Some(input) = &explicit {
+                            entry.set_credentials(input.clone());
+                        }
+                        Ok(())
+                    })?;
+                    Ok(json::ok_unit())
+                }) {
+                    Ok(text) => text,
+                    Err(error) => encode_error(&error),
+                };
+                json_outcome(scope, Ok(text))
+            })
+        }
+        Err(error) => {
+            let value = json_outcome(scope, Ok(encode_error(&error)));
+            resolved_promise_value(scope, value)
+        }
+    }
+}
+
+/// Clones the per-handle write gate an async file-writing worker must
+/// hold across its closed check and `write_vault` call.
+fn write_gate_for(
+    handles: &Arc<Mutex<KeepassState>>,
+    handle: u64,
+) -> Result<Arc<Mutex<()>>, BindingError> {
+    let table = handles.lock().map_err(internal)?;
+    table
+        .write_gate(handle)
+        .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))
+}
+
+/// Takes the per-handle save permit, reserves async-job admission space,
+/// and only then clones the vault snapshot plus the effective credentials
+/// for an async save worker. Admission is measured (and pool compaction
+/// prepared) without cloning, so a rejected reservation never copies the
+/// document. Also returns the handle's closed flag for worker/completion
+/// cancellation checks.
+fn async_snapshot(
+    handles: &Arc<Mutex<KeepassState>>,
+    handle: u64,
+    explicit: &Option<CredentialInput>,
+) -> Result<
+    (
+        CredentialInput,
+        Vault,
+        SaveInflightGuard,
+        PendingJobGuard,
+        Arc<AtomicBool>,
+    ),
+    BindingError,
+> {
+    let permit = acquire_save_permit(handles, handle)?;
+    let closed_flag = {
+        let table = handles.lock().map_err(internal)?;
+        table
+            .closed_flag(handle)
+            .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
+    };
+    let pending = with_entry(handles, handle, |entry| {
+        let credential_bytes = match explicit {
+            Some(input) => credential_reserved_bytes(input),
+            None => entry.pending_reserved_bytes(),
+        };
+        let vault = entry.vault_mut()?;
+        vault.prepare_snapshot()?;
+        Ok(vault.estimated_job_bytes().saturating_add(credential_bytes))
+    })?;
+    let job = PendingJobGuard::try_reserve(Arc::clone(handles), pending)?;
+    let (effective, snapshot) = with_entry(handles, handle, |entry| {
+        let effective = entry.effective_credentials(explicit.as_ref())?;
+        let vault = entry.vault_mut()?;
+        Ok((effective, vault.snapshot()))
+    })?;
+    Ok((effective, snapshot, permit, job, closed_flag))
+}
+
 deno_core::extension!(
     vaeljs_keepass,
     ops = [
         op_vael_keepass_call,
         op_vael_keepass_open,
         op_vael_keepass_open_file,
-        op_vael_keepass_save_sync,
-        op_vael_keepass_save,
-        op_vael_keepass_save_file_sync,
-        op_vael_keepass_save_file,
+        op_vael_keepass_open_handle,
+        op_vael_keepass_to_bytes_sync,
+        op_vael_keepass_to_bytes,
+        op_vael_keepass_save_bound,
+        op_vael_keepass_save_as,
         op_vael_keepass_reveal_attachment,
     ],
     state = |state| {
@@ -2902,12 +3445,12 @@ mod tests {
             r#"
             const {
                 op_vael_keepass_call,
-                op_vael_keepass_save_sync,
+                op_vael_keepass_to_bytes_sync,
             } = Deno.core.ops;
             const created = JSON.parse(op_vael_keepass_call(0, "create", [{ name: "unit-test" }]));
             if (!created.ok) throw new Error(created.message);
             globalThis.__handle = created.value;
-            const saved = op_vael_keepass_save_sync(
+            const saved = op_vael_keepass_to_bytes_sync(
                 globalThis.__handle,
                 { password: "pw" },
                 undefined,
@@ -2937,7 +3480,7 @@ mod tests {
                     { password: "pw" },
                     undefined,
                 ).then((res) => { globalThis.__deadOpen = JSON.parse(res); });
-                Deno.core.ops.op_vael_keepass_save(
+                Deno.core.ops.op_vael_keepass_to_bytes(
                     globalThis.__handle,
                     { password: "pw" },
                     undefined,

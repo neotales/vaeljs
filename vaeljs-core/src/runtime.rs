@@ -381,6 +381,7 @@ fn process_env_snapshot_key_valid(key: &str) -> bool {
 /// Win32 per-drive working-directory key (`=C:`): the one legal
 /// `=`-containing environment key, read by `path.win32.resolve`.
 #[cfg(feature = "node-compat")]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn is_win32_drive_cwd_key(key: &str) -> bool {
     let bytes = key.as_bytes();
     bytes.len() == 3 && bytes[0] == b'=' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'

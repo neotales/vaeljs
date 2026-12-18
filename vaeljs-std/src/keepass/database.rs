@@ -2,8 +2,9 @@
 //!
 //! This module owns the document model, redacted snapshots, reveal helpers,
 //! tree edits, recycle/purge policy, history trimming, binary-pool compaction,
-//! merge, search, and byte `open`/`save`. It has no path strings, no engine
-//! types, and no credentials retained on the handle.
+//! merge, search, and byte `open`/`save`. It has no path strings and no engine
+//! types. Retained credentials and bound paths live on
+//! [`super::HandleEntry`], not on the vault document itself.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1227,15 +1228,44 @@ impl Vault {
         credentials: &mut KdbxCredentials,
         options: &SaveOptions,
     ) -> Result<Vec<u8>, KeePassError> {
+        let result = self.save_with_result(credentials, options)?;
+        let (bytes, write_options, version, rounds, compression) = result.into_saved();
+        self.apply_saved_format(write_options, version, rounds, compression);
+        Ok(bytes)
+    }
+
+    /// Serializes the document without mutating this vault's format state.
+    ///
+    /// The returned [`SaveResult`] carries the bytes plus the format state
+    /// the save *would* install (`loaded_version`, KDBX 3 rounds/compression,
+    /// and any changed writer settings). Callers that write the bytes to a
+    /// file must apply that state only after the write succeeds (see
+    /// [`Vault::apply_saved_format`]), so a failed
+    /// `saveAsSync(badPath, undefined, { preset: "kdbx3" })` can never
+    /// downgrade a live KDBX 4.1 vault before the write is even attempted.
+    /// Binary-pool compaction still runs on `self` (it only removes
+    /// attachments already deleted from the document).
+    ///
+    /// # Errors
+    ///
+    /// See [`Vault::save`].
+    pub fn serialize_preview(
+        &mut self,
+        credentials: &mut KdbxCredentials,
+        options: &SaveOptions,
+    ) -> Result<SaveResult, KeePassError> {
         self.save_with_result(credentials, options)
-            .map(|result| result.bytes)
     }
 
     /// Saves the document and reports whether the writer settings changed.
     ///
     /// Used by the async bindings so they can store the effective writer
     /// settings on the live handle after a successful worker return without
-    /// overwriting concurrent edits with the stale snapshot.
+    /// overwriting concurrent edits with the stale snapshot. This method
+    /// does **not** mutate `self`'s format state; apply the result with
+    /// [`Vault::apply_saved_format`] once the bytes are durably written
+    /// (or returned). [`Vault::save`] is the applying form for callers
+    /// whose success condition is serialization itself.
     ///
     /// # Errors
     ///
@@ -1280,30 +1310,24 @@ impl Vault {
             KdbxFile::save_kdbx3(&self.db, &mut output, credentials, kdbx3, &self.limits.read)
                 .map_err(KeePassError::from_kdbx)?;
             let version = KdbxVersion::Kdbx3;
-            self.loaded_version = Some(version.as_str());
-            self.kdbx3_rounds = Some(kdbx3.aes_kdf_rounds);
-            self.kdbx3_compression = Some(kdbx3.compression);
             return Ok(SaveResult {
                 bytes: output,
                 write_options: None,
                 loaded_version: Some(version.as_str()),
-                kdbx3_rounds: self.kdbx3_rounds,
-                kdbx3_compression: self.kdbx3_compression,
+                kdbx3_rounds: Some(kdbx3.aes_kdf_rounds),
+                kdbx3_compression: Some(kdbx3.compression),
             });
         }
         let write = write_options_from_existing(self.write_options_or_source(), options);
         let mut output = Vec::new();
         KdbxFile::save(&self.db, &mut output, credentials, write, &self.limits.read)
             .map_err(KeePassError::from_kdbx)?;
-        // Apply the written 4.1 label only after serialization succeeds so a
-        // failed save cannot convert a 3.1 handle or clear its KDBX 3 params.
+        // The 4.1 label and any changed writer settings are reported in
+        // the result only; the caller applies them after the bytes are
+        // durably written or returned, never here.
         let version = KdbxVersion::Kdbx4;
-        self.loaded_version = Some(version.as_str());
-        self.kdbx3_rounds = None;
-        self.kdbx3_compression = None;
         let store_write_options =
             if options.preset != SavePreset::Preserve || !options.overrides.is_empty() {
-                self.write_options = Some(write);
                 Some(write)
             } else {
                 None
@@ -1386,6 +1410,26 @@ impl Vault {
     /// while the save ran are preserved.
     pub fn store_write_options(&mut self, write: KdbxWriteOptions) {
         self.write_options = Some(write);
+    }
+
+    /// Applies the full format state of a save whose bytes were durably
+    /// written (or returned): changed writer settings plus the
+    /// `loaded_version` / KDBX 3 parameters from [`SaveResult::into_saved`].
+    ///
+    /// File-saving callers must call this only after `write_vault`
+    /// succeeds; calling it earlier would let a failed write permanently
+    /// restamp the live vault (e.g. downgrade KDBX 4.1 to 3.1).
+    pub fn apply_saved_format(
+        &mut self,
+        write_options: Option<KdbxWriteOptions>,
+        version: Option<&str>,
+        rounds: Option<u64>,
+        compression: Option<KdbxCompression>,
+    ) {
+        if let Some(write_options) = write_options {
+            self.store_write_options(write_options);
+        }
+        self.store_saved_format(version, rounds, compression);
     }
 
     /// Applies the format state from a save that ran on a snapshot.

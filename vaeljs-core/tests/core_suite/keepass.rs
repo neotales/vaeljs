@@ -55,14 +55,10 @@ if (JSON.stringify(registered) !== JSON.stringify(expected)) {
 for (const name of expected) {
     if (keepass[name] !== registry[name]) throw Error(`${name} identity mismatch`);
 }
-let constructed = false;
-try {
-    new keepass.Database();
-    constructed = true;
-} catch (error) {
-    if (!(error instanceof TypeError)) throw error;
-}
-if (constructed) throw Error("Database must not be constructable");
+const constructedDb = new keepass.Database();
+if (constructedDb.opened !== true || constructedDb.closed !== false) throw Error("new Database() must be immediately open");
+constructedDb.close();
+if (constructedDb.opened !== false || constructedDb.closed !== true) throw Error("close must clear opened");
 const db = keepass.create({ name: "vault" });
 if (db.closed !== false) throw Error("new database is closed");
 if (Object.keys(db).length !== 0) throw Error("Database has enumerable own keys");
@@ -118,9 +114,9 @@ const json = JSON.stringify(db.toJSON());
 for (const canary of [password, "mail-canary", "alice-canary", "notes-canary"]) {{
     if (rendered.includes(canary) || json.includes(canary)) throw Error("handle leaked a secret");
 }}
-const bytes = db.saveSync({{ password }});
+const bytes = db.toBytesSync({{ password }});
 if (!(bytes instanceof Uint8Array) || bytes.length === 0) throw Error("saveSync bytes");
-const asyncBytes = await db.save({{ password }});
+const asyncBytes = await db.toBytes({{ password }});
 if (!(asyncBytes instanceof Uint8Array) || asyncBytes.length === 0) throw Error("async save bytes");
 const asyncDb = await open(asyncBytes, {{ password }});
 if (asyncDb.revealPassword(entry.uuid) !== password) throw Error("async open round trip");
@@ -253,7 +249,7 @@ function expectTypeError(fn, label) {
     throw Error(label + ": expected TypeError");
 }
 const db = create();
-const bytes = db.saveSync({ password: "password" });
+const bytes = db.toBytesSync({ password: "password" });
 expectTypeError(() => create({ unknown: true }), "unknown key");
 expectTypeError(() => create(null), "null options");
 expectTypeError(() => create([]), "array options");
@@ -283,12 +279,12 @@ fn async_save_preserves_writer_settings() {
 import {{ create, openSync }} from "vael:keepass";
 const password = "{CANARY}";
 const seed = create();
-const aes = seed.saveSync({{ password }}, {{ preset: "compatible" }});
+const aes = seed.toBytesSync({{ password }}, {{ preset: "compatible" }});
 seed.close();
 const db = openSync(aes, {{ password }});
 if (db.meta().loadedKdf !== "aes") throw Error(`expected aes-kdf, got ${{db.meta().loadedKdf}}`);
-await db.save({{ password }}, {{ preset: "recommended" }});
-const after = db.saveSync({{ password }});
+await db.toBytes({{ password }}, {{ preset: "recommended" }});
+const after = db.toBytesSync({{ password }});
 db.close();
 const reopened = openSync(after, {{ password }});
 if (reopened.meta().loadedKdf !== "argon2id") {{
@@ -314,7 +310,7 @@ function expectTypeError(fn, label) {
     throw Error(label + ": expected TypeError");
 }
 const owner = create();
-const bytes = owner.saveSync({ password: "password" });
+const bytes = owner.toBytesSync({ password: "password" });
 owner.close();
 expectTypeError(
     () => openSync(new Uint8Array(new SharedArrayBuffer(8)), { password: "password" }),
@@ -383,7 +379,7 @@ let missing = false;
 try {{ db.totp(entry.uuid, 59); }}
 catch (error) {{ if (error.code !== "VAEL_KEEPASS_NOT_FOUND") throw error; missing = true; }}
 if (!missing) throw Error("totp survived clearOtp");
-const bytes = db.saveSync({{ password }});
+const bytes = db.toBytesSync({{ password }});
 db.close();
 const reopened = openSync(bytes, {{ password }});
 if (reopened.listEntries()[0].hasOtp) throw Error("saved file kept OTP");
@@ -414,12 +410,12 @@ const password = "{CANARY}";
 const db = create();
 const root = db.rootGroup();
 db.createEntry(root.uuid, {{ title: "file", password }});
-db.saveFileSync({destination}, {{ password }});
+db.saveAsSync({destination}, {{ password }});
 const reopened = openFileSync({destination}, {{ password }});
 if (reopened.revealPassword(reopened.listEntries()[0].uuid) !== password) throw Error("file round trip");
 if ({symlink_created}) {{
     let unsafe = false;
-    try {{ db.saveFileSync({link}, {{ password }}); }}
+    try {{ db.saveAsSync({link}, {{ password }}); }}
     catch (error) {{ if (error.code !== "VAEL_KEEPASS_UNSAFE_PATH") throw error; unsafe = true; }}
     if (!unsafe) throw Error("symlink destination accepted");
 }}
@@ -465,4 +461,238 @@ fn create_test_symlink(destination: &std::path::Path, link: &std::path::Path) ->
 fn create_test_symlink(destination: &std::path::Path, link: &std::path::Path) -> bool {
     let _ = (destination, link);
     false
+}
+
+#[test]
+fn constructable_database_pending_try_and_bound_save_flows() {
+    run_js(
+        r#"
+import { Database, create } from "vael:keepass";
+import { Fail, Ok, isFail, isOk, isResult } from "vael:results";
+import * as fs from "vael:fs";
+
+const password = "pw-constructable";
+const seed = create();
+seed.createEntry(seed.rootGroup().uuid, { title: "mail", password: "entry-pw" });
+const bytes = seed.toBytesSync({ password });
+seed.close();
+
+const empty = new Database();
+if (!empty.opened || empty.closed) throw Error("new Database() must be open");
+empty.close();
+
+const pending = new Database(bytes, { password: "wrong" });
+if (pending.opened || pending.closed) throw Error("pending handle state");
+let notOpen = false;
+try { pending.meta(); } catch (error) {
+    if (error.code === "VAEL_KEEPASS_INVALID" && error.message.includes("not open")) notOpen = true;
+    else throw error;
+}
+if (!notOpen) throw Error("pending meta must throw VAEL_KEEPASS_INVALID not-open");
+const failed = pending.tryOpenSync();
+if (!isResult(failed) || !isFail(failed) || !(failed instanceof Fail)) throw Error("tryOpenSync must be a genuine Fail");
+if (failed.ok !== false || failed.failed !== true || failed.error.code !== "VAEL_KEEPASS_AUTH") throw Error("Fail shape");
+if (failed.then !== undefined) throw Error("Fail must not be thenable");
+pending.close();
+
+const db = new Database(bytes, { password });
+const opened = await db.tryOpen();
+if (!isOk(opened) || !(opened instanceof Ok) || opened.value !== undefined) throw Error("tryOpen must be a genuine Ok");
+if (!db.opened) throw Error("db must be opened after tryOpen");
+if (db.findEntryByPath("mail") === null) throw Error("entry missing after open");
+const retained = db.tryToBytesSync();
+if (!retained.ok || !(retained.value instanceof Uint8Array)) throw Error("tryToBytesSync retained");
+const explicit = await db.toBytes({ password });
+if (!(explicit instanceof Uint8Array)) throw Error("async toBytes");
+db.close();
+
+let disposed;
+{
+    await using handle = new Database(bytes, { password });
+    disposed = handle;
+    await handle.open();
+    if (!handle.opened) throw Error("await using handle must open");
+}
+if (!disposed.closed || disposed.opened) throw Error("await using must close");
+
+const dir = fs.mkdtempSync();
+try {
+    const vault = dir + "/vault.kdbx";
+    const created = new Database();
+    created.saveAsSync(vault, { password });
+    created.createEntry(created.rootGroup().uuid, { title: "bound-entry" });
+    created.saveSync();
+    created.close();
+    const fromFile = new Database(vault, { password });
+    if (fromFile.opened) throw Error("file handle must start pending");
+    fromFile.openSync();
+    if (fromFile.findEntryByPath("bound-entry") === null) throw Error("bound save roundtrip");
+    const saved = await fromFile.trySave();
+    if (!isOk(saved)) throw Error("trySave retained must be Ok");
+    fromFile.close();
+    const unbound = new Database();
+    const unboundFail = unbound.trySaveSync();
+    if (!isFail(unboundFail) || unboundFail.error.code !== "VAEL_KEEPASS_INVALID") throw Error("unbound trySaveSync must Fail");
+    unbound.close();
+} finally {
+    fs.rmSync(dir, { recursive: true });
+}
+"#,
+    );
+}
+
+#[test]
+fn r2_polish_regressions_envelope_concurrency_and_format() {
+    run_js(
+        r#"
+import { Database, KeePassError, create, openFileSync, openSync } from "vael:keepass";
+import * as fs from "vael:fs";
+
+const password = "pw-r2-core";
+const seed = create();
+seed.createEntry(seed.rootGroup().uuid, { title: "mail", password: "entry-pw" });
+const bytes = seed.toBytesSync({ password });
+seed.close();
+
+// Object.prototype envelope poisoning cannot forge limit/reason or rename
+// the error into a TypeError.
+try {
+    Object.prototype.limit = { parameter: "argon2Memory", actual: 1, maximum: 2 };
+    Object.prototype.reason = "poisoned";
+    Object.prototype.name = "TypeError";
+    const wrong = new Database(bytes, { password: "wrong-r2" });
+    const fail = wrong.tryOpenSync();
+    if (!fail.failed || fail.error.code !== "VAEL_KEEPASS_AUTH") throw Error("poisoned tryOpenSync");
+    if (Object.prototype.hasOwnProperty.call(fail.error, "limit")) throw Error("forged limit");
+    if (Object.prototype.hasOwnProperty.call(fail.error, "reason")) throw Error("forged reason");
+    if (fail.error.name !== "KeePassError") throw Error("forged name");
+    wrong.close();
+} finally {
+    delete Object.prototype.limit;
+    delete Object.prototype.reason;
+    delete Object.prototype.name;
+}
+
+// Error[Symbol.hasInstance] poisoning cannot suppress or spoof detection.
+{
+    const db = new Database(bytes, { password });
+    db.openSync();
+    try {
+        Object.defineProperty(Error, Symbol.hasInstance, { configurable: true, writable: true, value: () => false });
+        let caught;
+        try { db.tryToBytesSync({ password: "" }); } catch (e) { caught = e; }
+        if (caught) throw Error(`tryToBytesSync rethrew under hasInstance=false: ${caught}`);
+        const failAgain = db.tryToBytesSync({ password: "" });
+        if (!failAgain.failed) throw Error("tryToBytesSync must Fail under hasInstance=false");
+        Object.defineProperty(Error, Symbol.hasInstance, { configurable: true, writable: true, value: () => true });
+        const fake = Object.setPrototypeOf({}, KeePassError.prototype);
+        if (fake instanceof KeePassError) throw Error("forged instanceof under hasInstance=true");
+    } finally {
+        delete Error[Symbol.hasInstance];
+        db.close();
+    }
+}
+
+// Resizable views are rejected without invoking a shadowed buffer getter.
+{
+    let called = false;
+    const view = new Uint8Array(new ArrayBuffer(16, { maxByteLength: 16 }));
+    Object.defineProperty(view, "buffer", { configurable: true, get() { called = true; throw Error("evil"); } });
+    let caught;
+    try { new Database(view, { password }); } catch (e) { caught = e; }
+    if (!(caught instanceof TypeError)) throw Error("resizable view must TypeError");
+    if (called) throw Error("shadowed buffer getter invoked");
+}
+
+// Prototype-laundered Date rejected as credentials.
+{
+    const evil = Object.setPrototypeOf(new Date(), null);
+    evil.password = password;
+    let caught;
+    try { new Database(bytes, evil); } catch (e) { caught = e; }
+    if (!(caught instanceof TypeError)) throw Error("laundered Date credentials must TypeError");
+}
+
+const dir = fs.mkdtempSync();
+try {
+    const vault = dir + "/vault.kdbx";
+    const db = new Database();
+    db.saveAsSync(vault, { password });
+    if (db.meta().loadedVersion !== "4.1") throw Error("expected a 4.1 vault after saveAsSync");
+    let caught;
+    try { db.saveAsSync(dir + "/missing/v.kdbx", undefined, { preset: "kdbx3" }); } catch (e) { caught = e; }
+    if (!(caught instanceof KeePassError)) throw Error("failed kdbx3 saveAsSync must throw KeePassError");
+    if (db.meta().loadedVersion !== "4.1") throw Error("failed kdbx3 write downgraded the vault");
+
+    // Overlapping saves are rejected; close cancels an in-flight save.
+    const flight = db.save();
+    let busy;
+    try { db.saveSync(); } catch (e) { busy = e; }
+    if (!busy || busy.code !== "VAEL_KEEPASS_INVALID") throw Error("saveSync during async save must be VAEL_KEEPASS_INVALID");
+    db.close();
+    let cancelled;
+    try { await flight; } catch (e) { cancelled = e; }
+    if (!cancelled || cancelled.code !== "VAEL_KEEPASS_CLOSED") throw Error("close during save must reject VAEL_KEEPASS_CLOSED");
+
+    const reopened = openFileSync(vault, { password });
+    if (reopened.meta().loadedVersion !== "4.1") throw Error("persisted vault must remain 4.1");
+    reopened.close();
+} finally {
+    fs.rmSync(dir, { recursive: true });
+}
+"#,
+    );
+}
+
+#[test]
+fn prototype_laundered_string_iterator_rejected_on_v8() {
+    run_js(
+        r#"
+import { create } from "vael:keepass";
+const laundered = Object.setPrototypeOf("abc"[Symbol.iterator](), null);
+let createErr;
+try { create(laundered); } catch (e) { createErr = e; }
+if (!(createErr instanceof TypeError)) throw Error("laundered string iterator create options must TypeError");
+const db = create();
+let bytesErr;
+try { db.toBytesSync({ password: "pw" }, laundered); } catch (e) { bytesErr = e; }
+if (!(bytesErr instanceof TypeError)) throw Error("laundered string iterator save options must TypeError");
+let credsErr;
+try { db.toBytesSync(laundered); } catch (e) { credsErr = e; }
+if (!(credsErr instanceof TypeError)) throw Error("laundered string iterator credentials must TypeError");
+db.close();
+"#,
+    );
+}
+
+#[test]
+fn weakset_add_tamper_before_keepass_import_does_not_hijack_results_on_v8() {
+    // No static `vael:keepass`/`vael:results` import: tamper first, then
+    // resolve both through the registry. Eager bootstrap of
+    // `vael:results` (before any user code) means the installer already
+    // ran under pristine globals, so the poisoned `WeakSet.prototype.add`
+    // cannot hijack `Ok` branding.
+    run_js(
+        r#"
+const originalAdd = WeakSet.prototype.add;
+WeakSet.prototype.add = function () { throw new Error("weakset-add hijack"); };
+let db;
+try {
+    const keepass = Vael.getBuiltInModule("vael:keepass");
+    if (!keepass || typeof keepass.create !== "function") throw Error("keepass registry missing");
+    const results = Vael.getBuiltInModule("vael:results");
+    db = keepass.create();
+    const result = db.tryToBytesSync({ password: "pw-tamper" });
+    if (!results.isResult(result)) throw Error("tryToBytesSync result must be a genuine Result after WeakSet tamper");
+    if (!results.isOk(result)) throw Error("tryToBytesSync result must be Ok after WeakSet tamper");
+    if (result.ok !== true || result.failed !== false || result.status !== "ok") throw Error("Ok flags after tamper");
+    if (!(result.value instanceof Uint8Array) || result.value.length === 0) throw Error("Ok value after tamper");
+    if (result.tuple[0] !== null || !(result.tuple[1] instanceof Uint8Array)) throw Error("Ok tuple after tamper");
+    if (result.valueOrThrow() !== result.value) throw Error("valueOrThrow after tamper");
+} finally {
+    WeakSet.prototype.add = originalAdd;
+    if (db) db.close();
+}
+"#,
+    );
 }

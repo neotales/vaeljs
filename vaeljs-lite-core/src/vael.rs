@@ -804,6 +804,9 @@ pub(super) fn install<'js>(
                     objectGetOwnPropertyDescriptor: Object.getOwnPropertyDescriptor,
                     arrayIsArray: Array.isArray,
                     hasOwn: bind(Object.prototype.hasOwnProperty),
+                    objectSetPrototypeOf: Object.setPrototypeOf,
+                    symbolHasInstance: Symbol.hasInstance,
+                    Array: Array,
                     objectToString: bind(Object.prototype.toString),
                     functionHasInstance: Function.prototype[Symbol.hasInstance],
                     stringToWellFormed:
@@ -1617,6 +1620,17 @@ pub(super) fn install<'js>(
         list: RefCell::new(Persistent::save(ctx, list)),
     })
     .map_err(|_| rquickjs::Error::Unknown)?;
+
+    // `vael:keepass` eagerly resolves `vael:results` `ok`/`fail` at its
+    // first import so later guest poisoning cannot break `try*` Result
+    // construction. Build the results module now, in the pristine
+    // startup window before any user code runs, so that import-time
+    // resolution never evaluates the results installer under poisoned
+    // globals. Failure is ignored here; lazy resolution can retry.
+    #[cfg(all(feature = "vael-keepass", feature = "vael-results"))]
+    {
+        let _ = ensure_results(ctx);
+    }
 
     let vael = Object::new(ctx.clone())?;
     vael.prop("engine", "vael-lite")?;

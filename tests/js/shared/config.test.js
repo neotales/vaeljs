@@ -222,7 +222,7 @@ test("vael:config/keepass roundtrip via vael:keepass-created vault", () => {
     const db = createKeepass();
     const group = db.createGroup(db.rootGroup().uuid, { name: "database" });
     db.createEntry(group.uuid, { title: "primary", username: "svc", password: "s3cr3t-pw" });
-    db.saveFileSync(vault, { password: "vault-password" });
+    db.saveAsSync(vault, { password: "vault-password" });
     db.close();
 
     const cfg = buildConfigSync({ sources: [
@@ -927,7 +927,7 @@ test("Object.prototype password/secret setters cannot exfiltrate KeePass credent
     const db = createKeepass();
     const group = db.createGroup(db.rootGroup().uuid, { name: "database" });
     db.createEntry(group.uuid, { title: "primary", username: "svc", password: "s3cr3t-pw" });
-    db.saveFileSync(vault, { password: "vault-password" });
+    db.saveAsSync(vault, { password: "vault-password" });
     db.close();
 
     const seen = [];
@@ -975,7 +975,7 @@ test("Object.prototype data pollution cannot inject KeePass credentials or secre
     const db = createKeepass();
     const group = db.createGroup(db.rootGroup().uuid, { name: "database" });
     db.createEntry(group.uuid, { title: "primary", password: "entry-secret" });
-    db.saveFileSync(vault, { password: "correct-horse" });
+    db.saveAsSync(vault, { password: "correct-horse" });
     db.close();
 
     Object.prototype.password = "correct-horse";
@@ -1141,7 +1141,7 @@ test("tampered Array/Object toJSON cannot observe KeePass creds or strip secret 
     const db = createKeepass();
     const group = db.createGroup(db.rootGroup().uuid, { name: "database" });
     db.createEntry(group.uuid, { title: "primary", username: "svc", password: "s3cr3t-pw" });
-    db.saveFileSync(vault, { password: "vault-password" });
+    db.saveAsSync(vault, { password: "vault-password" });
     db.close();
 
     let hits = 0;
@@ -1177,7 +1177,7 @@ test("tampered Array/Object index setters cannot observe payloads or corrupt cop
     const db = createKeepass();
     const group = db.createGroup(db.rootGroup().uuid, { name: "database" });
     db.createEntry(group.uuid, { title: "primary", password: "s3cr3t-pw" });
-    db.saveFileSync(vault, { password: "vault-password" });
+    db.saveAsSync(vault, { password: "vault-password" });
     db.close();
 
     let hits = 0;

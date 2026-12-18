@@ -270,6 +270,19 @@ impl KeePassError {
         Self::new(KeePassErrorCode::Closed, "KDBX database is closed")
     }
 
+    /// Creates the fixed not-open (pending) error.
+    ///
+    /// `VAEL_KEEPASS_INVALID` (not `VAEL_KEEPASS_CLOSED`) distinguishes a
+    /// pending `new Database(path, credentials)` handle that was never opened
+    /// from a handle that was opened and then closed.
+    #[must_use]
+    pub fn not_open() -> Self {
+        Self::new(
+            KeePassErrorCode::Invalid,
+            "KDBX database is not open; call open() or openSync() first",
+        )
+    }
+
     /// Creates the fixed internal error.
     #[must_use]
     pub fn internal() -> Self {

@@ -496,7 +496,9 @@ mod path;
     feature = "vael-freebsd",
     feature = "vael-os-facades",
     feature = "vael-win32",
-    feature = "vael-win32-pe"
+    feature = "vael-win32-pe",
+    feature = "vael-keepass",
+    feature = "node-compat"
 ))]
 mod plain_object;
 #[cfg(any(

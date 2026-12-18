@@ -128,14 +128,14 @@ fn key_file_only_and_password_plus_key_file_round_trip() {
         .expect("entry");
     let mut creds = build_credentials(&CredentialInput {
         password: None,
-        key_file: Some(key.clone()),
+        key_file: Some(zeroize::Zeroizing::new(key.clone())),
         key_file_path: None,
     })
     .expect("key credentials");
     let bytes = vault.save(&mut creds, &recommended()).expect("save");
     let mut reopen = build_credentials(&CredentialInput {
         password: None,
-        key_file: Some(key.clone()),
+        key_file: Some(zeroize::Zeroizing::new(key.clone())),
         key_file_path: None,
     })
     .expect("key credentials");
@@ -147,18 +147,18 @@ fn key_file_only_and_password_plus_key_file_round_trip() {
 
     let mut both = build_credentials(&CredentialInput {
         password: Some(PASSWORD.to_owned()),
-        key_file: Some(
+        key_file: Some(zeroize::Zeroizing::new(
             b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec(),
-        ),
+        )),
         key_file_path: None,
     })
     .expect("both credentials");
     let bytes = vault.save(&mut both, &recommended()).expect("save");
     let mut reopen = build_credentials(&CredentialInput {
         password: Some(PASSWORD.to_owned()),
-        key_file: Some(
+        key_file: Some(zeroize::Zeroizing::new(
             b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec(),
-        ),
+        )),
         key_file_path: None,
     })
     .expect("both credentials");
@@ -169,14 +169,14 @@ fn key_file_only_and_password_plus_key_file_round_trip() {
 fn rejected_key_file_forms() {
     let empty = build_credentials(&CredentialInput {
         password: None,
-        key_file: Some(Vec::new()),
+        key_file: Some(zeroize::Zeroizing::new(Vec::new())),
         key_file_path: None,
     })
     .expect_err("empty key file");
     assert_eq!(empty.code(), KeePassErrorCode::Invalid);
     let oversized = build_credentials(&CredentialInput {
         password: None,
-        key_file: Some(vec![0u8; 64 * 1024 + 1]),
+        key_file: Some(zeroize::Zeroizing::new(vec![0u8; 64 * 1024 + 1])),
         key_file_path: None,
     })
     .expect_err("oversized key file");
@@ -1201,7 +1201,7 @@ fn merge_respects_the_entry_budget() {
 fn secret_inputs_debug_is_redacted() {
     let credentials_input = CredentialInput {
         password: Some(CANARY.to_owned()),
-        key_file: Some(vec![9u8; 32]),
+        key_file: Some(zeroize::Zeroizing::new(vec![9u8; 32])),
         key_file_path: None,
     };
     let debug = format!("{credentials_input:?}");
@@ -1567,4 +1567,111 @@ fn incremental_json_cap_includes_envelope_overhead() {
         vault.history_json(&entry.uuid).expect("stream history"),
         vaeljs_std::keepass::json::ok_entry_list(&history).expect("history json")
     );
+}
+
+#[test]
+fn serialize_preview_does_not_mutate_live_format_before_write() {
+    // A failed file write after serialization must not re-stamp the live
+    // vault: serialize_preview reports the kdbx3 format without applying
+    // it, and a subsequent applying save still writes KDBX 4.1.
+    let mut vault = create_vault();
+    let mut creds = credentials();
+    let bytes41 = vault.save(&mut creds, &recommended()).expect("save 4.1");
+    let mut opened = open(&bytes41, Limits::standard()).expect("open 4.1");
+    assert_eq!(opened.meta().loaded_version, Some("4.1"));
+
+    let mut creds = credentials();
+    let preview = opened
+        .serialize_preview(
+            &mut creds,
+            &SaveOptions {
+                preset: SavePreset::Kdbx3,
+                overrides: SaveOverrides::default(),
+            },
+        )
+        .expect("kdbx3 preview");
+    let (preview_bytes, _, preview_version, _, _) = preview.into_saved();
+    assert_eq!(preview_version, Some("3.1"));
+    assert_eq!(
+        open(&preview_bytes, Limits::standard())
+            .expect("open preview")
+            .meta()
+            .loaded_version,
+        Some("3.1")
+    );
+    // The live vault is untouched by the preview.
+    assert_eq!(opened.meta().loaded_version, Some("4.1"));
+
+    // Simulating the failed write (no apply) followed by a normal save
+    // still produces KDBX 4.1 bytes.
+    let mut creds = credentials();
+    let bytes = opened
+        .save(&mut creds, &recommended())
+        .expect("save after preview");
+    assert_eq!(
+        open(&bytes, Limits::standard())
+            .expect("reopen")
+            .meta()
+            .loaded_version,
+        Some("4.1")
+    );
+}
+
+#[test]
+fn serialize_preview_then_apply_installs_kdbx3_state() {
+    let mut vault = create_vault();
+    let mut creds = credentials();
+    let bytes41 = vault.save(&mut creds, &recommended()).expect("save 4.1");
+    let mut opened = open(&bytes41, Limits::standard()).expect("open 4.1");
+
+    let mut creds = credentials();
+    let preview = opened
+        .serialize_preview(
+            &mut creds,
+            &SaveOptions {
+                preset: SavePreset::Kdbx3,
+                overrides: SaveOverrides::default(),
+            },
+        )
+        .expect("kdbx3 preview");
+    let (bytes, write_options, version, rounds, compression) = preview.into_saved();
+    assert_eq!(opened.meta().loaded_version, Some("4.1"));
+    opened.apply_saved_format(write_options, version, rounds, compression);
+    assert_eq!(opened.meta().loaded_version, Some("3.1"));
+    assert!(!bytes.is_empty());
+}
+
+#[test]
+fn resolve_key_file_once_captures_bytes_and_clears_path() {
+    let dir = std::env::temp_dir().join(format!(
+        "vael-keepass-resolve-{}-{}",
+        std::process::id(),
+        "once"
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let key_path = dir.join("key.bin");
+    std::fs::write(&key_path, [7u8; 32]).expect("write key file");
+    let mut input = CredentialInput {
+        password: Some(PASSWORD.to_owned()),
+        key_file: None,
+        key_file_path: Some(key_path.to_str().expect("path").to_owned()),
+    };
+    vaeljs_std::keepass::resolve_key_file_once(&mut input).expect("resolve once");
+    assert!(
+        input.key_file_path.is_none(),
+        "path must be cleared after resolution"
+    );
+    assert_eq!(input.key_file.as_ref().map_or(0, |bytes| bytes.len()), 32);
+
+    // Rewriting and deleting the file afterwards cannot change the
+    // already-resolved key material.
+    std::fs::write(&key_path, [9u8; 32]).expect("rewrite key file");
+    std::fs::remove_file(&key_path).expect("remove key file");
+    let mut creds = build_credentials(&input).expect("credentials from resolved bytes");
+    let mut vault = create_vault();
+    let bytes = vault.save(&mut creds, &recommended()).expect("save");
+    let mut reopen_creds = build_credentials(&input).expect("reopen credentials");
+    let reopened = Vault::open(&bytes, &mut reopen_creds, Limits::standard()).expect("open");
+    assert_eq!(reopened.meta().loaded_version, Some("4.1"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

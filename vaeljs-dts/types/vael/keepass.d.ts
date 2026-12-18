@@ -17,6 +17,69 @@
  * passes `preset: "recommended"`. Argon2 runs on the calling thread; the
  * synchronous methods therefore block the isolate for the whole KDF.
  *
+ * Construct the `Database` class directly: `new Database()` /
+ * `new Database(createOptions)` is an immediately open empty vault, while
+ * `new Database(pathOrBytes, credentials, openOptions?)` is a pending handle
+ * (`opened === false`) that `open()` / `openSync()` (and their `try*`
+ * `vael:results` forms) open in place. Vault methods on a pending handle
+ * throw `VAEL_KEEPASS_INVALID` with the message "KDBX database is not open;
+ * call open() or openSync() first" (distinct from `VAEL_KEEPASS_CLOSED`).
+ * Credentials passed to the constructor, `open`/`openFile`, or any save are
+ * retained only inside the Rust handle table — never on a JS property — and
+ * are zeroized on `close()`, `[Symbol.dispose]()`, `[Symbol.asyncDispose]()`,
+ * or GC. A `keyFilePath` is resolved exactly once into Rust-owned
+ * zeroizing bytes when the credentials are accepted; retained handles
+ * never re-read the key file, so modifying or deleting it afterwards
+ * cannot change the key used by a later `save()` / `toBytes()`.
+ * `save()` writes the bound file path, `saveAs(path)` writes and
+ * rebinds, and `toBytes()` returns the serialized KDBX bytes; each uses
+ * explicit credentials when given (which then become the retained ones on
+ * success) or the retained credentials otherwise. Every async/sync pair has
+ * `try*` twins returning a genuine `vael:results` `Result` (or a frozen
+ * fallback implementing `ok`/`failed`/`status`/`value`/`error`/`tuple`/
+ * `isOk()`/`isFail()`/`valueOrThrow()` when the embedder compiled without
+ * `vael:results` — `vael:results` is feature-gated in `vaeljs-core` and
+ * `vaeljs-lite-core`, it is not enabled by `vael-keepass` alone); genuine
+ * `TypeError`s still throw/reject in the `try*` forms.
+ *
+ * Concurrency contract: at most one save-shaped operation (`save`,
+ * `saveAs`, `toBytes`, and their sync/`try*` twins) may be in flight per
+ * handle; an overlapping call on the same handle — in any sync/async
+ * combination — throws/rejects `VAEL_KEEPASS_INVALID` ("KDBX database
+ * save already in progress"). Likewise at most one `open()` may be in
+ * flight per pending handle. Closing a handle (`close()` /
+ * `[Symbol.dispose]()` / `[Symbol.asyncDispose]()`) while an async
+ * open/save is in flight cancels it: the worker checks the closed flag
+ * before writing to disk and again at completion, nothing is written or
+ * installed, and the operation rejects `VAEL_KEEPASS_CLOSED` (the `try*`
+ * forms resolve to `Fail` carrying that error).
+ *
+ * @example
+ * ```ts
+ * import { Database } from "vael:keepass";
+ * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+ * const opened = await db.tryOpen();
+ * if (opened.ok) {
+ *   await db.save();
+ * }
+ * db.close();
+ * ```
+ * @example
+ * ```ts
+ * import { Database } from "vael:keepass";
+ * {
+ *   using db = new Database();
+ *   await db.saveAs("/tmp/vault.kdbx", { password: "pw" });
+ *   await db.save();
+ * }
+ * {
+ *   await using db = new Database("/tmp/vault.kdbx", { password: "pw" });
+ *   await db.open();
+ *   const bytes = await db.toBytes();
+ *   void bytes;
+ * }
+ * ```
+
  * @since 0.0.0-alpha.10
  */
 declare module "vael:keepass" {
@@ -77,7 +140,7 @@ declare module "vael:keepass" {
   /**
    * Master-key material. At least one of `password` and `keyFile` is required.
    *
-   * `keyFilePath` is accepted only by `openFile` and `saveFile`. A 32-byte
+   * `keyFilePath` is accepted only by the file helpers (`openFile`, `new Database(path, …)`, `save`, and `saveAs`). A 32-byte
    * `keyFile` is itself the key component. This module does not write XML key
    * files, and it never returns the derived 32-byte component.
    *
@@ -85,7 +148,7 @@ declare module "vael:keepass" {
    * ```ts
    * import { create } from "vael:keepass";
    * const db = create();
-   * const bytes = db.saveSync({ password: "correct horse battery staple" });
+   * const bytes = db.toBytesSync({ password: "correct horse battery staple" });
    * db.close();
    * void bytes;
    * ```
@@ -614,10 +677,203 @@ declare module "vael:keepass" {
   }
 
   /**
-   * A KeePass database handle. Not constructable from JavaScript.
+   * Successful result returned by the `try*` methods. Declares exactly
+   * the members shared by a genuine `vael:results` `Ok` and the frozen
+   * fallback returned when `vael:results` is not compiled in.
+   * @since 0.0.0-alpha.23
+   */
+  export interface KeePassOk<T> {
+    /** Discriminant boolean (`true`). @since 0.0.0-alpha.23 */
+    readonly ok: true;
+    /** Negated discriminant boolean (`false`). @since 0.0.0-alpha.23 */
+    readonly failed: false;
+    /** String status discriminant (`"ok"`). @since 0.0.0-alpha.23 */
+    readonly status: "ok";
+    /** Contained success value. @since 0.0.0-alpha.23 */
+    readonly value: T;
+    /** Always `undefined` on success. @since 0.0.0-alpha.23 */
+    readonly error: undefined;
+    /** Go-style `[null, value]` tuple. @since 0.0.0-alpha.23 */
+    readonly tuple: readonly [null, T];
+    /**
+     * Whether this result is a success (`true`).
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { create } from "vael:keepass";
+     * const db = create();
+     * const result = db.tryToBytesSync({ password: "pw" });
+     * if (result.ok) console.log(result.isOk());
+     * db.close();
+     * ```
+     */
+    isOk(): true;
+    /**
+     * Whether this result is a failure (`false`).
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { create } from "vael:keepass";
+     * const db = create();
+     * const result = db.tryToBytesSync({ password: "pw" });
+     * if (result.ok) console.log(result.isFail());
+     * db.close();
+     * ```
+     */
+    isFail(): false;
+    /**
+     * Return the contained value.
+     * @returns The contained value.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { create } from "vael:keepass";
+     * const db = create();
+     * const result = db.tryToBytesSync({ password: "pw" });
+     * if (result.ok) console.log(result.valueOrThrow().length);
+     * db.close();
+     * ```
+     */
+    valueOrThrow(): T;
+    /**
+     * Return the contained value; `fallback` is ignored on success.
+     * @param fallback Fallback value or lazy `(error) => U` factory.
+     * @returns The contained value.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { create } from "vael:keepass";
+     * const db = create();
+     * const result = db.tryToBytesSync({ password: "pw" });
+     * if (result.ok) console.log(result.valueOr(new Uint8Array()).length);
+     * db.close();
+     * ```
+     */
+    valueOr<U>(
+      fallback: ((error: KeePassError) => U) | (U extends (...args: any[]) => unknown ? never : U),
+    ): T;
+  }
+
+  /**
+   * Failed result returned by the `try*` methods, carrying a
+   * `KeePassError`. Declares exactly the members shared by a genuine
+   * `vael:results` `Fail` and the frozen fallback returned when
+   * `vael:results` is not compiled in.
+   * @since 0.0.0-alpha.23
+   */
+  export interface KeePassFail {
+    /** Discriminant boolean (`false`). @since 0.0.0-alpha.23 */
+    readonly ok: false;
+    /** Negated discriminant boolean (`true`). @since 0.0.0-alpha.23 */
+    readonly failed: true;
+    /** String status discriminant (`"error"`). @since 0.0.0-alpha.23 */
+    readonly status: "error";
+    /**
+     * Accessing `.value` on failure throws the contained `KeePassError`.
+     * @since 0.0.0-alpha.23
+     */
+    readonly value: never;
+    /** Contained `KeePassError` describing the failure. @since 0.0.0-alpha.23 */
+    readonly error: KeePassError;
+    /** Go-style `[error, undefined]` tuple. @since 0.0.0-alpha.23 */
+    readonly tuple: readonly [KeePassError, undefined];
+    /**
+     * Whether this result is a success (`false`).
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { create } from "vael:keepass";
+     * const db = create();
+     * const result = db.tryToBytesSync({ password: "" });
+     * if (result.failed) console.log(result.isOk());
+     * db.close();
+     * ```
+     */
+    isOk(): false;
+    /**
+     * Whether this result is a failure (`true`).
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { create } from "vael:keepass";
+     * const db = create();
+     * const result = db.tryToBytesSync({ password: "" });
+     * if (result.failed) console.log(result.isFail(), result.error.code);
+     * db.close();
+     * ```
+     */
+    isFail(): true;
+    /**
+     * Throw the contained `KeePassError`.
+     * @throws {KeePassError} unconditionally.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { create } from "vael:keepass";
+     * const db = create();
+     * const result = db.tryToBytesSync({ password: "" });
+     * try {
+     *   if (result.failed) result.valueOrThrow();
+     * } catch (error) {
+     *   console.log(error instanceof Error ? error.message : String(error));
+     * }
+     * db.close();
+     * ```
+     */
+    valueOrThrow(): never;
+    /**
+     * Return `fallback`, invoking `fallback(error)` lazily when it is a
+     * function.
+     * @param fallback Fallback value or lazy `(error) => U` factory.
+     * @returns Fallback value.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { create } from "vael:keepass";
+     * const db = create();
+     * const result = db.tryToBytesSync({ password: "" });
+     * if (result.failed) console.log(result.valueOr(new Uint8Array()).length);
+     * db.close();
+     * ```
+     */
+    valueOr<U>(
+      fallback: ((error: KeePassError) => U) | (U extends (...args: any[]) => unknown ? never : U),
+    ): U;
+  }
+
+  /**
+   * Result returned by the `try*` methods: `KeePassOk<T>` on success or
+   * `KeePassFail` carrying a `KeePassError` on failure.
    *
-   * `toString()` and `toJSON()` return a redacted summary with no titles,
-   * usernames, notes, paths, or secrets.
+   * The members declared on `KeePassOk` / `KeePassFail` (`ok`, `failed`,
+   * `status`, `value`, `error`, `tuple`, `isOk()`, `isFail()`,
+   * `valueOrThrow()`, `valueOr()`) are implemented identically by BOTH
+   * the genuine `vael:results` `Result<T, KeePassError>` (`Ok` / `Fail`)
+   * returned when `vael:results` is compiled in AND the frozen fallback
+   * object returned when an embedder compiled `vael:keepass` without
+   * `vael:results`, so callers can rely on the guaranteed
+   * `KeePassResult<T>` members in any feature configuration.
+   *
+   * When `vael:results` is enabled, the returned instance is a genuine
+   * `Ok` / `Fail` (`isResult(r) === true` for
+   * `import("vael:results").isResult`) with the full `Result`
+   * combinators (`map`, `flatMap`, `match`, `recover`, ...). Callers who
+   * want `Result<T, KeePassError>` combinators can narrow via `isResult`
+   * (or branch on `ok` / `isOk()` and call the `vael:results` helpers);
+   * callers that only need the guaranteed members above can use this
+   * type directly in any feature configuration.
+   * @since 0.0.0-alpha.23
+   */
+  export type KeePassResult<T> = KeePassOk<T> | KeePassFail;
+
+  /**
+   * A KeePass database handle.
+   *
+   * Construct it with `new Database()` / `new Database(createOptions)` for an
+   * immediately open empty vault, or `new Database(pathOrBytes, credentials,
+   * openOptions?)` for a pending handle to `open()` later. `toString()` and
+   * `toJSON()` return a redacted summary with no titles, usernames, notes,
+   * paths, or secrets.
    *
    * @example
    * ```ts
@@ -630,18 +886,77 @@ declare module "vael:keepass" {
    * @since 0.0.0-alpha.10
    */
   export class Database {
+    /**
+     * Creates an immediately open empty KDBX 4.1 database (same as `create()`).
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database({ name: "vault" });
+     * db.close();
+     * ```
+     * @since 0.0.0-alpha.10
+     */
+    constructor(options?: CreateOptions);
+    /**
+     * Creates a pending (unopened) handle for a vault file. The credentials
+     * are validated eagerly and retained only inside the Rust handle table
+     * (zeroized on close/dispose/GC) — never on a JS property. Call `open()` /
+     * `openSync()` (or `tryOpen` / `tryOpenSync`) to open it; vault methods
+     * throw `VAEL_KEEPASS_INVALID` ("KDBX database is not open; call open()
+     * or openSync() first") until then.
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     * await db.open();
+     * await db.save();
+     * db.close();
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    constructor(path: string, credentials: KeePassCredentials, options?: OpenOptions);
+    /**
+     * Creates a pending (unopened) handle for in-memory KDBX bytes. The bytes
+     * are cloned into Rust-owned zeroizing storage and wiped on open/close.
+     * @example
+     * ```ts
+     * import { Database, create } from "vael:keepass";
+     * const source = create();
+     * const bytes = source.toBytesSync({ password: "pw" });
+     * source.close();
+     * const db = new Database(bytes, { password: "pw" });
+     * await db.open();
+     * const out = await db.toBytes();
+     * db.close();
+     * void out;
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    constructor(bytes: Uint8Array, credentials: KeePassCredentials, options?: OpenOptions);
     /** Whether `close()` has run. */
     readonly closed: boolean;
     /**
-     * Idempotent. Zeroizes the vault and rejects later methods with `VAEL_KEEPASS_CLOSED`.
+     * Whether the vault is open. A pending `new Database(path, credentials)`
+     * handle is `opened === false` (and `closed === false`) until `open()`
+     * succeeds; a created/opened database is `opened === true`.
+     * @since 0.0.0-alpha.23
+     */
+    readonly opened: boolean;
+    /**
+     * Idempotent. Zeroizes the vault, wipes the retained Rust credentials and
+     * any pending input bytes, and rejects later methods with
+     * `VAEL_KEEPASS_CLOSED`. Closing while an async `open()` / `save()` /
+     * `saveAs()` / `toBytes()` is in flight cancels it: no file is written,
+     * nothing is installed on the handle, and the operation rejects with
+     * `VAEL_KEEPASS_CLOSED` (the `try*` forms resolve to `Fail`).
      *
      * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
      * @throws {KeePassError} for an operational failure; see its `code`.
      * @since 0.0.0-alpha.10
      * @example
      * ```ts
-     * import { create } from "vael:keepass";
-     * const db = create(); db.close();
+     * import { Database } from "vael:keepass";
+     * const db = new Database(); db.close();
      * ```
      */
     close(): void;
@@ -649,19 +964,102 @@ declare module "vael:keepass" {
      * Releases the database. Same as `close()`.
      * @example
      * ```ts
-     * import { create } from "vael:keepass";
+     * import { Database } from "vael:keepass";
      * {
-     *   using db = create();
-     *   void db.closed;
+     *   using db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     *   await db.open();
+     *   void db.opened;
      * }
      * ```
      */
     [Symbol.dispose](): void;
     /**
+     * Async disposal: calls `close()` (zeroizing retained credentials) and
+     * returns a resolved promise.
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * {
+     *   await using db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     *   await db.open();
+     *   void db.opened;
+     * }
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    [Symbol.asyncDispose](): Promise<void>;
+    /**
+     * Opens a pending database created with `new Database(pathOrBytes, credentials)`.
+     * On success `opened` becomes `true`, the pending bytes are wiped, and the
+     * bound path (file-backed) plus retained credentials are kept for
+     * zero-arg `save()` / `toBytes()`. Rejects with `VAEL_KEEPASS_INVALID`
+     * when already open or when another `open()` is already in flight on
+     * this handle, and `VAEL_KEEPASS_CLOSED` when closed (including a
+     * close that lands while the open is in flight).
+     * @throws {TypeError} for an invalid argument type or count.
+     * @throws {KeePassError} for an operational failure; see its `code`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     * await db.open();
+     * db.close();
+     * ```
+     */
+    open(): Promise<void>;
+    /**
+     * Blocking twin of `open`.
+     * @throws {TypeError} for an invalid argument type or count.
+     * @throws {KeePassError} for an operational failure; see its `code`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     * db.openSync();
+     * db.close();
+     * ```
+     */
+    openSync(): void;
+    /**
+     * `try*` form of `open`: resolves to a genuine `vael:results` `Ok` on
+     * success or `Fail` carrying the `KeePassError` (a wrong password stays a
+     * failure — the handle remains pending and unopened). Genuine `TypeError`s
+     * still reject. When `vael:results` is not compiled in, resolves to a
+     * frozen fallback implementing the `KeePassResult` core surface.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "wrong" });
+     * try {
+     *   const result = await db.tryOpen();
+     *   if (result.ok) {}
+     * } finally { db.close(); }
+     * ```
+     */
+    tryOpen(): Promise<KeePassResult<void>>;
+    /**
+     * Synchronous twin of `tryOpen`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     * try {
+     *   const result = db.tryOpenSync();
+     *   if (result.ok) {}
+     * } finally { db.close(); }
+     * ```
+     */
+    tryOpenSync(): KeePassResult<void>;
+    /**
      * Returns metadata without secrets.
      *
      * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
-     * @throws {KeePassError} for an operational failure; see its `code`.
+     * @throws {KeePassError} for an operational failure; see its `code`. A
+     * pending handle throws `VAEL_KEEPASS_INVALID`.
      * @since 0.0.0-alpha.10
      * @example
      * ```ts
@@ -671,65 +1069,196 @@ declare module "vael:keepass" {
      */
     meta(): DatabaseMeta;
     /**
-     * Saves as KDBX 4.1 bytes on the blocking worker pool.
-     *
+     * Saves atomically to the bound file path, using explicit `credentials`
+     * when given or the retained Rust credentials otherwise. Explicit
+     * credentials override for this save and, on success, become the retained
+     * credentials. Throws `VAEL_KEEPASS_INVALID` ("database has no bound
+     * file path; use saveAs() or toBytes()") when there is no bound path.
+     * Saves are serialized per handle: overlapping `save`/`saveAs`/`toBytes`
+     * calls (any sync/async combination) reject/throw
+     * `VAEL_KEEPASS_INVALID` while one is in flight. A failed write never
+     * changes the handle's saved format state.
+     * On Unix the file is `0o600`; on Windows it inherits the directory DACL.
      * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
      * @throws {KeePassError} for an operational failure; see its `code`.
-     * @since 0.0.0-alpha.10
+     * @since 0.0.0-alpha.23
      * @example
      * ```ts
-     * import { create } from "vael:keepass";
-     * const db = create(); const bytes = await db.save({ password: "pw" }); db.close(); void bytes;
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     * await db.open();
+     * await db.save();
+     * db.close();
      * ```
      */
-    save(credentials: KeePassCredentials, options?: KeePassSaveOptions): Promise<Uint8Array>;
+    save(credentials?: KeePassCredentials, options?: KeePassSaveOptions): Promise<void>;
     /**
-     * Blocking twin of `save`. Blocks the isolate for the whole KDF.
-     *
+     * Blocking twin of `save`.
      * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
      * @throws {KeePassError} for an operational failure; see its `code`.
-     * @since 0.0.0-alpha.10
+     * @since 0.0.0-alpha.23
      * @example
      * ```ts
-     * import { create } from "vael:keepass";
-     * const db = create(); const bytes = db.saveSync({ password: "pw" }); db.close(); void bytes;
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     * db.openSync();
+     * db.saveSync();
+     * db.close();
      * ```
      */
-    saveSync(credentials: KeePassCredentials, options?: KeePassSaveOptions): Uint8Array;
+    saveSync(credentials?: KeePassCredentials, options?: KeePassSaveOptions): void;
     /**
-     * Saves and atomically replaces the destination. Native only.
-     *
-     * On Unix the temporary file and the final file are `0o600` (owner-only).
-     * On Windows the file inherits the destination directory's DACL; callers
-     * that need a stricter ACL can apply one with `vael:fs/acl`.
-     *
-     * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
-     * @throws {KeePassError} for an operational failure; see its `code`.
-     * @since 0.0.0-alpha.10
+     * `try*` form of `save`: a `vael:results` `Ok`/`Fail` instead of a throw
+     * for `KeePassError`s. Genuine `TypeError`s still throw/reject.
+     * @since 0.0.0-alpha.23
      * @example
      * ```ts
-     * import { create } from "vael:keepass";
-     * const db = create(); await db.saveFile("/tmp/vault.kdbx", { password: "pw" }); db.close();
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     * try {
+     *   await db.open();
+     *   const result = await db.trySave();
+     *   if (result.ok) {}
+     * } finally { db.close(); }
      * ```
      */
-    saveFile(path: string, credentials: KeePassCredentials, options?: KeePassSaveOptions): Promise<void>;
+    trySave(credentials?: KeePassCredentials, options?: KeePassSaveOptions): Promise<KeePassResult<void>>;
     /**
-     * Blocking twin of `saveFile`.
-     *
-     * On Unix the file is `0o600` (owner-only). On Windows it inherits the
-     * parent directory's DACL; pair with `vael:fs/acl` when a strict ACL is
-     * required.
-     *
-     * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
-     * @throws {KeePassError} for an operational failure; see its `code`.
-     * @since 0.0.0-alpha.10
+     * Synchronous twin of `trySave`.
+     * @since 0.0.0-alpha.23
      * @example
      * ```ts
-     * import { create } from "vael:keepass";
-     * const db = create(); db.saveFileSync("/tmp/vault.kdbx", { password: "pw" }); db.close();
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     * try {
+     *   db.openSync();
+     *   const result = db.trySaveSync();
+     *   if (result.ok) {}
+     * } finally { db.close(); }
      * ```
      */
-    saveFileSync(path: string, credentials: KeePassCredentials, options?: KeePassSaveOptions): void;
+    trySaveSync(credentials?: KeePassCredentials, options?: KeePassSaveOptions): KeePassResult<void>;
+    /**
+     * Saves atomically to an explicit `path` (explicit or retained
+     * credentials; `VAEL_KEEPASS_INVALID` when neither exists) and, on
+     * success, rebinds the bound path so a later zero-arg `save()` writes
+     * there. On Unix the file is `0o600`.
+     * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
+     * @throws {KeePassError} for an operational failure; see its `code`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database();
+     * await db.saveAs("/tmp/vault.kdbx", { password: "pw" });
+     * await db.save();
+     * db.close();
+     * ```
+     */
+    saveAs(path: string, credentials?: KeePassCredentials, options?: KeePassSaveOptions): Promise<void>;
+    /**
+     * Blocking twin of `saveAs`.
+     * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
+     * @throws {KeePassError} for an operational failure; see its `code`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database();
+     * db.saveAsSync("/tmp/vault.kdbx", { password: "pw" });
+     * db.close();
+     * ```
+     */
+    saveAsSync(path: string, credentials?: KeePassCredentials, options?: KeePassSaveOptions): void;
+    /**
+     * `try*` form of `saveAs`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database();
+     * try {
+     *   const result = await db.trySaveAs("/tmp/vault.kdbx", { password: "pw" });
+     *   if (result.ok) {}
+     * } finally { db.close(); }
+     * ```
+     */
+    trySaveAs(path: string, credentials?: KeePassCredentials, options?: KeePassSaveOptions): Promise<KeePassResult<void>>;
+    /**
+     * Synchronous twin of `trySaveAs`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database();
+     * try {
+     *   const result = db.trySaveAsSync("/tmp/vault.kdbx", { password: "pw" });
+     *   if (result.ok) {}
+     * } finally { db.close(); }
+     * ```
+     */
+    trySaveAsSync(path: string, credentials?: KeePassCredentials, options?: KeePassSaveOptions): KeePassResult<void>;
+    /**
+     * Serializes the vault to KDBX bytes (explicit or retained credentials),
+     * without writing any file.
+     * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
+     * @throws {KeePassError} for an operational failure; see its `code`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     * await db.open();
+     * const bytes = await db.toBytes();
+     * db.close();
+     * void bytes;
+     * ```
+     */
+    toBytes(credentials?: KeePassCredentials, options?: KeePassSaveOptions): Promise<Uint8Array>;
+    /**
+     * Blocking twin of `toBytes`.
+     * @throws {TypeError} for an invalid argument type, proxy, accessor, or unknown key.
+     * @throws {KeePassError} for an operational failure; see its `code`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database("/tmp/vault.kdbx", { password: "pw" });
+     * db.openSync();
+     * const bytes = db.toBytesSync();
+     * db.close();
+     * void bytes;
+     * ```
+     */
+    toBytesSync(credentials?: KeePassCredentials, options?: KeePassSaveOptions): Uint8Array;
+    /**
+     * `try*` form of `toBytes`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database();
+     * try {
+     *   const result = await db.tryToBytes({ password: "pw" });
+     *   if (result.ok) {}
+     * } finally { db.close(); }
+     * ```
+     */
+    tryToBytes(credentials?: KeePassCredentials, options?: KeePassSaveOptions): Promise<KeePassResult<Uint8Array>>;
+    /**
+     * Synchronous twin of `tryToBytes`.
+     * @since 0.0.0-alpha.23
+     * @example
+     * ```ts
+     * import { Database } from "vael:keepass";
+     * const db = new Database();
+     * try {
+     *   const result = db.tryToBytesSync({ password: "pw" });
+     *   if (result.ok) {}
+     * } finally { db.close(); }
+     * ```
+     */
+    tryToBytesSync(credentials?: KeePassCredentials, options?: KeePassSaveOptions): KeePassResult<Uint8Array>;
     /**
      * Returns the root group. Its `parentUuid` is `null`.
      *
@@ -1139,13 +1668,15 @@ declare module "vael:keepass" {
   export function create(options?: CreateOptions): Database;
 
   /**
-   * Opens a KDBX byte stream on the blocking worker pool.
+   * Opens a KDBX byte stream on the blocking worker pool. The returned
+   * database retains the credentials in Rust, so `db.toBytes()` and
+   * `db.saveAs(path)` work without re-passing them.
    *
    * @example
    * ```ts
    * import { create } from "vael:keepass";
    * const source = create();
-   * const bytes = source.saveSync({ password: "correct horse battery staple" });
+   * const bytes = source.toBytesSync({ password: "correct horse battery staple" });
    * const opened = await import("vael:keepass").then((m) => m.open(bytes, { password: "correct horse battery staple" }));
    * opened.close();
    * source.close();
@@ -1165,7 +1696,7 @@ declare module "vael:keepass" {
    * ```ts
    * import { create, openSync } from "vael:keepass";
    * const source = create();
-   * const bytes = source.saveSync({ password: "correct horse battery staple" });
+   * const bytes = source.toBytesSync({ password: "correct horse battery staple" });
    * const opened = openSync(bytes, { password: "correct horse battery staple" });
    * opened.close();
    * source.close();
@@ -1180,7 +1711,8 @@ declare module "vael:keepass" {
    * Opens a vault file. Native only; throws in `virtual-fs` mode.
    *
    * The path has the same filesystem authority as `vael:fs`. A symlink is
-   * refused.
+   * refused. The returned database retains the credentials in Rust and binds
+   * the file path, so zero-arg `db.save()` / `db.saveSync()` work immediately.
    *
    * @example
    * ```ts

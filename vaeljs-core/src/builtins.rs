@@ -476,10 +476,17 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
             "return makeBag({{ __proto__: null, \"vael:archive\": (\n{ARCHIVE_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
         ))),
         #[cfg(feature = "vael-keepass")]
-        "keepass" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:keepass\": ((\n{}\n))(makeBag({{ __proto__: null, call: ops.op_vael_keepass_call, save: ops.op_vael_keepass_save, saveSync: ops.op_vael_keepass_save_sync, saveFile: ops.op_vael_keepass_save_file, saveFileSync: ops.op_vael_keepass_save_file_sync, open: ops.op_vael_keepass_open, openFile: ops.op_vael_keepass_open_file, revealAttachment: ops.op_vael_keepass_reveal_attachment, jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapDelete, Promise, promiseThen, symbolToStringTag: Symbol.toStringTag, makeError, makeTypeError, FinalizationRegistry, functionCall, registryRegister, registryUnregister, symbolDispose: Symbol.dispose }})) }});",
-            vaeljs_std::keepass::JS_FACADE
-        ))),
+        "keepass" => Some(cached_lazy_vael!({
+            let results_bridge = if cfg!(feature = "vael-results") {
+                ", getResultsModule: () => { try { return getBuiltIn(\"vael:results\") ?? null; } catch { return null; } }"
+            } else {
+                ", getResultsModule: () => null"
+            };
+            format!(
+                "return makeBag({{ __proto__: null, \"vael:keepass\": ((\n{}\n))(makeBag({{ __proto__: null, call: ops.op_vael_keepass_call, toBytes: ops.op_vael_keepass_to_bytes, toBytesSync: ops.op_vael_keepass_to_bytes_sync, saveAs: ops.op_vael_keepass_save_as, saveBound: ops.op_vael_keepass_save_bound, openHandle: ops.op_vael_keepass_open_handle, open: ops.op_vael_keepass_open, openFile: ops.op_vael_keepass_open_file, revealAttachment: ops.op_vael_keepass_reveal_attachment, jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapDelete, Promise, promiseThen, symbolToStringTag: Symbol.toStringTag, hasOwn, objectSetPrototypeOf: Object.setPrototypeOf, WeakSet, weakSetAdd, weakSetHas, symbolHasInstance: Symbol.hasInstance, Array, makeError, makeTypeError, FinalizationRegistry, functionCall, registryRegister, registryUnregister, symbolDispose: Symbol.dispose, symbolAsyncDispose: Symbol.asyncDispose{results_bridge} }})) }});",
+                vaeljs_std::keepass::JS_FACADE
+            )
+        })),
         #[cfg(feature = "vael-ansi")]
         "ansi" => Some(cached_lazy_vael!(format!(
             "return makeBag({{ __proto__: null, \"vael:ansi\": (\n{}\n)(makeBag({{ __proto__: null, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, intrinsics }})) }});",

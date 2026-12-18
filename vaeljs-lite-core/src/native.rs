@@ -9,7 +9,6 @@ use std::mem::MaybeUninit;
 
 #[cfg(any(
     feature = "vael-archive",
-    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -271,7 +270,6 @@ pub(super) fn own_data_property<'js>(
 /// `Array.prototype` or invoking getters/proxy traps.
 #[cfg(any(
     feature = "vael-archive",
-    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -314,7 +312,6 @@ pub(super) fn own_data_property_by_value<'js>(
 
 #[cfg(any(
     feature = "vael-archive",
-    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -540,7 +537,6 @@ pub(super) fn throw_coded_type_error(ctx: &Ctx<'_>, code: &str, message: &str) -
 #[cfg(any(
     feature = "node-compat",
     feature = "vael-archive",
-    feature = "vael-keepass",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
@@ -624,6 +620,58 @@ pub(super) fn with_two_uint8_array_bytes<'js, T>(
     let a_slice = slice_of(&resolved_a, a_ptr);
     let b_slice = slice_of(&resolved_b, b_ptr);
     f(a_slice, b_slice)
+}
+
+/// Failure modes of [`with_uint8_array_bytes_checked`].
+#[cfg(feature = "vael-keepass")]
+pub(super) enum CheckedBytesError {
+    /// A JavaScript exception (wrong type, detached/out-of-bounds,
+    /// shared, or resizable backing store).
+    Js(rquickjs::Error),
+    /// The view's byte length exceeds the caller's pre-copy limit.
+    TooLarge,
+}
+
+/// Strict `Uint8Array` reader for `vael:keepass`: resolves the view with
+/// the bootstrap-captured pristine getters (never ordinary JS property
+/// lookups, so a shadowed `buffer` property or a throwing `buffer`
+/// getter on the view cannot run), rejects shared and
+/// resizable-`ArrayBuffer` backing stores, enforces `max_len` **before**
+/// the caller copies any byte, and only then hands the live slice to
+/// `f` with zero JavaScript execution while it is alive.
+#[cfg(feature = "vael-keepass")]
+pub(super) fn with_uint8_array_bytes_checked<'js, T>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    type_msg: &str,
+    max_len: usize,
+    f: impl FnOnce(&[u8]) -> Result<T>,
+) -> std::result::Result<T, CheckedBytesError> {
+    let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, &|ctx| {
+        Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds")
+    })
+    .map_err(CheckedBytesError::Js)?;
+    if resolved.is_shared {
+        return Err(CheckedBytesError::Js(Exception::throw_type(
+            ctx,
+            "SharedArrayBuffer-backed Uint8Array is not supported",
+        )));
+    }
+    if resolved.is_resizable {
+        return Err(CheckedBytesError::Js(Exception::throw_type(
+            ctx,
+            "ResizableArrayBuffer-backed Uint8Array is not supported",
+        )));
+    }
+    // SAFETY: the resolved view keeps its backing buffer alive, its range is
+    // in bounds, and no JavaScript executes while the slice is alive.
+    let slice = unsafe {
+        &std::slice::from_raw_parts(resolved.ptr, resolved.buf_size)[resolved.offset..resolved.end]
+    };
+    if slice.len() > max_len {
+        return Err(CheckedBytesError::TooLarge);
+    }
+    f(slice).map_err(CheckedBytesError::Js)
 }
 
 pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
@@ -918,7 +966,6 @@ fn resolve_uint8_array_buffer<'js>(
 #[cfg(any(
     feature = "node-compat",
     feature = "vael-archive",
-    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-exec",
     feature = "vael-fetch",

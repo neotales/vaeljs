@@ -5094,6 +5094,27 @@
         configurable: true,
     });
 
+    // `vael:keepass` eagerly resolves `vael:results` `ok`/`fail` at its
+    // first import so later guest poisoning cannot break `try*` Result
+    // construction. Build the results module now, at the end of
+    // bootstrap (all intrinsics above are initialized) and still before
+    // any user code runs, so import-time resolution never evaluates the
+    // results installer under poisoned globals (e.g. a replaced
+    // `WeakSet.prototype.add` or `Function.prototype.call`). Mirrors
+    // Lite's eager `ensure_results`. Only when both groups are compiled
+    // in (both were registered above); failure is ignored and lazy
+    // resolution can retry on first import.
+    if (
+        mapGet(lazyBuilders, "vael:results") !== undefined &&
+        mapGet(lazyBuilders, "vael:keepass") !== undefined
+    ) {
+        try {
+            ensureLazyGroup("results");
+        } catch {
+            // Lazy resolution on first `vael:keepass`/`vael:results` use retries.
+        }
+    }
+
     Object.defineProperty(globalThis, "Vael", {
         value: Object.freeze({ engine, getBuiltInModule, getBuiltInModulesList }),
         writable: false,

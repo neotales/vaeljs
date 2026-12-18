@@ -223,6 +223,37 @@ fn io_error(error: &std::io::Error) -> KeePassError {
         .with_reason(read_reason(error))
 }
 
+/// Rejects when `parent` or any existing ancestor is a symlink or a
+/// Windows reparse point (junction).
+///
+/// The non-Unix write path creates its temporary file by path inside the
+/// parent directory, so a junctioned parent would redirect the write
+/// outside the directory the caller named. Walking every existing
+/// ancestor with `symlink_metadata` (which reports
+/// `FILE_ATTRIBUTE_REPARSE_POINT` on Windows) closes that hole; the
+/// anchored Unix path is unaffected and keeps its `O_NOFOLLOW` opens.
+#[cfg(not(unix))]
+fn ensure_parent_not_reparse(parent: &std::path::Path) -> Result<(), KeePassError> {
+    for ancestor in parent.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                if is_symlink_or_reparse(&metadata) {
+                    return Err(KeePassError::unsafe_path());
+                }
+            }
+            // A missing ancestor means the temporary creation below will
+            // fail with an ordinary I/O error; higher existing ancestors
+            // are still walked by `ancestors()`.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&error)),
+        }
+    }
+    Ok(())
+}
+
 fn write_anchored(
     parent: &std::path::Path,
     destination: &std::path::Path,
@@ -290,6 +321,7 @@ fn write_anchored(
     }
     #[cfg(not(unix))]
     {
+        ensure_parent_not_reparse(parent)?;
         let temporary = parent.join(temporary_name(destination)?);
         let result = (|| {
             let mut options = OpenOptions::new();

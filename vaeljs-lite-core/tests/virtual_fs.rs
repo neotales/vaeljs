@@ -1431,3 +1431,33 @@ if (provider.level !== "info") {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[cfg(all(feature = "virtual-fs", feature = "vael-keepass"))]
+#[test]
+fn virtual_fs_keepass_save_refuses_key_file_path_without_host_read() {
+    // Regression (Audit H1): `saveBoundSync` and credential parsing must
+    // refuse a `keyFilePath` in virtual-fs mode BEFORE any host
+    // filesystem read (`/etc/passwd` must never be resolved as a key
+    // file), surfacing `VAEL_KEEPASS_UNSUPPORTED` from both the throwing
+    // and the `try*` forms.
+    run_vfs(
+        r#"
+import { Database } from "vael:keepass";
+function check(ok, message) { if (!ok) throw new Error(message); }
+const db = new Database();
+let syncCode = "";
+try {
+    db.saveSync({ keyFilePath: "/etc/passwd" });
+} catch (e) {
+    syncCode = e && e.code;
+}
+check(syncCode === "VAEL_KEEPASS_UNSUPPORTED", "saveSync keyFilePath in virtual-fs must refuse VAEL_KEEPASS_UNSUPPORTED, got " + syncCode);
+const failed = db.trySaveSync({ keyFilePath: "/etc/passwd" });
+check(failed.ok === false && failed.failed === true, "trySaveSync keyFilePath in virtual-fs must Fail");
+check(failed.error && failed.error.code === "VAEL_KEEPASS_UNSUPPORTED", "trySaveSync Fail must carry VAEL_KEEPASS_UNSUPPORTED, got " + (failed.error && failed.error.code));
+const failedAsync = await db.trySave({ keyFilePath: "/etc/passwd" });
+check(failedAsync.ok === false && failedAsync.error && failedAsync.error.code === "VAEL_KEEPASS_UNSUPPORTED", "trySave keyFilePath in virtual-fs must Fail VAEL_KEEPASS_UNSUPPORTED");
+db.close();
+"#,
+    );
+}
