@@ -79,8 +79,30 @@ declare module "vael:nats" {
     port?: number;
     /** Optional username for `CONNECT` authentication. @since 0.0.0-alpha.2 */
     user?: string;
+    /**
+     * Alias of `user` (accepted for cross-client consistency with `vael:redis`/`vael:amqp`).
+     * @since 0.0.0-alpha.2
+     */
+    username?: string;
     /** Optional password for `CONNECT` authentication. @since 0.0.0-alpha.2 */
     pass?: string;
+    /**
+     * Alias of `pass` (accepted for cross-client consistency); `pass` wins when both are set.
+     * @since 0.0.0-alpha.2
+     */
+    password?: string;
+    /**
+     * Extra CA certificates (PEM string or DER bytes) added to the bundled webpki roots.
+     * Verification remains fail-closed; there is deliberately no option to disable it.
+     * @since 0.0.0-alpha.2
+     */
+    ca?: string | Uint8Array | ReadonlyArray<string | Uint8Array>;
+    /** Client certificate (PEM string or DER bytes) for mTLS; requires `key`. @since 0.0.0-alpha.2 */
+    cert?: string | Uint8Array;
+    /** Client private key (PEM string or DER bytes) for mTLS; requires `cert`. @since 0.0.0-alpha.2 */
+    key?: string | Uint8Array;
+    /** TLS SNI / verification name overriding `host`. @since 0.0.0-alpha.2 */
+    serverName?: string;
     /** Optional bearer auth token for `CONNECT` authentication. @since 0.0.0-alpha.2 */
     token?: string;
     /** Optional client name sent in `CONNECT`. @since 0.0.0-alpha.2 */
@@ -91,6 +113,11 @@ declare module "vael:nats" {
     connectTimeoutMs?: number;
     /** Default timeout in milliseconds for `request()` and `flush()` (`1..=300000`). @since 0.0.0-alpha.2 */
     requestTimeoutMs?: number;
+    /**
+     * Alias of `requestTimeoutMs` (accepted for cross-client consistency).
+     * @since 0.0.0-alpha.2
+     */
+    commandTimeoutMs?: number;
   }
 
   /**
@@ -272,9 +299,12 @@ declare module "vael:nats" {
    */
   export interface NatsSubscription {
     /**
-     * Await the next delivered message, or `null` once unsubscribed or exhausted.
+     * Await the next delivered message, or `null` once unsubscribed, exhausted
+     * (`max`), or cleanly closed. Abnormal termination (connection loss,
+     * protocol failure, slow-consumer overflow) throws instead of returning
+     * `null`, so a dead connection is distinguishable from a drained queue.
      *
-     * @throws {NatsError} (`"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_IO"`) on subscription stream error.
+     * @throws {NatsError} (`"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_IO"`, `"VAEL_NATS_CLOSED"`) on subscription stream error.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -288,7 +318,11 @@ declare module "vael:nats" {
      */
     next(): Promise<NatsMessage | null>;
     /**
-     * Unsubscribe and stop receiving further messages.
+     * Unsubscribe and stop receiving further messages. External callers
+     * always wait for any in-flight callback handler to finish (even
+     * concurrent calls). From inside a `consume()` handler, prefer the
+     * second handler argument's `unsubscribe()` — see `consume()` — so
+     * async self-unsubscribe after an `await` cannot deadlock.
      *
      * @example
      * ```ts
@@ -318,6 +352,33 @@ declare module "vael:nats" {
      * @since 0.0.0-alpha.2
      */
     [Symbol.asyncIterator](): AsyncIterableIterator<NatsMessage>;
+    /**
+     * Resolves on clean unsubscribe/exhaustion; rejects with the terminal
+     * `NatsError` on connection loss or slow-consumer overflow.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly closed: Promise<void>;
+    /**
+     * Terminal error recorded by this subscription, or `null` while healthy.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly lastError: unknown;
+    /**
+     * Unsubscribe asynchronously when disposed via `await using`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * await using sub = nc.subscribe("events.*");
+     * console.log(typeof sub.unsubscribe);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    [Symbol.asyncDispose](): Promise<void>;
   }
 
   /**
@@ -338,10 +399,24 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export interface JetStreamFetchOptions {
-    /** Maximum number of messages to pull (`1..=1024`). @since 0.0.0-alpha.2 */
+    /** Maximum number of messages to pull (`1..=10000`; the whole batch is materialised in memory). @since 0.0.0-alpha.2 */
     maxMessages?: number;
     /** Pull expiration timeout in milliseconds (`1..=300000`). @since 0.0.0-alpha.2 */
     expiresMs?: number;
+  }
+
+  /**
+   * Options accepted by `JetStreamClient.consume()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface JetStreamConsumeOptions {
+    /** Messages pulled per batch (`1..=10000`, default `10`). @since 0.0.0-alpha.2 */
+    batchSize?: number;
+    /** Per-pull expiration timeout in milliseconds (`1..=300000`, default `5000`). @since 0.0.0-alpha.2 */
+    expiresMs?: number;
+    /** Stop after this many messages in total (unbounded when omitted). @since 0.0.0-alpha.2 */
+    max?: number;
   }
 
   /**
@@ -459,10 +534,62 @@ declare module "vael:nats" {
       config: Record<string, unknown>,
     ): Promise<Record<string, unknown>>;
     /**
+     * Delete a JetStream consumer via `$JS.API.CONSUMER.DELETE`.
+     *
+     * @throws {TypeError} when `stream` or `consumer` is not a string.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_SERVER"`, `"VAEL_NATS_NOT_FOUND"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * await nc.jetstream().deleteConsumer("ORDERS", "worker");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    deleteConsumer(stream: string, consumer: string): Promise<Record<string, unknown>>;
+    /**
+     * Fetch one JetStream message by sequence via `$JS.API.STREAM.MSG.GET`.
+     *
+     * @throws {TypeError} when `stream` is not a string or `seq` is not a non-negative integer.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_SERVER"`, `"VAEL_NATS_NOT_FOUND"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const msg = await nc.jetstream().getMsg("ORDERS", 1);
+     * console.log(msg);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    getMsg(stream: string, seq: number): Promise<Record<string, unknown>>;
+    /**
+     * Pull-consume as an async iterator over repeated batches
+     * (`for await (const msg of js.consume(...))`); breaking the loop
+     * stops pulling without fetching further batches.
+     *
+     * @throws {TypeError} on invalid `stream`, `consumer`, or `options` types.
+     * @throws {RangeError} when `options.batchSize` is outside `1..=10000`.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_NOT_FOUND"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * for await (const msg of nc.jetstream().consume("ORDERS", "worker", { max: 3 })) {
+     *   console.log(msg.string());
+     *   await msg.ack();
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    consume(stream: string, consumer: string, options?: JetStreamConsumeOptions): AsyncIterableIterator<NatsMessage>;
+    /**
      * Pull up to `options.maxMessages` messages from a JetStream pull consumer.
      *
      * @throws {TypeError} on invalid `stream`, `consumer`, or `options` types.
-     * @throws {RangeError} when `options.maxMessages` (`1..=1024`) or `options.expiresMs` (`1..=300000`) is out of range.
+     * @throws {RangeError} when `options.maxMessages` (`1..=10000`) or `options.expiresMs` (`1..=300000`) is out of range.
      * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_SERVER"`, `"VAEL_NATS_NOT_FOUND"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
      * @example
      * ```ts
@@ -584,7 +711,128 @@ declare module "vael:nats" {
      */
     jetstream(): JetStreamClient;
     /**
-     * Close the NATS connection immediately. Idempotent.
+     * Flush pending frames (`PING`/`PONG` round-trip); alias of `flush()`.
+     *
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * await nc.publish("heartbeat", "ok");
+     * await nc.ping();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    ping(): Promise<void>;
+    /**
+     * Callback-consume from `subject`; handler errors terminate the
+     * subscription and are recorded on `sub.lastError` / rejected from
+     * `sub.closed` (never an unobserved rejection). Do not also poll
+     * `sub.next()` while a callback consumer is running.
+     *
+     * The handler is invoked as `onMessage(message, handlerSub)`. The
+     * second argument is a deadlock-free self-unsubscribe handle: in
+     * BOTH sync and async handlers (including after an `await` inside
+     * the handler), call `await handlerSub.unsubscribe()` to stop the
+     * subscription without awaiting the dispatch pump that is awaiting
+     * the handler itself. External callers should instead await
+     * `sub.unsubscribe()` on the returned subscription, which always
+     * waits for any in-flight handler to finish; an async handler that
+     * must self-unsubscribe after an `await` should call
+     * `handlerSub.unsubscribe()` (or fire-and-forget
+     * `void sub.unsubscribe()` on the outer handle) rather than awaiting
+     * the outer handle inline, which would deadlock. By contrast,
+     * `nc.close()` and `nc.drain()` ARE safe to await directly from
+     * inside a handler (even after an `await`): they tear every
+     * subscription down via its native unsubscribe without awaiting
+     * the dispatch pump.
+     *
+     * @throws {TypeError} when `onMessage` is not a function.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_IO"`) on failure.
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const sub = await nc.consume("jobs.*", async (msg, handlerSub) => {
+     *   console.log(msg.subject, msg.string());
+     *   if (msg.string() === "stop") await handlerSub.unsubscribe();
+     * });
+     * await sub.unsubscribe();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    consume(
+      subject: string,
+      onMessage: (
+        message: NatsMessage,
+        handlerSub: Pick<NatsSubscription, "unsubscribe">,
+      ) => void | Promise<void>,
+      options?: NatsSubscribeOptions,
+    ): Promise<NatsSubscription>;
+    /**
+     * Flush queued frames, then close. Equivalent to `flush()` + `close()`.
+     *
+     * Safe to call from inside an active `consume()` handler (even
+     * after an `await` in that handler): pending outbound messages
+     * are flushed, every subscription is torn down via its native
+     * unsubscribe (without awaiting the dispatch pump that is
+     * awaiting the handler), and the native connection is closed
+     * cleanly — no deadlock.
+     *
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on flush failure.
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * const nc = await connect({ host: "127.0.0.1" });
+     * await nc.publish("audit.events", "shutdown");
+     * await nc.drain();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    drain(): Promise<void>;
+    /**
+     * Wait for connection termination: resolves on clean `close()`/`drain()`,
+     * rejects with the terminal `NatsError` on abnormal loss.
+     *
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_IO"`, `"VAEL_NATS_PROTOCOL"`) when the connection died abnormally.
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * const nc = await connect({ host: "127.0.0.1" });
+     * try { await nc.closed(); } catch (e) { console.log("connection lost", e); }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    closed(): Promise<void>;
+    /**
+     * Return the most recent asynchronous server/terminal error, or `null`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * const nc = await connect({ host: "127.0.0.1" });
+     * await nc.publish("jobs.created", "x");
+     * console.log(nc.lastError());
+     * await nc.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    lastError(): NatsError | null;
+    /**
+     * Flush queued frames (bounded drain), then close the NATS connection. Idempotent.
+     * Frames accepted by `publish()` before closing are written before the
+     * writer stops; new publishes are refused once closing begins.
+     *
+     * Safe to call from inside an active `consume()` handler (even
+     * after an `await` in that handler): all subscriptions are
+     * closed via their native unsubscribe — without awaiting the
+     * dispatch pump that is awaiting the handler — and the native
+     * connection is then closed, so this cannot deadlock.
      *
      * @example
      * ```ts
@@ -614,6 +862,11 @@ declare module "vael:nats" {
 
   /**
    * Connect asynchronously to a NATS server (`vael-nats` feature required).
+   *
+   * Deliberate non-goals: automatic reconnect/server failover and
+   * NKey/JWT authentication are not implemented (use `closed()` /
+   * `lastError()` to supervise and reconnect at the application level,
+   * and username/password/token authentication).
    *
    * @param options NATS connection options.
    * @returns Promise resolving to a connected `NatsClient`.

@@ -62,11 +62,11 @@ async fn run_nats() -> Result<(), vaeljs_messaging_core::MessagingError> {
     let sub = client.subscribe("events.>", NatsSubscribeOptions::default())?;
     client.publish("events.created", b"hello", None, None).await?;
     client.flush().await?;
-    if let Some(msg) = sub.next().await {
+    if let Ok(Some(msg)) = sub.next().await {
         assert_eq!(msg.payload, b"hello");
     }
     sub.unsubscribe().await?;
-    client.close().await;
+    client.close().await?;
     Ok(())
 }
 ```

@@ -83,17 +83,46 @@ declare module "vael:amqp" {
     vhost?: string;
     /** Authentication username (default `"guest"`). @since 0.0.0-alpha.2 */
     username?: string;
-    /** Authentication password (default `"guest"`). @since 0.0.0-alpha.2 */
+    /**
+     * Authentication password (default `"guest"`).
+     * Warning: with `tls: false` (the default) the password is sent in
+     * cleartext SASL PLAIN; prefer `tls: true` / `amqps://` off-localhost.
+     * @since 0.0.0-alpha.2
+     */
     password?: string;
-    /** Enable fail-closed rustls TLS transport (default `false`). @since 0.0.0-alpha.2 */
+    /**
+     * Enable fail-closed rustls TLS transport (default `false` for
+     * compatibility with plaintext-port brokers; `amqps://` URLs and
+     * `tls: true` default to port `5671`).
+     * @since 0.0.0-alpha.2
+     */
     tls?: boolean;
+    /**
+     * Extra CA certificates (PEM string or DER bytes) added to the bundled webpki roots.
+     * Verification remains fail-closed; there is deliberately no option to disable it.
+     * @since 0.0.0-alpha.2
+     */
+    ca?: string | Uint8Array | ReadonlyArray<string | Uint8Array>;
+    /** Alias of `ca`. @since 0.0.0-alpha.2 */
+    caCerts?: string | Uint8Array | ReadonlyArray<string | Uint8Array>;
+    /** Client certificate (PEM string or DER bytes) for mTLS; requires `key`. @since 0.0.0-alpha.2 */
+    clientCert?: string | Uint8Array;
+    /** Client private key (PEM string or DER bytes) for mTLS; requires `clientKey`. @since 0.0.0-alpha.2 */
+    clientKey?: string | Uint8Array;
+    /** TLS SNI / verification name overriding `host`. @since 0.0.0-alpha.2 */
+    serverName?: string;
     /** AMQP heartbeat interval in seconds (`0..=65535`). @since 0.0.0-alpha.2 */
     heartbeatSecs?: number;
     /** Maximum AMQP frame size in bytes (`4096..=16777216`). @since 0.0.0-alpha.2 */
     frameMax?: number;
     /** TCP/TLS/handshake connect timeout in milliseconds (`1..=300000`). @since 0.0.0-alpha.2 */
     connectTimeoutMs?: number;
-    /** Per-RPC command timeout in milliseconds (`1..=300000`). @since 0.0.0-alpha.2 */
+    /**
+     * Per-RPC command timeout in milliseconds (`1..=300000`). Note: an
+     * RPC timeout poisons the channel (all its consumers end) because a
+     * late reply can no longer be matched safely; create a fresh channel.
+     * @since 0.0.0-alpha.2
+     */
     commandTimeoutMs?: number;
   }
 
@@ -112,6 +141,8 @@ declare module "vael:amqp" {
     /** Mark exchange as internal (cannot be directly published to). @since 0.0.0-alpha.2 */
     internal?: boolean;
     /** Do not wait for broker `Exchange.DeclareOk` reply. @since 0.0.0-alpha.2 */
+    noWait?: boolean;
+    /** Deprecated alias of `noWait`. @since 0.0.0-alpha.2 */
     nowait?: boolean;
     /** Optional AMQP field-table extension arguments. @since 0.0.0-alpha.2 */
     arguments?: Record<string, unknown>;
@@ -126,6 +157,8 @@ declare module "vael:amqp" {
     /** Only delete if exchange currently has no queue bindings. @since 0.0.0-alpha.2 */
     ifUnused?: boolean;
     /** Do not wait for broker `Exchange.DeleteOk` reply. @since 0.0.0-alpha.2 */
+    noWait?: boolean;
+    /** Deprecated alias of `noWait`. @since 0.0.0-alpha.2 */
     nowait?: boolean;
   }
 
@@ -144,6 +177,8 @@ declare module "vael:amqp" {
     /** Delete queue automatically when last consumer cancels. @since 0.0.0-alpha.2 */
     autoDelete?: boolean;
     /** Do not wait for broker `Queue.DeclareOk` reply. @since 0.0.0-alpha.2 */
+    noWait?: boolean;
+    /** Deprecated alias of `noWait`. @since 0.0.0-alpha.2 */
     nowait?: boolean;
     /** Optional queue arguments (e.g., `x-message-ttl`, `x-dead-letter-exchange`). @since 0.0.0-alpha.2 */
     arguments?: Record<string, unknown>;
@@ -160,6 +195,8 @@ declare module "vael:amqp" {
     /** Only delete if queue currently has zero queued messages. @since 0.0.0-alpha.2 */
     ifEmpty?: boolean;
     /** Do not wait for broker `Queue.DeleteOk` reply. @since 0.0.0-alpha.2 */
+    noWait?: boolean;
+    /** Deprecated alias of `noWait`. @since 0.0.0-alpha.2 */
     nowait?: boolean;
   }
 
@@ -205,18 +242,33 @@ declare module "vael:amqp" {
    * @since 0.0.0-alpha.2
    */
   export interface AmqpPublishOptions extends AmqpMessageProperties {
-    /** Return unroutable messages via `Basic.Return`. @since 0.0.0-alpha.2 */
+    /**
+     * Return unroutable messages via `Basic.Return` (collect them with
+     * `takeReturns()`; they are never silently discarded).
+     * @since 0.0.0-alpha.2
+     */
     mandatory?: boolean;
-    /** Require immediate consumer delivery. @since 0.0.0-alpha.2 */
+    /**
+     * Require immediate consumer delivery. Note: RabbitMQ rejects
+     * `immediate` with channel error 540; prefer `mandatory`.
+     * @since 0.0.0-alpha.2
+     */
     immediate?: boolean;
+    /**
+     * Wait for the broker publisher-confirm (`Basic.Ack`/`Basic.Nack`);
+     * requires `confirmSelect()` on the channel first.
+     * @since 0.0.0-alpha.2
+     */
+    confirm?: boolean;
   }
 
   /**
-   * Options accepted by `AmqpChannel.consume()`.
+   * Options shared by `AmqpChannel.consume()` and
+   * `AmqpChannel.consumeIterator()`.
    *
    * @since 0.0.0-alpha.2
    */
-  export interface AmqpConsumeOptions {
+  export interface AmqpConsumeBaseOptions {
     /** Custom consumer tag (broker/client assigns one if omitted). @since 0.0.0-alpha.2 */
     consumerTag?: string;
     /** Suppress messages published on the same connection. @since 0.0.0-alpha.2 */
@@ -227,6 +279,42 @@ declare module "vael:amqp" {
     exclusive?: boolean;
     /** Optional consumer field-table arguments. @since 0.0.0-alpha.2 */
     arguments?: Record<string, unknown>;
+    /**
+     * Per-consumer QoS prefetch count (`Basic.Qos` on consume;
+     * integer in `0..=65535`, default `100`).
+     * @since 0.0.0-alpha.2
+     */
+    prefetchCount?: number;
+  }
+
+  /**
+   * Options accepted by `AmqpChannel.consumeIterator()`.
+   *
+   * `onError` is `never` here (R8): iterator consumers surface
+   * terminal errors by rejecting `next()`, so a callback-shaped
+   * `AmqpConsumeOptions` value cannot be passed to
+   * `consumeIterator()` by accident.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface AmqpConsumeIteratorOptions extends AmqpConsumeBaseOptions {
+    /** Not supported for iterator consumers; errors reject `next()`. @since 0.0.0-alpha.2 */
+    onError?: never;
+  }
+
+  /**
+   * Options accepted by `AmqpChannel.consume()`.
+   *
+   * Deliberately does NOT extend `AmqpConsumeIteratorOptions`
+   * (R8): with `onError?: never` on the iterator options, an
+   * `AmqpConsumeOptions` value (whose `onError` is a function)
+   * is not assignable to `consumeIterator()` options.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface AmqpConsumeOptions extends AmqpConsumeBaseOptions {
+    /** Invoked (and awaited) with the terminal error when a callback consumer ends abnormally. @since 0.0.0-alpha.2 */
+    onError?: (error: unknown) => void | Promise<void>;
   }
 
   /**
@@ -251,6 +339,84 @@ declare module "vael:amqp" {
     readonly properties: AmqpMessageProperties;
     /** Raw message body bytes. @since 0.0.0-alpha.2 */
     readonly content: Uint8Array;
+    /** `true` for a `Basic.Return` message from `takeReturns()`. @since 0.0.0-alpha.2 */
+    readonly returned?: boolean;
+    /** Broker reply code for returned messages. @since 0.0.0-alpha.2 */
+    readonly replyCode?: number;
+  }
+
+  /**
+   * Pull-based consumer iterator returned by `AmqpChannel.consumeIterator()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface AmqpConsumerIterator {
+    /**
+     * Await the next delivered message.
+     *
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_LIMIT"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on abnormal termination (broker cancel / slow-consumer overflow).
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const it = await ch.consumeIterator("jobs");
+     * const first = await it.next();
+     * console.log(first.done);
+     * await it.return();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    next(): Promise<IteratorResult<AmqpMessage>>;
+    /**
+     * Stop consuming and unregister (`Basic.Cancel` nowait).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const it = await ch.consumeIterator("jobs");
+     * await it.return();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    return(): Promise<IteratorResult<AmqpMessage>>;
+    /**
+     * Iterate asynchronously over delivered messages (`for await`).
+     *
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_LIMIT"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) if the underlying consumer fails.
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * for await (const msg of await ch.consumeIterator("jobs")) {
+     *   console.log(msg.routingKey);
+     *   break;
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    [Symbol.asyncIterator](): AsyncIterableIterator<AmqpMessage>;
+    /**
+     * Stop consuming when disposed via `await using`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await using it = await ch.consumeIterator("jobs");
+     * console.log(typeof it.next);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    [Symbol.asyncDispose](): Promise<void>;
   }
 
   /**
@@ -314,7 +480,7 @@ declare module "vael:amqp" {
     declareQueue(
       queue: string,
       options?: AmqpQueueOptions,
-    ): Promise<{ queue: string; messageCount: number; consumerCount: number }>;
+    ): Promise<{ queue: string | null; messageCount: number | null; consumerCount: number | null }>;
     /**
      * Delete a queue (`Queue.Delete`), returning purged message count.
      *
@@ -334,7 +500,7 @@ declare module "vael:amqp" {
     deleteQueue(
       queue: string,
       options?: AmqpDeleteQueueOptions,
-    ): Promise<{ messageCount: number }>;
+    ): Promise<{ messageCount: number | null }>;
     /**
      * Bind `queue` to `exchange` using `routingKey` (`Queue.Bind`).
      *
@@ -360,6 +526,10 @@ declare module "vael:amqp" {
     ): Promise<void>;
     /**
      * Publish a message to `exchange` with `routingKey` (`Basic.Publish`).
+     * Resolves once frames are written to the socket; with
+     * `options.confirm: true` (after `confirmSelect()`) it resolves on
+     * broker `Basic.Ack` and rejects on `Basic.Nack`/timeout. Unroutable
+     * `mandatory` messages are retained for `takeReturns()`.
      *
      * @throws {TypeError} on invalid `exchange`, `routingKey`, `content`, or `options` types.
      * @throws {RangeError} when numeric option fields (`deliveryMode`, `priority`, `timestamp`) are out of range.
@@ -405,6 +575,12 @@ declare module "vael:amqp" {
     get(queue: string, options?: { noAck?: boolean }): Promise<AmqpMessage | null>;
     /**
      * Subscribe a callback consumer (`Basic.Consume`) and resolve with its consumer tag.
+     * A throwing handler terminates that consumer (broker cancel sent,
+     * registry slot freed): the error is passed to `options.onError` when
+     * given and rejects `consumerDone(tag)`; it never becomes an
+     * unobserved rejection. Deliveries beyond the bounded per-consumer
+     * queue are `Basic.Nack`(requeue)ed and surface as
+     * `VAEL_AMQP_LIMIT` via the same channels instead of being dropped.
      *
      * @throws {TypeError} when `queue` is not a string, `onMessage` is not a function, or `options` is invalid.
      * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_NOT_FOUND"`, `"VAEL_AMQP_LIMIT"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
@@ -444,6 +620,76 @@ declare module "vael:amqp" {
      * @since 0.0.0-alpha.2
      */
     cancel(consumerTag: string): Promise<void>;
+    /**
+     * Enable publisher confirms (`Confirm.Select`) on this channel;
+     * required before publishing with `options.confirm: true`.
+     *
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_NOT_FOUND"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await ch.confirmSelect();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    confirmSelect(): Promise<void>;
+    /**
+     * Drain retained `Basic.Return` messages for `mandatory` publishes.
+     *
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await ch.publish("", "missing.queue", "hi", { mandatory: true });
+     * const returned = await ch.takeReturns();
+     * console.log(returned.length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    takeReturns(): Promise<AmqpMessage[]>;
+    /**
+     * Await a callback consumer's completion: resolves on clean cancel,
+     * rejects with the handler/termination error otherwise.
+     *
+     * @throws {TypeError} when `consumerTag` is not a string.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_LIMIT"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) when the consumer ended abnormally.
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const tag = await ch.consume("jobs", async (m) => { console.log(m.content); });
+     * await ch.consumerDone(tag).catch(() => {});
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    consumerDone(consumerTag: string): Promise<void>;
+    /**
+     * Start a pull-based consumer iterator (`Basic.Consume` without a pump).
+     *
+     * @throws {TypeError} when `queue` is not a string or `options` is invalid.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_NOT_FOUND"`, `"VAEL_AMQP_LIMIT"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const it = await ch.consumeIterator("jobs");
+     * const first = await it.next();
+     * console.log(first.done);
+     * await it.return();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    consumeIterator(queue: string, options?: AmqpConsumeIteratorOptions): Promise<AmqpConsumerIterator>;
     /**
      * Acknowledge one or more deliveries (`Basic.Ack`).
      *
@@ -610,4 +856,26 @@ declare module "vael:amqp" {
    * @since 0.0.0-alpha.2
    */
   export function connect(options: AmqpConnectOptions): Promise<AmqpConnection>;
+  /**
+   * Connect via an `amqp://` / `amqps://` URL
+   * (`amqps://user:pass@host:5671/vhost`); `amqps` enables verified TLS
+   * and defaults to port `5671`. Credentials are never echoed in errors.
+   * Automatic reconnect is a deliberate non-goal: supervise with an
+   * application-level retry loop (see `vael:resilience`).
+   *
+   * @param url AMQP connection URL.
+   * @returns Promise resolving to a connected `AmqpConnection`.
+   * @throws {TypeError} on an invalid URL.
+   * @throws {AmqpError} (`"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_CONNECT"`, `"VAEL_AMQP_TLS"`, `"VAEL_AMQP_AUTH"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_IO"`) on connection or handshake failures.
+   * @example
+   * ```ts
+   * import { connect } from "vael:amqp";
+   *
+   * await using conn = await connect("amqp://127.0.0.1:5672/");
+   * await using ch = await conn.createChannel();
+   * await ch.declareQueue("tasks");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function connect(url: string): Promise<AmqpConnection>;
 }

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -593,6 +594,7 @@ async fn amqp_full_channel_lifecycle_and_redaction() {
         frame_max: 4096,
         connect_timeout_ms: 5_000,
         command_timeout_ms: 5_000,
+        tls_options: Default::default(),
     };
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("amqp-secret-pw"));
@@ -617,7 +619,7 @@ async fn amqp_full_channel_lifecycle_and_redaction() {
         .declare_queue("q1", QueueDeclareOptions::default())
         .await
         .unwrap();
-    assert_eq!(q.queue, "q1");
+    assert_eq!(q.queue.as_deref(), Some("q1"));
     ch.bind_queue("q1", "events", "user.created", &[])
         .await
         .unwrap();
@@ -655,7 +657,7 @@ async fn amqp_full_channel_lifecycle_and_redaction() {
     )
     .await
     .unwrap();
-    let delivered = consumer.next().await.unwrap();
+    let delivered = consumer.next().await.unwrap().unwrap();
     assert_eq!(delivered.content, b"live-msg");
     ch.nack(delivered.delivery_tag, false, false).await.unwrap();
     ch.cancel(&tag).await.unwrap();
@@ -866,8 +868,14 @@ async fn amqp_basic_return_and_early_consume_delivery_do_not_desync() {
     .unwrap();
     // Yield briefly so Basic.Return arrives before Consume.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let returns = ch.take_returns().await.unwrap();
+    assert_eq!(returns.len(), 1);
+    assert!(returns[0].returned);
+    assert_eq!(returns[0].reply_code, Some(312));
+    assert_eq!(returns[0].content, b"ret");
+    assert!(ch.take_returns().await.unwrap().is_empty());
     let (_tag, consumer) = ch.consume("q", ConsumeOptions::default()).await.unwrap();
-    let got = consumer.next().await.unwrap();
+    let got = consumer.next().await.unwrap().unwrap();
     assert_eq!(got.content, b"early");
 }
 
@@ -932,4 +940,932 @@ async fn amqp_rpc_timeout_poisons_channel_against_stale_replies() {
         .err()
         .unwrap();
     assert_eq!(err2.kind(), MessagingErrorKind::Closed);
+}
+
+fn table_bytes(entries: &[u8]) -> Vec<u8> {
+    let mut out = (entries.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(entries);
+    out
+}
+
+#[test]
+fn amqp_field_tags_interop_s_shortstr_l_unsigned_and_budget() {
+    // 's' is a short string (RabbitMQ errata), not a signed short.
+    let mut e = Vec::new();
+    push_shortstr(&mut e, "k1");
+    e.push(b's');
+    push_shortstr(&mut e, "hello");
+    let decoded = decode_field_table(&table_bytes(&e)).unwrap();
+    assert_eq!(
+        decoded,
+        vec![(
+            "k1".to_owned(),
+            AmqpFieldValue::LongString(b"hello".to_vec())
+        )]
+    );
+
+    // 'l' is unsigned long-long; values above i64::MAX stay positive.
+    let mut e = Vec::new();
+    push_shortstr(&mut e, "big");
+    e.push(b'l');
+    e.extend_from_slice(&u64::MAX.to_be_bytes());
+    let decoded = decode_field_table(&table_bytes(&e)).unwrap();
+    assert_eq!(decoded[0].1, AmqpFieldValue::U64(u64::MAX));
+
+    // 'U' signed short and 'L' signed long-long round-trip with new tags.
+    let entries = vec![
+        ("n".to_owned(), AmqpFieldValue::I16(-5)),
+        ("m".to_owned(), AmqpFieldValue::I64(-9)),
+        ("u".to_owned(), AmqpFieldValue::U64(9)),
+    ];
+    let mut enc = Vec::new();
+    encode_field_table(&entries, &mut enc).unwrap();
+    assert!(enc.windows(1).any(|w| w == b"U"), "I16 must encode as 'U'");
+    assert!(enc.windows(1).any(|w| w == b"L"), "I64 must encode as 'L'");
+    assert!(enc.windows(1).any(|w| w == b"l"), "U64 must encode as 'l'");
+    let decoded = decode_field_table(&enc).unwrap();
+    assert_eq!(decoded, entries);
+
+    // Decode budget: 5000 minimal entries exceed MAX_FIELD_TABLE_ELEMENTS.
+    let mut e = Vec::new();
+    for _ in 0..5000 {
+        push_shortstr(&mut e, "a");
+        e.push(b'V');
+    }
+    let err = decode_field_table(&table_bytes(&e)).unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Limit);
+}
+
+#[tokio::test]
+async fn amqp_broker_basic_cancel_ends_consumer_with_closed_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let ch = amqp_handshake_open(&mut stream).await;
+        let consume_f = AmqpFrame::read_from(&mut stream, 131_072).await.unwrap();
+        let mut pos = 6;
+        let _q = read_shortstr(&consume_f.payload, &mut pos);
+        let tag = read_shortstr(&consume_f.payload, &mut pos);
+        let mut ok_p = method_payload(60, 21, &[]);
+        push_shortstr(&mut ok_p, &tag);
+        write_frame(
+            &mut stream,
+            &AmqpFrame {
+                frame_type: FRAME_METHOD,
+                channel: ch,
+                payload: ok_p,
+            },
+        )
+        .await;
+        // Broker-initiated Basic.Cancel (60, 30).
+        let mut cancel_p = method_payload(60, 30, &[]);
+        push_shortstr(&mut cancel_p, &tag);
+        cancel_p.push(0);
+        write_frame(
+            &mut stream,
+            &AmqpFrame {
+                frame_type: FRAME_METHOD,
+                channel: ch,
+                payload: cancel_p,
+            },
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    });
+    let cfg = AmqpConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        password: Zeroizing::new("pw".to_owned()),
+        ..Default::default()
+    };
+    let conn = AmqpConnection::connect(cfg).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    let (_tag, consumer) = ch.consume("q", ConsumeOptions::default()).await.unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(3), consumer.next())
+        .await
+        .expect("broker cancel must end next()")
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Closed);
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn amqp_publisher_confirm_ack_and_nack() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let ch = amqp_handshake_open(&mut stream).await;
+        let mut seq = 0u64;
+        let mut pending_body: Option<usize> = None;
+        let mut pending_seen = 0usize;
+        while let Ok(frame) = AmqpFrame::read_from(&mut stream, 131_072).await {
+            match frame.frame_type {
+                FRAME_METHOD => {
+                    let cid = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+                    let mid = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
+                    if (cid, mid) == (85, 10) {
+                        write_frame(
+                            &mut stream,
+                            &AmqpFrame {
+                                frame_type: FRAME_METHOD,
+                                channel: ch,
+                                payload: method_payload(85, 11, &[]),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                FRAME_HEADER => {
+                    let body_len =
+                        u64::from_be_bytes(frame.payload[4..12].try_into().unwrap()) as usize;
+                    if body_len == 0 {
+                        seq += 1;
+                        let mid = if seq == 1 { 80 } else { 120 };
+                        let mut p = method_payload(60, mid, &[]);
+                        p.extend_from_slice(&seq.to_be_bytes());
+                        p.push(0);
+                        write_frame(
+                            &mut stream,
+                            &AmqpFrame {
+                                frame_type: FRAME_METHOD,
+                                channel: ch,
+                                payload: p,
+                            },
+                        )
+                        .await;
+                    } else {
+                        pending_body = Some(body_len);
+                        pending_seen = 0;
+                    }
+                }
+                FRAME_BODY => {
+                    if let Some(exp) = pending_body {
+                        pending_seen += frame.payload.len();
+                        if pending_seen >= exp {
+                            pending_body = None;
+                            seq += 1;
+                            let mid = if seq == 1 { 80 } else { 120 };
+                            let mut p = method_payload(60, mid, &[]);
+                            p.extend_from_slice(&seq.to_be_bytes());
+                            p.push(0);
+                            write_frame(
+                                &mut stream,
+                                &AmqpFrame {
+                                    frame_type: FRAME_METHOD,
+                                    channel: ch,
+                                    payload: p,
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    let cfg = AmqpConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        password: Zeroizing::new("pw".to_owned()),
+        ..Default::default()
+    };
+    let conn = AmqpConnection::connect(cfg).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    // Confirm publish before confirm_select must fail closed.
+    let err = ch
+        .publish_confirmed("", "q", b"x", false, false, BasicProperties::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Config);
+    ch.confirm_select().await.unwrap();
+    ch.publish_confirmed("", "q", b"one", false, false, BasicProperties::default())
+        .await
+        .unwrap();
+    let err = ch
+        .publish_confirmed("", "q", b"two", false, false, BasicProperties::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Server);
+    conn.close().await.unwrap();
+}
+
+fn amqp_cfg(addr: std::net::SocketAddr) -> AmqpConfig {
+    AmqpConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        password: Zeroizing::new("pw".to_owned()),
+        ..Default::default()
+    }
+}
+
+/// Mock broker counting Basic.Publish sequences; ack/nack policy by seq:
+/// ack seq 1 and 3, nack seq 2 (mixed publish/confirm test), and when
+/// `ack_all` is set ack every sequence (concurrency test).
+async fn spawn_confirm_mock(ack_all: bool, received: Arc<AtomicUsize>) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let ch = amqp_handshake_open(&mut stream).await;
+        let mut seq = 0u64;
+        while let Ok(frame) = AmqpFrame::read_from(&mut stream, 131_072).await {
+            let complete = match frame.frame_type {
+                FRAME_METHOD => {
+                    let cid = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+                    let mid = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
+                    if (cid, mid) == (85, 10) {
+                        write_frame(
+                            &mut stream,
+                            &AmqpFrame {
+                                frame_type: FRAME_METHOD,
+                                channel: ch,
+                                payload: method_payload(85, 11, &[]),
+                            },
+                        )
+                        .await;
+                        false
+                    } else {
+                        false
+                    }
+                }
+                FRAME_HEADER => u64::from_be_bytes(frame.payload[4..12].try_into().unwrap()) == 0,
+                FRAME_BODY => true,
+                _ => false,
+            };
+            if complete {
+                seq += 1;
+                received.fetch_add(1, Ordering::AcqRel);
+                let mid = if ack_all || seq == 1 || seq == 3 {
+                    80
+                } else {
+                    120
+                };
+                let mut p = method_payload(60, mid, &[]);
+                p.extend_from_slice(&seq.to_be_bytes());
+                p.push(0);
+                write_frame(
+                    &mut stream,
+                    &AmqpFrame {
+                        frame_type: FRAME_METHOD,
+                        channel: ch,
+                        payload: p,
+                    },
+                )
+                .await;
+            }
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn amqp_mixed_plain_and_confirmed_publish_share_sequence() {
+    let received = Arc::new(AtomicUsize::new(0));
+    let addr = spawn_confirm_mock(false, received.clone()).await;
+    let conn = AmqpConnection::connect(amqp_cfg(addr)).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    ch.confirm_select().await.unwrap();
+    // Plain publish consumes broker sequence 1 (acked, ignored).
+    ch.publish("", "q", b"one", false, false, BasicProperties::default())
+        .await
+        .unwrap();
+    // Confirmed publish is therefore seq 2 -> nack.
+    let err = ch
+        .publish_confirmed("", "q", b"two", false, false, BasicProperties::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Server);
+    // Failed encoding (oversized shortstr exchange) must not consume seq 3.
+    let long_exchange = "x".repeat(300);
+    let err = ch
+        .publish_confirmed(
+            &long_exchange,
+            "q",
+            b"bad",
+            false,
+            false,
+            BasicProperties::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Limit);
+    // Next confirmed publish is seq 3 -> ack. If the encode failure had
+    // burned a tag, this would wait on tag 4 while the broker acks 3.
+    ch.publish_confirmed("", "q", b"three", false, false, BasicProperties::default())
+        .await
+        .unwrap();
+    assert_eq!(received.load(Ordering::Acquire), 3);
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn amqp_concurrent_publish_confirmed_all_resolve() {
+    let received = Arc::new(AtomicUsize::new(0));
+    let addr = spawn_confirm_mock(true, received.clone()).await;
+    let conn = AmqpConnection::connect(amqp_cfg(addr)).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    ch.confirm_select().await.unwrap();
+    let mut handles = Vec::new();
+    for i in 0..8u8 {
+        let ch = ch.clone();
+        handles.push(tokio::spawn(async move {
+            ch.publish_confirmed(
+                "",
+                "q",
+                &[b'x', i],
+                false,
+                false,
+                BasicProperties::default(),
+            )
+            .await
+        }));
+    }
+    for h in handles {
+        h.await.unwrap().unwrap();
+    }
+    assert_eq!(received.load(Ordering::Acquire), 8);
+    conn.close().await.unwrap();
+}
+
+async fn spawn_overflow_mock(
+    nacks: Arc<AtomicUsize>,
+    sent: Arc<AtomicUsize>,
+) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let ch = amqp_handshake_open(&mut stream).await;
+        let consume_f = AmqpFrame::read_from(&mut stream, 131_072).await.unwrap();
+        let mut pos = 6;
+        let _q = read_shortstr(&consume_f.payload, &mut pos);
+        let tag = read_shortstr(&consume_f.payload, &mut pos);
+        let mut ok_p = method_payload(60, 21, &[]);
+        push_shortstr(&mut ok_p, &tag);
+        write_frame(
+            &mut stream,
+            &AmqpFrame {
+                frame_type: FRAME_METHOD,
+                channel: ch,
+                payload: ok_p,
+            },
+        )
+        .await;
+        // Flood MAX_DELIVERIES_QUEUE+1 tiny deliveries without the client
+        // reading, forcing slow-consumer overflow on the last one.
+        for i in 1..=10_001u64 {
+            let mut dp = method_payload(60, 60, &[]);
+            push_shortstr(&mut dp, &tag);
+            dp.extend_from_slice(&i.to_be_bytes());
+            dp.push(0);
+            push_shortstr(&mut dp, "ev");
+            push_shortstr(&mut dp, "rk");
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(&60u16.to_be_bytes());
+            hdr.extend_from_slice(&0u16.to_be_bytes());
+            hdr.extend_from_slice(&1u64.to_be_bytes());
+            hdr.extend_from_slice(&0u16.to_be_bytes());
+            for f in [
+                AmqpFrame {
+                    frame_type: FRAME_METHOD,
+                    channel: ch,
+                    payload: dp,
+                },
+                AmqpFrame {
+                    frame_type: FRAME_HEADER,
+                    channel: ch,
+                    payload: hdr,
+                },
+                AmqpFrame {
+                    frame_type: FRAME_BODY,
+                    channel: ch,
+                    payload: b"x".to_vec(),
+                },
+            ] {
+                write_frame(&mut stream, &f).await;
+            }
+            sent.fetch_add(1, Ordering::AcqRel);
+        }
+        // Collect any Basic.Nack frames the client sends about overflow.
+        while let Ok(frame) = AmqpFrame::read_from(&mut stream, 131_072).await {
+            if frame.frame_type == FRAME_METHOD && frame.payload.len() >= 4 {
+                let cid = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+                let mid = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
+                // Basic.Nack flags must be exactly 0x02 (multiple=false,
+                // requeue=true); 0x01 would mean multiple=true.
+                if (cid, mid) == (60, 120) && frame.payload.len() == 13 && frame.payload[12] == 0x02
+                {
+                    nacks.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+    });
+    addr
+}
+
+async fn run_overflow_case(no_ack: bool) -> (MessagingErrorKind, usize) {
+    let nacks = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let addr = spawn_overflow_mock(nacks.clone(), sent.clone()).await;
+    let conn = AmqpConnection::connect(amqp_cfg(addr)).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    let (_tag, consumer) = ch
+        .consume(
+            "q",
+            ConsumeOptions {
+                no_ack,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Wait until the broker finished flooding, then let the client reader
+    // deterministically overflow the unread queue.
+    while sent.load(Ordering::Acquire) < 10_001 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let drain = async {
+        loop {
+            match consumer.next().await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return MessagingErrorKind::Closed;
+                }
+                Err(e) => return e.kind(),
+            }
+        }
+    };
+    let err_kind = tokio::time::timeout(std::time::Duration::from_secs(10), drain)
+        .await
+        .expect("overflow must terminate next() with Err, never hang");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let n = nacks.load(Ordering::Acquire);
+    let _ = conn.close().await;
+    (err_kind, n)
+}
+
+#[tokio::test]
+async fn amqp_consumer_overflow_no_ack_never_nacks() {
+    let (kind, nacks) = run_overflow_case(true).await;
+    assert_eq!(kind, MessagingErrorKind::Limit);
+    assert_eq!(
+        nacks, 0,
+        "Basic.Nack must never be sent for no_ack consumers"
+    );
+}
+
+#[tokio::test]
+async fn amqp_consumer_overflow_ack_nacks_once() {
+    let (kind, nacks) = run_overflow_case(false).await;
+    assert_eq!(kind, MessagingErrorKind::Limit);
+    assert_eq!(nacks, 1, "overflow delivery must be nacked exactly once");
+}
+
+#[tokio::test]
+async fn amqp_basic_return_overflow_surfaces_on_take_returns() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let ch = amqp_handshake_open(&mut stream).await;
+        let mut state = 0u8; // 0 method, 1 header, 2 body-complete
+        while let Ok(frame) = AmqpFrame::read_from(&mut stream, 131_072).await {
+            match state {
+                0 if frame.frame_type == FRAME_METHOD => state = 1,
+                1 if frame.frame_type == FRAME_HEADER => state = 2,
+                2 if frame.frame_type == FRAME_BODY => {
+                    state = 0;
+                    let mut ret = method_payload(60, 50, &312u16.to_be_bytes());
+                    push_shortstr(&mut ret, "NO_ROUTE");
+                    push_shortstr(&mut ret, "amq.direct");
+                    push_shortstr(&mut ret, "unroutable");
+                    write_frame(
+                        &mut stream,
+                        &AmqpFrame {
+                            frame_type: FRAME_METHOD,
+                            channel: ch,
+                            payload: ret,
+                        },
+                    )
+                    .await;
+                    let mut hdr = Vec::new();
+                    hdr.extend_from_slice(&60u16.to_be_bytes());
+                    hdr.extend_from_slice(&0u16.to_be_bytes());
+                    hdr.extend_from_slice(&3u64.to_be_bytes());
+                    hdr.extend_from_slice(&0u16.to_be_bytes());
+                    write_frame(
+                        &mut stream,
+                        &AmqpFrame {
+                            frame_type: FRAME_HEADER,
+                            channel: ch,
+                            payload: hdr,
+                        },
+                    )
+                    .await;
+                    write_frame(
+                        &mut stream,
+                        &AmqpFrame {
+                            frame_type: FRAME_BODY,
+                            channel: ch,
+                            payload: b"ret".to_vec(),
+                        },
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+    let conn = AmqpConnection::connect(amqp_cfg(addr)).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    for _ in 0..65 {
+        ch.publish(
+            "amq.direct",
+            "unroutable",
+            b"ret",
+            true,
+            false,
+            BasicProperties::default(),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // 65th return exceeds the 64-message cap: retained returns are
+    // delivered first, then the sticky overflow surfaces on this and
+    // every subsequent take_returns() call.
+    let retained = ch.take_returns().await.unwrap();
+    assert_eq!(retained.len(), 64);
+    assert!(retained.iter().all(|d| d.content == b"ret"));
+    let err = ch.take_returns().await.unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Limit);
+    let err2 = ch.take_returns().await.unwrap_err();
+    assert_eq!(err2.kind(), MessagingErrorKind::Limit);
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn amqp_drained_consumer_queue_bytes_return_to_zero() {
+    let addr = spawn_mock_amqp(MockAmqpOptions {
+        expected_pass: "pw".to_owned(),
+        heartbeat_secs: 60,
+        silent_after_open: false,
+    })
+    .await;
+    let conn = AmqpConnection::connect(amqp_cfg(addr)).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    ch.declare_exchange("events", "direct", ExchangeDeclareOptions::default())
+        .await
+        .unwrap();
+    ch.declare_queue("q1", QueueDeclareOptions::default())
+        .await
+        .unwrap();
+    ch.bind_queue("q1", "events", "user.created", &[])
+        .await
+        .unwrap();
+    let (_tag, consumer) = ch.consume("q1", ConsumeOptions::default()).await.unwrap();
+    // Awkward size forces Vec growth during assembly; exact stored
+    // charges must still refund to precisely zero once drained.
+    let payload = vec![b'z'; 5000];
+    ch.publish(
+        "events",
+        "user.created",
+        &payload,
+        false,
+        false,
+        BasicProperties::default(),
+    )
+    .await
+    .unwrap();
+    let delivered = consumer.next().await.unwrap().unwrap();
+    assert_eq!(delivered.content, payload);
+    assert_eq!(
+        consumer.queued_bytes(),
+        0,
+        "drained consumer queue must report queued_bytes == 0"
+    );
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn amqp_dropped_rpc_poisons_and_late_frames_on_closing_channel_are_absorbed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _first_ch = amqp_handshake_open(&mut stream).await;
+        while let Ok(frame) = AmqpFrame::read_from(&mut stream, 131_072).await {
+            if frame.frame_type != FRAME_METHOD || frame.payload.len() < 4 {
+                continue;
+            }
+            let cid = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+            let mid = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
+            let ch = frame.channel;
+            match (cid, mid) {
+                (20, 10) => {
+                    write_frame(
+                        &mut stream,
+                        &AmqpFrame {
+                            frame_type: FRAME_METHOD,
+                            channel: ch,
+                            payload: method_payload(20, 11, &[0, 0, 0, 0]),
+                        },
+                    )
+                    .await;
+                }
+                (20, 40) => {
+                    write_frame(
+                        &mut stream,
+                        &AmqpFrame {
+                            frame_type: FRAME_METHOD,
+                            channel: ch,
+                            payload: method_payload(20, 41, &[]),
+                        },
+                    )
+                    .await;
+                }
+                (50, 10) => {
+                    let mut pos = 6;
+                    let q = read_shortstr(&frame.payload, &mut pos);
+                    if q == "delay-rpc" {
+                        // Hold the reply past the client's drop, then
+                        // send trailing content frames + the stale
+                        // DeclareOk on the soon-poisoned channel.
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        let mut hdr = Vec::new();
+                        hdr.extend_from_slice(&60u16.to_be_bytes());
+                        hdr.extend_from_slice(&0u16.to_be_bytes());
+                        hdr.extend_from_slice(&4u64.to_be_bytes());
+                        hdr.extend_from_slice(&0u16.to_be_bytes());
+                        write_frame(
+                            &mut stream,
+                            &AmqpFrame {
+                                frame_type: FRAME_HEADER,
+                                channel: ch,
+                                payload: hdr,
+                            },
+                        )
+                        .await;
+                        write_frame(
+                            &mut stream,
+                            &AmqpFrame {
+                                frame_type: FRAME_BODY,
+                                channel: ch,
+                                payload: b"late".to_vec(),
+                            },
+                        )
+                        .await;
+                    }
+                    let mut b = Vec::new();
+                    push_shortstr(&mut b, &q);
+                    b.extend_from_slice(&0u32.to_be_bytes());
+                    b.extend_from_slice(&0u32.to_be_bytes());
+                    write_frame(
+                        &mut stream,
+                        &AmqpFrame {
+                            frame_type: FRAME_METHOD,
+                            channel: ch,
+                            payload: method_payload(50, 11, &b),
+                        },
+                    )
+                    .await;
+                }
+                (10, 50) => {
+                    write_frame(
+                        &mut stream,
+                        &AmqpFrame {
+                            frame_type: FRAME_METHOD,
+                            channel: 0,
+                            payload: method_payload(10, 51, &[]),
+                        },
+                    )
+                    .await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let conn = AmqpConnection::connect(amqp_cfg(addr)).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    // Drop an in-flight rpc_call AFTER its frame was sent: the drop
+    // guard must poison the channel so the delayed DeclareOk can never
+    // be misrouted to a later RPC, and the trailing content frames on
+    // the poisoned (closing-registered) channel must be absorbed.
+    let ch_drop = ch.clone();
+    let rpc = tokio::spawn(async move {
+        ch_drop
+            .declare_queue("delay-rpc", QueueDeclareOptions::default())
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    rpc.abort();
+    let _ = rpc.await;
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    // Poisoned channel fails closed...
+    let err = ch
+        .declare_queue("after-drop", QueueDeclareOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Closed);
+    // ...while the connection and sibling channels keep working.
+    let ch2 = conn.create_channel().await.unwrap();
+    let ok = ch2
+        .declare_queue("sibling-q", QueueDeclareOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(ok.queue.as_deref(), Some("sibling-q"));
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn amqp_unexpected_close_ok_without_outstanding_close_fails_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _first_ch = amqp_handshake_open(&mut stream).await;
+        while let Ok(frame) = AmqpFrame::read_from(&mut stream, 131_072).await {
+            if frame.frame_type != FRAME_METHOD || frame.payload.len() < 4 {
+                continue;
+            }
+            let cid = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+            let mid = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
+            if (cid, mid) == (50, 10) {
+                // Unsolicited Channel.CloseOk: we never sent Channel.Close.
+                write_frame(
+                    &mut stream,
+                    &AmqpFrame {
+                        frame_type: FRAME_METHOD,
+                        channel: frame.channel,
+                        payload: method_payload(20, 41, &[]),
+                    },
+                )
+                .await;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                break;
+            }
+        }
+    });
+
+    let conn = AmqpConnection::connect(amqp_cfg(addr)).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    let err = ch
+        .declare_queue("q", QueueDeclareOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Protocol);
+    // The connection must be failed, not silently usable.
+    let err = match conn.create_channel().await {
+        Ok(_) => panic!("create_channel must fail on a failed connection"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind(), MessagingErrorKind::Closed);
+}
+
+#[tokio::test]
+async fn amqp_peer_connection_close_is_answered_with_close_ok_before_teardown() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel::<(u16, u16)>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        // `amqp_handshake_open` already consumed the client's first
+        // Channel.Open and replied Channel.OpenOk.
+        let _first_ch = amqp_handshake_open(&mut stream).await;
+        let mut receipt_tx = Some(receipt_tx);
+        // Peer-initiated Connection.Close right after open.
+        let mut close_body = 200u16.to_be_bytes().to_vec();
+        push_shortstr(&mut close_body, "bye");
+        close_body.extend_from_slice(&0u16.to_be_bytes());
+        close_body.extend_from_slice(&0u16.to_be_bytes());
+        write_frame(
+            &mut stream,
+            &AmqpFrame {
+                frame_type: FRAME_METHOD,
+                channel: 0,
+                payload: method_payload(10, 50, &close_body),
+            },
+        )
+        .await;
+        // The client must answer Connection.CloseOk (10, 51)
+        // (written+flushed by the writer BEFORE shutdown is
+        // signalled) before its write half closes.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            AmqpFrame::read_from(&mut stream, 131_072),
+        )
+        .await
+        {
+            Ok(Ok(reply)) if reply.frame_type == FRAME_METHOD && reply.payload.len() >= 4 => {
+                let rcid = u16::from_be_bytes([reply.payload[0], reply.payload[1]]);
+                let rmid = u16::from_be_bytes([reply.payload[2], reply.payload[3]]);
+                if let Some(tx) = receipt_tx.take() {
+                    let _ = tx.send((rcid, rmid));
+                }
+            }
+            _ => {
+                if let Some(tx) = receipt_tx.take() {
+                    let _ = tx.send((0, 0));
+                }
+            }
+        }
+    });
+
+    let conn = AmqpConnection::connect(amqp_cfg(addr)).await.unwrap();
+    let _ch = conn.create_channel().await.unwrap();
+    let receipt = tokio::time::timeout(std::time::Duration::from_secs(5), receipt_rx)
+        .await
+        .expect("mock must report the reply frame")
+        .unwrap();
+    assert_eq!(
+        receipt,
+        (10, 51),
+        "peer Connection.Close must be answered with Connection.CloseOk before teardown"
+    );
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn amqp_peer_connection_close_ok_preempts_writer_backlog() {
+    // R7: the peer `Connection.Close` answer travels on the dedicated
+    // priority channel the writer polls BEFORE draining the normal
+    // writer queue, so a queued backlog of regular frames in
+    // `writer_rx` can neither delay it past the reader's bounded ack
+    // wait nor let the shutdown signal discard it.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel::<(u16, u16)>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _first_ch = amqp_handshake_open(&mut stream).await;
+        let mut receipt_tx = Some(receipt_tx);
+        // Let the client flood the writer queue with regular frames
+        // (the mock deliberately does not read yet), then send a
+        // peer-initiated Connection.Close and only then start
+        // reading: the CloseOk must still arrive promptly.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let mut close_body = 200u16.to_be_bytes().to_vec();
+        push_shortstr(&mut close_body, "bye");
+        close_body.extend_from_slice(&0u16.to_be_bytes());
+        close_body.extend_from_slice(&0u16.to_be_bytes());
+        write_frame(
+            &mut stream,
+            &AmqpFrame {
+                frame_type: FRAME_METHOD,
+                channel: 0,
+                payload: method_payload(10, 50, &close_body),
+            },
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut receipt = (0u16, 0u16);
+        while tokio::time::Instant::now() < deadline {
+            match AmqpFrame::read_from(&mut stream, 131_072).await {
+                Ok(reply) if reply.frame_type == FRAME_METHOD && reply.payload.len() >= 4 => {
+                    let rcid = u16::from_be_bytes([reply.payload[0], reply.payload[1]]);
+                    let rmid = u16::from_be_bytes([reply.payload[2], reply.payload[3]]);
+                    if (rcid, rmid) == (10, 51) {
+                        receipt = (rcid, rmid);
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if let Some(tx) = receipt_tx.take() {
+            let _ = tx.send(receipt);
+        }
+    });
+
+    let conn = AmqpConnection::connect(amqp_cfg(addr)).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    // Flood the normal writer queue with regular ack frames from
+    // many concurrent tasks while the mock is not reading, so
+    // `writer_rx` carries a backlog when the peer Close arrives.
+    for _ in 0..16 {
+        let ch_flood = ch.clone();
+        tokio::spawn(async move {
+            for i in 0..200u64 {
+                if ch_flood.ack(i, false).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let receipt = tokio::time::timeout(std::time::Duration::from_secs(10), receipt_rx)
+        .await
+        .expect("mock must report the reply frame")
+        .unwrap();
+    assert_eq!(
+        receipt,
+        (10, 51),
+        "peer Connection.Close must be answered with Connection.CloseOk even under writer backlog"
+    );
+    conn.close().await.unwrap();
 }

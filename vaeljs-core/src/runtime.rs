@@ -3323,6 +3323,26 @@ impl Runtime {
                         }),
                 );
             }
+            // Eagerly latch the messaging AbortSignal/EventTarget brand
+            // checks NOW — after BOTH Web-globals paths above installed
+            // the genuine globals, and strictly before any user code
+            // runs. The hook global is deleted before invocation, so no
+            // public global is left behind; later user mutation of
+            // AbortSignal/EventTarget prototypes cannot be captured by
+            // the messaging facades at first import.
+            js.execute_script(
+                "<vaeljs:messaging-intrinsics>",
+                deno_core::ModuleCodeString::from_static(
+                    r#"(() => {
+                        const hook = globalThis.__vaelCaptureMessagingIntrinsics;
+                        if (typeof hook === "function") {
+                            delete globalThis.__vaelCaptureMessagingIntrinsics;
+                            hook();
+                        }
+                    })();"#,
+                ),
+            )
+            .map_err(|error| Error::Core(error.into()))?;
             remove_builtin_registry_hooks(js);
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             if let Some(termination) = runtime_termination.as_ref()

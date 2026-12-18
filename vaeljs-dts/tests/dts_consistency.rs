@@ -1276,6 +1276,40 @@ fn globals_and_index_match_profile_surfaces() {
 }
 
 #[test]
+fn amqp_consume_options_are_not_assignable_to_iterator_options() {
+    // R8.7: `AmqpConsumeOptions` must not extend
+    // `AmqpConsumeIteratorOptions` (whose `onError` is `never`), so
+    // a callback-shaped options value cannot be passed to
+    // `consumeIterator()`. Both share `AmqpConsumeBaseOptions`,
+    // which carries the Rust `prefetchCount` consume option.
+    let amqp = module_dts(Profile::V8, "vael:amqp").expect("V8 vael:amqp dts");
+    assert!(
+        amqp.contains("export interface AmqpConsumeBaseOptions"),
+        "shared AMQP consume base options must exist"
+    );
+    assert!(
+        amqp.contains("prefetchCount?: number;"),
+        "base consume options must document prefetchCount"
+    );
+    assert!(
+        amqp.contains("export interface AmqpConsumeIteratorOptions extends AmqpConsumeBaseOptions"),
+        "iterator consume options must extend the shared base"
+    );
+    assert!(
+        amqp.contains("onError?: never;"),
+        "iterator consume options must reject onError with never"
+    );
+    assert!(
+        amqp.contains("export interface AmqpConsumeOptions extends AmqpConsumeBaseOptions"),
+        "callback consume options must extend the shared base, not the iterator options"
+    );
+    assert!(
+        !amqp.contains("AmqpConsumeOptions extends AmqpConsumeIteratorOptions"),
+        "AmqpConsumeOptions must not extend AmqpConsumeIteratorOptions"
+    );
+}
+
+#[test]
 fn write_types_dir_is_deterministic_and_complete() {
     let base = std::env::temp_dir().join(format!(
         "vaeljs-dts-test-{}-{}",

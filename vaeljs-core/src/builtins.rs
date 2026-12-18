@@ -401,6 +401,17 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         promiseThen, unwrapUnit, engine, getBuiltIn, getVaelChars, fetchInstrumentation,
         primordials,
         promiseHooks,
+        redisErrorSymbol: bootstrapRedisErrorSymbol,
+        reflectApply: bootstrapReflectApply,
+        promiseCtor, setCtor, weakMapCtor,
+        objectDefineProperty, objectGetOwnPropertyDescriptor, reflectOwnKeys,
+        objectCreate, objectGetPrototypeOf, objectProto,
+        promiseThenFn, objectHasOwnFn, finalizationRegistryUnregisterFn, finalizationRegistryRegisterFn,
+        mapForEachFn, mapSetFn, mapGetFn, mapDeleteFn, mapClearFn,
+        setAddFn, setDeleteFn, setForEachFn, setClearFn, setHasFn,
+        arrayPushFn, arrayShiftFn, arrayMapFn,
+        objectKeysFn, objectEntriesFn, stringToUpperCaseFn, promiseAllSettledFn, getOwnPropertyDescriptorFn,
+        abortSignalCtor, abortSignalAbortedGet, eventTargetAddEventListener, eventTargetRemoveEventListener,
         testIntrinsics,
         WeakMap, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
         Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry, Proxy, RegExp,
@@ -623,6 +634,10 @@ pub fn op_vael_load_factory<'s, 'i>(
             "unknown or disabled built-in module group: {group}"
         )));
     };
+    // The private Redis error-envelope symbol reaches the facade only
+    // through the frozen bootstrap `vaelEnv` bag (captured once in
+    // `vael.js` via the one-shot `op_vael_redis_take_error_symbol`);
+    // `globalThis` is never read or written here.
     eval_static_v8(scope, src, group).map_err(JsErrorBox::generic)
 }
 
