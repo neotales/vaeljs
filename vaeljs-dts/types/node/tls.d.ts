@@ -2,8 +2,11 @@
  * Node-compatible TLS/SSL encrypted sockets, servers, and certificate utilities
  * (`node:tls`).
  *
- * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
- * unless `--no-node-compat` is passed.
+ * Available in both `vjs` and `vjs-lite`. Enabled by default
+ * unless `--no-node-compat` is passed. Blocking `node:tls` also disables
+ * the TLS capability used by `node:https`/`node:http2` (NTLS-04).
+ * `SNICallback` is not supported (per-SNI selection uses `addContext()`),
+ * and TLS over Unix-domain socket paths reports `ERR_NOT_IMPLEMENTED`.
  *
  * @example
  * ```ts
@@ -228,8 +231,8 @@ declare module "node:tls" {
     readonly encrypted: boolean;
     /** `true` if the peer certificate passed verification. @since 0.0.0-alpha.2 */
     readonly authorized: boolean;
-    /** Error describing why peer verification failed, if unauthorized. @since 0.0.0-alpha.2 */
-    readonly authorizationError?: Error;
+    /** Verification error code (`UNABLE_TO_VERIFY_LEAF_SIGNATURE`, …) when unauthorized, else `null`. @since 0.0.0-alpha.2 */
+    readonly authorizationError: string | null;
     /** Negotiated ALPN protocol string, `false`, or `null`. @since 0.0.0-alpha.2 */
     readonly alpnProtocol: string | false | null;
     /** Requested SNI server name, if present. @since 0.0.0-alpha.2 */
@@ -339,6 +342,128 @@ declare module "node:tls" {
      * @since 0.0.0-alpha.2
      */
     getSession(): Uint8Array | undefined;
+    /**
+     * Whether this connection resumed a previous TLS session. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * console.log(socket.isSessionReused());
+     * ```
+     */
+    isSessionReused(): boolean;
+    /**
+     * Return this server socket's own certificate, or `{}` on clients. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * console.log(socket.getCertificate().subject);
+     * ```
+     */
+    getCertificate(detailed?: boolean): PeerCertificate | DetailedPeerCertificate | Record<string, never>;
+    /**
+     * Negotiated ephemeral key-exchange group info, or `null`. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * console.log(socket.getEphemeralKeyInfo());
+     * ```
+     */
+    getEphemeralKeyInfo(): { type: string; name: string; size?: number } | null;
+    /**
+     * Shared signature algorithms (this engine reports the negotiated set as empty). @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * console.log(socket.getSharedSigalgs());
+     * ```
+     */
+    getSharedSigalgs(): string[];
+    /**
+     * Set the SNI servername before the handshake starts. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * socket.setServername("example.com");
+     * ```
+     */
+    setServername(name: string): void;
+    /**
+     * Disable client-initiated renegotiation (already refused by this engine). @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * socket.disableRenegotiation();
+     * ```
+     */
+    disableRenegotiation(): void;
+    /**
+     * Export keying material; reports `ERR_NOT_IMPLEMENTED` via the callback on this engine. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * socket.exportKeyingMaterial("label", ctx, 32, (err, material) => console.log(material));
+     * ```
+     */
+    exportKeyingMaterial(
+      label: string,
+      context: Uint8Array,
+      length: number,
+      callback: (err: Error | null, material?: Uint8Array) => void,
+    ): void;
+    /**
+     * Export keying material (length-first form). @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * socket.exportKeyingMaterial("label", ctx, 32, (err, material) => console.log(material));
+     * ```
+     */
+    exportKeyingMaterial(
+      length: number,
+      label: string,
+      context: Uint8Array,
+      callback: (err: Error | null, material?: Uint8Array) => void,
+    ): void;
+    /**
+     * Enable or disable `TCP_NODELAY` on the underlying socket. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * socket.setNoDelay(true);
+     * ```
+     */
+    setNoDelay(noDelay?: boolean): this;
+    /**
+     * Enable or disable TCP keep-alive probes on the underlying socket. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * socket.setKeepAlive(true, 10000);
+     * ```
+     */
+    setKeepAlive(enable?: boolean, initialDelay?: number): this;
+    /**
+     * Keep the event loop active while the socket is open. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * socket.ref();
+     * ```
+     */
+    ref(): this;
+    /**
+     * Allow the event loop to exit if this socket is the only active handle. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * socket.unref();
+     * ```
+     */
+    unref(): this;
+    /**
+     * Close the socket after pending writes drain. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * socket.destroySoon();
+     * ```
+     */
+    destroySoon(): void;
+    /**
+     * Send TCP RST and destroy the socket immediately. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * socket.resetAndDestroy();
+     * ```
+     */
+    resetAndDestroy(): this;
     /**
      * Initiate TLS renegotiation where supported.
      *
@@ -651,6 +776,24 @@ declare module "node:tls" {
      * @since 0.0.0-alpha.2
      */
     address(): { address: string; family: string; port: number } | string | null;
+    /** Maximum concurrent TLS connections accepted by this server. @since 0.0.0-alpha.2 */
+    maxConnections: number;
+    /**
+     * Asynchronously retrieve the current number of active connections. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * server.getConnections((err, count) => console.log(count));
+     * ```
+     */
+    getConnections(cb: (error: Error | null, count: number) => void): this;
+    /**
+     * Immediately destroy all open connections handled by this server. @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * server.closeAllConnections();
+     * ```
+     */
+    closeAllConnections(): void;
     /**
      * Register an SNI hostname-specific `SecureContextOptions`.
      *

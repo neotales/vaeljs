@@ -230,6 +230,7 @@
         ? fnCallBind(getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get)
         : null;
     const stringIndexOf = fnCallBind(String.prototype.indexOf);
+    const stringMatch = fnCallBind(String.prototype.match);
     const stringLastIndexOf = fnCallBind(String.prototype.lastIndexOf);
     const stringSlice = fnCallBind(String.prototype.slice);
     const stringStartsWith = fnCallBind(String.prototype.startsWith);

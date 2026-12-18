@@ -437,3 +437,40 @@ writeTextFile(reportPath, JSON.stringify(report));
         assert_eq!(standalone_parsed[0].has_default, live.has_default);
     }
 }
+
+#[test]
+fn net_tls_declared_members_exist_at_runtime() {
+    // NNET-22/NTLS-15: class members declared in the .d.ts files must exist
+    // at runtime (the export-level drift checks above only compare module
+    // keys). This pins the members added by the 6A-1 batch.
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "net-tls-members.mjs",
+            r#"
+            import net from "node:net";
+            import tls from "node:tls";
+            function need(cond, label) {
+                if (!cond) throw new Error(`missing or wrong: ${label}`);
+            }
+            for (const name of ["resetAndDestroy", "destroySoon", "address", "setKeepAlive", "setNoDelay", "connect"]) {
+                need(typeof net.Socket.prototype[name] === "function", `net.Socket.${name}`);
+            }
+            need(typeof net.Socket.prototype[Symbol.asyncDispose] === "function", "net.Socket[Symbol.asyncDispose]");
+            need(typeof new net.Socket().bufferSize === "number", "net.Socket.bufferSize");
+            need(new net.Server().connections === undefined, "net.Server.connections must stay undefined");
+            need(typeof net.Server.prototype[Symbol.asyncDispose] === "function", "net.Server[Symbol.asyncDispose]");
+            need(typeof net.Server.prototype.closeAllConnections === "function", "net.Server.closeAllConnections");
+            for (const name of ["getCipher", "getSession", "isSessionReused", "renegotiate", "setMaxSendFragment", "getCertificate", "getEphemeralKeyInfo", "getSharedSigalgs", "setServername", "disableRenegotiation", "exportKeyingMaterial", "setNoDelay", "setKeepAlive", "destroySoon", "resetAndDestroy"]) {
+                need(typeof tls.TLSSocket.prototype[name] === "function", `tls.TLSSocket.${name}`);
+            }
+            for (const name of ["addContext", "setSecureContext", "getTicketKeys", "setTicketKeys", "getConnections", "closeAllConnections"]) {
+                need(typeof tls.Server.prototype[name] === "function", `tls.Server.${name}`);
+            }
+            need(typeof tls.Server.prototype[Symbol.asyncDispose] === "function", "tls.Server[Symbol.asyncDispose]");
+            need(Array.isArray(tls.rootCertificates) && tls.rootCertificates.length > 50, "tls.rootCertificates real roots");
+            need(tls.rootCertificates[0].startsWith("-----BEGIN CERTIFICATE-----"), "tls.rootCertificates PEM shape");
+            "#,
+        )
+        .expect("net/tls declared members must exist at runtime");
+}

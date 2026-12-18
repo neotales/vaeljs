@@ -2251,6 +2251,11 @@
 
                     req[kRequestBodyRead] = () => readRequestBody(req);
                     const res = new ServerResponse(req);
+                    // Internal error sink (mirrors Node): response write
+                    // failures after a peer reset route through the socket
+                    // error handler instead of emitting an unhandled
+                    // "error" on the response when no user listener exists.
+                    res.on("error", (err) => onSocketError(err));
                     res._onHeadersSent = () => {
                         if (activeRes === res) refreshConnectionTimers();
                     };

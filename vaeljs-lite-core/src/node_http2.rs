@@ -697,6 +697,9 @@ struct Adoptable {
     conn: rustls::Connection,
     tls_bytes: ByteReservation,
     config_bytes: Arc<Vec<ByteReservation>>,
+    // C1-R2: listener auth context + own leaf for the fallback socket.
+    server_auth: Option<Arc<http2_bridge::ServerAuthContext>>,
+    own_cert_der: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -3424,6 +3427,8 @@ fn accepted(
                 conn,
                 tls_bytes: permit,
                 config_bytes,
+                server_auth: tls.auth.clone(),
+                own_cert_der: tls.own_leaf_der.clone(),
             });
             drop(state_ref);
             // Resolve a parked `http2ServerNext` with a sentinel; the JS pump
@@ -4409,6 +4414,8 @@ fn host_server_next<'js>(
                 adopt.tls_bytes,
                 adopt.config_bytes,
                 runtime.state.cap,
+                adopt.server_auth,
+                adopt.own_cert_der,
             ) {
                 Ok(id) => {
                     return op_promise(

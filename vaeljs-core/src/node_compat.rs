@@ -144,14 +144,18 @@ use crate::node_net_tls_dns::{
     op_node_dns_udp_query, op_node_net_ip_in_range, op_node_net_ip_in_subnet, op_node_net_is_ip,
     op_node_net_server_accept, op_node_net_server_address, op_node_net_server_close,
     op_node_net_socket_address, op_node_net_socket_destroy, op_node_net_socket_end,
-    op_node_net_socket_read, op_node_net_socket_set_keepalive, op_node_net_socket_set_nodelay,
-    op_node_net_socket_write, op_node_net_tcp_connect, op_node_net_tcp_listen,
-    op_node_net_unix_connect, op_node_net_unix_listen, op_node_tls_accept, op_node_tls_close,
-    op_node_tls_connect, op_node_tls_end, op_node_tls_get_alpn_protocol,
-    op_node_tls_get_authorized, op_node_tls_get_peer_certificate, op_node_tls_get_protocol,
-    op_node_tls_listen, op_node_tls_read, op_node_tls_root_certificates,
+    op_node_net_socket_read, op_node_net_socket_reset, op_node_net_socket_set_keepalive,
+    op_node_net_socket_set_nodelay, op_node_net_socket_write, op_node_net_tcp_connect,
+    op_node_net_tcp_listen, op_node_net_unix_connect, op_node_net_unix_listen, op_node_tls_accept,
+    op_node_tls_close, op_node_tls_connect, op_node_tls_end, op_node_tls_get_alpn_protocol,
+    op_node_tls_get_authorized, op_node_tls_get_cipher, op_node_tls_get_ephemeral_key_info,
+    op_node_tls_get_own_certificate, op_node_tls_get_peer_certificate,
+    op_node_tls_get_peer_certificate_chain, op_node_tls_get_protocol, op_node_tls_get_servername,
+    op_node_tls_get_session, op_node_tls_is_session_reused, op_node_tls_listen,
+    op_node_tls_parse_certificate, op_node_tls_read, op_node_tls_root_certificates,
     op_node_tls_server_address, op_node_tls_server_close, op_node_tls_socket_address,
-    op_node_tls_upgrade, op_node_tls_write, op_node_tty_isatty,
+    op_node_tls_upgrade, op_node_tls_validate_secure_context, op_node_tls_write,
+    op_node_tty_isatty,
 };
 use crate::runtime::ProcessExitState;
 
@@ -8967,6 +8971,7 @@ deno_core::extension!(
         op_node_net_socket_write,
         op_node_net_socket_end,
         op_node_net_socket_destroy,
+        op_node_net_socket_reset,
         op_node_net_socket_set_nodelay,
         op_node_net_socket_set_keepalive,
         op_node_net_socket_address,
@@ -8991,6 +8996,15 @@ deno_core::extension!(
         op_node_tls_socket_address,
         op_node_tls_server_address,
         op_node_tls_get_peer_certificate,
+        op_node_tls_get_peer_certificate_chain,
+        op_node_tls_get_cipher,
+        op_node_tls_get_session,
+        op_node_tls_is_session_reused,
+        op_node_tls_get_servername,
+        op_node_tls_get_ephemeral_key_info,
+        op_node_tls_get_own_certificate,
+        op_node_tls_parse_certificate,
+        op_node_tls_validate_secure_context,
         op_node_dns_lookup,
         op_node_dns_lookup_service,
         op_node_dns_get_servers,
@@ -10454,7 +10468,16 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     // Timer callback failures must reject through this primitive, not the live binding.
     const __vaelBootPromise = Promise;
     const __vaelBootReject = Function.prototype.call.bind(Promise.reject);
-    const __vaelBootThen = fnCallBind(Function.prototype.call, Promise.prototype.then);
+    // No boot-captured `Promise.prototype.then` here (R4): every host
+    // reaction attach goes through the species-free
+    // `ops.op_node_util_attach_promise_reaction[_derived]` ops, which
+    // never consult `promise.constructor[Symbol.species]`.
+    // Boot-captured intrinsics for TLS option normalization (M3): the
+    // helpers below must not consult tamperable live globals/prototypes.
+    const __vaelHasOwn = fnCallBind(Function.prototype.call, Object.prototype.hasOwnProperty);
+    const __vaelArrayIsArray = Array.isArray;
+    const __vaelIsView = fnCallBind(Function.prototype.call, ArrayBuffer.isView);
+    const __vaelUint8Array = Uint8Array;
     const __vaelBootDefineProperty = Object.defineProperty;
     const taProto = Object.getPrototypeOf(Uint8Array.prototype);
     const getTaBuffer = fnCallBind(
@@ -10465,6 +10488,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         Function.prototype.call,
         Object.getOwnPropertyDescriptor(DataView.prototype, "buffer").get,
     );
+    const __vaelTaByteOffset = fnCallBind(Function.prototype.call, Object.getOwnPropertyDescriptor(taProto, "byteOffset").get);
+    const __vaelTaByteLength = fnCallBind(Function.prototype.call, Object.getOwnPropertyDescriptor(taProto, "byteLength").get);
+    const __vaelDvByteOffset = fnCallBind(Function.prototype.call, Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset").get);
+    const __vaelDvByteLength = fnCallBind(Function.prototype.call, Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength").get);
     const weakMapGet = fnCallBind(Function.prototype.call, WeakMap.prototype.get);
     const weakMapSet = fnCallBind(Function.prototype.call, WeakMap.prototype.set);
     const getBackingBuffer = (v) => {{
@@ -10648,30 +10675,78 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
 
     const toPemString = (val) => {{
         if (typeof val === "string") return val;
-        if (val instanceof Uint8Array || ArrayBuffer.isView(val)) {{
+        if (val !== null && typeof val === "object" && __vaelIsView(undefined, val)) {{
             const bytes = rejectSab(val);
-            const slice = bytes instanceof Uint8Array
-                ? bytes
-                : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            let buffer;
+            let offset;
+            let length;
+            try {{
+                buffer = getTaBuffer(bytes);
+                offset = __vaelTaByteOffset(bytes);
+                length = __vaelTaByteLength(bytes);
+            }} catch {{
+                buffer = getDvBuffer(bytes);
+                offset = __vaelDvByteOffset(bytes);
+                length = __vaelDvByteLength(bytes);
+            }}
+            const slice = new __vaelUint8Array(buffer, offset, length);
             return ops.op_node_buffer_encode(slice, "utf8");
         }}
         return val;
     }};
     const toPemOrArray = (val) => {{
         if (val === undefined || val === null) return undefined;
-        if (Array.isArray(val)) return val.map(toPemString);
+        if (__vaelArrayIsArray(val)) {{
+            const out = [];
+            for (let i = 0; i < val.length; i++) {{
+                __vaelBootDefineProperty(out, i, {{ __proto__: null, value: toPemString(val[i]), writable: true, enumerable: true, configurable: true }});
+            }}
+            return out;
+        }}
         return toPemString(val);
     }};
     const normalizeTlsOpts = (opts) => {{
-        if (!opts || typeof opts !== "object") return {{}};
-        const out = {{ ...opts }};
-        // Own-property lookups only: a polluted Object.prototype must not
-        // inject TLS material into an options bag that never carried it.
-        const hasOwnTlsKey = (key) => Object.prototype.hasOwnProperty.call(out, key);
-        if (hasOwnTlsKey("ca") && out.ca !== undefined) out.ca = toPemOrArray(out.ca);
-        if (hasOwnTlsKey("cert") && out.cert !== undefined) out.cert = toPemOrArray(out.cert);
-        if (hasOwnTlsKey("key") && out.key !== undefined && out.key !== null) out.key = toPemString(out.key);
+        if (!opts || typeof opts !== "object") return {{ __proto__: null }};
+        const out = {{ __proto__: null, ...opts }};
+        // Own-property lookups only, via the boot-captured hasOwn (M3): a
+        // polluted Object.prototype must not inject TLS material into an
+        // options bag that never carried it. Each value is read once.
+        const ca = __vaelHasOwn(out, "ca") ? out.ca : undefined;
+        if (ca !== undefined) out.ca = toPemOrArray(ca);
+        const cert = __vaelHasOwn(out, "cert") ? out.cert : undefined;
+        if (cert !== undefined) out.cert = toPemOrArray(cert);
+        const key = __vaelHasOwn(out, "key") ? out.key : undefined;
+        if (key !== undefined && key !== null) out.key = toPemString(key);
+        // M6: Buffer certs/keys inside per-SNI contexts get the same
+        // normalization (fresh copies, so scrubbing below is complete).
+        const sniContexts = __vaelHasOwn(out, "sniContexts") ? out.sniContexts : undefined;
+        if (__vaelArrayIsArray(sniContexts)) {{
+            const mappedContexts = [];
+            for (let ctxIndex = 0; ctxIndex < sniContexts.length; ctxIndex++) {{
+                const ctx = sniContexts[ctxIndex];
+                let mappedCtx = ctx;
+                if (ctx && typeof ctx === "object") {{
+                    mappedCtx = {{ __proto__: null, ...ctx }};
+                    const ctxCert = __vaelHasOwn(mappedCtx, "cert") ? mappedCtx.cert : undefined;
+                    if (ctxCert !== undefined) mappedCtx.cert = toPemOrArray(ctxCert);
+                    const ctxKey = __vaelHasOwn(mappedCtx, "key") ? mappedCtx.key : undefined;
+                    if (ctxKey !== undefined && ctxKey !== null) mappedCtx.key = toPemString(ctxKey);
+                }}
+                __vaelBootDefineProperty(mappedContexts, ctxIndex, {{ __proto__: null, value: mappedCtx, writable: true, enumerable: true, configurable: true }});
+            }}
+            out.sniContexts = mappedContexts;
+        }}
         return out;
+    }};
+    const callWithScrubbedTlsOpts = (opts, invoke) => {{
+        const normalized = normalizeTlsOpts(opts);
+        try {{ return invoke(normalized); }} finally {{
+            normalized.key = undefined;
+            normalized.passphrase = undefined;
+            normalized.ca = undefined;
+            normalized.cert = undefined;
+            normalized.sniContexts = undefined;
+        }}
     }};
     const childRefStates = new Map();
     function childRefState(id) {{
@@ -10687,7 +10762,11 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         entry.pending.add(promise);
         if (!entry.hasRef) unrefOpPromise(promise);
         const drop = () => entry.pending.delete(promise);
-        promise.then(drop, drop);
+        // Species-free reaction attach (R4): the caller ignores the
+        // derived promise and receives the original, so the
+        // fire-and-forget op is correct here - `Promise.prototype.then`
+        // would consult `promise.constructor[Symbol.species]`.
+        ops.op_node_util_attach_promise_reaction(promise, drop, drop);
         return promise;
     }}
     function refTrackedRead(op) {{
@@ -10707,7 +10786,12 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
                 if (!entry.hasRef) unrefOpPromise(promise);
                 entry.pending.add(promise);
                 const drop = () => entry.pending.delete(promise);
-                promise.then(drop, drop);
+                // Species-free reaction attach (R4): the caller ignores
+                // the derived promise and receives the original tracked
+                // read promise, so the fire-and-forget op preserves the
+                // cleanup semantics without consulting
+                // `Promise[Symbol.species]`.
+                ops.op_node_util_attach_promise_reaction(promise, drop, drop);
                 return promise;
             }},
             setRef(id, refed) {{
@@ -10936,10 +11020,18 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             // getter must not abort synchronously and leak the parked
             // read bytes.
             try {{ __vaelBootDefineProperty(dataPromise, "constructor", {{ __proto__: null, value: undefined, writable: true, configurable: true }}); }} catch {{}}
-            // Pristine-then chaining (never `await`): thenable
+            // Species-free derived chaining (never `await`): thenable
             // assimilation would consult a polluted
-            // `Object.prototype.then`.
-            return __vaelBootThen(dataPromise, (resultId) => ops.op_node_fs_read_store(targetView, resultId));
+            // `Object.prototype.then`, and `Promise.prototype.then`
+            // would consult `Promise[Symbol.species]`. The derived op
+            // returns the caller-owned promise; rethrowing in the
+            // rejection handler propagates the original rejection to
+            // it exactly as a bare `.then(onFulfilled)` would.
+            return ops.op_node_util_attach_promise_reaction_derived(
+                dataPromise,
+                (resultId) => ops.op_node_fs_read_store(targetView, resultId),
+                (__vaelErr) => {{ throw __vaelErr; }},
+            );
         }},
         fsWriteAsync: (fd, dataView, pos, bigPos) => ops.op_node_fs_write_async(fd, rejectSab(dataView), pos, bigPos),
         fsCloseAsync: ops.op_node_fs_close_async,
@@ -11150,6 +11242,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             tcpReads.clear(id);
             ops.op_node_net_socket_destroy(id);
         }},
+        netSocketReset: (id) => {{
+            tcpReads.clear(id);
+            ops.op_node_net_socket_reset(id);
+        }},
         netSocketSetNoDelay: ops.op_node_net_socket_set_nodelay,
         netSocketSetKeepAlive: ops.op_node_net_socket_set_keepalive,
         netSocketAddress: ops.op_node_net_socket_address,
@@ -11166,15 +11262,20 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         netServerRef: (id) => tcpAccepts.setRef(id, true),
         netServerUnref: (id) => tcpAccepts.setRef(id, false),
         tlsRootCertificates: ops.op_node_tls_root_certificates,
-        tlsConnect: (hostName, port, tlsOpts) => ops.op_node_tls_connect(hostName, port, normalizeTlsOpts(tlsOpts)),
+        tlsConnect: (hostName, port, tlsOpts) => callWithScrubbedTlsOpts(tlsOpts, (normalized) => ops.op_node_tls_connect(hostName, port, normalized)),
         tlsUpgrade: (id, tlsOpts) => {{
-            const promise = ops.op_node_tls_upgrade(id, normalizeTlsOpts(tlsOpts));
-            promise.then(() => tcpReads.clear(id), () => {{
+            const promise = callWithScrubbedTlsOpts(tlsOpts, (normalized) => ops.op_node_tls_upgrade(id, normalized));
+            // Species-free reaction attach (R4): the derived promise is
+            // ignored and the original upgrade promise is returned, so
+            // the fire-and-forget op preserves the `tcpReads` cleanup
+            // on both outcomes without consulting
+            // `promise.constructor[Symbol.species]`.
+            ops.op_node_util_attach_promise_reaction(promise, () => tcpReads.clear(id), () => {{
                 if (!ops.op_node_net_socket_address(id)) tcpReads.clear(id);
             }});
             return promise;
         }},
-        tlsListen: (bindHost, port, backlog, tlsOpts) => ops.op_node_tls_listen(bindHost, port, backlog, normalizeTlsOpts(tlsOpts)),
+        tlsListen: (bindHost, port, backlog, tlsOpts) => callWithScrubbedTlsOpts(tlsOpts, (normalized) => ops.op_node_tls_listen(bindHost, port, backlog, normalized)),
         tlsAccept: tlsAccepts.read,
         tlsRead: tlsReads.read,
         tlsSocketSetRef: tlsReads.setRef,
@@ -11195,7 +11296,16 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         tlsSocketAddress: ops.op_node_tls_socket_address,
         tlsServerAddress: ops.op_node_tls_server_address,
         tlsGetPeerCertificate: ops.op_node_tls_get_peer_certificate,
-        http2Connect: (authority, opts) => ops.op_node_http2_connect(authority, normalizeTlsOpts(opts)),
+        tlsGetPeerCertificateChain: ops.op_node_tls_get_peer_certificate_chain,
+        tlsGetCipher: ops.op_node_tls_get_cipher,
+        tlsGetSession: ops.op_node_tls_get_session,
+        tlsIsSessionReused: ops.op_node_tls_is_session_reused,
+        tlsGetServername: ops.op_node_tls_get_servername,
+        tlsGetEphemeralKeyInfo: ops.op_node_tls_get_ephemeral_key_info,
+        tlsGetOwnCertificate: ops.op_node_tls_get_own_certificate,
+        tlsParseCertificate: ops.op_node_tls_parse_certificate,
+        tlsValidateSecureContext: ops.op_node_tls_validate_secure_context,
+        http2Connect: (authority, opts) => callWithScrubbedTlsOpts(opts, (normalized) => ops.op_node_http2_connect(authority, normalized)),
         http2SessionNext: ops.op_node_http2_session_next,
         http2SessionPing: ops.op_node_http2_session_ping,
         http2SessionClose: ops.op_node_http2_session_close,
@@ -11210,10 +11320,9 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         http2StreamClose: ops.op_node_http2_stream_close,
         http2StreamConsume: ops.op_node_http2_stream_consume,
         http2StreamRelease: ops.op_node_http2_stream_release,
-        http2ServerListen: (hostName, port, settings, tls, allowHTTP1) =>
-            ops.op_node_http2_server_listen(hostName, port, {{
-                settings, tls: tls === null ? null : normalizeTlsOpts(tls), allowHttp1: allowHTTP1,
-            }}),
+        http2ServerListen: (hostName, port, settings, tls, allowHTTP1) => tls === null
+            ? ops.op_node_http2_server_listen(hostName, port, {{ settings, tls: null, allowHttp1: allowHTTP1 }})
+            : callWithScrubbedTlsOpts(tls, (normalized) => ops.op_node_http2_server_listen(hostName, port, {{ settings, tls: normalized, allowHttp1: allowHTTP1 }})),
         http2ServerNext: ops.op_node_http2_server_next,
         http2ServerClose: ops.op_node_http2_server_close,
         http2ServerGoaway: ops.op_node_http2_server_goaway,

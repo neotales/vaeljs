@@ -5483,3 +5483,38 @@ await new Promise((resolve) => server.close(resolve));
         None
     );
 }
+
+#[test]
+fn blocked_node_tls_also_disables_https_tls_capability() {
+    // NTLS-04: blocking node:tls must not leave a working TLS capability
+    // reachable through node:https.
+    let exit = run_js_blocked(
+        r#"
+        import process from "node:process";
+        let httpsUsable = false;
+        try {
+            const https = await import("node:https");
+            if (https && typeof https.request === "function") {
+                httpsUsable = true;
+                try {
+                    const req = https.request({ host: "127.0.0.1", port: 9, rejectUnauthorized: false });
+                    req.on("error", () => {});
+                    req.end();
+                } catch {
+                    httpsUsable = false;
+                }
+            }
+        } catch {
+            httpsUsable = false;
+        }
+        process.exitCode = httpsUsable ? 7 : 0;
+        "#,
+        vec!["node:tls".to_owned()],
+    )
+    .expect("runtime with blocked node:tls");
+    assert_eq!(
+        exit,
+        Some(0),
+        "https must not offer TLS when node:tls is blocked"
+    );
+}

@@ -3,7 +3,7 @@
     // -------------------------------------------------------------------------
     let httpsMod = null;
 
-    if (typeof host.netTcpConnect === "function" && httpMod !== null && tlsMod !== null) {
+    if (typeof host.netTcpConnect === "function" && httpMod !== null && tlsMod != null) {
         const policyKeys = [
             "ca", "cert", "key", "servername", "minVersion", "maxVersion",
             "rejectUnauthorized", "ALPNProtocols", "ciphers", "checkServerIdentity",

@@ -409,6 +409,8 @@
         const alreadyDestroyed = (rs && rs.destroyed) || (ws && ws.destroyed);
         if (alreadyDestroyed) return stream;
 
+        let destroyCallbackError = null;
+        let hasDestroyCallbackError = false;
         if (rs) {
             rs.destroyed = true;
             // Node marks the stream closed synchronously in destroy()
@@ -420,6 +422,38 @@
             ws.destroyed = true;
             ws.closed = true;
             if (error) ws.errored = error;
+            // Settle queued (not in-flight) write/end callbacks with the
+            // destroy error instead of stranding them forever (NNET-05):
+            // processWritableQueue refuses to run once destroyed.
+            // REV-7: every queued callback still runs and each chunk is
+            // released, even when a user callback throws; the first thrown
+            // exception is then propagated (after destroyImpl below has
+            // run its cleanup) instead of being silently swallowed — Node
+            // surfaces such exceptions as uncaught errors, never drops them.
+            const flushErr = error || makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Cannot call write after a stream was destroyed");
+            const noteCallbackError = (callbackError) => {
+                if (!hasDestroyCallbackError) {
+                    hasDestroyCallbackError = true;
+                    destroyCallbackError = callbackError;
+                }
+            };
+            while (writableQueueCount(ws) > 0) {
+                const entry = writableQueueShift(ws);
+                try {
+                    if (entry.callback) entry.callback(flushErr);
+                } catch (callbackError) {
+                    noteCallbackError(callbackError);
+                }
+                releaseWritableChunk(ws, entry.chunk);
+            }
+            while (ws.finishCallbacks.length > 0) {
+                const finishCallback = streamArrayShift(ws.finishCallbacks);
+                try {
+                    finishCallback(flushErr);
+                } catch (callbackError) {
+                    noteCallbackError(callbackError);
+                }
+            }
         }
 
         const completeDestroy = (err) => {
@@ -445,6 +479,19 @@
                     stream.emit("close");
                 }
             });
+            // REV-2 (R3): propagate the first flushed write/end callback
+            // exception ONLY here, inside the `_destroy` completion
+            // callback, after async cleanup has finished. A synchronous
+            // `_destroy` therefore rethrows out of `destroy()`; an async
+            // `_destroy` surfaces the exception to whoever invokes its
+            // completion callback instead of throwing prematurely (before
+            // cleanup ran) from `destroy()`.
+            if (hasDestroyCallbackError) {
+                const savedDestroyCallbackError = destroyCallbackError;
+                hasDestroyCallbackError = false;
+                destroyCallbackError = null;
+                throw savedDestroyCallbackError;
+            }
         };
 
         if (typeof destroyImpl === "function") {

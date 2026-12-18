@@ -388,7 +388,7 @@ macro_rules! lazy_group_factory {
         ttyWriteClearLine, ttyWriteClearScreenDown, bootBufferFrom,
         setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringCoerce, stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
-        stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
+        stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim, stringToUpperCase, stringLastIndexOf, stringMatch,
         stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt, bootStringValueOf,
         bootDecodeURIComponent, bootEncodeURIComponent, bootURIError, bootBufferToString, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
@@ -693,7 +693,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         ttyWriteClearLine, ttyWriteClearScreenDown, bootBufferFrom,
         setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringCoerce, stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
-        stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
+        stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim, stringToUpperCase, stringLastIndexOf, stringMatch,
         stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt, bootStringValueOf,
         bootDecodeURIComponent, bootEncodeURIComponent, bootURIError, bootBufferToString, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
@@ -1082,7 +1082,7 @@ const LAZY_GROUP_WORKER_THREADS_SOURCE: &str = lazy_group_factory!(
 const LAZY_GROUP_NET_SOURCE: &str = lazy_group_factory!(
     r#"    const { Duplex } = deps._getBuiltin("node:stream");"#,
     include_str!("js/net.js"),
-    r#"{ modules: { "node:net": netMod } }"#
+    r#"{ modules: { "node:net": netMod }, internal: { getNetSocketId, setNetSocketId, getNetSocketToken, setNetSocketToken, getNetServerId, setNetServerId, allocNetConnectToken } }"#
 );
 
 const LAZY_GROUP_DGRAM_SOURCE: &str = lazy_group_factory!(
@@ -1097,9 +1097,10 @@ const LAZY_GROUP_DGRAM_SOURCE: &str = lazy_group_factory!(
 
 const LAZY_GROUP_TLS_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
+    const { getNetSocketId, setNetSocketId, allocNetConnectToken } = deps._getInternal("net");
     const { Duplex } = deps._getBuiltin("node:stream");"#,
     include_str!("js/tls.js"),
-    r#"{ modules: { "node:tls": tlsMod }, internal: { tlsHttp1Only, isGenuineTlsSocket } }"#
+    r#"{ modules: { "node:tls": tlsMod }, internal: { tlsHttp1Only, isGenuineTlsSocket, makeTlsSocketFromId } }"#
 );
 
 const LAZY_GROUP_DNS_SOURCE: &str = lazy_group_factory!(
@@ -1130,6 +1131,7 @@ const LAZY_GROUP_QUIC_SOURCE: &str = lazy_group_factory!(
 const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const tlsMod = deps._getBuiltin("node:tls");
+    const { makeTlsSocketFromId } = deps._getInternal("tls");
     const fsMod = deps._getBuiltin("node:fs");
     const { Readable, Writable, Duplex } = deps._getBuiltin("node:stream");
     const { kReadableState } = deps._getInternal("stream");

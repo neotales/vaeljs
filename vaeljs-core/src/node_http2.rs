@@ -43,8 +43,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, on
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::node_net_tls_dns::{
-    PemOrArray, ServerAddressInfo, TlsConnectOpts, TlsListenOpts, build_http2_tls_server_config,
-    build_tls_client_config, register_accepted_tls_stream,
+    PemOrArray, ServerAddressInfo, ServerAuthContext, TlsConnectOpts, TlsListenOpts,
+    build_http2_tls_server_config, build_tls_client_config, register_accepted_tls_stream,
 };
 
 const MAX_OPEN_HTTP2_SERVERS: usize = 64;
@@ -1792,17 +1792,18 @@ pub(crate) async fn op_node_http2_connect(
 
     let (io, alpn_protocol, protocol): (Box<dyn Http2Io>, Option<String>, Option<String>) =
         if parsed.secure {
-            let tls_opts = TlsConnectOpts {
-                servername: opts.servername.clone(),
-                reject_unauthorized: opts.reject_unauthorized,
-                ca: opts.ca,
-                cert: opts.cert,
-                key: opts.key,
-                alpn_protocols: Some(vec!["h2".to_owned()]),
-                min_version: opts.min_version,
-                max_version: opts.max_version,
-                ..TlsConnectOpts::default()
-            };
+            // `TlsConnectOpts` implements `Drop` (secret zeroization), so
+            // struct-update syntax moving fields out of a default temp is
+            // rejected (E0509); build via `Default` + assignment instead.
+            let mut tls_opts = TlsConnectOpts::default();
+            tls_opts.servername = opts.servername.clone();
+            tls_opts.reject_unauthorized = opts.reject_unauthorized;
+            tls_opts.ca = opts.ca;
+            tls_opts.cert = opts.cert;
+            tls_opts.key = opts.key;
+            tls_opts.alpn_protocols = Some(vec!["h2".to_owned()]);
+            tls_opts.min_version = opts.min_version;
+            tls_opts.max_version = opts.max_version;
             let config = build_tls_client_config(&tls_opts)
                 .map_err(|error| http2_err(error.code(), error.message().to_owned()))?;
             let sni = opts
@@ -2810,6 +2811,8 @@ enum Accepted {
     Http1(
         Box<tokio_rustls::server::TlsStream<TcpStream>>,
         OwnedSemaphorePermit,
+        Option<Arc<ServerAuthContext>>,
+        Option<Vec<u8>>,
     ),
     Error(Http2OpError, bool, bool),
 }
@@ -2910,12 +2913,17 @@ pub(crate) async fn op_node_http2_server_listen(
         kind: PermitKind::Server,
     };
     let builder = configure_server(&mut options.settings);
-    let tls = if let Some(opts) = options.tls {
-        let config = build_http2_tls_server_config(opts, options.allow_http1)
-            .map_err(|err| http2_err(err.code(), err.message().to_owned()))?;
-        Some(TlsAcceptor::from(Arc::new(config)))
+    let (tls, tls_server_auth, tls_own_leaf_der) = if let Some(opts) = options.tls {
+        let (config, server_auth, own_leaf_der) =
+            build_http2_tls_server_config(opts, options.allow_http1)
+                .map_err(|err| http2_err(err.code(), err.message().to_owned()))?;
+        (
+            Some(TlsAcceptor::from(Arc::new(config))),
+            server_auth,
+            own_leaf_der,
+        )
     } else {
-        None
+        (None, None, None)
     };
     let listener = TcpListener::bind((host.as_str(), port))
         .await
@@ -2942,6 +2950,8 @@ pub(crate) async fn op_node_http2_server_listen(
         builder,
         tls,
         allow_http1: options.allow_http1,
+        tls_server_auth,
+        tls_own_leaf_der,
     };
     tokio::spawn(async move {
         drive_listener(listener, config, tx, cancel_rx, &inner).await;
@@ -2959,6 +2969,9 @@ struct ServerConfig {
     builder: h2::server::Builder,
     tls: Option<TlsAcceptor>,
     allow_http1: bool,
+    // C1-R2: auth context + own leaf for the HTTP/1.1 fallback socket.
+    tls_server_auth: Option<Arc<ServerAuthContext>>,
+    tls_own_leaf_der: Option<Vec<u8>>,
 }
 
 async fn drive_listener(
@@ -3053,7 +3066,12 @@ async fn drive_accepted(
             Some(b"h2") => {}
             Some(b"http/1.1") | None if config.allow_http1 => {
                 if let Ok(permit) = Arc::clone(&inner.fallback_connections).try_acquire_owned() {
-                    let _ = accepted.try_send(Accepted::Http1(Box::new(tls), permit));
+                    let _ = accepted.try_send(Accepted::Http1(
+                        Box::new(tls),
+                        permit,
+                        config.tls_server_auth.clone(),
+                        config.tls_own_leaf_der.clone(),
+                    ));
                 }
                 return;
             }
@@ -3418,8 +3436,9 @@ pub(crate) async fn op_node_http2_server_next(
         };
         return Ok(match event {
             Some(Accepted::Session(info)) => Some(ServerEvent::Session { info }),
-            Some(Accepted::Http1(tls, permit)) => {
-                match register_accepted_tls_stream(&state, *tls, permit) {
+            Some(Accepted::Http1(tls, permit, server_auth, own_leaf_der)) => {
+                match register_accepted_tls_stream(&state, *tls, permit, server_auth, own_leaf_der)
+                {
                     Ok(id) => Some(ServerEvent::Http1 { id }),
                     Err(err) if err.code() == "EMFILE" => continue,
                     Err(err) => return Err(http2_err(err.code(), err.message().to_owned())),

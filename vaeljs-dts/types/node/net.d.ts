@@ -1,8 +1,14 @@
 /**
  * Node-compatible TCP/IPC servers, sockets, and IP address utilities (`node:net`).
  *
- * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
+ * Available in both `vjs` and `vjs-lite`. Enabled by default
  * unless `--no-node-compat` is passed.
+ *
+ * Capability note: Unix-domain socket paths are a filesystem capability.
+ * Blocking `node:fs` with `blocked_builtins` does not confine IPC socket
+ * paths (only kernel permissions apply), matching Node. IPC (Unix sockets /
+ * Windows named pipes) is supported on Unix platforms in both engines;
+ * Windows named pipes report `ENOTSUP`.
  *
  * @example
  * ```ts
@@ -286,8 +292,6 @@ declare module "node:net" {
    * @since 0.0.0-alpha.2
    */
   export interface SocketConstructorOpts {
-    /** Existing file descriptor to wrap. @since 0.0.0-alpha.2 */
-    fd?: number;
     /** Keep writable side open after remote FIN (default `false`). @since 0.0.0-alpha.2 */
     allowHalfOpen?: boolean;
     /** Allow reads on wrapped `fd`. @since 0.0.0-alpha.2 */
@@ -896,6 +900,18 @@ declare module "node:net" {
      * @since 0.0.0-alpha.2
      */
     [Symbol.asyncIterator](): AsyncIterableIterator<any>;
+    /**
+     * Destroy the socket when disposed via `await using`.
+     *
+     * @since 0.0.0-alpha.2
+          * @example
+     * ```ts
+     * import { connect } from "node:net";
+     * const socket = connect(8080, "127.0.0.1");
+     * await socket[Symbol.asyncDispose]();
+     * ```
+*/
+    [Symbol.asyncDispose](): Promise<void>;
   }
 
   /**
@@ -908,8 +924,6 @@ declare module "node:net" {
     readonly listening: boolean;
     /** Maximum concurrent connections accepted by this server. @since 0.0.0-alpha.2 */
     maxConnections: number;
-    /** Number of currently open connections. @since 0.0.0-alpha.2 */
-    readonly connections: number;
 
     /**
      * Construct a `Server` with an optional `"connection"` listener.
@@ -1035,6 +1049,18 @@ declare module "node:net" {
      * @since 0.0.0-alpha.2
      */
     getConnections(cb: (error: Error | null, count: number) => void): this;
+    /**
+     * Immediately destroy all open connections handled by this server.
+     *
+     * @since 0.0.0-alpha.2
+          * @example
+     * ```ts
+     * import { createServer } from "node:net";
+     * const server = createServer();
+     * server.closeAllConnections();
+     * ```
+*/
+    closeAllConnections(): void;
     /**
      * Keep the event loop active while the server is listening.
      *

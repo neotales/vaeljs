@@ -3,7 +3,7 @@
     // -------------------------------------------------------------------------
     let http2Mod = null;
 
-    if (typeof host.netTcpConnect === "function" && netMod !== null && tlsMod !== null
+    if (typeof host.netTcpConnect === "function" && netMod != null && tlsMod != null
         && (host.hasHttp2Surface === true || typeof host.http2Connect === "function")) {
         const H2_MAX_HEADER_BYTES = 64 * 1024;
         const H2_MAX_HEADERS = 256;
@@ -3193,7 +3193,7 @@
         }
 
         function attachHttp1Fallback(server, state, id) {
-            const socket = new tlsMod.TLSSocket({ _tlsId: id });
+            const socket = makeTlsSocketFromId(id);
             if (ownOpt(state.options, "requestCert") && !socket.getPeerCertificate()?.fingerprint256) {
                 socket.authorized = false;
                 socket.authorizationError = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";

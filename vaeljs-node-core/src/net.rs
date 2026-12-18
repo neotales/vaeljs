@@ -5,13 +5,17 @@
 //! malformed inputs, compression-pointer cycles, and oversized record counts
 //! without panicking.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::str::FromStr as _;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use crate::error::NodeCoreError;
 
 use serde::Serialize;
-use sha2::{Digest as _, Sha256};
+use sha1::Sha1;
+use sha2::{Digest as _, Sha256, Sha512};
 
 /// Encodes one DER certificate as a PEM certificate block.
 pub fn certificate_der_to_pem(der: &[u8]) -> String {
@@ -35,6 +39,432 @@ pub fn tls_root_certificates_pem() -> Vec<String> {
         .collect()
 }
 
+/// Soft `RLIMIT_NOFILE` where the platform exposes it cheaply (Linux
+/// `/proc/self/limits`); `0` when unknown.
+fn soft_nofile_limit() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/proc/self/limits") {
+        for line in text.lines() {
+            if line.contains("Max open files") {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                // "Max open files 524288 524288 files"
+                if let Some(soft) = fields.get(3).and_then(|value| value.parse::<u64>().ok()) {
+                    return soft;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Maximum simultaneously open net/TLS sockets per isolate.
+///
+/// Sized from the process soft file-descriptor limit (`soft / 4`, clamped to
+/// `512..=1024`) so loopback-heavy deployments are not capped far below the
+/// OS limit, while pending dials still reserve slots against it (NNET-01).
+/// Platforms without a cheap limit probe keep the conservative 512 floor.
+#[must_use]
+pub fn max_open_sockets() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let soft = soft_nofile_limit();
+        if soft == 0 {
+            512
+        } else {
+            (soft / 4).clamp(512, 1024) as usize
+        }
+    })
+}
+
+/// Maximum simultaneously open net/TLS listeners per isolate; derived from
+/// [`max_open_sockets`] so listeners stay far cheaper than sockets.
+#[must_use]
+pub fn max_open_servers() -> usize {
+    (max_open_sockets() / 8).clamp(64, 128)
+}
+
+/// Applies `SO_KEEPALIVE` (plus `TCP_KEEPIDLE` when `delay_ms > 0`) to a live
+/// TCP socket owned by either engine. No-op on `wasm32`.
+#[cfg(unix)]
+pub fn tcp_set_keepalive<T: std::os::fd::AsFd>(
+    socket: &T,
+    enable: bool,
+    delay_ms: u64,
+) -> io::Result<()> {
+    let sock = crate::dgram::socket_ref(socket);
+    if !enable {
+        return sock.set_keepalive(false);
+    }
+    let mut params = socket2::TcpKeepalive::new();
+    if delay_ms > 0 {
+        params = params.with_time(Duration::from_millis(delay_ms));
+    }
+    sock.set_tcp_keepalive(&params)
+}
+
+/// Windows counterpart of [`tcp_set_keepalive`] for Unix sockets.
+#[cfg(windows)]
+pub fn tcp_set_keepalive<T: std::os::windows::io::AsSocket>(
+    socket: &T,
+    enable: bool,
+    delay_ms: u64,
+) -> io::Result<()> {
+    let sock = crate::dgram::socket_ref(socket);
+    if !enable {
+        return sock.set_keepalive(false);
+    }
+    let mut params = socket2::TcpKeepalive::new();
+    if delay_ms > 0 {
+        params = params.with_time(Duration::from_millis(delay_ms));
+    }
+    sock.set_tcp_keepalive(&params)
+}
+
+/// Keep-alive cannot be configured on non-OS targets; accepted as a no-op so
+/// `setKeepAlive()` still records intent in JS.
+#[cfg(not(any(unix, windows)))]
+pub fn tcp_set_keepalive<T>(_: &T, _: bool, _: u64) -> io::Result<()> {
+    Ok(())
+}
+
+/// Applies `TCP_NODELAY` to a live TCP socket (the `SockRef` form works for
+/// both std and tokio sockets on Unix/Windows).
+#[cfg(unix)]
+pub fn tcp_set_nodelay<T: std::os::fd::AsFd>(socket: &T, nodelay: bool) -> io::Result<()> {
+    crate::dgram::socket_ref(socket).set_tcp_nodelay(nodelay)
+}
+
+/// Applies `TCP_NODELAY`; see the Unix counterpart.
+#[cfg(windows)]
+pub fn tcp_set_nodelay<T: std::os::windows::io::AsSocket>(
+    socket: &T,
+    nodelay: bool,
+) -> io::Result<()> {
+    crate::dgram::socket_ref(socket).set_tcp_nodelay(nodelay)
+}
+
+/// `TCP_NODELAY` cannot be configured on non-OS targets.
+#[cfg(not(any(unix, windows)))]
+pub fn tcp_set_nodelay<T>(_: &T, _: bool) -> io::Result<()> {
+    Ok(())
+}
+
+/// Reads back `SO_KEEPALIVE` for tests and diagnostics.
+#[cfg(unix)]
+pub fn tcp_keepalive_enabled<T: std::os::fd::AsFd>(socket: &T) -> io::Result<bool> {
+    crate::dgram::socket_ref(socket).keepalive()
+}
+
+/// Reads back `SO_KEEPALIVE` for tests and diagnostics.
+#[cfg(windows)]
+pub fn tcp_keepalive_enabled<T: std::os::windows::io::AsSocket>(socket: &T) -> io::Result<bool> {
+    crate::dgram::socket_ref(socket).keepalive()
+}
+
+/// Sets `SO_LINGER { on, 0 }` so closing the socket sends RST immediately
+/// (`Socket.resetAndDestroy()` semantics).
+#[cfg(unix)]
+pub fn tcp_reset_linger<T: std::os::fd::AsFd>(socket: &T) -> io::Result<()> {
+    crate::dgram::socket_ref(socket).set_linger(Some(Duration::ZERO))
+}
+
+/// Sets `SO_LINGER { on, 0 }`; see the Unix counterpart.
+#[cfg(windows)]
+pub fn tcp_reset_linger<T: std::os::windows::io::AsSocket>(socket: &T) -> io::Result<()> {
+    crate::dgram::socket_ref(socket).set_linger(Some(Duration::ZERO))
+}
+
+/// Linger cannot be configured on non-OS targets.
+#[cfg(not(any(unix, windows)))]
+pub fn tcp_reset_linger<T>(_: &T) -> io::Result<()> {
+    Ok(())
+}
+
+/// Binds and listens on `addr` with an explicit backlog and optional
+/// `IPV6_V6ONLY` restriction, returning a blocking std listener that the
+/// engines convert to their async/non-blocking form.
+pub fn bind_tcp_listener(
+    addr: SocketAddr,
+    backlog: u32,
+    ipv6_only: Option<bool>,
+) -> io::Result<TcpListener> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let domain = if addr.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        };
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        if addr.is_ipv6() && ipv6_only.is_some() {
+            socket.set_only_v6(ipv6_only.unwrap_or(false))?;
+        }
+        #[cfg(unix)]
+        socket.set_reuse_address(true)?;
+        socket.bind(&socket2::SockAddr::from(addr))?;
+        let backlog = if backlog == 0 {
+            128
+        } else {
+            backlog.clamp(1, 4096)
+        };
+        socket.listen(i32::try_from(backlog).unwrap_or(4096))?;
+        Ok(TcpListener::from(socket))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (backlog, ipv6_only);
+        TcpListener::bind(addr)
+    }
+}
+
+/// Connects a blocking std TCP stream bound to `local` before connecting to
+/// `remote` (the `localAddress`/`localPort` connect options), giving up after
+/// `timeout` instead of pinning the calling blocking thread on the OS TCP
+/// SYN retransmission timeout (~127 s). The V8 engine runs this on a blocking
+/// task and converts the result; the Lite dial worker runs it inline.
+pub fn connect_tcp_bound(
+    local: SocketAddr,
+    remote: SocketAddr,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let domain = if remote.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        };
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        socket.bind(&socket2::SockAddr::from(local))?;
+        socket.connect_timeout(&socket2::SockAddr::from(remote), timeout)?;
+        Ok(TcpStream::from(socket))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = local;
+        TcpStream::connect_timeout(&remote, timeout)
+    }
+}
+
+/// SHA-256 digest helper shared with the Lite TLS config-cache fingerprint
+/// (Lite has no direct `sha2` dependency; this crate does).
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+/// Duplicates a live TCP socket handle (via `dup`) so engines can apply
+/// socket options (keepalive/nodelay/linger) that are unreachable through
+/// split async halves. The duplicate shares the same underlying socket.
+#[cfg(unix)]
+pub fn dup_tcp_handle<T: std::os::fd::AsFd>(socket: &T) -> io::Result<TcpStream> {
+    let owned = socket.as_fd().try_clone_to_owned()?;
+    Ok(TcpStream::from(owned))
+}
+
+/// Windows counterpart of [`dup_tcp_handle`].
+#[cfg(windows)]
+pub fn dup_tcp_handle<T: std::os::windows::io::AsSocket>(socket: &T) -> io::Result<TcpStream> {
+    let owned = socket.as_socket().try_clone_to_owned()?;
+    Ok(TcpStream::from(owned))
+}
+
+/// Socket handles cannot be duplicated on non-OS targets.
+#[cfg(not(any(unix, windows)))]
+pub fn dup_tcp_handle<T>(_: &T) -> io::Result<TcpStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "socket duplication unsupported",
+    ))
+}
+
+/// `(st_dev, st_ino)` of the socket file at `path`, for inode-safe stale
+/// Unix-socket cleanup on listener close. Uses `symlink_metadata` and
+/// requires an actual socket file, so a symlink swapped in at `path` (which
+/// `std::fs::metadata` would follow) is never mistaken for our socket.
+#[cfg(unix)]
+pub fn unix_socket_inode(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_socket() {
+        return None;
+    }
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Applies `mode` to the Unix socket at `path` only when `symlink_metadata`
+/// shows a real socket file whose `(dev, ino)` still equals `expected`
+/// (captured via symlink_metadata at bind time): symlinks and swapped-in files
+/// are rejected before the path-based chmod, and the inode is re-verified
+/// afterwards. (Linux ignores `fchmod` on socket fds, hence path chmod
+/// guarded by the fd-captured inode.)
+#[cfg(unix)]
+pub fn chmod_unix_socket_if_same(path: &str, mode: u32, expected: Option<(u64, u64)>) -> bool {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_socket() {
+        return false;
+    }
+    let inode = (meta.dev(), meta.ino());
+    if expected.is_some_and(|exp| inode != exp) {
+        return false;
+    }
+    if std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).is_err() {
+        return false;
+    }
+    unix_socket_inode(path).is_some_and(|now| expected.is_none_or(|exp| now == exp))
+}
+
+/// Unlinks `path` only when it still refers to the socket file captured at
+/// bind time (`expected`); a replaced path is left untouched. No-op off Unix.
+#[cfg(unix)]
+pub fn unlink_unix_socket_if_same(path: &str, expected: Option<(u64, u64)>) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    if unix_socket_inode(path) != Some(expected) {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
+/// Non-Unix stub for [`unlink_unix_socket_if_same`].
+#[cfg(not(unix))]
+pub fn unlink_unix_socket_if_same(_path: &str, _expected: Option<(u64, u64)>) -> bool {
+    false
+}
+
+/// HMAC-SHA-256 (RFC 2104) built on the shared `sha2` implementation.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    for byte in &key_block {
+        inner.update([byte ^ 0x36]);
+    }
+    inner.update(message);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    for byte in &key_block {
+        outer.update([byte ^ 0x5c]);
+    }
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+/// AES-128-CBC encryption with PKCS#7 padding (RFC 5077 ticket keys).
+pub fn aes128_cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    use aes::cipher::{BlockCipherEncrypt as _, KeyInit as _};
+    type Aes128 = aes::Aes128;
+    let Ok(cipher) = Aes128::new_from_slice(key) else {
+        return Vec::new();
+    };
+    let pad_len = 16 - (data.len() % 16);
+    let mut padded: Vec<u8> = Vec::with_capacity(data.len() + pad_len);
+    padded.extend_from_slice(data);
+    padded.extend(std::iter::repeat_n(pad_len as u8, pad_len));
+    let mut out = Vec::with_capacity(padded.len());
+    let mut block = [0u8; 16];
+    let mut prev = *iv;
+    for chunk in padded.chunks(16) {
+        block.copy_from_slice(chunk);
+        for i in 0..16 {
+            block[i] ^= prev[i];
+        }
+        let mut encrypted = aes::Block::default();
+        encrypted.copy_from_slice(&block);
+        cipher.encrypt_block(&mut encrypted);
+        out.extend_from_slice(&encrypted);
+        prev.copy_from_slice(&encrypted);
+    }
+    out
+}
+
+/// AES-128-CBC decryption with PKCS#7 padding validation.
+pub fn aes128_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    use aes::cipher::{BlockCipherDecrypt as _, KeyInit as _};
+    use subtle::ConstantTimeEq as _;
+    if data.is_empty() || !data.len().is_multiple_of(16) {
+        return None;
+    }
+    type Aes128 = aes::Aes128;
+    let Ok(cipher) = Aes128::new_from_slice(key) else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = *iv;
+    for chunk in data.chunks(16) {
+        let mut block = aes::Block::default();
+        block.copy_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for i in 0..16 {
+            out.push(block[i] ^ prev[i]);
+        }
+        prev.copy_from_slice(chunk);
+    }
+    let pad_len = *out.last()? as usize;
+    if pad_len == 0 || pad_len > 16 || pad_len > out.len() {
+        return None;
+    }
+    let pad_start = out.len() - pad_len;
+    let expected = vec![pad_len as u8; pad_len];
+    if out[pad_start..].ct_eq(&expected[..]).unwrap_u8() != 1 {
+        return None;
+    }
+    out.truncate(pad_start);
+    Some(out)
+}
+
+/// Encrypts one RFC 5077 session ticket under a 48-byte OpenSSL ticket key:
+/// `key_name(16) | iv(16) | AES-128-CBC(state) | HMAC-SHA256(32)`.
+pub fn rfc5077_encrypt_ticket(ticket_key: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
+    if ticket_key.len() != 48 {
+        return None;
+    }
+    let mut iv = [0u8; 16];
+    getrandom::fill(&mut iv).ok()?;
+    let mut aes_key = [0u8; 16];
+    aes_key.copy_from_slice(&ticket_key[16..32]);
+    let ciphertext = aes128_cbc_encrypt(&aes_key, &iv, plaintext);
+    let mut ticket = Vec::with_capacity(16 + 16 + ciphertext.len() + 32);
+    ticket.extend_from_slice(&ticket_key[0..16]);
+    ticket.extend_from_slice(&iv);
+    ticket.extend_from_slice(&ciphertext);
+    let mac = hmac_sha256(&ticket_key[32..48], &ticket);
+    ticket.extend_from_slice(&mac);
+    Some(ticket)
+}
+
+/// Decrypts and authenticates one RFC 5077 ticket produced by
+/// [`rfc5077_encrypt_ticket`]; `None` for any malformed/forged input.
+pub fn rfc5077_decrypt_ticket(ticket_key: &[u8], ticket: &[u8]) -> Option<Vec<u8>> {
+    use subtle::ConstantTimeEq as _;
+    if ticket_key.len() != 48 || ticket.len() < 16 + 16 + 16 + 32 {
+        return None;
+    }
+    if ticket[0..16].ct_eq(&ticket_key[0..16]).unwrap_u8() != 1 {
+        return None;
+    }
+    let (body, mac) = ticket.split_at(ticket.len() - 32);
+    let expected = hmac_sha256(&ticket_key[32..48], body);
+    if mac.ct_eq(&expected[..]).unwrap_u8() != 1 {
+        return None;
+    }
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&ticket[16..32]);
+    let mut aes_key = [0u8; 16];
+    aes_key.copy_from_slice(&ticket_key[16..32]);
+    aes128_cbc_decrypt(&aes_key, &iv, &ticket[32..ticket.len() - 32])
+}
+
 /// Snapshot of the local and peer endpoints of a TCP socket.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +481,8 @@ pub struct SocketAddressInfo {
     remote_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_family: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_select_family_attempted_addresses: Option<Vec<String>>,
 }
 
 impl SocketAddressInfo {
@@ -63,7 +495,17 @@ impl SocketAddressInfo {
             remote_address: peer.map(|a| a.ip().to_string()),
             remote_port: peer.map(|a| a.port()),
             remote_family: peer.map(family_name),
+            auto_select_family_attempted_addresses: None,
         }
+    }
+
+    /// Attaches the Happy Eyeballs attempted-endpoint list (`ip:port` strings,
+    /// in start order) recorded by a connect that used auto-selection.
+    pub fn with_attempted_addresses(mut self, attempted: Vec<String>) -> Self {
+        if !attempted.is_empty() {
+            self.auto_select_family_attempted_addresses = Some(attempted);
+        }
+        self
     }
 
     /// Takes the numeric peer IP, when the socket had a peer endpoint.
@@ -146,34 +588,140 @@ fn read_der_tlv(slice: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     Some((tag, &slice[hdr_len..end], &slice[end..]))
 }
 
-fn extract_cn_from_name(name_der: &[u8]) -> Option<String> {
-    // OID 2.5.4.3 (CN) = [0x55, 0x04, 0x03]
+fn decode_oid(bytes: &[u8]) -> Option<String> {
+    let mut parts: Vec<u64> = Vec::new();
+    let mut value: u64 = 0;
+    let mut started = false;
+    for &byte in bytes {
+        value = (value << 7) | u64::from(byte & 0x7f);
+        started = true;
+        if byte & 0x80 == 0 {
+            parts.push(value);
+            value = 0;
+            started = false;
+        }
+    }
+    if started || parts.is_empty() {
+        return None;
+    }
+    let first = parts[0];
+    let mut dotted = format!("{}.{}", first / 40, first % 40);
+    for part in &parts[1..] {
+        dotted.push('.');
+        dotted.push_str(&part.to_string());
+    }
+    Some(dotted)
+}
+
+fn dn_attribute_name(oid: &str) -> String {
+    match oid {
+        "2.5.4.3" => "CN".to_owned(),
+        "2.5.4.4" => "SN".to_owned(),
+        "2.5.4.5" => "serialNumber".to_owned(),
+        "2.5.4.6" => "C".to_owned(),
+        "2.5.4.7" => "L".to_owned(),
+        "2.5.4.8" => "ST".to_owned(),
+        "2.5.4.9" => "street".to_owned(),
+        "2.5.4.10" => "O".to_owned(),
+        "2.5.4.11" => "OU".to_owned(),
+        "2.5.4.12" => "title".to_owned(),
+        "2.5.4.41" => "name".to_owned(),
+        "2.5.4.42" => "GN".to_owned(),
+        "2.5.4.43" => "initials".to_owned(),
+        "2.5.4.65" => "pseudonym".to_owned(),
+        "2.5.4.97" => "organizationIdentifier".to_owned(),
+        "1.2.840.113549.1.9.1" => "emailAddress".to_owned(),
+        "0.9.2342.19200300.100.1.25" => "DC".to_owned(),
+        "0.9.2342.19200300.100.1.1" => "UID".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn decode_der_string(tag: u8, bytes: &[u8]) -> Option<String> {
+    match tag {
+        0x0c | 0x13 | 0x16 | 0x12 | 0x14 | 0x15 | 0x1a => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            if text.contains('\0') {
+                None
+            } else {
+                Some(text.to_owned())
+            }
+        }
+        0x1e => {
+            // BMPString: UTF-16BE.
+            if !bytes.len().is_multiple_of(2) {
+                return None;
+            }
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
+                .collect();
+            String::from_utf16(&units)
+                .ok()
+                .filter(|text| !text.contains('\0'))
+        }
+        _ => None,
+    }
+}
+
+/// Parses an X.500 Name into Node-style short attribute names. Repeated
+/// attributes become arrays, mirroring Node's peer-certificate shape.
+fn extract_dn_from_name(name_der: &[u8]) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
     let mut cur = name_der;
     while !cur.is_empty() {
-        let (tag, rdn_body, rest) = read_der_tlv(cur)?;
+        let Some((tag, rdn_body, rest)) = read_der_tlv(cur) else {
+            break;
+        };
         cur = rest;
         if tag != 0x31 {
             continue;
         }
         let mut inner = rdn_body;
         while !inner.is_empty() {
-            let (t2, attr_body, r2) = read_der_tlv(inner)?;
+            let Some((t2, attr_body, r2)) = read_der_tlv(inner) else {
+                break;
+            };
             inner = r2;
             if t2 != 0x30 {
                 continue;
             }
-            let (oid_tag, oid_val, after_oid) = read_der_tlv(attr_body)?;
-            if oid_tag == 0x06 && oid_val == [0x55, 0x04, 0x03] {
-                let (_, val_bytes, _) = read_der_tlv(after_oid)?;
-                if let Ok(s) = std::str::from_utf8(val_bytes)
-                    && !s.contains('\0')
-                {
-                    return Some(s.to_owned());
+            let Some((oid_tag, oid_val, after_oid)) = read_der_tlv(attr_body) else {
+                continue;
+            };
+            if oid_tag != 0x06 {
+                continue;
+            }
+            let Some(oid) = decode_oid(oid_val) else {
+                continue;
+            };
+            let Some((value_tag, value_bytes, _)) = read_der_tlv(after_oid) else {
+                continue;
+            };
+            let Some(value) = decode_der_string(value_tag, value_bytes) else {
+                continue;
+            };
+            let key = dn_attribute_name(&oid);
+            match out.get_mut(&key) {
+                None => {
+                    out.insert(key, serde_json::Value::String(value));
                 }
+                Some(serde_json::Value::String(existing)) => {
+                    let previous = std::mem::take(existing);
+                    out.insert(key, serde_json::json!([previous, value]));
+                }
+                Some(serde_json::Value::Array(list)) => list.push(serde_json::Value::String(value)),
+                Some(_) => {}
             }
         }
     }
-    None
+    out
+}
+
+fn escape_san_commas(text: &str) -> String {
+    text.replace('\\', "\\\\").replace(',', "\\,")
 }
 
 fn extract_san_from_extensions(ext_seq: &[u8]) -> Vec<String> {
@@ -211,46 +759,254 @@ fn extract_san_from_extensions(ext_seq: &[u8]) -> Vec<String> {
         }
         while let Some((gtag, gval, grest)) = read_der_tlv(san_seq) {
             san_seq = grest;
-            if gtag == 0x82 {
-                if let Ok(dns) = std::str::from_utf8(gval)
-                    && !dns.contains('\0')
-                    && !dns.contains(',')
-                {
-                    out.push(format!("DNS:{dns}"));
+            match gtag {
+                0x82 => {
+                    if let Ok(dns) = std::str::from_utf8(gval)
+                        && !dns.contains('\0')
+                    {
+                        out.push(format!("DNS:{}", escape_san_commas(dns)));
+                    }
                 }
-            } else if gtag == 0x87 {
-                if gval.len() == 4 {
-                    let ip = std::net::Ipv4Addr::new(gval[0], gval[1], gval[2], gval[3]);
-                    out.push(format!("IP Address:{ip}"));
-                } else if gval.len() == 16 {
-                    let mut octs = [0u8; 16];
-                    octs.copy_from_slice(gval);
-                    let ip = std::net::Ipv6Addr::from(octs);
-                    out.push(format!("IP Address:{ip}"));
+                0x87 => {
+                    if gval.len() == 4 {
+                        let ip = std::net::Ipv4Addr::new(gval[0], gval[1], gval[2], gval[3]);
+                        out.push(format!("IP Address:{ip}"));
+                    } else if gval.len() == 16 {
+                        let mut octs = [0u8; 16];
+                        octs.copy_from_slice(gval);
+                        let ip = std::net::Ipv6Addr::from(octs);
+                        out.push(format!("IP Address:{ip}"));
+                    }
                 }
+                0x81 => {
+                    if let Ok(mail) = std::str::from_utf8(gval)
+                        && !mail.contains('\0')
+                    {
+                        out.push(format!("email:{}", escape_san_commas(mail)));
+                    }
+                }
+                0x86 => {
+                    if let Ok(uri) = std::str::from_utf8(gval)
+                        && !uri.contains('\0')
+                    {
+                        out.push(format!("URI:{}", escape_san_commas(uri)));
+                    }
+                }
+                _ => {}
             }
         }
     }
     out
 }
 
+fn extract_info_access_from_extensions(
+    ext_seq: &[u8],
+) -> serde_json::Map<String, serde_json::Value> {
+    // OID 1.3.6.1.5.5.7.1.1 (authorityInfoAccess)
+    let mut out = serde_json::Map::new();
+    let mut cur = ext_seq;
+    while let Some((tag, ext_body, rest)) = read_der_tlv(cur) {
+        cur = rest;
+        if tag != 0x30 {
+            continue;
+        }
+        let Some((oid_tag, oid_val, mut after_oid)) = read_der_tlv(ext_body) else {
+            continue;
+        };
+        if oid_tag != 0x06 || oid_val != [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01] {
+            continue;
+        }
+        if let Some((t, _, r)) = read_der_tlv(after_oid)
+            && t == 0x01
+        {
+            after_oid = r;
+        }
+        let Some((oct_tag, oct_body, _)) = read_der_tlv(after_oid) else {
+            continue;
+        };
+        if oct_tag != 0x04 {
+            continue;
+        }
+        let Some((seq_tag, mut descriptions, _)) = read_der_tlv(oct_body) else {
+            continue;
+        };
+        if seq_tag != 0x30 {
+            continue;
+        }
+        while let Some((desc_tag, desc_body, desc_rest)) = read_der_tlv(descriptions) {
+            descriptions = desc_rest;
+            if desc_tag != 0x30 {
+                continue;
+            }
+            let Some((method_tag, method_val, after_method)) = read_der_tlv(desc_body) else {
+                continue;
+            };
+            if method_tag != 0x06 {
+                continue;
+            }
+            let Some((loc_tag, loc_val, _)) = read_der_tlv(after_method) else {
+                continue;
+            };
+            if loc_tag != 0x86 {
+                continue;
+            }
+            let Ok(uri) = std::str::from_utf8(loc_val) else {
+                continue;
+            };
+            let method = decode_oid(method_val).unwrap_or_default();
+            let key = match method.as_str() {
+                "1.3.6.1.5.5.7.48.1" => "OCSP",
+                "1.3.6.1.5.5.7.48.2" => "caIssuers",
+                other => other,
+            };
+            match out.get_mut(key) {
+                None => {
+                    out.insert(key.to_owned(), serde_json::json!([uri]));
+                }
+                Some(serde_json::Value::Array(list)) => {
+                    list.push(serde_json::Value::String(uri.to_owned()));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    out
+}
+
+fn days_from_civil(years: i64, month: u32, day: u32) -> i64 {
+    let adjusted_years = if month <= 2 { years - 1 } else { years };
+    let era = if adjusted_years >= 0 {
+        adjusted_years
+    } else {
+        adjusted_years - 399
+    } / 400;
+    let yoe = adjusted_years - era * 400;
+    let mp = i64::from((month + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let doe = (shifted - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let years = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { years + 1 } else { years }, month, day)
+}
+
+fn format_certificate_time(tag: u8, bytes: &[u8]) -> Option<String> {
+    // A remote peer controls these bytes: every slice below is taken only
+    // after ASCII/digit/length validation (or via `.get()`), so a crafted
+    // non-ASCII zone offset (e.g. `+aéa`) can never split a UTF-8 char.
+    let text = std::str::from_utf8(bytes).ok()?;
+    let digits_end = text.find(['Z', '+', '-']).unwrap_or(text.len());
+    let digits = text.get(..digits_end)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    fn digits_at(text: &str, range: std::ops::Range<usize>) -> Option<i64> {
+        text.get(range)?.parse::<i64>().ok()
+    }
+    let (mut years, rest) = if tag == 0x18 {
+        // GeneralizedTime: YYYYMMDDHHMMSS
+        if digits.len() < 14 {
+            return None;
+        }
+        (digits_at(digits, 0..4)?, digits.get(4..)?)
+    } else {
+        // UTCTime: YYMMDDHHMMSS (seconds optional in older certs)
+        if digits.len() < 10 {
+            return None;
+        }
+        let short_year: i64 = digits_at(digits, 0..2)?;
+        let full_year = if short_year >= 50 {
+            1900 + short_year
+        } else {
+            2000 + short_year
+        };
+        (full_year, digits.get(2..)?)
+    };
+    let month: u32 = u32::try_from(digits_at(rest, 0..2)?).ok()?;
+    let day: u32 = u32::try_from(digits_at(rest, 2..4)?).ok()?;
+    let hour: i64 = digits_at(rest, 4..6)?;
+    let minute: i64 = digits_at(rest, 6..8)?;
+    let second: i64 = if rest.len() >= 10 {
+        digits_at(rest, 8..10).unwrap_or(0)
+    } else {
+        0
+    };
+    // Convert a numeric zone offset to UTC.
+    let mut total_minutes = days_from_civil(years, month, day) * 1440 + hour * 60 + minute;
+    let zone = text.get(digits_end..)?;
+    if let Some(offset) = zone.strip_prefix('+').or_else(|| zone.strip_prefix('-')) {
+        // Reject the whole timestamp unless the first four offset bytes are
+        // ASCII digits; slicing a multi-byte char would panic otherwise.
+        if offset.len() < 4
+            || !offset.is_ascii()
+            || !offset.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let off_hours: i64 = digits_at(offset, 0..2)?;
+        let off_minutes: i64 = digits_at(offset, 2..4)?;
+        let sign: i64 = if zone.starts_with('+') { -1 } else { 1 };
+        total_minutes += sign * (off_hours * 60 + off_minutes);
+    }
+    let days = total_minutes.div_euclid(1440);
+    let minutes_of_day = total_minutes.rem_euclid(1440);
+    let (year, month, day) = civil_from_days(days);
+    years = year;
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month_name = months.get(month.saturating_sub(1) as usize).copied()?;
+    Some(format!(
+        "{month_name} {day:2} {:02}:{:02}:{:02} {years} GMT",
+        minutes_of_day / 60,
+        minutes_of_day % 60,
+        second
+    ))
+}
+
+fn colon_hex(digest: &[u8]) -> String {
+    digest
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 /// Extracts display metadata; certificate verification is the caller's responsibility.
+///
+/// Emits the Node peer-certificate shape: full subject/issuer DNs,
+/// `subjectaltname`, `infoAccess`, validity, serial number, SHA-1/SHA-256/
+/// SHA-512 fingerprints, and the raw DER bytes (as a number array that the
+/// JS facade converts to a `Uint8Array`).
 pub fn extract_peer_cert_metadata(der: &[u8]) -> serde_json::Value {
     if der.len() > 1024 * 1024 {
         return serde_json::Value::Null;
     }
-    let mut hasher = Sha256::new();
-    hasher.update(der);
-    let digest = hasher.finalize();
-    let fp256 = digest
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(":");
+    let fingerprint = colon_hex(&Sha1::digest(der));
+    let fingerprint256 = colon_hex(&Sha256::digest(der));
+    let fingerprint512 = colon_hex(&Sha512::digest(der));
 
-    let mut issuer_cn = None;
-    let mut subject_cn = None;
     let mut san_list = Vec::new();
+    let mut info_access = serde_json::Map::new();
+    let mut issuer_dn = serde_json::Map::new();
+    let mut subject_dn = serde_json::Map::new();
+    let mut serial_number: Option<String> = None;
+    let mut valid_from: Option<String> = None;
+    let mut valid_to: Option<String> = None;
 
     if let Some((0x30, cert_body, _)) = read_der_tlv(der)
         && let Some((0x30, mut tbs, _)) = read_der_tlv(cert_body)
@@ -259,22 +1015,48 @@ pub fn extract_peer_cert_metadata(der: &[u8]) -> serde_json::Value {
         if let Some((0xa0, _, r)) = read_der_tlv(tbs) {
             tbs = r;
         }
-        // serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ...
-        if let Some((_, _, r1)) = read_der_tlv(tbs)
-            && let Some((_, _, r2)) = read_der_tlv(r1)
-            && let Some((0x30, iss_body, r3)) = read_der_tlv(r2)
+        // serialNumber
+        if let Some((serial_tag, serial_bytes, r1)) = read_der_tlv(tbs)
+            && serial_tag == 0x02
         {
-            issuer_cn = extract_cn_from_name(iss_body);
-            if let Some((_, _, r4)) = read_der_tlv(r3)
-                && let Some((0x30, subj_body, mut tail)) = read_der_tlv(r4)
+            let mut serial = serial_bytes;
+            while serial.len() > 1 && serial[0] == 0 {
+                serial = &serial[1..];
+            }
+            serial_number = Some(
+                serial
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(""),
+            );
+            // signature, issuer, validity, subject, ...
+            if let Some((_, _, r2)) = read_der_tlv(r1)
+                && let Some((0x30, iss_body, r3)) = read_der_tlv(r2)
             {
-                subject_cn = extract_cn_from_name(subj_body);
-                while let Some((t, body, r)) = read_der_tlv(tail) {
-                    tail = r;
-                    if t == 0xa3
-                        && let Some((0x30, ext_seq, _)) = read_der_tlv(body)
-                    {
-                        san_list = extract_san_from_extensions(ext_seq);
+                issuer_dn = extract_dn_from_name(iss_body);
+                if let Some((0x30, validity_body, _r4)) = read_der_tlv(r3) {
+                    let mut validity = validity_body;
+                    if let Some((from_tag, from_bytes, vr)) = read_der_tlv(validity) {
+                        valid_from = format_certificate_time(from_tag, from_bytes);
+                        validity = vr;
+                    }
+                    if let Some((to_tag, to_bytes, _)) = read_der_tlv(validity) {
+                        valid_to = format_certificate_time(to_tag, to_bytes);
+                    }
+                }
+                if let Some((_, _, r4)) = read_der_tlv(r3)
+                    && let Some((0x30, subj_body, mut tail)) = read_der_tlv(r4)
+                {
+                    subject_dn = extract_dn_from_name(subj_body);
+                    while let Some((t, body, r)) = read_der_tlv(tail) {
+                        tail = r;
+                        if t == 0xa3
+                            && let Some((0x30, ext_seq, _)) = read_der_tlv(body)
+                        {
+                            san_list = extract_san_from_extensions(ext_seq);
+                            info_access = extract_info_access_from_extensions(ext_seq);
+                        }
                     }
                 }
             }
@@ -282,11 +1064,20 @@ pub fn extract_peer_cert_metadata(der: &[u8]) -> serde_json::Value {
     }
 
     let mut obj = serde_json::Map::new();
-    if let Some(cn) = subject_cn {
-        obj.insert("subject".to_owned(), serde_json::json!({ "CN": cn }));
+    if !subject_dn.is_empty() {
+        obj.insert("subject".to_owned(), serde_json::Value::Object(subject_dn));
     }
-    if let Some(cn) = issuer_cn {
-        obj.insert("issuer".to_owned(), serde_json::json!({ "CN": cn }));
+    if !issuer_dn.is_empty() {
+        obj.insert("issuer".to_owned(), serde_json::Value::Object(issuer_dn));
+    }
+    if let Some(serial) = serial_number {
+        obj.insert("serialNumber".to_owned(), serde_json::Value::String(serial));
+    }
+    if let Some(from) = valid_from {
+        obj.insert("valid_from".to_owned(), serde_json::Value::String(from));
+    }
+    if let Some(to) = valid_to {
+        obj.insert("valid_to".to_owned(), serde_json::Value::String(to));
     }
     if !san_list.is_empty() {
         obj.insert(
@@ -294,11 +1085,42 @@ pub fn extract_peer_cert_metadata(der: &[u8]) -> serde_json::Value {
             serde_json::Value::String(san_list.join(", ")),
         );
     }
+    if !info_access.is_empty() {
+        obj.insert(
+            "infoAccess".to_owned(),
+            serde_json::Value::Object(info_access),
+        );
+    }
+    obj.insert(
+        "fingerprint".to_owned(),
+        serde_json::Value::String(fingerprint),
+    );
     obj.insert(
         "fingerprint256".to_owned(),
-        serde_json::Value::String(fp256),
+        serde_json::Value::String(fingerprint256),
+    );
+    obj.insert(
+        "fingerprint512".to_owned(),
+        serde_json::Value::String(fingerprint512),
+    );
+    obj.insert(
+        "raw".to_owned(),
+        serde_json::Value::Array(
+            der.iter()
+                .map(|b| serde_json::Value::Number(serde_json::Number::from(*b)))
+                .collect(),
+        ),
     );
     serde_json::Value::Object(obj)
+}
+
+/// Extracts metadata for every certificate in a presented peer chain, leaf
+/// first. Used for `getPeerCertificate(true)` issuer-chain reconstruction.
+pub fn extract_peer_cert_chain_metadata(chain: &[Vec<u8>]) -> Vec<serde_json::Value> {
+    chain
+        .iter()
+        .map(|der| extract_peer_cert_metadata(der))
+        .collect()
 }
 
 /// Converts one decoded DNS record to the Node DNS result shape.
@@ -753,29 +1575,20 @@ pub fn ipv6_in_subnet(ip: Ipv6Addr, network: Ipv6Addr, prefix: u8) -> Result<boo
 /// Checks CIDR subnet containment for an arbitrary [`IpAddr`].
 ///
 /// Validates `prefix` against `network`'s address family (`<= 32` for IPv4,
-/// `<= 128` for IPv6). Returns `Ok(false)` when `ip` and `network` have
-/// different address families (unless `ip` is an IPv4-mapped IPv6 address and
-/// `network` is IPv4, or vice versa).
+/// `<= 128` for IPv6). Family-strict, matching Node `BlockList`: an address
+/// whose family differs from the network's — including IPv4-mapped IPv6 —
+/// never matches.
 pub fn ip_in_subnet(ip: IpAddr, network: IpAddr, prefix: u8) -> Result<bool, NodeCoreError> {
     match (ip, network) {
         (IpAddr::V4(a), IpAddr::V4(n)) => ipv4_in_subnet(a, n, prefix),
         (IpAddr::V6(a), IpAddr::V6(n)) => ipv6_in_subnet(a, n, prefix),
-        (IpAddr::V6(a), IpAddr::V4(n)) => {
-            if let Some(mapped) = a.to_ipv4_mapped() {
-                ipv4_in_subnet(mapped, n, prefix)
-            } else {
-                // Still validate prefix range for consistency.
-                ipv4_in_subnet(n, n, prefix)?;
-                Ok(false)
-            }
+        (_, IpAddr::V4(n)) => {
+            ipv4_in_subnet(n, n, prefix)?;
+            Ok(false)
         }
-        (IpAddr::V4(a), IpAddr::V6(n)) => {
-            if n.to_ipv4_mapped().is_some() {
-                ipv6_in_subnet(a.to_ipv6_mapped(), n, prefix)
-            } else {
-                ipv6_in_subnet(n, n, prefix)?;
-                Ok(false)
-            }
+        (_, IpAddr::V6(n)) => {
+            ipv6_in_subnet(n, n, prefix)?;
+            Ok(false)
         }
     }
 }
@@ -807,7 +1620,8 @@ pub fn ipv6_in_range(ip: Ipv6Addr, start: Ipv6Addr, end: Ipv6Addr) -> Result<boo
 /// Checks inclusive IP range containment for [`IpAddr`] values.
 ///
 /// Validates that `start` and `end` share the same address family and satisfy
-/// `start <= end`. Supports matching IPv4-mapped IPv6 addresses against IPv4 ranges.
+/// `start <= end`. Family-strict like Node `BlockList`: an `ip` from the
+/// other family (including IPv4-mapped IPv6) never matches.
 pub fn ip_in_range(ip: IpAddr, start: IpAddr, end: IpAddr) -> Result<bool, NodeCoreError> {
     match (start, end) {
         (IpAddr::V4(s), IpAddr::V4(e)) => {
@@ -818,7 +1632,7 @@ pub fn ip_in_range(ip: IpAddr, start: IpAddr, end: IpAddr) -> Result<bool, NodeC
             }
             match ip {
                 IpAddr::V4(a) => Ok(a >= s && a <= e),
-                IpAddr::V6(a) => Ok(a.to_ipv4_mapped().is_some_and(|m| m >= s && m <= e)),
+                IpAddr::V6(_) => Ok(false),
             }
         }
         (IpAddr::V6(s), IpAddr::V6(e)) => {
@@ -829,10 +1643,7 @@ pub fn ip_in_range(ip: IpAddr, start: IpAddr, end: IpAddr) -> Result<bool, NodeC
             }
             match ip {
                 IpAddr::V6(a) => Ok(a >= s && a <= e),
-                IpAddr::V4(a) => {
-                    let mapped = a.to_ipv6_mapped();
-                    Ok(mapped >= s && mapped <= e)
-                }
+                IpAddr::V4(_) => Ok(false),
             }
         }
         _ => Err(NodeCoreError::InvalidInput {
@@ -1382,6 +2193,91 @@ mod tests {
     use crate::error::NodeCoreErrorCode;
 
     #[test]
+    fn certificate_time_rejects_non_ascii_offsets_without_panicking() {
+        // Regression (H1): a peer-controlled GeneralizedTime whose zone
+        // offset starts with a multi-byte char used to panic on the
+        // `offset[0..2]` slice (UTF-8 boundary inside `é`).
+        assert_eq!(
+            format_certificate_time(0x18, "20260101000000+aéa".as_bytes()),
+            None
+        );
+        assert_eq!(
+            format_certificate_time(0x18, "20260101000000+éééé".as_bytes()),
+            None
+        );
+        assert_eq!(
+            format_certificate_time(0x17, "260101000000+aéa".as_bytes()),
+            None
+        );
+        assert_eq!(
+            format_certificate_time(0x18, "20260101000000+05é0".as_bytes()),
+            None
+        );
+        // Non-ASCII in the digit run is rejected, not sliced.
+        assert_eq!(
+            format_certificate_time(0x18, "2026é101000000Z".as_bytes()),
+            None
+        );
+        // Well-formed offsets still convert to UTC.
+        assert_eq!(
+            format_certificate_time(0x18, b"20260101000000Z").as_deref(),
+            Some("Jan  1 00:00:00 2026 GMT")
+        );
+        assert_eq!(
+            format_certificate_time(0x18, b"20260101010000+0100").as_deref(),
+            Some("Jan  1 00:00:00 2026 GMT")
+        );
+        assert_eq!(
+            format_certificate_time(0x17, b"260101000000Z").as_deref(),
+            Some("Jan  1 00:00:00 2026 GMT")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_inode_is_symlink_safe() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "vael-unix-inode-{}-{}.sock",
+            std::process::id(),
+            9183
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let path_str = path.to_str().unwrap();
+        let inode = unix_socket_inode(path_str);
+        assert!(
+            inode.is_some(),
+            "socket inode captured via symlink_metadata"
+        );
+        // A symlink at a different path must never resolve to the socket,
+        // and unlink must not follow it.
+        let link = dir.join(format!(
+            "vael-unix-link-{}-{}.sock",
+            std::process::id(),
+            9183
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(unix_socket_inode(link.to_str().unwrap()), None);
+        assert!(!unlink_unix_socket_if_same(link.to_str().unwrap(), inode));
+        assert!(path.exists());
+        // chmod only applies to the real socket file, never via the symlink.
+        assert!(!chmod_unix_socket_if_same(
+            link.to_str().unwrap(),
+            0o666,
+            inode
+        ));
+        assert!(chmod_unix_socket_if_same(path_str, 0o666, inode));
+        // Inode-checked unlink removes the real socket file exactly once.
+        assert!(unlink_unix_socket_if_same(path_str, inode));
+        assert!(!path.exists());
+        assert!(!unlink_unix_socket_if_same(path_str, inode));
+        let _ = std::fs::remove_file(&link);
+        drop(listener);
+    }
+
+    #[test]
     fn ip_classification_is_strict() {
         assert_eq!(is_ip("0.0.0.0"), 4);
         assert_eq!(is_ip("192.168.1.1"), 4);
@@ -1429,14 +2325,22 @@ mod tests {
             NodeCoreErrorCode::InvalidInput
         );
 
-        // IPv4-mapped IPv6 against IPv4 subnet and range
+        // Family-strict (Node BlockList): IPv4-mapped IPv6 never matches IPv4 rules.
         let mapped: IpAddr = "::ffff:10.20.30.40".parse().unwrap();
-        assert!(ip_in_subnet(mapped, IpAddr::V4(net4), 16).unwrap());
+        assert!(!ip_in_subnet(mapped, IpAddr::V4(net4), 16).unwrap());
         assert!(
-            ip_in_range(
+            !ip_in_range(
                 mapped,
                 IpAddr::V4("10.20.0.1".parse().unwrap()),
                 IpAddr::V4("10.20.255.254".parse().unwrap()),
+            )
+            .unwrap()
+        );
+        assert!(
+            !ip_in_subnet(
+                IpAddr::V4(v4),
+                IpAddr::V6("::ffff:10.20.0.0".parse().unwrap()),
+                120,
             )
             .unwrap()
         );
@@ -1770,5 +2674,125 @@ mod tests {
         for len in 0..=12 {
             assert!(parse_dns_response(&self_loop[..len], 1, 1).is_err());
         }
+    }
+
+    #[test]
+    fn socket_caps_are_bounded_and_sized_from_fd_limit() {
+        let sockets = max_open_sockets();
+        assert!((512..=1024).contains(&sockets));
+        let servers = max_open_servers();
+        assert!((64..=128).contains(&servers));
+        assert!(servers <= sockets);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tcp_keepalive_and_linger_use_real_socket_options() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        for stream in [&peer, &accepted] {
+            tcp_set_keepalive(stream, true, 60_000).unwrap();
+            assert!(tcp_keepalive_enabled(stream).unwrap());
+            tcp_set_keepalive(stream, false, 0).unwrap();
+            assert!(!tcp_keepalive_enabled(stream).unwrap());
+            tcp_reset_linger(stream).unwrap();
+        }
+        let listener =
+            bind_tcp_listener(SocketAddr::from(([127, 0, 0, 1], 0)), 7, Some(true)).unwrap();
+        assert!(listener.local_addr().unwrap().port() > 0);
+        // IPv6-only bind succeeds where loopback v6 exists and refuses v4.
+        if let Ok(v6) = bind_tcp_listener(
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0)),
+            7,
+            Some(true),
+        ) {
+            assert!(v6.local_addr().unwrap().is_ipv6());
+        }
+    }
+
+    #[test]
+    fn aes128_cbc_and_hmac_match_published_vectors() {
+        // NIST SP 800-38A F.2.1 first block.
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let iv: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let plain = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a,
+        ];
+        let encrypted = aes128_cbc_encrypt(&key, &iv, &plain);
+        assert_eq!(encrypted.len(), 32);
+        assert_eq!(
+            &encrypted[..16],
+            &[
+                0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9,
+                0x19, 0x7d,
+            ]
+        );
+        assert_eq!(aes128_cbc_decrypt(&key, &iv, &encrypted).unwrap(), plain);
+        assert!(aes128_cbc_decrypt(&key, &iv, &encrypted[..15]).is_none());
+        // RFC 4231 test case 1.
+        let mac = hmac_sha256(&[0x0bu8; 20], b"Hi There");
+        assert_eq!(
+            mac.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 5077 ticket round-trip and tamper rejection.
+        let ticket_key = [7u8; 48];
+        let ticket = rfc5077_encrypt_ticket(&ticket_key, b"session-state").unwrap();
+        assert_eq!(
+            rfc5077_decrypt_ticket(&ticket_key, &ticket).unwrap(),
+            b"session-state"
+        );
+        let mut forged = ticket.clone();
+        forged[20] ^= 1;
+        assert!(rfc5077_decrypt_ticket(&ticket_key, &forged).is_none());
+        let mut wrong_name = ticket;
+        wrong_name[0] ^= 1;
+        assert!(rfc5077_decrypt_ticket(&ticket_key, &wrong_name).is_none());
+    }
+
+    #[test]
+    fn peer_certificate_metadata_includes_node_fields() {
+        let mut params = rcgen::CertificateParams::new(vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+        ])
+        .unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "localhost");
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let certified = params.self_signed(&key_pair).unwrap();
+        let der = certified.der().to_vec();
+        let meta = extract_peer_cert_metadata(&der);
+        assert_eq!(meta["subject"]["CN"], "localhost");
+        assert_eq!(meta["issuer"]["CN"], "localhost");
+        let san = meta["subjectaltname"].as_str().unwrap();
+        assert!(san.contains("DNS:localhost"), "{san}");
+        assert!(san.contains("IP Address:127.0.0.1"), "{san}");
+        assert!(san.contains("IP Address:::1"), "{san}");
+        assert!(!meta["serialNumber"].as_str().unwrap().is_empty());
+        assert!(meta["valid_from"].as_str().unwrap().ends_with("GMT"));
+        assert!(meta["valid_to"].as_str().unwrap().ends_with("GMT"));
+        assert_eq!(meta["fingerprint"].as_str().unwrap().split(':').count(), 20);
+        assert_eq!(
+            meta["fingerprint256"].as_str().unwrap().split(':').count(),
+            32
+        );
+        assert_eq!(
+            meta["fingerprint512"].as_str().unwrap().split(':').count(),
+            64
+        );
+        assert_eq!(meta["raw"].as_array().unwrap().len(), der.len());
+        let chain = extract_peer_cert_chain_metadata(&[der.clone(), der]);
+        assert_eq!(chain.len(), 2);
     }
 }

@@ -3,14 +3,122 @@
     // -------------------------------------------------------------------------
     let netMod = null;
 
+    // Private native-handle storage (NNET-04): socket/server ids and dial
+    // tokens live in WeakMaps keyed by the JS object, never as readable or
+    // forgeable own properties, and are never read from user options.
+    const netSocketStateMap = new makeWeakMap();
+    function netSocketStateOf(obj) {
+        let state = weakMapGet(netSocketStateMap, obj);
+        if (state === undefined) {
+            state = { id: null, token: null };
+            weakMapSet(netSocketStateMap, obj, state);
+        }
+        return state;
+    }
+    function getNetSocketId(obj) {
+        if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) return null;
+        const state = weakMapGet(netSocketStateMap, obj);
+        return state ? state.id : null;
+    }
+    function setNetSocketId(obj, id) {
+        netSocketStateOf(obj).id = id;
+    }
+    function getNetSocketToken(obj) {
+        if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) return null;
+        const state = weakMapGet(netSocketStateMap, obj);
+        return state ? state.token : null;
+    }
+    function setNetSocketToken(obj, token) {
+        netSocketStateOf(obj).token = token;
+    }
+    const netServerStateMap = new makeWeakMap();
+    function getNetServerId(obj) {
+        if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) return null;
+        return weakMapGet(netServerStateMap, obj) ?? null;
+    }
+    function setNetServerId(obj, id) {
+        weakMapSet(netServerStateMap, obj, id);
+    }
+    // Shared pending-dial cancel-token allocator (H2): the net and tls
+    // facades draw from the same high-bit namespace so a dial token can
+    // never collide (or cross-cancel) between the two modules. Defined at
+    // factory top level so the eager factory (single scope) and the lazy
+    // groups (via the net group's internal export) share one counter.
+    const CONNECT_TOKEN_MIN = 0x80000000;
+    const CONNECT_TOKEN_MAX = 0xffffffff;
+    let nextConnectTokenValue = CONNECT_TOKEN_MIN;
+    function allocNetConnectToken() {
+        const token = nextConnectTokenValue;
+        nextConnectTokenValue = token >= CONNECT_TOKEN_MAX ? CONNECT_TOKEN_MIN : token + 1;
+        return token;
+    }
+    // R5-M3: species-free fire-and-forget promise reactions for host
+    // promises (mirrors `tlsAttachPromise` in tls.js). `bootPromiseThen`
+    // goes through `Promise.prototype.then`, which consults
+    // `promise.constructor[Symbol.species]`; the native attach op
+    // creates a base-%Promise% derived promise without reading species.
+    function netAttachPromise(promise, onFulfilled, onRejected) {
+        if (typeof host.utilAttachPromiseReaction === "function") {
+            try {
+                if (host.utilAttachPromiseReaction(promise, onFulfilled, onRejected)) return;
+            } catch { /* fall through to the intrinsic below */ }
+        }
+        bootPromiseThen(promise, onFulfilled, onRejected);
+    }
+    // R5-M3: array appends via `defineDataProp` only — a live `.push`
+    // (even boot-captured) performs `[[Set]]` on the target index, so an
+    // `Array.prototype[i]` accessor could intercept the write.
+    function netPush(arr, value) {
+        defineDataProp(arr, arr.length, value);
+    }
+    const netBootProtos = typeof bootProtos === "object" && bootProtos !== null ? bootProtos : null;
+    const netSetAdd = netBootProtos && typeof netBootProtos.setAddIntrinsic === "function"
+        ? netBootProtos.setAddIntrinsic
+        : fnCallBind(Set.prototype.add);
+    const netSetDelete = netBootProtos && typeof netBootProtos.setDeleteIntrinsic === "function"
+        ? netBootProtos.setDeleteIntrinsic
+        : fnCallBind(Set.prototype.delete);
+    const netSetSizeGet = netBootProtos && typeof netBootProtos.setSizeGet === "function"
+        ? netBootProtos.setSizeGet
+        : null;
+    function netSetSize(set) {
+        if (netSetSizeGet) {
+            try { return netSetSizeGet(set); } catch { /* fall through */ }
+        }
+        return set.size;
+    }
+    function netSetSnapshot(set) {
+        const out = [];
+        if (netBootProtos && typeof netBootProtos.setValuesIntrinsic === "function"
+            && typeof netBootProtos.setIterProtoNext === "function") {
+            const iter = netBootProtos.setValuesIntrinsic(set);
+            for (;;) {
+                const step = netBootProtos.setIterProtoNext(iter);
+                if (step.done) break;
+                netPush(out, step.value);
+            }
+            return out;
+        }
+        for (const value of set) netPush(out, value);
+        return out;
+    }
+    // R5-M1: null-prototype options bag copy (own keys via defineDataProp).
+    function netCopyOwnIntoNull(target, source) {
+        if (!source || typeof source !== "object") return target;
+        const keys = typeof objectKeys === "function" ? objectKeys(source) : Object.keys(source);
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            defineDataProp(target, key, source[key]);
+        }
+        return target;
+    }
+
     if (typeof host.netTcpConnect === "function") {
         let defaultAutoSelectFamily = true;
         let defaultAutoSelectFamilyAttemptTimeout = 250;
-        // Socket IDs stay below 0x80000000; pending-dial cancel tokens use the
-        // disjoint high-bit namespace so the two can never collide.
-        const CONNECT_TOKEN_MIN = 0x80000000;
-        const CONNECT_TOKEN_MAX = 0xffffffff;
-        let nextConnectToken = CONNECT_TOKEN_MIN;
+        // Socket IDs stay below 0x80000000; pending-dial cancel tokens use
+        // the disjoint high-bit namespace (see allocNetConnectToken above)
+        // so the two can never collide.
         // Native TCP/TLS/HTTP(S) servers cap concurrent connections by default.
         // Configure per server with `createServer({ maxConnections })` or
         // `listen({ maxConnections })`.
@@ -57,22 +165,26 @@
                     throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
                 }
                 const opts = options || {};
-                const family = ownOpt(opts, "family") !== undefined ? String(opts.family).toLowerCase() : "ipv4";
+                const familyOpt = ownOpt(opts, "family");
+                const family = familyOpt !== undefined ? stringToLowerCase(String(familyOpt)) : "ipv4";
                 if (family !== "ipv4" && family !== "ipv6") {
                     throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "family must be 'ipv4' or 'ipv6'");
                 }
-                const address = ownOpt(opts, "address") !== undefined
-                    ? String(opts.address)
+                const addressOpt = ownOpt(opts, "address");
+                const address = addressOpt !== undefined
+                    ? String(addressOpt)
                     : (family === "ipv4" ? "127.0.0.1" : "::");
                 const expectedVer = family === "ipv4" ? 4 : 6;
                 if (isIPFn(address) !== expectedVer) {
                     throw makeNodeError(makeTypeError, "ERR_INVALID_ADDRESS", `Invalid ${family} address`);
                 }
-                const port = ownOpt(opts, "port") !== undefined ? Number(opts.port) : 0;
+                const portOpt = ownOpt(opts, "port");
+                const port = portOpt !== undefined ? Number(portOpt) : 0;
                 if (!numberIsInteger(port) || port < 0 || port > 65535) {
                     throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "port must be in 0..=65535");
                 }
-                const flowlabel = ownOpt(opts, "flowlabel") !== undefined ? Number(opts.flowlabel) : 0;
+                const flowlabelOpt = ownOpt(opts, "flowlabel");
+                const flowlabel = flowlabelOpt !== undefined ? Number(flowlabelOpt) : 0;
                 if (!numberIsInteger(flowlabel) || flowlabel < 0 || flowlabel > 0xfffff) {
                     throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "flowlabel must be in 0..=0xfffff");
                 }
@@ -160,7 +272,7 @@
             addAddress(address, type) {
                 const parsed = normalizeBlockListIp(address, type);
                 const prefix = parsed.family === "ipv4" ? 32 : 128;
-                this._rules.push({
+                netPush(this._rules, {
                     kind: "address",
                     family: parsed.family,
                     address: parsed.address,
@@ -175,7 +287,7 @@
                 if (typeof prefix !== "number" || !numberIsInteger(prefix) || prefix < 0 || prefix > maxPrefix) {
                     throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `prefix must be in 0..=${maxPrefix}`);
                 }
-                this._rules.push({
+                netPush(this._rules, {
                     kind: "subnet",
                     family: parsed.family,
                     network: parsed.address,
@@ -189,7 +301,7 @@
                 const e = normalizeBlockListIp(end, s.family);
                 // Validate ordering via host helper (throws if start > end).
                 host.netIpInRange(s.address, s.address, e.address);
-                this._rules.push({
+                netPush(this._rules, {
                     kind: "range",
                     family: s.family,
                     start: s.address,
@@ -214,36 +326,43 @@
             }
 
             get rules() {
-                return this._rules.map((r) => r.label);
+                const out = [];
+                for (let i = 0; i < this._rules.length; i++) netPush(out, this._rules[i].label);
+                return out;
             }
         }
 
         function normalizeNetConnectArgs(portOrOpts, hostOrCb, maybeCb) {
-            let options = {};
+            // R5-M1: `options` is a null-prototype bag and EVERY field is
+            // installed with `defineDataProp`, so polluted
+            // `Object.prototype` data/accessor properties (`host`, `port`,
+            // `path`, …) can never bleed into or intercept the bag that
+            // `Socket.connect` later reads once via `ownOpt`.
+            let options = objectCreate(null);
             let cb = null;
             if (portOrOpts && typeof portOrOpts === "object") {
-                options = { ...portOrOpts };
+                netCopyOwnIntoNull(options, portOrOpts);
                 if (typeof hostOrCb === "function") cb = hostOrCb;
                 else if (typeof maybeCb === "function") cb = maybeCb;
             } else if (typeof portOrOpts === "string") {
                 const asNum = Number(portOrOpts);
                 if (portOrOpts.trim() !== "" && numberIsInteger(asNum) && asNum >= 0 && asNum <= 65535) {
-                    options.port = asNum;
+                    defineDataProp(options, "port", asNum);
                     if (typeof hostOrCb === "string") {
-                        options.host = hostOrCb;
+                        defineDataProp(options, "host", hostOrCb);
                         if (typeof maybeCb === "function") cb = maybeCb;
                     } else if (typeof hostOrCb === "function") {
                         cb = hostOrCb;
                     }
                 } else {
-                    options.path = portOrOpts;
+                    defineDataProp(options, "path", portOrOpts);
                     if (typeof hostOrCb === "function") cb = hostOrCb;
                     else if (typeof maybeCb === "function") cb = maybeCb;
                 }
             } else {
-                options.port = portOrOpts;
+                defineDataProp(options, "port", portOrOpts);
                 if (typeof hostOrCb === "string") {
-                    options.host = hostOrCb;
+                    defineDataProp(options, "host", hostOrCb);
                     if (typeof maybeCb === "function") cb = maybeCb;
                 } else if (typeof hostOrCb === "function") {
                     cb = hostOrCb;
@@ -256,10 +375,18 @@
             constructor(options) {
                 const opts = options && typeof options === "object" ? options : {};
                 // Node `net.Socket` defaults `allowHalfOpen` to false.
+                if (ownOpt(opts, "fd") !== undefined) {
+                    throw makeNodeError(
+                        makeError,
+                        "ERR_NOT_IMPLEMENTED",
+                        "Socket fd option is not supported by this engine",
+                    );
+                }
                 super({ allowHalfOpen: false, ...opts });
-                this._socketId = ownOpt(opts, "_socketId") ?? null;
+                setNetSocketId(this, null);
                 this.connecting = false;
-                this.pending = this._socketId === null;
+                this.pending = true;
+                this.autoSelectFamilyAttemptedAddresses = undefined;
                 this.bytesRead = 0;
                 this.bytesWritten = 0;
                 this.localAddress = undefined;
@@ -273,15 +400,14 @@
                 this._readingLoopActive = false;
                 this._readingPaused = false;
                 this._connectWaiters = [];
-                this._connectToken = null;
                 this._noDelay = ownOpt(opts, "noDelay");
                 this._keepAlive = Boolean(ownOpt(opts, "keepAlive"));
                 this._keepAliveInitialDelay = Number(ownOpt(opts, "keepAliveInitialDelay") || 0);
 
-                if (this._socketId !== null) {
-                    this.pending = false;
-                    this._refreshAddresses();
-                }
+            }
+
+            get bufferSize() {
+                return this.writableLength ?? 0;
             }
 
             get readyState() {
@@ -294,8 +420,9 @@
             }
 
             _refreshAddresses() {
-                if (this._socketId === null || typeof host.netSocketAddress !== "function") return;
-                const info = host.netSocketAddress(this._socketId);
+                const socketId = getNetSocketId(this);
+                if (socketId === null || typeof host.netSocketAddress !== "function") return;
+                const info = host.netSocketAddress(socketId);
                 if (info && typeof info === "object") {
                     this.localAddress = info.localAddress;
                     this.localPort = info.localPort;
@@ -303,6 +430,10 @@
                     this.remoteAddress = info.remoteAddress;
                     this.remotePort = info.remotePort;
                     this.remoteFamily = info.remoteFamily;
+                    if (info.autoSelectFamilyAttemptedAddresses !== undefined) {
+                        this.autoSelectFamilyAttemptedAddresses =
+                            info.autoSelectFamilyAttemptedAddresses;
+                    }
                 }
             }
 
@@ -320,25 +451,57 @@
 
             connect(portOrOpts, hostOrCb, maybeCb) {
                 const { options, cb } = normalizeNetConnectArgs(portOrOpts, hostOrCb, maybeCb);
+                if (this.destroyed) {
+                    throw makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Cannot call connect after a stream was destroyed");
+                }
+                if (this.connecting) {
+                    throw makeNodeError(makeError, "ERR_SOCKET_ALREADY_CONNECTED", "Socket is already connecting");
+                }
+                if (getNetSocketId(this) !== null) {
+                    // Already connected: Node re-fires the connect callback
+                    // asynchronously without a second dial (NNET-06 guard
+                    // applies to the in-flight case above, which would leak).
+                    if (cb) scheduleMicrotask(bindAsyncContinuation(cb));
+                    return this;
+                }
                 const requestedNoDelay = ownOpt(options, "noDelay");
                 if (requestedNoDelay !== undefined) this._noDelay = requestedNoDelay;
+                const requestedKeepAlive = ownOpt(options, "keepAlive");
+                if (requestedKeepAlive !== undefined) this._keepAlive = Boolean(requestedKeepAlive);
+                const requestedKeepAliveDelay = ownOpt(options, "keepAliveInitialDelay");
+                if (requestedKeepAliveDelay !== undefined) {
+                    this._keepAliveInitialDelay = Number(requestedKeepAliveDelay) || 0;
+                }
                 if (cb) this.once("connect", bindAsyncContinuation(cb));
                 this.connecting = true;
                 this.pending = false;
-                const token = nextConnectToken;
-                nextConnectToken = token >= CONNECT_TOKEN_MAX ? CONNECT_TOKEN_MIN : token + 1;
-                if (token < CONNECT_TOKEN_MIN) {
-                    throw makeNodeError(makeError, "ERR_INVALID_STATE", "Invalid pending connect token");
+                const timeoutOpt = ownOpt(options, "timeout");
+                if (typeof timeoutOpt === "number" && timeoutOpt > 0) {
+                    this.timeout = timeoutOpt;
                 }
-                this._connectToken = token;
+                this._resetSocketTimeout();
+                const signalOpt = ownOpt(options, "signal");
+                if (signalOpt && typeof signalOpt.addEventListener === "function") {
+                    if (signalOpt.aborted) {
+                        scheduleMicrotask(() => this.destroy(
+                            makeNodeError(makeError, "ERR_ABORTED", "The operation was aborted"),
+                        ));
+                    } else {
+                        signalOpt.addEventListener("abort", () => {
+                            this.destroy(makeNodeError(makeError, "ERR_ABORTED", "The operation was aborted"));
+                        }, { once: true });
+                    }
+                }
+                const token = allocNetConnectToken();
+                setNetSocketToken(this, token);
 
                 const onConnected = (socketId) => {
-                    this._connectToken = null;
+                    setNetSocketToken(this, null);
                     if (this.destroyed) {
                         host.netSocketDestroy(socketId);
                         return;
                     }
-                    this._socketId = socketId;
+                    setNetSocketId(this, socketId);
                     if (this._unrefed) host.netSocketUnref?.(socketId);
                     this.connecting = false;
                     this._refreshAddresses();
@@ -348,7 +511,8 @@
                     if (this._keepAlive) {
                         host.netSocketSetKeepAlive(socketId, true, this._keepAliveInitialDelay);
                     }
-                    const waiters = this._connectWaiters.splice(0);
+                    const waiters = this._connectWaiters;
+                    this._connectWaiters = [];
                     for (let i = 0; i < waiters.length; i++) {
                         waiters[i](null);
                     }
@@ -358,49 +522,153 @@
                 };
 
                 const onFailed = (err) => {
-                    this._connectToken = null;
+                    setNetSocketToken(this, null);
                     this.connecting = false;
                     if (this.destroyed) return;
-                    const waiters = this._connectWaiters.splice(0);
+                    const waiters = this._connectWaiters;
+                    this._connectWaiters = [];
                     for (let i = 0; i < waiters.length; i++) {
                         waiters[i](err);
                     }
                     this.destroy(err);
                 };
 
-                if (typeof options.path === "string" && options.path.length > 0) {
-                    host.netUnixConnect(options.path).then(bindAsyncContinuation(onConnected), bindAsyncContinuation(onFailed));
-                } else {
-                    const port = Number(options.port);
+                // M2: every connect option is read ONCE via ownOpt into a
+                // local; nothing below re-reads `options.*` (prototype
+                // pollution and getter TOCTOU cannot inject values).
+                const optPath = ownOpt(options, "path");
+                const optPort = ownOpt(options, "port");
+                const optHost = ownOpt(options, "host");
+                const optLocalAddress = ownOpt(options, "localAddress");
+                const optLocalPort = ownOpt(options, "localPort");
+                const optFamily = ownOpt(options, "family");
+                const optHints = ownOpt(options, "hints");
+                const optAutoSelect = ownOpt(options, "autoSelectFamily") ?? defaultAutoSelectFamily;
+                const optAttemptTimeout =
+                    ownOpt(options, "autoSelectFamilyAttemptTimeout") ?? defaultAutoSelectFamilyAttemptTimeout;
+
+                const dialResolved = (hostName) => {
+                    dialList([hostName]);
+                };
+
+                const dialList = (hosts) => {
+                    // REV-1: a destroyed/cancelled socket must never start
+                    // a late native dial (delayed lookup callback).
+                    if (this.destroyed || getNetSocketToken(this) === null) return;
+                    if (typeof optPath === "string" && optPath.length > 0) {
+                        netAttachPromise(
+                            host.netUnixConnect(optPath, token),
+                            bindAsyncContinuation(onConnected),
+                            bindAsyncContinuation(onFailed),
+                        );
+                        return;
+                    }
+                    const port = Number(optPort);
                     if (!numberIsInteger(port) || port < 1 || port > 65535) {
-                        this._connectToken = null;
+                        setNetSocketToken(this, null);
+                        this.connecting = false;
                         throw makeNodeError(makeRangeError, "ERR_SOCKET_BAD_PORT", "Port should be > 0 and < 65536");
                     }
-                    const hostName = options.host !== undefined ? String(options.host) : "localhost";
-                    const connectOpts = {
-                        localAddress: options.localAddress,
-                        localPort: options.localPort,
-                        family: options.family,
-                        autoSelectFamily: options.autoSelectFamily ?? defaultAutoSelectFamily,
-                        autoSelectFamilyAttemptTimeout:
-                            options.autoSelectFamilyAttemptTimeout ?? defaultAutoSelectFamilyAttemptTimeout,
-                        cancelToken: token,
+                    const connectOpts = objectCreate(null);
+                    defineDataProp(connectOpts, "localAddress", optLocalAddress);
+                    defineDataProp(connectOpts, "localPort", optLocalPort);
+                    defineDataProp(connectOpts, "family", optFamily);
+                    defineDataProp(connectOpts, "autoSelectFamily", optAutoSelect);
+                    defineDataProp(connectOpts, "autoSelectFamilyAttemptTimeout", optAttemptTimeout);
+                    defineDataProp(connectOpts, "cancelToken", token);
+                    const tryDial = (index) => {
+                        if (this.destroyed || getNetSocketToken(this) === null) return;
+                        netAttachPromise(
+                            host.netTcpConnect(hosts[index], port, connectOpts),
+                            bindAsyncContinuation(onConnected),
+                            bindAsyncContinuation((err) => {
+                                // REV-1: fall back to the next looked-up
+                                // address instead of failing the connect.
+                                if (index + 1 < hosts.length
+                                    && !this.destroyed
+                                    && getNetSocketToken(this) !== null
+                                    && !(err && err.code === "ECONNABORTED")) {
+                                    tryDial(index + 1);
+                                } else {
+                                    onFailed(err);
+                                }
+                            }),
+                        );
                     };
-                    host.netTcpConnect(hostName, port, connectOpts).then(bindAsyncContinuation(onConnected), bindAsyncContinuation(onFailed));
+                    tryDial(0);
+                };
+
+                if (typeof optPath === "string" && optPath.length > 0) {
+                    dialResolved("localhost");
+                } else {
+                    const hostName = optHost !== undefined ? String(optHost) : "localhost";
+                    const lookupFn = ownOpt(options, "lookup");
+                    if (typeof lookupFn === "function") {
+                        const autoSelect = optAutoSelect;
+                        let settled = false;
+                        const done = (err, address) => {
+                            if (settled) return;
+                            settled = true;
+                            // REV-1: lookup resolved after destroy() — do
+                            // not start a dial for a dead socket.
+                            if (this.destroyed || getNetSocketToken(this) === null) return;
+                            if (err) {
+                                onFailed(err);
+                                return;
+                            }
+                            // REV-1: `all: true` lookups hand back every
+                            // address; dial them in order with fallback.
+                            const hosts = [];
+                            if (arrayIsArray(address)) {
+                                for (let i = 0; i < address.length; i++) {
+                                    const entry = address[i];
+                                    const addr = entry && typeof entry === "object"
+                                        ? ownOpt(entry, "address")
+                                        : entry;
+                                    if (typeof addr === "string" && addr.length > 0) {
+                                        netPush(hosts, addr);
+                                    }
+                                }
+                            } else if (typeof address === "string" && address.length > 0) {
+                                netPush(hosts, address);
+                            }
+                            if (hosts.length === 0) {
+                                onFailed(makeNodeError(makeError, "ERR_INVALID_IP_ADDRESS", "lookup returned an invalid address"));
+                                return;
+                            }
+                            try {
+                                dialList(hosts);
+                            } catch (dialErr) {
+                                onFailed(dialErr);
+                            }
+                        };
+                        try {
+                            lookupFn(
+                                hostName,
+                                { family: optFamily, hints: optHints, all: Boolean(autoSelect) },
+                                done,
+                            );
+                        } catch (lookupErr) {
+                            settled = true;
+                            onFailed(lookupErr);
+                        }
+                    } else {
+                        dialResolved(hostName);
+                    }
                 }
                 return this;
             }
 
             _startReadLoop() {
-                if (this._tlsTransferring || this._readingLoopActive || this._socketId === null || this.destroyed) return;
+                if (this._tlsTransferring || this._readingLoopActive || getNetSocketId(this) === null || this.destroyed) return;
                 this._readingLoopActive = true;
                 this._readingPaused = false;
                 const pump = () => {
-                    if (this.destroyed || this._tlsTransferring || this._socketId === null || this._readingPaused) {
+                    if (this.destroyed || this._tlsTransferring || getNetSocketId(this) === null || this._readingPaused) {
                         this._readingLoopActive = false;
                         return;
                     }
-                    host.netSocketRead(this._socketId).then(
+                    netAttachPromise(host.netSocketRead(getNetSocketId(this)),
                         (chunk) => {
                             this._resetSocketTimeout();
                             if (this.destroyed) {
@@ -425,6 +693,7 @@
                         },
                         (err) => {
                             this._readingLoopActive = false;
+                            if (err && err.code === "ERR_TLS_TRANSFERRED") return;
                             if (!this.destroyed) {
                                 this.destroy(err);
                             }
@@ -435,7 +704,7 @@
             }
 
             _read() {
-                if (this._socketId !== null && !this._readingLoopActive && !this.destroyed) {
+                if (getNetSocketId(this) !== null && !this._readingLoopActive && !this.destroyed) {
                     this._startReadLoop();
                 }
             }
@@ -443,7 +712,8 @@
             _write(chunk, encoding, callback) {
                 const bytes = toBytes(chunk, encoding || "utf8");
                 const doWrite = () => {
-                    if (this.destroyed || this._socketId === null) {
+                    const socketId = getNetSocketId(this);
+                    if (this.destroyed || socketId === null) {
                         callback(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Cannot call write after a stream was destroyed"));
                         return;
                     }
@@ -451,17 +721,31 @@
                         callback();
                         return;
                     }
-                    host.netSocketWrite(this._socketId, bytes).then(
-                        () => {
-                            this.bytesWritten += bytes.length;
-                            this._resetSocketTimeout();
-                            callback();
-                        },
-                        (err) => callback(err),
-                    );
+                    // Split into <=8 MiB host writes so a single write() larger
+                    // than the 16 MiB host cap still succeeds (NNET-19).
+                    const LIMIT = 8 * 1024 * 1024;
+                    let offset = 0;
+                    const step = () => {
+                        if (this.destroyed || getNetSocketId(this) !== socketId) {
+                            callback(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Socket was destroyed during write"));
+                            return;
+                        }
+                        const part = uint8ViewSlice(bytes, offset, Math.min(offset + LIMIT, bytes.length));
+                        netAttachPromise(host.netSocketWrite(socketId, part),
+                            () => {
+                                this.bytesWritten += part.length;
+                                this._resetSocketTimeout();
+                                offset += part.length;
+                                if (offset >= bytes.length) callback();
+                                else step();
+                            },
+                            (err) => callback(err),
+                        );
+                    };
+                    step();
                 };
-                if (this._socketId === null && this.connecting) {
-                    this._connectWaiters.push((err) => {
+                if (getNetSocketId(this) === null && this.connecting) {
+                    netPush(this._connectWaiters, (err) => {
                         if (err) callback(err);
                         else doWrite();
                     });
@@ -472,17 +756,18 @@
 
             _final(callback) {
                 const doEnd = () => {
-                    if (this._socketId === null || this.destroyed) {
+                    const socketId = getNetSocketId(this);
+                    if (socketId === null || this.destroyed) {
                         callback();
                         return;
                     }
-                    bootPromiseResolve(host.netSocketEnd(this._socketId)).then(
+                    netAttachPromise(host.netSocketEnd(socketId),
                         () => callback(),
                         (err) => callback(err),
                     );
                 };
-                if (this._socketId === null && this.connecting) {
-                    this._connectWaiters.push((err) => {
+                if (getNetSocketId(this) === null && this.connecting) {
+                    netPush(this._connectWaiters, (err) => {
                         if (err) callback(err);
                         else doEnd();
                     });
@@ -493,10 +778,10 @@
 
             _destroy(err, callback) {
                 this._clearSocketTimeout();
-                const id = this._socketId;
-                const token = this._connectToken;
-                this._socketId = null;
-                this._connectToken = null;
+                const id = getNetSocketId(this);
+                const token = getNetSocketToken(this);
+                setNetSocketId(this, null);
+                setNetSocketToken(this, null);
                 if (this.connecting && token !== null) {
                     try {
                         host.netSocketDestroy(token);
@@ -512,7 +797,8 @@
                         // Ignore cleanup errors on destroy.
                     }
                 }
-                const waiters = this._connectWaiters.splice(0);
+                const waiters = this._connectWaiters;
+                this._connectWaiters = [];
                 const destroyErr = err ?? makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Socket was destroyed");
                 for (let i = 0; i < waiters.length; i++) {
                     waiters[i](destroyErr);
@@ -522,8 +808,9 @@
 
             setNoDelay(noDelay = true) {
                 this._noDelay = Boolean(noDelay);
-                if (this._socketId !== null) {
-                    host.netSocketSetNoDelay(this._socketId, this._noDelay);
+                const socketId = getNetSocketId(this);
+                if (socketId !== null) {
+                    host.netSocketSetNoDelay(socketId, this._noDelay);
                 }
                 return this;
             }
@@ -531,10 +818,36 @@
             setKeepAlive(enable = false, initialDelay = 0) {
                 this._keepAlive = Boolean(enable);
                 this._keepAliveInitialDelay = Number(initialDelay) || 0;
-                if (this._socketId !== null) {
-                    host.netSocketSetKeepAlive(this._socketId, this._keepAlive, this._keepAliveInitialDelay);
+                const socketId = getNetSocketId(this);
+                if (socketId !== null) {
+                    host.netSocketSetKeepAlive(socketId, this._keepAlive, this._keepAliveInitialDelay);
                 }
                 return this;
+            }
+
+            resetAndDestroy() {
+                const socketId = getNetSocketId(this);
+                const token = getNetSocketToken(this);
+                try {
+                    if (socketId !== null && typeof host.netSocketReset === "function") {
+                        host.netSocketReset(socketId);
+                    } else if (socketId !== null) {
+                        host.netSocketDestroy(socketId);
+                    } else if (token !== null) {
+                        host.netSocketDestroy(token);
+                    }
+                } catch {
+                    // Ignore reset errors; destroy() below still closes.
+                }
+                return this.destroy();
+            }
+
+            destroySoon() {
+                if (!this.destroyed) this.end();
+            }
+
+            async [Symbol.asyncDispose]() {
+                this.destroy();
             }
 
             _clearSocketTimeout() {
@@ -568,16 +881,18 @@
 
             ref() {
                 this._unrefed = false;
-                if (this._socketId !== null && typeof host.netSocketRef === "function") {
-                    host.netSocketRef(this._socketId);
+                const refId = getNetSocketId(this);
+                if (refId !== null && typeof host.netSocketRef === "function") {
+                    host.netSocketRef(refId);
                 }
                 return this;
             }
 
             unref() {
                 this._unrefed = true;
-                if (this._socketId !== null && typeof host.netSocketUnref === "function") {
-                    host.netSocketUnref(this._socketId);
+                const unrefId = getNetSocketId(this);
+                if (unrefId !== null && typeof host.netSocketUnref === "function") {
+                    host.netSocketUnref(unrefId);
                 }
                 return this;
             }
@@ -589,14 +904,27 @@
             let path = undefined;
             let backlog = 511;
             let ipv6Only = false;
+            let exclusive;
+            let readableAll;
+            let writableAll;
+            let signal;
             let cb = null;
 
             if (portOrOpts && typeof portOrOpts === "object") {
-                if (ownOpt(portOrOpts, "path") !== undefined) path = String(portOrOpts.path);
-                if (ownOpt(portOrOpts, "port") !== undefined) port = Number(portOrOpts.port);
-                if (ownOpt(portOrOpts, "host") !== undefined) hostName = String(portOrOpts.host);
-                if (ownOpt(portOrOpts, "backlog") !== undefined) backlog = Number(portOrOpts.backlog);
+                // M2: read each option exactly once into a local.
+                const pathOpt = ownOpt(portOrOpts, "path");
+                if (pathOpt !== undefined) path = String(pathOpt);
+                const portOpt = ownOpt(portOrOpts, "port");
+                if (portOpt !== undefined) port = Number(portOpt);
+                const hostOpt = ownOpt(portOrOpts, "host");
+                if (hostOpt !== undefined) hostName = String(hostOpt);
+                const backlogOpt = ownOpt(portOrOpts, "backlog");
+                if (backlogOpt !== undefined) backlog = Number(backlogOpt);
                 ipv6Only = Boolean(ownOpt(portOrOpts, "ipv6Only"));
+                exclusive = ownOpt(portOrOpts, "exclusive");
+                readableAll = ownOpt(portOrOpts, "readableAll");
+                writableAll = ownOpt(portOrOpts, "writableAll");
+                signal = ownOpt(portOrOpts, "signal");
                 if (typeof hostOrCb === "function") cb = hostOrCb;
             } else if (typeof portOrOpts === "string" && (portOrOpts.trim() === "" || !numberIsInteger(Number(portOrOpts)))) {
                 path = portOrOpts;
@@ -624,7 +952,7 @@
                 }
             }
 
-            return { port, host: hostName, path, backlog, ipv6Only, cb };
+            return { port, host: hostName, path, backlog, ipv6Only, exclusive, readableAll, writableAll, signal, cb };
         }
 
         class Server extends EventEmitter {
@@ -647,7 +975,8 @@
                 this._noDelay = ownOpt(opts, "noDelay");
                 this._keepAlive = Boolean(ownOpt(opts, "keepAlive"));
                 this._keepAliveInitialDelay = Number(ownOpt(opts, "keepAliveInitialDelay") || 0);
-                this._serverId = null;
+                this._highWaterMark = ownOpt(opts, "highWaterMark");
+                setNetServerId(this, null);
                 this._listening = false;
                 this._closing = false;
                 this._listenToken = {};
@@ -663,6 +992,11 @@
             }
 
             listen(portOrOpts, hostOrCb, backlogOrCb, maybeCb) {
+                if (this._listening || getNetServerId(this) !== null
+                    || (this._listenToken && this._listenToken.pending && !this._listenToken.closed)
+                    || (this._closing && this._listenToken && !this._listenToken.closed)) {
+                    throw makeNodeError(makeError, "ERR_SERVER_ALREADY_LISTEN", "Server is already listening");
+                }
                 if (portOrOpts && typeof portOrOpts === "object") {
                     const maxConnections = ownOpt(portOrOpts, "maxConnections");
                     if (maxConnections !== undefined && maxConnections !== null) {
@@ -670,16 +1004,31 @@
                     }
                 }
                 const parsed = normalizeServerListenArgs(portOrOpts, hostOrCb, backlogOrCb, maybeCb);
+                if (parsed.exclusive === false) {
+                    throw makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", "exclusive: false (cluster sharing) is not supported");
+                }
                 if (parsed.cb) this.once("listening", parsed.cb);
                 this._closing = false;
-                const listenToken = this._listenToken = { callback: parsed.cb };
+                const listenToken = this._listenToken = { callback: parsed.cb, pending: true, everListened: false };
+                if (parsed.signal && typeof parsed.signal.addEventListener === "function") {
+                    const onAbort = () => this.close();
+                    listenToken.abortListener = onAbort;
+                    listenToken.signal = parsed.signal;
+                    if (parsed.signal.aborted) {
+                        scheduleMicrotask(onAbort);
+                    } else {
+                        parsed.signal.addEventListener("abort", onAbort, { once: true });
+                    }
+                }
 
                 const onListening = (serverId) => {
+                    listenToken.pending = false;
+                    listenToken.everListened = true;
                     if (this._listenToken !== listenToken || this._closing) {
                         host.netServerClose(serverId);
                         return;
                     }
-                    this._serverId = serverId;
+                    setNetServerId(this, serverId);
                     if (this._unrefed) host.netServerUnref?.(serverId);
                     this._listening = true;
                     listenToken.callback = null;
@@ -688,6 +1037,7 @@
                 };
 
                 const onError = (err) => {
+                    listenToken.pending = false;
                     if (this._listenToken !== listenToken || this._closing) return;
                     this._listening = false;
                     if (listenToken.callback) this.removeListener("listening", listenToken.callback);
@@ -696,19 +1046,21 @@
                 };
 
                 if (parsed.path !== undefined) {
-                    host.netUnixListen(parsed.path, parsed.backlog).then(bindAsyncContinuation(onListening), bindAsyncContinuation(onError));
+                    netAttachPromise(host.netUnixListen(parsed.path, parsed.backlog, {
+                        readableAll: Boolean(parsed.readableAll),
+                        writableAll: Boolean(parsed.writableAll),
+                    }), bindAsyncContinuation(onListening), bindAsyncContinuation(onError));
                 } else {
-                    const bindHost = parsed.host ?? "0.0.0.0";
-                    host.netTcpListen(bindHost, parsed.port, parsed.backlog, { ipv6Only: parsed.ipv6Only })
-                        .then(bindAsyncContinuation(onListening), bindAsyncContinuation(onError));
+                    const bindHost = parsed.host ?? "::";
+                    netAttachPromise(host.netTcpListen(bindHost, parsed.port, parsed.backlog, { ipv6Only: parsed.ipv6Only }), bindAsyncContinuation(onListening), bindAsyncContinuation(onError));
                 }
                 return this;
             }
 
             _acceptLoop(listenToken) {
-                if (this._listenToken !== listenToken || this._serverId === null || this._closing) return;
-                const serverId = this._serverId;
-                host.netServerAccept(serverId).then(
+                if (this._listenToken !== listenToken || getNetServerId(this) === null || this._closing) return;
+                const serverId = getNetServerId(this);
+                netAttachPromise(host.netServerAccept(serverId),
                     bindAsyncContinuation((socketId) => {
                         if (socketId === null || this._closing || this._listenToken !== listenToken) {
                             if (socketId !== null) host.netSocketDestroy(socketId);
@@ -716,23 +1068,26 @@
                             return;
                         }
                         if (this.maxConnections !== undefined && this.maxConnections !== null
-                            && this._connections.size >= this.maxConnections) {
+                            && netSetSize(this._connections) >= this.maxConnections) {
                             host.netSocketDestroy(socketId);
                             this._acceptLoop(listenToken);
                             return;
                         }
                         const sock = new Socket({
-                            _socketId: socketId,
                             allowHalfOpen: this._allowHalfOpen,
                             noDelay: this._noDelay,
                             keepAlive: this._keepAlive,
                             keepAliveInitialDelay: this._keepAliveInitialDelay,
+                            highWaterMark: this._highWaterMark,
                         });
+                        setNetSocketId(sock, socketId);
+                        sock.pending = false;
+                        sock._refreshAddresses();
                         if (this._noDelay !== undefined) sock.setNoDelay(Boolean(this._noDelay));
                         if (this._keepAlive) sock.setKeepAlive(true, this._keepAliveInitialDelay);
-                        this._connections.add(sock);
+                        netSetAdd(this._connections, sock);
                         sock.once("close", () => {
-                            this._connections.delete(sock);
+                            netSetDelete(this._connections, sock);
                             this._maybeEmitClose();
                         });
                         // Schedule the next accept inside the pre-emit snapshot. An
@@ -742,7 +1097,15 @@
                             this._acceptLoop(listenToken);
                         });
                         continueAccept();
-                        this.emit("connection", sock);
+                        try {
+                            this.emit("connection", sock);
+                        } catch (listenerErr) {
+                            try {
+                                this.emit("error", listenerErr);
+                            } catch {
+                                // No "error" listener: keep the pump alive.
+                            }
+                        }
                         if (!this._pauseOnConnect) {
                             sock._startReadLoop();
                         }
@@ -762,20 +1125,21 @@
 
             _maybeEmitClose(token = this._listenToken) {
                 if (token === this._listenToken && !token.closed && this._closing
-                    && this._connections.size === 0 && this._serverId === null) {
+                    && netSetSize(this._connections) === 0 && getNetServerId(this) === null) {
                     token.closed = true;
                     this.emit("close");
                 }
             }
 
             address() {
-                if (this._serverId === null || typeof host.netServerAddress !== "function") return null;
-                return host.netServerAddress(this._serverId);
+                const serverId = getNetServerId(this);
+                if (serverId === null || typeof host.netServerAddress !== "function") return null;
+                return host.netServerAddress(serverId);
             }
 
             getConnections(cb) {
                 if (typeof cb === "function") {
-                    scheduleMicrotask(() => cb(null, this._connections.size));
+                    scheduleMicrotask(() => cb(null, netSetSize(this._connections)));
                 }
                 return this;
             }
@@ -788,16 +1152,50 @@
                     });
                     return this;
                 }
+                const notRunning = () => makeNodeError(makeError, "ERR_SERVER_NOT_RUNNING", "Server is not running");
+                if (!token.pending && !token.everListened && !this._listening
+                    && getNetServerId(this) === null) {
+                    // Never listened: Node still emits "close" and reports
+                    // ERR_SERVER_NOT_RUNNING to the callback (NNET-21).
+                    token.closed = true;
+                    this._closing = true;
+                    const err = notRunning();
+                    scheduleMicrotask(() => {
+                        this.emit("close");
+                        if (typeof cb === "function") cb(err);
+                    });
+                    return this;
+                }
+                if (token.pending) {
+                    // Close requested while listen() is in flight: the
+                    // listening callback never fires; close reports
+                    // ERR_SERVER_NOT_RUNNING after the "close" event.
+                    token.closed = true;
+                    this._closing = true;
+                    this._listening = false;
+                    if (token.callback) this.removeListener("listening", token.callback);
+                    token.callback = null;
+                    const err = notRunning();
+                    scheduleMicrotask(() => {
+                        this.emit("close");
+                        if (typeof cb === "function") cb(err);
+                    });
+                    return this;
+                }
                 if (typeof cb === "function") {
                     this.once("close", cb);
                 }
                 if (this._closing) return this;
                 this._closing = true;
                 this._listening = false;
+                if (token.signal && token.abortListener
+                    && typeof token.signal.removeEventListener === "function") {
+                    token.signal.removeEventListener("abort", token.abortListener);
+                }
                 if (token.callback) this.removeListener("listening", token.callback);
                 token.callback = null;
-                const id = this._serverId;
-                this._serverId = null;
+                const id = getNetServerId(this);
+                setNetServerId(this, null);
                 if (id !== null) {
                     try {
                         host.netServerClose(id);
@@ -809,11 +1207,18 @@
                 return this;
             }
 
+            async [Symbol.asyncDispose]() {
+                await new Promise((resolve) => {
+                    this.close(() => resolve());
+                });
+            }
+
             closeAllConnections() {
-                for (const sock of this._connections) {
-                    sock.destroy();
+                const conns = netSetSnapshot(this._connections);
+                for (let i = 0; i < conns.length; i++) {
+                    netSetDelete(this._connections, conns[i]);
+                    conns[i].destroy();
                 }
-                this._connections.clear();
                 this._maybeEmitClose();
             }
 
@@ -823,16 +1228,18 @@
 
             ref() {
                 this._unrefed = false;
-                if (this._serverId !== null && typeof host.netServerRef === "function") {
-                    host.netServerRef(this._serverId);
+                const serverId = getNetServerId(this);
+                if (serverId !== null && typeof host.netServerRef === "function") {
+                    host.netServerRef(serverId);
                 }
                 return this;
             }
 
             unref() {
                 this._unrefed = true;
-                if (this._serverId !== null && typeof host.netServerUnref === "function") {
-                    host.netServerUnref(this._serverId);
+                const serverId = getNetServerId(this);
+                if (serverId !== null && typeof host.netServerUnref === "function") {
+                    host.netServerUnref(serverId);
                 }
                 return this;
             }
@@ -848,7 +1255,7 @@
             return sock.connect(options, cb);
         }
 
-        netMod = Object.freeze({
+        netMod = objectFreeze({
             BlockList,
             Server,
             Socket,

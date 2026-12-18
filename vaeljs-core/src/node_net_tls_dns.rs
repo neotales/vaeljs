@@ -26,6 +26,7 @@ use rustls::SignatureScheme;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -41,14 +42,21 @@ use vaeljs_node_core::net::{
     ip_in_subnet, is_ip, parse_dns_response_checked,
 };
 use vaeljs_node_core::tty::isatty;
+use zeroize::Zeroize as _;
 
 /// Socket identifiers stay in the low half of `u32`; pending-dial cancel
 /// tokens use the high-bit namespace so the two can never collide.
 const CANCEL_TOKEN_NAMESPACE: u32 = 0x8000_0000;
-const MAX_OPEN_SOCKETS: usize = 512;
-const MAX_OPEN_SERVERS: usize = 64;
-const MAX_OPEN_TLS_SOCKETS: usize = 512;
-const MAX_OPEN_TLS_SERVERS: usize = 64;
+
+/// Per-isolate socket cap, sized from the process fd limit in node-core.
+fn max_open_sockets() -> usize {
+    vaeljs_node_core::net::max_open_sockets()
+}
+
+/// Per-isolate listener cap, sized from the process fd limit in node-core.
+fn max_open_servers() -> usize {
+    vaeljs_node_core::net::max_open_servers()
+}
 const MAX_READ_CHUNK: usize = 64 * 1024;
 const MAX_WRITE_CHUNK: usize = 16 * 1024 * 1024;
 const MAX_DNS_PACKET_BYTES: usize = 4096;
@@ -84,6 +92,9 @@ struct NetSocketEntry {
     tcp_ctrl: Option<Arc<StdMutex<TcpSocketCtrl>>>,
     addr: SocketAddressInfo,
     cancel: watch::Sender<bool>,
+    /// Bumped by a TLS upgrade to cancel only the parked read so the socket
+    /// halves can be transferred without destroying the plain socket.
+    transfer: watch::Sender<u64>,
 }
 
 struct TcpSocketCtrl {
@@ -91,6 +102,7 @@ struct TcpSocketCtrl {
     nodelay_pending: bool,
     keepalive: bool,
     keepalive_delay_ms: u64,
+    keepalive_pending: bool,
 }
 
 #[derive(Clone)]
@@ -106,6 +118,8 @@ struct NetServerEntry {
     tcp_addr: Option<ServerAddressInfo>,
     #[cfg(unix)]
     unix_path: Option<String>,
+    #[cfg(unix)]
+    unix_inode: Option<(u64, u64)>,
     cancel: watch::Sender<bool>,
 }
 
@@ -113,14 +127,117 @@ struct NetServerEntry {
 struct TlsSocketEntry {
     reader: Arc<AsyncMutex<Option<ReadHalf<TlsStream<TcpStream>>>>>,
     writer: Arc<AsyncMutex<Option<WriteHalf<TlsStream<TcpStream>>>>>,
+    tcp_ctrl: Arc<StdMutex<TcpSocketCtrl>>,
+    /// Dup'd underlying TCP socket for control options (keepalive/nodelay/
+    /// linger) that cannot be reached through the split TLS halves.
+    tcp_handle: Option<Arc<std::net::TcpStream>>,
     addr: SocketAddressInfo,
     alpn: Option<String>,
     protocol: Option<String>,
-    peer_cert_der: Option<Vec<u8>>,
+    peer_chain_der: Vec<Vec<u8>>,
+    peer_metadata: Option<Arc<serde_json::Value>>,
+    own_metadata: Option<Arc<serde_json::Value>>,
+    cipher: Option<String>,
+    cipher_standard: Option<String>,
+    resumed: bool,
+    session_token: Vec<u8>,
+    servername: Option<String>,
+    ephemeral_key: Option<String>,
     authorized: bool,
     authorization_error: Option<String>,
     cancel: watch::Sender<bool>,
     _fallback_admission: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+/// Verification inputs captured when a client config is built, used to
+/// re-verify `conn.peer_certificates()` directly at handshake completion
+/// (C1). There is deliberately NO shared side-channel outcome map: rustls
+/// skips the verifier callback on session resumption, and a leaf-keyed map
+/// races between concurrent handshakes presenting the same cert — both
+/// cases previously fell back to `authorized: true` for untrusted certs.
+/// Holding the *inner* native verifier lets finalization re-run the exact
+/// same WebPKI check against the completed connection's peer chain.
+#[derive(Clone)]
+struct ClientAuthContext {
+    reject_unauthorized: bool,
+    skip_name_check: bool,
+    verifier: Arc<dyn ServerCertVerifier>,
+    /// Per-connection name to verify against (configs are cached across
+    /// server names, so this cannot live in the cached context).
+    server_name: Option<ServerName<'static>>,
+}
+
+/// Server-side verification inputs captured at listen time (C1): the same
+/// verifier the handshake used, retained per listener for re-verification
+/// of `conn.peer_certificates()` when handshakes are permissive.
+#[derive(Clone)]
+pub(crate) struct ServerAuthContext {
+    request_cert: bool,
+    verifier: Option<Arc<dyn ClientCertVerifier>>,
+    /// True only for the `requestCert` + no-CA + `rejectUnauthorized:
+    /// false` shape, where the handshake verifier accepts any cert and
+    /// finalization must re-verify to report `authorized` honestly. For a
+    /// configured CA, rustls already rejects invalid presented certs, so a
+    /// completed strict handshake with a peer cert means verified.
+    permissive_accept_any: bool,
+}
+
+/// Bounded TLS client-config cache (H5): SHA-256 fingerprint keys, FIFO
+/// eviction at [`MAX_TLS_CLIENT_CONFIGS`] entries.
+struct TlsClientConfigCacheInner {
+    map: HashMap<String, (Arc<rustls::ClientConfig>, Arc<ClientAuthContext>)>,
+    order: std::collections::VecDeque<String>,
+}
+
+type TlsClientConfigCache = Arc<StdMutex<TlsClientConfigCacheInner>>;
+
+const MAX_TLS_CLIENT_CONFIGS: usize = 64;
+const MAX_TLS_SNI_CONTEXTS: usize = 64;
+const MAX_TLS_SNI_PEM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TLS_SESSION_STORES: usize = 64;
+
+/// Per-isolate session stores keyed by the opaque token `getSession()`
+/// returned for a completed connection (REV-3). A supplied `session` only
+/// resumes when its token is present here; omitted/bogus sessions get a
+/// fresh store and never resume someone else's session.
+type TlsSessionStores = Arc<
+    StdMutex<std::collections::HashMap<Vec<u8>, Arc<rustls::client::ClientSessionMemoryCache>>>,
+>;
+
+fn fresh_session_store() -> Arc<rustls::client::ClientSessionMemoryCache> {
+    Arc::new(rustls::client::ClientSessionMemoryCache::new(1024))
+}
+
+fn select_session_store(
+    stores: &TlsSessionStores,
+    session: Option<&[u8]>,
+) -> Arc<rustls::client::ClientSessionMemoryCache> {
+    if let Some(token) = session
+        && let Ok(map) = stores.lock()
+        && let Some(store) = map.get(token)
+    {
+        return store.clone();
+    }
+    fresh_session_store()
+}
+
+fn register_session_store(
+    stores: &TlsSessionStores,
+    token: &[u8],
+    store: Arc<rustls::client::ClientSessionMemoryCache>,
+) {
+    if token.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = stores.lock() {
+        if !map.contains_key(token)
+            && map.len() >= MAX_TLS_SESSION_STORES
+            && let Some(oldest) = map.keys().next().cloned()
+        {
+            map.remove(&oldest);
+        }
+        map.insert(token.to_vec(), store);
+    }
 }
 
 enum TlsAcceptEvent {
@@ -189,6 +306,8 @@ struct NetInner {
     dial_cancels: StdMutex<HashMap<u32, watch::Sender<bool>>>,
     cancelled_dials: StdMutex<HashSet<u32>>,
     dns_lookups: Arc<Semaphore>,
+    tls_client_configs: TlsClientConfigCache,
+    tls_session_stores: TlsSessionStores,
 }
 
 impl Default for NetInner {
@@ -203,6 +322,11 @@ impl Default for NetInner {
             dial_cancels: StdMutex::new(HashMap::new()),
             cancelled_dials: StdMutex::new(HashSet::new()),
             dns_lookups: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
+            tls_client_configs: Arc::new(StdMutex::new(TlsClientConfigCacheInner {
+                map: HashMap::new(),
+                order: std::collections::VecDeque::new(),
+            })),
+            tls_session_stores: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 }
@@ -226,6 +350,7 @@ impl NetInner {
         }
         if let Ok(mut map) = self.servers.lock() {
             for (_, entry) in map.drain() {
+                close_net_server_entry(&entry);
                 let _ = entry.cancel.send(true);
             }
         }
@@ -250,9 +375,22 @@ pub(crate) struct NodeNetState {
 
 impl Drop for NodeNetState {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.inner) <= 1 {
-            self.inner.close_all();
-        }
+        // Teardown must not depend on the `Arc` strong count: TLS listener
+        // tasks legitimately hold clones for the listener's lifetime, which
+        // would otherwise skip the cancel sweep entirely (NTLS-12). Closing
+        // drains the tables and signals every entry; background tasks then
+        // observe cancellation and exit, releasing their clones.
+        self.inner.close_all();
+    }
+}
+
+/// Cancels a removed net server entry and unlinks its Unix socket file when
+/// the path still refers to the inode captured at bind time.
+fn close_net_server_entry(entry: &NetServerEntry) {
+    let _ = entry.cancel.send(true);
+    #[cfg(unix)]
+    if let Some(path) = &entry.unix_path {
+        vaeljs_node_core::net::unlink_unix_socket_if_same(path, entry.unix_inode);
     }
 }
 
@@ -265,6 +403,8 @@ pub(crate) struct NetOpError {
     class: &'static str,
     code: &'static str,
     message: String,
+    remote_address: Option<String>,
+    remote_port: Option<u16>,
 }
 
 impl NetOpError {
@@ -273,7 +413,18 @@ impl NetOpError {
             class,
             code,
             message: message.into(),
+            remote_address: None,
+            remote_port: None,
         }
+    }
+
+    /// Attaches the remote peer endpoint (used for `tlsClientError` sockets).
+    fn with_remote(mut self, remote: Option<SocketAddr>) -> Self {
+        if let Some(addr) = remote {
+            self.remote_address = Some(addr.ip().to_string());
+            self.remote_port = Some(addr.port());
+        }
+        self
     }
 
     /// Stable Node-style error code, reused by callers that wrap TLS setup.
@@ -307,10 +458,23 @@ impl JsErrorClass for NetOpError {
     }
 
     fn get_additional_properties(&self) -> AdditionalProperties {
-        Box::new(std::iter::once((
+        let mut properties: Vec<(Cow<'static, str>, PropertyValue)> = vec![(
             Cow::Borrowed("code"),
             PropertyValue::String(Cow::Borrowed(self.code)),
-        )))
+        )];
+        if let Some(remote) = &self.remote_address {
+            properties.push((
+                Cow::Borrowed("remoteAddress"),
+                PropertyValue::String(Cow::Owned(remote.clone())),
+            ));
+        }
+        if let Some(port) = self.remote_port {
+            properties.push((
+                Cow::Borrowed("remotePort"),
+                PropertyValue::Number(f64::from(port)),
+            ));
+        }
+        Box::new(properties.into_iter())
     }
 
     fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
@@ -405,23 +569,52 @@ impl<'a> ToV8<'a> for ReadBytesOutcome {
 async fn read_with_cancel<R: AsyncRead + Unpin>(
     reader: &mut R,
     cancel_rx: &mut watch::Receiver<bool>,
+    mut transfer_rx: Option<&mut watch::Receiver<u64>>,
 ) -> Result<ReadBytesOutcome, NetOpError> {
-    let mut buf = vec![0u8; MAX_READ_CHUNK];
+    // Uninitialized spare capacity: the kernel copy overwrites the received
+    // prefix, so the 64 KiB buffer is neither zero-filled nor shrunk per read.
+    let mut buf: Vec<u8> = Vec::with_capacity(MAX_READ_CHUNK);
+    let mut read_buf = tokio::io::ReadBuf::uninit(buf.spare_capacity_mut());
+    let transfer_generation = transfer_rx.as_ref().map(|rx| *rx.borrow());
     loop {
         if *cancel_rx.borrow() {
             return Ok(ReadBytesOutcome::Eof);
+        }
+        if let (Some(rx), Some(generation)) = (transfer_rx.as_ref(), transfer_generation)
+            && *rx.borrow() != generation
+        {
+            return Err(node_err(
+                "ERR_TLS_TRANSFERRED",
+                "Socket read transferred to TLS upgrade",
+            ));
         }
         tokio::select! {
             biased;
             _ = cancel_rx.changed() => {
                 return Ok(ReadBytesOutcome::Eof);
             }
-            res = reader.read(&mut buf) => {
+            _ = async {
+                match transfer_rx.as_mut() {
+                    Some(rx) => { let _ = rx.changed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                return Err(node_err(
+                    "ERR_TLS_TRANSFERRED",
+                    "Socket read transferred to TLS upgrade",
+                ));
+            }
+            res = reader.read_buf(&mut read_buf) => {
                 match res {
-                    Ok(0) => return Ok(ReadBytesOutcome::Eof),
                     Ok(n) => {
-                        buf.truncate(n);
-                        return Ok(ReadBytesOutcome::Chunk(buf));
+                        if n == 0 {
+                            return Ok(ReadBytesOutcome::Eof);
+                        }
+                        // Copy exactly the filled prefix into a right-sized
+                        // allocation (no 64 KiB zero-fill, no shrink copy).
+                        let chunk = read_buf.filled().to_vec();
+                        let _ = buf;
+                        return Ok(ReadBytesOutcome::Chunk(chunk));
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(io_err("socket read failed", &e)),
@@ -589,13 +782,29 @@ pub(crate) struct NetConnectOpts {
     family: Option<u8>,
     #[serde(default)]
     cancel_token: Option<u32>,
+    #[serde(default)]
+    local_address: Option<String>,
+    #[serde(default)]
+    local_port: Option<u16>,
+    #[serde(default)]
+    auto_select_family: Option<bool>,
+    #[serde(default)]
+    auto_select_family_attempt_timeout: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnixListenOpts {
+    #[serde(default)]
+    readable_all: Option<bool>,
+    #[serde(default)]
+    writable_all: Option<bool>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NetListenOpts {
     #[serde(default)]
-    #[allow(dead_code)]
     ipv6_only: Option<bool>,
 }
 
@@ -603,12 +812,14 @@ fn insert_tcp_socket(
     inner: &Arc<NetInner>,
     stream: TcpStream,
     reserved: bool,
+    attempted: Vec<String>,
 ) -> Result<u32, NetOpError> {
     // Match `node:net`: Nagle's algorithm remains enabled unless requested.
     let _ = stream.set_nodelay(false);
-    let addr = tcp_socket_addr_info(&stream);
+    let addr = tcp_socket_addr_info(&stream).with_attempted_addresses(attempted);
     let (r, w) = stream.into_split();
     let (cancel, _) = watch::channel(false);
+    let (transfer, _) = watch::channel(0u64);
     let id = inner.alloc_id();
     let entry = NetSocketEntry {
         reader: Arc::new(AsyncMutex::new(Some(NetReadHalf::Tcp(r)))),
@@ -618,9 +829,11 @@ fn insert_tcp_socket(
             nodelay_pending: false,
             keepalive: false,
             keepalive_delay_ms: 0,
+            keepalive_pending: false,
         }))),
         addr,
         cancel,
+        transfer,
     };
     let mut map = inner
         .sockets
@@ -630,7 +843,7 @@ fn insert_tcp_socket(
     let total = map.len().saturating_add(pending);
     // A reserved dial already owns a slot in `pending_dials`, so insertion
     // merely converts it to an open socket; an accepted socket must still fit.
-    if (reserved && total > MAX_OPEN_SOCKETS) || (!reserved && total >= MAX_OPEN_SOCKETS) {
+    if (reserved && total > max_open_sockets()) || (!reserved && total >= max_open_sockets()) {
         return Err(node_err("EMFILE", "maximum open sockets reached"));
     }
     map.insert(id, entry);
@@ -642,13 +855,117 @@ fn insert_tcp_socket(
 }
 
 fn apply_pending_nodelay(entry: &NetSocketEntry, stream: &TcpStream) {
-    let Some(ctrl) = &entry.tcp_ctrl else { return };
+    apply_pending_tcp_ctrl(entry.tcp_ctrl.as_ref(), stream);
+}
+
+/// Replays pending `TCP_NODELAY` / `SO_KEEPALIVE` settings recorded while
+/// both socket halves were locked by in-flight I/O.
+fn apply_pending_tcp_ctrl_impl(
+    ctrl: &Arc<StdMutex<TcpSocketCtrl>>,
+    apply_nodelay: &dyn Fn(bool),
+    apply_keepalive: &dyn Fn(bool, u64),
+) {
     let Ok(mut ctrl) = ctrl.lock() else { return };
-    if !ctrl.nodelay_pending {
-        return;
+    if ctrl.nodelay_pending {
+        apply_nodelay(ctrl.nodelay);
+        ctrl.nodelay_pending = false;
     }
-    let _ = stream.set_nodelay(ctrl.nodelay);
-    ctrl.nodelay_pending = false;
+    if ctrl.keepalive_pending {
+        apply_keepalive(ctrl.keepalive, ctrl.keepalive_delay_ms);
+        ctrl.keepalive_pending = false;
+    }
+}
+
+fn apply_pending_tcp_ctrl(ctrl: Option<&Arc<StdMutex<TcpSocketCtrl>>>, stream: &TcpStream) {
+    let Some(ctrl) = ctrl else { return };
+    apply_pending_tcp_ctrl_impl(
+        ctrl,
+        &|nodelay| {
+            let _ = stream.set_nodelay(nodelay);
+        },
+        &|enable, delay_ms| {
+            let _ = vaeljs_node_core::net::tcp_set_keepalive(stream, enable, delay_ms);
+        },
+    );
+}
+
+fn apply_pending_tcp_ctrl_std(
+    ctrl: Option<&Arc<StdMutex<TcpSocketCtrl>>>,
+    stream: &std::net::TcpStream,
+) {
+    let Some(ctrl) = ctrl else { return };
+    apply_pending_tcp_ctrl_impl(
+        ctrl,
+        &|nodelay| {
+            let _ = vaeljs_node_core::net::tcp_set_nodelay(stream, nodelay);
+        },
+        &|enable, delay_ms| {
+            let _ = vaeljs_node_core::net::tcp_set_keepalive(stream, enable, delay_ms);
+        },
+    );
+}
+
+/// Records TCP keep-alive settings and marks them pending; the caller then
+/// applies them to whichever half it can lock.
+fn set_tcp_socket_keepalive(ctrl: &Arc<StdMutex<TcpSocketCtrl>>, enable: bool, delay_ms: u64) {
+    if let Ok(mut c) = ctrl.lock() {
+        c.keepalive = enable;
+        c.keepalive_delay_ms = delay_ms;
+        c.keepalive_pending = true;
+    }
+}
+
+fn finish_tcp_keepalive(ctrl: &Arc<StdMutex<TcpSocketCtrl>>, enable: bool, delay_ms: u64) {
+    if let Ok(mut c) = ctrl.lock()
+        && c.keepalive == enable
+        && c.keepalive_delay_ms == delay_ms
+    {
+        c.keepalive_pending = false;
+    }
+}
+
+fn set_net_socket_keepalive(entry: &NetSocketEntry, enable: bool, delay_ms: u64) {
+    let Some(ctrl) = &entry.tcp_ctrl else { return };
+    set_tcp_socket_keepalive(ctrl, enable, delay_ms);
+    let mut applied = false;
+    if let Ok(guard) = entry.reader.try_lock()
+        && let Some(NetReadHalf::Tcp(ref r)) = *guard
+    {
+        let _ = vaeljs_node_core::net::tcp_set_keepalive(r.as_ref(), enable, delay_ms);
+        applied = true;
+    }
+    if let Ok(guard) = entry.writer.try_lock()
+        && let Some(NetWriteHalf::Tcp(ref w)) = *guard
+    {
+        let _ = vaeljs_node_core::net::tcp_set_keepalive(w.as_ref(), enable, delay_ms);
+        applied = true;
+    }
+    if applied {
+        finish_tcp_keepalive(ctrl, enable, delay_ms);
+    }
+}
+
+fn set_tls_socket_keepalive(entry: &TlsSocketEntry, enable: bool, delay_ms: u64) {
+    set_tcp_socket_keepalive(&entry.tcp_ctrl, enable, delay_ms);
+    if let Some(handle) = &entry.tcp_handle {
+        let _ = vaeljs_node_core::net::tcp_set_keepalive(&**handle, enable, delay_ms);
+        finish_tcp_keepalive(&entry.tcp_ctrl, enable, delay_ms);
+    }
+}
+
+fn set_tls_socket_nodelay(entry: &TlsSocketEntry, nodelay: bool) {
+    if let Ok(mut c) = entry.tcp_ctrl.lock() {
+        c.nodelay = nodelay;
+        c.nodelay_pending = true;
+    }
+    if let Some(handle) = &entry.tcp_handle {
+        let _ = handle.set_nodelay(nodelay);
+        if let Ok(mut c) = entry.tcp_ctrl.lock()
+            && c.nodelay == nodelay
+        {
+            c.nodelay_pending = false;
+        }
+    }
 }
 
 fn set_tcp_socket_nodelay(entry: &NetSocketEntry, nodelay: bool) {
@@ -715,7 +1032,7 @@ fn reserve_socket_slot(inner: &Arc<NetInner>) -> Result<SocketReservation, NetOp
         .lock()
         .map_err(|_| node_err("EIO", "socket table poisoned"))?;
     let pending = inner.pending_dials.load(Ordering::Acquire) as usize;
-    if map.len().saturating_add(pending) >= MAX_OPEN_SOCKETS {
+    if map.len().saturating_add(pending) >= max_open_sockets() {
         return Err(node_err("EMFILE", "maximum open sockets reached"));
     }
     inner.pending_dials.fetch_add(1, Ordering::Release);
@@ -855,9 +1172,269 @@ async fn resolve_host_bounded(
     match resolved {
         Err(_) => Err(node_err("ETIMEDOUT", "DNS lookup timed out")),
         Ok(Err(_)) => Err(node_err("EIO", "DNS lookup task failed")),
-        Ok(Ok(Err(e))) => Err(io_err("getaddrinfo ENOTFOUND", &e)),
-        Ok(Ok(Ok(addrs))) => Ok(addrs),
+        Ok(Ok(Err(_))) => Err(node_err("ENOTFOUND", "getaddrinfo ENOTFOUND")),
+        // H3: cap dial candidates (interleaving v4/v6 so neither family
+        // starves the other) so a DNS response/`/etc/hosts` cannot spawn
+        // an unbounded number of Happy Eyeballs connection attempts.
+        Ok(Ok(Ok(addrs))) => Ok(cap_dial_addresses(addrs)),
     }
+}
+
+/// Caps dial candidates at 16, interleaving IPv4 and IPv6 addresses.
+fn cap_dial_addresses(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    const MAX_DIAL_ADDRESSES: usize = 16;
+    if addrs.len() <= MAX_DIAL_ADDRESSES {
+        return addrs;
+    }
+    let mut v4 = addrs.iter().filter(|a| a.is_ipv4()).copied();
+    let mut v6 = addrs.iter().filter(|a| a.is_ipv6()).copied();
+    let mut out = Vec::with_capacity(MAX_DIAL_ADDRESSES);
+    loop {
+        if out.len() >= MAX_DIAL_ADDRESSES {
+            break;
+        }
+        match (v4.next(), v6.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                if out.len() < MAX_DIAL_ADDRESSES {
+                    out.push(b);
+                }
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Builds the per-attempt local bind address for `localAddress`/`localPort`.
+/// A wildcard local address follows the remote family when only a port was
+/// given; a family mismatch is reported as `EADDRNOTAVAIL` like Node.
+fn local_bind_addr(
+    local_address: &Option<String>,
+    local_port: Option<u16>,
+    remote: SocketAddr,
+) -> Result<Option<SocketAddr>, NetOpError> {
+    if local_address.is_none() && local_port.is_none() {
+        return Ok(None);
+    }
+    let port = local_port.unwrap_or(0);
+    match local_address {
+        Some(text) => {
+            let ip: IpAddr = text
+                .parse()
+                .map_err(|_| node_err("ERR_INVALID_ADDRESS", "Invalid localAddress"))?;
+            if ip.is_ipv4() != remote.is_ipv4() {
+                return Err(node_err(
+                    "EADDRNOTAVAIL",
+                    "Local address family does not match remote family (EADDRNOTAVAIL)",
+                ));
+            }
+            Ok(Some(SocketAddr::new(ip, port)))
+        }
+        None => Ok(Some(SocketAddr::new(
+            if remote.is_ipv6() {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            },
+            port,
+        ))),
+    }
+}
+
+/// One connect attempt: plain `TcpStream::connect`, or a blocking
+/// bound-connect on a helper thread when a local address was requested.
+/// Cancellation abandons the attempt promptly (a blocking bound connect may
+/// linger on its helper thread until the OS answers, as with DNS).
+async fn connect_one_tcp(
+    addr: SocketAddr,
+    local: Option<SocketAddr>,
+    timeout_dur: Duration,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<TcpStream, NetOpError> {
+    let cancelled = || node_err("ECONNABORTED", "connect cancelled");
+    if let Some(rx) = cancel_rx.as_ref()
+        && *rx.borrow()
+    {
+        return Err(cancelled());
+    }
+    let attempt = async {
+        if let Some(local) = local {
+            if local.ip().is_ipv4() != addr.is_ipv4() {
+                return Err(node_err(
+                    "EADDRNOTAVAIL",
+                    "Local address family does not match remote family (EADDRNOTAVAIL)",
+                ));
+            }
+            let joined = tokio::task::spawn_blocking(move || {
+                vaeljs_node_core::net::connect_tcp_bound(local, addr, timeout_dur)
+            })
+            .await
+            .map_err(|_| node_err("EIO", "TCP connect task failed"))?
+            .map_err(|e| io_err("TCP connect failed", &e))?;
+            joined
+                .set_nonblocking(true)
+                .map_err(|e| io_err("TCP connect failed", &e))?;
+            TcpStream::from_std(joined).map_err(|e| io_err("TCP connect failed", &e))
+        } else {
+            TcpStream::connect(addr)
+                .await
+                .map_err(|e| io_err("TCP connect failed", &e))
+        }
+    };
+    tokio::pin!(attempt);
+    tokio::select! {
+        biased;
+        _ = async {
+            match cancel_rx.as_mut() {
+                Some(rx) => { wait_for_watch_cancel(rx).await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => Err(cancelled()),
+        res = tokio::time::timeout(timeout_dur, &mut attempt) => {
+            match res {
+                Ok(result) => result,
+                Err(_) => Err(node_err("ETIMEDOUT", "TCP connect timed out")),
+            }
+        }
+    }
+}
+
+fn subscribe_dial_cancel(
+    inner: &Arc<NetInner>,
+    token: Option<u32>,
+) -> Option<watch::Receiver<bool>> {
+    let token = token?;
+    let sender = inner.dial_cancels.lock().ok()?.get(&token)?.clone();
+    Some(sender.subscribe())
+}
+
+/// Connects to the first successful address. With Happy Eyeballs enabled,
+/// attempts start staggered by `attempt_ms` and race; the attempted list
+/// records every started `ip:port` in start order.
+#[allow(clippy::too_many_arguments)]
+async fn connect_tcp_candidates(
+    inner: &Arc<NetInner>,
+    addrs: Vec<SocketAddr>,
+    local_address: &Option<String>,
+    local_port: Option<u16>,
+    auto_select: bool,
+    attempt_ms: u32,
+    cancel_token: Option<u32>,
+    base_cancel_rx: &mut Option<watch::Receiver<bool>>,
+) -> Result<(TcpStream, Vec<String>), NetOpError> {
+    let cancelled = || node_err("ECONNABORTED", "connect cancelled");
+    let started_at = tokio::time::Instant::now();
+    let deadline = started_at + CONNECT_TIMEOUT;
+    let has_local = local_address.is_some() || local_port.is_some();
+    if has_local || !auto_select || addrs.len() == 1 {
+        let mut attempted = Vec::new();
+        let mut last_err = None;
+        for addr in addrs {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(node_err("ETIMEDOUT", "TCP connect timed out"));
+            }
+            let local = match local_bind_addr(local_address, local_port, addr) {
+                Ok(local) => local,
+                Err(e) => {
+                    attempted.push(format!("{}:{}", addr.ip(), addr.port()));
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            attempted.push(format!("{}:{}", addr.ip(), addr.port()));
+            match connect_one_tcp(
+                addr,
+                local,
+                remaining,
+                subscribe_dial_cancel(inner, cancel_token),
+            )
+            .await
+            {
+                Ok(stream) => return Ok((stream, attempted)),
+                Err(e) => {
+                    if e.code == "ECONNABORTED" {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        let _ = base_cancel_rx;
+        return Err(last_err.unwrap_or_else(|| node_err("ECONNREFUSED", "TCP connect failed")));
+    }
+
+    // Happy Eyeballs: staggered parallel attempts over a channel, with at
+    // most 4 connection attempts in flight at once (H3) so FD/task usage
+    // is bounded regardless of the candidate count.
+    const MAX_CONCURRENT_ATTEMPTS: usize = 4;
+    let attempt_dur = Duration::from_millis(u64::from(attempt_ms.max(10)));
+    let (tx, mut rx) = mpsc::channel::<Result<TcpStream, NetOpError>>(addrs.len());
+    let mut started: Vec<SocketAddr> = Vec::new();
+    let mut failures = 0usize;
+    let mut last_err: Option<NetOpError> = None;
+    loop {
+        // Spawn the next attempt if its stagger slot has arrived (or every
+        // started attempt has failed) and the concurrency cap allows it.
+        let in_flight = started.len() - failures;
+        let due = started.len() < addrs.len()
+            && in_flight < MAX_CONCURRENT_ATTEMPTS
+            && (started.is_empty()
+                || failures == started.len()
+                || tokio::time::Instant::now() >= started_at + attempt_dur * started.len() as u32);
+        if due {
+            let addr = addrs[started.len()];
+            started.push(addr);
+            let attempt_tx = tx.clone();
+            let attempt_cancel = subscribe_dial_cancel(inner, cancel_token);
+            let per_attempt = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::spawn(async move {
+                let _ = attempt_tx
+                    .send(connect_one_tcp(addr, None, per_attempt, attempt_cancel).await)
+                    .await;
+            });
+            continue;
+        }
+        if failures == started.len() && started.len() == addrs.len() {
+            break;
+        }
+        let next_spawn = if started.len() < addrs.len() && in_flight < MAX_CONCURRENT_ATTEMPTS {
+            started_at + attempt_dur * started.len() as u32
+        } else {
+            deadline
+        };
+        tokio::select! {
+            biased;
+            _ = wait_for_dial_cancel(base_cancel_rx) => return Err(cancelled()),
+            _ = tokio::time::sleep_until(next_spawn) => {}
+            message = rx.recv() => {
+                match message {
+                    Some(Ok(stream)) => {
+                        let attempted = started
+                            .iter()
+                            .map(|a| format!("{}:{}", a.ip(), a.port()))
+                            .collect();
+                        return Ok((stream, attempted));
+                    }
+                    Some(Err(e)) => {
+                        if e.code == "ECONNABORTED" {
+                            return Err(e);
+                        }
+                        failures += 1;
+                        last_err = Some(e);
+                    }
+                    None => break,
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(node_err("ETIMEDOUT", "TCP connect timed out"));
+        }
+    }
+    Err(last_err.unwrap_or_else(|| node_err("ECONNREFUSED", "TCP connect failed")))
 }
 
 #[op2]
@@ -875,9 +1452,16 @@ pub(crate) async fn op_node_net_tcp_connect(
             "Port should be > 0 and < 65536",
         ));
     }
-    let (family, cancel_token) = match &opts {
-        Some(o) => (o.family, o.cancel_token),
-        None => (None, None),
+    let (family, cancel_token, local_address, local_port, auto_select, attempt_ms) = match &opts {
+        Some(o) => (
+            o.family,
+            o.cancel_token,
+            o.local_address.clone(),
+            o.local_port,
+            o.auto_select_family.unwrap_or(true),
+            o.auto_select_family_attempt_timeout.unwrap_or(250),
+        ),
+        None => (None, None, None, None, true, 250),
     };
     let (_cancel_guard, mut cancel_rx) = register_dial_cancel(&inner, cancel_token)?;
     let cancelled = || node_err("ECONNABORTED", "connect cancelled");
@@ -896,28 +1480,22 @@ pub(crate) async fn op_node_net_tcp_connect(
     if addrs.is_empty() {
         return Err(node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"));
     }
-
-    let mut last_err = None;
-    for addr in addrs {
-        let attempt = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr));
-        let result = tokio::select! {
-            biased;
-            _ = wait_for_dial_cancel(&mut cancel_rx) => return Err(cancelled()),
-            res = attempt => res,
-        };
-        match result {
-            Ok(Ok(stream)) => {
-                let id = insert_tcp_socket(&inner, stream, true)?;
-                // Convert the pending-dial reservation into this open socket
-                // slot before the guard releases it.
-                reservation.commit();
-                return Ok(id);
-            }
-            Ok(Err(e)) => last_err = Some(io_err("TCP connect failed", &e)),
-            Err(_) => last_err = Some(node_err("ETIMEDOUT", "TCP connect timed out")),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| node_err("ECONNREFUSED", "TCP connect failed")))
+    let (stream, attempted) = connect_tcp_candidates(
+        &inner,
+        addrs,
+        &local_address,
+        local_port,
+        auto_select,
+        attempt_ms,
+        cancel_token,
+        &mut cancel_rx,
+    )
+    .await?;
+    let id = insert_tcp_socket(&inner, stream, true, attempted)?;
+    // Convert the pending-dial reservation into this open socket slot before
+    // the guard releases it.
+    reservation.commit();
+    Ok(id)
 }
 
 #[cfg(unix)]
@@ -928,6 +1506,7 @@ fn insert_unix_stream(
 ) -> Result<u32, NetOpError> {
     let (r, w) = tokio::io::split(stream);
     let (cancel, _) = watch::channel(false);
+    let (transfer, _) = watch::channel(0u64);
     let id = inner.alloc_id();
     let entry = NetSocketEntry {
         reader: Arc::new(AsyncMutex::new(Some(NetReadHalf::Unix(r)))),
@@ -935,6 +1514,7 @@ fn insert_unix_stream(
         tcp_ctrl: None,
         addr: SocketAddressInfo::default(),
         cancel,
+        transfer,
     };
     let mut map = inner
         .sockets
@@ -942,7 +1522,7 @@ fn insert_unix_stream(
         .map_err(|_| node_err("EIO", "socket table poisoned"))?;
     let pending = inner.pending_dials.load(Ordering::Acquire) as usize;
     let total = map.len().saturating_add(pending);
-    if (reserved && total > MAX_OPEN_SOCKETS) || (!reserved && total >= MAX_OPEN_SOCKETS) {
+    if (reserved && total > max_open_sockets()) || (!reserved && total >= max_open_sockets()) {
         return Err(node_err("EMFILE", "maximum open sockets reached"));
     }
     map.insert(id, entry);
@@ -957,13 +1537,26 @@ fn insert_unix_stream(
 pub(crate) async fn op_node_net_unix_connect(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
+    cancel_token: Option<u32>,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
     let reservation = reserve_socket_slot(&inner)?;
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path))
-        .await
-        .map_err(|_| node_err("ETIMEDOUT", "Unix socket connect timed out"))?
-        .map_err(|e| io_err("Unix socket connect failed", &e))?;
+    let (_cancel_guard, mut cancel_rx) = register_dial_cancel(&inner, cancel_token)?;
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(node_err("ECONNABORTED", "connect cancelled"));
+    }
+    let attempt = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path));
+    tokio::pin!(attempt);
+    let stream = tokio::select! {
+        biased;
+        _ = wait_for_dial_cancel(&mut cancel_rx) => {
+            return Err(node_err("ECONNABORTED", "connect cancelled"));
+        }
+        res = &mut attempt => {
+            res.map_err(|_| node_err("ETIMEDOUT", "Unix socket connect timed out"))?
+                .map_err(|e| io_err("Unix socket connect failed", &e))?
+        }
+    };
     let id = insert_unix_stream(&inner, stream, true)?;
     reservation.commit();
     Ok(id)
@@ -971,7 +1564,10 @@ pub(crate) async fn op_node_net_unix_connect(
 
 #[cfg(not(unix))]
 #[op2]
-pub(crate) async fn op_node_net_unix_connect(#[string] _path: String) -> Result<u32, NetOpError> {
+pub(crate) async fn op_node_net_unix_connect(
+    #[string] _path: String,
+    _cancel_token: Option<u32>,
+) -> Result<u32, NetOpError> {
     Err(node_err(
         "ENOTSUP",
         "Unix domain sockets are not supported on this platform",
@@ -995,6 +1591,7 @@ pub(crate) async fn op_node_net_socket_read(
         return Ok(ReadBytesOutcome::Eof);
     };
     let mut rx = entry.cancel.subscribe();
+    let mut transfer_rx = entry.transfer.subscribe();
     let mut reader_guard = entry.reader.lock().await;
     let Some(ref mut half) = *reader_guard else {
         return Ok(ReadBytesOutcome::Eof);
@@ -1002,10 +1599,10 @@ pub(crate) async fn op_node_net_socket_read(
     match half {
         NetReadHalf::Tcp(r) => {
             apply_pending_nodelay(&entry, r.as_ref());
-            read_with_cancel(r, &mut rx).await
+            read_with_cancel(r, &mut rx, Some(&mut transfer_rx)).await
         }
         #[cfg(unix)]
-        NetReadHalf::Unix(r) => read_with_cancel(r, &mut rx).await,
+        NetReadHalf::Unix(r) => read_with_cancel(r, &mut rx, Some(&mut transfer_rx)).await,
     }
 }
 
@@ -1099,17 +1696,43 @@ pub(crate) async fn op_node_net_socket_end(
     let Some(entry) = entry else {
         return Ok(());
     };
-    let mut writer_guard = entry.writer.lock().await;
-    if let Some(ref mut half) = *writer_guard {
-        match half {
+    let mut cancel_rx = entry.cancel.subscribe();
+    if *cancel_rx.borrow() {
+        return Ok(());
+    }
+    // Race lock acquisition and the shutdown flush against destroy(): a
+    // stalled `end()` must settle (and drop the half) when cancelled.
+    let mut writer_guard = tokio::select! {
+        biased;
+        _ = wait_for_watch_cancel(&mut cancel_rx) => return Ok(()),
+        guard = entry.writer.lock() => guard,
+    };
+    let cancelled = match *writer_guard {
+        Some(ref mut half) => match half {
             NetWriteHalf::Tcp(w) => {
-                let _ = w.shutdown().await;
+                let shutdown = w.shutdown();
+                tokio::pin!(shutdown);
+                tokio::select! {
+                    biased;
+                    _ = wait_for_watch_cancel(&mut cancel_rx) => true,
+                    _ = &mut shutdown => *cancel_rx.borrow(),
+                }
             }
             #[cfg(unix)]
             NetWriteHalf::Unix(w) => {
-                let _ = w.shutdown().await;
+                let shutdown = w.shutdown();
+                tokio::pin!(shutdown);
+                tokio::select! {
+                    biased;
+                    _ = wait_for_watch_cancel(&mut cancel_rx) => true,
+                    _ = &mut shutdown => *cancel_rx.borrow(),
+                }
             }
-        }
+        },
+        None => false,
+    };
+    if cancelled {
+        let _ = writer_guard.take();
     }
     Ok(())
 }
@@ -1142,6 +1765,16 @@ pub(crate) fn op_node_net_socket_set_nodelay(state: &mut OpState, socket_id: u32
         .and_then(|m| m.get(&socket_id).cloned());
     if let Some(entry) = entry {
         set_tcp_socket_nodelay(&entry, nodelay);
+        return;
+    }
+    // TLS sockets share this op (NTLS-26): ids live in the TLS table.
+    let tls_entry = inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&socket_id).cloned());
+    if let Some(entry) = tls_entry {
+        set_tls_socket_nodelay(&entry, nodelay);
     }
 }
 
@@ -1158,12 +1791,61 @@ pub(crate) fn op_node_net_socket_set_keepalive(
         .lock()
         .ok()
         .and_then(|m| m.get(&socket_id).cloned());
-    if let Some(entry) = entry
-        && let Some(ref ctrl) = entry.tcp_ctrl
-        && let Ok(mut c) = ctrl.lock()
-    {
-        c.keepalive = enable;
-        c.keepalive_delay_ms = delay_ms;
+    if let Some(entry) = entry {
+        set_net_socket_keepalive(&entry, enable, delay_ms);
+        return;
+    }
+    let tls_entry = inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&socket_id).cloned());
+    if let Some(entry) = tls_entry {
+        set_tls_socket_keepalive(&entry, enable, delay_ms);
+    }
+}
+
+/// `Socket.resetAndDestroy()`: arms `SO_LINGER {on,0}` on the live halves
+/// (so the kernel sends RST on close) and then destroys the entry. TLS ids
+/// are handled through the TLS table; dial tokens cancel the pending dial.
+#[op2(fast)]
+pub(crate) fn op_node_net_socket_reset(state: &mut OpState, socket_id: u32) {
+    let inner = state.borrow::<NodeNetState>().inner.clone();
+    let entry = inner
+        .sockets
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(&socket_id));
+    if let Some(entry) = entry {
+        if let Ok(guard) = entry.reader.try_lock()
+            && let Some(NetReadHalf::Tcp(ref r)) = *guard
+        {
+            let _ = vaeljs_node_core::net::tcp_reset_linger(r.as_ref());
+        }
+        if let Ok(guard) = entry.writer.try_lock()
+            && let Some(NetWriteHalf::Tcp(ref w)) = *guard
+        {
+            let _ = vaeljs_node_core::net::tcp_reset_linger(w.as_ref());
+        }
+        let _ = entry.cancel.send(true);
+        drop_net_socket_halves(&entry);
+        return;
+    }
+    let tls_entry = inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(&socket_id));
+    if let Some(entry) = tls_entry {
+        if let Some(handle) = &entry.tcp_handle {
+            let _ = vaeljs_node_core::net::tcp_reset_linger(&**handle);
+        }
+        let _ = entry.cancel.send(true);
+        drop_tls_socket_halves(&entry);
+        return;
+    }
+    if socket_id >= CANCEL_TOKEN_NAMESPACE {
+        cancel_pending_dial(&inner, socket_id);
     }
 }
 
@@ -1181,23 +1863,61 @@ pub(crate) fn op_node_net_socket_address(
         .and_then(|m| m.get(&socket_id).map(|e| e.addr.clone()))
 }
 
+/// Binds a TCP listener honoring backlog and `ipv6Only`. The JS default
+/// host is `::`; when IPv6 is unavailable and the caller did not demand
+/// IPv6-only, fall back to `0.0.0.0` like Node's dual-stack default does on
+/// hosts without IPv6.
+async fn bind_tcp_listener_async(
+    inner: &Arc<NetInner>,
+    host: &str,
+    port: u16,
+    backlog: u32,
+    ipv6_only: Option<bool>,
+) -> Result<TcpListener, NetOpError> {
+    let mut cancel_rx: Option<watch::Receiver<bool>> = None;
+    let addrs = resolve_host_bounded(inner, host.to_owned(), port, &mut cancel_rx).await?;
+    let mut last_err: Option<NetOpError> = None;
+    for addr in &addrs {
+        match vaeljs_node_core::net::bind_tcp_listener(*addr, backlog, ipv6_only) {
+            Ok(std_listener) => {
+                std_listener
+                    .set_nonblocking(true)
+                    .map_err(|e| io_err("TCP listen failed", &e))?;
+                return TcpListener::from_std(std_listener)
+                    .map_err(|e| io_err("TCP listen failed", &e));
+            }
+            Err(e) => last_err = Some(io_err("TCP listen failed", &e)),
+        }
+    }
+    if host == "::" && ipv6_only != Some(true) {
+        let fallback = SocketAddr::from(([0, 0, 0, 0], port));
+        if let Ok(std_listener) =
+            vaeljs_node_core::net::bind_tcp_listener(fallback, backlog, ipv6_only)
+            && std_listener.set_nonblocking(true).is_ok()
+            && let Ok(listener) = TcpListener::from_std(std_listener)
+        {
+            return Ok(listener);
+        }
+    }
+    Err(last_err.unwrap_or_else(|| node_err("EADDRNOTAVAIL", "TCP listen failed (EADDRNOTAVAIL)")))
+}
+
 #[op2]
 pub(crate) async fn op_node_net_tcp_listen(
     state: Rc<RefCell<OpState>>,
     #[string] host: String,
     port: u16,
-    _backlog: u32,
-    #[serde] _opts: Option<NetListenOpts>,
+    backlog: u32,
+    #[serde] opts: Option<NetListenOpts>,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
     check_table_cap(
         &inner.servers,
-        MAX_OPEN_SERVERS,
+        max_open_servers(),
         "maximum open servers reached",
     )?;
-    let listener = TcpListener::bind((host.as_str(), port))
-        .await
-        .map_err(|e| io_err("TCP listen failed", &e))?;
+    let ipv6_only = opts.and_then(|o| o.ipv6_only);
+    let listener = bind_tcp_listener_async(&inner, &host, port, backlog, ipv6_only).await?;
     let local = listener
         .local_addr()
         .map_err(|e| io_err("local_addr failed", &e))?;
@@ -1208,13 +1928,15 @@ pub(crate) async fn op_node_net_tcp_listen(
         tcp_addr: Some(local.into()),
         #[cfg(unix)]
         unix_path: None,
+        #[cfg(unix)]
+        unix_inode: None,
         cancel,
     };
     let mut map = inner
         .servers
         .lock()
         .map_err(|_| node_err("EIO", "server table poisoned"))?;
-    if map.len() >= MAX_OPEN_SERVERS {
+    if map.len() >= max_open_servers() {
         return Err(node_err("EMFILE", "maximum open servers reached"));
     }
     map.insert(id, entry);
@@ -1227,27 +1949,54 @@ pub(crate) async fn op_node_net_unix_listen(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
     _backlog: u32,
+    #[serde] opts: Option<UnixListenOpts>,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
     check_table_cap(
         &inner.servers,
-        MAX_OPEN_SERVERS,
+        max_open_servers(),
         "maximum open servers reached",
     )?;
     let listener = UnixListener::bind(&path).map_err(|e| io_err("Unix listen failed", &e))?;
+    // `readableAll` / `writableAll` widen the socket file permissions.
+    // M1: the cleanup inode is captured via symlink_metadata (socket
+    // files only, never following symlinks) and chmod re-verifies it.
+    let readable_all = opts.as_ref().and_then(|o| o.readable_all).unwrap_or(false);
+    let writable_all = opts.as_ref().and_then(|o| o.writable_all).unwrap_or(false);
+    let chmod_mode = if readable_all || writable_all {
+        let mut mode = 0o600;
+        if readable_all {
+            mode |= 0o444;
+        }
+        if writable_all {
+            mode |= 0o222;
+        }
+        Some(mode)
+    } else {
+        None
+    };
+    let unix_inode = vaeljs_node_core::net::unix_socket_inode(&path);
+    if let Some(mode) = chmod_mode {
+        let _ = vaeljs_node_core::net::chmod_unix_socket_if_same(&path, mode, unix_inode);
+    }
     let (cancel, _) = watch::channel(false);
     let id = inner.alloc_id();
     let entry = NetServerEntry {
         listener: ListenerKind::Unix(Arc::new(AsyncMutex::new(listener))),
         tcp_addr: None,
-        unix_path: Some(path),
+        unix_path: Some(path.clone()),
+        unix_inode,
         cancel,
     };
     let mut map = inner
         .servers
         .lock()
         .map_err(|_| node_err("EIO", "server table poisoned"))?;
-    if map.len() >= MAX_OPEN_SERVERS {
+    if map.len() >= max_open_servers() {
+        // M1: registration failed after bind — remove the socket file we
+        // just created (inode-checked) instead of leaking it.
+        drop(map);
+        vaeljs_node_core::net::unlink_unix_socket_if_same(&path, unix_inode);
         return Err(node_err("EMFILE", "maximum open servers reached"));
     }
     map.insert(id, entry);
@@ -1259,6 +2008,7 @@ pub(crate) async fn op_node_net_unix_listen(
 pub(crate) async fn op_node_net_unix_listen(
     #[string] _path: String,
     _backlog: u32,
+    #[serde] _opts: Option<UnixListenOpts>,
 ) -> Result<u32, NetOpError> {
     Err(node_err(
         "ENOTSUP",
@@ -1294,7 +2044,7 @@ pub(crate) async fn op_node_net_server_accept(
                 _ = rx.changed() => Ok(None),
                 res = guard.accept() => {
                     let (stream, _) = res.map_err(|e| io_err("TCP accept failed", &e))?;
-                    let sock_id = insert_tcp_socket(&inner, stream, false)?;
+                    let sock_id = insert_tcp_socket(&inner, stream, false, Vec::new())?;
                     Ok(Some(sock_id))
                 }
             }
@@ -1324,7 +2074,7 @@ pub(crate) fn op_node_net_server_close(state: &mut OpState, server_id: u32) {
     if let Ok(mut map) = inner.servers.lock()
         && let Some(entry) = map.remove(&server_id)
     {
-        let _ = entry.cancel.send(true);
+        close_net_server_entry(&entry);
     }
 }
 
@@ -1354,28 +2104,20 @@ pub(crate) fn op_node_net_server_address(
 // `node:tls` (rustls ring + webpki-roots, fail-closed by default)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, Clone)]
-struct VerifyOutcome {
-    authorized: bool,
-    authorization_error: Option<String>,
-}
-
-/// Records the real WebPKI verification result while optionally letting the
-/// handshake continue when `rejectUnauthorized: false` was requested.
+/// Lets the handshake continue when `rejectUnauthorized: false` was
+/// requested (or a user `checkServerIdentity` replaces the name check),
+/// without recording anything: `authorized` is re-derived at handshake
+/// completion by re-running the inner verifier against
+/// `conn.peer_certificates()` (C1), which also covers session resumption
+/// where this callback never fires.
 #[derive(Debug)]
 struct RecordingVerifier {
     inner: Arc<dyn ServerCertVerifier>,
     allow_invalid: bool,
-    outcome: Arc<StdMutex<VerifyOutcome>>,
-}
-
-impl RecordingVerifier {
-    fn record(&self, authorized: bool, error: Option<&rustls::Error>) {
-        if let Ok(mut outcome) = self.outcome.lock() {
-            outcome.authorized = authorized;
-            outcome.authorization_error = error.map(|err| authorization_error_code(err).to_owned());
-        }
-    }
+    /// A user `checkServerIdentity` replaces the built-in name check (Node
+    /// semantics): name-only failures are accepted here and the JS callback
+    /// makes the final identity decision.
+    skip_name_check: bool,
 }
 
 impl ServerCertVerifier for RecordingVerifier {
@@ -1394,12 +2136,11 @@ impl ServerCertVerifier for RecordingVerifier {
             ocsp_response,
             now,
         ) {
-            Ok(verified) => {
-                self.record(true, None);
-                Ok(verified)
-            }
+            Ok(verified) => Ok(verified),
             Err(err) => {
-                self.record(false, Some(&err));
+                if self.skip_name_check && is_name_mismatch(&err) {
+                    return Ok(ServerCertVerified::assertion());
+                }
                 if self.allow_invalid {
                     Ok(ServerCertVerified::assertion())
                 } else {
@@ -1432,6 +2173,285 @@ impl ServerCertVerifier for RecordingVerifier {
     }
 }
 
+fn is_name_mismatch(err: &rustls::Error) -> bool {
+    use rustls::{CertificateError, Error};
+    matches!(
+        err,
+        Error::InvalidCertificate(
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+        )
+    )
+}
+
+/// Maps a tokio-rustls handshake failure to the Node/Lite error codes.
+fn tls_handshake_error(context: &str, error: io::Error) -> NetOpError {
+    if let Some(rustls_error) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        return node_err(
+            authorization_error_code(rustls_error),
+            format!("{context}: {rustls_error}"),
+        );
+    }
+    node_err("ERR_TLS_HANDSHAKE_FAILED", format!("{context}: {error}"))
+}
+
+fn cipher_suite_name(suite: &rustls::SupportedCipherSuite) -> String {
+    let raw = format!("{:?}", suite.suite());
+    match raw.strip_prefix("TLS13_") {
+        Some(rest) => format!("TLS_{rest}"),
+        None => raw,
+    }
+}
+
+fn normalize_suite_name(name: &str) -> String {
+    match name.strip_prefix("TLS13_") {
+        Some(rest) => format!("TLS_{rest}"),
+        None => name.to_owned(),
+    }
+}
+
+fn openssl_cipher_name(iana: &str) -> String {
+    let compact = |rest: &str| {
+        rest.replace('_', "-")
+            .replace("AES-128-", "AES128-")
+            .replace("AES-256-", "AES256-")
+    };
+    if let Some(rest) = iana.strip_prefix("TLS_ECDHE_RSA_WITH_") {
+        format!("ECDHE-RSA-{}", compact(rest))
+    } else if let Some(rest) = iana.strip_prefix("TLS_ECDHE_ECDSA_WITH_") {
+        format!("ECDHE-ECDSA-{}", compact(rest))
+    } else if let Some(rest) = iana.strip_prefix("TLS_RSA_WITH_") {
+        format!("RSA-{}", compact(rest))
+    } else {
+        iana.to_owned()
+    }
+}
+
+/// Builds the ring provider, optionally restricting cipher suites to the
+/// OpenSSL names in `ciphers` (NTLS-05). Unknown suite names fail closed
+/// instead of being silently dropped; benign OpenSSL selection tokens
+/// (`DEFAULT`, `@SECLEVEL=n`, negations) are ignored.
+fn provider_with_ciphers(
+    ciphers: Option<&str>,
+) -> Result<Arc<rustls::crypto::CryptoProvider>, NetOpError> {
+    #[allow(deprecated)]
+    let base = rustls::crypto::ring::default_provider();
+    let Some(spec) = ciphers else {
+        return Ok(Arc::new(base));
+    };
+    fn iana_candidates(openssl: &str) -> Vec<String> {
+        let mut candidates = vec![openssl.to_owned()];
+        let push_with = |candidates: &mut Vec<String>, prefix: &str, rest: &str| {
+            let underscored = rest.replace('-', "_");
+            candidates.push(format!("{prefix}{underscored}"));
+            if underscored.ends_with("_CHACHA20_POLY1305") {
+                candidates.push(format!("{prefix}{underscored}_SHA256"));
+            }
+        };
+        if let Some(rest) = openssl.strip_prefix("ECDHE-RSA-") {
+            push_with(&mut candidates, "TLS_ECDHE_RSA_WITH_", rest);
+        }
+        if let Some(rest) = openssl.strip_prefix("ECDHE-ECDSA-") {
+            push_with(&mut candidates, "TLS_ECDHE_ECDSA_WITH_", rest);
+        }
+        if let Some(rest) = openssl.strip_prefix("RSA-") {
+            push_with(&mut candidates, "TLS_RSA_WITH_", rest);
+        }
+        let mapped = match openssl {
+            "ECDHE-RSA-AES128-GCM-SHA256" => Some("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"),
+            "ECDHE-RSA-AES256-GCM-SHA384" => Some("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"),
+            "ECDHE-RSA-CHACHA20-POLY1305" => Some("TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"),
+            "ECDHE-ECDSA-AES128-GCM-SHA256" => Some("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
+            "ECDHE-ECDSA-AES256-GCM-SHA384" => Some("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"),
+            "ECDHE-ECDSA-CHACHA20-POLY1305" => {
+                Some("TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256")
+            }
+            "AES128-GCM-SHA256" => Some("TLS_RSA_WITH_AES_128_GCM_SHA256"),
+            "AES256-GCM-SHA384" => Some("TLS_RSA_WITH_AES_256_GCM_SHA384"),
+            "CHACHA20-POLY1305" => Some("TLS_RSA_WITH_CHACHA20_POLY1305_SHA256"),
+            _ => None,
+        };
+        if let Some(mapped) = mapped {
+            candidates.push(mapped.to_owned());
+        }
+        candidates
+    }
+    let mut suites: Vec<rustls::SupportedCipherSuite> = Vec::new();
+    // OpenSSL `!suite` exclusions (M5): collected by normalized IANA name
+    // and applied to the resolved list, so `DEFAULT:!X` and `X:!X` both
+    // remove X instead of silently ignoring the negation.
+    let mut excluded: Vec<String> = Vec::new();
+    for token in spec.split(':') {
+        let token = token.trim();
+        if token.is_empty()
+            || matches!(token, "DEFAULT" | "ALL" | "HIGH" | "MEDIUM" | "LOW" | "EXP")
+            || token.starts_with('@')
+        {
+            continue;
+        }
+        let (token, negated) = match token.strip_prefix('!') {
+            Some(rest) => (rest.trim(), true),
+            None => (token, false),
+        };
+        if token.is_empty()
+            || matches!(token, "DEFAULT" | "ALL" | "HIGH" | "MEDIUM" | "LOW" | "EXP")
+            || token.starts_with('@')
+        {
+            continue;
+        }
+        let candidates = iana_candidates(token);
+        let found = base.cipher_suites.iter().find(|suite| {
+            let suite_name = cipher_suite_name(suite);
+            candidates
+                .iter()
+                .any(|name| suite_name == normalize_suite_name(name))
+        });
+        match found {
+            Some(suite) => {
+                if negated {
+                    excluded.push(cipher_suite_name(suite));
+                } else if !suites
+                    .iter()
+                    .any(|existing| cipher_suite_name(existing) == cipher_suite_name(suite))
+                {
+                    suites.push(*suite);
+                }
+            }
+            None => {
+                return Err(node_err(
+                    "ERR_NOT_IMPLEMENTED",
+                    format!("Unsupported TLS cipher suite: {token}"),
+                ));
+            }
+        }
+    }
+    if !excluded.is_empty() {
+        suites.retain(|suite| !excluded.contains(&cipher_suite_name(suite)));
+    }
+    if suites.is_empty() {
+        return Err(node_err(
+            "ERR_NOT_IMPLEMENTED",
+            "No supported TLS cipher suites in ciphers option",
+        ));
+    }
+    Ok(Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: suites,
+        kx_groups: base.kx_groups.clone(),
+        signature_verification_algorithms: base.signature_verification_algorithms,
+        secure_random: base.secure_random,
+        key_provider: base.key_provider,
+    }))
+}
+
+/// RFC 5077 ticketer driven by a 48-byte OpenSSL ticket key (NTLS-15).
+/// The key material is zeroized on drop (M6).
+#[derive(Clone)]
+struct Rfc5077Ticketer {
+    key: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Rfc5077Ticketer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Rfc5077Ticketer(..)")
+    }
+}
+
+impl rustls::server::ProducesTickets for Rfc5077Ticketer {
+    fn enabled(&self) -> bool {
+        true
+    }
+    fn lifetime(&self) -> u32 {
+        86_400
+    }
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        vaeljs_node_core::net::rfc5077_encrypt_ticket(&self.key, plain)
+    }
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        vaeljs_node_core::net::rfc5077_decrypt_ticket(&self.key, cipher)
+    }
+}
+
+/// Server-side client-certificate verifier used for `requestCert` without a
+/// configured `ca` when `rejectUnauthorized: false` (NTLS-02): any presented
+/// certificate may complete the handshake. Nothing is recorded here —
+/// `authorized`/`authorizationError` are re-derived at completion by
+/// re-running the inner verifier against `conn.peer_certificates()`
+/// (C1), so resumption and concurrent same-leaf handshakes are honest.
+#[derive(Debug)]
+struct AcceptAnyClientVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+}
+
+impl ClientCertVerifier for AcceptAnyClientVerifier {
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Per-SNI certificate selection (`addContext`): exact hostname wins, then a
+/// single-label `*.example.com` wildcard, then the default certificate.
+#[derive(Debug)]
+struct SniCertResolver {
+    default: Arc<rustls::sign::CertifiedKey>,
+    by_name: HashMap<String, Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl rustls::server::ResolvesServerCert for SniCertResolver {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        // Non-SNI clients (no server_name, e.g. IP literals) get the
+        // default certificate instead of a handshake failure (M5).
+        let Some(name) = client_hello.server_name() else {
+            return Some(self.default.clone());
+        };
+        let name = name.to_ascii_lowercase();
+        if let Some(key) = self.by_name.get(&name) {
+            return Some(key.clone());
+        }
+        let mut labels = name.splitn(2, '.');
+        if let (Some(_first), Some(rest)) = (labels.next(), labels.next())
+            && let Some(key) = self.by_name.get(&format!("*.{rest}"))
+        {
+            return Some(key.clone());
+        }
+        Some(self.default.clone())
+    }
+}
+
 fn authorization_error_code(err: &rustls::Error) -> &'static str {
     use rustls::{CertificateError, Error};
     match err {
@@ -1453,7 +2473,7 @@ fn authorization_error_code(err: &rustls::Error) -> &'static str {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum PemOrArray {
     Single(String),
@@ -1484,12 +2504,40 @@ pub(crate) struct TlsConnectOpts {
     pub(crate) cert: Option<PemOrArray>,
     #[serde(default)]
     pub(crate) key: Option<String>,
+    #[serde(default)]
+    pub(crate) passphrase: Option<String>,
+    #[serde(default)]
+    pub(crate) check_server_identity: Option<bool>,
+    #[serde(default)]
+    pub(crate) session: Option<Vec<u8>>,
+    #[serde(default)]
+    pub(crate) local_address: Option<String>,
+    #[serde(default)]
+    pub(crate) local_port: Option<u16>,
+    #[serde(default)]
+    pub(crate) family: Option<u8>,
     #[serde(default, rename = "ALPNProtocols")]
     pub(crate) alpn_protocols: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) min_version: Option<String>,
     #[serde(default)]
     pub(crate) max_version: Option<String>,
+    /// High-bit pending-dial cancel token allocated by the JS facade for
+    /// `tls.connect` (H2); `TLSSocket._destroy` cancels through it.
+    #[serde(default)]
+    pub(crate) cancel_token: Option<u32>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SniContextOpts {
+    hostname: String,
+    #[serde(default)]
+    cert: Option<PemOrArray>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    passphrase: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1507,12 +2555,60 @@ pub(crate) struct TlsListenOpts {
     request_cert: Option<bool>,
     #[serde(default)]
     reject_unauthorized: Option<bool>,
+    #[serde(default)]
+    ciphers: Option<String>,
+    #[serde(default)]
+    ipv6_only: Option<bool>,
+    #[serde(default)]
+    ticket_keys: Option<Vec<u8>>,
+    #[serde(default)]
+    sni_contexts: Option<Vec<SniContextOpts>>,
     #[serde(default, rename = "ALPNProtocols")]
     alpn_protocols: Option<Vec<String>>,
     #[serde(default)]
     min_version: Option<String>,
     #[serde(default)]
     max_version: Option<String>,
+}
+
+// L2-R2: zeroize secret material on EVERY exit path (normal and error),
+// including early returns before any explicit `take()`+scrub runs.
+impl Drop for TlsConnectOpts {
+    fn drop(&mut self) {
+        if let Some(mut key) = self.key.take() {
+            key.zeroize();
+        }
+        if let Some(mut passphrase) = self.passphrase.take() {
+            passphrase.zeroize();
+        }
+    }
+}
+
+impl Drop for SniContextOpts {
+    fn drop(&mut self) {
+        if let Some(mut key) = self.key.take() {
+            key.zeroize();
+        }
+        if let Some(mut passphrase) = self.passphrase.take() {
+            passphrase.zeroize();
+        }
+    }
+}
+
+impl Drop for TlsListenOpts {
+    fn drop(&mut self) {
+        if let Some(mut key) = self.key.take() {
+            key.zeroize();
+        }
+        if let Some(mut passphrase) = self.passphrase.take() {
+            passphrase.zeroize();
+        }
+        if let Some(mut ticket_keys) = self.ticket_keys.take() {
+            ticket_keys.zeroize();
+        }
+        // `sni_contexts` keys are zeroized by `SniContextOpts::drop` when
+        // the vector drops (including unzeroized clones made by callers).
+    }
 }
 
 fn parse_pem_certs(pems: &[String]) -> Result<Vec<CertificateDer<'static>>, NetOpError> {
@@ -1592,20 +2688,94 @@ fn select_protocol_versions(
     }
 }
 
+fn tls_client_config_fingerprint(opts: &TlsConnectOpts) -> Result<String, NetOpError> {
+    use sha2::{Digest as _, Sha256};
+    // Domain-separated, length-prefixed SHA-256 over exactly the inputs
+    // that shape the built ClientConfig (H5). `servername`/`peerIdentity`
+    // are excluded (only the derived `enable_sni` bool matters), `ca:
+    // None` is discriminated from an empty CA list, and the private key
+    // contributes only its own SHA-256 digest — never raw key bytes.
+    let mut hasher = Sha256::new();
+    let feed = |hasher: &mut Sha256, label: &str, value: &[u8]| {
+        hasher.update(label.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((value.len() as u64).to_le_bytes());
+        hasher.update(value);
+    };
+    let feed_text = |hasher: &mut Sha256, label: &str, value: Option<&str>| {
+        feed(hasher, label, value.unwrap_or("").as_bytes());
+    };
+    feed_text(&mut hasher, "ciphers", opts.ciphers.as_deref());
+    feed_text(&mut hasher, "minVersion", opts.min_version.as_deref());
+    feed_text(&mut hasher, "maxVersion", opts.max_version.as_deref());
+    feed(
+        &mut hasher,
+        "enable_sni",
+        &[u8::from(opts.servername.as_deref() != Some(""))],
+    );
+    feed(
+        &mut hasher,
+        "rejectUnauthorized",
+        &[u8::from(opts.reject_unauthorized.unwrap_or(true))],
+    );
+    feed(
+        &mut hasher,
+        "checkServerIdentity",
+        &[u8::from(opts.check_server_identity.unwrap_or(false))],
+    );
+    if let Some(alpns) = &opts.alpn_protocols {
+        for alpn in alpns {
+            feed_text(&mut hasher, "alpn", Some(alpn));
+        }
+    }
+    feed(&mut hasher, "has_ca", &[u8::from(opts.ca.is_some())]);
+    if let Some(ca) = &opts.ca {
+        for cert in parse_pem_option(ca)? {
+            feed(&mut hasher, "ca_cert", cert.as_ref());
+        }
+    }
+    feed(&mut hasher, "has_cert", &[u8::from(opts.cert.is_some())]);
+    if let Some(cert) = &opts.cert {
+        for der in parse_pem_option(cert)? {
+            feed(&mut hasher, "client_cert", der.as_ref());
+        }
+    }
+    feed(&mut hasher, "has_key", &[u8::from(opts.key.is_some())]);
+    if let Some(key) = &opts.key {
+        let key_hash = zeroize::Zeroizing::new(Sha256::digest(key.as_bytes()));
+        feed(&mut hasher, "key_sha256", &key_hash[..]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 fn build_tls_client_config_with_outcome(
     opts: &TlsConnectOpts,
-) -> Result<(Arc<rustls::ClientConfig>, Arc<StdMutex<VerifyOutcome>>), NetOpError> {
-    if opts.ciphers.is_some() {
-        return Err(node_err(
-            "ERR_NOT_IMPLEMENTED",
-            "Custom TLS ciphers are unsupported",
-        ));
+    config_cache: Option<&TlsClientConfigCache>,
+) -> Result<(Arc<rustls::ClientConfig>, Arc<ClientAuthContext>), NetOpError> {
+    // rustls only resumes sessions when the verifier and client-credentials
+    // resolver are the *same instances* as when the session was saved, so
+    // equivalent configs are cached per isolate and reused (NTLS-08).
+    // Callers clone the cached config and swap in the per-connection
+    // session store selected from the supplied `session` token (REV-3);
+    // the clone shares the verifier/credentials Arcs, preserving identity.
+    let fingerprint = match config_cache {
+        Some(_) => Some(tls_client_config_fingerprint(opts)?),
+        None => None,
+    };
+    if let (Some(cache), Some(fingerprint)) = (config_cache, fingerprint.as_ref())
+        && let Ok(cache) = cache.lock()
+        && let Some((config, auth)) = cache.map.get(fingerprint)
+    {
+        return Ok((config.clone(), auth.clone()));
     }
     let versions =
         select_protocol_versions(opts.min_version.as_deref(), opts.max_version.as_deref())?;
     // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = provider_with_ciphers(opts.ciphers.as_deref())?;
     let reject_unauth = opts.reject_unauthorized.unwrap_or(true);
 
     let mut roots = rustls::RootCertStore::empty();
@@ -1629,12 +2799,17 @@ fn build_tls_client_config_with_outcome(
             "Failed to build TLS certificate verifier",
         )
     })?;
-    let outcome = Arc::new(StdMutex::new(VerifyOutcome::default()));
     let inner: Arc<dyn ServerCertVerifier> = native_verifier;
+    let auth = Arc::new(ClientAuthContext {
+        reject_unauthorized: reject_unauth,
+        skip_name_check: opts.check_server_identity.unwrap_or(false),
+        verifier: Arc::clone(&inner),
+        server_name: None,
+    });
     let verifier = Arc::new(RecordingVerifier {
         inner,
         allow_invalid: !reject_unauth,
-        outcome: Arc::clone(&outcome),
+        skip_name_check: opts.check_server_identity.unwrap_or(false),
     });
 
     let builder = rustls::ClientConfig::builder_with_provider(provider)
@@ -1656,6 +2831,7 @@ fn build_tls_client_config_with_outcome(
             ));
         }
         let certs = parse_pem_option(cert_pems)?;
+        let key_pem = zeroize::Zeroizing::new(key_pem.clone());
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
             .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid client private key"))?;
         cfg.with_client_auth_cert(certs, key)
@@ -1668,24 +2844,50 @@ fn build_tls_client_config_with_outcome(
         config.alpn_protocols = alpns.iter().map(|s| s.as_bytes().to_vec()).collect();
     }
     config.enable_sni = opts.servername.as_deref() != Some("");
-    Ok((Arc::new(config), outcome))
+    // The session store is selected per connection by the caller (REV-3)
+    // and swapped into a clone of this config; the cached base config
+    // carries a throwaway store so uncached callers (http2) still work.
+    config.resumption = rustls::client::Resumption::store(fresh_session_store());
+    let config = Arc::new(config);
+    if let (Some(cache), Some(fingerprint)) = (config_cache, fingerprint)
+        && let Ok(mut cache) = cache.lock()
+        && !cache.map.contains_key(&fingerprint)
+    {
+        cache.order.push_back(fingerprint.clone());
+        while cache.map.len() >= MAX_TLS_CLIENT_CONFIGS
+            && let Some(oldest) = cache.order.pop_front()
+        {
+            cache.map.remove(&oldest);
+        }
+        cache
+            .map
+            .insert(fingerprint, (config.clone(), auth.clone()));
+    }
+    Ok((config, auth))
 }
 
 #[cfg(feature = "node-http2")]
 pub(crate) fn build_tls_client_config(
     opts: &TlsConnectOpts,
 ) -> Result<Arc<rustls::ClientConfig>, NetOpError> {
-    build_tls_client_config_with_outcome(opts).map(|(config, _)| config)
+    build_tls_client_config_with_outcome(opts, None).map(|(config, _)| config)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_tls_stream(
     inner: &Arc<NetInner>,
     tls_stream: TlsStream<TcpStream>,
     fallback_admission: Option<OwnedSemaphorePermit>,
-    client_outcome: Option<Arc<StdMutex<VerifyOutcome>>>,
+    client_auth: Option<ClientAuthContext>,
+    server_auth: Option<Arc<ServerAuthContext>>,
+    own_cert_der: Option<Vec<u8>>,
+    session_store: Option<Arc<rustls::client::ClientSessionMemoryCache>>,
 ) -> Result<u32, NetOpError> {
     let (tcp_ref, conn) = tls_stream.get_ref();
     let addr = tcp_socket_addr_info(tcp_ref);
+    let tcp_handle = vaeljs_node_core::net::dup_tcp_handle(tcp_ref)
+        .ok()
+        .map(Arc::new);
     let alpn = conn
         .alpn_protocol()
         .and_then(|b| std::str::from_utf8(b).ok())
@@ -1695,21 +2897,121 @@ fn insert_tls_stream(
         rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3".to_owned(),
         _ => "TLS".to_owned(),
     });
-    let peer_cert_der = conn
+    let peer_chain_der: Vec<Vec<u8>> = conn
         .peer_certificates()
-        .and_then(|c| c.first())
-        .map(|d| d.as_ref().to_vec());
-    // A server peer certificate only reaches us through the configured client
-    // verifier; a client reports the actual WebPKI outcome recorded during the
-    // handshake, including when verification was optional.
-    let (authorized, authorization_error) = match &tls_stream {
-        TlsStream::Server(_) => (peer_cert_der.is_some(), None),
-        TlsStream::Client(_) => client_outcome
-            .as_ref()
-            .and_then(|outcome| outcome.lock().ok().map(|state| state.clone()))
-            .map(|state| (state.authorized, state.authorization_error))
-            .unwrap_or((false, None)),
+        .map(|chain| chain.iter().map(|d| d.as_ref().to_vec()).collect())
+        .unwrap_or_default();
+    let peer_cert_der = peer_chain_der.first().cloned();
+    // Certificate metadata is computed once here (NTLS-11), not per getter.
+    let peer_metadata = peer_cert_der
+        .as_ref()
+        .map(|der| Arc::new(vaeljs_node_core::net::extract_peer_cert_metadata(der)));
+    let (cipher, cipher_standard) = match conn.negotiated_cipher_suite() {
+        Some(suite) => {
+            let iana = cipher_suite_name(&suite);
+            (Some(openssl_cipher_name(&iana)), Some(iana))
+        }
+        None => (None, None),
     };
+    let resumed = matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed));
+    let ephemeral_key = conn
+        .negotiated_key_exchange_group()
+        .map(|group| format!("{:?}", group.name()));
+    // Client-side SNI is recorded by the JS facade from the connect options;
+    // the backend only knows the name the peer actually presented to us.
+    let servername = match &tls_stream {
+        TlsStream::Client(_) => None,
+        TlsStream::Server(server) => server.get_ref().1.server_name().map(str::to_owned),
+    };
+    // REV-1: opaque per-connection session token from the CSPRNG, never
+    // derived from public handshake metadata (identical metadata on two
+    // connections must not share a token or overwrite each other's store).
+    let mut session_token = vec![0u8; 32];
+    getrandom::fill(&mut session_token)
+        .map_err(|_| node_err("EIO", "CSPRNG unavailable for TLS session token"))?;
+    // `authorized` is derived here, at handshake completion, never from a
+    // shared side-channel map (C1):
+    // - strict (`rejectUnauthorized: true`) handshakes only complete when
+    //   rustls verification succeeded, so a present peer cert is authorized
+    //   (this also fixes resumed trusted sessions reporting `false`);
+    // - permissive handshakes re-verify `conn.peer_certificates()` directly
+    //   with the exact inner verifier captured at config build time, which
+    //   covers session/ticket resumption (verifier callback skipped) and
+    //   concurrent handshakes presenting the same leaf cert.
+    let (authorized, authorization_error) = match &tls_stream {
+        TlsStream::Server(_) => match server_auth.as_deref() {
+            Some(ctx) if !ctx.request_cert => (false, None),
+            Some(ctx) if ctx.permissive_accept_any => {
+                match (ctx.verifier.as_ref(), conn.peer_certificates()) {
+                    (_, None) => (false, None),
+                    (Some(verifier), Some(chain)) => match chain.split_first() {
+                        None => (false, None),
+                        Some((leaf, intermediates)) => {
+                            match verifier.verify_client_cert(leaf, intermediates, UnixTime::now())
+                            {
+                                Ok(_) => (true, None),
+                                Err(err) => {
+                                    (false, Some(authorization_error_code(&err).to_owned()))
+                                }
+                            }
+                        }
+                    },
+                    (None, Some(_)) => {
+                        if peer_cert_der.is_some() {
+                            (false, Some("ERR_TLS_CERT_INVALID".to_owned()))
+                        } else {
+                            (false, None)
+                        }
+                    }
+                }
+            }
+            Some(_) => (peer_cert_der.is_some(), None),
+            // C1-R2: fail closed. A server socket without an auth context
+            // (legacy internal paths) must never report a presented peer
+            // cert as authorized without re-verification.
+            None => {
+                if peer_cert_der.is_some() {
+                    (false, Some("ERR_TLS_CERT_INVALID".to_owned()))
+                } else {
+                    (false, None)
+                }
+            }
+        },
+        TlsStream::Client(_) => match client_auth.as_ref() {
+            Some(ctx) if ctx.reject_unauthorized => (peer_cert_der.is_some(), None),
+            Some(ctx) => match (ctx.server_name.as_ref(), conn.peer_certificates()) {
+                (_, None) => (false, None),
+                (Some(server_name), Some(chain)) => match chain.split_first() {
+                    None => (false, None),
+                    Some((leaf, intermediates)) => {
+                        match ctx.verifier.verify_server_cert(
+                            leaf,
+                            intermediates,
+                            server_name,
+                            &[],
+                            UnixTime::now(),
+                        ) {
+                            Ok(_) => (true, None),
+                            Err(err) if ctx.skip_name_check && is_name_mismatch(&err) => {
+                                (true, None)
+                            }
+                            Err(err) => (false, Some(authorization_error_code(&err).to_owned())),
+                        }
+                    }
+                },
+                (None, Some(_)) => (false, None),
+            },
+            None => (false, None),
+        },
+    };
+    // REV-3: the token handed out by `getSession()` now keys the exact
+    // session store this connection used, so presenting it back resumes
+    // while omitted/bogus sessions (fresh stores) cannot.
+    if matches!(tls_stream, TlsStream::Client(_))
+        && let Some(store) = session_store
+    {
+        register_session_store(&inner.tls_session_stores, &session_token, store);
+    }
 
     let (r, w) = tokio::io::split(tls_stream);
     let (cancel, _) = watch::channel(false);
@@ -1717,10 +3019,28 @@ fn insert_tls_stream(
     let entry = TlsSocketEntry {
         reader: Arc::new(AsyncMutex::new(Some(r))),
         writer: Arc::new(AsyncMutex::new(Some(w))),
+        tcp_ctrl: Arc::new(StdMutex::new(TcpSocketCtrl {
+            nodelay: false,
+            nodelay_pending: false,
+            keepalive: false,
+            keepalive_delay_ms: 0,
+            keepalive_pending: false,
+        })),
+        tcp_handle,
         addr,
         alpn,
         protocol,
-        peer_cert_der,
+        peer_chain_der,
+        peer_metadata,
+        own_metadata: own_cert_der
+            .as_ref()
+            .map(|der| Arc::new(vaeljs_node_core::net::extract_peer_cert_metadata(der))),
+        cipher,
+        cipher_standard,
+        resumed,
+        session_token,
+        servername,
+        ephemeral_key,
         authorized,
         authorization_error,
         cancel,
@@ -1730,7 +3050,7 @@ fn insert_tls_stream(
         .tls_sockets
         .lock()
         .map_err(|_| node_err("EIO", "TLS socket table poisoned"))?;
-    if map.len() >= MAX_OPEN_TLS_SOCKETS {
+    if map.len() >= max_open_sockets() {
         return Err(node_err("EMFILE", "maximum open TLS sockets reached"));
     }
     map.insert(id, entry);
@@ -1742,11 +3062,16 @@ pub(crate) fn register_accepted_tls_stream(
     state: &Rc<RefCell<OpState>>,
     stream: tokio_rustls::server::TlsStream<TcpStream>,
     admission: OwnedSemaphorePermit,
+    server_auth: Option<Arc<ServerAuthContext>>,
+    own_cert_der: Option<Vec<u8>>,
 ) -> Result<u32, NetOpError> {
     insert_tls_stream(
         &net_state(state),
         TlsStream::Server(stream),
         Some(admission),
+        None,
+        server_auth,
+        own_cert_der,
         None,
     )
 }
@@ -1755,13 +3080,16 @@ pub(crate) fn register_accepted_tls_stream(
 pub(crate) fn build_http2_tls_server_config(
     mut opts: TlsListenOpts,
     allow_http1: bool,
-) -> Result<rustls::ServerConfig, NetOpError> {
+) -> Result<TlsServerConfigParts, NetOpError> {
     let mut protocols = vec!["h2".to_owned()];
     if allow_http1 {
         protocols.push("http/1.1".to_owned());
     }
     opts.alpn_protocols = Some(protocols);
-    build_tls_server_config(opts)
+    // C1-R2: retain the auth context and own leaf DER so the HTTP/1.1
+    // fallback socket (`register_accepted_tls_stream`) verifies peer
+    // certificates identically to a `node:tls` server socket.
+    build_tls_server_config_inner(opts)
 }
 
 #[op2]
@@ -1769,69 +3097,168 @@ pub(crate) async fn op_node_tls_connect(
     state: Rc<RefCell<OpState>>,
     #[string] host: String,
     port: u16,
-    #[serde] opts: TlsConnectOpts,
+    #[serde] mut opts: TlsConnectOpts,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
     check_table_cap(
         &inner.tls_sockets,
-        MAX_OPEN_TLS_SOCKETS,
+        max_open_sockets(),
         "maximum open TLS sockets reached",
     )?;
+    // H2: reserve an in-flight dial slot (RAII — released on every error
+    // path, including cancellation) and wire the JS cancel token through
+    // DNS, TCP connect, and the TLS handshake below.
+    let _dial_slot = reserve_socket_slot(&inner)?;
     if port == 0 {
         return Err(node_err(
             "ERR_SOCKET_BAD_PORT",
             "Port should be > 0 and < 65536",
         ));
     }
-    let (config, outcome) = build_tls_client_config_with_outcome(&opts)?;
+    let (base_config, auth) =
+        build_tls_client_config_with_outcome(&opts, Some(&inner.tls_client_configs))?;
+    if let Some(mut key_field) = opts.key.take() {
+        key_field.zeroize();
+    }
+    if let Some(mut passphrase) = opts.passphrase.take() {
+        passphrase.zeroize();
+    }
+    // REV-3: clone the cached config (shares verifier/credentials Arcs)
+    // and swap in the session store selected by the supplied token.
+    let session_store = select_session_store(&inner.tls_session_stores, opts.session.as_deref());
+    let mut config = (*base_config).clone();
+    config.resumption = rustls::client::Resumption::store(session_store.clone());
+    let config = Arc::new(config);
     let identity = opts
         .peer_identity
-        .or_else(|| opts.servername.filter(|name| !name.is_empty()));
+        .clone()
+        .or_else(|| opts.servername.clone().filter(|name| !name.is_empty()));
     let server_name = ServerName::try_from(identity.unwrap_or_else(|| host.clone()))
         .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid TLS servername"))?;
 
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+    let (_cancel_guard, mut cancel_rx) = register_dial_cancel(&inner, opts.cancel_token)?;
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(node_err("ECONNABORTED", "connect cancelled"));
+    }
+    let addrs = resolve_host_bounded(&inner, host.clone(), port, &mut cancel_rx).await?;
+    let mut last_err: Option<NetOpError> = None;
+    let mut tcp: Option<TcpStream> = None;
+    for addr in addrs {
+        if let Some(family) = opts.family
+            && ((family == 4 && !addr.is_ipv4()) || (family == 6 && !addr.is_ipv6()))
+        {
+            continue;
+        }
+        let local = match local_bind_addr(&opts.local_address, opts.local_port, addr) {
+            Ok(local) => local,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        match connect_one_tcp(
+            addr,
+            local,
+            CONNECT_TIMEOUT,
+            subscribe_dial_cancel(&inner, opts.cancel_token),
+        )
         .await
-        .map_err(|_| node_err("ETIMEDOUT", "TLS TCP connect timed out"))?
-        .map_err(|e| io_err("TLS TCP connect failed", &e))?;
+        {
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
+            }
+            Err(e) => {
+                if e.code == "ECONNABORTED" {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        last_err.unwrap_or_else(|| node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"))
+    })?;
     let connector = TlsConnector::from(config);
-    let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
-        .await
-        .map_err(|_| node_err("ETIMEDOUT", "TLS handshake timed out"))?
-        .map_err(|e| {
-            node_err(
-                "ERR_TLS_CERT_ALTNAME_INVALID",
-                format!("TLS handshake failed: {e}"),
-            )
-        })?;
+    let handshake = connector.connect(server_name.clone(), tcp);
+    tokio::pin!(handshake);
+    let tls = tokio::select! {
+        biased;
+        _ = wait_for_dial_cancel(&mut cancel_rx) => {
+            return Err(node_err("ECONNABORTED", "connect cancelled"));
+        }
+        res = tokio::time::timeout(CONNECT_TIMEOUT, &mut handshake) => res
+            .map_err(|_| node_err("ETIMEDOUT", "TLS handshake timed out"))?
+            .map_err(|e| tls_handshake_error("TLS handshake failed", e))?,
+    };
 
-    insert_tls_stream(&inner, TlsStream::Client(tls), None, Some(outcome))
+    let mut auth = (*auth).clone();
+    auth.server_name = Some(server_name);
+    insert_tls_stream(
+        &inner,
+        TlsStream::Client(tls),
+        None,
+        Some(auth),
+        None,
+        None,
+        Some(session_store),
+    )
 }
 
 #[op2]
 pub(crate) async fn op_node_tls_upgrade(
     state: Rc<RefCell<OpState>>,
     socket_id: u32,
-    #[serde] opts: TlsConnectOpts,
+    #[serde] mut opts: TlsConnectOpts,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
     check_table_cap(
         &inner.tls_sockets,
-        MAX_OPEN_TLS_SOCKETS,
+        max_open_sockets(),
         "maximum open TLS sockets reached",
     )?;
-    let (config, outcome) = build_tls_client_config_with_outcome(&opts)?;
+    let (base_config, auth) =
+        build_tls_client_config_with_outcome(&opts, Some(&inner.tls_client_configs))?;
+    if let Some(mut key_field) = opts.key.take() {
+        key_field.zeroize();
+    }
+    if let Some(mut passphrase) = opts.passphrase.take() {
+        passphrase.zeroize();
+    }
+    let session_store = select_session_store(&inner.tls_session_stores, opts.session.as_deref());
+    let mut config = (*base_config).clone();
+    config.resumption = rustls::client::Resumption::store(session_store.clone());
+    let config = Arc::new(config);
     let (r, w, server_name) = {
-        let mut map = inner
-            .sockets
-            .lock()
-            .map_err(|_| node_err("EIO", "socket table poisoned"))?;
-        let entry = map
-            .get(&socket_id)
-            .cloned()
-            .ok_or_else(|| node_err("ERR_STREAM_DESTROYED", "Base socket is closed"))?;
+        // Clone the entry out of the table first: the transfer wait below
+        // must not hold the std mutex across an await.
+        let entry = {
+            let map = inner
+                .sockets
+                .lock()
+                .map_err(|_| node_err("EIO", "socket table poisoned"))?;
+            map.get(&socket_id)
+                .cloned()
+                .ok_or_else(|| node_err("ERR_STREAM_DESTROYED", "Base socket is closed"))?
+        };
         let busy = |_| node_err("EBUSY", "Base socket has pending I/O");
-        let mut reader = entry.reader.try_lock().map_err(busy)?;
+        // A pending write is a genuine busy condition; a parked read is not —
+        // signal it to release the half and then take ownership (NTLS-23).
+        // The JS `_tlsTransferring` flag serializes concurrent upgrades of
+        // the same socket, so no second admission can race this withdrawal.
+        {
+            let writer_probe = entry.writer.try_lock().map_err(busy)?;
+            if !matches!(writer_probe.as_ref(), Some(NetWriteHalf::Tcp(_))) {
+                return Err(node_err(
+                    "ENOTSUP",
+                    "TLS upgrade requires a live TCP socket",
+                ));
+            }
+        }
+        entry.transfer.send_modify(|generation| *generation += 1);
+        let mut reader = tokio::time::timeout(Duration::from_secs(5), entry.reader.lock())
+            .await
+            .map_err(|_| node_err("EBUSY", "Base socket has pending I/O"))?;
         let mut writer = entry.writer.try_lock().map_err(busy)?;
         if !matches!(reader.as_ref(), Some(NetReadHalf::Tcp(_)))
             || !matches!(writer.as_ref(), Some(NetWriteHalf::Tcp(_)))
@@ -1843,14 +3270,23 @@ pub(crate) async fn op_node_tls_upgrade(
         }
         let identity = opts
             .peer_identity
-            .or_else(|| opts.servername.filter(|name| !name.is_empty()))
-            .or_else(|| entry.addr.into_remote_address())
+            .clone()
+            .or_else(|| opts.servername.clone().filter(|name| !name.is_empty()))
+            .or_else(|| entry.addr.clone().into_remote_address())
             .ok_or_else(|| node_err("ERR_INVALID_ARG_VALUE", "TLS peer identity is unavailable"))?;
         let server_name = ServerName::try_from(identity)
             .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid TLS servername"))?;
-        // Admission is the capability transition. No await or fallible
-        // config/identity validation occurs between the check and withdrawal.
-        map.remove(&socket_id);
+        // Admission is the capability transition: withdraw the entry only
+        // after every fallible check above has passed.
+        {
+            let mut map = inner
+                .sockets
+                .lock()
+                .map_err(|_| node_err("EIO", "socket table poisoned"))?;
+            if map.remove(&socket_id).is_none() {
+                return Err(node_err("ERR_STREAM_DESTROYED", "Base socket is closed"));
+            }
+        }
         (reader.take(), writer.take(), server_name)
     };
     let tcp = match (r, w) {
@@ -1861,22 +3297,78 @@ pub(crate) async fn op_node_tls_upgrade(
     };
 
     let connector = TlsConnector::from(config);
-    let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+    let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name.clone(), tcp))
         .await
         .map_err(|_| node_err("ETIMEDOUT", "TLS upgrade handshake timed out"))?
-        .map_err(|e| {
-            node_err(
-                "ERR_TLS_CERT_ALTNAME_INVALID",
-                format!("TLS handshake failed: {e}"),
-            )
-        })?;
-    insert_tls_stream(&inner, TlsStream::Client(tls), None, Some(outcome))
+        .map_err(|e| tls_handshake_error("TLS upgrade handshake failed", e))?;
+    let mut auth = (*auth).clone();
+    auth.server_name = Some(server_name);
+    insert_tls_stream(
+        &inner,
+        TlsStream::Client(tls),
+        None,
+        Some(auth),
+        None,
+        None,
+        Some(session_store),
+    )
 }
 
+#[allow(dead_code)] // used by the node-http2 transport when that feature is on
 pub(crate) fn build_tls_server_config(
     opts: TlsListenOpts,
 ) -> Result<rustls::ServerConfig, NetOpError> {
-    if opts.passphrase.is_some() {
+    build_tls_server_config_inner(opts).map(|(config, _, _)| config)
+}
+
+fn certified_key_for(
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+    cert_pems: &[String],
+    key_pem: &str,
+) -> Result<Arc<rustls::sign::CertifiedKey>, NetOpError> {
+    if key_pem.len() > MAX_PEM_INPUT_BYTES {
+        return Err(node_err(
+            "ERR_OUT_OF_RANGE",
+            "PEM key input exceeds 1 MiB limit",
+        ));
+    }
+    let certs = parse_pem_certs(cert_pems)?;
+    if certs.is_empty() {
+        return Err(node_err(
+            "ERR_TLS_CERT_ALTNAME_INVALID",
+            "No certificates found in PEM",
+        ));
+    }
+    let key_pem = zeroize::Zeroizing::new(key_pem.to_owned());
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid server private key PEM"))?;
+    let signing_key = provider.key_provider.load_private_key(key).map_err(|_| {
+        node_err(
+            "ERR_TLS_CERT_ALTNAME_INVALID",
+            "Invalid server cert/key pair",
+        )
+    })?;
+    Ok(Arc::new(rustls::sign::CertifiedKey::new(
+        certs,
+        signing_key,
+    )))
+}
+
+pub(crate) type TlsServerConfigParts = (
+    rustls::ServerConfig,
+    Option<Arc<ServerAuthContext>>,
+    Option<Vec<u8>>,
+);
+
+#[allow(unused_assignments)]
+fn build_tls_server_config_inner(
+    mut opts: TlsListenOpts,
+) -> Result<TlsServerConfigParts, NetOpError> {
+    if opts.passphrase.is_some()
+        && opts.key.as_deref().is_some_and(|key| {
+            key.contains("ENCRYPTED PRIVATE KEY") || key.contains("Proc-Type: 4,ENCRYPTED")
+        })
+    {
         return Err(node_err(
             "ERR_OSSL_EVP_BAD_DECRYPT",
             "Encrypted PEM passphrases are not supported",
@@ -1884,11 +3376,14 @@ pub(crate) fn build_tls_server_config(
     }
     let cert_pems = opts
         .cert
+        .take()
         .ok_or_else(|| node_err("ERR_INVALID_ARG_VALUE", "TLS server requires options.cert"))?
         .into_vec();
-    let key_pem = opts
-        .key
-        .ok_or_else(|| node_err("ERR_INVALID_ARG_VALUE", "TLS server requires options.key"))?;
+    let key_pem = zeroize::Zeroizing::new(
+        opts.key
+            .take()
+            .ok_or_else(|| node_err("ERR_INVALID_ARG_VALUE", "TLS server requires options.key"))?,
+    );
     if key_pem.len() > MAX_PEM_INPUT_BYTES {
         return Err(node_err(
             "ERR_OUT_OF_RANGE",
@@ -1902,13 +3397,16 @@ pub(crate) fn build_tls_server_config(
             "No certificates found in PEM",
         ));
     }
+    let own_leaf_der = certs.first().map(|cert| cert.as_ref().to_vec());
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid server private key PEM"))?;
+    if let Some(mut passphrase) = opts.passphrase.take() {
+        passphrase.zeroize();
+    }
     let versions =
         select_protocol_versions(opts.min_version.as_deref(), opts.max_version.as_deref())?;
     // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = provider_with_ciphers(opts.ciphers.as_deref())?;
     let base_builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)
         .map_err(|_| {
@@ -1917,10 +3415,48 @@ pub(crate) fn build_tls_server_config(
                 "Failed TLS version setup",
             )
         })?;
-    let server_builder = if opts.request_cert.unwrap_or(false) {
-        let mut root_store = rustls::RootCertStore::empty();
-        if let Some(ca) = opts.ca {
-            let ca_certs = parse_pem_certs(&ca.into_vec())?;
+    let request_cert = opts.request_cert.unwrap_or(false);
+    let mut server_auth: Option<Arc<ServerAuthContext>> = None;
+    let server_builder = if request_cert {
+        let ca_certs = match &opts.ca {
+            Some(ca) => parse_pem_certs(&ca.clone().into_vec())?,
+            None => Vec::new(),
+        };
+        if ca_certs.is_empty() {
+            if opts.reject_unauthorized != Some(false) {
+                return Err(node_err(
+                    "ERR_INVALID_ARG_VALUE",
+                    "TLS server with requestCert: true requires options.ca",
+                ));
+            }
+            // NTLS-02: no client CA configured and unauthorized peers are
+            // tolerated — accept any presented certificate for the handshake;
+            // `authorized` is re-derived at completion from the inner
+            // verifier retained in `server_auth` (C1).
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let inner_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(root_store),
+                Arc::clone(&provider),
+            )
+            .allow_unauthenticated()
+            .build()
+            .map_err(|_| {
+                node_err(
+                    "ERR_TLS_CERT_ALTNAME_INVALID",
+                    "Failed to build TLS client certificate verifier",
+                )
+            })?;
+            let inner_dyn: Arc<dyn ClientCertVerifier> = inner_verifier;
+            server_auth = Some(Arc::new(ServerAuthContext {
+                request_cert: true,
+                verifier: Some(inner_dyn.clone()),
+                permissive_accept_any: true,
+            }));
+            let verifier = Arc::new(AcceptAnyClientVerifier { inner: inner_dyn });
+            base_builder.with_client_cert_verifier(verifier)
+        } else {
+            let mut root_store = rustls::RootCertStore::empty();
             for cert in ca_certs {
                 root_store.add(cert).map_err(|_| {
                     node_err(
@@ -1929,44 +3465,110 @@ pub(crate) fn build_tls_server_config(
                     )
                 })?;
             }
-        }
-        if root_store.is_empty() {
+            let mut verifier_builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(root_store),
+                Arc::clone(&provider),
+            );
             if opts.reject_unauthorized == Some(false) {
-                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            } else {
+                verifier_builder = verifier_builder.allow_unauthenticated();
+            }
+            let verifier = verifier_builder.build().map_err(|_| {
+                node_err(
+                    "ERR_TLS_CERT_ALTNAME_INVALID",
+                    "Failed to build TLS client certificate verifier",
+                )
+            })?;
+            server_auth = Some(Arc::new(ServerAuthContext {
+                request_cert: true,
+                verifier: Some(verifier.clone()),
+                permissive_accept_any: false,
+            }));
+            base_builder.with_client_cert_verifier(verifier)
+        }
+    } else {
+        server_auth = Some(Arc::new(ServerAuthContext {
+            request_cert: false,
+            verifier: None,
+            permissive_accept_any: false,
+        }));
+        base_builder.with_no_client_auth()
+    };
+    let sni_contexts = opts.sni_contexts.clone();
+    let mut cfg = if let Some(contexts) = &sni_contexts.filter(|list| !list.is_empty()) {
+        // M5: bound SNI context count and cumulative PEM bytes.
+        if contexts.len() > MAX_TLS_SNI_CONTEXTS {
+            return Err(node_err(
+                "ERR_OUT_OF_RANGE",
+                "TLS SNI context count exceeds 64 limit",
+            ));
+        }
+        let mut sni_pem_bytes: usize = 0;
+        for context in contexts {
+            if let Some(cert) = &context.cert {
+                for pem in cert.clone().into_vec() {
+                    sni_pem_bytes = sni_pem_bytes.saturating_add(pem.len());
+                }
+            }
+            if let Some(key) = &context.key {
+                sni_pem_bytes = sni_pem_bytes.saturating_add(key.len());
+            }
+            if sni_pem_bytes > MAX_TLS_SNI_PEM_BYTES {
                 return Err(node_err(
-                    "ERR_INVALID_ARG_VALUE",
-                    "TLS server with requestCert: true requires options.ca",
+                    "ERR_OUT_OF_RANGE",
+                    "TLS SNI PEM input exceeds 4 MiB limit",
                 ));
             }
         }
-        let mut verifier_builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(root_store),
-            provider,
-        );
-        if opts.reject_unauthorized == Some(false) {
-            verifier_builder = verifier_builder.allow_unauthenticated();
+        let default_key = certified_key_for(&provider, &cert_pems, &key_pem)?;
+        let mut by_name: HashMap<String, Arc<rustls::sign::CertifiedKey>> = HashMap::new();
+        for context in contexts {
+            let context_certs = context
+                .cert
+                .clone()
+                .ok_or_else(|| node_err("ERR_INVALID_ARG_VALUE", "SNI context requires cert"))?
+                .into_vec();
+            let context_key =
+                zeroize::Zeroizing::new(context.key.clone().ok_or_else(|| {
+                    node_err("ERR_INVALID_ARG_VALUE", "SNI context requires key")
+                })?);
+            if context.passphrase.is_some() && context_key.contains("ENCRYPTED") {
+                return Err(node_err(
+                    "ERR_OSSL_EVP_BAD_DECRYPT",
+                    "Encrypted PEM passphrases are not supported",
+                ));
+            }
+            let certified = certified_key_for(&provider, &context_certs, &context_key)?;
+            by_name.insert(context.hostname.trim().to_ascii_lowercase(), certified);
         }
-        let verifier = verifier_builder.build().map_err(|_| {
+        server_builder.with_cert_resolver(Arc::new(SniCertResolver {
+            default: default_key,
+            by_name,
+        }))
+    } else {
+        server_builder.with_single_cert(certs, key).map_err(|_| {
             node_err(
                 "ERR_TLS_CERT_ALTNAME_INVALID",
-                "Failed to build TLS client certificate verifier",
+                "Invalid server cert/key pair",
             )
-        })?;
-        base_builder.with_client_cert_verifier(verifier)
-    } else {
-        base_builder.with_no_client_auth()
+        })?
     };
-    let mut cfg = server_builder.with_single_cert(certs, key).map_err(|_| {
-        node_err(
-            "ERR_TLS_CERT_ALTNAME_INVALID",
-            "Invalid server cert/key pair",
-        )
-    })?;
     if let Some(ref alpns) = opts.alpn_protocols {
         cfg.alpn_protocols = alpns.iter().map(|s| s.as_bytes().to_vec()).collect();
     }
-    Ok(cfg)
+    if let Some(mut ticket_keys) = opts.ticket_keys.take() {
+        if ticket_keys.len() != 48 {
+            return Err(node_err(
+                "ERR_OUT_OF_RANGE",
+                "TLS ticket keys must be exactly 48 bytes",
+            ));
+        }
+        cfg.ticketer = Arc::new(Rfc5077Ticketer {
+            key: zeroize::Zeroizing::new(ticket_keys.clone()),
+        });
+        ticket_keys.zeroize();
+    }
+    // `key_pem` is a `Zeroizing` wrapper: dropped (and zeroized) here.
+    Ok((cfg, server_auth, own_leaf_der))
 }
 
 #[op2]
@@ -1974,19 +3576,18 @@ pub(crate) async fn op_node_tls_listen(
     state: Rc<RefCell<OpState>>,
     #[string] host: String,
     port: u16,
-    _backlog: u32,
+    backlog: u32,
     #[serde] opts: TlsListenOpts,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
     check_table_cap(
         &inner.tls_servers,
-        MAX_OPEN_TLS_SERVERS,
+        max_open_servers(),
         "maximum open TLS servers reached",
     )?;
-    let cfg = build_tls_server_config(opts)?;
-    let listener = TcpListener::bind((host.as_str(), port))
-        .await
-        .map_err(|e| io_err("TLS listen failed", &e))?;
+    let ipv6_only = opts.ipv6_only;
+    let (cfg, server_auth, own_leaf_der) = build_tls_server_config_inner(opts)?;
+    let listener = bind_tcp_listener_async(&inner, &host, port, backlog, ipv6_only).await?;
     let local = listener
         .local_addr()
         .map_err(|e| io_err("TLS local_addr failed", &e))?;
@@ -2003,13 +3604,15 @@ pub(crate) async fn op_node_tls_listen(
             .tls_servers
             .lock()
             .map_err(|_| node_err("EIO", "TLS server table poisoned"))?;
-        if map.len() >= MAX_OPEN_TLS_SERVERS {
+        if map.len() >= max_open_servers() {
             return Err(node_err("EMFILE", "maximum open TLS servers reached"));
         }
         map.insert(id, entry);
     }
 
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let server_auth_bg = server_auth.clone();
+    let own_leaf_bg = own_leaf_der.clone();
     let inner_bg = Arc::clone(&inner);
     tokio::spawn(async move {
         let sem = Arc::new(Semaphore::new(64));
@@ -2052,6 +3655,9 @@ pub(crate) async fn op_node_tls_listen(
             let acc = acceptor.clone();
             let tx = accepted_tx.clone();
             let inner_hs = Arc::clone(&inner_bg);
+            let server_auth_hs = server_auth_bg.clone();
+            let own_leaf_hs = own_leaf_bg.clone();
+            let peer_addr = stream.peer_addr().ok();
             let mut hs_cancel = cancel.subscribe();
             tokio::spawn(async move {
                 let _permit = permit;
@@ -2062,21 +3668,28 @@ pub(crate) async fn op_node_tls_listen(
                     biased;
                     _ = hs_cancel.changed() => return,
                     res = tokio::time::timeout(CONNECT_TIMEOUT, acc.accept(stream)) => match res {
-                        Ok(Ok(tls)) => match insert_tls_stream(&inner_hs, TlsStream::Server(tls), None, None) {
+                        Ok(Ok(tls)) => match insert_tls_stream(
+                            &inner_hs,
+                            TlsStream::Server(tls),
+                            None,
+                            None,
+                            server_auth_hs.clone(),
+                            own_leaf_hs.clone(),
+                            None,
+                        ) {
                             Ok(tls_id) => TlsAcceptEvent::Stream(QueuedTlsSocket::new(
                                 Arc::clone(&inner_hs),
                                 tls_id,
                             )),
-                            Err(e) => TlsAcceptEvent::Error(e),
+                            Err(e) => TlsAcceptEvent::Error(e.with_remote(peer_addr)),
                         },
-                        Ok(Err(e)) => TlsAcceptEvent::Error(node_err(
-                            "ERR_TLS_HANDSHAKE",
-                            format!("TLS accept failed: {e}"),
-                        )),
+                        Ok(Err(e)) => TlsAcceptEvent::Error(
+                            tls_handshake_error("TLS accept failed", e).with_remote(peer_addr),
+                        ),
                         Err(_) => TlsAcceptEvent::Error(node_err(
                             "ERR_TLS_HANDSHAKE_TIMEOUT",
                             "TLS server handshake timed out",
-                        )),
+                        ).with_remote(peer_addr)),
                     }
                 };
                 tokio::select! {
@@ -2178,10 +3791,13 @@ pub(crate) async fn op_node_tls_read(
     };
     let mut rx = entry.cancel.subscribe();
     let mut reader_guard = entry.reader.lock().await;
+    if let Some(handle) = &entry.tcp_handle {
+        apply_pending_tcp_ctrl_std(Some(&entry.tcp_ctrl), handle);
+    }
     let Some(ref mut half) = *reader_guard else {
         return Ok(ReadBytesOutcome::Eof);
     };
-    read_with_cancel(half, &mut rx).await
+    read_with_cancel(half, &mut rx, None).await
 }
 
 #[op2]
@@ -2259,6 +3875,10 @@ pub(crate) fn op_node_tls_close(state: &mut OpState, tls_id: u32) {
     {
         let _ = entry.cancel.send(true);
         drop_tls_socket_halves(&entry);
+    } else if tls_id >= CANCEL_TOKEN_NAMESPACE {
+        // H2: `tlsClose` on a high-bit dial token cancels the pending
+        // `tls.connect` dial (no socket id exists yet).
+        cancel_pending_dial(&inner, tls_id);
     }
 }
 
@@ -2337,12 +3957,161 @@ pub(crate) fn op_node_tls_get_peer_certificate(
     tls_id: u32,
 ) -> Option<serde_json::Value> {
     let inner = state.borrow::<NodeNetState>().inner.clone();
-    let der = inner
+    // Metadata was computed once at insertion (NTLS-11); clone the cached
+    // JSON instead of re-walking and re-hashing the DER per call.
+    inner
         .tls_sockets
         .lock()
         .ok()
-        .and_then(|m| m.get(&tls_id).and_then(|e| e.peer_cert_der.clone()))?;
-    Some(extract_peer_cert_metadata(&der))
+        .and_then(|m| m.get(&tls_id).and_then(|e| e.peer_metadata.clone()))
+        .map(|meta| (*meta).clone())
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_node_tls_get_peer_certificate_chain(
+    state: &mut OpState,
+    tls_id: u32,
+) -> Option<Vec<serde_json::Value>> {
+    let inner = state.borrow::<NodeNetState>().inner.clone();
+    let chain = inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tls_id).map(|e| e.peer_chain_der.clone()))?;
+    if chain.is_empty() {
+        return None;
+    }
+    Some(vaeljs_node_core::net::extract_peer_cert_chain_metadata(
+        &chain,
+    ))
+}
+
+/// Negotiated cipher suite in Node's `{name, standardName, version}` shape.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TlsCipherInfo {
+    name: Option<String>,
+    standard_name: Option<String>,
+    version: Option<String>,
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_node_tls_get_cipher(state: &mut OpState, tls_id: u32) -> Option<TlsCipherInfo> {
+    let inner = state.borrow::<NodeNetState>().inner.clone();
+    inner.tls_sockets.lock().ok().and_then(|m| {
+        m.get(&tls_id).map(|e| TlsCipherInfo {
+            name: e.cipher.clone(),
+            standard_name: e.cipher_standard.clone(),
+            version: e.protocol.clone(),
+        })
+    })
+}
+
+#[op2]
+pub(crate) fn op_node_tls_get_session(state: &mut OpState, tls_id: u32) -> ReadBytesOutcome {
+    let inner = state.borrow::<NodeNetState>().inner.clone();
+    match inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tls_id).map(|e| e.session_token.clone()))
+    {
+        Some(token) if !token.is_empty() => ReadBytesOutcome::Chunk(token),
+        _ => ReadBytesOutcome::Eof,
+    }
+}
+
+#[op2(fast)]
+pub(crate) fn op_node_tls_is_session_reused(state: &mut OpState, tls_id: u32) -> bool {
+    let inner = state.borrow::<NodeNetState>().inner.clone();
+    inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tls_id).map(|e| e.resumed))
+        .unwrap_or(false)
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_node_tls_get_servername(state: &mut OpState, tls_id: u32) -> Option<String> {
+    let inner = state.borrow::<NodeNetState>().inner.clone();
+    inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tls_id).and_then(|e| e.servername.clone()))
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_node_tls_get_ephemeral_key_info(
+    state: &mut OpState,
+    tls_id: u32,
+) -> Option<String> {
+    let inner = state.borrow::<NodeNetState>().inner.clone();
+    inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tls_id).and_then(|e| e.ephemeral_key.clone()))
+}
+
+/// Parses one PEM certificate into Node peer-certificate metadata (used for
+/// `TLSSocket.getCertificate()` on the server side).
+#[op2]
+#[serde]
+pub(crate) fn op_node_tls_parse_certificate(#[string] pem: String) -> Option<serde_json::Value> {
+    let der = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .next()?
+        .ok()?;
+    Some(extract_peer_cert_metadata(der.as_ref()))
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_node_tls_get_own_certificate(
+    state: &mut OpState,
+    tls_id: u32,
+) -> Option<serde_json::Value> {
+    let inner = state.borrow::<NodeNetState>().inner.clone();
+    inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tls_id).and_then(|e| e.own_metadata.clone()))
+        .map(|meta| (*meta).clone())
+}
+
+/// Validates secure-context material by building real client and (when a
+/// cert/key pair is present) server configurations without connecting.
+#[op2]
+pub(crate) fn op_node_tls_validate_secure_context(
+    #[serde] opts: TlsConnectOpts,
+) -> Result<bool, NetOpError> {
+    if opts.cert.is_some() != opts.key.is_some() {
+        return Err(node_err(
+            "ERR_INVALID_ARG_VALUE",
+            "TLS cert and key must be provided together",
+        ));
+    }
+    build_tls_client_config_with_outcome(&opts, None)?;
+    if opts.cert.is_some() {
+        let cert_pems = opts
+            .cert
+            .clone()
+            .map(|cert| cert.into_vec())
+            .unwrap_or_default();
+        let key_pem = zeroize::Zeroizing::new(opts.key.clone().unwrap_or_default());
+        certified_key_for(
+            &provider_with_ciphers(opts.ciphers.as_deref())?,
+            &cert_pems,
+            &key_pem,
+        )?;
+    }
+    Ok(true)
 }
 
 /// TLS verification result exposed to the `node:tls` socket facade.
@@ -2634,7 +4403,7 @@ mod tests {
     fn in_flight_dial_slots_are_capped_and_reusable() {
         let inner = Arc::new(NetInner::default());
         let mut reservations = Vec::new();
-        for _ in 0..MAX_OPEN_SOCKETS {
+        for _ in 0..max_open_sockets() {
             reservations.push(reserve_socket_slot(&inner).expect("slot within cap"));
         }
         let err = match reserve_socket_slot(&inner) {
@@ -2653,19 +4422,20 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let inner = Arc::new(NetInner::default());
         let mut reservations = Vec::new();
-        for _ in 0..(MAX_OPEN_SOCKETS - 1) {
+        for _ in 0..(max_open_sockets() - 1) {
             reservations.push(reserve_socket_slot(&inner).expect("slot within cap"));
         }
         let peer = TcpStream::connect(addr).await.unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        let id = insert_tcp_socket(&inner, stream, false).expect("last shared slot accepted");
+        let id = insert_tcp_socket(&inner, stream, false, Vec::new())
+            .expect("last shared slot accepted");
         assert_eq!(
             inner.pending_dials.load(Ordering::Acquire),
-            (MAX_OPEN_SOCKETS - 1) as u32
+            (max_open_sockets() - 1) as u32
         );
         let peer2 = TcpStream::connect(addr).await.unwrap();
         let (stream2, _) = listener.accept().await.unwrap();
-        let err = match insert_tcp_socket(&inner, stream2, false) {
+        let err = match insert_tcp_socket(&inner, stream2, false, Vec::new()) {
             Ok(_) => panic!("accepted socket must respect pending dials"),
             Err(err) => err,
         };
@@ -2673,8 +4443,8 @@ mod tests {
         drop(reservations);
         let peer3 = TcpStream::connect(addr).await.unwrap();
         let (stream3, _) = listener.accept().await.unwrap();
-        let id3 =
-            insert_tcp_socket(&inner, stream3, false).expect("slot recovered after dials end");
+        let id3 = insert_tcp_socket(&inner, stream3, false, Vec::new())
+            .expect("slot recovered after dials end");
         assert_ne!(id, id3);
         drop((peer, peer2, peer3));
     }
@@ -2689,12 +4459,12 @@ mod tests {
         let inner = Arc::new(NetInner::default());
         let reservation = reserve_socket_slot(&inner).expect("reserve dial");
         assert_eq!(inner.pending_dials.load(Ordering::Acquire), 1);
-        let id = insert_tcp_socket(&inner, stream, true).expect("dial insert");
+        let id = insert_tcp_socket(&inner, stream, true, Vec::new()).expect("dial insert");
         reservation.commit();
         assert_eq!(inner.pending_dials.load(Ordering::Acquire), 0);
         assert!(inner.sockets.lock().unwrap().contains_key(&id));
         let mut reservations = Vec::new();
-        for _ in 0..(MAX_OPEN_SOCKETS - 1) {
+        for _ in 0..(max_open_sockets() - 1) {
             reservations.push(reserve_socket_slot(&inner).expect("remaining slot"));
         }
         assert!(reserve_socket_slot(&inner).is_err());
@@ -2725,6 +4495,76 @@ mod tests {
             .await
             .expect("cancellation observed");
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_terminates_over_many_unreachable_candidates() {
+        // H1-R2: >=5 unreachable (refused) candidates ahead of one reachable
+        // listener. Staggered parallel attempts (at most 4 in flight) must
+        // terminate with the reachable winner — pre-fix, once 4 attempts
+        // were in flight the stagger deadline stayed in the past and the
+        // loop busy-spun at 100% CPU ahead of `rx.recv()`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let winner = listener.local_addr().unwrap();
+        let mut closed_addrs = Vec::new();
+        for _ in 0..5 {
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed = probe.local_addr().unwrap();
+            drop(probe);
+            closed_addrs.push(closed);
+        }
+        let inner = Arc::new(NetInner::default());
+        let mut addrs = closed_addrs.clone();
+        addrs.push(winner);
+        let mut base_cancel_rx: Option<watch::Receiver<bool>> = None;
+        let (stream, attempted) = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_tcp_candidates(
+                &inner,
+                addrs,
+                &None,
+                None,
+                true,
+                10,
+                None,
+                &mut base_cancel_rx,
+            ),
+        )
+        .await
+        .expect("happy eyeballs must terminate promptly")
+        .expect("reachable candidate must win");
+        assert!(
+            attempted.len() >= 6,
+            "all candidates attempted in order, got {attempted:?}"
+        );
+        assert!(
+            attempted
+                .iter()
+                .any(|a| a == &format!("{}:{}", winner.ip(), winner.port())),
+            "attempted must include the winner, got {attempted:?}"
+        );
+        drop(stream);
+
+        // All-unreachable variant terminates with an error, not a hang.
+        let mut all_closed = closed_addrs.clone();
+        all_closed.push(closed_addrs[0]);
+        let mut base_cancel_rx: Option<watch::Receiver<bool>> = None;
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_tcp_candidates(
+                &inner,
+                all_closed,
+                &None,
+                None,
+                true,
+                10,
+                None,
+                &mut base_cancel_rx,
+            ),
+        )
+        .await
+        .expect("all-unreachable happy eyeballs must terminate promptly");
+        assert!(result.is_err(), "no reachable candidate must error");
     }
 
     #[test]
@@ -2764,10 +4604,26 @@ mod tests {
             TlsSocketEntry {
                 reader: Arc::new(AsyncMutex::new(None)),
                 writer: Arc::new(AsyncMutex::new(None)),
+                tcp_ctrl: Arc::new(StdMutex::new(TcpSocketCtrl {
+                    nodelay: false,
+                    nodelay_pending: false,
+                    keepalive: false,
+                    keepalive_delay_ms: 0,
+                    keepalive_pending: false,
+                })),
+                tcp_handle: None,
                 addr: SocketAddressInfo::default(),
                 alpn: None,
                 protocol: None,
-                peer_cert_der: None,
+                peer_chain_der: Vec::new(),
+                peer_metadata: None,
+                own_metadata: None,
+                cipher: None,
+                cipher_standard: None,
+                resumed: false,
+                session_token: Vec::new(),
+                servername: None,
+                ephemeral_key: None,
                 authorized: false,
                 authorization_error: None,
                 cancel,
@@ -2954,7 +4810,7 @@ mod tests {
         let (stream, _) = listener.accept().await.unwrap();
         let inner = Arc::new(NetInner::default());
         let mut reservations = Vec::new();
-        for _ in 0..(MAX_OPEN_SOCKETS - 1) {
+        for _ in 0..(max_open_sockets() - 1) {
             reservations.push(reserve_socket_slot(&inner).expect("slot within cap"));
         }
         let reservation = reserve_socket_slot(&inner).expect("last shared slot");
@@ -2963,7 +4819,7 @@ mod tests {
         assert!(inner.sockets.lock().unwrap().contains_key(&id));
         assert_eq!(
             inner.pending_dials.load(Ordering::Acquire),
-            (MAX_OPEN_SOCKETS - 1) as u32
+            (max_open_sockets() - 1) as u32
         );
         let peer2 = UnixStream::connect(&path).await.unwrap();
         let (stream2, _) = listener.accept().await.unwrap();
@@ -2985,7 +4841,7 @@ mod tests {
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         let inner = Arc::new(NetInner::default());
-        let id = insert_tcp_socket(&inner, stream, false).unwrap();
+        let id = insert_tcp_socket(&inner, stream, false, Vec::new()).unwrap();
         let entry = inner.sockets.lock().unwrap().get(&id).unwrap().clone();
         let reader = entry.reader.lock().await;
         for value in [true, false, true] {
@@ -3007,7 +4863,7 @@ mod tests {
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         let inner = Arc::new(NetInner::default());
-        let id = insert_tcp_socket(&inner, stream, false).unwrap();
+        let id = insert_tcp_socket(&inner, stream, false, Vec::new()).unwrap();
         let entry = inner.sockets.lock().unwrap().get(&id).unwrap().clone();
         let reader = entry.reader.lock().await;
         let writer = entry.writer.lock().await;
@@ -3032,5 +4888,103 @@ mod tests {
 
         drop(reader);
         drop(peer);
+    }
+    #[test]
+    fn cipher_selection_maps_openssl_names_and_rejects_unknown() {
+        let provider = provider_with_ciphers(Some(
+            "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:\
+             ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256",
+        ))
+        .expect("DEFAULT_CIPHERS set must map onto ring suites");
+        assert_eq!(provider.cipher_suites.len(), 5);
+        let names: Vec<String> = provider
+            .cipher_suites
+            .iter()
+            .map(cipher_suite_name)
+            .collect();
+        assert!(names.contains(&"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".to_owned()));
+        let err = provider_with_ciphers(Some("BOGUS-CIPHER-X"))
+            .expect_err("unknown cipher must fail closed");
+        assert_eq!(err.code, "ERR_NOT_IMPLEMENTED");
+        assert_eq!(
+            openssl_cipher_name("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"),
+            "ECDHE-RSA-AES128-GCM-SHA256"
+        );
+        assert_eq!(
+            openssl_cipher_name("TLS_AES_256_GCM_SHA384"),
+            "TLS_AES_256_GCM_SHA384"
+        );
+    }
+
+    #[tokio::test]
+    async fn transfer_cancels_only_the_parked_read() {
+        let (mut writer, _reader) = tokio::io::duplex(8);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (transfer_tx, mut transfer_rx) = watch::channel(0u64);
+        let task = tokio::spawn(async move {
+            read_with_cancel(&mut writer, &mut cancel_rx, Some(&mut transfer_rx)).await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        transfer_tx.send_modify(|generation| *generation += 1);
+        let outcome = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("transfer must return promptly")
+            .expect("task join");
+        match outcome {
+            Err(err) => assert_eq!(err.code, "ERR_TLS_TRANSFERRED"),
+            Ok(_) => panic!("transfer-cancelled read must error distinctly"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_keepalive_applies_real_socket_option() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let inner = Arc::new(NetInner::default());
+        let id = insert_tcp_socket(&inner, stream, false, Vec::new()).unwrap();
+        let entry = inner.sockets.lock().unwrap().get(&id).unwrap().clone();
+        set_net_socket_keepalive(&entry, true, 60_000);
+        let enabled = {
+            let guard = entry.reader.try_lock().unwrap();
+            let Some(NetReadHalf::Tcp(reader)) = guard.as_ref() else {
+                panic!("expected TCP reader half");
+            };
+            vaeljs_node_core::net::tcp_keepalive_enabled(reader.as_ref()).unwrap()
+        };
+        assert!(enabled, "SO_KEEPALIVE must be set on the live socket");
+        set_net_socket_keepalive(&entry, false, 0);
+        let enabled = {
+            let guard = entry.reader.try_lock().unwrap();
+            let Some(NetReadHalf::Tcp(reader)) = guard.as_ref() else {
+                panic!("expected TCP reader half");
+            };
+            vaeljs_node_core::net::tcp_keepalive_enabled(reader.as_ref()).unwrap()
+        };
+        assert!(!enabled);
+        drop(peer);
+    }
+
+    #[test]
+    fn dropping_net_state_closes_all_even_with_background_clone() {
+        // NTLS-12: a live TLS listener task legitimately holds an
+        // `Arc<NetInner>` clone, so strong_count is > 1 at drop time. The
+        // cancel sweep must still run.
+        let inner = Arc::new(NetInner::default());
+        let tls_id = inner.alloc_id();
+        let mut cancel_rx = insert_fake_tls_socket(&inner, tls_id);
+        let background_clone = Arc::clone(&inner);
+        let state = NodeNetState {
+            inner: Arc::clone(&inner),
+        };
+        drop(state);
+        assert!(
+            *cancel_rx.borrow_and_update(),
+            "drop must cancel entries even while a background clone lives"
+        );
+        assert!(inner.tls_sockets.lock().unwrap().is_empty());
+        drop(background_clone);
     }
 }

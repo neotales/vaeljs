@@ -16,7 +16,7 @@ server.ref();
 const [, [peer]] = await Promise.all([once(client, "secureConnect"), accepted]);
 server.unref();
 peer.unref();
-strictEqual(base._socketId, null);
+strictEqual(base._socketId, undefined);
 const data = once(client, "data");
 setTimeout(() => peer.write("refed"), 20).unref();
 strictEqual((await data)[0].toString(), "refed");

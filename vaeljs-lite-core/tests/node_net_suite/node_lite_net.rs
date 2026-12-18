@@ -113,14 +113,41 @@ if (!server.listening) throw Error("unref closed the server");
 fn listener_limit_and_explicitly_unsupported_socket_options() {
     run(r#"
 import net from "node:net";
+import process from "node:process";
 import { once } from "node:events";
 import { rejects } from "node:assert";
-const listeners = Array.from({length: 64}, () => net.createServer());
-await Promise.all(listeners.map(s => once(s.listen(0, "127.0.0.1"), "listening")));
-await rejects(once(net.createServer().listen(0, "127.0.0.1"), "listening"), {code:"EMFILE"});
-await rejects(once(net.connect({port: 12345, localAddress: "127.0.0.1"}), "connect"), {code:"ERR_NOT_IMPLEMENTED"});
-await rejects(once(net.createServer().listen({port: 0, host: "::", ipv6Only: true}), "listening"), {code:"ERR_NOT_IMPLEMENTED"});
-await rejects(once(net.connect({path:"unused-socket"}), "connect"), {code:"ERR_NOT_IMPLEMENTED"});
+// localAddress is honored now: a valid bind reaches the dial (refused here).
+await rejects(once(net.connect({port: 12345, localAddress: "127.0.0.1"}), "connect"), {code:"ECONNREFUSED"});
+// ipv6Only is honored now: binding ::1 works where IPv6 loopback exists.
+try {
+    const v6 = net.createServer();
+    await once(v6.listen({port: 0, host: "::1", ipv6Only: true}), "listening");
+    await new Promise(resolve => v6.close(resolve));
+} catch (err) {
+    if (!["EADDRNOTAVAIL", "EAFNOSUPPORT", "ENOTSUP"].includes(err.code)) throw err;
+}
+// Unix connect is implemented on Unix (ENOENT for a missing path) and
+// reports ENOTSUP on Windows.
+await rejects(
+    once(net.connect({path:"unused-socket"}), "connect"),
+    {code: process.platform === "win32" ? "ENOTSUP" : "ENOENT"},
+);
+// Listener cap is sized from the process fd limit (at least the old 64):
+// keep creating listeners until the engine reports EMFILE.
+const listeners = [];
+let capped = false;
+for (let i = 0; i < 400; i++) {
+    const server = net.createServer();
+    try {
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        listeners.push(server);
+    } catch (err) {
+        if (err.code === "EMFILE") { capped = true; break; }
+        throw err;
+    }
+}
+if (!capped) throw Error("listener cap never reported EMFILE");
+if (listeners.length < 64) throw Error("listener cap below historical 64: " + listeners.length);
 await Promise.all(listeners.map(s => new Promise(resolve => s.close(resolve))));
 "#);
 }
@@ -129,8 +156,9 @@ await Promise.all(listeners.map(s => new Promise(resolve => s.close(resolve))));
 fn ensure_nofile_capacity() {
     use vaeljs_std::unix::rlimit::{self, Resource};
 
-    // Leave room for runtime descriptors above the 512 simultaneous socket slots.
-    const TARGET_NOFILE: u64 = 1024;
+    // Leave room for runtime descriptors above the simultaneous socket slots
+    // (the engine cap is fd-limit-derived, at least the historical 512).
+    const TARGET_NOFILE: u64 = 20000;
     let current = rlimit::get(Resource::NoFile).expect("read RLIMIT_NOFILE");
     if current.soft.is_some_and(|soft| soft < TARGET_NOFILE) {
         let target = current
@@ -161,12 +189,22 @@ async function pair() {
     return [client, peer];
 }
 const sockets = [];
-for (let i = 0; i < 256; i++) sockets.push(...await pair());
-await rejects(once(net.connect(port, "127.0.0.1"), "connect"), {code:"EMFILE"});
+let capped = false;
+for (let i = 0; i < 1200; i++) {
+    try {
+        sockets.push(...await pair());
+    } catch (err) {
+        if (err.code === "EMFILE") { capped = true; break; }
+        throw err;
+    }
+}
+if (!capped) throw Error("socket cap never reported EMFILE");
+if (sockets.length < 512) throw Error("socket cap below historical 512: " + sockets.length);
+const atCap = sockets.length;
 for (const socket of sockets.splice(0, 2)) socket.destroy();
 await setTimeout(20);
 sockets.push(...await pair());
-strictEqual(sockets.length, 512);
+strictEqual(sockets.length, atCap);
 for (const socket of sockets) socket.destroy();
 await new Promise(resolve => server.close(resolve));
 "#);
@@ -314,26 +352,28 @@ const body = once(socket, "data");
 await once(socket, "secureConnect");
 strictEqual(identity, "127.0.0.1");
 strictEqual(accepts, 1);
-strictEqual(base._socketId, null);
+strictEqual(base._socketId, undefined);
 strictEqual((await body)[0].toString(), "upgraded");
 socket.destroy();
 peer.destroy();
 for (const side of forwarded) side.destroy();
 await new Promise(resolve => proxy.close(resolve));
 await new Promise(resolve => server.close(resolve));
-let plainPeer;
-const plain = net.createServer(s => { plainPeer = s; s.on("data", data => s.write(data)); });
-await once(plain.listen(0, "127.0.0.1"), "listening");
-const busy = net.connect(plain.address().port, "127.0.0.1");
+// STARTTLS pattern (NTLS-23): upgrading after the plain `connect` event —
+// when the base read loop is already parked — must succeed by transferring
+// ownership of the socket halves, not fail with EBUSY.
+let busyPeer;
+const tlsServer2 = tls.createServer({cert, key}, s => { busyPeer = s; s.end("upgraded2"); });
+await once(tlsServer2.listen(0, "127.0.0.1"), "listening");
+const busy = net.connect(tlsServer2.address().port, "127.0.0.1");
 await once(busy, "connect"); // the base read was started after emitting connect
-await rejects(once(tls.connect({socket: busy, ca: cert}), "secureConnect"), {code:"EBUSY"});
-const echo = once(busy, "data");
-busy.write("plaintext");
-strictEqual((await echo)[0].toString(), "plaintext");
-busy.destroy();
-plainPeer.destroy();
-plain.closeAllConnections();
-plain.close();
+const upgraded = tls.connect({socket: busy, ca: cert});
+const upgradedBody = once(upgraded, "data");
+await once(upgraded, "secureConnect");
+strictEqual((await upgradedBody)[0].toString(), "upgraded2");
+upgraded.destroy();
+busyPeer.destroy();
+await new Promise(resolve => tlsServer2.close(resolve));
 "#,
     ));
 }
@@ -356,7 +396,7 @@ const client = new tls.TLSSocket(base, {ca: cert, servername:"wrong.example"});
 await rejects(once(client, "secureConnect"), {code:"ERR_TLS_CERT_ALTNAME_INVALID"});
 await baseClosed;
 strictEqual(base.destroyed, true);
-strictEqual(base._socketId, null);
+strictEqual(base._socketId, undefined);
 deepStrictEqual(errors, []);
 await new Promise(resolve => server.close(resolve));
 
@@ -411,15 +451,36 @@ let accepts = 0;
 const server = net.createServer(socket => { accepts++; socket.destroy(); });
 await once(server.listen(0, "127.0.0.1"), "listening");
 const target = {host:"127.0.0.1", port:server.address().port};
-for (const local of [{localAddress:"127.0.0.1"}, {localPort:0}]) {
-    await rejects(once(tls.connect({...target, ...local}), "secureConnect"), {code:"ERR_NOT_IMPLEMENTED"});
-    const request = https.request({...target, ...local});
+// An unbindable local address fails before any dial happens (NNET-10/NTLS-18).
+await rejects(
+    once(tls.connect({...target, localAddress:"192.0.2.77"}), "secureConnect"),
+    {code:"EADDRNOTAVAIL"},
+);
+{
+    const request = https.request({...target, localAddress:"192.0.2.77"});
     const response = once(request, "response");
     request.end();
-    await rejects(response, {code:"ERR_NOT_IMPLEMENTED"});
+    await rejects(response, {code:"EADDRNOTAVAIL"});
 }
 await setTimeout(20);
 strictEqual(accepts, 0);
+// A valid local bind dials for real; the plain server destroys the socket
+// mid-handshake, which surfaces as a handshake failure, not a policy error.
+for (const local of [{localAddress:"127.0.0.1"}, {localPort:0}]) {
+    await rejects(
+        once(tls.connect({...target, ...local}), "secureConnect"),
+        err => ["ERR_TLS_HANDSHAKE_FAILED", "EPIPE", "ECONNRESET", "ECONNABORTED"].includes(err.code),
+    );
+    const request = https.request({...target, ...local});
+    const response = once(request, "response");
+    request.end();
+    await rejects(
+        response,
+        err => ["ERR_TLS_HANDSHAKE_FAILED", "EPIPE", "ECONNRESET", "ECONNABORTED"].includes(err.code),
+    );
+}
+await setTimeout(50);
+strictEqual(accepts, 4);
 await new Promise(resolve => server.close(resolve));
 "#);
 }
