@@ -396,7 +396,7 @@ test("createHash and createHmac support sha256/sha384/sha512 and all encodings",
     assert.throws(() => createHash("sha256").update(new Uint8Array([1]), "utf8"), TypeError);
 });
 
-test("pbkdf2, bcryptHash, and bcryptVerify match vectors and validate bounds", () => {
+test("pbkdf2, bcryptHash, and bcryptVerify match vectors and validate bounds", async () => {
     assert.strictEquals(
         toHex(pbkdf2("sha256", "passwd", "salt", 1, 64)),
         "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783",
@@ -416,11 +416,19 @@ test("pbkdf2, bcryptHash, and bcryptVerify match vectors and validate bounds", (
 
     expectCryptoError(() => pbkdf2("sha1", "p", "s", 1, 16), "VAEL_CRYPTO_ALGORITHM");
     assert.throws(() => pbkdf2("sha256", "p", "s", 0, 16), RangeError);
-    // Documented PBKDF2 ceilings (audit batch 5B-1): 10,000,000 iterations
-    // and 1 MiB of output.
-    assert.throws(() => pbkdf2("sha256", "p", "s", 10000001, 16), RangeError);
+    // Documented vael:crypto PBKDF2 ceilings: 1,000,000 iterations and
+    // 1,024 output bytes, distinct from node:crypto's larger limits.
+    assert.throws(() => pbkdf2("sha256", "p", "s", 1000001, 16), RangeError);
+    await assert.rejects(() => pbkdf2Async("sha256", "p", "s", 1000001, 16), RangeError);
     assert.throws(() => pbkdf2("sha256", "p", "s", 1, 0), RangeError);
-    assert.throws(() => pbkdf2("sha256", "p", "s", 1, 1024 * 1024 + 1), RangeError);
+    assert.throws(() => pbkdf2("sha256", "p", "s", 1, 1025), RangeError);
+    await assert.rejects(() => pbkdf2Async("sha256", "p", "s", 1, 1025), RangeError);
+    const syncMax = pbkdf2("sha256", "p", "s", 1, 1024);
+    assert.ok(syncMax instanceof Uint8Array);
+    assert.strictEquals(syncMax.length, 1024);
+    const asyncMax = await pbkdf2Async("sha256", "p", "s", 1, 1024);
+    assert.ok(asyncMax instanceof Uint8Array);
+    assert.strictEquals(asyncMax.length, 1024);
 
     const hash = bcryptHash("pässwörd\0", 4);
     assert.ok(hash.startsWith("$2b$04$") && hash.length === 60);

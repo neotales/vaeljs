@@ -200,7 +200,7 @@ for (const operation of [
     () => promises.symlink("target", missing),
     () => callback(fs.symlink, "target", missing),
     () => fs.openSync(asset, "r+"),
-    () => callback(fs.open, missing, 0x40), // O_CREAT
+    () => callback(fs.open, missing, fs.constants.O_CREAT), // O_CREAT
     () => promises.open(asset, "a"),
 ]) await rejects("EROFS", operation);
 await rejects("EINVAL", () => callback(fs.readlink, asset));

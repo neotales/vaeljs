@@ -400,7 +400,12 @@ fn build_cipher_object<'js>(
                     .userdata::<crate::vael::VaelState>()
                     .ok_or(rquickjs::Error::Unknown)?;
                 let mut table = state.cipher_table.borrow_mut();
-                if cls.borrow().emitted.borrow().len() + bytes.len() + 16
+                if cls
+                    .borrow()
+                    .emitted
+                    .borrow()
+                    .len()
+                    .saturating_add(bytes.len())
                     > MAX_BUFFERED_EMITTED_BYTES
                 {
                     return Err(throw_crypto_error(

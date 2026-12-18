@@ -623,7 +623,8 @@ fn op_vael_crypto_cipher_update<'s, 'i>(
             .ok_or_else(|| CipherError::new(CipherErrorCode::Closed))?;
         let limit = cipher.remaining_input();
         let bytes = input_bytes(scope, data, encoding, limit)?;
-        if resource.emitted.borrow().len() + bytes.len() + 16 > MAX_BUFFERED_EMITTED_BYTES {
+        if resource.emitted.borrow().len().saturating_add(bytes.len()) > MAX_BUFFERED_EMITTED_BYTES
+        {
             return Err(CipherError::new(CipherErrorCode::Limit));
         }
         let _ = cipher;

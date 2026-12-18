@@ -37,7 +37,7 @@ use tokio::task::JoinHandle;
 use vaeljs_std::crypto::hash::{
     DigestAlgorithm, DigestState as CoreDigestState, HashAlgorithm as Algorithm,
     HashError as CoreHashError, HashErrorCode as CoreHashErrorCode, HmacAlgorithm,
-    MAX_HASH_INPUT_BYTES, MAX_HMAC_KEY_BYTES, MAX_OPEN_DIGESTS, OutputEncoding, encode_digest,
+    MAX_HMAC_KEY_BYTES, MAX_OPEN_DIGESTS, OutputEncoding, encode_digest,
 };
 
 use crate::crypto::CryptoError;
@@ -68,6 +68,12 @@ pub(crate) const MAX_PENDING_ASYNC_BYTES: usize = 80 * 1024 * 1024;
 
 /// Largest number of asynchronous jobs allowed to be pending at once.
 pub(crate) const MAX_PENDING_ASYNC_JOBS: usize = 64;
+
+/// Documented `vael:crypto` per-object / per-call input limit (16 MiB).
+///
+/// This is deliberately distinct from `vaeljs_std::crypto::hash::MAX_HASH_INPUT_BYTES`,
+/// which is `usize::MAX / 2` so `node:crypto` streaming hashing is not capped.
+pub(crate) const VAEL_CRYPTO_MAX_HASH_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Stable machine-readable hash failure category.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,32 +179,52 @@ impl From<CoreHashError> for HashError {
 }
 
 /// Thin wrapper around [`CoreDigestState`] that records test-only worker
-/// placement probes on `hmac` key construction and `update`.
-struct DigestState(CoreDigestState);
+/// placement probes on `hmac` key construction and `update`, and enforces
+/// the documented `vael:crypto` 16 MiB per-object input limit on top of
+/// the (effectively unbounded) std limit used by `node:crypto`.
+struct DigestState {
+    inner: CoreDigestState,
+    total: usize,
+}
 
 impl DigestState {
     fn hash(algorithm: Algorithm) -> Self {
-        Self(CoreDigestState::hash(algorithm))
+        Self {
+            inner: CoreDigestState::hash(algorithm),
+            total: 0,
+        }
     }
 
     fn hmac(algorithm: HmacAlgorithm, key: &[u8]) -> Result<Self, HashError> {
         #[cfg(feature = "test-support")]
         record_hmac_key_placement();
-        Ok(Self(CoreDigestState::hmac(algorithm, key)?))
+        Ok(Self {
+            inner: CoreDigestState::hmac(algorithm, key)?,
+            total: 0,
+        })
     }
 
     fn remaining(&self) -> usize {
-        self.0.remaining()
+        VAEL_CRYPTO_MAX_HASH_INPUT_BYTES.saturating_sub(self.total)
     }
 
     fn update(&mut self, data: &[u8]) -> Result<(), HashError> {
+        let next = self
+            .total
+            .checked_add(data.len())
+            .ok_or_else(|| HashError::new(HashErrorCode::Limit))?;
+        if next > VAEL_CRYPTO_MAX_HASH_INPUT_BYTES {
+            return Err(HashError::new(HashErrorCode::Limit));
+        }
         #[cfg(feature = "test-support")]
         record_update_placement();
-        Ok(self.0.update(data)?)
+        self.inner.update(data)?;
+        self.total = next;
+        Ok(())
     }
 
     fn finalize(self) -> Vec<u8> {
-        self.0.finalize()
+        self.inner.finalize()
     }
 }
 
@@ -1095,7 +1121,7 @@ fn op_vael_crypto_async_submit<'s, 'i>(
         #[cfg(feature = "test-support")]
         let _isolate_probe = ProbeGuard::install(Some(state.borrow::<CryptoExecutor>().probe()));
 
-        let data_length = input_length(scope, data, MAX_HASH_INPUT_BYTES)?;
+        let data_length = input_length(scope, data, VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
         let has_key = matches!(algorithm, DigestAlgorithm::Hmac(_));
         let key_length = if has_key {
             input_length(scope, key, MAX_HMAC_KEY_BYTES)?
@@ -1106,7 +1132,8 @@ fn op_vael_crypto_async_submit<'s, 'i>(
             .checked_add(key_length)
             .ok_or_else(|| HashError::new(HashErrorCode::Busy))?;
         let reservation = budget.reserve_pending(pending_bytes)?;
-        let data = zeroize::Zeroizing::new(input_bytes(scope, data, MAX_HASH_INPUT_BYTES)?);
+        let data =
+            zeroize::Zeroizing::new(input_bytes(scope, data, VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?);
         let key = if has_key {
             zeroize::Zeroizing::new(input_bytes(scope, key, MAX_HMAC_KEY_BYTES)?)
         } else {
@@ -1177,11 +1204,12 @@ fn op_vael_crypto_hmac_verify<'s, 'i>(
     let result = (|| {
         let algorithm = parse_algorithm(scope, algorithm, HmacAlgorithm::parse)?;
         let key = zeroize::Zeroizing::new(input_bytes(scope, key, MAX_HMAC_KEY_BYTES)?);
-        let data = zeroize::Zeroizing::new(input_bytes(scope, data, MAX_HASH_INPUT_BYTES)?);
+        let data =
+            zeroize::Zeroizing::new(input_bytes(scope, data, VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?);
         let tag = zeroize::Zeroizing::new(input_bytes(scope, tag, 128)?);
         let mut digest = DigestState::hmac(algorithm, &key)?;
         digest.update(&data)?;
-        let CoreDigestState::Hmac(mac) = digest.0 else {
+        let CoreDigestState::Hmac(mac) = digest.inner else {
             return Err(HashError::new(HashErrorCode::Internal));
         };
         Ok(mac.verify(&tag))
@@ -1298,7 +1326,7 @@ mod tests {
     #[test]
     fn pending_budget_counts_bytes_and_jobs_and_releases() {
         let budget = Arc::new(Budget::default());
-        let chunk = MAX_HASH_INPUT_BYTES;
+        let chunk = VAEL_CRYPTO_MAX_HASH_INPUT_BYTES;
         let slots = MAX_PENDING_ASYNC_BYTES / chunk;
         let mut held = Vec::new();
         for _ in 0..slots {

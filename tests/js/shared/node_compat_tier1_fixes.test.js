@@ -2,7 +2,7 @@ import test from "vael:test";
 import assert from "vael:assert";
 import fs, { Dirent, mkdtempSync, mkdirSync, rmdir, rmdirSync, writeFileSync } from "node:fs";
 import { rmdir as rmdirPromise } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import constants from "node:constants";
 import v8 from "node:v8";
@@ -59,7 +59,7 @@ test("fs.Dirent is constructable and rmdir reports directory errors", async () =
 test("node:constants merges errno, signals, fs, and crypto", () => {
     assert.strictEquals(typeof constants.ENOENT, "number");
     // Node's win32 signals table has no SIGHUP (SIGINT is present there).
-    if (globalThis.process && globalThis.process.platform === "win32") {
+    if (platform() === "win32") {
         assert.strictEquals(typeof constants.SIGINT, "number");
     } else {
         assert.strictEquals(typeof constants.SIGHUP, "number");

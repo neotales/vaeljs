@@ -11,9 +11,15 @@ use rquickjs::{
 };
 use vaeljs_std::crypto::Zeroizing;
 use vaeljs_std::crypto::hash::{
-    DigestAlgorithm, HashAlgorithm, HashError, HashErrorCode, HmacAlgorithm, MAX_HASH_INPUT_BYTES,
-    MAX_HMAC_KEY_BYTES, OutputEncoding, encode_digest,
+    DigestAlgorithm, HashAlgorithm, HashError, HashErrorCode, HmacAlgorithm, MAX_HMAC_KEY_BYTES,
+    OutputEncoding, encode_digest,
 };
+
+/// Documented `vael:crypto` per-object / per-call input limit (16 MiB).
+///
+/// This is deliberately distinct from `vaeljs_std::crypto::hash::MAX_HASH_INPUT_BYTES`,
+/// which is `usize::MAX / 2` so `node:crypto` streaming hashing is not capped.
+const VAEL_CRYPTO_MAX_HASH_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 use super::{
     CryptoAsyncOutcome, busy_error, bytes_to_uint8_array, catch_to_rejected_promise, define_method,
@@ -27,6 +33,7 @@ struct HashHandle {
     id: u32,
     digested: bool,
     closed: bool,
+    total: usize,
 }
 
 struct HashBrand(Cell<HashHandle>);
@@ -276,6 +283,7 @@ fn build_hash_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> {
             id,
             digested: false,
             closed: false,
+            total: 0,
         })),
         proto,
     )?;
@@ -302,15 +310,7 @@ fn build_hash_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> {
                     "encoding must not be supplied for binary input",
                 ));
             }
-            let remaining = {
-                let state = ctx
-                    .userdata::<crate::vael::VaelState>()
-                    .ok_or(rquickjs::Error::Unknown)?;
-                let table = state.digest_table.borrow();
-                table
-                    .remaining(did)
-                    .map_err(|e| throw_hash_error(&ctx, e))?
-            };
+            let remaining = VAEL_CRYPTO_MAX_HASH_INPUT_BYTES.saturating_sub(h.get().total);
             let bytes = if data.is_string() {
                 read_utf8_bytes(
                     &ctx,
@@ -329,6 +329,12 @@ fn build_hash_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> {
                     true,
                 )?
             };
+            // Atomic `vael:crypto` 16 MiB cap: reject before feeding the
+            // digest table so a rejected update adds no partial prefix.
+            let next_total = h.get().total.checked_add(bytes.len());
+            if !next_total.is_some_and(|n| n <= VAEL_CRYPTO_MAX_HASH_INPUT_BYTES) {
+                return Err(limit_error(&ctx, "input exceeds the hash size limit"));
+            }
             {
                 let state = ctx
                     .userdata::<crate::vael::VaelState>()
@@ -338,6 +344,9 @@ fn build_hash_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> {
                     .update(did, &bytes)
                     .map_err(|e| throw_hash_error(&ctx, e))?;
             }
+            let mut cur = h.get();
+            cur.total = next_total.expect("checked above");
+            h.set(cur);
             Ok(this.0)
         },
     )?;
@@ -543,10 +552,10 @@ pub(super) fn hash_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<V
             "VAEL_CRYPTO_ALGORITHM",
             "unsupported hash algorithm",
         )?;
-        let data_len = measure_hash_input_len(ctx, &args.0[1], MAX_HASH_INPUT_BYTES)?;
+        let data_len = measure_hash_input_len(ctx, &args.0[1], VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
         let reservation =
             reserve_async_budget(ctx, data_len, "too much asynchronous hash work is pending")?;
-        let data = read_hash_input_zeroizing(ctx, &args.0[1], MAX_HASH_INPUT_BYTES)?;
+        let data = read_hash_input_zeroizing(ctx, &args.0[1], VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
         spawn_crypto_async(
             ctx,
             reservation,
@@ -586,7 +595,7 @@ pub(super) fn hmac_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<V
         let encoding = parse_output_encoding(ctx, args.0.get(3))?;
         let algorithm = parse_hmac_algorithm(ctx, &args.0[0])?;
         let key_len = measure_hash_input_len(ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
-        let data_len = measure_hash_input_len(ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+        let data_len = measure_hash_input_len(ctx, &args.0[2], VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
         let pending_bytes = key_len
             .checked_add(data_len)
             .ok_or_else(|| busy_error(ctx, "too much asynchronous hash work is pending"))?;
@@ -596,7 +605,7 @@ pub(super) fn hmac_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<V
             "too much asynchronous hash work is pending",
         )?;
         let key = read_hash_input_zeroizing(ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
-        let data = read_hash_input_zeroizing(ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+        let data = read_hash_input_zeroizing(ctx, &args.0[2], VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
         spawn_crypto_async(
             ctx,
             reservation,
@@ -637,14 +646,14 @@ pub(super) fn hmac_verify<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
         measure_hash_input_len(&ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
     }
     if args.0[2].is_string() {
-        measure_hash_input_len(&ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+        measure_hash_input_len(&ctx, &args.0[2], VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
     }
     // Tags are raw bytes. Reject a string before any extraction or decode.
     if args.0[3].is_string() {
         return Err(Exception::throw_type(&ctx, "hmac tag must be a Uint8Array"));
     }
     let key = read_hash_input_zeroizing(&ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
-    let data = read_hash_input_zeroizing(&ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+    let data = read_hash_input_zeroizing(&ctx, &args.0[2], VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
     let tag = read_hash_input_zeroizing(&ctx, &args.0[3], 128)?;
     let mut state = DigestAlgorithm::Hmac(algorithm)
         .start(&key)
@@ -674,7 +683,7 @@ pub(super) fn hmac_verify_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> R
             return Err(Exception::throw_type(ctx, "hmac tag must be a Uint8Array"));
         }
         let key_len = measure_hash_input_len(ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
-        let data_len = measure_hash_input_len(ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+        let data_len = measure_hash_input_len(ctx, &args.0[2], VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
         let tag_len = measure_hash_input_len(ctx, &args.0[3], 128)?;
         let pending = key_len
             .checked_add(data_len)
@@ -683,7 +692,7 @@ pub(super) fn hmac_verify_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> R
         let reservation =
             reserve_async_budget(ctx, pending, "too much asynchronous hash work is pending")?;
         let key = read_hash_input_zeroizing(ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
-        let data = read_hash_input_zeroizing(ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+        let data = read_hash_input_zeroizing(ctx, &args.0[2], VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
         let tag = read_hash_input_zeroizing(ctx, &args.0[3], 128)?;
         spawn_crypto_async(
             ctx,

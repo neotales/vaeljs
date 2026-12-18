@@ -8,7 +8,8 @@ use vaeljs_std::crypto::blake::{
     blake2b as core_blake2b, blake2s as core_blake2s, blake3_derive_key as core_blake3_derive_key,
     blake3_hash as core_blake3_hash, blake3_keyed as core_blake3_keyed,
 };
-use vaeljs_std::crypto::hash::MAX_HASH_INPUT_BYTES;
+/// Documented `vael:crypto` per-call input limit (16 MiB), matching `hash.rs`.
+const VAEL_CRYPTO_MAX_HASH_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 use super::{
     bytes_to_uint8_array, detached_error, read_integer, read_uint8_bytes, read_utf8_bytes,
@@ -36,7 +37,7 @@ fn read_data_input<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Zeroizing<
             ctx,
             value,
             "expected a Uint8Array or a string",
-            MAX_HASH_INPUT_BYTES,
+            VAEL_CRYPTO_MAX_HASH_INPUT_BYTES,
             "input exceeds the hash size limit",
         )
     } else if value.is_object() {
@@ -49,7 +50,7 @@ fn read_data_input<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Zeroizing<
                 if is_shared {
                     return Err(reject_shared(ctx));
                 }
-                if slice.len() > MAX_HASH_INPUT_BYTES {
+                if slice.len() > VAEL_CRYPTO_MAX_HASH_INPUT_BYTES {
                     return Err(throw_crypto_error(
                         ctx,
                         "VAEL_CRYPTO_LIMIT",
@@ -73,7 +74,7 @@ fn read_data_input<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Zeroizing<
             ctx,
             value,
             "expected a Uint8Array or a string",
-            MAX_HASH_INPUT_BYTES,
+            VAEL_CRYPTO_MAX_HASH_INPUT_BYTES,
             "input exceeds the hash size limit",
             false,
         )
@@ -252,7 +253,7 @@ pub(super) fn blake3_derive_key<'js>(
         &ctx,
         &args.0[0],
         "context must be a string",
-        MAX_HASH_INPUT_BYTES,
+        VAEL_CRYPTO_MAX_HASH_INPUT_BYTES,
         "context exceeds the hash size limit",
     )?;
     let context = String::from_utf8(context_bytes.to_vec())

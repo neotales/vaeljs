@@ -15,8 +15,9 @@ use vaeljs_std::crypto::blake::{
     BlakeError, BlakeErrorCode, DEFAULT_BLAKE3_OUTPUT_BYTES, MAX_BLAKE3_OUTPUT_BYTES, blake2b,
     blake2s, blake3_derive_key, blake3_hash, blake3_keyed,
 };
-use vaeljs_std::crypto::hash::MAX_HASH_INPUT_BYTES;
 use zeroize::Zeroizing;
+
+use crate::crypto_hash::VAEL_CRYPTO_MAX_HASH_INPUT_BYTES;
 
 use crate::crypto::{bytes_to_v8, response, set, set_failure_parts, uint8_view_out_of_bounds};
 
@@ -196,9 +197,9 @@ fn read_input_bytes(
     if value.is_string() {
         let string = v8::Local::<v8::String>::try_from(value)
             .map_err(|_| BlakeBindingError::type_err(type_msg))?;
-        return read_string_bytes(scope, string, MAX_HASH_INPUT_BYTES);
+        return read_string_bytes(scope, string, VAEL_CRYPTO_MAX_HASH_INPUT_BYTES);
     }
-    read_strict_uint8_array(scope, value, type_msg, MAX_HASH_INPUT_BYTES)
+    read_strict_uint8_array(scope, value, type_msg, VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)
 }
 
 fn plain_object_prototype<'s>(
@@ -516,7 +517,11 @@ fn op_vael_crypto_blake3_derive_key<'s, 'i>(
         }
         let ctx_v8 = v8::Local::<v8::String>::try_from(context)
             .map_err(|_| BlakeBindingError::type_err("context must be a string"))?;
-        let ctx_bytes = Zeroizing::new(read_string_bytes(scope, ctx_v8, MAX_HASH_INPUT_BYTES)?);
+        let ctx_bytes = Zeroizing::new(read_string_bytes(
+            scope,
+            ctx_v8,
+            VAEL_CRYPTO_MAX_HASH_INPUT_BYTES,
+        )?);
         let ctx = std::str::from_utf8(&ctx_bytes)
             .map_err(|_| BlakeBindingError::type_err("context must be valid UTF-8"))?;
         let material = Zeroizing::new(read_input_bytes(

@@ -4,11 +4,16 @@ use rquickjs::{Ctx, Exception, IntoJs, Result, TypedArray, Value, function::Rest
 use vaeljs_std::crypto::Zeroizing;
 use vaeljs_std::crypto::password::{
     BCRYPT_HASH_BYTES, DEFAULT_BCRYPT_COST, MAX_BCRYPT_COST, MAX_BCRYPT_PASSWORD_BYTES,
-    MAX_PBKDF2_INPUT_BYTES, MAX_PBKDF2_ITERATIONS, MAX_PBKDF2_OUTPUT_BYTES, MIN_BCRYPT_COST,
-    PasswordError, PasswordErrorCode, bcrypt_hash as core_bcrypt_hash,
-    bcrypt_verify as core_bcrypt_verify, is_valid_bcrypt_hash,
+    MAX_PBKDF2_INPUT_BYTES, MIN_BCRYPT_COST, PasswordError, PasswordErrorCode,
+    bcrypt_hash as core_bcrypt_hash, bcrypt_verify as core_bcrypt_verify, is_valid_bcrypt_hash,
     pbkdf2_zeroizing as core_pbkdf2_zeroizing,
 };
+
+/// Documented `vael:crypto` PBKDF2 bounds. These are deliberately tighter
+/// than the std bounds (`10_000_000` iterations / 1 MiB output) that
+/// `node:crypto` relies on.
+const VAEL_CRYPTO_MAX_PBKDF2_ITERATIONS: usize = 1_000_000;
+const VAEL_CRYPTO_MAX_PBKDF2_OUTPUT_BYTES: usize = 1024;
 
 use super::hash::parse_hash_algorithm;
 use super::{
@@ -71,7 +76,7 @@ pub(super) fn pbkdf2<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Typed
         &ctx,
         &args.0[3],
         1,
-        MAX_PBKDF2_ITERATIONS as usize,
+        VAEL_CRYPTO_MAX_PBKDF2_ITERATIONS,
         "iterations must be a number",
         "numeric argument is outside its documented range",
     )? as u32;
@@ -79,7 +84,7 @@ pub(super) fn pbkdf2<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Typed
         &ctx,
         &args.0[4],
         1,
-        MAX_PBKDF2_OUTPUT_BYTES,
+        VAEL_CRYPTO_MAX_PBKDF2_OUTPUT_BYTES,
         "length must be a number",
         "numeric argument is outside its documented range",
     )?;
@@ -258,7 +263,7 @@ pub(super) fn pbkdf2_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
             ctx,
             &args.0[3],
             1,
-            MAX_PBKDF2_ITERATIONS as usize,
+            VAEL_CRYPTO_MAX_PBKDF2_ITERATIONS,
             "iterations must be a number",
             "numeric argument is outside its documented range",
         )? as u32;
@@ -266,7 +271,7 @@ pub(super) fn pbkdf2_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
             ctx,
             &args.0[4],
             1,
-            MAX_PBKDF2_OUTPUT_BYTES,
+            VAEL_CRYPTO_MAX_PBKDF2_OUTPUT_BYTES,
             "length must be a number",
             "numeric argument is outside its documented range",
         )?;

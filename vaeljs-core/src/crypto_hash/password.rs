@@ -19,15 +19,19 @@ use deno_error::JsErrorBox;
 use tokio::runtime::Handle;
 use tokio::runtime::RuntimeFlavor;
 use tokio::task::JoinHandle;
-use vaeljs_std::crypto::hash::{
-    HmacAlgorithm, HmacHasher, MAX_HASH_INPUT_BYTES, MAX_HMAC_KEY_BYTES,
-};
+use vaeljs_std::crypto::hash::{HmacAlgorithm, HmacHasher, MAX_HMAC_KEY_BYTES};
 use vaeljs_std::crypto::password::{
     BCRYPT_HASH_BYTES, DEFAULT_BCRYPT_COST, MAX_BCRYPT_COST, MAX_BCRYPT_PASSWORD_BYTES,
-    MAX_PBKDF2_INPUT_BYTES, MAX_PBKDF2_ITERATIONS, MAX_PBKDF2_OUTPUT_BYTES, MIN_BCRYPT_COST,
-    PasswordError as CorePasswordError, PasswordErrorCode as CorePasswordErrorCode, bcrypt_hash,
-    bcrypt_verify, is_valid_bcrypt_hash, pbkdf2_zeroizing,
+    MAX_PBKDF2_INPUT_BYTES, MIN_BCRYPT_COST, PasswordError as CorePasswordError,
+    PasswordErrorCode as CorePasswordErrorCode, bcrypt_hash, bcrypt_verify, is_valid_bcrypt_hash,
+    pbkdf2_zeroizing,
 };
+
+/// Documented `vael:crypto` PBKDF2 bounds. These are deliberately tighter
+/// than the std bounds (`10_000_000` iterations / 1 MiB output) that
+/// `node:crypto` relies on.
+const VAEL_CRYPTO_MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
+const VAEL_CRYPTO_MAX_PBKDF2_OUTPUT_BYTES: usize = 1024;
 use zeroize::Zeroizing;
 
 use super::AbortOnDrop;
@@ -38,6 +42,7 @@ use super::HashErrorCode;
 use super::PendingReservation;
 #[cfg(feature = "test-support")]
 use super::ProbeGuard;
+use super::VAEL_CRYPTO_MAX_HASH_INPUT_BYTES;
 use super::algorithm_from;
 use super::checked_string;
 use super::input_length;
@@ -522,8 +527,8 @@ pub(super) fn op_vael_crypto_pbkdf2<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let algorithm = algorithm_from(scope, algorithm)?;
-        let iterations = read_count(scope, iterations, 1, MAX_PBKDF2_ITERATIONS)?;
-        let length = read_count(scope, length, 1, MAX_PBKDF2_OUTPUT_BYTES as u32)?;
+        let iterations = read_count(scope, iterations, 1, VAEL_CRYPTO_MAX_PBKDF2_ITERATIONS)?;
+        let length = read_count(scope, length, 1, VAEL_CRYPTO_MAX_PBKDF2_OUTPUT_BYTES as u32)?;
         let password = read_secret_input(scope, password, MAX_PBKDF2_INPUT_BYTES)?;
         let salt = read_secret_input(scope, salt, MAX_PBKDF2_INPUT_BYTES)?;
         derive(
@@ -550,8 +555,8 @@ pub(super) fn op_vael_crypto_pbkdf2_async_submit<'s, 'i>(
     let result = (|| {
         check_executor()?;
         let algorithm = algorithm_from(scope, algorithm)?;
-        let iterations = read_count(scope, iterations, 1, MAX_PBKDF2_ITERATIONS)?;
-        let length = read_count(scope, length, 1, MAX_PBKDF2_OUTPUT_BYTES as u32)?;
+        let iterations = read_count(scope, iterations, 1, VAEL_CRYPTO_MAX_PBKDF2_ITERATIONS)?;
+        let length = read_count(scope, length, 1, VAEL_CRYPTO_MAX_PBKDF2_OUTPUT_BYTES as u32)?;
         let budget = {
             let executor = state.borrow::<CryptoExecutor>();
             if executor.handle.is_none() {
@@ -1093,7 +1098,7 @@ pub(super) fn op_vael_crypto_hmac_verify_async_submit<'s, 'i>(
         }
         let algorithm = algorithm.to_rust_string_lossy(scope);
         let key_len = input_length(scope, key, MAX_HMAC_KEY_BYTES)?;
-        let data_len = input_length(scope, data, MAX_HASH_INPUT_BYTES)?;
+        let data_len = input_length(scope, data, VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
         let tag_len = input_length(scope, tag, 128)?;
         let pending = key_len
             .checked_add(data_len)
@@ -1102,7 +1107,7 @@ pub(super) fn op_vael_crypto_hmac_verify_async_submit<'s, 'i>(
         let budget = state.borrow::<CryptoExecutor>().budget();
         let reservation = budget.reserve_pending(pending)?;
         let key = read_secret_input(scope, key, MAX_HMAC_KEY_BYTES)?;
-        let data = read_secret_input(scope, data, MAX_HASH_INPUT_BYTES)?;
+        let data = read_secret_input(scope, data, VAEL_CRYPTO_MAX_HASH_INPUT_BYTES)?;
         let tag = read_secret_input(scope, tag, 128)?;
         let join = state.borrow::<CryptoExecutor>().spawn_blocking(move || {
             let _reservation = reservation;
@@ -1351,7 +1356,15 @@ mod tests {
         assert_eq!(MAX_BCRYPT_COST, 16);
         assert_eq!(DEFAULT_BCRYPT_COST, 10);
         assert_eq!(MAX_BCRYPT_PASSWORD_BYTES, 72);
-        assert_eq!(MAX_PBKDF2_ITERATIONS, 10_000_000);
-        assert_eq!(MAX_PBKDF2_OUTPUT_BYTES, 1024 * 1024);
+        assert_eq!(
+            vaeljs_std::crypto::password::MAX_PBKDF2_ITERATIONS,
+            10_000_000
+        );
+        assert_eq!(
+            vaeljs_std::crypto::password::MAX_PBKDF2_OUTPUT_BYTES,
+            1024 * 1024
+        );
+        assert_eq!(VAEL_CRYPTO_MAX_PBKDF2_ITERATIONS, 1_000_000);
+        assert_eq!(VAEL_CRYPTO_MAX_PBKDF2_OUTPUT_BYTES, 1024);
     }
 }

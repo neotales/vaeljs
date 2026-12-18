@@ -1975,6 +1975,65 @@ for (const badOpts of [null, [], { extra: 1 }, { outputLength: "32" }]) {
         .expect("crypto blake2/3");
 }
 
+#[cfg(feature = "vael-crypto")]
+#[test]
+fn crypto_vael_cipher_and_hash_size_boundaries() {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "crypto-boundaries.js",
+            r#"
+import { createEncryptor, createHash } from "vael:crypto";
+
+// Cipher: exactly 8 MiB is accepted; the next byte is rejected.
+const key = new Uint8Array(32);
+const iv = new Uint8Array(16);
+const atLimit = createEncryptor("aes-256-cbc", key, iv);
+atLimit.update(new Uint8Array(8 * 1024 * 1024));
+let cipherCode = null;
+try {
+    atLimit.update(new Uint8Array(1));
+} catch (error) {
+    cipherCode = error.code;
+}
+if (cipherCode !== "VAEL_CRYPTO_LIMIT") {
+    throw new Error(`cipher over-limit code: ${cipherCode}`);
+}
+atLimit.close();
+
+// Hash: exactly 16 MiB is accepted; one byte over, and an over-aggregate
+// update, are rejected atomically (no partial update).
+const MAX = 16 * 1024 * 1024;
+if (createHash("sha256").update(new Uint8Array(MAX)).digest("hex").length !== 64) {
+    throw new Error("hash at limit");
+}
+let hashCode = null;
+try {
+    createHash("sha256").update(new Uint8Array(MAX + 1));
+} catch (error) {
+    hashCode = error.code;
+}
+if (hashCode !== "VAEL_CRYPTO_LIMIT") {
+    throw new Error(`hash over-limit code: ${hashCode}`);
+}
+const half = new Uint8Array(MAX / 2);
+const state = createHash("sha256").update(half);
+let aggCode = null;
+try {
+    state.update(new Uint8Array(MAX / 2 + 1));
+} catch (error) {
+    aggCode = error.code;
+}
+if (aggCode !== "VAEL_CRYPTO_LIMIT") {
+    throw new Error(`hash over-aggregate code: ${aggCode}`);
+}
+const expected = createHash("sha256").update(half).digest("hex");
+if (state.digest("hex") !== expected) throw new Error("partial update changed the digest");
+"#,
+        )
+        .expect("crypto vael cipher/hash boundaries");
+}
+
 #[cfg(all(unix, feature = "vael-os"))]
 #[test]
 fn os_signals_on_listener_exception_does_not_create_unhandled_rejection() {
