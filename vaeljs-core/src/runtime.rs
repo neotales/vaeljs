@@ -36,6 +36,7 @@ pub(crate) fn event_loop_idle_handle() -> Arc<AtomicU64> {
 }
 
 /// Cumulative event-loop idle nanoseconds recorded on this thread.
+#[cfg(feature = "node-compat")]
 pub(crate) fn event_loop_idle_nanos() -> u64 {
     EVENT_LOOP_IDLE_NANOS.with(|counter| counter.load(Ordering::Relaxed))
 }

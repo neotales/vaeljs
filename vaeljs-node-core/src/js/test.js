@@ -716,6 +716,118 @@
             return typeof host.nodeTestManaged === "function" && host.nodeTestManaged();
         }
 
+        const windowsDriveAbsoluteRe = /^[A-Za-z]:[\\/]/;
+        // Captured once at module load. On POSIX a leading "//" is an
+        // ordinary absolute path (Node's pathToFileURL collapses it to
+        // "/"), never a UNC host; only on Windows is "//" UNC. The
+        // `typeof` guards keep the regex-extracted helper usable in
+        // isolation, where these bindings may be absent.
+        const isWindowsHost = (typeof processMod !== "undefined" && processMod !== null && processMod.platform === "win32")
+            || (typeof osMeta !== "undefined" && osMeta !== null && osMeta.platform === "win32");
+        const fileUrlDrivePrefixRe = /^\/[A-Za-z]:[\\/]/;
+        const stackPathPrefixRe = /^(?:file:\/\/|\\\\|\/|[A-Za-z]:[\\/])/;
+        const digitsOnlyRe = /^\d+$/;
+
+        function stripWindowsExtendedPrefix(p) {
+            if (stringStartsWith(p, "\\\\?\\") || stringStartsWith(p, "\\\\?/")) {
+                const rest = stringSlice(p, 4);
+                if (stringStartsWith(rest, "UNC\\") || stringStartsWith(rest, "UNC/")) {
+                    return "\\\\" + stringSlice(rest, 4);
+                }
+                return rest;
+            }
+            if (stringStartsWith(p, "//?/") || stringStartsWith(p, "//?\\")) {
+                const rest = stringSlice(p, 4);
+                if (stringStartsWith(rest, "UNC/") || stringStartsWith(rest, "UNC\\")) {
+                    // Normalize to the backslash form (as for `\\?\UNC\`
+                    // above) so extended UNC stays unambiguously UNC on
+                    // every platform, including POSIX.
+                    return "\\\\" + stringSlice(rest, 4);
+                }
+                return rest;
+            }
+            return p;
+        }
+
+        function normalizeCapturedStackPath(p) {
+            if (stringStartsWith(p, "file://")) {
+                let rest = stringSlice(p, "file://".length);
+                try {
+                    rest = bootDecodeURIComponent(rest);
+                } catch {
+                    // Keep the raw path when decoding is not safe.
+                }
+                if (bootProtos.regExpTest(fileUrlDrivePrefixRe, rest)) {
+                    return stringSlice(rest, 1);
+                }
+                if (!stringStartsWith(rest, "/")) {
+                    const firstSlash = stringIndexOf(rest, "/");
+                    const host = firstSlash === -1 ? rest : stringSlice(rest, 0, firstSlash);
+                    if (stringToLowerCase(host) === "localhost") {
+                        return firstSlash === -1 ? "/" : stringSlice(rest, firstSlash);
+                    }
+                    return "//" + rest;
+                }
+                return rest;
+            }
+            return stripWindowsExtendedPrefix(p);
+        }
+
+        function encodeFileUrlPath(p) {
+            return stringReplace(
+                stringReplace(
+                    stringReplace(
+                        stringReplace(p, /%/g, "%25"),
+                        /#/g,
+                        "%23",
+                    ),
+                    /\?/g,
+                    "%3F",
+                ),
+                / /g,
+                "%20",
+            );
+        }
+
+        function pathToFileUrl(filePath, cwd) {
+            const raw = stringCoerce(filePath);
+            if (stringStartsWith(raw, "file://")) return raw;
+            let p = stripWindowsExtendedPrefix(raw);
+            const isUnc = stringStartsWith(p, "\\\\") || (isWindowsHost && stringStartsWith(p, "//"));
+            const isWindowsDrive = bootProtos.regExpTest(windowsDriveAbsoluteRe, p);
+            const isPosixAbsolute = stringStartsWith(p, "/");
+            if (!isUnc && !isWindowsDrive && !isPosixAbsolute) {
+                const cwdText = stripWindowsExtendedPrefix(stringCoerce(cwd));
+                p = stringEndsWith(cwdText, "/") || stringEndsWith(cwdText, "\\")
+                    ? cwdText + p
+                    : `${cwdText}/${p}`;
+            }
+            const joinedIsUnc = stringStartsWith(p, "\\\\") || (isWindowsHost && stringStartsWith(p, "//"));
+            const joinedIsWindowsDrive = bootProtos.regExpTest(windowsDriveAbsoluteRe, p);
+            if (joinedIsWindowsDrive || joinedIsUnc) {
+                p = stringReplace(p, /\\/g, "/");
+            }
+            let encoded = encodeFileUrlPath(p);
+            if (!joinedIsWindowsDrive && !joinedIsUnc) {
+                // POSIX: a literal `\` is a valid filename character, but
+                // WHATWG URL parsing treats a raw `\` as `/` in file: URLs,
+                // so percent-encode it (after encodeFileUrlPath, so the
+                // `%` of `%5C` is not itself re-encoded to `%25`), matching
+                // Node's url.pathToFileURL("/tmp/a\\b.mjs").href.
+                encoded = stringReplace(encoded, /\\/g, "%5C");
+                // POSIX-only in effect (a leading "//" is UNC, hence
+                // excluded, on Windows): Node's pathToFileURL collapses
+                // redundant leading slashes, e.g. "//tmp/a.mjs" ->
+                // "file:///tmp/a.mjs". Without this, "file://" + "//tmp/..."
+                // would parse "tmp" as the URL host and fileURLToPath
+                // would throw ERR_INVALID_FILE_URL_HOST.
+                encoded = stringReplace(encoded, /^\/+/, "/");
+            }
+            if (joinedIsWindowsDrive) return "file:///" + encoded;
+            if (joinedIsUnc) return "file:" + encoded;
+            return "file://" + encoded;
+        }
+
         function captureFilePath() {
             try {
                 const stack = new Error().stack;
@@ -724,13 +836,28 @@
                 const marker = "test.js";
                 for (let i = 0; i < lines.length; i++) {
                     const line = lines[i];
-                    if (line.includes(marker)) continue;
-                    const match = /\(?(file:\/\/[^()\s]+|\/[^()\s]+):\d+:\d+\)?$/.exec(line.trim());
-                    if (match) {
-                        let p = match[1];
-                        if (p.startsWith("file://")) p = p.slice("file://".length);
-                        return p;
+                    if (stringIndexOf(line, marker) !== -1) continue;
+                    let trimmed = stringTrim(line);
+                    if (stringEndsWith(trimmed, ")")) {
+                        trimmed = stringSlice(trimmed, 0, trimmed.length - 1);
                     }
+                    const colColon = bootProtos.stringLastIndexOfIntrinsic(trimmed, ":");
+                    if (colColon === -1) continue;
+                    if (!bootProtos.regExpTest(digitsOnlyRe, stringSlice(trimmed, colColon + 1))) continue;
+                    const beforeCol = stringSlice(trimmed, 0, colColon);
+                    const lineColon = bootProtos.stringLastIndexOfIntrinsic(beforeCol, ":");
+                    if (lineColon === -1) continue;
+                    if (!bootProtos.regExpTest(digitsOnlyRe, stringSlice(beforeCol, lineColon + 1))) continue;
+                    let p = stringSlice(beforeCol, 0, lineColon);
+                    const paren = stringIndexOf(p, "(");
+                    if (paren !== -1) {
+                        p = stringSlice(p, paren + 1);
+                    } else if (stringStartsWith(p, "at ")) {
+                        p = stringSlice(p, 3);
+                        if (stringStartsWith(p, "async ")) p = stringSlice(p, "async ".length);
+                    }
+                    if (!bootProtos.regExpTest(stackPathPrefixRe, p)) continue;
+                    return normalizeCapturedStackPath(p);
                 }
             } catch {
                 // Best-effort only.
@@ -2967,11 +3094,9 @@
                             const known = new makeSet();
                             for (let ci = 0; ci < root.children.length; ci++) setAddBound(known, root.children[ci]);
                             try {
-                                let specifier = file;
+                                let specifier = stringCoerce(file);
                                 if (!stringStartsWith(specifier, "file://")) {
-                                    const cwd = stringCoerce(processMod.cwd());
-                                    const absolute = stringStartsWith(specifier, "/") ? specifier : `${cwd}/${specifier}`;
-                                    specifier = "file://" + absolute;
+                                    specifier = pathToFileUrl(specifier, stringCoerce(processMod.cwd()));
                                 }
                                 await import(specifier);
                             } catch (loadErr) {

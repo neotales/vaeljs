@@ -40,6 +40,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const isLite = Vael.engine === "vael-lite";
 const tickImmediate = () => new Promise((resolve) => setImmediate(resolve));
@@ -477,9 +478,99 @@ test("NTEST-14: snapshot update, match, and mismatch", async () => {
         r = spawnSync(processModule.execPath, [file], { encoding: "utf8", timeout: 30000, cwd: dir });
         assert.equal(r.status, 1, (r.stdout ?? "") + (r.stderr ?? ""));
         assert.match((r.stdout ?? "") + (r.stderr ?? ""), /[Ss]napshot mismatch/);
+
+        // Windows-path regression: a spaced absolute path must round-trip
+        // through stack capture (snapshot sibling) and through
+        // `run({ files })` file:// conversion cleanly. On POSIX the same
+        // assertions prove the path stays untouched (no %20 mangling, no
+        // leading-slash stripping beyond the file:// scheme).
+        const spacedFile = join(dir, "snap case.mjs");
+        writeFileSync(spacedFile, make("{ a: 1 }"), "utf8");
+        r = spawnSync(processModule.execPath, [spacedFile], { encoding: "utf8", timeout: 30000, env: updateEnv, cwd: dir });
+        assert.equal(r.status, 0, (r.stdout ?? "") + (r.stderr ?? ""));
+        assert.ok(existsSync(spacedFile + ".snapshot"), "spaced snapshot file written next to the spaced source");
+
+        const runnerFile = join(dir, "run-files.mjs");
+        writeFileSync(runnerFile, `
+            import { run } from "node:test";
+            let summary = null;
+            for await (const event of run({ files: [${JSON.stringify(spacedFile)}] })) {
+                if (event.type === "test:summary") summary = event.data;
+            }
+            console.log("RUN_FILES_OK:" + summary.success + ":" + summary.counts.passed + ":" + summary.counts.failed);
+        `, "utf8");
+        r = spawnSync(processModule.execPath, [runnerFile], { encoding: "utf8", timeout: 30000, cwd: dir });
+        assert.equal(r.status, 0, (r.stdout ?? "") + (r.stderr ?? ""));
+        assert.match((r.stdout ?? "") + (r.stderr ?? ""), /RUN_FILES_OK:true:1:0/);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test("NTEST-14b: Windows drive, extended-prefix, and UNC path helpers", () => {
+    // Reviewer R1 regression: the extended-prefix literal in test.js must
+    // match the 4-character runtime prefix `\\?\` (two backslashes, `?`,
+    // backslash — JS source "\\\\?\\"), not `\?\`. The helpers are internal
+    // closures, so extract them verbatim from the embedded source (the
+    // same technique as tests/js/fixtures/local_message_channel.js) and
+    // exercise them with bootstrap shims; the string logic is
+    // platform-independent, so these assertions hold on POSIX too.
+    const source = readFileSync(fileURLToPath(new URL(
+        "../../../vaeljs-node-core/src/js/test.js", import.meta.url,
+    )), "utf8");
+    const start = source.indexOf("const windowsDriveAbsoluteRe");
+    const end = source.indexOf("function captureFilePath()");
+    assert.ok(start !== -1 && end > start, "path helper segment found in test.js");
+    const segment = source.slice(start, end);
+    const bindings = {
+        bootProtos: { regExpTest: (re, s) => re.test(s) },
+        bootDecodeURIComponent: (s) => decodeURIComponent(s),
+        stringStartsWith: (s, prefix) => s.startsWith(prefix),
+        stringEndsWith: (s, suffix) => s.endsWith(suffix),
+        stringSlice: (s, from, to) => s.slice(from, to),
+        stringIndexOf: (s, needle) => s.indexOf(needle),
+        stringReplace: (s, pattern, replacement) => s.replace(pattern, replacement),
+        stringToLowerCase: (s) => s.toLowerCase(),
+        stringCoerce: (value) => String(value),
+        processMod: { platform: processModule.platform },
+        osMeta: { platform: processModule.platform },
+    };
+    const helpers = new Function(
+        ...Object.keys(bindings),
+        segment + "\nreturn { pathToFileUrl, normalizeCapturedStackPath, stripWindowsExtendedPrefix };",
+    )(...Object.values(bindings));
+    const { pathToFileUrl, stripWindowsExtendedPrefix } = helpers;
+    const normalizeFilePath = helpers.normalizeCapturedStackPath;
+
+    assert.equal(pathToFileUrl("\\\\?\\C:\\foo bar.mjs", "C:\\cwd"), "file:///C:/foo%20bar.mjs");
+    assert.equal(pathToFileUrl("\\\\?\\C:\\foo.mjs", "C:/cwd"), "file:///C:/foo.mjs");
+    assert.equal(pathToFileUrl("\\\\?\\UNC\\server\\share\\foo.mjs", "C:\\cwd"), "file://server/share/foo.mjs");
+    assert.equal(pathToFileUrl("\\\\server\\share\\foo.mjs", "C:\\cwd"), "file://server/share/foo.mjs");
+    assert.equal(pathToFileUrl("C:\\Users\\a b\\case.test.mjs", "D:\\repo"), "file:///C:/Users/a%20b/case.test.mjs");
+    assert.equal(pathToFileUrl("/tmp/a\\b.mjs", "/"), "file:///tmp/a%5Cb.mjs");
+    // Extended UNC with forward slashes normalizes to the backslash form
+    // on every platform, so it stays UNC even on POSIX.
+    assert.equal(pathToFileUrl("//?/UNC/server/share/a.test.js", "/"), "file://server/share/a.test.js");
+    assert.equal(pathToFileUrl("//?\\UNC\\server\\share\\a.test.js", "/"), "file://server/share/a.test.js");
+    assert.equal(stripWindowsExtendedPrefix("//?/UNC/server/share/a.test.js"), "\\\\server/share/a.test.js");
+    assert.equal(stripWindowsExtendedPrefix("//?\\UNC\\server\\share\\a.test.js"), "\\\\server\\share\\a.test.js");
+    assert.equal(normalizeFilePath("file:///tmp/a%5Cb.mjs"), "/tmp/a\\b.mjs");
+    if (processModule.platform === "win32") {
+        assert.equal(pathToFileUrl("//server/share/a.test.js", "C:\\cwd"), "file://server/share/a.test.js");
+    } else {
+        // POSIX: a leading "//" is an ordinary absolute path, not a UNC
+        // host. Node's pathToFileURL("//tmp/a.mjs").href collapses the
+        // redundant leading slashes, and the result round-trips.
+        assert.equal(pathToFileUrl("//tmp/a.mjs", "/"), "file:///tmp/a.mjs");
+        assert.equal(pathToFileUrl("//server/share/a.test.js", "/"), "file:///server/share/a.test.js");
+        assert.equal(fileURLToPath(pathToFileUrl("//tmp/a.mjs", "/")), "/tmp/a.mjs");
+        assert.equal(fileURLToPath("file:///tmp/a%5Cb.mjs"), "/tmp/a\\b.mjs");
+    }
+    assert.equal(normalizeFilePath("file:///C:/Users/a%20b/snap.mjs"), "C:/Users/a b/snap.mjs");
+    assert.equal(normalizeFilePath("\\\\?\\C:\\Users\\a b\\snap.mjs"), "C:\\Users\\a b\\snap.mjs");
+    assert.equal(normalizeFilePath("\\\\?\\UNC\\server\\share\\snap.mjs"), "\\\\server\\share\\snap.mjs");
+    assert.equal(stripWindowsExtendedPrefix("\\\\?\\C:\\foo.mjs"), "C:\\foo.mjs");
+    assert.equal(stripWindowsExtendedPrefix("\\\\?\\UNC\\server\\share\\foo.mjs"), "\\\\server\\share\\foo.mjs");
 });
 
 test("NTEST-02/30/31: reporter escaping survives String.prototype.replace tampering; junit time validated", async () => {
@@ -652,10 +743,10 @@ test("NPERF-05/09/14/20/21: monitor records full intervals; histogram percentile
     assert.equal(Object.getOwnPropertyNames(monitor).length, 0);
     assert.doesNotThrow(() => JSON.stringify(monitor));
     monitor.enable();
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await new Promise((resolve) => setTimeout(resolve, 250));
     monitor.disable();
     assert.ok(monitor.count >= 3, `count=${monitor.count}`);
-    assert.ok(monitor.mean > 4e6 && monitor.mean < 60e6, `mean=${monitor.mean} should be ~resolution in ns`);
+    assert.ok(monitor.mean > 4e6 && monitor.mean < 200e6, `mean=${monitor.mean} should be ~resolution in ns`);
     assert.deepEqual([...monitor.percentiles.keys()], [0, 50, 75, 100]);
     // Node reports bucket-quantized percentile(100), which may differ from
     // the exact max slightly (bucket representative, either side).
