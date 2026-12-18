@@ -59,6 +59,8 @@ function installVaelTelemetry(host, promiseHooks) {
     const mapSet = P.mapSet || Function.prototype.call.bind(Map.prototype.set);
     const mapHas = P.mapHas || Function.prototype.call.bind(Map.prototype.has);
     const mapForEach = P.mapForEach || Function.prototype.call.bind(Map.prototype.forEach);
+    const mapSize = P.mapSizeGet || P.mapSize
+        || Function.prototype.call.bind(getOwnPropertyDescriptor(Map.prototype, "size").get);
     const makeMap = P.Map || Map;
     const setAdd = P.setAdd || Function.prototype.call.bind(Set.prototype.add);
     const setHas = P.setHas || Function.prototype.call.bind(Set.prototype.has);
@@ -94,6 +96,7 @@ function installVaelTelemetry(host, promiseHooks) {
     const nativeUrlOriginGet =
         P.urlOriginGet && typeof P.urlOriginGet === "function" ? P.urlOriginGet : null;
     const stringToLowerCase = P.stringToLowerCase || Function.prototype.call.bind(String.prototype.toLowerCase);
+    const stringToUpperCase = P.stringToUpperCase || Function.prototype.call.bind(String.prototype.toUpperCase);
     const stringStartsWith = P.stringStartsWith || Function.prototype.call.bind(String.prototype.startsWith);
     const stringEndsWith = P.stringEndsWith || Function.prototype.call.bind(String.prototype.endsWith);
     const stringIncludes = P.stringIncludes || Function.prototype.call.bind(String.prototype.includes);
@@ -107,6 +110,18 @@ function installVaelTelemetry(host, promiseHooks) {
     const DateCtor = P.Date || Date;
     const nativeStringify = P.jsonStringify || JSON.stringify;
     const nativeIsFinite = P.numberIsFinite || Number.isFinite;
+    // `Number.isInteger` is a standalone function, never a method:
+    // capture it directly (never `call.bind` it onto a receiver).
+    const numberIsInteger = P.numberIsInteger || Number.isInteger;
+    const objectPrototype = P.objectPrototype || Object.prototype;
+    const nativeBigInt = typeof P.BigInt === "function"
+        ? P.BigInt
+        : (typeof BigInt === "function" ? BigInt : null);
+    const HEX_CHARS = "0123456789abcdef";
+    const regexpTest = P.regexpTest || Function.prototype.call.bind(RegExp.prototype.test);
+    const arrayFilter = P.arrayFilter || Function.prototype.call.bind(Array.prototype.filter);
+    const arrayShift = P.arrayShift || Function.prototype.call.bind(Array.prototype.shift);
+    const objectGetPrototypeOf = P.objectGetPrototypeOf || Object.getPrototypeOf;
     const mathFloor = P.mathFloor || Math.floor;
     const mathMax = P.mathMax || Math.max;
     const mathMin = P.mathMin || Math.min;
@@ -114,6 +129,146 @@ function installVaelTelemetry(host, promiseHooks) {
     const symbolDispose = P.symbolDispose !== undefined
         ? P.symbolDispose
         : (typeof Symbol.dispose === "symbol" ? Symbol.dispose : null);
+    const symbolAsyncDispose = P.symbolAsyncDispose !== undefined
+        ? P.symbolAsyncDispose
+        : (typeof Symbol.asyncDispose === "symbol" ? Symbol.asyncDispose : null);
+    const encodeURIComponentFn = P.encodeURIComponent || encodeURIComponent;
+    const decodeURIComponentFn = P.decodeURIComponent || decodeURIComponent;
+    // Boot-captured FinalizationRegistry intrinsics for the file sink
+    // leak safety-net. The live global is never consulted: when the
+    // bootstrap bag has no registry, the safety net stays disabled.
+    const FinalizationRegistryCtor = typeof P.FinalizationRegistry === "function"
+        ? P.FinalizationRegistry
+        : null;
+    const finalizationRegister = typeof P.finalizationRegister === "function"
+        ? P.finalizationRegister
+        : (typeof P.registryRegister === "function" ? P.registryRegister : null);
+    const finalizationUnregister = typeof P.finalizationUnregister === "function"
+        ? P.finalizationUnregister
+        : (typeof P.registryUnregister === "function" ? P.registryUnregister : null);
+    // Boot-captured resolved promise for `flush()`/`[Symbol.asyncDispose]()`
+    // implementations: guest replacement of `Promise.resolve`,
+    // `Promise[Symbol.species]`, or `Promise.prototype.then` after the
+    // first telemetry import cannot hijack provider lifecycle promises.
+    function resolvedPromise() {
+        // Fresh guarded promise (never `Promise.resolve`, whose result
+        // carries the prototype `constructor`): its own non-writable,
+        // non-configurable `constructor: undefined` forces the intrinsic
+        // Promise fallback in `Promise[Symbol.species]` lookups, so a
+        // poisoned species cannot hijack `flush()`/`shutdown()` results.
+        return guardPromise(new PromiseCtor((resolve) => { resolve(undefined); }));
+    }
+    function rejectedPromise(reason) {
+        return guardPromise(new PromiseCtor((_resolve, reject) => { reject(reason); }));
+    }
+    // Owns a plain `"constructor": undefined` data property on a
+    // promise/thenable so `Promise[Symbol.species]` and prototype
+    // `constructor` lookups cannot hijack the derived promise that
+    // `bootPromiseThen` creates. Engines fall back to the intrinsic
+    // Promise when the constructor is undefined.
+    function guardPromise(p) {
+        if (p && (typeof p === "object" || typeof p === "function")) {
+            try {
+                defineProperty(p, "constructor", {
+                    value: undefined, writable: false, enumerable: false, configurable: false,
+                });
+            } catch {
+                // Already guarded, frozen, or sealed: keep going.
+            }
+        }
+        return p;
+    }
+    // Async adoption is the only path that survives a frozen or sealed
+    // native promise under a poisoned `Promise[Symbol.species]`:
+    // ECMA-262 `Await` performs `PerformPromiseThen` on the awaited
+    // promise with no result capability, so it never invokes
+    // `SpeciesConstructor`/`Promise[Symbol.species]` and never mutates
+    // (guards) the awaited promise — `guardPromise` silently fails on
+    // a frozen promise, after which `new PromiseCtor(r => r(pending))`
+    // or `bootPromiseThen(pending, ...)` would consult species via
+    // `Promise.prototype.then`. The returned outer promise is a fresh
+    // async promise, guarded by callers via `guardPromise` so later
+    // `.then`/`await` species lookups on it fall back to intrinsic
+    // Promise. `isThenableResult` gates the `await`, so a non-thenable
+    // (including one merely inheriting a poisoned
+    // `Object.prototype.then`) is never awaited.
+    async function adoptThenable(value) {
+        if (isThenableResult(value)) {
+            const result = await value;
+            // A fulfilled plain object is safe to return normally, but
+            // under a poisoned `Object.prototype.then` the async
+            // resolution would call that inherited `then` and reject.
+            // Degrade to `undefined` in that poison-only case (flush
+            // callers ignore the value); normally the value is kept.
+            if (result && (typeof result === "object" || typeof result === "function")
+                && !isThenableResult(result)) {
+                try {
+                    if (typeof result.then === "function") return undefined;
+                } catch {
+                    return undefined;
+                }
+            }
+            return result;
+        }
+        if (value && (typeof value === "object" || typeof value === "function")) {
+            try {
+                if (typeof value.then === "function") return undefined;
+            } catch {
+                return undefined;
+            }
+        }
+        return value;
+    }
+    async function settleAfterFlush(pending, closeFn) {
+        try {
+            if (isThenableResult(pending)) await pending;
+        } finally {
+            closeFn();
+        }
+    }
+    function bootResolved(value) {
+        return guardPromise(adoptThenable(value));
+    }
+    // Thenable detection that cannot be spoofed by a poisoned
+    // `Object.prototype.then`: genuine promises (instanceof the
+    // captured Promise) qualify, otherwise `then` must be found as
+    // an own property or on a prototype strictly below
+    // Object.prototype. `Object.prototype.then` itself never counts.
+    function isThenableResult(value) {
+        if (!value || (typeof value !== "object" && typeof value !== "function")) return false;
+        try {
+            if (value instanceof PromiseCtor) return true;
+        } catch {
+            // fall through to the prototype walk
+        }
+        let cur = value;
+        while (cur !== null && cur !== undefined) {
+            let desc = null;
+            try {
+                desc = getOwnPropertyDescriptor(cur, "then");
+            } catch {
+                return false;
+            }
+            if (desc) {
+                if (cur === objectPrototype) return false;
+                if (hasOwn(desc, "value")) return typeof desc.value === "function";
+                if (typeof desc.get === "function") {
+                    try {
+                        return typeof reflectApply(desc.get, value, []) === "function";
+                    } catch {
+                        return false;
+                    }
+                }
+                return false;
+            }
+            try {
+                cur = objectGetPrototypeOf(cur);
+            } catch {
+                return false;
+            }
+        }
+        return false;
+    }
     const cryptoObj = typeof globalThis.crypto === "object" && globalThis.crypto !== null
         ? globalThis.crypto
         : null;
@@ -122,6 +277,16 @@ function installVaelTelemetry(host, promiseHooks) {
     const hostLockedInitially = host.hostLocked === true;
     const hostSink = typeof host.hostSink === "function" ? host.hostSink : null;
     const hostEmitTracing = typeof host.emitTracing === "function" ? host.emitTracing : null;
+    // Native `vael:log/file` sink hooks (V8 ops / Lite host functions).
+    // Absent on wasm32 and in Lite virtual-fs mode, where `FileProvider`
+    // construction fails closed with `VAEL_LOG_FILE_UNSUPPORTED`.
+    const hostLogFileOpen = typeof host.logFileOpen === "function" ? host.logFileOpen : null;
+    const hostLogFileWrite = typeof host.logFileWrite === "function" ? host.logFileWrite : null;
+    const hostLogFileFlush = typeof host.logFileFlush === "function" ? host.logFileFlush : null;
+    const hostLogFileClose = typeof host.logFileClose === "function" ? host.logFileClose : null;
+    const hostLogFileSupported = host.logFileSupported !== false
+        && hostLogFileOpen !== null && hostLogFileWrite !== null
+        && hostLogFileFlush !== null && hostLogFileClose !== null;
     function emitToHost(level, target, message) {
         try {
             if (hostSink) hostSink(level, target, message);
@@ -190,7 +355,7 @@ function installVaelTelemetry(host, promiseHooks) {
         let hex = "";
         for (let i = 0; i < bytes.length; i += 1) {
             const b = bytes[i];
-            hex += (b < 16 ? "0" : "") + b.toString(16);
+            hex += HEX_CHARS[(b >> 4) & 0xf] + HEX_CHARS[b & 0xf];
         }
         return hex;
     }
@@ -239,6 +404,42 @@ function installVaelTelemetry(host, promiseHooks) {
         } finally {
             currentCtx = prev;
         }
+    }
+    // Derives a passthrough promise for a thenable produced inside
+    // `carrierRun`. Without this, an async callback's awaited outer
+    // continuation resumes with the INNER promise's captured context on
+    // the promise-hooks carrier (the awaited promise's reaction inherits
+    // its creation context); deriving here — after `carrierRun` restored
+    // the caller's context — captures the caller, exactly like the
+    // `withSpan` lifecycle wrap. Rejections propagate unchanged.
+    function passthroughDerived(result) {
+        if (isThenableResult(result)) {
+            return bootPromiseThen(bootResolved(result), (value) => value);
+        }
+        return result;
+    }
+
+    // Telemetry carrier stores carry span + context + baggage together so
+    // `withSpan`/`withContext` preserve an enclosing `withBaggage` and
+    // `withBaggage` preserves an enclosing span/context. Stores are plain
+    // null-prototype objects created only inside this closure.
+    function storeBaggageOf(store) {
+        return store && typeof store === "object" && store.baggage
+            && typeof store.baggage === "object"
+            ? store.baggage
+            : null;
+    }
+    function makeTelemetryStore(span, context, baggage) {
+        const parent = carrierGet();
+        return freeze({
+            __proto__: null,
+            __vaelTelemetrySpan: true,
+            span: span || null,
+            context: context || null,
+            baggage: baggage !== undefined
+                ? baggage
+                : (parent && typeof parent === "object" ? storeBaggageOf(parent) : null),
+        });
     }
 
     let quickjsInject = false;
@@ -312,9 +513,15 @@ function installVaelTelemetry(host, promiseHooks) {
         }
 
         function sameCaptured(now, saved) {
+            // Span AND baggage identity both matter: a baggage-only inner
+            // store shares its parent's context object, so comparing only
+            // `context` would treat the inner store as already-restored
+            // and leak it into the outer continuation.
             return now === saved
                 || (now && saved && typeof now === "object" && typeof saved === "object"
-                    && now.context === saved.context);
+                    && now.context === saved.context
+                    && now.span === saved.span
+                    && now.baggage === saved.baggage);
         }
 
         const registry = {
@@ -375,11 +582,11 @@ function installVaelTelemetry(host, promiseHooks) {
                     return;
                 }
                 // QuickJS native hooks wrap `then` invocation, not reaction
-                // jobs, so a fulfillment-only restore reaction registered at
-                // creation (before user reactions) re-enters the captured
-                // context for await continuations; a guarded microtask then
-                // unwinds it behind already-queued user jobs. No rejection
-                // handler is attached to the source promise.
+                // jobs, so a restore reaction registered at creation
+                // (before user reactions) re-enters the captured
+                // context for await continuations, on both fulfillment
+                // and rejection; a guarded microtask then unwinds it
+                // behind already-queued user jobs.
                 if (subscriberStateActive(vals) && quickjsInject && !injecting
                     && promise && bootPromiseThen) {
                     injecting = true;
@@ -463,8 +670,23 @@ function installVaelTelemetry(host, promiseHooks) {
                         // `finally`, clobbering this injection before queued
                         // user jobs / await resumes run.
                         weakAdd(internalCallbacks, restoreReaction);
-                        const derived = bootPromiseThen(promise, restoreReaction);
-                        if (derived) bootPromiseThen(derived, undefined, () => {});
+                        // Rejection path: the restore reaction must
+                        // also run when the promise rejects, or an
+                        // outer catch/await continuation loses its
+                        // captured context on the QuickJS carrier
+                        // (which only injects on fulfillment). The
+                        // rejection handler rethrows unchanged; its
+                        // derived promise is swallowed below so the
+                        // restore itself never surfaces as a rejection.
+                        const restoreOnReject = (reason) => {
+                            restoreReaction();
+                            throw reason;
+                        };
+                        weakAdd(internalCallbacks, restoreOnReject);
+                        const derived = bootPromiseThen(
+                            guardPromise(promise), restoreReaction, restoreOnReject,
+                        );
+                        if (derived) bootPromiseThen(guardPromise(derived), undefined, () => {});
                     } catch {
                         // Injection is best-effort context propagation.
                     } finally {
@@ -638,7 +860,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 if (text[j] === "[") {
                     j += 1;
                     while (j < text.length) {
-                        const c = text.charCodeAt(j);
+                        const c = stringCharCodeAt(text, j);
                         j += 1;
                         if (c >= 0x40 && c <= 0x7e) break;
                     }
@@ -1044,7 +1266,9 @@ function installVaelTelemetry(host, promiseHooks) {
     }
     function copyOwnData(target, source) {
         if (!source || typeof source !== "object") return target;
-        for (const key of objectKeys(source)) {
+        const copyKeys = objectKeys(source);
+        for (let i = 0; i < copyKeys.length; i += 1) {
+            const key = copyKeys[i];
             if (key === "__proto__" || key === "prototype" || key === "constructor") continue;
             const entry = ownDataValue(source, key);
             if (!entry.omit) target[key] = entry.value;
@@ -1056,9 +1280,10 @@ function installVaelTelemetry(host, promiseHooks) {
         if (typeof value === "string") {
             let out = truncateUtf8(value, MAX_STRING_BYTES);
             if (redactor) out = redactor.redact(out);
-            out = scrubUrlText(out);
+            out = stripControl(scrubUrlText(out));
             return truncateUtf8(out, MAX_STRING_BYTES);
         }
+        if (typeof value === "bigint") return StringCtor(value);
         if (typeof value === "function" || typeof value === "symbol") return "[TRUNCATED]";
         if (value === null || typeof value !== "object") return value;
         if (depth >= 5) return "[TRUNCATED]";
@@ -1074,7 +1299,8 @@ function installVaelTelemetry(host, promiseHooks) {
         const out = create(null);
         const keys = objectKeys(value);
         let count = 0;
-        for (const key of keys) {
+        for (let ki = 0; ki < keys.length; ki += 1) {
+            const key = keys[ki];
             if (key === "__proto__" || key === "prototype" || key === "constructor") continue;
             if (key === "toJSON") continue;
             if (count >= MAX_ATTRS) break;
@@ -1095,7 +1321,8 @@ function installVaelTelemetry(host, promiseHooks) {
         const keys = objectKeys(source);
         const usedKeys = [];
         let truncated = false;
-        for (const key of keys) {
+        for (let ki = 0; ki < keys.length; ki += 1) {
+            const key = keys[ki];
             if (key === "__proto__" || key === "prototype" || key === "constructor") continue;
             if (key === "toJSON") continue;
             if (usedKeys.length >= MAX_ATTRS) {
@@ -1121,9 +1348,19 @@ function installVaelTelemetry(host, promiseHooks) {
     }
 
     function cleanMessage(message, redactor) {
-        let out = truncateUtf8(typeof message === "string" ? message : StringCtor(message), MAX_MESSAGE_BYTES);
+        let raw;
+        if (typeof message === "string") {
+            raw = message;
+        } else {
+            try {
+                raw = StringCtor(message);
+            } catch {
+                raw = "[TRUNCATED]";
+            }
+        }
+        let out = truncateUtf8(raw, MAX_MESSAGE_BYTES);
         if (redactor) out = redactor.redact(out);
-        out = scrubUrlText(out);
+        out = stripControl(scrubUrlText(out));
         return truncateUtf8(out, MAX_MESSAGE_BYTES);
     }
 
@@ -1155,6 +1392,14 @@ function installVaelTelemetry(host, promiseHooks) {
         if (rank <= 30) return "info";
         if (rank <= 40) return "warn";
         return "error";
+    }
+    // Raw `VAEL_LOG`/`RUST_LOG` directive string when it carries category
+    // directives (`prefix=level`); simple `VAEL_LOG=debug` stays handled by
+    // `parseEnvLevel` alone (no global category filter installed).
+    function parseEnvDirective() {
+        const raw = getEnv("VAEL_LOG") || getEnv("RUST_LOG");
+        if (!raw || !stringIncludes(raw, "=")) return null;
+        return raw;
     }
     function parseEnvLevel() {
         const raw = getEnv("VAEL_LOG") || getEnv("RUST_LOG");
@@ -1198,14 +1443,20 @@ function installVaelTelemetry(host, promiseHooks) {
         if (kind === "log") {
             const emitFn = provider.emit;
             const flushFn = typeof provider.flush === "function" ? provider.flush : null;
+            const flushSyncFn = typeof provider.flushSync === "function" ? provider.flushSync : null;
             const shutdownFn = typeof provider.shutdown === "function" ? provider.shutdown : null;
+            const level = providerLevelOf(provider);
             return freeze({
                 __proto__: null,
                 provider,
                 name: typeof provider.name === "string" ? provider.name : "log-provider",
-                level: provider.level,
+                level,
+                minLevel: level,
+                filter: providerFilterOf(provider),
+                includeBaggage: providerBaggageSpecOf(provider),
                 emit: (record) => reflectApply(emitFn, provider, [record]),
                 flush: flushFn ? () => reflectApply(flushFn, provider, []) : undefined,
+                flushSync: flushSyncFn ? () => reflectApply(flushSyncFn, provider, []) : undefined,
                 shutdown: shutdownFn ? () => reflectApply(shutdownFn, provider, []) : undefined,
             });
         }
@@ -1213,6 +1464,7 @@ function installVaelTelemetry(host, promiseHooks) {
             const onStartFn = typeof provider.onStart === "function" ? provider.onStart : null;
             const onEndFn = typeof provider.onEnd === "function" ? provider.onEnd : null;
             const flushFn = typeof provider.flush === "function" ? provider.flush : null;
+            const flushSyncFn = typeof provider.flushSync === "function" ? provider.flushSync : null;
             const shutdownFn = typeof provider.shutdown === "function" ? provider.shutdown : null;
             return freeze({
                 __proto__: null,
@@ -1221,6 +1473,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 onStart: onStartFn ? (r) => reflectApply(onStartFn, provider, [r]) : undefined,
                 onEnd: onEndFn ? (r) => reflectApply(onEndFn, provider, [r]) : undefined,
                 flush: flushFn ? () => reflectApply(flushFn, provider, []) : undefined,
+                flushSync: flushSyncFn ? () => reflectApply(flushSyncFn, provider, []) : undefined,
                 shutdown: shutdownFn ? () => reflectApply(shutdownFn, provider, []) : undefined,
             });
         }
@@ -1262,19 +1515,23 @@ function installVaelTelemetry(host, promiseHooks) {
         facade.name = d.name;
         if (state.kind === "log") {
             facade.level = d.level;
+            facade.minLevel = d.minLevel;
+            facade.filter = d.filter;
+            facade.includeBaggage = d.includeBaggage;
             facade.emit = (record) => d.emit(record);
             facade.flush = d.flush;
-            facade.shutdown = d.shutdown;
+            facade.flushSync = d.flushSync;
+            // No `shutdown` on a locked facade: untrusted guest code
+            // must not close a locked provider through the getter.
         } else if (state.kind === "trace") {
             facade.onStart = d.onStart;
             facade.onEnd = d.onEnd;
             facade.flush = d.flush;
-            facade.shutdown = d.shutdown;
+            facade.flushSync = d.flushSync;
         } else {
             facade.onRecord = d.onRecord;
             facade.snapshot = d.snapshot;
             facade.flush = d.flush;
-            facade.shutdown = d.shutdown;
         }
         state.facade = freeze(facade);
         return state.facade;
@@ -1374,6 +1631,581 @@ function installVaelTelemetry(host, promiseHooks) {
         brandLogProvider(provider);
         return provider;
     }
+    // ------------------------------------------------------ log filters
+    // A LogFilter is a branded, frozen instance created by parseLogFilter.
+    // Kinds: directive/map (default rank + longest-prefix category ranks)
+    // and predicate `(target, level) => boolean`.
+    const logFilterBrand = new makeWeakSet();
+    const logFilterStateMap = new makeWeakMap();
+    const MAX_BAGGAGE_ENTRIES = 64;
+    const MAX_BAGGAGE_BYTES = 8192;
+    let globalLogFilter = null;
+    let globalLogger = null;
+    let globalLoggerVeto = null;
+    let globalLoggerLocked = false;
+    let globalLoggerBusy = false;
+    const NO_EXPLICIT_CTX = freeze(create(null));
+
+    function parseLevelToken(token) {
+        const text = stringToLowerCase(stringTrim(StringCtor(token)));
+        if (text === "off" || text === "silent") return LEVEL_RANKS.silent;
+        return hasOwn(LEVEL_RANKS, text) ? LEVEL_RANKS[text] : undefined;
+    }
+    function parseDirectiveFilter(text) {
+        const entries = [];
+        let defaultRank = LEVEL_RANKS.info;
+        const parts = stringSplit(text, ",");
+        for (let i = 0; i < parts.length; i += 1) {
+            const token = stringTrim(parts[i]);
+            if (token === "") continue;
+            const eq = stringIndexOf(token, "=", 0);
+            if (eq >= 0) {
+                const prefix = stringTrim(stringSlice(token, 0, eq));
+                const rank = parseLevelToken(stringSlice(token, eq + 1));
+                if (prefix === "" || rank === undefined) continue;
+                arrayPush(entries, { prefix, rank });
+            } else {
+                const rank = parseLevelToken(token);
+                if (rank !== undefined) defaultRank = rank;
+            }
+        }
+        return { kind: "directive", defaultRank, entries };
+    }
+    function parseMapFilter(source) {
+        const entries = [];
+        let defaultRank = LEVEL_RANKS.info;
+        const mapKeys = objectKeys(source);
+        for (let ki = 0; ki < mapKeys.length; ki += 1) {
+            const key = mapKeys[ki];
+            if (key === "__proto__" || key === "prototype" || key === "constructor") continue;
+            const entry = ownDataValue(source, key);
+            if (entry.omit) continue;
+            const rank = typeof entry.value === "number" && nativeIsFinite(entry.value)
+                ? entry.value
+                : parseLevelToken(entry.value);
+            if (rank === undefined) continue;
+            if (key === "default") defaultRank = rank;
+            else arrayPush(entries, { prefix: key, rank });
+        }
+        return { kind: "directive", defaultRank, entries };
+    }
+    function parseLogFilter(spec) {
+        if (spec && typeof spec === "object" && weakHas(logFilterBrand, spec)) return spec;
+        let state;
+        if (spec === undefined || spec === null) {
+            state = { kind: "directive", defaultRank: LEVEL_RANKS.trace, entries: [] };
+        } else if (typeof spec === "string") {
+            state = parseDirectiveFilter(spec);
+        } else if (typeof spec === "function") {
+            state = { kind: "predicate", fn: spec };
+        } else if (typeof spec === "object" && !arrayIsArray(spec)) {
+            state = parseMapFilter(spec);
+        } else {
+            throw typeErr("log filter must be a directive string, level map, predicate, or LogFilter");
+        }
+        const instance = create(null);
+        weakMapSet(logFilterStateMap, instance, state);
+        weakAdd(logFilterBrand, instance);
+        const test = (target, level) => filterAllows(
+            instance,
+            typeof target === "string" ? target : StringCtor(target),
+            levelRank(level, LEVEL_RANKS.trace),
+        );
+        defineProperty(instance, "test", { value: test, writable: true, configurable: true });
+        defineProperty(instance, "enabled", { value: test, writable: true, configurable: true });
+        return freeze(instance);
+    }
+    function createLogFilter(spec) {
+        return parseLogFilter(spec);
+    }
+    function safeParseFilter(spec) {
+        try {
+            return parseLogFilter(spec);
+        } catch {
+            return null;
+        }
+    }
+    function filterAllows(instance, target, rank) {
+        if (!instance) return true;
+        const state = weakMapGet(logFilterStateMap, instance);
+        if (!state) return true;
+        if (state.kind === "predicate") {
+            try {
+                return !!reflectApply(state.fn, undefined, [target, levelName(rank)]);
+            } catch {
+                // A throwing predicate fails closed (record suppressed).
+                return false;
+            }
+        }
+        let matched = state.defaultRank;
+        let bestLength = -1;
+        for (let i = 0; i < state.entries.length; i += 1) {
+            const entry = state.entries[i];
+            const prefix = entry.prefix;
+            if (target === prefix
+                || stringStartsWith(target, `${prefix}.`)
+                || stringStartsWith(target, `${prefix}::`)
+                || stringStartsWith(target, `${prefix}/`)) {
+                if (prefix.length >= bestLength) {
+                    bestLength = prefix.length;
+                    matched = entry.rank;
+                }
+            }
+        }
+        return rank >= matched;
+    }
+    function logFilterGate() {
+        if (hostLockedInitially || logState.locked || globalLoggerLocked) throw lockedError();
+        if (logState.busy || globalLoggerBusy) throw vetoedError();
+        const providerVeto = logState.veto;
+        const loggerVeto = globalLoggerVeto;
+        if (!providerVeto && !loggerVeto) return;
+        // Busy guards span veto execution so a veto callback cannot
+        // re-enter filter/logger/provider mutation mid-gate.
+        logState.busy = true;
+        globalLoggerBusy = true;
+        try {
+            let verdict;
+            let loggerVerdict;
+            try {
+                verdict = providerVeto ? providerVeto(null, currentProvider(logState)) : undefined;
+                loggerVerdict = loggerVeto ? loggerVeto(null, getGlobalLogger()) : undefined;
+            } catch {
+                throw vetoedError();
+            }
+            if (verdict === false || loggerVerdict === false) throw vetoedError();
+        } finally {
+            logState.busy = false;
+            globalLoggerBusy = false;
+        }
+    }
+    function setLogFilter(spec) {
+        logFilterGate();
+        if (spec === undefined || spec === null) {
+            globalLogFilter = null;
+            return null;
+        }
+        globalLogFilter = parseLogFilter(spec);
+        return globalLogFilter;
+    }
+    function getLogFilter() {
+        return globalLogFilter;
+    }
+    function resetLogFilter() {
+        logFilterGate();
+        globalLogFilter = null;
+        return null;
+    }
+    // Install the env-provided category directive as the global filter.
+    // Plain `VAEL_LOG=debug` (no `=`) installs nothing and keeps the legacy
+    // default-provider level behavior.
+    const envLogDirective = parseEnvDirective();
+    if (envLogDirective !== null) {
+        globalLogFilter = parseLogFilter(envLogDirective);
+    }
+
+    // ------------------------------------------------------ baggage (W3C)
+    function isBaggageKeyCode(code) {
+        if ((code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a)
+            || (code >= 0x61 && code <= 0x7a)) return true;
+        return code === 0x21 || code === 0x23 || code === 0x24 || code === 0x25
+            || code === 0x26 || code === 0x27 || code === 0x2a || code === 0x2b
+            || code === 0x2d || code === 0x2e || code === 0x5e || code === 0x5f
+            || code === 0x60 || code === 0x7c || code === 0x7e;
+    }
+    function normalizeBaggageKey(key) {
+        if (typeof key !== "string") return null;
+        const trimmed = stringTrim(key);
+        if (trimmed === "" || trimmed.length > 256) return null;
+        for (let i = 0; i < trimmed.length; i += 1) {
+            if (!isBaggageKeyCode(stringCharCodeAt(trimmed, i))) return null;
+        }
+        // Case is preserved exactly: `Foo` and `foo` are distinct
+        // baggage keys and `requestId` stays `requestId`.
+        return trimmed;
+    }
+    function sanitizeBaggageValue(value) {
+        // stripControl maps C0/DEL/C1/bidi controls to spaces (or drops
+        // bidi marks); then trim the optional whitespace HTTP allows.
+        return stringTrim(stripControl(StringCtor(value)));
+    }
+    function normalizeBaggageRecord(source, allowSpec, redactor) {
+        const out = create(null);
+        if (!source || typeof source !== "object") return freeze(out);
+        let bytes = 0;
+        let count = 0;
+        const rawKeys = objectKeys(source);
+        for (let ki = 0; ki < rawKeys.length; ki += 1) {
+            const rawKey = rawKeys[ki];
+            const key = normalizeBaggageKey(rawKey);
+            if (!key || hasOwn(out, key)) continue;
+            if (arrayIsArray(allowSpec) && !arrayIncludes(allowSpec, key)) continue;
+            const entry = ownDataValue(source, rawKey);
+            if (entry.omit) continue;
+            const value = entry.value;
+            if (value === null || value === undefined) continue;
+            if (typeof value === "bigint") {
+                // Fall through with its decimal text below.
+            } else if (typeof value === "object" || typeof value === "function" || typeof value === "symbol") continue;
+            // Cap the raw value BEFORE any sanitizing/encoding work.
+            let text = truncateBytesNoSuffix(StringCtor(value), MAX_BAGGAGE_BYTES);
+            text = sanitizeBaggageValue(text);
+            if (redactor) text = redactor.redact(text);
+            text = scrubUrlText(text);
+            text = sanitizeBaggageValue(text);
+            if (count >= MAX_BAGGAGE_ENTRIES) break;
+            // The byte cap applies to the first entry too: shrink
+            // the value so key + value + separators always fit.
+            // Room/cost are UTF-8 byte counts, not UTF-16 lengths.
+            const keyBytes = utf8ByteLengthCapped(key, MAX_BAGGAGE_BYTES);
+            const room = MAX_BAGGAGE_BYTES - bytes - (keyBytes + 1 + 2);
+            if (room <= 0) break;
+            if (utf8ByteLengthCapped(text, room) > room) {
+                text = truncateBytesNoSuffix(text, room);
+            }
+            const cost = keyBytes + 1 + utf8ByteLengthCapped(text, MAX_BAGGAGE_BYTES) + 2;
+            bytes += cost;
+            count += 1;
+            out[key] = isSensitiveKey(key) ? REDACTED : text;
+        }
+        return freeze(out);
+    }
+    function mergeBaggage(base, entries) {
+        const merged = create(null);
+        if (base && typeof base === "object") {
+            const baseKeys = objectKeys(base);
+            for (let bi = 0; bi < baseKeys.length; bi += 1) {
+                const bKey = baseKeys[bi];
+                const bEntry = ownDataValue(base, bKey);
+                if (!bEntry.omit) merged[bKey] = bEntry.value;
+            }
+        }
+        if (entries && typeof entries === "object") {
+            const entryKeys = objectKeys(entries);
+            for (let ki = 0; ki < entryKeys.length; ki += 1) {
+                const rawKey = entryKeys[ki];
+                const key = normalizeBaggageKey(rawKey);
+                if (!key) continue;
+                const entry = ownDataValue(entries, rawKey);
+                if (entry.omit) continue;
+                const value = entry.value;
+                if (value === null || value === undefined) {
+                    delete merged[key];
+                    continue;
+                }
+                if (typeof value === "object" || typeof value === "function" || typeof value === "symbol") continue;
+                merged[key] = sanitizeBaggageValue(truncateBytesNoSuffix(StringCtor(value), MAX_BAGGAGE_BYTES));
+            }
+        }
+        return normalizeBaggageRecord(merged, null, null);
+    }
+    function normalizeBaggageSpec(spec) {
+        if (spec === undefined || spec === null) return null;
+        if (spec === true) return true;
+        if (spec === false) return false;
+        if (arrayIsArray(spec)) {
+            const out = [];
+            const limit = mathMin(spec.length, MAX_BAGGAGE_ENTRIES);
+            for (let i = 0; i < limit; i += 1) {
+                const entry = ownDataValue(spec, i);
+                if (entry.omit || typeof entry.value !== "string") continue;
+                const key = normalizeBaggageKey(entry.value);
+                if (key && !arrayIncludes(out, key)) arrayPush(out, key);
+            }
+            return freeze(out);
+        }
+        return null;
+    }
+    function baggageSpecOrThrow(spec, label) {
+        if (spec === undefined || spec === null) return null;
+        if (spec === true || spec === false) return spec;
+        if (arrayIsArray(spec)) return normalizeBaggageSpec(spec);
+        throw typeErr(`${label} must be a boolean or string[]`);
+    }
+    function currentBaggage() {
+        const store = carrierGet();
+        const baggage = store && typeof store === "object" && store.__vaelTelemetrySpan === true
+            ? storeBaggageOf(store)
+            : null;
+        return baggage || freeze(create(null));
+    }
+    function getBaggage() {
+        const baggage = currentBaggage();
+        const out = create(null);
+        const bagKeys = objectKeys(baggage);
+        for (let i = 0; i < bagKeys.length; i += 1) {
+            const entry = ownDataValue(baggage, bagKeys[i]);
+            if (!entry.omit) out[bagKeys[i]] = entry.value;
+        }
+        return freeze(out);
+    }
+    function getBaggageEntry(key) {
+        const normalized = normalizeBaggageKey(key);
+        if (!normalized) return undefined;
+        const entry = ownDataValue(currentBaggage(), normalized);
+        return entry.omit ? undefined : entry.value;
+    }
+    function withBaggage(entries, fn) {
+        if (!entries || typeof entries !== "object" || arrayIsArray(entries)) {
+            throw typeErr("withBaggage requires a baggage record");
+        }
+        if (typeof fn !== "function") throw typeErr("withBaggage requires a callback function");
+        const parent = carrierGet();
+        const parentStore = parent && typeof parent === "object" && parent.__vaelTelemetrySpan === true
+            ? parent
+            : null;
+        const merged = mergeBaggage(parentStore ? storeBaggageOf(parentStore) : null, entries);
+        const store = makeTelemetryStore(
+            parentStore ? parentStore.span : null,
+            parentStore ? parentStore.context : null,
+            merged,
+        );
+        return passthroughDerived(carrierRun(store, fn, undefined, []));
+    }
+    function parseBaggage(header) {
+        const out = create(null);
+        if (typeof header !== "string" || header === "") return freeze(out);
+        let text = header;
+        if (utf8ByteLengthCapped(text, MAX_BAGGAGE_BYTES) > MAX_BAGGAGE_BYTES) {
+            text = truncateBytesNoSuffix(text, MAX_BAGGAGE_BYTES);
+        }
+        const parts = stringSplit(text, ",");
+        let bytes = 0;
+        let count = 0;
+        for (let i = 0; i < parts.length; i += 1) {
+            let pair = stringTrim(parts[i]);
+            if (pair === "") continue;
+            const semi = stringIndexOf(pair, ";", 0);
+            if (semi >= 0) pair = stringSlice(pair, 0, semi);
+            const eq = stringIndexOf(pair, "=", 0);
+            if (eq < 0) continue;
+            const key = normalizeBaggageKey(stringSlice(pair, 0, eq));
+            if (!key || hasOwn(out, key)) continue;
+            let value = stringTrim(stringSlice(pair, eq + 1));
+            try {
+                value = decodeURIComponentFn(value);
+            } catch {
+                // Malformed percent-escapes keep the raw text (sanitized below).
+            }
+            value = sanitizeBaggageValue(value);
+            if (count >= MAX_BAGGAGE_ENTRIES) break;
+            // Scrub BEFORE truncating so a truncation cut can never
+            // re-expose a URL credential fragment past the cut point,
+            // and account room/cost in UTF-8 bytes.
+            value = scrubUrlText(value);
+            const keyBytes = utf8ByteLengthCapped(key, MAX_BAGGAGE_BYTES);
+            const room = MAX_BAGGAGE_BYTES - bytes - (keyBytes + 1 + 2);
+            if (room <= 0) break;
+            if (utf8ByteLengthCapped(value, room) > room) {
+                value = truncateBytesNoSuffix(value, room);
+            }
+            const cost = keyBytes + 1 + utf8ByteLengthCapped(value, MAX_BAGGAGE_BYTES) + 2;
+            bytes += cost;
+            count += 1;
+            out[key] = isSensitiveKey(key) ? REDACTED : value;
+        }
+        return freeze(out);
+    }
+    function encodeBaggageValue(text) {
+        try {
+            return encodeURIComponentFn(text);
+        } catch {
+            // Lone surrogates: encode code unit by code unit, dropping bad ones.
+            let out = "";
+            for (let i = 0; i < text.length; i += 1) {
+                const code = stringCharCodeAt(text, i);
+                if (code >= 0xd800 && code <= 0xdfff) continue;
+                try {
+                    out += encodeURIComponentFn(stringSlice(text, i, i + 1));
+                } catch {
+                    // skip unencodable unit
+                }
+            }
+            return out;
+        }
+    }
+    function formatBaggage(baggage) {
+        if (!baggage || typeof baggage !== "object") return "";
+        const parts = [];
+        let bytes = 0;
+        const rawKeys = objectKeys(baggage);
+        for (let ki = 0; ki < rawKeys.length; ki += 1) {
+            const rawKey = rawKeys[ki];
+            const key = normalizeBaggageKey(rawKey);
+            if (!key) continue;
+            const entry = ownDataValue(baggage, rawKey);
+            if (entry.omit) continue;
+            const value = entry.value;
+            if (value === null || value === undefined) continue;
+            if (typeof value === "object" || typeof value === "function" || typeof value === "symbol") continue;
+            if (parts.length >= MAX_BAGGAGE_ENTRIES) break;
+            // Cap key/value BEFORE stripControl/encodeURIComponent,
+            // and enforce the total cap even for the first entry.
+            let clean = sanitizeBaggageValue(
+                truncateBytesNoSuffix(StringCtor(value), MAX_BAGGAGE_BYTES),
+            );
+            if (isSensitiveKey(key)) clean = REDACTED;
+            else clean = scrubUrlText(clean);
+            let pair = `${key}=${encodeBaggageValue(clean)}`;
+            const separator = parts.length > 0 ? 2 : 0;
+            while (bytes + separator + pair.length > MAX_BAGGAGE_BYTES && clean.length > 0) {
+                const excess = bytes + separator + pair.length - MAX_BAGGAGE_BYTES;
+                clean = truncateBytesNoSuffix(clean, mathMax(0, clean.length - excess - 1));
+                if (clean === "") break;
+                pair = `${key}=${encodeBaggageValue(clean)}`;
+            }
+            if (bytes + separator + pair.length > MAX_BAGGAGE_BYTES) break;
+            bytes += separator + pair.length;
+            arrayPush(parts, pair);
+        }
+        return arrayJoin(parts, ", ");
+    }
+    function extractBaggage(headers) {
+        const value = headerGet(headers, "baggage");
+        return value === undefined ? freeze(create(null)) : parseBaggage(value);
+    }
+    function injectBaggageHeader(headers, baggage) {
+        const target = headers && typeof headers === "object" ? headers : create(null);
+        const source = baggage !== undefined && baggage !== null
+            ? normalizeBaggageRecord(baggage, null, null)
+            : currentBaggage();
+        headerDeleteAll(target, "baggage");
+        const formatted = formatBaggage(source);
+        if (formatted) headerSet(target, "baggage", formatted);
+        return target;
+    }
+
+    // ------------------------------------------------- provider option reads
+    function providerLevelOf(provider) {
+        try {
+            const minEntry = ownDataValue(provider, "minLevel");
+            if (!minEntry.omit && minEntry.value !== undefined) return minEntry.value;
+            const levelEntry = ownDataValue(provider, "level");
+            if (!levelEntry.omit) return levelEntry.value;
+            return undefined;
+        } catch {
+            return undefined;
+        }
+    }
+    function providerFilterOf(provider) {
+        try {
+            const entry = ownDataValue(provider, "filter");
+            const spec = entry.omit ? undefined : entry.value;
+            if (spec === undefined || spec === null) return null;
+            if (typeof spec === "object" && weakHas(logFilterBrand, spec)) return spec;
+            return parseLogFilter(spec);
+        } catch {
+            return null;
+        }
+    }
+    function providerBaggageSpecOf(provider) {
+        try {
+            const entry = ownDataValue(provider, "includeBaggage");
+            const spec = entry.omit ? undefined : entry.value;
+            return normalizeBaggageSpec(spec);
+        } catch {
+            return null;
+        }
+    }
+    function levelOptionOf(options) {
+        const minEntry = ownDataValue(options, "minLevel");
+        if (!minEntry.omit && minEntry.value !== undefined) return minEntry.value;
+        const levelEntry = ownDataValue(options, "level");
+        if (!levelEntry.omit) return levelEntry.value;
+        return undefined;
+    }
+    function filterOptionOf(options) {
+        const entry = ownDataValue(options, "filter");
+        if (entry.omit || entry.value === undefined || entry.value === null) return null;
+        return parseLogFilter(entry.value);
+    }
+    function baggageOptionOf(options) {
+        const entry = ownDataValue(options, "includeBaggage");
+        if (entry.omit) return null;
+        return baggageSpecOrThrow(entry.value, "includeBaggage");
+    }
+    function redactorOptionOf(options) {
+        const entry = ownDataValue(options, "redactor");
+        if (!entry.omit && entry.value && typeof entry.value.redact === "function") return entry.value;
+        return null;
+    }
+    function secretsIntoRedactor(redactor, options) {
+        const entry = ownDataValue(options, "secrets");
+        if (entry.omit || !arrayIsArray(entry.value)) return redactor;
+        let out = redactor;
+        if (!out) out = new SecretRedactor();
+        for (let i = 0; i < entry.value.length; i += 1) {
+            const item = ownDataValue(entry.value, i);
+            if (!item.omit && typeof item.value === "string") out.register(item.value);
+        }
+        return out;
+    }
+    function copyRecordNullProto(record) {
+        const copy = create(null);
+        const keys = objectKeys(record);
+        for (let i = 0; i < keys.length; i += 1) {
+            const entry = ownDataValue(record, keys[i]);
+            if (!entry.omit) copy[keys[i]] = entry.value;
+        }
+        return copy;
+    }
+    function applyBaggageToRecord(record, spec, redactor) {
+        if (spec === null || spec === undefined) return record;
+        if (!record || typeof record !== "object") return record;
+        if (spec === false) {
+            if (hasOwn(record, "baggage")) {
+                const copy = copyRecordNullProto(record);
+                delete copy.baggage;
+                return copy;
+            }
+            return record;
+        }
+        const existing = ownDataValue(record, "baggage");
+        let source = null;
+        if (!existing.omit && existing.value && typeof existing.value === "object") {
+            source = existing.value;
+        } else {
+            source = storeBaggageOf(carrierGet());
+        }
+        if (!source) return record;
+        const filtered = normalizeBaggageRecord(
+            source,
+            spec === true ? null : spec,
+            redactor || defaultRedactor,
+        );
+        const copy = copyRecordNullProto(record);
+        if (objectKeys(filtered).length > 0) copy.baggage = filtered;
+        else delete copy.baggage;
+        return copy;
+    }
+    function defineDisposeMethods(prototype, disposeFn, asyncDisposeFn) {
+        if (symbolDispose) {
+            defineProperty(prototype, symbolDispose, {
+                value: disposeFn,
+                writable: true,
+                configurable: true,
+            });
+        }
+        if (symbolAsyncDispose) {
+            defineProperty(prototype, symbolAsyncDispose, {
+                value: asyncDisposeFn,
+                writable: true,
+                configurable: true,
+            });
+        }
+    }
+    function providerSyncDispose() {
+        this.flushSync();
+        this.shutdown();
+    }
+    function providerAsyncDispose() {
+        this.flushSync();
+        const result = this.shutdown();
+        return isThenableResult(result)
+            ? bootResolved(result)
+            : resolvedPromise();
+    }
+
     function defineLogProvider(spec) {
         if (!spec || typeof spec !== "object") {
             throw typeErr("defineLogProvider requires { emit(record) }");
@@ -1386,54 +2218,218 @@ function installVaelTelemetry(host, promiseHooks) {
         }
         const nameEntry = ownDataValue(spec, "name");
         const levelEntry = ownDataValue(spec, "level");
+        const minLevelEntry = ownDataValue(spec, "minLevel");
+        const filterEntry = ownDataValue(spec, "filter");
+        const baggageEntry = ownDataValue(spec, "includeBaggage");
         const flushEntry = ownDataValue(spec, "flush");
+        const flushSyncEntry = ownDataValue(spec, "flushSync");
         const shutdownEntry = ownDataValue(spec, "shutdown");
         const emitFn = emitEntry.value;
         const flushFn = !flushEntry.omit && typeof flushEntry.value === "function" ? flushEntry.value : null;
+        const flushSyncFn = !flushSyncEntry.omit && typeof flushSyncEntry.value === "function" ? flushSyncEntry.value : null;
         const shutdownFn = !shutdownEntry.omit && typeof shutdownEntry.value === "function" ? shutdownEntry.value : null;
+        const levelValue = !minLevelEntry.omit && minLevelEntry.value !== undefined
+            ? minLevelEntry.value
+            : (!levelEntry.omit ? levelEntry.value : undefined);
+        const filterInstance = filterEntry.omit || filterEntry.value === undefined || filterEntry.value === null
+            ? null
+            : parseLogFilter(filterEntry.value);
+        const includeBaggage = baggageEntry.omit
+            ? null
+            : baggageSpecOrThrow(baggageEntry.value, "includeBaggage");
         const provider = {
             name: !nameEntry.omit && typeof nameEntry.value === "string" ? nameEntry.value : "custom-log-provider",
-            level: levelEntry.omit ? undefined : levelEntry.value,
+            level: levelValue,
+            minLevel: levelValue,
+            filter: filterInstance,
+            includeBaggage,
             emit: (record) => emitFn(record),
-            flush: flushFn ? () => flushFn() : undefined,
+            flush: flushFn ? () => bootResolved(flushFn()) : () => resolvedPromise(),
+            flushSync: flushSyncFn ? () => { flushSyncFn(); } : () => {},
             shutdown: shutdownFn ? () => shutdownFn() : undefined,
         };
+        if (symbolDispose) {
+            defineProperty(provider, symbolDispose, {
+                value: () => {
+                    provider.flushSync();
+                    if (shutdownFn) shutdownFn();
+                },
+                writable: true,
+                configurable: true,
+            });
+        }
+        if (symbolAsyncDispose) {
+            defineProperty(provider, symbolAsyncDispose, {
+                value: () => {
+                    provider.flushSync();
+                    const result = shutdownFn ? shutdownFn() : undefined;
+                    return isThenableResult(result)
+                        ? bootResolved(result)
+                        : resolvedPromise();
+                },
+                writable: true,
+                configurable: true,
+            });
+        }
         return brandLogProvider(provider);
     }
 
     function formatPretty(record) {
-        const badge = stringPadEnd(record.level.toUpperCase(), 5, " ");
+        const source = record && typeof record === "object" ? record : {};
+        const slot = (keyName) => {
+            const slotEntry = ownDataValue(source, keyName);
+            return slotEntry.omit ? undefined : slotEntry.value;
+        };
+        const levelSlot = slot("level");
+        const levelText = typeof levelSlot === "string" ? levelSlot : "info";
+        const badge = stringPadEnd(stringToUpperCase(stripControl(levelText)), 5, " ");
         let correlation = "";
-        if (record.trace_id && record.span_id) {
-            correlation = ` [${stringSlice(record.trace_id, 0, 8)}..${stringSlice(record.span_id, 0, 8)}]`;
+        const traceIdSlot = slot("trace_id");
+        const spanIdSlot = slot("span_id");
+        if (traceIdSlot && spanIdSlot) {
+            const tid = stripControl(StringCtor(traceIdSlot));
+            const sid = stripControl(StringCtor(spanIdSlot));
+            correlation = ` [${stringSlice(tid, 0, 8)}..${stringSlice(sid, 0, 8)}]`;
         }
-        let line = `${record.timestamp} ${badge}${correlation} ${stripControl(record.message)}`;
-        const fields = record.fields || {};
-        for (const key of objectKeys(fields)) {
-            const value = fields[key];
-            const rendered = typeof value === "string"
-                ? stripControl(value)
-                : stripControl(typeof value === "object" && value !== null
-                    ? (nativeStringify(value) || StringCtor(value))
-                    : StringCtor(value));
+        const timestampSlot = slot("timestamp");
+        const timestampText = typeof timestampSlot === "string"
+            ? stripControl(timestampSlot)
+            : "";
+        const messageSlot = slot("message");
+        const messageText = typeof messageSlot === "string"
+            ? messageSlot
+            : StringCtor(messageSlot === undefined || messageSlot === null ? "" : messageSlot);
+        let line = `${timestampText} ${badge}${correlation} ${stripControl(messageText)}`;
+        const fieldsSlot = slot("fields");
+        const fields = fieldsSlot && typeof fieldsSlot === "object" ? fieldsSlot : {};
+        const fieldKeys = objectKeys(fields);
+        for (let i = 0; i < fieldKeys.length; i += 1) {
+            const key = fieldKeys[i];
+            const entry = ownDataValue(fields, key);
+            const value = entry.omit ? undefined : entry.value;
+            let rendered;
+            if (typeof value === "string") rendered = stripControl(value);
+            else if (typeof value === "bigint") rendered = StringCtor(value);
+            else if (typeof value === "object" && value !== null) {
+                let text = null;
+                try {
+                    text = nativeStringify(jsonSafeValue(value, 0, new makeSet()));
+                } catch {
+                    text = null;
+                }
+                rendered = stripControl(typeof text === "string" ? text : StringCtor(value));
+            } else {
+                rendered = stripControl(StringCtor(value));
+            }
             line += ` ${stripControl(key)}=${rendered}`;
         }
         return `${line}\n`;
     }
+    // JSON-safe detached copy for record rendering: BigInt becomes
+    // its decimal string, strings lose control characters, and
+    // cycles/deep values truncate instead of throwing.
+    function jsonSafeValue(value, depth, seen) {
+        if (typeof value === "string") return stripControl(value);
+        if (typeof value === "bigint") return StringCtor(value);
+        if (value === null || typeof value !== "object") {
+            return (typeof value === "function" || typeof value === "symbol" || value === undefined)
+                ? "[TRUNCATED]"
+                : value;
+        }
+        if (value instanceof DateCtor) {
+            // Never leave a raw Date for JSON.stringify to consult a
+            // (possibly replaced) mutable `Date.prototype.toJSON`.
+            try {
+                return dateToIsoString(value);
+            } catch {
+                return "[TRUNCATED]";
+            }
+        }
+        if (depth >= 5 || setHas(seen, value)) return "[TRUNCATED]";
+        setAdd(seen, value);
+        try {
+            if (arrayIsArray(value)) {
+                const out = [];
+                const limit = mathMin(value.length, 64);
+                for (let i = 0; i < limit; i += 1) {
+                    const entry = ownDataValue(value, i);
+                    arrayPush(out, entry.omit ? "[TRUNCATED]" : jsonSafeValue(entry.value, depth + 1, seen));
+                }
+                return out;
+            }
+            const out = create(null);
+            const keys = objectKeys(value);
+            let count = 0;
+            for (let i = 0; i < keys.length; i += 1) {
+                const key = keys[i];
+                if (key === "toJSON") continue;
+                if (count >= MAX_ATTRS) break;
+                const entry = ownDataValue(value, key);
+                if (entry.omit) continue;
+                count += 1;
+                out[stripControl(key)] = jsonSafeValue(entry.value, depth + 1, seen);
+            }
+            return out;
+        } finally {
+            setDelete(seen, value);
+        }
+    }
 
-    function formatNdjson(record) {
-        const out = {
-            timestamp: record.timestamp,
-            level: record.level,
-            target: record.target,
-            logger: record.target,
-            message: record.message,
+    // JSON-ready (null-prototype) view of a log record, shared by the
+    // console JSON format, `vael:log/json`, and `vael:log/file`.
+    function recordToJsonObject(record) {
+        const source = record && typeof record === "object" ? record : {};
+        const out = create(null);
+        const cleanScalar = (v) => stripControl(typeof v === "string" ? v : StringCtor(v));
+        const slot = (keyName) => {
+            const slotEntry = ownDataValue(source, keyName);
+            return slotEntry.omit ? undefined : slotEntry.value;
         };
-        if (record.trace_id !== undefined) out.trace_id = record.trace_id;
-        if (record.span_id !== undefined) out.span_id = record.span_id;
-        if (record.trace_flags !== undefined) out.trace_flags = record.trace_flags;
-        out.fields = record.fields || {};
-        return `${nativeStringify(out)}\n`;
+        const timestampSlot = slot("timestamp");
+        const levelSlot = slot("level");
+        const targetSlot = slot("target");
+        const loggerSlot = slot("logger");
+        const messageSlot = slot("message");
+        out.timestamp = typeof timestampSlot === "string" ? stripControl(timestampSlot) : "";
+        out.level = typeof levelSlot === "string" ? stripControl(levelSlot) : "info";
+        out.target = typeof targetSlot === "string"
+            ? stripControl(targetSlot)
+            : (typeof loggerSlot === "string" ? stripControl(loggerSlot) : "vael");
+        out.logger = typeof loggerSlot === "string" ? stripControl(loggerSlot) : out.target;
+        out.message = typeof messageSlot === "string"
+            ? stripControl(messageSlot)
+            : cleanScalar(messageSlot === undefined || messageSlot === null ? "" : messageSlot);
+        const traceIdSlot = slot("trace_id");
+        if (traceIdSlot !== undefined) out.trace_id = cleanScalar(traceIdSlot);
+        const spanIdSlot = slot("span_id");
+        if (spanIdSlot !== undefined) out.span_id = cleanScalar(spanIdSlot);
+        const traceFlagsSlot = slot("trace_flags");
+        if (traceFlagsSlot !== undefined) {
+            out.trace_flags = jsonSafeValue(traceFlagsSlot, 0, new makeSet());
+        }
+        const fieldsSlot = slot("fields");
+        out.fields = fieldsSlot && typeof fieldsSlot === "object"
+            ? jsonSafeValue(fieldsSlot, 0, new makeSet())
+            : create(null);
+        const baggageSlot = slot("baggage");
+        if (baggageSlot && typeof baggageSlot === "object") {
+            out.baggage = jsonSafeValue(baggageSlot, 0, new makeSet());
+        }
+        const templateSlot = slot("template");
+        if (typeof templateSlot === "string") out.template = stripControl(templateSlot);
+        return out;
+    }
+    function formatJson(record, opts) {
+        const options = opts && typeof opts === "object" ? opts : {};
+        const obj = recordToJsonObject(record);
+        const prettyEntry = ownDataValue(options, "pretty");
+        if (!prettyEntry.omit && prettyEntry.value === true) {
+            return nativeStringify(obj, null, 2);
+        }
+        return nativeStringify(obj);
+    }
+    function formatNdjson(record) {
+        return `${formatJson(record)}\n`;
     }
 
     function resolveConsoleFormat(requested) {
@@ -1446,30 +2442,93 @@ function installVaelTelemetry(host, promiseHooks) {
         return isTty && !noColor ? "pretty" : "json";
     }
 
+    // Applies the provider redactor (plus URL scrubbing and control
+    // stripping) to every string-bearing record slot, including
+    // slots the logger does not normally populate (direct emit()
+    // calls): template, target, logger, and any pre-existing
+    // baggage (even when includeBaggage is null).
+    function redactRecordStrings(record, redactor) {
+        const active = redactor || defaultRedactor;
+        const source = record && typeof record === "object" ? record : {};
+        // Null-prototype output built strictly from whitelisted
+        // `ownDataValue` slots: no `objectAssign` copy (which would
+        // execute arbitrary getters and carry extra keys through),
+        // no direct `source[key]` reads. String slots run through
+        // the redactor + URL scrub + control strip, then byte caps
+        // (target/logger/level/timestamp/trace ids <= 256 B,
+        // template <= 4 KiB) so a direct `emit()` cannot push the
+        // serialized file line past its bound via metadata slots.
+        const out = create(null);
+        const cleanSlot = (v, cap) => truncateBytesNoSuffix(
+            stripControl(scrubUrlText(active.redact(v))),
+            cap,
+        );
+        const slot = (keyName) => {
+            const slotEntry = ownDataValue(source, keyName);
+            return slotEntry.omit ? undefined : slotEntry.value;
+        };
+        const slotTimestamp = slot("timestamp");
+        if (typeof slotTimestamp === "string") {
+            out.timestamp = truncateBytesNoSuffix(stripControl(slotTimestamp), 256);
+        }
+        const slotLevel = slot("level");
+        if (typeof slotLevel === "string") out.level = cleanSlot(slotLevel, 256);
+        const slotTarget = slot("target");
+        if (typeof slotTarget === "string") out.target = cleanSlot(slotTarget, 256);
+        const slotLogger = slot("logger");
+        if (typeof slotLogger === "string") out.logger = cleanSlot(slotLogger, 256);
+        const slotMessage = slot("message");
+        if (slotMessage !== undefined) {
+            out.message = cleanMessage(slotMessage, active);
+        }
+        const slotTemplate = slot("template");
+        if (typeof slotTemplate === "string") out.template = cleanSlot(slotTemplate, 4096);
+        const slotFields = slot("fields");
+        out.fields = redactValue(slotFields && typeof slotFields === "object" ? slotFields : {}, 0, active);
+        const slotTraceId = slot("trace_id");
+        if (typeof slotTraceId === "string") {
+            out.trace_id = truncateBytesNoSuffix(stripControl(scrubUrlText(slotTraceId)), 256);
+        }
+        const slotSpanId = slot("span_id");
+        if (typeof slotSpanId === "string") {
+            out.span_id = truncateBytesNoSuffix(stripControl(scrubUrlText(slotSpanId)), 256);
+        }
+        const slotTraceFlags = slot("trace_flags");
+        if (slotTraceFlags !== undefined) {
+            out.trace_flags = typeof slotTraceFlags === "string"
+                ? truncateBytesNoSuffix(stripControl(slotTraceFlags), 256)
+                : slotTraceFlags;
+        }
+        const bagEntry = ownDataValue(source, "baggage");
+        if (!bagEntry.omit && bagEntry.value && typeof bagEntry.value === "object") {
+            const cleaned = normalizeBaggageRecord(bagEntry.value, null, active);
+            if (objectKeys(cleaned).length > 0) out.baggage = cleaned;
+        }
+        return out;
+    }
+
     class ConsoleProvider {
         constructor(opts) {
             const options = opts && typeof opts === "object" ? opts : {};
             this.name = "console";
-            this.level = options.level !== undefined
-                ? options.level
+            const levelValue = levelOptionOf(options);
+            this.level = levelValue !== undefined
+                ? levelValue
                 : levelName(parseEnvLevel());
+            this.minLevel = this.level;
+            this.filter = filterOptionOf(options);
+            this.includeBaggage = baggageOptionOf(options);
+            this._disposed = false;
+            const formatEntry = ownDataValue(options, "format");
             this._format = resolveConsoleFormat(
-                typeof options.format === "string" ? options.format : undefined,
+                !formatEntry.omit && typeof formatEntry.value === "string" ? formatEntry.value : undefined,
             );
-            this._destination = options.destination !== undefined
-                ? options.destination
+            const destinationEntry = ownDataValue(options, "destination");
+            this._destination = !destinationEntry.omit && destinationEntry.value !== undefined
+                ? destinationEntry.value
                 : "stderr";
-            this._redactor = options.redactor instanceof SecretRedactor
-                ? options.redactor
-                : null;
-            if (options.redactor && typeof options.redactor.redact === "function"
-                && !(options.redactor instanceof SecretRedactor)) {
-                this._redactor = options.redactor;
-            }
-            if (arrayIsArray(options.secrets)) {
-                if (!this._redactor) this._redactor = new SecretRedactor();
-                for (const secret of options.secrets) this._redactor.register(secret);
-            }
+            this._redactor = redactorOptionOf(options);
+            this._redactor = secretsIntoRedactor(this._redactor, options);
             brandLogProvider(this);
         }
 
@@ -1477,13 +2536,8 @@ function installVaelTelemetry(host, promiseHooks) {
             if (!weakHas(logProviderBrand, this)) {
                 throw typeErr("ConsoleProvider.emit requires a ConsoleProvider receiver");
             }
-            let rec = record;
-            if (this._redactor) {
-                rec = objectAssign({}, record, {
-                    message: this._redactor.redact(record.message),
-                    fields: redactValue(record.fields || {}, 0, this._redactor),
-                });
-            }
+            let rec = redactRecordStrings(record, this._redactor);
+            rec = applyBaggageToRecord(rec, this.includeBaggage, this._redactor || defaultRedactor);
             const line = this._format === "json" ? formatNdjson(rec) : formatPretty(rec);
             const dest = this._destination;
             if (typeof dest === "function") {
@@ -1501,9 +2555,15 @@ function installVaelTelemetry(host, promiseHooks) {
             printLine(line, dest !== "stdout");
         }
 
-        flush() {}
-        shutdown() {}
+        flush() {
+            return resolvedPromise();
+        }
+        flushSync() {}
+        shutdown() {
+            this._disposed = true;
+        }
     }
+    defineDisposeMethods(ConsoleProvider.prototype, providerSyncDispose, providerAsyncDispose);
     freeze(ConsoleProvider);
     freeze(ConsoleProvider.prototype);
 
@@ -1521,6 +2581,7 @@ function installVaelTelemetry(host, promiseHooks) {
     // functions/toJSON/accessors, so retained snapshots can neither mutate
     // provider state nor execute guest serializers later.
     function detachFrozen(value, depth, seen) {
+        if (typeof value === "bigint") return StringCtor(value);
         if (value === null || typeof value !== "object") {
             return (typeof value === "function" || typeof value === "symbol")
                 ? "[TRUNCATED]"
@@ -1563,7 +2624,7 @@ function installVaelTelemetry(host, promiseHooks) {
         arrayPush(backing.items, record);
         while (backing.items.length > MAX_MEMORY_ENTRIES
             || backing.bytes > MAX_MEMORY_BYTES) {
-            const removed = backing.items.shift();
+            const removed = arrayShift(backing.items);
             backing.bytes -= estimateRecordBytes(removed);
             if (backing.bytes < 0) backing.bytes = 0;
             if (backing.items.length === 0) break;
@@ -1574,14 +2635,14 @@ function installVaelTelemetry(host, promiseHooks) {
         constructor(opts) {
             const options = opts && typeof opts === "object" ? opts : {};
             this.name = "memory";
-            this.level = options.level !== undefined ? options.level : "trace";
-            this._redactor = options.redactor && typeof options.redactor.redact === "function"
-                ? options.redactor
-                : null;
-            if (arrayIsArray(options.secrets)) {
-                if (!this._redactor) this._redactor = new SecretRedactor();
-                for (const secret of options.secrets) this._redactor.register(secret);
-            }
+            const levelValue = levelOptionOf(options);
+            this.level = levelValue !== undefined ? levelValue : "trace";
+            this.minLevel = this.level;
+            this.filter = filterOptionOf(options);
+            this.includeBaggage = baggageOptionOf(options);
+            this._disposed = false;
+            this._redactor = redactorOptionOf(options);
+            this._redactor = secretsIntoRedactor(this._redactor, options);
             weakMapSet(memoryLogBacking, this, { items: [], bytes: 0 });
             brandLogProvider(this);
         }
@@ -1597,13 +2658,8 @@ function installVaelTelemetry(host, promiseHooks) {
             }
             const backing = weakMapGet(memoryLogBacking, this);
             if (!backing) return;
-            let rec = record;
-            if (this._redactor) {
-                rec = objectAssign({}, record, {
-                    message: cleanMessage(record.message, this._redactor),
-                    fields: redactValue(record.fields || {}, 0, this._redactor),
-                });
-            }
+            let rec = redactRecordStrings(record, this._redactor);
+            rec = applyBaggageToRecord(rec, this.includeBaggage, this._redactor || defaultRedactor);
             pushBounded(backing, detachedSnapshot(rec));
         }
 
@@ -1618,25 +2674,403 @@ function installVaelTelemetry(host, promiseHooks) {
             }
         }
 
-        flush() {}
-        shutdown() {}
+        flush() {
+            return resolvedPromise();
+        }
+        flushSync() {}
+        shutdown() {
+            this._disposed = true;
+        }
     }
+    defineDisposeMethods(MemoryProvider.prototype, providerSyncDispose, providerAsyncDispose);
     freeze(MemoryProvider);
     freeze(MemoryProvider.prototype);
 
     class NoopProvider {
-        constructor() {
+        constructor(opts) {
+            const options = opts && typeof opts === "object" ? opts : {};
             this.name = "noop";
-            this.level = "silent";
+            const levelValue = levelOptionOf(options);
+            this.level = levelValue !== undefined ? levelValue : "silent";
+            this.minLevel = this.level;
+            this.filter = filterOptionOf(options);
+            this.includeBaggage = baggageOptionOf(options);
+            this._disposed = false;
             brandLogProvider(this);
         }
 
         emit() {}
-        flush() {}
-        shutdown() {}
+        flush() {
+            return resolvedPromise();
+        }
+        flushSync() {}
+        shutdown() {
+            this._disposed = true;
+        }
     }
+    defineDisposeMethods(NoopProvider.prototype, providerSyncDispose, providerAsyncDispose);
     freeze(NoopProvider);
     freeze(NoopProvider.prototype);
+
+    // ------------------------------------------------------------ vael:log/json
+    class JsonProvider {
+        constructor(opts) {
+            const options = opts && typeof opts === "object" ? opts : {};
+            this.name = "json";
+            const levelValue = levelOptionOf(options);
+            this.level = levelValue !== undefined ? levelValue : "trace";
+            this.minLevel = this.level;
+            this.filter = filterOptionOf(options);
+            this.includeBaggage = baggageOptionOf(options);
+            this._disposed = false;
+            const prettyEntry = ownDataValue(options, "pretty");
+            this._pretty = !prettyEntry.omit && prettyEntry.value === true;
+            const destEntry = ownDataValue(options, "destination");
+            this._destination = destEntry.omit || destEntry.value === undefined
+                ? "stderr"
+                : destEntry.value;
+            this._redactor = redactorOptionOf(options);
+            this._redactor = secretsIntoRedactor(this._redactor, options);
+            brandLogProvider(this);
+        }
+
+        emit(record) {
+            if (!weakHas(logProviderBrand, this)) {
+                throw typeErr("JsonProvider.emit requires a JsonProvider receiver");
+            }
+            let rec = redactRecordStrings(record, this._redactor);
+            rec = applyBaggageToRecord(rec, this.includeBaggage, this._redactor || defaultRedactor);
+            const line = this._pretty
+                ? `${nativeStringify(recordToJsonObject(rec), null, 2)}\n`
+                : formatNdjson(rec);
+            const dest = this._destination;
+            if (typeof dest === "function") {
+                dest(line);
+                return;
+            }
+            if (dest && typeof dest === "object" && typeof dest.write === "function") {
+                dest.write(line);
+                return;
+            }
+            if (dest === "split") {
+                printLine(line, rec.level === "warn" || rec.level === "error");
+                return;
+            }
+            printLine(line, dest !== "stdout");
+        }
+
+        flush() {
+            return resolvedPromise();
+        }
+        flushSync() {}
+        shutdown() {
+            this._disposed = true;
+        }
+    }
+    defineDisposeMethods(JsonProvider.prototype, providerSyncDispose, providerAsyncDispose);
+    freeze(JsonProvider);
+    freeze(JsonProvider.prototype);
+
+    function loggerOptionsFrom(options, provider) {
+        const lo = create(null);
+        lo.provider = provider;
+        const keys = ["name", "target", "bindings", "level", "minLevel", "filter", "includeBaggage", "redactor", "secrets"];
+        for (let i = 0; i < keys.length; i += 1) {
+            const entry = ownDataValue(options, keys[i]);
+            if (!entry.omit) lo[keys[i]] = entry.value;
+        }
+        return lo;
+    }
+    function createJsonLogger(opts) {
+        const options = opts && typeof opts === "object" ? opts : {};
+        const provider = new JsonProvider(options);
+        return createLogger(loggerOptionsFrom(options, provider));
+    }
+
+    // ------------------------------------------------------------ vael:log/file
+    const fileProviderState = new makeWeakMap();
+    let fileFinalizationRegistry = null;
+    try {
+        if (FinalizationRegistryCtor && finalizationRegister && hostLogFileClose) {
+            fileFinalizationRegistry = new FinalizationRegistryCtor((handleId) => {
+                try {
+                    hostLogFileClose(handleId);
+                } catch {
+                    // Finalizer must never throw.
+                }
+            });
+        }
+    } catch {
+        fileFinalizationRegistry = null;
+    }
+    function fileIoError(err) {
+        let message = "failed to flush log file";
+        try {
+            if (err && typeof err.message === "string" && err.message !== "") {
+                message = stripControl(err.message);
+            }
+        } catch {
+            // keep the generic fallback
+        }
+        return new TelemetryError(
+            "VAEL_LOG_FILE_IO",
+            truncateBytesNoSuffix(message, 256) || "failed to flush log file",
+        );
+    }
+    // Bounds one serialized file line to 64 KiB BEFORE it reaches
+    // the host sink: an oversized NDJSON/JSON record becomes a
+    // compact, valid fallback record so every stored line stays
+    // parseable JSON terminated with `\n`.
+    function boundedFileLine(line, rec, format) {
+        const MAX_FILE_LINE = 64 * 1024;
+        if (utf8ByteLengthCapped(line, MAX_FILE_LINE) <= MAX_FILE_LINE) return line;
+        if (format === "pretty") {
+            return `${truncateBytesNoSuffix(line, MAX_FILE_LINE - 1)}\n`;
+        }
+        const source = rec && typeof rec === "object" ? rec : {};
+        const slotText = (keyName, cap, fallbackText) => {
+            const slotEntry = ownDataValue(source, keyName);
+            const value = slotEntry.omit ? undefined : slotEntry.value;
+            return typeof value === "string"
+                ? truncateBytesNoSuffix(value, cap)
+                : fallbackText;
+        };
+        // Metadata slots capped (<=256 B) before serialization so an
+        // oversized target/logger/timestamp/level alone cannot push
+        // even the empty-message fallback past the bound (JSON
+        // escaping can at most double each capped slot).
+        const base = create(null);
+        base.timestamp = slotText("timestamp", 256, "");
+        base.level = slotText("level", 256, "info");
+        base.target = slotText("target", 256, "vael");
+        base.logger = slotText("logger", 256, base.target);
+        const messageEntry = ownDataValue(source, "message");
+        const fullMessage = !messageEntry.omit && typeof messageEntry.value === "string"
+            ? messageEntry.value
+            : "";
+        base.message = "";
+        base.__truncated = true;
+        let fallback = nativeStringify(base);
+        let budget = MAX_FILE_LINE - utf8ByteLengthCapped(fallback, MAX_FILE_LINE) - 1;
+        if (budget < 0) budget = 0;
+        base.message = truncateBytesNoSuffix(fullMessage, budget);
+        fallback = `${nativeStringify(base)}\n`;
+        // Binary halving: JSON escaping (quotes/backslashes) can expand
+        // the message budget up to 2x, so halve the byte budget until
+        // the line INCLUDING the trailing "\n" fits. Terminates
+        // because budget reaches 0 (empty message) in O(log) steps.
+        while (utf8ByteLengthCapped(fallback, MAX_FILE_LINE) > MAX_FILE_LINE) {
+            budget = mathFloor(budget / 2);
+            base.message = truncateBytesNoSuffix(base.message, budget);
+            fallback = `${nativeStringify(base)}\n`;
+            if (budget === 0) break;
+        }
+        if (utf8ByteLengthCapped(fallback, MAX_FILE_LINE) > MAX_FILE_LINE) {
+            base.message = "";
+            fallback = `${nativeStringify(base)}\n`;
+        }
+        if (utf8ByteLengthCapped(fallback, MAX_FILE_LINE) > MAX_FILE_LINE) {
+            return '{"level":"info","message":"[truncated]","__truncated":true}\n';
+        }
+        return fallback;
+    }
+    function fileProviderUnsupported() {
+        return new TelemetryError(
+            "VAEL_LOG_FILE_UNSUPPORTED",
+            "vael:log/file is not available in this runtime",
+        );
+    }
+    function fileProviderError(err, fallback) {
+        let message = fallback;
+        try {
+            if (err && typeof err.message === "string" && err.message !== "") {
+                message = stripControl(err.message);
+            }
+        } catch {
+            // keep generic fallback
+        }
+        return new TelemetryError(
+            "VAEL_LOG_FILE_ERROR",
+            truncateBytesNoSuffix(message, 256) || fallback,
+        );
+    }
+    class FileProvider {
+        constructor(opts) {
+            if (!hostLogFileSupported) throw fileProviderUnsupported();
+            const options = opts && typeof opts === "object" ? opts : {};
+            const pathEntry = ownDataValue(options, "path");
+            const path = pathEntry.omit ? undefined : pathEntry.value;
+            if (typeof path !== "string" || path === "") {
+                throw typeErr("FileProvider requires a non-empty string path");
+            }
+            const formatEntry = ownDataValue(options, "format");
+            const format = formatEntry.omit || formatEntry.value === undefined
+                ? "ndjson"
+                : formatEntry.value;
+            if (format !== "ndjson" && format !== "json" && format !== "pretty") {
+                throw typeErr("FileProvider format must be \"ndjson\", \"json\", or \"pretty\"");
+            }
+            const maxBytesEntry = ownDataValue(options, "maxBytes");
+            let maxBytes = 0;
+            if (!maxBytesEntry.omit && maxBytesEntry.value !== undefined) {
+                const value = maxBytesEntry.value;
+                if (typeof value !== "number" || !nativeIsFinite(value)
+                    || value < 1024 || value > 1073741824) {
+                    throw typeErr("FileProvider maxBytes must be between 1024 and 1073741824");
+                }
+                maxBytes = mathFloor(value);
+            }
+            const maxFilesEntry = ownDataValue(options, "maxFiles");
+            let maxFiles = 0;
+            if (!maxFilesEntry.omit && maxFilesEntry.value !== undefined) {
+                const value = maxFilesEntry.value;
+                if (typeof value !== "number" || !nativeIsFinite(value)
+                    || mathFloor(value) !== value || value < 1 || value > 20) {
+                    throw typeErr("FileProvider maxFiles must be between 1 and 20");
+                }
+                maxFiles = mathFloor(value);
+            }
+            const appendEntry = ownDataValue(options, "append");
+            const append = appendEntry.omit || appendEntry.value === undefined
+                ? true
+                : appendEntry.value !== false;
+            this.name = "file";
+            const levelValue = levelOptionOf(options);
+            this.level = levelValue !== undefined ? levelValue : "trace";
+            this.minLevel = this.level;
+            this.filter = filterOptionOf(options);
+            this.includeBaggage = baggageOptionOf(options);
+            this.path = path;
+            this._format = format;
+            this._disposed = false;
+            this._redactor = redactorOptionOf(options);
+            this._redactor = secretsIntoRedactor(this._redactor, options);
+            let handleId;
+            try {
+                handleId = hostLogFileOpen(path, maxBytes, maxFiles, append);
+            } catch (err) {
+                throw fileProviderError(err, "failed to open log file");
+            }
+            weakMapSet(fileProviderState, this, { handleId, closed: false });
+            brandLogProvider(this);
+            if (fileFinalizationRegistry && finalizationRegister) {
+                try {
+                    finalizationRegister(fileFinalizationRegistry, this, handleId, this);
+                } catch {
+                    // Finalization is a leak safety net, never fatal.
+                }
+            }
+        }
+
+        emit(record) {
+            if (!weakHas(logProviderBrand, this)) {
+                throw typeErr("FileProvider.emit requires a FileProvider receiver");
+            }
+            const state = weakMapGet(fileProviderState, this);
+            if (!state || state.closed) return;
+            let rec = redactRecordStrings(record, this._redactor);
+            rec = applyBaggageToRecord(rec, this.includeBaggage, this._redactor || defaultRedactor);
+            let line;
+            if (this._format === "pretty") line = formatPretty(rec);
+            // Both "ndjson" and "json" are compact single-line JSON
+            // (one parseable object per record), matching
+            // ConsoleProvider/JsonProvider; never multi-line indented
+            // JSON, which would break one-record-per-line framing and
+            // could bypass `boundedFileLine` under the 64 KiB cap.
+            else line = formatNdjson(rec);
+            line = boundedFileLine(line, rec, this._format);
+            try {
+                hostLogFileWrite(state.handleId, line);
+            } catch {
+                // Logging is best-effort: a broken sink must not crash callers.
+            }
+        }
+
+        flush() {
+            // Delegate to `flushSync()` so an instance-level flushSync
+            // failure (and the host flush `flushSync` wraps as
+            // VAEL_LOG_FILE_IO) surfaces here as a rejection.
+            try {
+                this.flushSync();
+            } catch (err) {
+                return rejectedPromise(err);
+            }
+            return resolvedPromise();
+        }
+        flushSync() {
+            const state = weakMapGet(fileProviderState, this);
+            if (state && !state.closed) {
+                try {
+                    hostLogFileFlush(state.handleId);
+                } catch (err) {
+                    throw fileIoError(err);
+                }
+            }
+        }
+        close() {
+            const state = weakMapGet(fileProviderState, this);
+            if (!state || state.closed) return;
+            state.closed = true;
+            this._disposed = true;
+            if (fileFinalizationRegistry && finalizationUnregister) {
+                try {
+                    finalizationUnregister(fileFinalizationRegistry, this);
+                } catch {
+                    // best-effort
+                }
+            }
+            try {
+                hostLogFileClose(state.handleId);
+            } catch {
+                // best-effort
+            }
+        }
+        shutdown() {
+            // Flush inside try/finally-close: the OS handle is always
+            // released, and a flush failure (sync throw or rejection)
+            // is preserved as this promise's rejection. Settlement goes
+            // through the async adoption helper (never `pending.then`
+            // or resolving a fresh promise with `pending`), so a
+            // frozen/sealed flush promise cannot let a poisoned
+            // `Promise[Symbol.species]` replace the original error.
+            let pending;
+            try {
+                pending = this.flush();
+            } catch (err) {
+                this.close();
+                return rejectedPromise(err);
+            }
+            return guardPromise(settleAfterFlush(pending, () => { this.close(); }));
+        }
+    }
+    defineDisposeMethods(
+        FileProvider.prototype,
+        function fileDispose() {
+            try {
+                this.flushSync();
+            } finally {
+                this.close();
+            }
+        },
+        function fileAsyncDispose() {
+            let pending;
+            try {
+                pending = this.flush();
+            } catch (err) {
+                this.close();
+                return rejectedPromise(err);
+            }
+            return guardPromise(settleAfterFlush(pending, () => { this.close(); }));
+        },
+    );
+    freeze(FileProvider);
+    freeze(FileProvider.prototype);
+
+    function createFileLogger(opts) {
+        const options = opts && typeof opts === "object" ? opts : {};
+        const provider = new FileProvider(options);
+        return new FileLogger(loggerOptionsFrom(options, provider));
+    }
 
     const loggerStateMap = new makeWeakMap();
     function loggerStateOf(logger) {
@@ -1645,15 +3079,227 @@ function installVaelTelemetry(host, promiseHooks) {
     function loggerDispatch(st) {
         return st.dispatch || currentDispatch(logState);
     }
+    function rankEnabled(st, rank) {
+        if (!st) return false;
+        if (rank < levelRank(st.level, LEVEL_RANKS.trace)) return false;
+        if (st.filter && !filterAllows(st.filter, st.name, rank)) return false;
+        if (globalLogFilter && !filterAllows(globalLogFilter, st.name, rank)) return false;
+        const dispatch = loggerDispatch(st);
+        if (rank < levelRank(dispatch.level, LEVEL_RANKS.trace)) return false;
+        if (dispatch.filter && !filterAllows(dispatch.filter, st.name, rank)) return false;
+        return true;
+    }
+    function isLogFieldObject(value) {
+        return value !== null && typeof value === "object" && !arrayIsArray(value)
+            && !(value instanceof DateCtor) && !(value instanceof NativeError);
+    }
+    // Formats an already-redacted value for inline message rendering.
+    function formatInlineText(value) {
+        if (typeof value === "string") return value;
+        if (value === null) return "null";
+        if (value === undefined) return "undefined";
+        const kind = typeof value;
+        if (kind === "number" || kind === "boolean" || kind === "bigint") return StringCtor(value);
+        if (kind === "function" || kind === "symbol") return "[TRUNCATED]";
+        if (value instanceof DateCtor) {
+            try {
+                return dateToIsoString(value);
+            } catch {
+                return "[TRUNCATED]";
+            }
+        }
+        if (value instanceof NativeError) {
+            try {
+                return StringCtor(value);
+            } catch {
+                return "[TRUNCATED]";
+            }
+        }
+        try {
+            const text = nativeStringify(value);
+            if (typeof text === "string") return text;
+        } catch {
+            // fall through to StringCtor
+        }
+        try {
+            return StringCtor(value);
+        } catch {
+            return "[object]";
+        }
+    }
+    function inlineObjectText(snapshot) {
+        const keys = objectKeys(snapshot);
+        if (keys.length === 0) return "";
+        if (keys.length === 1) return formatInlineText(snapshot[keys[0]]);
+        const parts = [];
+        for (let i = 0; i < keys.length; i += 1) {
+            arrayPush(parts, `${stripControl(keys[i])}=${formatInlineText(snapshot[keys[i]])}`);
+        }
+        return arrayJoin(parts, ", ");
+    }
+    // .NET-style `{placeholder}` rendering over ALREADY-REDACTED fields, so
+    // a sensitive value can only ever render as `[REDACTED]`. `{{`/`}}` are
+    // literal escapes; unknown placeholders stay untouched.
+    function renderMessageTemplate(message, fields) {
+        let out = "";
+        let outBytes = 0;
+        let substituted = false;
+        let i = 0;
+        const len = message.length;
+        const appendChunk = (chunk) => {
+            if (outBytes >= MAX_MESSAGE_BYTES || chunk === "") return outBytes < MAX_MESSAGE_BYTES;
+            const room = MAX_MESSAGE_BYTES - outBytes;
+            const width = utf8ByteLengthCapped(chunk, room);
+            if (width > room) {
+                out += truncateBytesNoSuffix(chunk, room);
+                outBytes = MAX_MESSAGE_BYTES;
+                return false;
+            }
+            out += chunk;
+            outBytes += width;
+            return outBytes < MAX_MESSAGE_BYTES;
+        };
+        while (i < len) {
+            const ch = stringSlice(message, i, i + 1);
+            if (ch === "{") {
+                if (i + 1 < len && stringSlice(message, i + 1, i + 2) === "{") {
+                    if (!appendChunk("{")) break;
+                    i += 2;
+                    continue;
+                }
+                const close = stringIndexOf(message, "}", i + 1);
+                if (close < 0) {
+                    appendChunk(stringSlice(message, i));
+                    break;
+                }
+                let name = stringTrim(stringSlice(message, i + 1, close));
+                const colon = stringIndexOf(name, ":", 0);
+                if (colon >= 0) name = stringTrim(stringSlice(name, 0, colon));
+                if (name !== "" && hasOwn(fields, name)) {
+                    const fieldEntry = ownDataValue(fields, name);
+                    if (!appendChunk(formatInlineText(fieldEntry.omit ? fields[name] : fieldEntry.value))) break;
+                    substituted = true;
+                } else if (!appendChunk(stringSlice(message, i, close + 1))) {
+                    break;
+                }
+                i = close + 1;
+                continue;
+            }
+            if (ch === "}" && i + 1 < len && stringSlice(message, i + 1, i + 2) === "}") {
+                if (!appendChunk("}")) break;
+                i += 2;
+                continue;
+            }
+            if (!appendChunk(ch)) break;
+            i += 1;
+        }
+        return { text: out, substituted };
+    }
+    function resolveLoggerBaggage(st, redactor, dispatch) {
+        let spec = st.includeBaggage;
+        if (spec === null || spec === undefined) spec = dispatch ? dispatch.includeBaggage : null;
+        if (spec === null || spec === undefined || spec === false) return null;
+        const carrier = storeBaggageOf(carrierGet());
+        let source = null;
+        if (carrier || st.boundBaggage) {
+            source = create(null);
+            if (carrier) copyOwnData(source, carrier);
+            if (st.boundBaggage) copyOwnData(source, st.boundBaggage);
+        }
+        if (!source) return null;
+        const filtered = normalizeBaggageRecord(source, spec === true ? null : spec, redactor);
+        return objectKeys(filtered).length > 0 ? filtered : null;
+    }
+    function cloneLogger(st, patch) {
+        const extra = {
+            filter: hasOwn(patch, "filter") ? patch.filter : st.filter,
+            explicitCtx: hasOwn(patch, "explicitCtx") ? patch.explicitCtx : st.explicitCtx,
+            boundBaggage: hasOwn(patch, "boundBaggage") ? patch.boundBaggage : st.boundBaggage,
+            includeBaggage: hasOwn(patch, "includeBaggage") ? patch.includeBaggage : st.includeBaggage,
+        };
+        return new Logger(
+            st.name,
+            hasOwn(patch, "bindings") ? patch.bindings : st.bindings,
+            st.provider,
+            st.level,
+            st.redactor,
+            extra,
+        );
+    }
+    function parseLoggerOptions(options) {
+        const opts = options && typeof options === "object" ? options : {};
+        let provider = null;
+        const providerEntry = ownDataValue(opts, "provider");
+        if (!providerEntry.omit && providerEntry.value !== undefined && providerEntry.value !== null) {
+            provider = validateLogProvider(providerEntry.value);
+        }
+        const bindings = create(null);
+        const bindingsEntry = ownDataValue(opts, "bindings");
+        if (!bindingsEntry.omit && bindingsEntry.value && typeof bindingsEntry.value === "object") {
+            copyOwnData(bindings, bindingsEntry.value);
+        }
+        const nameEntry = ownDataValue(opts, "name");
+        const targetEntry = ownDataValue(opts, "target");
+        const name = !nameEntry.omit && typeof nameEntry.value === "string" && nameEntry.value !== ""
+            ? nameEntry.value
+            : (!targetEntry.omit && typeof targetEntry.value === "string" && targetEntry.value !== ""
+                ? targetEntry.value
+                : "vael");
+        return {
+            name,
+            bindings,
+            provider,
+            level: levelOptionOf(opts),
+            redactor: secretsIntoRedactor(redactorOptionOf(opts), opts),
+            filter: filterOptionOf(opts),
+            includeBaggage: baggageOptionOf(opts),
+        };
+    }
+
     class Logger {
-        constructor(name, bindings, provider, level, redactor) {
+        constructor(name, bindings, provider, level, redactor, extra) {
+            let stateName = name;
+            let stateBindings = bindings;
+            let stateProvider = provider;
+            let stateLevel = level;
+            let stateRedactor = redactor;
+            let stateExtra = extra;
+            if (name && typeof name === "object" && !arrayIsArray(name)) {
+                // Public options-object construction: `new Logger({...})`.
+                const parsed = parseLoggerOptions(name);
+                stateName = parsed.name;
+                stateBindings = parsed.bindings;
+                stateProvider = parsed.provider;
+                stateLevel = parsed.level;
+                stateRedactor = parsed.redactor;
+                stateExtra = {
+                    filter: parsed.filter,
+                    includeBaggage: parsed.includeBaggage,
+                    explicitCtx: NO_EXPLICIT_CTX,
+                    boundBaggage: null,
+                };
+            }
+            const ex = stateExtra && typeof stateExtra === "object" ? stateExtra : {};
+            let filter = null;
+            const exFilter = ownDataValue(ex, "filter");
+            if (!exFilter.omit && exFilter.value !== undefined && exFilter.value !== null) {
+                filter = typeof exFilter.value === "object" && weakHas(logFilterBrand, exFilter.value)
+                    ? exFilter.value
+                    : safeParseFilter(exFilter.value);
+            }
+            const exBoundBaggage = ownDataValue(ex, "boundBaggage");
+            const exIncludeBaggage = ownDataValue(ex, "includeBaggage");
             weakMapSet(loggerStateMap, this, {
-                name: cleanMessage(typeof name === "string" && name !== "" ? name : "vael", defaultRedactor),
-                bindings: bindings || create(null),
-                provider: provider || null,
-                dispatch: provider ? captureDispatch("log", provider) : null,
-                level,
-                redactor: redactor && typeof redactor.redact === "function" ? redactor : null,
+                name: cleanMessage(typeof stateName === "string" && stateName !== "" ? stateName : "vael", defaultRedactor),
+                bindings: stateBindings || create(null),
+                provider: stateProvider || null,
+                dispatch: stateProvider ? captureDispatch("log", stateProvider) : null,
+                level: stateLevel,
+                redactor: stateRedactor && typeof stateRedactor.redact === "function" ? stateRedactor : null,
+                filter,
+                explicitCtx: hasOwn(ex, "explicitCtx") ? ownDataValue(ex, "explicitCtx").value : NO_EXPLICIT_CTX,
+                boundBaggage: exBoundBaggage.omit ? null : (exBoundBaggage.value || null),
+                includeBaggage: exIncludeBaggage.omit ? null : exIncludeBaggage.value,
             });
             weakAdd(loggerBrand, this);
         }
@@ -1664,10 +3310,7 @@ function installVaelTelemetry(host, promiseHooks) {
         }
 
         _enabledRank(rank) {
-            const st = loggerStateOf(this);
-            const own = levelRank(st.level, LEVEL_RANKS.trace);
-            const provided = levelRank(loggerDispatch(st).level, LEVEL_RANKS.trace);
-            return rank >= own && rank >= provided;
+            return rankEnabled(loggerStateOf(this), rank);
         }
 
         isLevelEnabled(level) {
@@ -1683,53 +3326,159 @@ function installVaelTelemetry(host, promiseHooks) {
             const merged = create(null);
             copyOwnData(merged, st.bindings);
             if (bindings && typeof bindings === "object") copyOwnData(merged, bindings);
-            return new Logger(st.name, merged, st.provider, st.level, st.redactor);
+            return cloneLogger(st, { bindings: merged });
         }
 
-        _emit(rank, msgOrThunk, fieldsArg) {
+        withContext(ctx) {
             if (!weakHas(loggerBrand, this)) throw typeErr("Logger method requires a Logger receiver");
-            if (!this._enabledRank(rank)) return;
-            let message = msgOrThunk;
-            let callFields = fieldsArg;
-            if (typeof msgOrThunk === "function") {
-                const produced = msgOrThunk();
-                if (arrayIsArray(produced)) {
-                    message = produced[0];
-                    if (callFields === undefined) callFields = produced[1];
-                } else {
-                    message = produced;
+            const st = loggerStateOf(this);
+            if (ctx === null || ctx === undefined) {
+                return cloneLogger(st, { explicitCtx: NO_EXPLICIT_CTX });
+            }
+            if (weakHas(spanBrand, ctx)) {
+                return cloneLogger(st, { explicitCtx: ctx.context() });
+            }
+            const normalized = normalizeTraceContext(ctx);
+            if (!normalized) {
+                throw typeErr("logger.withContext requires a TraceContext, Span, or null");
+            }
+            return cloneLogger(st, { explicitCtx: normalized });
+        }
+
+        withBaggage(baggage, opts) {
+            if (!weakHas(loggerBrand, this)) throw typeErr("Logger method requires a Logger receiver");
+            const st = loggerStateOf(this);
+            if (!baggage || typeof baggage !== "object" || arrayIsArray(baggage)) {
+                throw typeErr("logger.withBaggage requires a baggage record");
+            }
+            const bound = mergeBaggage(st.boundBaggage, baggage);
+            let includeSpec = true;
+            if (opts && typeof opts === "object") {
+                const entry = ownDataValue(opts, "includeBaggage");
+                if (!entry.omit && entry.value !== undefined) {
+                    const validated = baggageSpecOrThrow(entry.value, "includeBaggage");
+                    includeSpec = validated === null ? true : validated;
                 }
             }
+            return cloneLogger(st, { boundBaggage: bound, includeBaggage: includeSpec });
+        }
+
+        _emit(rank, args) {
+            if (!weakHas(loggerBrand, this)) throw typeErr("Logger method requires a Logger receiver");
             const st = loggerStateOf(this);
+            // Lazy gate: disabled-by-level/filter records evaluate no thunk,
+            // no bindings, and no formatting work at all.
+            if (!rankEnabled(st, rank)) return;
+            const redactor = st.redactor || defaultRedactor;
+            let message = args.length > 0 ? args[0] : undefined;
+            let rest = args.length > 0 ? arraySlice(args, 1) : [];
+            if (typeof message === "function") {
+                const produced = message();
+                if (arrayIsArray(produced)) {
+                    message = produced.length > 0 ? produced[0] : undefined;
+                    rest = arraySlice(produced, 1);
+                } else {
+                    message = produced;
+                    rest = [];
+                }
+            }
+            const callFields = create(null);
+            let renderedMessage = null;
+            const classic = rest.length === 0
+                || (rest.length === 1 && isLogFieldObject(rest[0]));
+            if (!classic) {
+                // Go/slog-style variadic: merge every field object's data
+                // properties and render objects/primitives inline. Inline
+                // values come from per-object REDACTED snapshots, never raw.
+                // The message and every non-field argument (including
+                // arrays and object args[0]) pass through redactValue
+                // first; output is capped incrementally at each append.
+                let text = "";
+                let textBytes = 0;
+                const appendInline = (piece) => {
+                    if (textBytes >= MAX_MESSAGE_BYTES) return;
+                    const room = MAX_MESSAGE_BYTES - textBytes;
+                    const width = utf8ByteLengthCapped(piece, room);
+                    if (width > room) {
+                        text += truncateBytesNoSuffix(piece, room);
+                        textBytes = MAX_MESSAGE_BYTES;
+                    } else {
+                        text += piece;
+                        textBytes += width;
+                    }
+                };
+                const inlineArg = (v) => (
+                    v instanceof DateCtor || v instanceof NativeError
+                        ? v
+                        : redactValue(v, 0, redactor)
+                );
+                if (message !== undefined && message !== null) {
+                    appendInline(formatInlineText(inlineArg(message)));
+                }
+                for (let i = 0; i < rest.length && textBytes < MAX_MESSAGE_BYTES; i += 1) {
+                    const arg = rest[i];
+                    if (isLogFieldObject(arg)) {
+                        const snapshot = boundedFields(arg, redactor);
+                        copyOwnData(callFields, arg);
+                        appendInline(inlineObjectText(snapshot));
+                    } else {
+                        appendInline(formatInlineText(inlineArg(arg)));
+                    }
+                }
+                renderedMessage = text;
+            } else if (rest.length === 1) {
+                copyOwnData(callFields, rest[0]);
+            }
             const merged = create(null);
-            for (const key of objectKeys(st.bindings)) {
+            const bindingKeys = objectKeys(st.bindings);
+            for (let bi = 0; bi < bindingKeys.length; bi += 1) {
+                const key = bindingKeys[bi];
                 const entry = ownDataValue(st.bindings, key);
                 if (entry.omit) continue;
                 const binding = entry.value;
                 const value = typeof binding === "function" ? binding() : binding;
                 if (value !== undefined) merged[key] = value;
             }
-            if (callFields && typeof callFields === "object") copyOwnData(merged, callFields);
-            const redactor = st.redactor || defaultRedactor;
-            const store = carrierGet();
+            copyOwnData(merged, callFields);
+            const fields = boundedFields(merged, redactor);
+            let finalMessage;
+            let template = null;
+            if (renderedMessage !== null) {
+                finalMessage = cleanMessage(renderedMessage, redactor);
+            } else {
+                const rawMessage = message === undefined ? "" : message;
+                if (typeof rawMessage === "string" && stringIncludes(rawMessage, "{")) {
+                    const rendered = renderMessageTemplate(rawMessage, fields);
+                    if (rendered.substituted) template = cleanMessage(rawMessage, redactor);
+                    finalMessage = cleanMessage(rendered.text, redactor);
+                } else {
+                    finalMessage = cleanMessage(rawMessage, redactor);
+                }
+            }
             const record = {
                 timestamp: dateToIsoString(new DateCtor(dateNow())),
                 level: levelName(rank),
                 target: st.name,
                 logger: st.name,
-                message: cleanMessage(message === undefined ? "" : message, redactor),
-                fields: boundedFields(merged, redactor),
+                message: finalMessage,
+                fields,
             };
-            const spanCtx = store && store.__vaelTelemetrySpan === true ? store.context : null;
-            if (spanCtx) {
-                record.trace_id = spanCtx.traceId;
-                record.span_id = spanCtx.spanId;
-                record.trace_flags = spanCtx.traceFlags;
+            if (template !== null) record.template = template;
+            let ctx = null;
+            if (st.explicitCtx && st.explicitCtx !== NO_EXPLICIT_CTX) {
+                ctx = st.explicitCtx;
+            } else {
+                const store = carrierGet();
+                if (store && store.__vaelTelemetrySpan === true) ctx = store.context || null;
+            }
+            if (ctx) {
+                record.trace_id = ctx.traceId;
+                record.span_id = ctx.spanId;
+                record.trace_flags = ctx.traceFlags;
             }
             const dispatch = loggerDispatch(st);
-            const enabledNow = levelRank(st.level, LEVEL_RANKS.trace) <= rank
-                && levelRank(dispatch.level, LEVEL_RANKS.trace) <= rank;
-            if (!enabledNow) return;
+            const baggage = resolveLoggerBaggage(st, redactor, dispatch);
+            if (baggage) record.baggage = baggage;
             try {
                 dispatch.emit(record);
             } finally {
@@ -1737,34 +3486,128 @@ function installVaelTelemetry(host, promiseHooks) {
             }
         }
 
-        trace(message, fields) { this._emit(LEVEL_RANKS.trace, message, fields); }
-        debug(message, fields) { this._emit(LEVEL_RANKS.debug, message, fields); }
-        info(message, fields) { this._emit(LEVEL_RANKS.info, message, fields); }
-        warn(message, fields) { this._emit(LEVEL_RANKS.warn, message, fields); }
-        error(message, fields) { this._emit(LEVEL_RANKS.error, message, fields); }
+        trace(...args) { this._emit(LEVEL_RANKS.trace, args); }
+        debug(...args) { this._emit(LEVEL_RANKS.debug, args); }
+        info(...args) { this._emit(LEVEL_RANKS.info, args); }
+        warn(...args) { this._emit(LEVEL_RANKS.warn, args); }
+        error(...args) { this._emit(LEVEL_RANKS.error, args); }
     }
     freeze(Logger);
     freeze(Logger.prototype);
 
+    // Disposable file-backed logger returned by `createFileLogger`:
+    // a branded Logger subclass owning its FileProvider so
+    // `using log = createFileLogger(...)` always frees the handle.
+    const fileLoggerBrand = new makeWeakSet();
+    class FileLogger extends Logger {
+        constructor(name, bindings, provider, level, redactor, extra) {
+            super(name, bindings, provider, level, redactor, extra);
+            weakAdd(fileLoggerBrand, this);
+        }
+
+        get provider() {
+            const st = loggerStateOf(this);
+            return st ? st.provider : null;
+        }
+
+        flush() {
+            if (!weakHas(fileLoggerBrand, this)) {
+                throw typeErr("FileLogger method requires a FileLogger receiver");
+            }
+            const provider = this.provider;
+            if (provider && typeof provider.flush === "function") return bootResolved(provider.flush());
+            return resolvedPromise();
+        }
+
+        flushSync() {
+            if (!weakHas(fileLoggerBrand, this)) {
+                throw typeErr("FileLogger method requires a FileLogger receiver");
+            }
+            const provider = this.provider;
+            if (provider && typeof provider.flushSync === "function") provider.flushSync();
+        }
+
+        close() {
+            if (!weakHas(fileLoggerBrand, this)) {
+                throw typeErr("FileLogger method requires a FileLogger receiver");
+            }
+            const provider = this.provider;
+            if (!provider) return;
+            try {
+                try {
+                    if (typeof provider.flushSync === "function") provider.flushSync();
+                } catch {
+                    // Close must free the handle even on flush failure.
+                }
+            } finally {
+                if (typeof provider.close === "function") provider.close();
+                else if (typeof provider.shutdown === "function") provider.shutdown();
+            }
+        }
+
+        shutdown() {
+            if (!weakHas(fileLoggerBrand, this)) {
+                throw typeErr("FileLogger method requires a FileLogger receiver");
+            }
+            // Delegate to the provider's shutdown(), which flushes
+            // inside try/finally-close so the OS handle is released
+            // even when flushing fails. The settle handlers below
+            // re-assert `close()` (idempotent) so the handle is freed
+            // even if a provider shutdown settles without closing,
+            // while the original flush failure still rejects.
+            const provider = this.provider;
+            let pending;
+            try {
+                pending = provider && typeof provider.shutdown === "function"
+                    ? provider.shutdown()
+                    : this.flush();
+            } catch (err) {
+                try {
+                    this.close();
+                } catch {
+                    // Preserve the original shutdown failure.
+                }
+                return rejectedPromise(err);
+            }
+            // Async adoption (see settleAfterFlush): safe for a
+            // frozen/sealed pending under a poisoned species, and a
+            // failing redundant close is swallowed so the original
+            // shutdown success/failure is preserved exactly.
+            return guardPromise(settleAfterFlush(pending, () => {
+                try {
+                    this.close();
+                } catch {
+                    // Preserve the original shutdown outcome.
+                }
+            }));
+        }
+    }
+    FileLogger.prototype[Symbol.toStringTag] = "VaelFileLogger";
+    defineDisposeMethods(
+        FileLogger.prototype,
+        function fileLoggerDispose() {
+            try {
+                this.flushSync();
+            } finally {
+                this.close();
+            }
+        },
+        function fileLoggerAsyncDispose() {
+            let pending = null;
+            try {
+                pending = this.flush();
+            } catch (err) {
+                this.close();
+                throw err;
+            }
+            return guardPromise(settleAfterFlush(pending, () => { this.close(); }));
+        },
+    );
+    freeze(FileLogger);
+    freeze(FileLogger.prototype);
+
     function createLogger(opts) {
-        const options = opts && typeof opts === "object" ? opts : {};
-        let provider = null;
-        if (options.provider !== undefined && options.provider !== null) {
-            provider = validateLogProvider(options.provider);
-        }
-        const bindings = create(null);
-        if (options.bindings && typeof options.bindings === "object") {
-            copyOwnData(bindings, options.bindings);
-        }
-        const redactor = options.redactor && typeof options.redactor.redact === "function"
-            ? options.redactor
-            : null;
-        const name = typeof options.name === "string" && options.name !== ""
-            ? options.name
-            : typeof options.target === "string" && options.target !== ""
-                ? options.target
-                : "vael";
-        return new Logger(name, bindings, provider, options.level, redactor);
+        return new Logger(opts && typeof opts === "object" ? opts : {});
     }
 
     function setDefaultProvider(provider, opts) {
@@ -1777,19 +3620,140 @@ function installVaelTelemetry(host, promiseHooks) {
         return resetProvider(logState);
     }
 
+    // ---------------------------------------------------------- global logger
+    function makeDefaultGlobalLogger() {
+        return new Logger("vael", null, null, undefined, null);
+    }
+    const lockedGlobalFacades = new makeWeakMap();
+    function lockedGlobalLoggerFacade(logger) {
+        let facade = weakMapGet(lockedGlobalFacades, logger);
+        if (facade) return facade;
+        // Frozen null-prototype read-only facade: delegates ONLY safe
+        // read/log methods, never `close`, `provider`, `flush`,
+        // `flushSync`, `shutdown`, or dispose symbols, so a locked
+        // FileLogger cannot be closed through `getGlobalLogger()`.
+        facade = create(null);
+        const delegate = (method) => (...args) => reflectApply(method, logger, args);
+        defineProperty(facade, "name", {
+            value: logger.name, writable: false, enumerable: true, configurable: false,
+        });
+        defineProperty(facade, "isLevelEnabled", {
+            value: delegate(logger.isLevelEnabled), writable: false, enumerable: true, configurable: false,
+        });
+        defineProperty(facade, "child", {
+            value: delegate(logger.child), writable: false, enumerable: true, configurable: false,
+        });
+        defineProperty(facade, "withContext", {
+            value: delegate(logger.withContext), writable: false, enumerable: true, configurable: false,
+        });
+        defineProperty(facade, "withBaggage", {
+            value: delegate(logger.withBaggage), writable: false, enumerable: true, configurable: false,
+        });
+        defineProperty(facade, "trace", {
+            value: delegate(logger.trace), writable: false, enumerable: true, configurable: false,
+        });
+        defineProperty(facade, "debug", {
+            value: delegate(logger.debug), writable: false, enumerable: true, configurable: false,
+        });
+        defineProperty(facade, "info", {
+            value: delegate(logger.info), writable: false, enumerable: true, configurable: false,
+        });
+        defineProperty(facade, "warn", {
+            value: delegate(logger.warn), writable: false, enumerable: true, configurable: false,
+        });
+        defineProperty(facade, "error", {
+            value: delegate(logger.error), writable: false, enumerable: true, configurable: false,
+        });
+        freeze(facade);
+        weakMapSet(lockedGlobalFacades, logger, facade);
+        return facade;
+    }
+    function getGlobalLogger() {
+        if (!globalLogger) globalLogger = makeDefaultGlobalLogger();
+        if (globalLoggerLocked || hostLockedInitially || logState.locked) {
+            // A locked global logger is read-only: freezing the
+            // instance means a guest assignment such as
+            // `getGlobalLogger().info = () => {}` cannot mute it,
+            // and the facade hides every lifecycle escape hatch.
+            try { freeze(globalLogger); } catch { /* best effort */ }
+            return lockedGlobalLoggerFacade(globalLogger);
+        }
+        return globalLogger;
+    }
+    function setGlobalLogger(logger, opts) {
+        if (hostLockedInitially || logState.locked || globalLoggerLocked) throw lockedError();
+        if (globalLoggerBusy) throw vetoedError();
+        if (!logger || typeof logger !== "object" || !weakHas(loggerBrand, logger)) {
+            throw typeErr("setGlobalLogger requires a Logger");
+        }
+        const options = opts && typeof opts === "object" ? opts : {};
+        const vetoEntry = ownDataValue(options, "veto");
+        const lockEntry = ownDataValue(opts, "lock");
+        const nextVeto = !vetoEntry.omit && typeof vetoEntry.value === "function"
+            ? vetoEntry.value
+            : null;
+        const lockNext = !lockEntry.omit && lockEntry.value === true;
+        globalLoggerBusy = true;
+        try {
+            const current = getGlobalLogger();
+            const veto = globalLoggerVeto;
+            if (veto && veto(logger, current) === false) throw vetoedError();
+            globalLogger = logger;
+            if (nextVeto) globalLoggerVeto = nextVeto;
+            if (lockNext) {
+                globalLoggerLocked = true;
+                try { freeze(logger); } catch { /* best effort */ }
+            }
+            return globalLogger;
+        } finally {
+            globalLoggerBusy = false;
+        }
+    }
+    function resetGlobalLogger() {
+        if (hostLockedInitially || logState.locked || globalLoggerLocked) throw lockedError();
+        if (globalLoggerBusy) throw vetoedError();
+        globalLoggerBusy = true;
+        try {
+            const current = getGlobalLogger();
+            const veto = globalLoggerVeto;
+            const next = makeDefaultGlobalLogger();
+            if (veto && veto(next, current) === false) throw vetoedError();
+            globalLogger = next;
+            globalLoggerVeto = null;
+            globalLoggerLocked = false;
+            return globalLogger;
+        } finally {
+            globalLoggerBusy = false;
+        }
+    }
+
     const logModule = freeze({
         __proto__: null,
         ConsoleProvider,
+        FileLogger,
+        FileProvider,
+        JsonProvider,
         LogLevel,
+        Logger,
         MemoryProvider,
         NoopProvider,
         SecretRedactor,
         TelemetryError,
+        createFileLogger,
+        createJsonLogger,
+        createLogFilter,
         createLogger,
         defineLogProvider,
         getDefaultProvider,
+        getGlobalLogger,
+        getLogFilter,
+        parseLogFilter,
         resetDefaultProvider,
+        resetGlobalLogger,
+        resetLogFilter,
         setDefaultProvider,
+        setGlobalLogger,
+        setLogFilter,
     });
 
     // --------------------------------------------------------------- vael:trace
@@ -1822,16 +3786,43 @@ function installVaelTelemetry(host, promiseHooks) {
         }
         const nameEntry = ownDataValue(spec, "name");
         const flushEntry = ownDataValue(spec, "flush");
+        const flushSyncEntry = ownDataValue(spec, "flushSync");
         const shutdownEntry = ownDataValue(spec, "shutdown");
         const flushFn = !flushEntry.omit && typeof flushEntry.value === "function" ? flushEntry.value : null;
+        const flushSyncFn = !flushSyncEntry.omit && typeof flushSyncEntry.value === "function" ? flushSyncEntry.value : null;
         const shutdownFn = !shutdownEntry.omit && typeof shutdownEntry.value === "function" ? shutdownEntry.value : null;
-        return brandTracerProvider({
+        const provider = {
             name: !nameEntry.omit && typeof nameEntry.value === "string" ? nameEntry.value : "custom-tracer-provider",
             onStart: onStartFn ? (r) => onStartFn(r) : undefined,
             onEnd: onEndFn ? (r) => onEndFn(r) : undefined,
-            flush: flushFn ? () => flushFn() : undefined,
+            flush: flushFn ? () => bootResolved(flushFn()) : () => resolvedPromise(),
+            flushSync: flushSyncFn ? () => { flushSyncFn(); } : () => {},
             shutdown: shutdownFn ? () => shutdownFn() : undefined,
-        });
+        };
+        if (symbolDispose) {
+            defineProperty(provider, symbolDispose, {
+                value: () => {
+                    provider.flushSync();
+                    if (shutdownFn) shutdownFn();
+                },
+                writable: true,
+                configurable: true,
+            });
+        }
+        if (symbolAsyncDispose) {
+            defineProperty(provider, symbolAsyncDispose, {
+                value: () => {
+                    provider.flushSync();
+                    const result = shutdownFn ? shutdownFn() : undefined;
+                    return isThenableResult(result)
+                        ? bootResolved(result)
+                        : resolvedPromise();
+                },
+                writable: true,
+                configurable: true,
+            });
+        }
+        return brandTracerProvider(provider);
     }
 
     class NoopTracerProvider {
@@ -1842,8 +3833,13 @@ function installVaelTelemetry(host, promiseHooks) {
 
         onStart() {}
         onEnd() {}
-        flush() {}
-        shutdown() {}
+        flush() {
+            return resolvedPromise();
+        }
+        flushSync() {}
+        shutdown() {
+            this._disposed = true;
+        }
     }
 
     const memoryTracerBacking = new makeWeakMap();
@@ -1869,9 +3865,16 @@ function installVaelTelemetry(host, promiseHooks) {
             if (backing) pushBounded(backing, detachedSnapshot(record));
         }
 
-        flush() {}
-        shutdown() {}
+        flush() {
+            return resolvedPromise();
+        }
+        flushSync() {}
+        shutdown() {
+            this._disposed = true;
+        }
     }
+    defineDisposeMethods(MemoryTracerProvider.prototype, providerSyncDispose, providerAsyncDispose);
+    defineDisposeMethods(NoopTracerProvider.prototype, providerSyncDispose, providerAsyncDispose);
     freeze(MemoryTracerProvider);
     freeze(MemoryTracerProvider.prototype);
     freeze(NoopTracerProvider);
@@ -1881,13 +3884,19 @@ function installVaelTelemetry(host, promiseHooks) {
         constructor(opts) {
             const options = opts && typeof opts === "object" ? opts : {};
             this.name = "console";
-            this._destination = options.destination !== undefined ? options.destination : "stderr";
+            const destinationEntry = ownDataValue(options, "destination");
+            this._destination = !destinationEntry.omit && destinationEntry.value !== undefined
+                ? destinationEntry.value
+                : "stderr";
             brandTracerProvider(this);
         }
 
         onStart() {}
 
         onEnd(record) {
+            if (!weakHas(tracerProviderBrand, this)) {
+                throw typeErr("ConsoleTracerProvider.onEnd requires a ConsoleTracerProvider receiver");
+            }
             const line = `${nativeStringify({
                 timestamp: dateToIsoString(new DateCtor(dateNow())),
                 kind: "span",
@@ -1906,9 +3915,15 @@ function installVaelTelemetry(host, promiseHooks) {
             else printLine(line, dest !== "stdout");
         }
 
-        flush() {}
-        shutdown() {}
+        flush() {
+            return resolvedPromise();
+        }
+        flushSync() {}
+        shutdown() {
+            this._disposed = true;
+        }
     }
+    defineDisposeMethods(ConsoleTracerProvider.prototype, providerSyncDispose, providerAsyncDispose);
     freeze(ConsoleTracerProvider);
     freeze(ConsoleTracerProvider.prototype);
 
@@ -1918,7 +3933,7 @@ function installVaelTelemetry(host, promiseHooks) {
     }
     function activeContext() {
         const store = activeStore();
-        if (!store) return null;
+        if (!store || !store.context) return null;
         return freeze({
             __proto__: null,
             traceId: store.context.traceId,
@@ -1930,13 +3945,79 @@ function installVaelTelemetry(host, promiseHooks) {
     }
     function getActiveSpan() {
         const store = activeStore();
-        return store ? store.span : null;
+        return store && store.span ? store.span : null;
+    }
+    // Validates/normalizes a plain TraceContext-like object (hex ids,
+    // flags range, tracestate) into a frozen context, or `null`.
+    function normalizeTraceContext(ctx) {
+        if (!ctx || typeof ctx !== "object" || arrayIsArray(ctx)) return null;
+        const traceIdEntry = ownDataValue(ctx, "traceId");
+        const spanIdEntry = ownDataValue(ctx, "spanId");
+        if (traceIdEntry.omit || spanIdEntry.omit) return null;
+        const traceId = traceIdEntry.value;
+        const spanId = spanIdEntry.value;
+        if (!isHexLower(traceId, 32) || isAllZero(traceId)) return null;
+        if (!isHexLower(spanId, 16) || isAllZero(spanId)) return null;
+        let traceFlags = 1;
+        const flagsEntry = ownDataValue(ctx, "traceFlags");
+        if (!flagsEntry.omit && flagsEntry.value !== undefined) {
+            const flags = flagsEntry.value;
+            if (typeof flags !== "number" || !numberIsInteger(flags) || flags < 0 || flags > 255) {
+                return null;
+            }
+            traceFlags = flags;
+        }
+        let tracestate;
+        const stateEntry = ownDataValue(ctx, "tracestate");
+        if (!stateEntry.omit && stateEntry.value !== undefined && stateEntry.value !== null) {
+            tracestate = normalizeTracestate(stateEntry.value) || undefined;
+        }
+        const parentEntry = ownDataValue(ctx, "parentSpanId");
+        let parentSpanId;
+        if (!parentEntry.omit && parentEntry.value !== undefined) {
+            if (typeof parentEntry.value !== "string"
+                || !isHexLower(parentEntry.value, 16)
+                || isAllZero(parentEntry.value)) {
+                return null;
+            }
+            parentSpanId = parentEntry.value;
+        }
+        return freeze({
+            __proto__: null,
+            traceId,
+            spanId,
+            traceFlags,
+            sampled: (traceFlags & 1) === 1,
+            tracestate,
+            parentSpanId,
+        });
+    }
+    // Runs `fn` under an explicit trace context/span (or none for `null`),
+    // preserving any enclosing baggage. Propagates across `await` via the
+    // shared intrinsic carrier.
+    function withContext(ctx, fn) {
+        if (typeof fn !== "function") throw typeErr("withContext requires a callback function");
+        let span = null;
+        let context = null;
+        if (ctx !== null && ctx !== undefined) {
+            if (weakHas(spanBrand, ctx)) {
+                span = ctx;
+                context = ctx.context();
+            } else {
+                context = normalizeTraceContext(ctx);
+                if (!context) {
+                    throw typeErr("withContext requires a TraceContext, Span, or null");
+                }
+            }
+        }
+        const store = makeTelemetryStore(span, context, undefined);
+        return passthroughDerived(carrierRun(store, fn, undefined, []));
     }
 
     function isHexLower(text, length) {
         if (typeof text !== "string" || text.length !== length) return false;
         for (let i = 0; i < text.length; i += 1) {
-            const c = text.charCodeAt(i);
+            const c = stringCharCodeAt(text, i);
             const digit = c >= 0x30 && c <= 0x39;
             const lower = c >= 0x61 && c <= 0x66;
             if (!digit && !lower) return false;
@@ -1945,7 +4026,7 @@ function installVaelTelemetry(host, promiseHooks) {
     }
     function hasControlChars(text) {
         for (let i = 0; i < text.length; i += 1) {
-            const c = text.charCodeAt(i);
+            const c = stringCharCodeAt(text, i);
             if (c <= 0x20 || c === 0x7f) return true;
         }
         return false;
@@ -1969,7 +4050,8 @@ function installVaelTelemetry(host, promiseHooks) {
         if (!isHexLower(traceId, 32) || isAllZero(traceId)) return null;
         if (!isHexLower(spanId, 16) || isAllZero(spanId)) return null;
         if (!isHexLower(flags, 2)) return null;
-        const traceFlags = parseInt(flags, 16);
+        const traceFlags = hexValue(stringCharCodeAt(flags, 0)) * 16
+            + hexValue(stringCharCodeAt(flags, 1));
         return freeze({
             __proto__: null,
             version: "00",
@@ -1982,8 +4064,8 @@ function installVaelTelemetry(host, promiseHooks) {
 
     function isValidTracestateKey(key) {
         if (typeof key !== "string" || key.length === 0 || key.length > 256) return false;
-        return /^[a-z][_0-9a-z\-*/]{0,255}$/.test(key)
-            || /^[a-z0-9][_0-9a-z\-*/]{0,240}@[a-z][_0-9a-z\-*/]{0,13}$/.test(key);
+        return regexpTest(/^[a-z][_0-9a-z\-*/]{0,255}$/, key)
+            || regexpTest(/^[a-z0-9][_0-9a-z\-*/]{0,240}@[a-z][_0-9a-z\-*/]{0,13}$/, key);
     }
     function isValidTracestateValue(value) {
         if (typeof value !== "string" || value.length === 0 || value.length > 256) return false;
@@ -1992,7 +4074,7 @@ function installVaelTelemetry(host, promiseHooks) {
         // of the value (list parsing trims it around commas).
         if (stringEndsWith(value, " ") || stringEndsWith(value, "\t")) return false;
         for (let i = 0; i < value.length; i += 1) {
-            const c = value.charCodeAt(i);
+            const c = stringCharCodeAt(value, i);
             const ok = (c >= 0x20 && c <= 0x2b) || (c >= 0x2d && c <= 0x3c)
                 || (c >= 0x3d && c <= 0x7e);
             if (!ok || c === 0x3d) return false;
@@ -2004,19 +4086,20 @@ function installVaelTelemetry(host, promiseHooks) {
         if (typeof header !== "string") return null;
         if (utf8ByteLengthCapped(header, 512) > 512) return null;
         for (let i = 0; i < header.length; i += 1) {
-            const c = header.charCodeAt(i);
+            const c = stringCharCodeAt(header, i);
             if (c === 0x7f || (c < 0x20 && c !== 0x09)) return null;
             if (c > 0x7e) return null;
         }
         const rawPairs = stringSplit(header, ",");
         const out = create(null);
         let members = 0;
-        for (const rawPair of rawPairs) {
+        for (let pi = 0; pi < rawPairs.length; pi += 1) {
+            const rawPair = rawPairs[pi];
             const pair = stringReplace(rawPair, /^[ \t]+|[ \t]+$/g, "");
             if (pair === "") continue;
             members += 1;
             if (members > 32) return null;
-            const eq = pair.indexOf("=");
+            const eq = stringIndexOf(pair, "=", 0);
             if (eq <= 0) return null;
             const key = stringSlice(pair, 0, eq);
             const value = stringSlice(pair, eq + 1);
@@ -2037,7 +4120,8 @@ function installVaelTelemetry(host, promiseHooks) {
         if (keys.length > 32) return null;
         const out = create(null);
         let total = 0;
-        for (const key of keys) {
+        for (let ki = 0; ki < keys.length; ki += 1) {
+            const key = keys[ki];
             if (!isValidTracestateKey(key)) return null;
             const entry = ownDataValue(input, key);
             if (entry.omit || !isValidTracestateValue(entry.value)) return null;
@@ -2060,18 +4144,25 @@ function installVaelTelemetry(host, promiseHooks) {
 
     function formatTraceparent(ctx) {
         if (!ctx || typeof ctx !== "object") throw typeErr("formatTraceparent requires a trace context");
-        const { traceId, spanId } = ctx;
-        const traceFlags = ctx.traceFlags === undefined ? 1 : ctx.traceFlags;
+        const traceIdEntry = ownDataValue(ctx, "traceId");
+        const spanIdEntry = ownDataValue(ctx, "spanId");
+        const traceId = traceIdEntry.omit ? undefined : traceIdEntry.value;
+        const spanId = spanIdEntry.omit ? undefined : spanIdEntry.value;
+        const flagsEntry = ownDataValue(ctx, "traceFlags");
+        const traceFlags = flagsEntry.omit || flagsEntry.value === undefined ? 1 : flagsEntry.value;
         if (!isHexLower(traceId, 32) || isAllZero(traceId)) {
             throw typeErr("traceId must be 32 lowercase hex characters and non-zero");
         }
         if (!isHexLower(spanId, 16) || isAllZero(spanId)) {
             throw typeErr("spanId must be 16 lowercase hex characters and non-zero");
         }
-        if (!Number.isInteger(traceFlags) || traceFlags < 0 || traceFlags > 255) {
+        if (!numberIsInteger(traceFlags) || traceFlags < 0 || traceFlags > 255) {
             throw typeErr("traceFlags must be an integer in [0, 255]");
         }
-        return `00-${traceId}-${spanId}-${stringPadStart(traceFlags.toString(16), 2, "0")}`;
+        const hexDigits = "0123456789abcdef";
+        const flagsHex = stringSlice(hexDigits, traceFlags >> 4, (traceFlags >> 4) + 1)
+            + stringSlice(hexDigits, traceFlags & 0x0f, (traceFlags & 0x0f) + 1);
+        return `00-${traceId}-${spanId}-${flagsHex}`;
     }
 
     function headerGet(headers, name) {
@@ -2085,18 +4176,28 @@ function installVaelTelemetry(host, promiseHooks) {
             }
         }
         if (arrayIsArray(headers)) {
-            for (const entry of headers) {
-                if (arrayIsArray(entry) && stringToLowerCase(StringCtor(entry[0])) === name) {
-                    return entry[1] === undefined ? undefined : StringCtor(entry[1]);
+            for (let i = 0; i < headers.length; i += 1) {
+                const entry = ownDataValue(headers, i);
+                if (entry.omit || !arrayIsArray(entry.value)) continue;
+                const nameEntry = ownDataValue(entry.value, 0);
+                if (!nameEntry.omit && stringToLowerCase(StringCtor(nameEntry.value)) === name) {
+                    const valueEntry = ownDataValue(entry.value, 1);
+                    return valueEntry.omit || valueEntry.value === undefined
+                        ? undefined
+                        : StringCtor(valueEntry.value);
                 }
             }
             return undefined;
         }
         if (typeof headers === "object") {
-            for (const key of objectKeys(headers)) {
+            const headerKeys = objectKeys(headers);
+            for (let i = 0; i < headerKeys.length; i += 1) {
+                const key = headerKeys[i];
                 if (stringToLowerCase(key) === name) {
-                    const value = headers[key];
-                    return value === undefined ? undefined : StringCtor(value);
+                    const valueEntry = ownDataValue(headers, key);
+                    return valueEntry.omit || valueEntry.value === undefined
+                        ? undefined
+                        : StringCtor(valueEntry.value);
                 }
             }
         }
@@ -2116,15 +4217,21 @@ function installVaelTelemetry(host, promiseHooks) {
         }
         const out = [];
         if (arrayIsArray(headers)) {
-            for (const entry of headers) {
-                if (arrayIsArray(entry) && stringToLowerCase(StringCtor(entry[0])) === name) {
-                    arrayPush(out, entry[1] === undefined ? "" : StringCtor(entry[1]));
+            for (let i = 0; i < headers.length; i += 1) {
+                const rowEntry = ownDataValue(headers, i);
+                if (rowEntry.omit || !arrayIsArray(rowEntry.value)) continue;
+                const nameEntry = ownDataValue(rowEntry.value, 0);
+                if (!nameEntry.omit && stringToLowerCase(StringCtor(nameEntry.value)) === name) {
+                    const valueEntry = ownDataValue(rowEntry.value, 1);
+                    arrayPush(out, valueEntry.omit || valueEntry.value === undefined ? "" : StringCtor(valueEntry.value));
                 }
             }
             return out;
         }
         if (typeof headers === "object") {
-            for (const key of objectKeys(headers)) {
+            const headerKeys = objectKeys(headers);
+            for (let i = 0; i < headerKeys.length; i += 1) {
+                const key = headerKeys[i];
                 if (stringToLowerCase(key) === name) {
                     const entry = ownDataValue(headers, key);
                     if (!entry.omit && entry.value !== undefined) arrayPush(out, StringCtor(entry.value));
@@ -2153,7 +4260,9 @@ function installVaelTelemetry(host, promiseHooks) {
             }
             return;
         }
-        for (const key of objectKeys(headers)) {
+        const deleteKeys = objectKeys(headers);
+        for (let i = 0; i < deleteKeys.length; i += 1) {
+            const key = deleteKeys[i];
             if (stringToLowerCase(key) === name) {
                 try { delete headers[key]; } catch { /* frozen carrier */ }
             }
@@ -2209,7 +4318,8 @@ function installVaelTelemetry(host, promiseHooks) {
         } catch {
             return target;
         }
-        const state = normalizeTracestate(context.tracestate);
+        const stateEntry = ownDataValue(context, "tracestate");
+        const state = normalizeTracestate(stateEntry.omit ? undefined : stateEntry.value);
         const serialized = state ? serializeTracestate(state) : "";
         // Replace, never append alongside: drop differently-cased or repeated
         // existing fields first, then write the canonical lowercase names.
@@ -2246,6 +4356,83 @@ function installVaelTelemetry(host, promiseHooks) {
     const spanStateMap = new makeWeakMap();
     function spanRecordOf(span) {
         return weakMapGet(spanStateMap, span);
+    }
+    // Validates an optional span-event timestamp (string | epoch-ms number
+    // | Date) into an ISO string; `undefined` means "now". Invalid types,
+    // non-finite numbers, unparseable strings, and NaN/invalid Dates throw
+    // TypeError instead of silently landing on the record.
+    function spanTimestampArg(timestamp) {
+        if (timestamp === undefined) return dateToIsoString(new DateCtor(dateNow()));
+        try {
+            if (typeof timestamp === "number") {
+                if (!nativeIsFinite(timestamp)) throw typeErr("invalid span timestamp");
+                return dateToIsoString(new DateCtor(timestamp));
+            }
+            if (typeof timestamp === "string") {
+                return dateToIsoString(new DateCtor(timestamp));
+            }
+            if (timestamp instanceof DateCtor) {
+                return dateToIsoString(timestamp);
+            }
+        } catch (err) {
+            if (err instanceof NativeTypeError) throw err;
+            throw typeErr("invalid span timestamp");
+        }
+        throw typeErr("invalid span timestamp");
+    }
+    // Reads `key` from an arbitrary thrown value without invoking getters
+    // (own data descriptors first; direct read only as a guarded fallback
+    // for prototype-provided fields such as `name`).
+    function safeErrorField(error, key) {
+        if (!error || (typeof error !== "object" && typeof error !== "function")) {
+            return { present: false, value: undefined };
+        }
+        // Walk the chain reading data descriptors only. An own
+        // accessor (hostile getter) is never invoked, and an own
+        // property shadows any prototype value.
+        let cur = error;
+        while (cur !== null && cur !== undefined) {
+            let desc = null;
+            try {
+                desc = getOwnPropertyDescriptor(cur, key);
+            } catch {
+                return { present: false, value: undefined };
+            }
+            if (desc) {
+                if (hasOwn(desc, "value")) {
+                    return desc.value !== undefined
+                        ? { present: true, value: desc.value }
+                        : { present: false, value: undefined };
+                }
+                // Accessor: never invoke a hostile own getter. The
+                // single exception is a genuine Error instance's
+                // lazy `stack` accessor (V8 installs it as an own
+                // accessor), which cannot be read any other way.
+                if (key === "stack" && cur === error
+                    && typeof desc.get === "function") {
+                    let genuineError = false;
+                    try {
+                        genuineError = error instanceof NativeError;
+                    } catch {
+                        genuineError = false;
+                    }
+                    if (genuineError) {
+                        try {
+                            return { present: true, value: reflectApply(desc.get, error, []) };
+                        } catch {
+                            return { present: false, value: undefined };
+                        }
+                    }
+                }
+                return { present: false, value: undefined };
+            }
+            try {
+                cur = objectGetPrototypeOf(cur);
+            } catch {
+                return { present: false, value: undefined };
+            }
+        }
+        return { present: false, value: undefined };
     }
     class Span {
         constructor(record) {
@@ -2292,7 +4479,9 @@ function installVaelTelemetry(host, promiseHooks) {
         setAttributes(attributes) {
             if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (attributes && typeof attributes === "object") {
-                for (const key of objectKeys(attributes)) {
+                const attrKeys = objectKeys(attributes);
+                for (let i = 0; i < attrKeys.length; i += 1) {
+                    const key = attrKeys[i];
                     const entry = ownDataValue(attributes, key);
                     if (!entry.omit) this.setAttribute(key, entry.value);
                 }
@@ -2300,13 +4489,14 @@ function installVaelTelemetry(host, promiseHooks) {
             return this;
         }
 
-        addEvent(name, attributes) {
+        addEvent(name, attributes, timestamp) {
             if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (spanRecordOf(this).ended) return this;
+            const iso = spanTimestampArg(timestamp);
             if (spanRecordOf(this).events.length >= 64) return this;
             arrayPush(spanRecordOf(this).events, {
                 name: cleanMessage(StringCtor(name), defaultRedactor),
-                timestamp: dateToIsoString(new DateCtor(dateNow())),
+                timestamp: iso,
                 attributes: attributes ? boundedFields(attributes, defaultRedactor) : create(null),
             });
             return this;
@@ -2319,36 +4509,99 @@ function installVaelTelemetry(host, promiseHooks) {
             return this;
         }
 
-        recordException(error) {
+        recordException(error, opts) {
             if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (spanRecordOf(this).ended) return this;
+            const options = opts && typeof opts === "object" ? opts : {};
+            const escapedEntry = ownDataValue(options, "escaped");
+            const escaped = !escapedEntry.omit && escapedEntry.value === true;
+            const setStatusEntry = ownDataValue(options, "setStatus");
+            const setStatus = setStatusEntry.omit ? true : setStatusEntry.value !== false;
+            const timestampEntry = ownDataValue(options, "timestamp");
+            const timestamp = timestampEntry.omit ? undefined : timestampEntry.value;
+            const messageField = safeErrorField(error, "message");
+            const typeField = safeErrorField(error, "name");
+            const stackField = safeErrorField(error, "stack");
+            const codeField = safeErrorField(error, "code");
             let message;
-            let type;
-            if (error && typeof error === "object") {
-                message = typeof error.message === "string" ? error.message : StringCtor(error);
-                type = typeof error.name === "string" ? error.name : "Error";
+            if (messageField.present && typeof messageField.value === "string") {
+                message = messageField.value;
             } else {
-                message = StringCtor(error);
-                type = "Error";
+                try {
+                    message = StringCtor(error);
+                } catch {
+                    message = "Error";
+                }
             }
-            this.addEvent("exception", {
-                "exception.message": cleanMessage(message, defaultRedactor),
-                "exception.type": stripControl(type),
-            });
-            spanRecordOf(this).status = { code: "error", message: cleanMessage(message, defaultRedactor) };
+            const type = typeField.present && typeof typeField.value === "string" && typeField.value !== ""
+                ? typeField.value
+                : "Error";
+            const cleanMsg = cleanMessage(message, defaultRedactor);
+            const attrs = create(null);
+            // Core exception fields are inserted FIRST so extra
+            // attributes (capped to the remaining slots) can never
+            // evict them. URL scrubbing runs BEFORE truncation.
+            attrs["exception.type"] = truncateBytesNoSuffix(
+                stripControl(scrubUrlText(defaultRedactor.redact(type))), 256,
+            );
+            attrs["exception.message"] = cleanMsg;
+            let coreCount = 2;
+            if (stackField.present && typeof stackField.value === "string") {
+                // Cap the raw stack BEFORE redactor/scrubber work.
+                const cappedStack = truncateBytesNoSuffix(stackField.value, 8192);
+                const scrubbed = stripControl(
+                    scrubUrlText(defaultRedactor.redact(cappedStack)),
+                );
+                attrs["exception.stacktrace"] = truncateUtf8(scrubbed, 4096);
+                coreCount += 1;
+            }
+            if (escaped) {
+                attrs["exception.escaped"] = true;
+                coreCount += 1;
+            }
+            if (codeField.present && typeof codeField.value === "string") {
+                const scrubbed = stripControl(scrubUrlText(defaultRedactor.redact(codeField.value)));
+                attrs["error.code"] = truncateBytesNoSuffix(scrubbed, 256);
+                coreCount += 1;
+            } else if (codeField.present && typeof codeField.value === "number"
+                && nativeIsFinite(codeField.value)) {
+                attrs["error.code"] = codeField.value;
+                coreCount += 1;
+            }
+            const extraEntry = ownDataValue(options, "attributes");
+            if (!extraEntry.omit && extraEntry.value && typeof extraEntry.value === "object") {
+                const extra = boundedFields(extraEntry.value, defaultRedactor);
+                const extraKeys = objectKeys(extra);
+                for (let i = 0; i < extraKeys.length; i += 1) {
+                    const key = extraKeys[i];
+                    if (key === "exception.type" || key === "exception.message"
+                        || key === "exception.stacktrace" || key === "exception.escaped"
+                        || key === "error.code") continue;
+                    if (objectKeys(attrs).length >= MAX_ATTRS) break;
+                    attrs[key] = extra[key];
+                }
+            }
+            this.addEvent("exception", attrs, timestamp);
+            if (setStatus) {
+                spanRecordOf(this).status = { code: "error", message: cleanMsg };
+            }
             return this;
+        }
+
+        startChild(name, opts) {
+            if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
+            const record = spanRecordOf(this);
+            const merged = create(null);
+            if (opts && typeof opts === "object") copyOwnData(merged, opts);
+            merged.parent = this;
+            return startSpanWithScope(name, merged, record.scope);
         }
 
         run(fn) {
             if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (typeof fn !== "function") throw typeErr("span.run(fn) requires a function");
-            const store = {
-                __proto__: null,
-                __vaelTelemetrySpan: true,
-                span: this,
-                context: this.context(),
-            };
-            return carrierRun(store, fn, undefined, []);
+            const store = makeTelemetryStore(this, this.context(), undefined);
+            return passthroughDerived(carrierRun(store, fn, undefined, []));
         }
 
         end() {
@@ -2370,7 +4623,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 tracestate: record.tracestate,
                 status: freeze(objectAssign({}, record.status)),
                 attributes: detachedSnapshot(record.attributes),
-                events: freeze(record.events.map((e) => freeze({
+                events: freeze(arrayMap(record.events, (e) => freeze({
                     __proto__: null,
                     name: e.name,
                     timestamp: e.timestamp,
@@ -2379,6 +4632,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 startTime: record.startTime,
                 endTime: dateToIsoString(new DateCtor(now)),
                 durationMs: record.durationMs,
+                scope: record.scope,
             });
             const dispatch = currentDispatch(traceState);
             try {
@@ -2405,36 +4659,71 @@ function installVaelTelemetry(host, promiseHooks) {
     freeze(Span);
     freeze(Span.prototype);
 
-    function resolveParent(opts) {
+    function resolveParent(opts, depth) {
         const options = opts && typeof opts === "object" ? opts : {};
-        if (hasOwn(options, "parent") && options.parent !== undefined) {
-            const parent = options.parent;
+        if (hasOwn(options, "parent")) {
+            const parentEntryAll = ownDataValue(options, "parent");
+            if (!parentEntryAll.omit && parentEntryAll.value !== undefined) {
+            const parent = parentEntryAll.value;
             if (parent === null) return null;
             if (typeof parent === "string") return parseTraceparent(parent);
             if (typeof parent === "object") {
-                if (typeof parent.context === "function") {
-                    let ctx = null;
-                    try { ctx = parent.context(); } catch { return null; }
-                    return resolveParent({ parent: ctx });
-                }
-                if (typeof parent.traceId === "string" && typeof parent.spanId === "string") {
-                    if (!isHexLower(parent.traceId, 32) || isAllZero(parent.traceId)) return null;
-                    if (!isHexLower(parent.spanId, 16) || isAllZero(parent.spanId)) return null;
-                    let flags = 1;
-                    if (parent.traceFlags !== undefined) {
-                        if (!Number.isInteger(parent.traceFlags)
-                            || parent.traceFlags < 0 || parent.traceFlags > 255) return null;
-                        flags = parent.traceFlags;
-                    }
-                    const state = normalizeTracestate(parent.tracestate);
+                if (weakHas(spanBrand, parent)) {
+                    const parentRecord = spanRecordOf(parent);
                     return freeze({
                         __proto__: null,
-                        traceId: parent.traceId,
-                        spanId: parent.spanId,
-                        parentSpanId: parent.parentSpanId
-                            && typeof parent.parentSpanId === "string"
-                            ? parent.parentSpanId
-                            : parent.spanId,
+                        traceId: parentRecord.traceId,
+                        spanId: parentRecord.spanId,
+                        parentSpanId: parentRecord.spanId,
+                        traceFlags: parentRecord.traceFlags,
+                        sampled: (parentRecord.traceFlags & 1) === 1,
+                        tracestate: parentRecord.tracestate,
+                        scope: parentRecord.scope,
+                    });
+                }
+                const contextEntry = ownDataValue(parent, "context");
+                if (!contextEntry.omit && typeof contextEntry.value === "function") {
+                    // Cap `.context()` unwrapping at depth 1 so a
+                    // self-returning `{ context() { return this; } }`
+                    // yields `null` instead of unbounded recursion.
+                    if (depth && depth >= 1) return null;
+                    let ctx = null;
+                    try { ctx = reflectApply(contextEntry.value, parent, []); } catch { return null; }
+                    return resolveParent({ parent: ctx }, (depth || 0) + 1);
+                }
+                const traceIdEntry = ownDataValue(parent, "traceId");
+                const spanIdEntry = ownDataValue(parent, "spanId");
+                if (!traceIdEntry.omit && typeof traceIdEntry.value === "string"
+                    && !spanIdEntry.omit && typeof spanIdEntry.value === "string") {
+                    if (!isHexLower(traceIdEntry.value, 32) || isAllZero(traceIdEntry.value)) return null;
+                    if (!isHexLower(spanIdEntry.value, 16) || isAllZero(spanIdEntry.value)) return null;
+                    let flags = 1;
+                    const flagsEntry = ownDataValue(parent, "traceFlags");
+                    if (!flagsEntry.omit && flagsEntry.value !== undefined) {
+                        if (typeof flagsEntry.value !== "number"
+                            || !numberIsInteger(flagsEntry.value)
+                            || flagsEntry.value < 0 || flagsEntry.value > 255) return null;
+                        flags = flagsEntry.value;
+                    }
+                    const ppsEntry = ownDataValue(parent, "parentSpanId");
+                    let parentSpanId = spanIdEntry.value;
+                    if (!ppsEntry.omit && ppsEntry.value !== undefined) {
+                        if (typeof ppsEntry.value !== "string"
+                            || !isHexLower(ppsEntry.value, 16)
+                            || isAllZero(ppsEntry.value)) {
+                            return null;
+                        }
+                        parentSpanId = ppsEntry.value;
+                    }
+                    const tracestateEntry = ownDataValue(parent, "tracestate");
+                    const state = normalizeTracestate(
+                        tracestateEntry.omit ? undefined : tracestateEntry.value,
+                    );
+                    return freeze({
+                        __proto__: null,
+                        traceId: traceIdEntry.value,
+                        spanId: spanIdEntry.value,
+                        parentSpanId,
                         traceFlags: flags,
                         sampled: (flags & 1) === 1,
                         tracestate: state || undefined,
@@ -2443,8 +4732,26 @@ function installVaelTelemetry(host, promiseHooks) {
                 return null;
             }
             return null;
+            }
         }
-        if (options.traceparent) return parseTraceparent(options.traceparent);
+        const traceparentEntry = ownDataValue(options, "traceparent");
+        if (!traceparentEntry.omit && traceparentEntry.value) {
+            return parseTraceparent(traceparentEntry.value);
+        }
+        const store = activeStore();
+        if (store && store.span && weakHas(spanBrand, store.span)) {
+            const activeRecord = spanRecordOf(store.span);
+            return freeze({
+                __proto__: null,
+                traceId: activeRecord.traceId,
+                spanId: activeRecord.spanId,
+                parentSpanId: activeRecord.spanId,
+                traceFlags: activeRecord.traceFlags,
+                sampled: (activeRecord.traceFlags & 1) === 1,
+                tracestate: activeRecord.tracestate,
+                scope: activeRecord.scope,
+            });
+        }
         const active = activeContext();
         return active || null;
     }
@@ -2464,44 +4771,60 @@ function installVaelTelemetry(host, promiseHooks) {
     }
     function ratioSample(threshold, traceId) {
         if (!threshold || threshold === "0") return false;
-        const Big = typeof BigInt === "function" ? BigInt : null;
+        const Big = nativeBigInt;
         if (!Big) return false;
         const thresholdValue = Big(threshold);
         const limit = Big("9223372036854775808");
         if (thresholdValue >= limit) return true;
         if (thresholdValue <= Big("0")) return false;
-        const low = Big("0x" + traceId.slice(16)) & (limit - Big("1"));
+        const low = Big("0x" + stringSlice(traceId, 16)) & (limit - Big("1"));
         return low < thresholdValue;
     }
+    const DEFAULT_SCOPE = freeze({ __proto__: null, name: "vael:trace" });
+    function makeScopeObject(name, version) {
+        const scope = create(null);
+        scope.name = name;
+        if (version !== undefined) scope.version = version;
+        return freeze(scope);
+    }
     function startSpan(name, opts) {
+        return startSpanWithScope(name, opts, null);
+    }
+    function startSpanWithScope(name, opts, scopeOverride) {
         if (typeof name !== "string" || name === "") {
             throw typeErr("startSpan(name) requires a non-empty string name");
         }
         const options = opts && typeof opts === "object" ? opts : {};
         const parent = resolveParent(options);
+        const scope = scopeOverride
+            || (parent && parent.scope)
+            || DEFAULT_SCOPE;
         const traceId = parent ? parent.traceId : newTraceId();
         const spanId = newSpanId();
+        const sampledEntry = ownDataValue(options, "sampled");
         let traceFlags = 1;
         if (parent && typeof parent.traceFlags === "number") traceFlags = parent.traceFlags;
-        else if (options.sampled === false) traceFlags = 0;
+        else if (!sampledEntry.omit && sampledEntry.value === false) traceFlags = 0;
         const traceProvider = currentProvider(traceState);
         const samplerBinding = weakMapGet(providerSamplers, traceProvider);
         if (samplerBinding && samplerBinding.active !== false) {
             const isRoot = !parent;
-            if (!(isRoot && options.sampled === false)) {
+            if (!(isRoot && !sampledEntry.omit && sampledEntry.value === false)) {
                 const decision = samplerDecision(samplerBinding, traceId, isRoot);
                 if (decision === true) traceFlags = (traceFlags | 1) & 0xff;
                 else if (decision === false) traceFlags = traceFlags & ~1;
             }
         }
+        const kindEntry = ownDataValue(options, "kind");
+        const tracestateEntry = ownDataValue(options, "tracestate");
         const record = {
             name: cleanMessage(name, defaultRedactor),
-            kind: typeof options.kind === "string" ? options.kind : "internal",
+            kind: !kindEntry.omit && typeof kindEntry.value === "string" ? kindEntry.value : "internal",
             traceId,
             spanId,
             parentSpanId: parent ? parent.spanId : undefined,
             traceFlags,
-            tracestate: parent ? parent.tracestate : normalizeTracestate(options.tracestate),
+            tracestate: parent ? parent.tracestate : normalizeTracestate(tracestateEntry.omit ? undefined : tracestateEntry.value),
             attributes: create(null),
             events: [],
             status: { code: "unset", message: undefined },
@@ -2510,10 +4833,12 @@ function installVaelTelemetry(host, promiseHooks) {
             endTimeMs: null,
             durationMs: null,
             ended: false,
+            scope: scope && scope.name ? makeScopeObject(scope.name, scope.version) : DEFAULT_SCOPE,
         };
         const span = new Span(record);
-        if (options.attributes && typeof options.attributes === "object") {
-            span.setAttributes(options.attributes);
+        const attributesEntry = ownDataValue(options, "attributes");
+        if (!attributesEntry.omit && attributesEntry.value && typeof attributesEntry.value === "object") {
+            span.setAttributes(attributesEntry.value);
         }
         const dispatch = currentDispatch(traceState);
         if (dispatch.onStart) {
@@ -2527,45 +4852,41 @@ function installVaelTelemetry(host, promiseHooks) {
                 traceFlags,
                 attributes: freeze(objectAssign(create(null), record.attributes)),
                 startTime: record.startTime,
+                scope: record.scope,
             }));
         }
         return span;
     }
 
-    function withSpan(name, optsOrFn, maybeFn) {
-        let opts = {};
-        let fn;
+    function parseWithSpanArgs(optsOrFn, maybeFn) {
         if (typeof optsOrFn === "function") {
-            fn = optsOrFn;
-        } else {
-            opts = optsOrFn && typeof optsOrFn === "object" ? optsOrFn : {};
-            fn = maybeFn;
+            return { opts: {}, fn: optsOrFn };
         }
-        if (typeof fn !== "function") throw typeErr("withSpan requires a callback function");
-        const span = startSpan(name, opts);
-        const store = {
-            __proto__: null,
-            __vaelTelemetrySpan: true,
-            span,
-            context: span.context(),
+        return {
+            opts: optsOrFn && typeof optsOrFn === "object" ? optsOrFn : {},
+            fn: maybeFn,
         };
+    }
+    function withSpanInternal(name, opts, fn, scope) {
+        const span = startSpanWithScope(name, opts, scope);
+        const store = makeTelemetryStore(span, span.context(), undefined);
         let result;
         try {
             result = carrierRun(store, fn, undefined, [span]);
         } catch (error) {
-            span.recordException(error);
+            span.recordException(error, { escaped: true });
             span.end();
             throw error;
         }
-        if (result && typeof result.then === "function") {
+        if (isThenableResult(result)) {
             return bootPromiseThen(
-                promiseResolve(result),
+                bootResolved(result),
                 (value) => {
                     span.end();
                     return value;
                 },
                 (error) => {
-                    span.recordException(error);
+                    span.recordException(error, { escaped: true });
                     span.end();
                     throw error;
                 },
@@ -2573,6 +4894,78 @@ function installVaelTelemetry(host, promiseHooks) {
         }
         span.end();
         return result;
+    }
+    function withSpan(name, optsOrFn, maybeFn) {
+        const parsed = parseWithSpanArgs(optsOrFn, maybeFn);
+        if (typeof parsed.fn !== "function") throw typeErr("withSpan requires a callback function");
+        return withSpanInternal(name, parsed.opts, parsed.fn, null);
+    }
+
+    // ------------------------------------------------------------------ Tracer
+    const tracerBrand = new makeWeakSet();
+    const tracerStateMap = new makeWeakMap();
+    const tracerCache = new makeMap();
+    function cleanScopePart(text) {
+        return truncateBytesNoSuffix(stripControl(scrubUrlText(StringCtor(text))), 256);
+    }
+    class Tracer {
+        constructor(name, version) {
+            if (typeof name !== "string" || name === "") {
+                throw typeErr("getTracer(name) requires a non-empty string name");
+            }
+            const cleanName = cleanScopePart(name);
+            if (cleanName === "") {
+                throw typeErr("getTracer(name) requires a non-empty string name");
+            }
+            weakMapSet(tracerStateMap, this, {
+                name: cleanName,
+                version: version === undefined || version === null
+                    ? undefined
+                    : (cleanScopePart(version) || undefined),
+            });
+            weakAdd(tracerBrand, this);
+        }
+
+        get name() {
+            const state = weakMapGet(tracerStateMap, this);
+            return state ? state.name : "vael:trace";
+        }
+
+        get version() {
+            const state = weakMapGet(tracerStateMap, this);
+            return state ? state.version : undefined;
+        }
+
+        startSpan(name, opts) {
+            if (!weakHas(tracerBrand, this)) throw typeErr("Tracer method requires a Tracer receiver");
+            const state = weakMapGet(tracerStateMap, this);
+            return startSpanWithScope(name, opts, makeScopeObject(state.name, state.version));
+        }
+
+        withSpan(name, optsOrFn, maybeFn) {
+            if (!weakHas(tracerBrand, this)) throw typeErr("Tracer method requires a Tracer receiver");
+            const parsed = parseWithSpanArgs(optsOrFn, maybeFn);
+            if (typeof parsed.fn !== "function") throw typeErr("withSpan requires a callback function");
+            const state = weakMapGet(tracerStateMap, this);
+            return withSpanInternal(
+                name,
+                parsed.opts,
+                parsed.fn,
+                makeScopeObject(state.name, state.version),
+            );
+        }
+    }
+    Tracer.prototype[Symbol.toStringTag] = "VaelTracer";
+    freeze(Tracer);
+    freeze(Tracer.prototype);
+    function getTracer(name, version) {
+        const tracer = new Tracer(name, version);
+        const state = weakMapGet(tracerStateMap, tracer);
+        const key = state.name + "\u0000" + (state.version || "");
+        const cached = mapGet(tracerCache, key);
+        if (cached) return cached;
+        if (mapSize(tracerCache) < 512) mapSet(tracerCache, key, tracer);
+        return tracer;
     }
 
     function setTracerProvider(provider, opts) {
@@ -2904,12 +5297,7 @@ function installVaelTelemetry(host, promiseHooks) {
             return freeze({ __proto__: null, span, headers });
         },
         run(ticket, fn) {
-            const store = {
-                __proto__: null,
-                __vaelTelemetrySpan: true,
-                span: ticket.span,
-                context: ticket.span.context(),
-            };
+            const store = makeTelemetryStore(ticket.span, ticket.span.context(), undefined);
             return carrierRun(store, fn, undefined, []);
         },
         finish(ticket, isError, error) {
@@ -2928,7 +5316,8 @@ function installVaelTelemetry(host, promiseHooks) {
         if (autoDcSubscribed) return true;
         const mod = diagnosticsModule();
         if (!mod || typeof mod.TracingChannel !== "function") return false;
-        for (const channelName of autoChannels) {
+        for (let ci = 0; ci < autoChannels.length; ci += 1) {
+            const channelName = autoChannels[ci];
             try {
                 const channel = new mod.TracingChannel(StringCtor(channelName));
                 if (!channel || typeof channel.subscribe !== "function") continue;
@@ -3041,10 +5430,16 @@ function installVaelTelemetry(host, promiseHooks) {
             }
             autoPropagateTo = normalizedPropagateTo;
         }
-        if (arrayIsArray(options.channels) && options.channels.length > 0) {
-            autoChannels = options.channels
-                .filter((c) => typeof c === "string")
-                .map((c) => StringCtor(c));
+        const channelsEntry = ownDataValue(options, "channels");
+        if (!channelsEntry.omit && arrayIsArray(channelsEntry.value) && channelsEntry.value.length > 0) {
+            const picked = [];
+            for (let ci = 0; ci < channelsEntry.value.length; ci += 1) {
+                const channelEntry = ownDataValue(channelsEntry.value, ci);
+                if (!channelEntry.omit && typeof channelEntry.value === "string") {
+                    arrayPush(picked, StringCtor(channelEntry.value));
+                }
+            }
+            autoChannels = picked;
             if (autoChannels.length === 0) autoChannels = ["vael:fetch"];
         }
         // Wire the private fetch hook immediately: it needs no
@@ -3061,7 +5456,7 @@ function installVaelTelemetry(host, promiseHooks) {
         autoInstrumentation = freeze({
             __proto__: null,
             enabled: enabledNow,
-            channels: freeze(autoChannels.slice()),
+            channels: freeze(arraySlice(autoChannels)),
             disable() {
                 return disableAutoInstrumentation();
             },
@@ -3071,7 +5466,8 @@ function installVaelTelemetry(host, promiseHooks) {
 
     function disableAutoInstrumentation() {
         if (!autoWanted && !autoInstrumentation) return false;
-        for (const sub of autoSubscriptions) {
+        for (let si = 0; si < autoSubscriptions.length; si += 1) {
+            const sub = autoSubscriptions[si];
             try {
                 if (typeof sub.channel.unsubscribe === "function") {
                     sub.channel.unsubscribe(sub.handler);
@@ -3094,20 +5490,45 @@ function installVaelTelemetry(host, promiseHooks) {
         ConsoleTracerProvider,
         MemoryTracerProvider,
         NoopTracerProvider,
+        Span,
+        Tracer,
         activeContext,
         defineTracerProvider,
         disableAutoInstrumentation,
         enableAutoInstrumentation,
+        extractBaggage,
         extractTraceContext,
+        formatBaggage,
         formatTraceparent,
         getActiveSpan,
+        getBaggage,
+        getBaggageEntry,
+        getTracer,
         getTracerProvider,
+        injectBaggageHeader,
         injectTraceHeaders,
+        parseBaggage,
         parseTraceparent,
         parseTracestate,
         setTracerProvider,
         startSpan,
+        withBaggage,
+        withContext,
         withSpan,
+    });
+
+    const logJsonModule = freeze({
+        __proto__: null,
+        JsonProvider,
+        createJsonLogger,
+        formatJson,
+        formatNdjson,
+    });
+    const logFileModule = freeze({
+        __proto__: null,
+        FileLogger,
+        FileProvider,
+        createFileLogger,
     });
 
     // ------------------------------------------------------------ vael:metrics
@@ -3225,7 +5646,10 @@ function installVaelTelemetry(host, promiseHooks) {
         constructor(opts) {
             const options = opts && typeof opts === "object" ? opts : {};
             this.name = "console";
-            this._destination = options.destination !== undefined ? options.destination : "stderr";
+            const destinationEntry = ownDataValue(options, "destination");
+            this._destination = !destinationEntry.omit && destinationEntry.value !== undefined
+                ? destinationEntry.value
+                : "stderr";
             brandMeterProvider(this);
         }
 
@@ -3236,6 +5660,9 @@ function installVaelTelemetry(host, promiseHooks) {
         }
 
         flush() {
+            if (!weakHas(meterProviderBrand, this)) {
+                throw typeErr("ConsoleMeterProvider.flush requires a ConsoleMeterProvider receiver");
+            }
             const line = `${renderConsoleSummary(undefined, { format: "json" })}\n`;
             const dest = this._destination;
             if (typeof dest === "function") dest(line);
@@ -3292,14 +5719,15 @@ function installVaelTelemetry(host, promiseHooks) {
         if (!attrs || typeof attrs !== "object") return out;
         const keys = arraySort(objectKeys(attrs));
         let count = 0;
-        for (const rawKey of keys) {
+        for (let ki = 0; ki < keys.length; ki += 1) {
+            const rawKey = keys[ki];
             if (count >= MAX_LABELS) break;
             if (rawKey === "__overflow") continue;
             const entry = ownDataValue(attrs, rawKey);
             if (entry.omit) continue;
             const key = sanitizeLabelPart(rawKey, MAX_LABEL_KEY_BYTES);
             if (key === "" || key === "__proto__" || key === "__overflow") continue;
-            if (!PROM_LABEL_RE.test(key)) continue;
+            if (!regexpTest(PROM_LABEL_RE, key)) continue;
             count += 1;
             const rawValue = entry.value;
             out[key] = sanitizeLabelPart(
@@ -3313,7 +5741,10 @@ function installVaelTelemetry(host, promiseHooks) {
     function seriesKeyOf(labels) {
         const keys = arraySort(objectKeys(labels));
         const pairs = [];
-        for (const key of keys) arrayPush(pairs, [key, labels[key]]);
+        for (let i = 0; i < keys.length; i += 1) {
+            const keyEntry = ownDataValue(labels, keys[i]);
+            arrayPush(pairs, [keys[i], keyEntry.omit ? undefined : keyEntry.value]);
+        }
         return nativeStringify(pairs);
     }
 
@@ -3324,7 +5755,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 sum: 0,
                 min: Infinity,
                 max: -Infinity,
-                buckets: buckets.map((bound) => ({ bound, count: 0 })),
+                buckets: arrayMap(buckets, (bound) => ({ bound, count: 0 })),
             };
         }
         return { value: 0 };
@@ -3358,12 +5789,14 @@ function installVaelTelemetry(host, promiseHooks) {
             this.meter = meter;
             this.type = type;
             this.name = name;
-            this.description = opts && typeof opts.description === "string" ? opts.description : "";
-            this.unit = opts && typeof opts.unit === "string" ? opts.unit : "";
+            const descriptionEntry = ownDataValue(opts, "description");
+            const unitEntry = ownDataValue(opts, "unit");
+            this.description = !descriptionEntry.omit && typeof descriptionEntry.value === "string" ? descriptionEntry.value : "";
+            this.unit = !unitEntry.omit && typeof unitEntry.value === "string" ? unitEntry.value : "";
             weakMapSet(instrumentStateMap, this, {
                 registry,
                 noop: noop === true,
-                buckets: type === "histogram" ? normalizeBuckets(opts && opts.buckets) : null,
+                buckets: type === "histogram" ? normalizeBuckets(ownDataValue(opts, "buckets").value) : null,
                 series: new makeMap(),
                 callback: null,
             });
@@ -3376,7 +5809,7 @@ function installVaelTelemetry(host, promiseHooks) {
             let key = seriesKeyOf(labels);
             let series = mapGet(st.series, key);
             if (series) return { labels, entry: series };
-            if (st.series.size >= MAX_SERIES - 1) {
+            if (mapSize(st.series) >= MAX_SERIES - 1) {
                 regState(st.registry).cardinalityOverflow += 1;
                 labels = create(null);
                 labels.__overflow = "true";
@@ -3416,7 +5849,8 @@ function installVaelTelemetry(host, promiseHooks) {
                 data.sum += value;
                 if (value < data.min) data.min = value;
                 if (value > data.max) data.max = value;
-                for (const bucket of data.buckets) {
+                for (let bi = 0; bi < data.buckets.length; bi += 1) {
+                    const bucket = data.buckets[bi];
                     if (value <= bucket.bound) bucket.count += 1;
                 }
             }
@@ -3465,28 +5899,29 @@ function installVaelTelemetry(host, promiseHooks) {
     }
 
     function normalizeBuckets(buckets) {
-        if (!arrayIsArray(buckets) || buckets.length === 0) return DEFAULT_BUCKETS.slice();
-        const sorted = buckets.filter((b) => nativeIsFinite(b)).sort((a, b) => a - b);
+        if (!arrayIsArray(buckets) || buckets.length === 0) return arraySlice(DEFAULT_BUCKETS);
+        const sorted = arraySort(arrayFilter(buckets, (b) => nativeIsFinite(b)), (a, b) => a - b);
         const clean = [];
-        for (const b of sorted) {
+        for (let bi = 0; bi < sorted.length; bi += 1) {
+            const b = sorted[bi];
             if (clean.length === 0 || clean[clean.length - 1] !== b) arrayPush(clean, b);
             if (clean.length >= MAX_BUCKETS) break;
         }
-        return clean.length > 0 ? clean : DEFAULT_BUCKETS.slice();
+        return clean.length > 0 ? clean : arraySlice(DEFAULT_BUCKETS);
     }
 
     function obtainInstrument(registry, meter, type, name, opts) {
         if (typeof name !== "string" || name === "") {
             throw typeErr(`${type} requires a non-empty string name`);
         }
-        if (!PROM_NAME_RE.test(name)) {
+        if (!regexpTest(PROM_NAME_RE, name)) {
             throw typeErr(`invalid metric name: ${name}`);
         }
         const rst = regState(registry);
         const key = nativeStringify([meter, type, name]);
         let instrument = mapGet(rst.instruments, key);
         if (instrument) return instrument;
-        if (rst.instruments.size >= MAX_INSTRUMENTS) {
+        if (mapSize(rst.instruments) >= MAX_INSTRUMENTS) {
             rst.instrumentOverflow += 1;
             return new Instrument(registry, meter, type, name, opts, true);
         }
@@ -3504,8 +5939,10 @@ function installVaelTelemetry(host, promiseHooks) {
     class Meter {
         constructor(registry, name, opts) {
             this.name = name;
-            this.description = opts && typeof opts.description === "string" ? opts.description : "";
-            this.version = opts && typeof opts.version === "string" ? opts.version : undefined;
+            const descriptionEntry = ownDataValue(opts, "description");
+            const versionEntry = ownDataValue(opts, "version");
+            this.description = !descriptionEntry.omit && typeof descriptionEntry.value === "string" ? descriptionEntry.value : "";
+            this.version = !versionEntry.omit && typeof versionEntry.value === "string" ? versionEntry.value : undefined;
             weakMapSet(meterStateMap, this, { registry });
             weakAdd(meterBrand, this);
         }
@@ -3560,7 +5997,7 @@ function installVaelTelemetry(host, promiseHooks) {
         let meter = mapGet(rst.meters, meterName);
         if (!meter) {
             meter = new Meter(defaultRegistry, meterName, opts);
-            if (rst.meters.size < MAX_METERS) mapSet(rst.meters, meterName, meter);
+            if (mapSize(rst.meters) < MAX_METERS) mapSet(rst.meters, meterName, meter);
         }
         return meter;
     }
@@ -3581,7 +6018,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 if (!nativeIsFinite(value)) return;
                 let labels = sanitizeLabels(attrs);
                 let key = seriesKeyOf(labels);
-                if (!mapHas(collected, key) && collected.size >= MAX_SERIES - 1) {
+                if (!mapHas(collected, key) && mapSize(collected) >= MAX_SERIES - 1) {
                     labels = create(null);
                     labels.__overflow = "true";
                     key = seriesKeyOf(labels);
@@ -3605,18 +6042,22 @@ function installVaelTelemetry(host, promiseHooks) {
 
     function instrumentSnapshot(registry) {
         const out = [];
-        const instruments = arrayFrom(regState(registry).instruments.values()).sort((a, b) => {
+        const instruments = [];
+        mapForEach(regState(registry).instruments, (value) => { arrayPush(instruments, value); });
+        arraySort(instruments, (a, b) => {
             if (a.meter !== b.meter) return a.meter < b.meter ? -1 : 1;
             if (a.name !== b.name) return a.name < b.name ? -1 : 1;
             return a.type < b.type ? -1 : 1;
         });
-        for (const instrument of instruments) {
+        for (let ii = 0; ii < instruments.length; ii += 1) {
+            const instrument = instruments[ii];
             const seriesOut = [];
             if (instrument.type === "observableGauge") {
                 const collected = collectObservableSeries(instrument);
-                const keys = arrayFrom(collected.keys()).sort();
-                for (const key of keys) {
-                    const entry = collected.get(key);
+                const keys = sortedMapKeys(collected);
+                for (let ki = 0; ki < keys.length; ki += 1) {
+                    const key = keys[ki];
+                    const entry = mapGet(collected, key);
                     arrayPush(seriesOut, {
                         labels: objectAssign({}, entry.labels),
                         value: entry.value,
@@ -3624,9 +6065,10 @@ function installVaelTelemetry(host, promiseHooks) {
                 }
             } else {
                 const held = instrumentStateOf(instrument).series;
-                const keys = arrayFrom(held.keys()).sort();
-                for (const key of keys) {
-                    const entry = held.get(key);
+                const keys = sortedMapKeys(held);
+                for (let ki = 0; ki < keys.length; ki += 1) {
+                    const key = keys[ki];
+                    const entry = mapGet(held, key);
                     if (instrument.type === "histogram") {
                         const d = entry.data;
                         arrayPush(seriesOut, {
@@ -3635,7 +6077,7 @@ function installVaelTelemetry(host, promiseHooks) {
                             sum: d.sum,
                             min: d.count > 0 ? d.min : null,
                             max: d.count > 0 ? d.max : null,
-                            buckets: d.buckets.map((b) => ({
+                            buckets: arrayMap(d.buckets, (b) => ({
                                 bound: b.bound === Infinity ? "+Inf" : b.bound,
                                 count: b.count,
                             })),
@@ -3667,14 +6109,14 @@ function installVaelTelemetry(host, promiseHooks) {
         return freeze({
             __proto__: null,
             timestamp: dateToIsoString(new DateCtor(dateNow())),
-            instruments: freeze(instrumentSnapshot(registry).map((inst) => freeze({
+            instruments: freeze(arrayMap(instrumentSnapshot(registry), (inst) => freeze({
                 __proto__: null,
                 meter: inst.meter,
                 name: inst.name,
                 type: inst.type,
                 description: inst.description,
                 unit: inst.unit,
-                series: freeze(inst.series.map((s) => freeze({
+                series: freeze(arrayMap(inst.series, (s) => freeze({
                     __proto__: null,
                     labels: freeze(objectAssign(create(null), s.labels)),
                     value: s.value,
@@ -3683,7 +6125,7 @@ function installVaelTelemetry(host, promiseHooks) {
                     min: s.min,
                     max: s.max,
                     buckets: s.buckets
-                        ? freeze(s.buckets.map((b) => freeze({ __proto__: null, bound: b.bound, count: b.count })))
+                        ? freeze(arrayMap(s.buckets, (b) => freeze({ __proto__: null, bound: b.bound, count: b.count })))
                         : undefined,
                 }))),
             }))),
@@ -3696,14 +6138,24 @@ function installVaelTelemetry(host, promiseHooks) {
     }
 
     function escapeLabelValue(value) {
-        return StringCtor(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+        return stringReplace(
+            stringReplace(stringReplace(StringCtor(value), /\\/g, "\\\\"), /"/g, '\\"'),
+            /\n/g, "\\n",
+        );
     }
     function prometheusLabels(labels, extra) {
         const merged = objectAssign({}, labels);
         if (extra) objectAssign(merged, extra);
-        const keys = objectKeys(merged).filter((k) => PROM_LABEL_RE.test(k)).sort();
-        if (keys.length === 0) return "";
-        return `{${keys.map((k) => `${k}="${escapeLabelValue(merged[k])}"`).join(",")}}`;
+        const sortedKeys = arraySort(objectKeys(merged));
+        const parts = [];
+        for (let i = 0; i < sortedKeys.length; i += 1) {
+            const k = sortedKeys[i];
+            if (!regexpTest(PROM_LABEL_RE, k)) continue;
+            const entry = ownDataValue(merged, k);
+            arrayPush(parts, `${k}="${escapeLabelValue(entry.omit ? undefined : entry.value)}"`);
+        }
+        if (parts.length === 0) return "";
+        return `{${arrayJoin(parts, ",")}}`;
     }
     function formatMetricValue(value) {
         if (value === null || value === undefined) return "0";
@@ -3721,30 +6173,33 @@ function installVaelTelemetry(host, promiseHooks) {
         // deterministic snapshot order wins; later collisions are skipped
         // so no `# TYPE` name is ever declared twice.
         const declaredFamilies = new makeSet();
-        for (const instrument of snapshot) {
-            if (!PROM_NAME_RE.test(instrument.name)) continue;
+        for (let ii = 0; ii < snapshot.length; ii += 1) {
+            const instrument = snapshot[ii];
+            if (!regexpTest(PROM_NAME_RE, instrument.name)) continue;
             const familyNames = instrument.type === "histogram"
                 ? [instrument.name, `${instrument.name}_bucket`, `${instrument.name}_sum`, `${instrument.name}_count`]
                 : [instrument.name];
             let collides = false;
-            for (const family of familyNames) {
-                if (declaredFamilies.has(family)) {
+            for (let fi = 0; fi < familyNames.length; fi += 1) {
+                if (setHas(declaredFamilies, familyNames[fi])) {
                     collides = true;
                     break;
                 }
             }
             if (collides) continue;
-            for (const family of familyNames) setAdd(declaredFamilies, family);
+            for (let fi = 0; fi < familyNames.length; fi += 1) setAdd(declaredFamilies, familyNames[fi]);
             const promType = instrument.type === "histogram"
                 ? "histogram"
                 : instrument.type === "gauge" || instrument.type === "observableGauge"
                     ? "gauge"
                     : "counter";
-            if (instrument.description) out += `# HELP ${instrument.name} ${instrument.description.replace(/\n/g, " ")}\n`;
+            if (instrument.description) out += `# HELP ${instrument.name} ${stringReplace(instrument.description, /\n/g, " ")}\n`;
             out += `# TYPE ${instrument.name} ${promType}\n`;
-            for (const series of instrument.series) {
+            for (let si = 0; si < instrument.series.length; si += 1) {
+                const series = instrument.series[si];
                 if (instrument.type === "histogram") {
-                    for (const bucket of series.buckets) {
+                    for (let bi = 0; bi < series.buckets.length; bi += 1) {
+                        const bucket = series.buckets[bi];
                         const bound = bucket.bound === "+Inf" ? "+Inf" : StringCtor(bucket.bound);
                         out += `${instrument.name}_bucket${prometheusLabels(series.labels, { le: bound })} ${bucket.count}\n`;
                     }
@@ -3755,11 +6210,11 @@ function installVaelTelemetry(host, promiseHooks) {
                 }
             }
         }
-        if (rst.cardinalityOverflow > 0 && !declaredFamilies.has("vaelx_telemetry_metric_cardinality_overflow_total")) {
+        if (rst.cardinalityOverflow > 0 && !setHas(declaredFamilies, "vaelx_telemetry_metric_cardinality_overflow_total")) {
             out += "# TYPE vaelx_telemetry_metric_cardinality_overflow_total counter\n";
             out += `vaelx_telemetry_metric_cardinality_overflow_total ${rst.cardinalityOverflow}\n`;
         }
-        if (rst.instrumentOverflow > 0 && !declaredFamilies.has("vaelx_telemetry_metric_overflow_instruments_total")) {
+        if (rst.instrumentOverflow > 0 && !setHas(declaredFamilies, "vaelx_telemetry_metric_overflow_instruments_total")) {
             out += "# TYPE vaelx_telemetry_metric_overflow_instruments_total counter\n";
             out += `vaelx_telemetry_metric_overflow_instruments_total ${rst.instrumentOverflow}\n`;
         }
@@ -3769,17 +6224,23 @@ function installVaelTelemetry(host, promiseHooks) {
     function renderConsoleSummary(registryArg, optsArg) {
         let registry = registryArg;
         let opts = optsArg;
-        if (registryArg && typeof registryArg === "object"
-            && (registryArg.format === "pretty" || registryArg.format === "json"
-                || registryArg.format === "ndjson")
-            && !(registryArg instanceof MetricRegistry)
-            && !registryArg._registry && !registryArg.registry) {
-            opts = registryArg;
-            registry = undefined;
+        if (registryArg && typeof registryArg === "object") {
+            const argFormat = ownDataValue(registryArg, "format");
+            const argFormatValue = argFormat.omit ? undefined : argFormat.value;
+            if ((argFormatValue === "pretty" || argFormatValue === "json"
+                    || argFormatValue === "ndjson")
+                && !(registryArg instanceof MetricRegistry)
+                && ownDataValue(registryArg, "_registry").omit
+                && ownDataValue(registryArg, "registry").omit) {
+                opts = registryArg;
+                registry = undefined;
+            }
         }
         const options = opts && typeof opts === "object" ? opts : {};
         const snapshot = snapshotMetrics(registry);
-        if (options.format === "json" || options.format === "ndjson") {
+        const optionsFormat = ownDataValue(options, "format");
+        const optionsFormatValue = optionsFormat.omit ? undefined : optionsFormat.value;
+        if (optionsFormatValue === "json" || optionsFormatValue === "ndjson") {
             return nativeStringify({
                 timestamp: snapshot.timestamp,
                 kind: "metrics_summary",
@@ -3788,8 +6249,10 @@ function installVaelTelemetry(host, promiseHooks) {
             });
         }
         const lines = [`metrics_summary ${snapshot.timestamp}`];
-        for (const instrument of snapshot.instruments) {
-            for (const series of instrument.series) {
+        for (let ii = 0; ii < snapshot.instruments.length; ii += 1) {
+            const instrument = snapshot.instruments[ii];
+            for (let si = 0; si < instrument.series.length; si += 1) {
+                const series = instrument.series[si];
                 const labels = prometheusLabels(series.labels);
                 if (instrument.type === "histogram") {
                     arrayPush(lines, `${instrument.name}${labels} count=${series.count} sum=${series.sum} min=${series.min} max=${series.max}`);
@@ -3804,7 +6267,7 @@ function installVaelTelemetry(host, promiseHooks) {
         if (snapshot.overflow.instruments > 0) {
             arrayPush(lines, `vaelx_telemetry_metric_overflow_instruments_total ${snapshot.overflow.instruments}`);
         }
-        return `${lines.join("\n")}\n`;
+        return `${arrayJoin(lines, "\n")}\n`;
     }
 
     // ------------------------------------------------------ OTLP integration seams
@@ -3932,7 +6395,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 return;
             }
             const held = instrumentStateOf(instrument).series;
-            if (held.size === 0) return;
+            if (mapSize(held) === 0) return;
             const keys = sortedMapKeys(held);
             const from = indexForStart(keys, fromKey);
             for (let i = from; i < keys.length; i += 1) {
@@ -4034,6 +6497,10 @@ function installVaelTelemetry(host, promiseHooks) {
                 typeof binding.flush === "function" ? () => binding.flush(timeoutMs) : null,
             );
         };
+        provider.flushSync = function compositeLogFlushSync() {
+            if (typeof priorDispatch.flushSync === "function") priorDispatch.flushSync();
+            if (binding.active === true && typeof binding.flushSync === "function") binding.flushSync();
+        };
         provider.shutdown = function compositeLogShutdown(timeoutMs) {
             return typeof binding.shutdown === "function"
                 ? binding.shutdown(timeoutMs)
@@ -4072,6 +6539,10 @@ function installVaelTelemetry(host, promiseHooks) {
                 typeof priorDispatch.flush === "function" ? () => priorDispatch.flush() : null,
                 typeof binding.flush === "function" ? () => binding.flush(timeoutMs) : null,
             );
+        };
+        provider.flushSync = function compositeTraceFlushSync() {
+            if (typeof priorDispatch.flushSync === "function") priorDispatch.flushSync();
+            if (binding.active === true && typeof binding.flushSync === "function") binding.flushSync();
         };
         provider.shutdown = function compositeTraceShutdown(timeoutMs) {
             return typeof binding.shutdown === "function"
@@ -4145,10 +6616,9 @@ function installVaelTelemetry(host, promiseHooks) {
                     finish();
                     continue;
                 }
-                if (result !== null && (typeof result === "object" || typeof result === "function")
-                    && typeof result.then === "function") {
+                if (isThenableResult(result)) {
                     try {
-                        bootPromiseThen(promiseResolve(result), () => finish(), (error) => {
+                        bootPromiseThen(bootResolved(result), () => finish(), (error) => {
                             if (firstError === null) firstError = error;
                             finish();
                         });
@@ -4489,6 +6959,8 @@ function installVaelTelemetry(host, promiseHooks) {
     const telemetryBundle = {
         __proto__: null,
         log: logModule,
+        logJson: logJsonModule,
+        logFile: logFileModule,
         trace: traceModule,
         metrics: metricsModule,
     };

@@ -55,24 +55,29 @@ function sortedKeys(obj) {
 
 test("telemetry modules are listed, importable, and frozen", () => {
     const list = Vael.getBuiltInModulesList();
-    for (const specifier of ["vael:log", "vael:trace", "vael:metrics"]) {
+    for (const specifier of ["vael:log", "vael:log/json", "vael:log/file", "vael:trace", "vael:metrics"]) {
         assert.ok(list.includes(specifier), `${specifier} missing from ${JSON.stringify(list)}`);
         const mod = Vael.getBuiltInModule(specifier);
         assert.ok(mod && typeof mod === "object", `${specifier} registry object`);
         assert.ok(Object.isFrozen(mod), `${specifier} namespace frozen`);
     }
     assert.equals(sortedKeys(logModule), [
-        "ConsoleProvider", "LogLevel", "MemoryProvider", "NoopProvider",
-        "SecretRedactor", "TelemetryError", "createLogger", "defineLogProvider",
-        "getDefaultProvider", "resetDefaultProvider", "setDefaultProvider",
+        "ConsoleProvider", "FileLogger", "FileProvider", "JsonProvider", "LogLevel", "Logger",
+        "MemoryProvider", "NoopProvider", "SecretRedactor", "TelemetryError",
+        "createFileLogger", "createJsonLogger", "createLogFilter", "createLogger",
+        "defineLogProvider", "getDefaultProvider", "getGlobalLogger", "getLogFilter",
+        "parseLogFilter", "resetDefaultProvider", "resetGlobalLogger", "resetLogFilter",
+        "setDefaultProvider", "setGlobalLogger", "setLogFilter",
     ]);
     assert.equals(sortedKeys(traceModule), [
         "ConsoleTracerProvider", "MemoryTracerProvider", "NoopTracerProvider",
-        "activeContext", "defineTracerProvider", "disableAutoInstrumentation",
-        "enableAutoInstrumentation", "extractTraceContext", "formatTraceparent",
-        "getActiveSpan", "getTracerProvider", "injectTraceHeaders",
-        "parseTraceparent", "parseTracestate", "setTracerProvider", "startSpan",
-        "withSpan",
+        "Span", "Tracer", "activeContext", "defineTracerProvider",
+        "disableAutoInstrumentation", "enableAutoInstrumentation", "extractBaggage",
+        "extractTraceContext", "formatBaggage", "formatTraceparent", "getActiveSpan",
+        "getBaggage", "getBaggageEntry", "getTracer", "getTracerProvider",
+        "injectBaggageHeader", "injectTraceHeaders", "parseBaggage", "parseTraceparent",
+        "parseTracestate", "setTracerProvider", "startSpan", "withBaggage",
+        "withContext", "withSpan",
     ]);
     assert.equals(sortedKeys(metricsModule), [
         "ConsoleMeterProvider", "MemoryMeterProvider", "NoopMeterProvider",

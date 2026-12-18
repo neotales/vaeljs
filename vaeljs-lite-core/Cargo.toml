@@ -174,8 +174,11 @@ vael-unix = ["dep:vaeljs-std", "vaeljs-std/unix"]
 # `uuid::Builder` dependencies); `--no-default-features` keeps all of them out.
 vael-uuid = ["vaeljs-builtins/uuid"]
 # The shared `log` (`vael:log`) structured logger over the telemetry factory
-# (zero Tokio, zero I/O; engine supplies print/env hooks).
-vael-log = ["vaeljs-builtins/vael-log"]
+# (zero Tokio; engine supplies print/env hooks). The native `vael:log/file`
+# sink (`vaeljs_std::log_file`, `not(wasm32)`-gated in code) needs
+# `dep:vaeljs-std` so `--no-default-features --features vael-log` builds
+# standalone; on wasm32 the dep links but the sink stays absent.
+vael-log = ["vaeljs-builtins/vael-log", "dep:vaeljs-std"]
 # The shared `trace` (`vael:trace`) spans module over the telemetry factory
 # (plus the optional Rust `tracing` bridge, never installs a subscriber).
 vael-trace = ["vaeljs-builtins/vael-trace"]

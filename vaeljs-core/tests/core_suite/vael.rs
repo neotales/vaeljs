@@ -102,6 +102,12 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-log") {
         entries.push("vael:log");
     }
+    if cfg!(all(feature = "vael-log", not(target_arch = "wasm32"))) {
+        entries.push("vael:log/file");
+    }
+    if cfg!(feature = "vael-log") {
+        entries.push("vael:log/json");
+    }
     if cfg!(feature = "vael-metrics") {
         entries.push("vael:metrics");
     }
@@ -1100,4 +1106,39 @@ export async function runFollowupOpen() {{
         followup_result,
         vaeljs_core::HostValue::String("pool-shutdown-vault".to_owned())
     );
+}
+
+#[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+#[test]
+fn blocked_log_file_or_fs_blocks_file_provider_even_via_vael_log() {
+    for blocked in ["vael:log/file", "vael:fs"] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("main.js");
+        fs::write(
+            &file,
+            r#"
+import { FileProvider, createFileLogger } from "vael:log";
+let code1 = null;
+try { new FileProvider({ path: "blocked.log" }); } catch (err) { code1 = err.code; }
+if (code1 !== "VAEL_LOG_FILE_UNSUPPORTED") throw new Error(`FileProvider code ${code1}`);
+let code2 = null;
+try { createFileLogger({ path: "blocked.log" }); } catch (err) { code2 = err.code; }
+if (code2 !== "VAEL_LOG_FILE_UNSUPPORTED") throw new Error(`createFileLogger code ${code2}`);
+let mod = null;
+try { mod = await import("vael:log/file"); } catch {}
+if (mod !== null) {
+    let code3 = null;
+    try { new mod.FileProvider({ path: "blocked.log" }); } catch (err) { code3 = err.code; }
+    if (code3 !== "VAEL_LOG_FILE_UNSUPPORTED") throw new Error(`vael:log/file code ${code3}`);
+}
+"#,
+        )
+        .expect("write source");
+        let options =
+            vaeljs_core::RuntimeOptions::new().with_blocked_builtins(vec![blocked.to_owned()]);
+        let mut runtime = Runtime::with_options(options).expect("runtime");
+        runtime
+            .run_file(&file)
+            .expect("blocked log/file policy gates FileProvider via vael:log");
+    }
 }

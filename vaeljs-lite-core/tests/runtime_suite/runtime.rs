@@ -206,6 +206,12 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-log") {
         entries.push(r#""vael:log""#);
     }
+    if cfg!(all(feature = "vael-log", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:log/file""#);
+    }
+    if cfg!(feature = "vael-log") {
+        entries.push(r#""vael:log/json""#);
+    }
     if cfg!(feature = "vael-metrics") {
         entries.push(r#""vael:metrics""#);
     }

@@ -173,6 +173,10 @@ pub static MODULES: &[BuiltinModule] = &[
     test::MODULE,
     #[cfg(feature = "vael-log")]
     telemetry::LOG_MODULE,
+    #[cfg(feature = "vael-log")]
+    telemetry::LOG_JSON_MODULE,
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    telemetry::LOG_FILE_MODULE,
     #[cfg(feature = "vael-trace")]
     telemetry::TRACE_MODULE,
     #[cfg(feature = "vael-metrics")]

@@ -193,6 +193,10 @@ interface VaelBuiltInModuleMap {
   /** Built-in `vael:linux/systemd` module object. @since 0.0.0-alpha.8 */
   "vael:linux/systemd": typeof import("vael:linux/systemd");
   "vael:log": typeof import("vael:log");
+  /** Built-in `vael:log/file` module object (native builds only). @since 0.0.0-alpha.19 */
+  "vael:log/file": typeof import("vael:log/file");
+  /** Built-in `vael:log/json` module object. @since 0.0.0-alpha.19 */
+  "vael:log/json": typeof import("vael:log/json");
   "vael:metrics": typeof import("vael:metrics");
   /** Opt-in built-in `vael:nats` module object (requires Cargo feature `vael-nats`). @since 0.0.0-alpha.2 */
   "vael:nats": typeof import("vael:nats");

@@ -1393,6 +1393,39 @@ check(asyncCfg.get("from") === "vfs", "async virtual json not read");
     not(target_arch = "wasm32")
 ))]
 #[test]
+fn virtual_fs_log_file_fails_closed_with_unsupported() {
+    let result = Runtime::with_options(
+        RuntimeOptions::new().with_virtual_fs(std::collections::BTreeMap::new()),
+    )
+    .unwrap()
+    .run_source(
+        "/log-file-unsupported.js",
+        r#"
+import { FileProvider } from "vael:log/file";
+import { TelemetryError } from "vael:log";
+let caught = null;
+try {
+    new FileProvider({ path: "/virtual.log" });
+} catch (err) {
+    caught = err;
+}
+if (!(caught instanceof TelemetryError)) {
+    throw new Error(`expected TelemetryError, got ${caught}`);
+}
+if (caught.code !== "VAEL_LOG_FILE_UNSUPPORTED") {
+    throw new Error(`expected VAEL_LOG_FILE_UNSUPPORTED, got ${caught.code}`);
+}
+"#,
+    );
+    result.expect("virtual-fs vael:log/file must fail closed");
+}
+
+#[cfg(all(
+    feature = "virtual-fs",
+    feature = "vael-log",
+    not(target_arch = "wasm32")
+))]
+#[test]
 fn virtual_fs_telemetry_env_never_seeds_from_host() {
     const CHILD_MARKER: &str = "VAEL_VIRTUAL_FS_TELEMETRY_TEST_CHILD";
     if std::env::var_os(CHILD_MARKER).is_some() {

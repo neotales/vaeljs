@@ -452,6 +452,14 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == vaeljs_builtins::telemetry::LOG_SPECIFIER {
         return Some(vaeljs_builtins::telemetry::LOG_SPECIFIER);
     }
+    #[cfg(feature = "vael-log")]
+    if name == vaeljs_builtins::telemetry::LOG_JSON_SPECIFIER {
+        return Some(vaeljs_builtins::telemetry::LOG_JSON_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    if name == vaeljs_builtins::telemetry::LOG_FILE_SPECIFIER {
+        return Some(vaeljs_builtins::telemetry::LOG_FILE_SPECIFIER);
+    }
     #[cfg(feature = "vael-trace")]
     if name == vaeljs_builtins::telemetry::TRACE_SPECIFIER {
         return Some(vaeljs_builtins::telemetry::TRACE_SPECIFIER);
@@ -483,7 +491,12 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if let Some(builtin) = vaeljs_builtins::module(name) {
         if matches!(
             builtin.specifier,
-            "vael:log" | "vael:trace" | "vael:metrics" | "vael:otel"
+            "vael:log"
+                | "vael:log/json"
+                | "vael:log/file"
+                | "vael:trace"
+                | "vael:metrics"
+                | "vael:otel"
         ) {
             return None;
         }
@@ -2784,6 +2797,22 @@ impl Loader for FileLoader {
                         ctx.clone(),
                         name,
                         vaeljs_builtins::telemetry::LOG_ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-log")]
+                vaeljs_builtins::telemetry::LOG_JSON_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::telemetry::LOG_JSON_ESM_SOURCE,
+                    );
+                }
+                #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+                vaeljs_builtins::telemetry::LOG_FILE_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::telemetry::LOG_FILE_ESM_SOURCE,
                     );
                 }
                 #[cfg(feature = "vael-trace")]

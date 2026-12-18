@@ -322,6 +322,22 @@ const CONCURRENCY_REGISTRY_TOKEN: &str = "// __VAEL_CONCURRENCY_REGISTRY_ENTRY__
 /// The marker replaced with the `log` registry entry.
 const LOG_REGISTRY_TOKEN: &str = "// __VAEL_LOG_REGISTRY_ENTRY__";
 
+/// Registry-bag entry for `vael:log/file` (native non-wasm builds only).
+#[cfg_attr(
+    not(any(
+        feature = "vael-log",
+        feature = "vael-trace",
+        feature = "vael-metrics",
+        feature = "vael-otel"
+    )),
+    allow(dead_code)
+)]
+const LOG_FILE_BAG_ENTRY: &str = if cfg!(all(feature = "vael-log", not(target_arch = "wasm32"))) {
+    "\"vael:log/file\": telemetry.logFile,"
+} else {
+    ""
+};
+
 /// The marker replaced with the `trace` registry entry.
 const TRACE_REGISTRY_TOKEN: &str = "// __VAEL_TRACE_REGISTRY_ENTRY__";
 
@@ -629,17 +645,19 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
         "telemetry" => Some(cached_lazy_vael!(format!(
-            "const installOtel = (\n{otel}\n);\nconst otelTimerHandles = new Map();\nlet otelNextTimerHandle = 1;\nconst otelTimer = {{ schedule: (ms, cb, unref) => {{ try {{ let handle = 0; const wrapped = (...args) => {{ if (handle !== 0) primordials.mapDelete(otelTimerHandles, handle); return cb(...args); }}; const timer = coreCreateTimer(wrapped, ms, undefined, false, !unref, false); handle = otelNextTimerHandle++; primordials.mapSet(otelTimerHandles, handle, timer); return '{{\"ok\":true,\"value\":' + handle + '}}'; }} catch {{ return '{{\"ok\":false,\"code\":\"VAEL_OTEL_UNAVAILABLE\"}}'; }} }}, cancelTimer: (handle) => {{ try {{ const timer = primordials.mapGet(otelTimerHandles, handle); if (timer !== undefined) {{ primordials.mapDelete(otelTimerHandles, handle); coreCancelTimer(timer); }} return '{{\"ok\":true}}'; }} catch {{ return '{{\"ok\":false,\"code\":\"VAEL_OTEL_INTERNAL\"}}'; }} }} }};\nconst otelOps = makeBag({{ __proto__: null, prepare: ops.op_vael_otel_prepare, activate: ops.op_vael_otel_activate, enqueue: ops.op_vael_otel_enqueue, noteDrop: ops.op_vael_otel_note_drop, begin: ops.op_vael_otel_begin, remaining: ops.op_vael_otel_remaining, seal: ops.op_vael_otel_seal, release: ops.op_vael_otel_release, poll: ops.op_vael_otel_poll, cancel: ops.op_vael_otel_cancel, stats: ops.op_vael_otel_stats, isProxy: ops.op_vael_otel_is_proxy, schedule: otelTimer.schedule, cancelTimer: otelTimer.cancelTimer }});\nconst otelAllowed = ops.op_vael_telemetry_otel_allowed();\nconst telemetry = (\n{}\n)(makeBag({{ __proto__: null, primordials, installOtel: otelAllowed ? installOtel : undefined, otelOps: otelAllowed ? otelOps : undefined, otelAllowed, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, getDiagnosticsChannelModule: () => getBuiltIn(\"node:diagnostics_channel\"), fetchInstrumentation }}), promiseHooks);\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics, \"vael:otel\": telemetry.otel }});",
+            "const installOtel = (\n{otel}\n);\nconst otelTimerHandles = new Map();\nlet otelNextTimerHandle = 1;\nconst otelTimer = {{ schedule: (ms, cb, unref) => {{ try {{ let handle = 0; const wrapped = (...args) => {{ if (handle !== 0) primordials.mapDelete(otelTimerHandles, handle); return cb(...args); }}; const timer = coreCreateTimer(wrapped, ms, undefined, false, !unref, false); handle = otelNextTimerHandle++; primordials.mapSet(otelTimerHandles, handle, timer); return '{{\"ok\":true,\"value\":' + handle + '}}'; }} catch {{ return '{{\"ok\":false,\"code\":\"VAEL_OTEL_UNAVAILABLE\"}}'; }} }}, cancelTimer: (handle) => {{ try {{ const timer = primordials.mapGet(otelTimerHandles, handle); if (timer !== undefined) {{ primordials.mapDelete(otelTimerHandles, handle); coreCancelTimer(timer); }} return '{{\"ok\":true}}'; }} catch {{ return '{{\"ok\":false,\"code\":\"VAEL_OTEL_INTERNAL\"}}'; }} }} }};\nconst otelOps = makeBag({{ __proto__: null, prepare: ops.op_vael_otel_prepare, activate: ops.op_vael_otel_activate, enqueue: ops.op_vael_otel_enqueue, noteDrop: ops.op_vael_otel_note_drop, begin: ops.op_vael_otel_begin, remaining: ops.op_vael_otel_remaining, seal: ops.op_vael_otel_seal, release: ops.op_vael_otel_release, poll: ops.op_vael_otel_poll, cancel: ops.op_vael_otel_cancel, stats: ops.op_vael_otel_stats, isProxy: ops.op_vael_otel_is_proxy, schedule: otelTimer.schedule, cancelTimer: otelTimer.cancelTimer }});\nconst otelAllowed = ops.op_vael_telemetry_otel_allowed();\nconst logFileAllowed = ops.op_vael_telemetry_log_file_allowed();\nconst telemetry = (\n{}\n)(makeBag({{ __proto__: null, primordials, installOtel: otelAllowed ? installOtel : undefined, otelOps: otelAllowed ? otelOps : undefined, otelAllowed, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, getDiagnosticsChannelModule: () => getBuiltIn(\"node:diagnostics_channel\"), logFileSupported: logFileAllowed, logFileOpen: logFileAllowed ? ops.op_vael_log_file_open : undefined, logFileWrite: logFileAllowed ? ops.op_vael_log_file_write : undefined, logFileFlush: logFileAllowed ? ops.op_vael_log_file_flush : undefined, logFileClose: logFileAllowed ? ops.op_vael_log_file_close : undefined, fetchInstrumentation }}), promiseHooks);\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:log/json\": telemetry.logJson, {log_file_entry} \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics, \"vael:otel\": telemetry.otel }});",
             vaeljs_builtins::telemetry::INSTALLER_SOURCE,
-            otel = vaeljs_builtins::telemetry::OTEL_INSTALLER_SOURCE
+            otel = vaeljs_builtins::telemetry::OTEL_INSTALLER_SOURCE,
+            log_file_entry = LOG_FILE_BAG_ENTRY
         ))),
         #[cfg(all(
             any(feature = "vael-log", feature = "vael-trace", feature = "vael-metrics"),
             not(all(feature = "vael-otel", not(target_arch = "wasm32")))
         ))]
         "telemetry" => Some(cached_lazy_vael!(format!(
-            "const telemetry = (\n{}\n)(makeBag({{ __proto__: null, primordials, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, getDiagnosticsChannelModule: () => getBuiltIn(\"node:diagnostics_channel\"), fetchInstrumentation }}), promiseHooks);\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
-            vaeljs_builtins::telemetry::INSTALLER_SOURCE
+            "const logFileAllowed = ops.op_vael_telemetry_log_file_allowed();\nconst telemetry = (\n{}\n)(makeBag({{ __proto__: null, primordials, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, getDiagnosticsChannelModule: () => getBuiltIn(\"node:diagnostics_channel\"), logFileSupported: logFileAllowed, logFileOpen: logFileAllowed ? ops.op_vael_log_file_open : undefined, logFileWrite: logFileAllowed ? ops.op_vael_log_file_write : undefined, logFileFlush: logFileAllowed ? ops.op_vael_log_file_flush : undefined, logFileClose: logFileAllowed ? ops.op_vael_log_file_close : undefined, fetchInstrumentation }}), promiseHooks);\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:log/json\": telemetry.logJson, {log_file_entry} \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
+            vaeljs_builtins::telemetry::INSTALLER_SOURCE,
+            log_file_entry = LOG_FILE_BAG_ENTRY
         ))),
         #[cfg(feature = "vael-resilience")]
         "resilience" => Some(cached_lazy_vael!(format!(
@@ -704,6 +722,8 @@ pub(crate) struct TelemetryHostState {
     pub sink: Option<TelemetrySink>,
     /// Whether the native `vael:otel` capability is permitted by builtin policy.
     pub otel_allowed: bool,
+    /// Whether the native `vael:log/file` sink is permitted by builtin policy.
+    pub log_file_allowed: bool,
 }
 
 /// Whether the host locked the telemetry default providers for this isolate.
@@ -720,6 +740,14 @@ pub fn op_vael_telemetry_otel_allowed(state: &mut OpState) -> bool {
     state
         .try_borrow::<TelemetryHostState>()
         .is_some_and(|host| host.otel_allowed)
+}
+
+/// Whether the native `vael:log/file` capability is permitted by builtin policy.
+#[op2(fast)]
+pub fn op_vael_telemetry_log_file_allowed(state: &mut OpState) -> bool {
+    state
+        .try_borrow::<TelemetryHostState>()
+        .is_some_and(|host| host.log_file_allowed)
 }
 
 /// Whether the host configured an explicit telemetry sink for this isolate.
@@ -768,6 +796,142 @@ pub fn op_vael_telemetry_emit_tracing(
     {
         let _ = (level, target, message);
     }
+}
+
+/// Per-isolate bounded native log-file sink state for `vael:log/file`.
+/// The table drops with the isolate, closing every open handle.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct LogFileHostState(pub(crate) std::sync::Mutex<vaeljs_std::log_file::LogFileTable>);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_log_file_table<R>(
+    state: &mut OpState,
+    f: impl FnOnce(
+        &mut vaeljs_std::log_file::LogFileTable,
+    ) -> Result<R, vaeljs_std::log_file::LogFileError>,
+) -> Result<R, JsErrorBox> {
+    // Defense in depth: the JS facade only installs these ops when the
+    // host policy allows the sink, but re-check here so a leaked op
+    // reference can never reach the filesystem sink when disallowed.
+    let log_file_allowed = state
+        .try_borrow::<TelemetryHostState>()
+        .is_some_and(|host| host.log_file_allowed);
+    if !log_file_allowed {
+        return Err(JsErrorBox::generic(
+            "vael:log/file is not available on this platform",
+        ));
+    }
+    if state.try_borrow::<LogFileHostState>().is_none() {
+        state.put(LogFileHostState(std::sync::Mutex::new(
+            vaeljs_std::log_file::LogFileTable::new(),
+        )));
+    }
+    let host = state
+        .try_borrow::<LogFileHostState>()
+        .expect("log file host state installed");
+    let mut table = host
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut table).map_err(|err| JsErrorBox::generic(err.to_string()))
+}
+
+/// Opens a `vael:log/file` sink file and returns its handle id.
+#[cfg(not(target_arch = "wasm32"))]
+#[op2(fast)]
+pub fn op_vael_log_file_open(
+    state: &mut OpState,
+    #[string] path: &str,
+    max_bytes: u32,
+    max_files: u32,
+    append: bool,
+) -> Result<u32, JsErrorBox> {
+    let opts = vaeljs_std::log_file::LogFileOptions {
+        max_bytes: u64::from(max_bytes),
+        max_files,
+        append,
+    };
+    let path = std::path::Path::new(path).to_path_buf();
+    with_log_file_table(state, |table| table.open(&path, &opts))
+}
+
+/// Unsupported-platform stub (wasm32 has no filesystem sink).
+#[cfg(target_arch = "wasm32")]
+#[op2(fast)]
+pub fn op_vael_log_file_open(
+    _state: &mut OpState,
+    #[string] _path: &str,
+    _max_bytes: u32,
+    _max_files: u32,
+    _append: bool,
+) -> Result<u32, JsErrorBox> {
+    Err(JsErrorBox::generic(
+        "vael:log/file is not available on this platform",
+    ))
+}
+
+/// Writes one capped line to a `vael:log/file` handle.
+#[cfg(not(target_arch = "wasm32"))]
+#[op2(fast)]
+pub fn op_vael_log_file_write<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    id: u32,
+    line: v8::Local<'s, v8::String>,
+) -> Result<(), JsErrorBox> {
+    // Pre-copy length check: V8's own UTF-8 byte count (this binding
+    // has no `utf8_length_v2`) rejects oversized lines before the
+    // lossy Rust copy below allocates or converts anything.
+    if line.utf8_length(scope) > vaeljs_std::log_file::MAX_LOG_LINE_BYTES {
+        return Err(JsErrorBox::generic("log line exceeds maximum size"));
+    }
+    let line = line.to_rust_string_lossy(scope);
+    with_log_file_table(state, |table| table.write(id, &line))
+}
+
+/// Unsupported-platform stub (wasm32 has no filesystem sink).
+#[cfg(target_arch = "wasm32")]
+#[op2(fast)]
+pub fn op_vael_log_file_write(
+    _state: &mut OpState,
+    _id: u32,
+    #[string] _line: &str,
+) -> Result<(), JsErrorBox> {
+    Err(JsErrorBox::generic(
+        "vael:log/file is not available on this platform",
+    ))
+}
+
+/// Flushes a `vael:log/file` handle (`sync_data`).
+#[cfg(not(target_arch = "wasm32"))]
+#[op2(fast)]
+pub fn op_vael_log_file_flush(state: &mut OpState, id: u32) -> Result<(), JsErrorBox> {
+    with_log_file_table(state, |table| table.flush(id))
+}
+
+/// Unsupported-platform stub (wasm32 has no filesystem sink).
+#[cfg(target_arch = "wasm32")]
+#[op2(fast)]
+pub fn op_vael_log_file_flush(_state: &mut OpState, _id: u32) -> Result<(), JsErrorBox> {
+    Err(JsErrorBox::generic(
+        "vael:log/file is not available on this platform",
+    ))
+}
+
+/// Closes a `vael:log/file` handle (idempotent).
+#[cfg(not(target_arch = "wasm32"))]
+#[op2(fast)]
+pub fn op_vael_log_file_close(state: &mut OpState, id: u32) -> Result<(), JsErrorBox> {
+    with_log_file_table(state, |table| table.close(id))
+}
+
+/// Unsupported-platform stub (wasm32 has no filesystem sink).
+#[cfg(target_arch = "wasm32")]
+#[op2(fast)]
+pub fn op_vael_log_file_close(_state: &mut OpState, _id: u32) -> Result<(), JsErrorBox> {
+    Err(JsErrorBox::generic(
+        "vael:log/file is not available on this platform",
+    ))
 }
 
 /// Bootstrap-captured `RegExp.prototype` flag getters. They read internal slots
@@ -999,9 +1163,14 @@ deno_core::extension!(
         op_vael_load_factory,
         op_vael_telemetry_host_locked,
         op_vael_telemetry_otel_allowed,
+        op_vael_telemetry_log_file_allowed,
         op_vael_telemetry_has_host_sink,
         op_vael_telemetry_host_sink,
         op_vael_telemetry_emit_tracing,
+        op_vael_log_file_open,
+        op_vael_log_file_write,
+        op_vael_log_file_flush,
+        op_vael_log_file_close,
         op_vael_console_is_proxy,
         op_vael_console_is_error,
         op_vael_console_regexp_parts,
@@ -1118,6 +1287,13 @@ fn build_lazy_factories_init() -> String {
         let mut specs = String::from("[");
         if cfg!(feature = "vael-log") {
             specs.push_str("\"vael:log\",");
+        }
+        #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+        if cfg!(feature = "vael-log") {
+            specs.push_str("\"vael:log/file\",");
+        }
+        if cfg!(feature = "vael-log") {
+            specs.push_str("\"vael:log/json\",");
         }
         if cfg!(feature = "vael-trace") {
             specs.push_str("\"vael:trace\",");
@@ -1354,11 +1530,15 @@ fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
         } else {
             ""
         })),
-        LOG_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-log") {
-            "[\"vael:log\", null],"
-        } else {
-            ""
-        })),
+        LOG_REGISTRY_TOKEN => Some(Cow::Borrowed(
+            if cfg!(all(feature = "vael-log", not(target_arch = "wasm32"))) {
+                "[\"vael:log\", null],\n        [\"vael:log/file\", null],\n        [\"vael:log/json\", null],"
+            } else if cfg!(feature = "vael-log") {
+                "[\"vael:log\", null],\n        [\"vael:log/json\", null],"
+            } else {
+                ""
+            },
+        )),
         TRACE_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-trace") {
             "[\"vael:trace\", null],"
         } else {
@@ -1586,6 +1766,22 @@ pub(crate) const LOG_SPECIFIER: &str = vaeljs_builtins::telemetry::LOG_SPECIFIER
 /// ECMAScript module source served for [`LOG_SPECIFIER`].
 #[cfg(feature = "vael-log")]
 const LOG_MODULE: &str = vaeljs_builtins::telemetry::LOG_ESM_SOURCE;
+
+/// The canonical `vael:log/json` module specifier.
+#[cfg(feature = "vael-log")]
+pub(crate) const LOG_JSON_SPECIFIER: &str = vaeljs_builtins::telemetry::LOG_JSON_SPECIFIER;
+
+/// ECMAScript module source served for [`LOG_JSON_SPECIFIER`].
+#[cfg(feature = "vael-log")]
+const LOG_JSON_MODULE: &str = vaeljs_builtins::telemetry::LOG_JSON_ESM_SOURCE;
+
+/// The canonical `vael:log/file` module specifier.
+#[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+pub(crate) const LOG_FILE_SPECIFIER: &str = vaeljs_builtins::telemetry::LOG_FILE_SPECIFIER;
+
+/// ECMAScript module source served for [`LOG_FILE_SPECIFIER`].
+#[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+const LOG_FILE_MODULE: &str = vaeljs_builtins::telemetry::LOG_FILE_ESM_SOURCE;
 
 /// The canonical `vael:trace` module specifier.
 #[cfg(feature = "vael-trace")]
@@ -2317,6 +2513,10 @@ const BUILTINS: &[(&str, &str)] = &[
     ("linux/systemd", LINUX_SYSTEMD_SPECIFIER),
     #[cfg(feature = "vael-log")]
     ("log", LOG_SPECIFIER),
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    ("log/file", LOG_FILE_SPECIFIER),
+    #[cfg(feature = "vael-log")]
+    ("log/json", LOG_JSON_SPECIFIER),
     #[cfg(feature = "vael-metrics")]
     ("metrics", METRICS_SPECIFIER),
     #[cfg(feature = "vael-nats")]
@@ -2518,6 +2718,10 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         LINUX_SYSTEMD_SPECIFIER => Some(LINUX_SYSTEMD_MODULE),
         #[cfg(feature = "vael-log")]
         LOG_SPECIFIER => Some(LOG_MODULE),
+        #[cfg(feature = "vael-log")]
+        LOG_JSON_SPECIFIER => Some(LOG_JSON_MODULE),
+        #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+        LOG_FILE_SPECIFIER => Some(LOG_FILE_MODULE),
         #[cfg(feature = "vael-metrics")]
         METRICS_SPECIFIER => Some(METRICS_MODULE),
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]

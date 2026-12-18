@@ -10,13 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 86 `vael:*` built-in modules — 82 default
+//!   `console.{log,debug,info,warn,error}`, 88 `vael:*` built-in modules — 84 default
 //!   plus 3 opt-in messaging and 1 opt-in native OTLP module — and 54 `node:*`
-//!   compatibility modules — 140 modules total).
+//!   compatibility modules — 142 modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   78 `vael:*` built-in modules, and 54 `node:*` compatibility modules —
-//!   132 modules total. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
+//!   80 `vael:*` built-in modules, and 54 `node:*` compatibility modules —
+//!   134 modules total. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
 //!   `node:quic`, `node:ffi` and `node:repl` are native-only, excluded with
 //!   `node:vm` on `wasm32`).
 
@@ -49,13 +49,13 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 86 `vael:*` built-ins — 82 default + 3 opt-in messaging + 1 opt-in
+    /// methods, 88 `vael:*` built-ins — 84 default + 3 opt-in messaging + 1 opt-in
     /// native OTLP module — and 54 `node:*` compatibility modules — 140
     /// modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 78 `vael:*` built-ins, and 54
-    /// `node:*` compatibility modules — 132 modules total).
+    /// `console.{log,debug,info,warn,error}`, 80 `vael:*` built-ins, and 54
+    /// `node:*` compatibility modules — 134 modules total).
     Lite,
 }
 
@@ -220,6 +220,8 @@ const VAEL_CONFIG_MAP_DTS: &str = include_str!("../types/vael/config/map.d.ts");
 const VAEL_CONFIG_TOML_DTS: &str = include_str!("../types/vael/config/toml.d.ts");
 const VAEL_CONFIG_YAML_DTS: &str = include_str!("../types/vael/config/yaml.d.ts");
 const VAEL_LOG_DTS: &str = include_str!("../types/vael/log.d.ts");
+const VAEL_LOG_JSON_DTS: &str = include_str!("../types/vael/log/json.d.ts");
+const VAEL_LOG_FILE_DTS: &str = include_str!("../types/vael/log/file.d.ts");
 const VAEL_METRICS_DTS: &str = include_str!("../types/vael/metrics.d.ts");
 const VAEL_TRACE_DTS: &str = include_str!("../types/vael/trace.d.ts");
 const VAEL_CRON_DTS: &str = include_str!("../types/vael/cron.d.ts");
@@ -586,6 +588,16 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/log.d.ts",
         specifier: Some("vael:log"),
         content: VAEL_LOG_DTS,
+    },
+    DtsFile {
+        path: "vael/log/file.d.ts",
+        specifier: Some("vael:log/file"),
+        content: VAEL_LOG_FILE_DTS,
+    },
+    DtsFile {
+        path: "vael/log/json.d.ts",
+        specifier: Some("vael:log/json"),
+        content: VAEL_LOG_JSON_DTS,
     },
     DtsFile {
         path: "vael/metrics.d.ts",
@@ -1269,6 +1281,16 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/log.d.ts",
         specifier: Some("vael:log"),
         content: VAEL_LOG_DTS,
+    },
+    DtsFile {
+        path: "vael/log/file.d.ts",
+        specifier: Some("vael:log/file"),
+        content: VAEL_LOG_FILE_DTS,
+    },
+    DtsFile {
+        path: "vael/log/json.d.ts",
+        specifier: Some("vael:log/json"),
+        content: VAEL_LOG_JSON_DTS,
     },
     DtsFile {
         path: "vael/metrics.d.ts",
@@ -1957,17 +1979,48 @@ const LOG_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:log",
     exports: &[
         "ConsoleProvider",
+        "FileLogger",
+        "FileProvider",
+        "JsonProvider",
         "LogLevel",
+        "Logger",
         "MemoryProvider",
         "NoopProvider",
         "SecretRedactor",
         "TelemetryError",
+        "createFileLogger",
+        "createJsonLogger",
+        "createLogFilter",
         "createLogger",
         "defineLogProvider",
         "getDefaultProvider",
+        "getGlobalLogger",
+        "getLogFilter",
+        "parseLogFilter",
         "resetDefaultProvider",
+        "resetGlobalLogger",
+        "resetLogFilter",
         "setDefaultProvider",
+        "setGlobalLogger",
+        "setLogFilter",
     ],
+    has_default: false,
+};
+
+const LOG_JSON_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:log/json",
+    exports: &[
+        "JsonProvider",
+        "createJsonLogger",
+        "formatJson",
+        "formatNdjson",
+    ],
+    has_default: false,
+};
+
+const LOG_FILE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:log/file",
+    exports: &["FileLogger", "FileProvider", "createFileLogger"],
     has_default: false,
 };
 
@@ -1995,19 +2048,30 @@ const TRACE_EXPORTS: ModuleExports = ModuleExports {
         "ConsoleTracerProvider",
         "MemoryTracerProvider",
         "NoopTracerProvider",
+        "Span",
+        "Tracer",
         "activeContext",
         "defineTracerProvider",
         "disableAutoInstrumentation",
         "enableAutoInstrumentation",
+        "extractBaggage",
         "extractTraceContext",
+        "formatBaggage",
         "formatTraceparent",
         "getActiveSpan",
+        "getBaggage",
+        "getBaggageEntry",
+        "getTracer",
         "getTracerProvider",
+        "injectBaggageHeader",
         "injectTraceHeaders",
+        "parseBaggage",
         "parseTraceparent",
         "parseTracestate",
         "setTracerProvider",
         "startSpan",
+        "withBaggage",
+        "withContext",
         "withSpan",
     ],
     has_default: false,
@@ -4630,6 +4694,8 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     LINUX_MOUNTS_EXPORTS,
     LINUX_SYSTEMD_EXPORTS,
     LOG_EXPORTS,
+    LOG_FILE_EXPORTS,
+    LOG_JSON_EXPORTS,
     METRICS_EXPORTS,
     NATS_EXPORTS,
     OS_EXPORTS,
@@ -4767,6 +4833,8 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     LINUX_MOUNTS_EXPORTS,
     LINUX_SYSTEMD_EXPORTS,
     LOG_EXPORTS,
+    LOG_FILE_EXPORTS,
+    LOG_JSON_EXPORTS,
     METRICS_EXPORTS,
     OS_EXPORTS,
     OS_DIRS_EXPORTS,

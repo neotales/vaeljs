@@ -1399,6 +1399,12 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     if cfg!(feature = "vael-log") {
         expected_specifiers.push("vael:log");
     }
+    if cfg!(all(feature = "vael-log", not(target_arch = "wasm32"))) {
+        expected_specifiers.push("vael:log/file");
+    }
+    if cfg!(feature = "vael-log") {
+        expected_specifiers.push("vael:log/json");
+    }
     if cfg!(feature = "vael-metrics") {
         expected_specifiers.push("vael:metrics");
     }

@@ -739,6 +739,19 @@ function installOtel(ops, internals) {
         }
         const out = objectCreate(null);
         out.name = I.cleanMessage(name);
+        const scopeValue = ownData(record, "scope");
+        if (isObject(scopeValue) && !arrayIsArray(scopeValue) && !isProxy(scopeValue)) {
+            const scopeName = ownData(scopeValue, "name");
+            if (typeof scopeName === "string" && scopeName !== "") {
+                const s = objectCreate(null);
+                s.name = I.cleanText(scopeName, 256);
+                const scopeVersion = ownData(scopeValue, "version");
+                if (typeof scopeVersion === "string" && scopeVersion !== "") {
+                    s.version = I.cleanText(scopeVersion, 256);
+                }
+                out.scope = s;
+            }
+        }
         const kind = ownData(record, "kind");
         if (typeof kind === "string") out.kind = stringToLowerCase(kind);
         out.traceId = traceId;

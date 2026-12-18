@@ -2348,7 +2348,12 @@ impl Runtime {
             let is_dep = |name: &str| {
                 matches!(
                     name,
-                    "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                    "vael:fetch"
+                        | "vael:log"
+                        | "vael:log/json"
+                        | "vael:log/file"
+                        | "vael:trace"
+                        | "vael:metrics"
                 )
             };
             let blocked_dep = blocked_builtins.iter().any(|name| is_dep(name))
@@ -2369,14 +2374,24 @@ impl Runtime {
                         name == "vael:otel"
                             || matches!(
                                 name.as_str(),
-                                "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                                "vael:fetch"
+                                    | "vael:log"
+                                    | "vael:log/json"
+                                    | "vael:log/file"
+                                    | "vael:trace"
+                                    | "vael:metrics"
                             )
                     })
                     || overridden_builtins.iter().any(|name| {
                         name == "vael:otel"
                             || matches!(
                                 name.as_str(),
-                                "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                                "vael:fetch"
+                                    | "vael:log"
+                                    | "vael:log/json"
+                                    | "vael:log/file"
+                                    | "vael:trace"
+                                    | "vael:metrics"
                             )
                     });
                 !denied
@@ -2386,6 +2401,18 @@ impl Runtime {
                 false
             }
         };
+        let log_file_allowed = !in_virtual_fs
+            && !vaeljs_module_policy::is_builtin_blocked(
+                "vael:log/file",
+                blocked_builtins.iter().map(String::as_str),
+            )
+            && !vaeljs_module_policy::is_builtin_blocked(
+                "vael:fs",
+                blocked_builtins.iter().map(String::as_str),
+            )
+            && !overridden_builtins
+                .iter()
+                .any(|name| name == "vael:log/file" || name == "vael:fs");
         let node_compat = node_compat && !in_virtual_fs;
         #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
         let _ = ffi_allowed;
@@ -2421,7 +2448,12 @@ impl Runtime {
                 let blocked_dep = blocked.iter().any(|name| {
                     matches!(
                         name.as_str(),
-                        "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                        "vael:fetch"
+                            | "vael:log"
+                            | "vael:log/json"
+                            | "vael:log/file"
+                            | "vael:trace"
+                            | "vael:metrics"
                     )
                 });
                 if (blocked_dep || telemetry_provider_lock)
@@ -2841,6 +2873,7 @@ impl Runtime {
                     telemetry_provider_lock,
                     telemetry_sink,
                     otel_allowed,
+                    log_file_allowed,
                     #[cfg(feature = "virtual-fs")]
                     virtual_fs.as_ref(),
                     #[cfg(feature = "vael-test")]

@@ -2,12 +2,14 @@
  * Spans and W3C trace-context propagation over an intrinsic async-context
  * carrier that works identically on V8, QuickJS/Lite, `--no-node-compat`,
  * and `wasm32`. Includes strict `traceparent`/`tracestate` parsing,
- * `Symbol.dispose` span lifecycle, custom JS tracer providers, and
- * `node:diagnostics_channel` TracingChannel auto-instrumentation.
+ * `Symbol.dispose` span lifecycle, custom JS tracer providers,
+ * `node:diagnostics_channel` TracingChannel auto-instrumentation,
+ * named tracers (`getTracer`) whose identity lands in OTLP scope spans,
+ * and bounded W3C baggage propagation.
  *
  * @example
  * ```ts
- * import { withSpan, injectTraceHeaders, startSpan } from "vael:trace";
+ * import { withSpan, injectTraceHeaders, startSpan, getTracer, withBaggage, getBaggage } from "vael:trace";
  *
  * await withSpan("http.downstream", { kind: "client" }, async (span) => {
  *   const headers = injectTraceHeaders({});
@@ -16,6 +18,15 @@
  * {
  *   using span = startSpan("parse.manifest");
  * }
+ * const tracer = getTracer("checkout", "2.4.1");
+ * {
+ *   using parent = tracer.startSpan("parent");
+ *   using child = tracer.startSpan("ops1", { parent });
+ *   child.addEvent("checkpoint", { processed: 50 });
+ * }
+ * await withBaggage({ tenant: "acme" }, async () => {
+ *   console.log(getBaggage().tenant);
+ * });
  * ```
  *
  * @since 0.0.0-alpha.19
@@ -38,6 +49,25 @@ declare module "vael:trace" {
     message?: string;
   }
 
+  /**
+   * Instrumentation scope (tracer identity) stamped on every span record.
+   * Top-level `startSpan`/`withSpan` use `{ name: "vael:trace" }`.
+   *
+   * @example
+   * ```ts
+   * import { getTracer, MemoryTracerProvider, setTracerProvider } from "vael:trace";
+   *
+   * const memory = new MemoryTracerProvider();
+   * setTracerProvider(memory);
+   * getTracer("checkout", "2.4.1").startSpan("op").end();
+   * console.log(memory.spans[0]?.scope?.name);
+   * ```
+   */
+  export interface SpanScope {
+    name: string;
+    version?: string;
+  }
+
   export interface SpanRecord {
     name: string;
     kind: string;
@@ -52,6 +82,33 @@ declare module "vael:trace" {
     startTime: string;
     endTime?: string;
     durationMs?: number | null;
+    scope?: SpanScope;
+  }
+
+  /** Async flush contract implemented by every built-in tracer provider. */
+  export interface IFlush {
+    /**
+     * @example
+     * ```ts
+     * import { MemoryTracerProvider } from "vael:trace";
+     *
+     * await new MemoryTracerProvider().flush();
+     * ```
+     */
+    flush(): Promise<void>;
+  }
+
+  /** Synchronous flush contract implemented by every built-in tracer provider. */
+  export interface IFlushSync {
+    /**
+     * @example
+     * ```ts
+     * import { MemoryTracerProvider } from "vael:trace";
+     *
+     * new MemoryTracerProvider().flushSync();
+     * ```
+     */
+    flushSync(): void;
   }
 
   /** Community tracer provider contract: any such plain object composes. */
@@ -100,6 +157,15 @@ declare module "vael:trace" {
      * ```ts
      * import { getTracerProvider } from "vael:trace";
      *
+     * getTracerProvider().flushSync?.();
+     * ```
+     */
+    flushSync?(): void;
+    /**
+     * @example
+     * ```ts
+     * import { getTracerProvider } from "vael:trace";
+     *
      * await getTracerProvider().shutdown?.();
      * ```
      */
@@ -109,10 +175,18 @@ declare module "vael:trace" {
   export interface SpanOptions {
     kind?: string;
     attributes?: Record<string, unknown>;
-    parent?: TraceContext | string;
+    parent?: Span | TraceContext | string | null;
     traceparent?: string;
     sampled?: boolean;
     tracestate?: string | Record<string, string>;
+  }
+
+  /** Options for `span.recordException`. */
+  export interface RecordExceptionOptions {
+    attributes?: Record<string, unknown>;
+    timestamp?: string | number | Date;
+    escaped?: boolean;
+    setStatus?: boolean;
   }
 
   /**
@@ -120,7 +194,7 @@ declare module "vael:trace" {
    * `Symbol.dispose`; use `withSpan` (or `span.run(fn)`) to propagate the
    * async context across `await` boundaries.
    */
-  declare class Span {
+  export class Span {
     /**
      * @example
      * ```ts
@@ -159,9 +233,10 @@ declare module "vael:trace" {
      *
      * using span = startSpan("job.run");
      * span.addEvent("checkpoint", { processed: 50 });
+     * span.addEvent("milestone", {}, new Date());
      * ```
      */
-    addEvent(name: string, attributes?: Record<string, unknown>): this;
+    addEvent(name: string, attributes?: Record<string, unknown>, timestamp?: string | number | Date): this;
     /**
      * @example
      * ```ts
@@ -181,7 +256,19 @@ declare module "vael:trace" {
      * span.recordException(new Error("invalid syntax"));
      * ```
      */
-    recordException(error: unknown): this;
+    recordException(error: unknown, opts?: RecordExceptionOptions): this;
+    /**
+     * Start a child span inheriting this span as parent and tracer scope.
+     *
+     * @example
+     * ```ts
+     * import { startSpan } from "vael:trace";
+     *
+     * using parent = startSpan("parent");
+     * using child = parent.startChild("child", { kind: "internal" });
+     * ```
+     */
+    startChild(name: string, opts?: Omit<SpanOptions, "parent">): Span;
     /**
      * @example
      * ```ts
@@ -216,6 +303,58 @@ declare module "vael:trace" {
      * ```
      */
     [Symbol.dispose](): void;
+  }
+
+  /**
+   * A named tracer. Spans it creates carry `{ name, version? }` scope,
+   * which OTLP export groups into per-scope `ScopeSpans`.
+   */
+  export class Tracer {
+    /**
+     * @example
+     * ```ts
+     * import { getTracer } from "vael:trace";
+     *
+     * const tracer = getTracer("checkout", "2.4.1");
+     * console.log(tracer.name, tracer.version);
+     * ```
+     */
+    constructor(name: string, version?: string);
+    readonly name: string;
+    readonly version?: string;
+    /**
+     * @example
+     * ```ts
+     * import { getTracer } from "vael:trace";
+     *
+     * const tracer = getTracer("checkout");
+     * using parent = tracer.startSpan("parent");
+     * using child = tracer.startSpan("ops1", { parent });
+     * ```
+     */
+    startSpan(name: string, opts?: SpanOptions): Span;
+    /**
+     * @example
+     * ```ts
+     * import { getTracer } from "vael:trace";
+     *
+     * const tracer = getTracer("checkout");
+     * await tracer.withSpan("charge", async (span) => {
+     *   span.setAttribute("amount", 42);
+     * });
+     * ```
+     */
+    withSpan<T>(name: string, fn: (span: Span) => T): T;
+    /**
+     * @example
+     * ```ts
+     * import { getTracer } from "vael:trace";
+     *
+     * const tracer = getTracer("checkout");
+     * await tracer.withSpan("rpc", { kind: "client" }, async () => {});
+     * ```
+     */
+    withSpan<T>(name: string, opts: SpanOptions, fn: (span: Span) => T): T;
   }
 
   export class ConsoleTracerProvider implements TracerProviderLike {
@@ -267,10 +406,19 @@ declare module "vael:trace" {
      * ```ts
      * import { ConsoleTracerProvider } from "vael:trace";
      *
-     * new ConsoleTracerProvider().flush();
+     * await new ConsoleTracerProvider().flush();
      * ```
      */
-    flush(): void;
+    flush(): Promise<void>;
+    /**
+     * @example
+     * ```ts
+     * import { ConsoleTracerProvider } from "vael:trace";
+     *
+     * new ConsoleTracerProvider().flushSync();
+     * ```
+     */
+    flushSync(): void;
     /**
      * @example
      * ```ts
@@ -280,6 +428,26 @@ declare module "vael:trace" {
      * ```
      */
     shutdown(): void;
+    /**
+     * @example
+     * ```ts
+     * import { ConsoleTracerProvider } from "vael:trace";
+     *
+     * {
+     *   using provider = new ConsoleTracerProvider();
+     * }
+     * ```
+     */
+    [Symbol.dispose](): void;
+    /**
+     * @example
+     * ```ts
+     * import { ConsoleTracerProvider } from "vael:trace";
+     *
+     * await using provider = new ConsoleTracerProvider();
+     * ```
+     */
+    [Symbol.asyncDispose](): Promise<void>;
   }
 
   export class MemoryTracerProvider implements TracerProviderLike {
@@ -325,10 +493,19 @@ declare module "vael:trace" {
      * ```ts
      * import { MemoryTracerProvider } from "vael:trace";
      *
-     * new MemoryTracerProvider().flush();
+     * await new MemoryTracerProvider().flush();
      * ```
      */
-    flush(): void;
+    flush(): Promise<void>;
+    /**
+     * @example
+     * ```ts
+     * import { MemoryTracerProvider } from "vael:trace";
+     *
+     * new MemoryTracerProvider().flushSync();
+     * ```
+     */
+    flushSync(): void;
     /**
      * @example
      * ```ts
@@ -338,6 +515,26 @@ declare module "vael:trace" {
      * ```
      */
     shutdown(): void;
+    /**
+     * @example
+     * ```ts
+     * import { MemoryTracerProvider } from "vael:trace";
+     *
+     * {
+     *   using provider = new MemoryTracerProvider();
+     * }
+     * ```
+     */
+    [Symbol.dispose](): void;
+    /**
+     * @example
+     * ```ts
+     * import { MemoryTracerProvider } from "vael:trace";
+     *
+     * await using provider = new MemoryTracerProvider();
+     * ```
+     */
+    [Symbol.asyncDispose](): Promise<void>;
   }
 
   export class NoopTracerProvider implements TracerProviderLike {
@@ -376,10 +573,19 @@ declare module "vael:trace" {
      * ```ts
      * import { NoopTracerProvider } from "vael:trace";
      *
-     * new NoopTracerProvider().flush();
+     * await new NoopTracerProvider().flush();
      * ```
      */
-    flush(): void;
+    flush(): Promise<void>;
+    /**
+     * @example
+     * ```ts
+     * import { NoopTracerProvider } from "vael:trace";
+     *
+     * new NoopTracerProvider().flushSync();
+     * ```
+     */
+    flushSync(): void;
     /**
      * @example
      * ```ts
@@ -389,6 +595,26 @@ declare module "vael:trace" {
      * ```
      */
     shutdown(): void;
+    /**
+     * @example
+     * ```ts
+     * import { NoopTracerProvider } from "vael:trace";
+     *
+     * {
+     *   using provider = new NoopTracerProvider();
+     * }
+     * ```
+     */
+    [Symbol.dispose](): void;
+    /**
+     * @example
+     * ```ts
+     * import { NoopTracerProvider } from "vael:trace";
+     *
+     * await using provider = new NoopTracerProvider();
+     * ```
+     */
+    [Symbol.asyncDispose](): Promise<void>;
   }
 
   export interface SetProviderOptions {
@@ -398,7 +624,8 @@ declare module "vael:trace" {
   }
 
   /**
-   * Run `fn` inside a child span's async context; errors land on the span.
+   * Run `fn` inside a child span's async context; errors land on the span
+   * as escaped `exception` events.
    *
    * @example
    * ```ts
@@ -427,6 +654,7 @@ declare module "vael:trace" {
 
   /**
    * Start a span without running a callback; end it or use `using`.
+   * The default tracer scope is `{ name: "vael:trace" }`.
    *
    * @example
    * ```ts
@@ -437,6 +665,138 @@ declare module "vael:trace" {
    * ```
    */
   export function startSpan(name: string, opts?: SpanOptions): Span;
+
+  /**
+   * Return the (cached) tracer for `name`/`version`. Spans created from it
+   * carry that scope into `SpanRecord.scope` and OTLP `ScopeSpans`.
+   *
+   * @example
+   * ```ts
+   * import { getTracer } from "vael:trace";
+   *
+   * const tracer = getTracer("checkout", "2.4.1");
+   * using span = tracer.startSpan("charge");
+   * ```
+   */
+  export function getTracer(name: string, version?: string): Tracer;
+
+  /**
+   * Run `fn` under an explicit trace context/span (`null` clears it),
+   * preserving any enclosing baggage. Propagates across `await`.
+   *
+   * @example
+   * ```ts
+   * import { withContext, startSpan } from "vael:trace";
+   *
+   * using parent = startSpan("parent");
+   * await withContext(parent.context(), async () => {});
+   * await withContext(null, async () => {});
+   * ```
+   */
+  export function withContext<T>(ctx: TraceContext | Span | null, fn: () => T): T;
+
+  /**
+   * Run `fn` with W3C baggage entries merged over the enclosing baggage
+   * (`null`/`undefined` values delete keys), preserving any enclosing
+   * span/context. Propagates across `await`.
+   *
+   * @example
+   * ```ts
+   * import { withBaggage, getBaggage } from "vael:trace";
+   *
+   * await withBaggage({ tenant: "acme", traceparent: null }, async () => {
+   *   console.log(getBaggage().tenant);
+   * });
+   * ```
+   */
+  export function withBaggage<T>(entries: Record<string, string | null | undefined>, fn: () => T): T;
+
+  /**
+   * The active baggage snapshot (frozen null-prototype record; empty when
+   * no baggage is bound).
+   *
+   * @example
+   * ```ts
+   * import { withBaggage, getBaggage } from "vael:trace";
+   *
+   * withBaggage({ tenant: "acme" }, () => {
+   *   console.log(getBaggage());
+   * });
+   * ```
+   */
+  export function getBaggage(): Record<string, string>;
+
+  /**
+   * One active baggage entry by key, or `undefined`.
+   *
+   * @example
+   * ```ts
+   * import { withBaggage, getBaggageEntry } from "vael:trace";
+   *
+   * withBaggage({ tenant: "acme" }, () => {
+   *   console.log(getBaggageEntry("tenant"));
+   * });
+   * ```
+   */
+  export function getBaggageEntry(key: string): string | undefined;
+
+  /**
+   * Parse a W3C `baggage` header into a bounded (64 entries, 8192 bytes)
+   * frozen snapshot with control characters stripped and values
+   * percent-decoded.
+   *
+   * @example
+   * ```ts
+   * import { parseBaggage } from "vael:trace";
+   *
+   * console.log(parseBaggage("tenant=acme,requestId=req-1"));
+   * ```
+   */
+  export function parseBaggage(header: string | null | undefined): Record<string, string>;
+
+  /**
+   * Format baggage entries as a W3C `baggage` header value (percent-encoded,
+   * bounded to 64 entries / 8192 bytes total).
+   *
+   * @example
+   * ```ts
+   * import { formatBaggage } from "vael:trace";
+   *
+   * console.log(formatBaggage({ tenant: "acme" }));
+   * ```
+   */
+  export function formatBaggage(baggage: Record<string, string>): string;
+
+  /**
+   * Extract baggage from Headers-like, plain-object, Map, or pair-array
+   * carriers via their `baggage` header.
+   *
+   * @example
+   * ```ts
+   * import { extractBaggage } from "vael:trace";
+   *
+   * console.log(extractBaggage({ baggage: "tenant=acme" }));
+   * ```
+   */
+  export function extractBaggage(headers: unknown): Record<string, string>;
+
+  /**
+   * Inject the `baggage` header (from `baggage`, or the active baggage when
+   * omitted) into `headers`, mutating in place and returning the same
+   * reference.
+   *
+   * @example
+   * ```ts
+   * import { withBaggage, injectBaggageHeader } from "vael:trace";
+   *
+   * withBaggage({ tenant: "acme" }, () => {
+   *   const headers: Record<string, string> = {};
+   *   injectBaggageHeader(headers);
+   *   console.log(headers.baggage);
+   * });
+   * ```
+   */
+  export function injectBaggageHeader<T>(headers: T, baggage?: Record<string, string>): T;
 
   /**
    * The active trace context, or `null` outside any span.

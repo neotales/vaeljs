@@ -4307,6 +4307,24 @@
         finalizationUnregister: typeof FinalizationRegistry === "function"
             ? primUncurry(FinalizationRegistry.prototype.unregister)
             : undefined,
+        FinalizationRegistry: typeof FinalizationRegistry === "function"
+            ? FinalizationRegistry
+            : undefined,
+        encodeURIComponent: typeof encodeURIComponent === "function"
+            ? encodeURIComponent
+            : undefined,
+        decodeURIComponent: typeof decodeURIComponent === "function"
+            ? decodeURIComponent
+            : undefined,
+        stringToUpperCase: primUncurry(String.prototype.toUpperCase),
+        regexpTest: primUncurry(RegExp.prototype.test),
+        mapSizeGet: primUncurry(
+            Object.getOwnPropertyDescriptor(Map.prototype, "size").get,
+        ),
+        setSizeGet: primUncurry(
+            Object.getOwnPropertyDescriptor(Set.prototype, "size").get,
+        ),
+        objectPrototype: Object.prototype,
         arrayIncludes: primUncurry(Array.prototype.includes),
         arrayIndexOf: primUncurry(Array.prototype.indexOf),
         arrayFrom: Array.from,

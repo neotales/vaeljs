@@ -164,6 +164,8 @@ console.log(typeof Vael.getBuiltInModule("vael:config/map"));
 console.log(typeof Vael.getBuiltInModule("vael:config/toml"));
 console.log(typeof Vael.getBuiltInModule("vael:config/yaml"));
 console.log(typeof Vael.getBuiltInModule("vael:log"));
+console.log(typeof Vael.getBuiltInModule("vael:log/file"));
+console.log(typeof Vael.getBuiltInModule("vael:log/json"));
 console.log(typeof Vael.getBuiltInModule("vael:metrics"));
 console.log(typeof Vael.getBuiltInModule("vael:s3"));
 console.log(typeof Vael.getBuiltInModule("vael:trace"));
@@ -211,6 +213,8 @@ console.log(typeof Vael.getBuiltInModule("vael:trace"));
             feature = "config-keepass",
             not(target_arch = "wasm32")
         )))
+        + usize::from(cfg!(feature = "vael-log"))
+        + usize::from(cfg!(all(feature = "vael-log", not(target_arch = "wasm32"))))
         + usize::from(cfg!(feature = "vael-log"))
         + usize::from(cfg!(feature = "vael-metrics"))
         + usize::from(cfg!(all(feature = "vael-s3", not(target_arch = "wasm32"))))
@@ -329,6 +333,16 @@ console.log(typeof Vael.getBuiltInModule("vael:trace"));
     } else {
         "undefined"
     };
+    let expected_log_file = if cfg!(all(feature = "vael-log", not(target_arch = "wasm32"))) {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_log_json = if cfg!(feature = "vael-log") {
+        "object"
+    } else {
+        "undefined"
+    };
     let expected_metrics = if cfg!(feature = "vael-metrics") {
         "object"
     } else {
@@ -350,7 +364,7 @@ console.log(typeof Vael.getBuiltInModule("vael:trace"));
         "undefined"
     };
     let expected = format!(
-        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\n{expected_html}\n{expected_keepass}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_otel}\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n{expected_darwin_host}\n{expected_darwin_host}\n{expected_darwin_plist}\n{expected_freebsd}\n{expected_freebsd}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_os_facades}\n{expected_os_facades}\n{expected_unix}\n{expected_unix}\n{expected_unix}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_pe}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_config}\n{expected_config}\n{expected_config}\n{expected_config}\n{expected_config}\n{expected_config_keepass}\n{expected_config}\n{expected_config}\n{expected_config}\n{expected_log}\n{expected_metrics}\n{expected_s3}\n{expected_trace}\n"
+        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\n{expected_html}\n{expected_keepass}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_otel}\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n{expected_darwin_host}\n{expected_darwin_host}\n{expected_darwin_plist}\n{expected_freebsd}\n{expected_freebsd}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_os_facades}\n{expected_os_facades}\n{expected_unix}\n{expected_unix}\n{expected_unix}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_pe}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_config}\n{expected_config}\n{expected_config}\n{expected_config}\n{expected_config}\n{expected_config_keepass}\n{expected_config}\n{expected_config}\n{expected_config}\n{expected_log}\n{expected_log_file}\n{expected_log_json}\n{expected_metrics}\n{expected_s3}\n{expected_trace}\n"
     );
     assert_eq!(stdout(&output), expected);
     assert_eq!(stderr(&output), "");

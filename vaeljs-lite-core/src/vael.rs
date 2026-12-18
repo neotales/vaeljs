@@ -137,6 +137,15 @@ pub(super) struct VaelState {
     /// The frozen public `vael:log` object, when selected.
     #[cfg(feature = "vael-log")]
     pub(super) telemetry_log: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:log/json` object, when selected.
+    #[cfg(feature = "vael-log")]
+    pub(super) telemetry_log_json: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:log/file` object, when selected.
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    pub(super) telemetry_log_file: RefCell<Option<Persistent<Object<'static>>>>,
+    /// Bounded native log-file handle table for `vael:log/file`.
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    pub(super) log_file_table: std::sync::Mutex<vaeljs_std::log_file::LogFileTable>,
     /// The frozen public `vael:trace` object, when selected.
     #[cfg(feature = "vael-trace")]
     pub(super) telemetry_trace: RefCell<Option<Persistent<Object<'static>>>>,
@@ -149,6 +158,9 @@ pub(super) struct VaelState {
     /// Whether native `vael:otel` hooks may be attached in this context.
     #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
     pub(super) otel_allowed: bool,
+    /// Whether the native `vael:log/file` sink hooks may be attached.
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    pub(super) log_file_allowed: bool,
     /// Per-context OTLP exporter table and ticket map.
     #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
     pub(super) otel_state: RefCell<Option<crate::otel::OtelState>>,
@@ -643,6 +655,7 @@ pub(super) fn install<'js>(
     telemetry_provider_lock: bool,
     telemetry_sink: Option<crate::runtime::TelemetrySink>,
     otel_allowed: bool,
+    log_file_allowed: bool,
     #[cfg(feature = "virtual-fs")] virtual_fs: Option<&Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
@@ -713,6 +726,8 @@ pub(super) fn install<'js>(
     let _ = (telemetry_provider_lock, telemetry_sink);
     #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
     let _ = otel_allowed;
+    #[cfg(not(all(feature = "vael-log", not(target_arch = "wasm32"))))]
+    let _ = log_file_allowed;
     #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
     let _ = reactor;
     #[cfg(all(
@@ -906,6 +921,19 @@ pub(super) fn install<'js>(
                         typeof FinalizationRegistry === "function"
                             ? bind(FinalizationRegistry.prototype.unregister)
                             : undefined,
+                    finalizationRegister:
+                        typeof FinalizationRegistry === "function"
+                            ? bind(FinalizationRegistry.prototype.register)
+                            : undefined,
+                    finalizationUnregister:
+                        typeof FinalizationRegistry === "function"
+                            ? bind(FinalizationRegistry.prototype.unregister)
+                            : undefined,
+                    encodeURIComponent:
+                        typeof encodeURIComponent === "function" ? encodeURIComponent : undefined,
+                    decodeURIComponent:
+                        typeof decodeURIComponent === "function" ? decodeURIComponent : undefined,
+                    regexpTest: bind(RegExp.prototype.test),
                     symbolDispose: Symbol.dispose,
                     RangeError: RangeError,
                     WeakMap: WeakMap,
@@ -1338,6 +1366,12 @@ pub(super) fn install<'js>(
         telemetry_sink,
         #[cfg(feature = "vael-log")]
         telemetry_log: RefCell::new(None),
+        #[cfg(feature = "vael-log")]
+        telemetry_log_json: RefCell::new(None),
+        #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+        telemetry_log_file: RefCell::new(None),
+        #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+        log_file_table: std::sync::Mutex::new(vaeljs_std::log_file::LogFileTable::new()),
         #[cfg(feature = "vael-trace")]
         telemetry_trace: RefCell::new(None),
         #[cfg(feature = "vael-metrics")]
@@ -1346,6 +1380,8 @@ pub(super) fn install<'js>(
         telemetry_otel: RefCell::new(None),
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
         otel_allowed,
+        #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+        log_file_allowed,
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
         otel_state: RefCell::new(Some(crate::otel::OtelState::new())),
         #[cfg(any(
@@ -3298,8 +3334,15 @@ fn ensure_concurrency<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 
 #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
 struct TelemetryBundle<'js> {
+    #[cfg(feature = "vael-log")]
     log: Option<Object<'js>>,
+    #[cfg(feature = "vael-log")]
+    log_json: Option<Object<'js>>,
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    log_file: Option<Object<'js>>,
+    #[cfg(feature = "vael-trace")]
     trace: Option<Object<'js>>,
+    #[cfg(feature = "vael-metrics")]
     metrics: Option<Object<'js>>,
     #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
     otel: Option<Object<'js>>,
@@ -3309,7 +3352,16 @@ struct TelemetryBundle<'js> {
 fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::telemetry::INSTALLER_SOURCE)?;
     let host = crate::native::new_null_proto_object(ctx)?;
-    let (stdout_sink, stderr_sink, force_tty, locked, telemetry_sink, in_virtual_fs, otel_allowed) = {
+    let (
+        stdout_sink,
+        stderr_sink,
+        force_tty,
+        locked,
+        telemetry_sink,
+        in_virtual_fs,
+        otel_allowed,
+        log_file_allowed,
+    ) = {
         let state = ctx
             .userdata::<VaelState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -3356,6 +3408,10 @@ fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
         let otel_allowed = state.otel_allowed;
         #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
         let otel_allowed = false;
+        #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+        let log_file_allowed = state.log_file_allowed && !in_virtual_fs;
+        #[cfg(not(all(feature = "vael-log", not(target_arch = "wasm32"))))]
+        let log_file_allowed = false;
         (
             stdout_sink,
             stderr_sink,
@@ -3364,10 +3420,12 @@ fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
             telemetry_sink,
             in_virtual_fs,
             otel_allowed,
+            log_file_allowed,
         )
     };
     #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
     let _ = otel_allowed;
+    let _ = log_file_allowed;
     let print_out = stdout_sink.clone();
     let print_err = stderr_sink.clone();
     crate::native::define_own_prop(
@@ -3414,6 +3472,120 @@ fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
         "hostLocked",
         Value::new_bool(ctx.clone(), locked),
     )?;
+    // Native `vael:log/file` sink hooks. They are deliberately
+    // absent (and `logFileSupported` is false) in virtual-fs mode
+    // and whenever builtin policy blocks/overrides `vael:log/file`
+    // or blocks `vael:fs`, so the JS `FileProvider` fails closed
+    // with `VAEL_LOG_FILE_UNSUPPORTED` even via `vael:log`.
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    {
+        crate::native::define_own_prop(
+            ctx,
+            &host,
+            "logFileSupported",
+            Value::new_bool(ctx.clone(), log_file_allowed),
+        )?;
+        if log_file_allowed {
+            crate::native::define_own_prop(
+                ctx,
+                &host,
+                "logFileOpen",
+                Function::new(
+                    ctx.clone(),
+                    |ctx: Ctx<'js>, path: String, max_bytes: f64, max_files: f64, append: bool| {
+                        let state = ctx
+                            .userdata::<VaelState>()
+                            .ok_or(rquickjs::Error::Unknown)?;
+                        let opts = vaeljs_std::log_file::LogFileOptions {
+                            max_bytes: if max_bytes.is_finite() && max_bytes > 0.0 {
+                                max_bytes as u64
+                            } else {
+                                0
+                            },
+                            max_files: if max_files.is_finite() && max_files > 0.0 {
+                                max_files as u32
+                            } else {
+                                0
+                            },
+                            append,
+                        };
+                        let mut table = state
+                            .log_file_table
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        table
+                            .open(std::path::Path::new(&path), &opts)
+                            .map_err(|err| Exception::throw_type(&ctx, &err.to_string()))
+                    },
+                )?,
+            )?;
+            crate::native::define_own_prop(
+                ctx,
+                &host,
+                "logFileWrite",
+                Function::new(
+                    ctx.clone(),
+                    |ctx: Ctx<'js>, id: u32, line: rquickjs::String<'js>| -> Result<()> {
+                        // Length is checked on the JS string's
+                        // C-string view BEFORE any Rust allocation
+                        // or copy of its bytes.
+                        let c_line = line.to_cstring()?;
+                        if c_line.len() > vaeljs_std::log_file::MAX_LOG_LINE_BYTES {
+                            return Err(Exception::throw_type(
+                                &ctx,
+                                "log line exceeds maximum size",
+                            ));
+                        }
+                        let line = c_line.validate()?;
+                        let state = ctx
+                            .userdata::<VaelState>()
+                            .ok_or(rquickjs::Error::Unknown)?;
+                        let mut table = state
+                            .log_file_table
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        table
+                            .write(id, line.as_str())
+                            .map_err(|err| Exception::throw_type(&ctx, &err.to_string()))
+                    },
+                )?,
+            )?;
+            crate::native::define_own_prop(
+                ctx,
+                &host,
+                "logFileFlush",
+                Function::new(ctx.clone(), |ctx: Ctx<'js>, id: u32| -> Result<()> {
+                    let state = ctx
+                        .userdata::<VaelState>()
+                        .ok_or(rquickjs::Error::Unknown)?;
+                    let mut table = state
+                        .log_file_table
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    table
+                        .flush(id)
+                        .map_err(|err| Exception::throw_type(&ctx, &err.to_string()))
+                })?,
+            )?;
+            crate::native::define_own_prop(
+                ctx,
+                &host,
+                "logFileClose",
+                Function::new(ctx.clone(), |ctx: Ctx<'js>, id: u32| -> Result<()> {
+                    let state = ctx
+                        .userdata::<VaelState>()
+                        .ok_or(rquickjs::Error::Unknown)?;
+                    let mut table = state
+                        .log_file_table
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    table
+                        .close(id)
+                        .map_err(|err| Exception::throw_type(&ctx, &err.to_string()))
+                })?,
+            )?;
+        }
+    }
     crate::native::define_own_prop(
         ctx,
         &host,
@@ -3508,14 +3680,28 @@ fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
         .map(|carrier| carrier.into_value())
         .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let bundle: Object<'js> = factory.call((host, promise_hooks))?;
+    #[cfg(feature = "vael-log")]
     let log = bundle.get::<_, Option<Object<'js>>>("log")?;
+    #[cfg(feature = "vael-log")]
+    let log_json = bundle.get::<_, Option<Object<'js>>>("logJson")?;
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    let log_file = bundle.get::<_, Option<Object<'js>>>("logFile")?;
+    #[cfg(feature = "vael-trace")]
     let trace = bundle.get::<_, Option<Object<'js>>>("trace")?;
+    #[cfg(feature = "vael-metrics")]
     let metrics = bundle.get::<_, Option<Object<'js>>>("metrics")?;
     #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
     let otel = bundle.get::<_, Option<Object<'js>>>("otel")?;
     Ok(TelemetryBundle {
+        #[cfg(feature = "vael-log")]
         log,
+        #[cfg(feature = "vael-log")]
+        log_json,
+        #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+        log_file,
+        #[cfg(feature = "vael-trace")]
         trace,
+        #[cfg(feature = "vael-metrics")]
         metrics,
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
         otel,
@@ -3570,6 +3756,14 @@ fn ensure_telemetry<'js>(ctx: &Ctx<'js>) -> Result<()> {
     #[cfg(feature = "vael-log")]
     if let Some(obj) = bundle.log {
         *state.telemetry_log.borrow_mut() = Some(Persistent::save(ctx, obj));
+    }
+    #[cfg(feature = "vael-log")]
+    if let Some(obj) = bundle.log_json {
+        *state.telemetry_log_json.borrow_mut() = Some(Persistent::save(ctx, obj));
+    }
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    if let Some(obj) = bundle.log_file {
+        *state.telemetry_log_file.borrow_mut() = Some(Persistent::save(ctx, obj));
     }
     #[cfg(feature = "vael-trace")]
     if let Some(obj) = bundle.trace {
@@ -3956,8 +4150,20 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
     if name == vaeljs_builtins::concurrency::SPECIFIER {
         return Ok(Some(ensure_concurrency(ctx)?.into_value()));
     }
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    if name == vaeljs_builtins::telemetry::LOG_FILE_SPECIFIER {
+        ensure_telemetry(ctx)?;
+        let state = ctx
+            .userdata::<VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        if let Some(existing) = state.telemetry_log_file.borrow().as_ref() {
+            return Ok(Some(existing.clone().restore(ctx)?.into_value()));
+        }
+        return Ok(None);
+    }
     #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
     if name == vaeljs_builtins::telemetry::LOG_SPECIFIER
+        || name == vaeljs_builtins::telemetry::LOG_JSON_SPECIFIER
         || name == vaeljs_builtins::telemetry::TRACE_SPECIFIER
         || name == vaeljs_builtins::telemetry::METRICS_SPECIFIER
     {
@@ -3968,6 +4174,12 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         #[cfg(feature = "vael-log")]
         if name == vaeljs_builtins::telemetry::LOG_SPECIFIER
             && let Some(existing) = state.telemetry_log.borrow().as_ref()
+        {
+            return Ok(Some(existing.clone().restore(ctx)?.into_value()));
+        }
+        #[cfg(feature = "vael-log")]
+        if name == vaeljs_builtins::telemetry::LOG_JSON_SPECIFIER
+            && let Some(existing) = state.telemetry_log_json.borrow().as_ref()
         {
             return Ok(Some(existing.clone().restore(ctx)?.into_value()));
         }
@@ -4763,6 +4975,10 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     }
     #[cfg(feature = "vael-log")]
     specs.push(vaeljs_builtins::telemetry::LOG_SPECIFIER);
+    #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+    specs.push(vaeljs_builtins::telemetry::LOG_FILE_SPECIFIER);
+    #[cfg(feature = "vael-log")]
+    specs.push(vaeljs_builtins::telemetry::LOG_JSON_SPECIFIER);
     #[cfg(feature = "vael-metrics")]
     specs.push(vaeljs_builtins::telemetry::METRICS_SPECIFIER);
     #[cfg(feature = "vael-os")]

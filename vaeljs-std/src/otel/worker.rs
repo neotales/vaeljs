@@ -1813,15 +1813,7 @@ impl Worker {
                 }
                 Ok(Batch::Traces {
                     resource,
-                    scopes: vec![ScopeSpans {
-                        scope: Scope {
-                            name: "vael:trace".to_owned(),
-                            version: None,
-                            attributes: Vec::new(),
-                            dropped_attributes_count: 0,
-                        },
-                        spans,
-                    }],
+                    scopes: group_spans_by_scope(spans),
                 })
             }
             Signal::Logs => {
@@ -1961,6 +1953,60 @@ impl Worker {
     }
 }
 
+/// Maximum distinct instrumentation scopes kept per batch. Further
+/// scopes fold into the default `vael:trace` overflow bucket so batch
+/// scope cardinality stays bounded regardless of ingress.
+pub(crate) const MAX_SCOPES_PER_BATCH: usize = 64;
+
+/// Groups ended spans into `ScopeSpans` by `(scope.name, scope.version)`,
+/// preserving first-seen scope order, in O(spans) via a hash index.
+/// Spans without an explicit scope carry the default `vael:trace`
+/// scope from normalization. Distinct scopes beyond
+/// [`MAX_SCOPES_PER_BATCH`] fold into that default bucket.
+pub(crate) fn group_spans_by_scope(spans: Vec<EndedSpan>) -> Vec<ScopeSpans> {
+    let mut scopes: Vec<ScopeSpans> = Vec::new();
+    let mut index: HashMap<(String, Option<String>), usize> = HashMap::new();
+    let default_key = || ("vael:trace".to_owned(), None);
+    for span in spans {
+        let key = (span.scope.name.clone(), span.scope.version.clone());
+        if let Some(&idx) = index.get(&key) {
+            scopes[idx].spans.push(span);
+            continue;
+        }
+        if scopes.len() >= MAX_SCOPES_PER_BATCH {
+            // Overflow: fold into the default scope bucket (created
+            // once, as the single bounded extra entry).
+            let overflow_key = default_key();
+            let idx = match index.get(&overflow_key) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = scopes.len();
+                    index.insert(overflow_key, idx);
+                    scopes.push(ScopeSpans {
+                        scope: Scope {
+                            name: "vael:trace".to_owned(),
+                            version: None,
+                            attributes: Vec::new(),
+                            dropped_attributes_count: 0,
+                        },
+                        spans: Vec::new(),
+                    });
+                    idx
+                }
+            };
+            scopes[idx].spans.push(span);
+            continue;
+        }
+        let idx = scopes.len();
+        index.insert(key, idx);
+        scopes.push(ScopeSpans {
+            scope: span.scope.clone(),
+            spans: vec![span],
+        });
+    }
+    scopes
+}
+
 fn merge_metric_data(existing: &mut MetricData, incoming: MetricData) -> Result<(), OtelError> {
     match (existing, incoming) {
         (MetricData::Gauge(dst), MetricData::Gauge(mut src)) => {
@@ -2024,4 +2070,81 @@ fn push_key_part(out: &mut String, part: &str) {
     out.push(':');
     out.push_str(part);
     out.push(';');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::otel::model::SpanKind;
+
+    fn span(name: &str, scope_name: &str, scope_version: Option<&str>) -> EndedSpan {
+        EndedSpan {
+            trace_id: [1; 16],
+            span_id: [2; 8],
+            trace_state: None,
+            parent_span_id: None,
+            name: name.to_owned(),
+            kind: SpanKind::Internal,
+            start_time: UnixNanos(0),
+            end_time: UnixNanos(1_000),
+            attributes: Vec::new(),
+            dropped_attributes_count: 0,
+            events: Vec::new(),
+            dropped_events_count: 0,
+            links: Vec::new(),
+            dropped_links_count: 0,
+            status: None,
+            flags: 1,
+            scope: Scope {
+                name: scope_name.to_owned(),
+                version: scope_version.map(str::to_owned),
+                attributes: Vec::new(),
+                dropped_attributes_count: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn custom_tracer_scopes_land_in_matching_scope_spans() {
+        let spans = vec![
+            span("ops1", "checkout.tracer", Some("2.4.1")),
+            span("plain", "vael:trace", None),
+            span("ops2", "checkout.tracer", Some("2.4.1")),
+            span("ops-old", "checkout.tracer", Some("1.0.0")),
+        ];
+        let scopes = group_spans_by_scope(spans);
+        assert_eq!(scopes.len(), 3);
+        assert_eq!(scopes[0].scope.name, "checkout.tracer");
+        assert_eq!(scopes[0].scope.version.as_deref(), Some("2.4.1"));
+        assert_eq!(
+            scopes[0]
+                .spans
+                .iter()
+                .map(|span| span.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ops1", "ops2"]
+        );
+        assert_eq!(scopes[1].scope.name, "vael:trace");
+        assert_eq!(scopes[1].scope.version, None);
+        assert_eq!(scopes[1].spans.len(), 1);
+        assert_eq!(scopes[2].scope.version.as_deref(), Some("1.0.0"));
+        assert_eq!(scopes[2].spans.len(), 1);
+    }
+
+    #[test]
+    fn scope_overflow_folds_into_default_bucket() {
+        let mut spans = Vec::new();
+        for i in 0..(MAX_SCOPES_PER_BATCH + 10) {
+            spans.push(span(&format!("op{i}"), &format!("scope-{i}"), None));
+        }
+        let scopes = group_spans_by_scope(spans);
+        assert!(scopes.len() <= MAX_SCOPES_PER_BATCH + 1);
+        let total: usize = scopes.iter().map(|s| s.spans.len()).sum();
+        assert_eq!(total, MAX_SCOPES_PER_BATCH + 10);
+        let overflow = scopes
+            .iter()
+            .find(|s| s.scope.name == "vael:trace")
+            .expect("default overflow bucket exists");
+        assert_eq!(overflow.spans.len(), 10);
+    }
 }

@@ -296,6 +296,8 @@ pub struct EndedSpan {
     pub status: Option<Status>,
     /// Trace flags low byte.
     pub flags: u8,
+    /// Instrumentation scope that produced the span (tracer identity).
+    pub scope: Scope,
 }
 
 /// Severity numbers mapped from host levels.
@@ -1396,6 +1398,54 @@ fn parse_events(ctx: &mut ValueCtx<'_>, value: &JsonValue) -> Result<(Vec<Event>
 }
 
 /// Normalizes one ended-span ingress record into the immutable span model.
+/// Parses the optional tracer `scope` object (`{name, version?}`);
+/// absent scope defaults to the `vael:trace` tracer.
+fn parse_span_scope(value: Option<&JsonValue>, scrubber: &Scrubber) -> Result<Scope, OtelError> {
+    let default_scope = || Scope {
+        name: "vael:trace".to_owned(),
+        version: None,
+        attributes: Vec::new(),
+        dropped_attributes_count: 0,
+    };
+    let Some(value) = value else {
+        return Ok(default_scope());
+    };
+    if matches!(value, JsonValue::Null) {
+        return Ok(default_scope());
+    }
+    let mut obj = ObjReader::new(value, "invalid span scope")?;
+    // Scope name/version are capped at 256 bytes, matching the
+    // JavaScript scope cleaning (`cleanScopePart` / `otel.js`).
+    const MAX_SCOPE_BYTES: usize = 256;
+    let name = match obj.get("name")? {
+        Some(name_value) => {
+            let raw = expect_field_string(name_value, "invalid scope name")?;
+            if raw.is_empty() || raw.len() > MAX_SCOPE_BYTES {
+                return Err(enc_err("invalid scope name"));
+            }
+            scrubber.scrub(&raw)
+        }
+        None => "vael:trace".to_owned(),
+    };
+    let version = match obj.get("version")? {
+        Some(JsonValue::Null) | None => None,
+        Some(version_value) => {
+            let raw = expect_field_string(version_value, "invalid scope version")?;
+            if raw.is_empty() || raw.len() > MAX_SCOPE_BYTES {
+                return Err(enc_err("invalid scope version"));
+            }
+            Some(scrubber.scrub(&raw))
+        }
+    };
+    obj.finish()?;
+    Ok(Scope {
+        name,
+        version,
+        attributes: Vec::new(),
+        dropped_attributes_count: 0,
+    })
+}
+
 pub(crate) fn normalize_span_record(
     text: &str,
     scrubber: &Scrubber,
@@ -1468,6 +1518,7 @@ pub(crate) fn normalize_span_record(
     if let Some(duration) = obj.get("durationMs")? {
         let _ = parse_u64_token(duration, "invalid durationMs")?;
     }
+    let scope = parse_span_scope(obj.get("scope")?, scrubber)?;
     obj.finish()?;
     let _ = events_dropped_attrs;
     Ok(EndedSpan {
@@ -1487,6 +1538,7 @@ pub(crate) fn normalize_span_record(
         dropped_links_count: 0,
         status,
         flags: trace_flags,
+        scope,
     })
 }
 
@@ -1697,6 +1749,34 @@ mod tests {
             .unwrap();
         assert_eq!(api_key.value, Value::String("[REDACTED]".to_owned()));
         assert!(!format!("{span:?}").contains("synthetic-secret"));
+    }
+
+    #[test]
+    fn span_scope_defaults_and_custom_tracer_identity() {
+        let scoped = r#"{
+            "name":"ops1",
+            "traceId":"0102030405060708090a0b0c0d0e0f10",
+            "spanId":"1112131415161718",
+            "traceFlags":1,
+            "scope":{"name":"checkout.tracer","version":"2.4.1"},
+            "startMs":1000,
+            "endMs":1000
+        }"#;
+        let span = normalize_span_record(scoped, &scrubber()).unwrap();
+        assert_eq!(span.scope.name, "checkout.tracer");
+        assert_eq!(span.scope.version.as_deref(), Some("2.4.1"));
+
+        let unscoped = r#"{
+            "name":"plain",
+            "traceId":"0102030405060708090a0b0c0d0e0f10",
+            "spanId":"1112131415161718",
+            "traceFlags":1,
+            "startMs":1000,
+            "endMs":1000
+        }"#;
+        let span = normalize_span_record(unscoped, &scrubber()).unwrap();
+        assert_eq!(span.scope.name, "vael:trace");
+        assert_eq!(span.scope.version, None);
     }
 
     #[test]

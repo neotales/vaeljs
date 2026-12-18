@@ -32,36 +32,80 @@ pub const METRICS_SPECIFIER: &str = "vael:metrics";
 /// The named exports of `vael:log`, matching `telemetry_log.esm.js`.
 pub const LOG_EXPORTS: &[&str] = &[
     "ConsoleProvider",
+    "FileLogger",
+    "FileProvider",
+    "JsonProvider",
     "LogLevel",
+    "Logger",
     "MemoryProvider",
     "NoopProvider",
     "SecretRedactor",
     "TelemetryError",
+    "createFileLogger",
+    "createJsonLogger",
+    "createLogFilter",
     "createLogger",
     "defineLogProvider",
     "getDefaultProvider",
+    "getGlobalLogger",
+    "getLogFilter",
+    "parseLogFilter",
     "resetDefaultProvider",
+    "resetGlobalLogger",
+    "resetLogFilter",
     "setDefaultProvider",
+    "setGlobalLogger",
+    "setLogFilter",
 ];
+
+/// The canonical `vael:log/json` module specifier and registry key.
+pub const LOG_JSON_SPECIFIER: &str = "vael:log/json";
+
+/// The named exports of `vael:log/json`, matching `telemetry_log_json.esm.js`.
+pub const LOG_JSON_EXPORTS: &[&str] = &[
+    "JsonProvider",
+    "createJsonLogger",
+    "formatJson",
+    "formatNdjson",
+];
+
+/// The canonical `vael:log/file` module specifier and registry key.
+#[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+pub const LOG_FILE_SPECIFIER: &str = "vael:log/file";
+
+/// The named exports of `vael:log/file`, matching `telemetry_log_file.esm.js`.
+#[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+pub const LOG_FILE_EXPORTS: &[&str] = &["FileLogger", "FileProvider", "createFileLogger"];
 
 /// The named exports of `vael:trace`, matching `telemetry_trace.esm.js`.
 pub const TRACE_EXPORTS: &[&str] = &[
     "ConsoleTracerProvider",
     "MemoryTracerProvider",
     "NoopTracerProvider",
+    "Span",
+    "Tracer",
     "activeContext",
     "defineTracerProvider",
     "disableAutoInstrumentation",
     "enableAutoInstrumentation",
+    "extractBaggage",
     "extractTraceContext",
+    "formatBaggage",
     "formatTraceparent",
     "getActiveSpan",
+    "getBaggage",
+    "getBaggageEntry",
+    "getTracer",
     "getTracerProvider",
+    "injectBaggageHeader",
     "injectTraceHeaders",
+    "parseBaggage",
     "parseTraceparent",
     "parseTracestate",
     "setTracerProvider",
     "startSpan",
+    "withBaggage",
+    "withContext",
     "withSpan",
 ];
 
@@ -86,6 +130,11 @@ pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("telemetry.js"), 
 
 /// ECMAScript module source for `vael:log`.
 pub const LOG_ESM_SOURCE: &str = include_str!("telemetry_log.esm.js");
+/// ECMAScript module source for `vael:log/json`.
+pub const LOG_JSON_ESM_SOURCE: &str = include_str!("telemetry_log_json.esm.js");
+/// ECMAScript module source for `vael:log/file`.
+#[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+pub const LOG_FILE_ESM_SOURCE: &str = include_str!("telemetry_log_file.esm.js");
 /// ECMAScript module source for `vael:trace`.
 pub const TRACE_ESM_SOURCE: &str = include_str!("telemetry_trace.esm.js");
 /// ECMAScript module source for `vael:metrics`.
@@ -121,6 +170,21 @@ pub const OTEL_ESM_SOURCE: &str = include_str!("telemetry_otel.esm.js");
 pub const LOG_MODULE: BuiltinModule = BuiltinModule {
     specifier: LOG_SPECIFIER,
     exports: LOG_EXPORTS,
+    backend: Backend::Ecmascript,
+};
+
+/// Shared descriptor for `vael:log/json`.
+pub const LOG_JSON_MODULE: BuiltinModule = BuiltinModule {
+    specifier: LOG_JSON_SPECIFIER,
+    exports: LOG_JSON_EXPORTS,
+    backend: Backend::Ecmascript,
+};
+
+/// Shared descriptor for `vael:log/file`.
+#[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+pub const LOG_FILE_MODULE: BuiltinModule = BuiltinModule {
+    specifier: LOG_FILE_SPECIFIER,
+    exports: LOG_FILE_EXPORTS,
     backend: Backend::Ecmascript,
 };
 
@@ -256,8 +320,11 @@ mod tests {
     fn exports_are_sorted_unique_and_match_esm() {
         for (exports, esm, module) in [
             (LOG_EXPORTS, LOG_ESM_SOURCE, &LOG_MODULE),
+            (LOG_JSON_EXPORTS, LOG_JSON_ESM_SOURCE, &LOG_JSON_MODULE),
             (TRACE_EXPORTS, TRACE_ESM_SOURCE, &TRACE_MODULE),
             (METRICS_EXPORTS, METRICS_ESM_SOURCE, &METRICS_MODULE),
+            #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+            (LOG_FILE_EXPORTS, LOG_FILE_ESM_SOURCE, &LOG_FILE_MODULE),
             #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
             (OTEL_EXPORTS, OTEL_ESM_SOURCE, &OTEL_MODULE),
         ] {
@@ -280,6 +347,9 @@ mod tests {
         }
         assert!(INSTALLER_SOURCE.contains("function installVaelTelemetry(host, promiseHooks)"));
         assert_eq!(LOG_MODULE.specifier, "vael:log");
+        assert_eq!(LOG_JSON_MODULE.specifier, "vael:log/json");
+        #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
+        assert_eq!(LOG_FILE_MODULE.specifier, "vael:log/file");
         assert_eq!(TRACE_MODULE.specifier, "vael:trace");
         assert_eq!(METRICS_MODULE.specifier, "vael:metrics");
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]

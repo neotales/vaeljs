@@ -21,6 +21,7 @@
 //! * `html` -> [`html`] (`vael:html`)
 //! * `http` -> [`http`] (`vael:http`)
 //! * `keepass` -> [`keepass`] (`vael:keepass`)
+//! * (unconditional, non-wasm) [`log_file`] (`vael:log/file` native sink)
 //! * `linux` -> [`linux`] (`vael:linux/libsecret`, `vael:linux/keyring`, `vael:linux/systemd`, `vael:linux/mounts`)
 //! * `os` -> [`os`] (`vael:os`, `vael:os/dirs`)
 //! * `platform-facades` -> [`os_facades`] (`vael:os/service`, `vael:os/keyring`)
@@ -110,6 +111,14 @@ pub mod config;
 
 #[cfg(feature = "linux")]
 pub mod linux;
+
+/// Bounded native log-file sink for `vael:log/file` (std-only).
+/// The Unix `libc` path uses raw `openat`/`fstatat`/`unlinkat`/
+/// `renameat` FFI against a pinned dirfd, so `unsafe_code` is
+/// allowed inside this module only.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)]
+pub mod log_file;
 
 #[cfg(feature = "os")]
 pub mod os;
