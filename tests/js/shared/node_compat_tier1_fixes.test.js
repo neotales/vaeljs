@@ -93,7 +93,8 @@ test("async_hooks.createHook is chainable on both engines", async () => {
     try {
         createHook({ init: "nope" });
     } catch (err) {
-        bad = err && err.code === "ERR_INVALID_ARG_TYPE";
+        // Node v26 uses ERR_ASYNC_CALLBACK for invalid hook callbacks.
+        bad = err && err.code === "ERR_ASYNC_CALLBACK";
     }
     assert.strictEquals(bad, true);
 });

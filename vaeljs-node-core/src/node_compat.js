@@ -8,6 +8,16 @@
     const hasAsyncChildProcess = host.hasAsyncChildProcess !== undefined ? !!host.hasAsyncChildProcess : isV8;
     const { toArrayBufferCopy, getSearchParamsEntries } = web;
     let wrapAsyncCallback = null;
+    // Factory-private lexical bindings (SEC-H1/SEC-H4): the N-API hook
+    // dispatchers and the creation-context capturer are shared with
+    // `events.js`/`channels.js` through these bindings only, never through a
+    // public property on the `node:async_hooks` module object.
+    let vaelNapiHooks = null;
+    let captureCreationContextRunFn = null;
+    function captureCreationContextRun() {
+        if (captureCreationContextRunFn !== null) return captureCreationContextRunFn();
+        return bindAsyncContinuation((fn) => fn());
+    }
 
     const MAX_CHILD_ARGS = 4096;
     const MAX_CHILD_ENV = 4096;
@@ -210,6 +220,16 @@
     function bindNodeDomException(ctor) {
         if (typeof ctor === "function") resolvedDOMException = ctor;
     }
+    // Same late-binding pattern for `structuredClone`: the factory runs
+    // before `install_web_globals` installs the runtime `structuredClone`,
+    // so the initial capture is often null (Lite) and `bindNodeStructuredClone`
+    // (wired through the web-globals bag in helpers.rs) fills in the real
+    // runtime function when the web installer runs. `node:perf_hooks` reads
+    // this binding at call time, never a factory-time snapshot.
+    let resolvedStructuredClone = typeof structuredClone === "function" ? structuredClone : null;
+    function bindNodeStructuredClone(fn) {
+        if (typeof fn === "function") resolvedStructuredClone = fn;
+    }
     const NativeDataView = DataView;
     const arrayPushIntrinsic = fnCallBind(arrayPrototype.push);
     function normalizeBlockedBuiltin(specifier) {
@@ -343,6 +363,9 @@
             promiseThen: NativePromiseCtor.prototype.then,
             boundPromiseThen: bootPromiseThen,
             promiseResolveIntrinsic: bootPromiseResolve,
+            promiseRaceIntrinsic: NativePromiseCtor.race,
+            promiseAllIntrinsic: NativePromiseCtor.all,
+            NativeProxy: Proxy,
             arrayJoinIntrinsic: fnCallBind(arrayPrototype.join),
             arraySliceIntrinsic: fnCallBind(arrayPrototype.slice),
             arrayFilterIntrinsic: fnCallBind(arrayPrototype.filter),
@@ -410,6 +433,7 @@
             NativeWeakMap: NativeWeakMapCtor,
             NativeWeakSet: NativeWeakSetCtor,
             NativeArray: Array,
+            globalObject: Function("return this")(),
             NativeNumber: numberCoerce,
             NativeString: stringCoerce,
             NativeError: makeError,

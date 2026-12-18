@@ -105,7 +105,7 @@ strictEqual(typeof PerformanceObserver, "function");
 strictEqual(typeof perfConstants, "object");
 strictEqual(typeof performance.now, "function");
 strictEqual(perfDefault.performance, performance);
-strictEqual(perfDefault.monitorEventLoopDelay, undefined);
+strictEqual(typeof perfDefault.monitorEventLoopDelay, "function");
 
 strictEqual(typeof isatty, "function");
 strictEqual(ttyDefault.isatty, isatty);
@@ -291,8 +291,10 @@ performance.clearMeasures();
 strictEqual(performance.getEntriesByType("measure").length, 0);
 ok(perfConstants.NODE_PERFORMANCE_GC_MAJOR > 0);
 
-await Promise.resolve();
-await Promise.resolve();
+// Observer delivery is a macrotask (check phase), like Node (NPERF-11).
+const { setImmediate: perfSetImmediate } = await import("node:timers");
+await new Promise((resolve) => perfSetImmediate(resolve));
+await new Promise((resolve) => perfSetImmediate(resolve));
 ok(observed.includes("a"));
 ok(observed.includes("a-to-b"));
 obs.disconnect();

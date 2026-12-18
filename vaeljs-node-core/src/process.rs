@@ -6,11 +6,15 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::error::{NodeCoreError, map_io_error};
 
-static HRTIME_EPOCH: OnceLock<Instant> = OnceLock::new();
+static HRTIME_EPOCH: OnceLock<(Instant, SystemTime)> = OnceLock::new();
+
+fn hrtime_epoch() -> (Instant, SystemTime) {
+    *HRTIME_EPOCH.get_or_init(|| (Instant::now(), SystemTime::now()))
+}
 
 fn map_unix_error(context: &'static str, err: vaeljs_std::unix::UnixError) -> NodeCoreError {
     use vaeljs_std::unix::UnixError;
@@ -299,8 +303,31 @@ pub fn pid() -> u32 {
 /// ```
 #[must_use]
 pub fn hrtime_nanos() -> u128 {
-    let epoch = HRTIME_EPOCH.get_or_init(Instant::now);
+    let (epoch, _) = hrtime_epoch();
     epoch.elapsed().as_nanos()
+}
+
+/// Returns monotonic milliseconds elapsed since the process hrtime epoch.
+///
+/// This is the numeric counterpart of [`hrtime_nanos`] for hot timing paths
+/// (`performance.now()`), avoiding a decimal-string round-trip per call.
+/// Every runtime in the process (including worker threads) shares the same
+/// epoch, so values are directly comparable across runtimes.
+#[must_use]
+pub fn hrtime_millis() -> f64 {
+    hrtime_nanos() as f64 / 1_000_000.0
+}
+
+/// Returns the wall-clock time (milliseconds since the Unix epoch) at which
+/// the process hrtime epoch was initialized.
+///
+/// All runtimes in the process observe the same value, which lets every
+/// worker derive an identical `performance.timeOrigin`.
+#[must_use]
+pub fn hrtime_epoch_millis() -> f64 {
+    let (_, wall) = hrtime_epoch();
+    wall.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
 }
 
 /// Returns the absolute pathname of the executable that started the current process,

@@ -1487,8 +1487,34 @@
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "dlopen requires module.exports to be an object");
         }
         try {
+            // Real Node-API async-hook dispatchers (NASYNC-11): native
+            // `napi_async_init`/`napi_make_callback` executions record and
+            // restore the ALS snapshot for their async id instead of firing
+            // into a no-op. When `node:async_hooks` is blocked they degrade
+            // to no-ops (the addon still loads).
+            let napiHooks = null;
+            try {
+                if (typeof vaelNapiHooks !== "undefined" && vaelNapiHooks) napiHooks = vaelNapiHooks;
+            } catch { /* factory-private binding unavailable in this factory */ }
+            // SEC-H1: blocked `node:async_hooks` (policy check or an
+            // undefined `getBuiltinModuleFn("node:async_hooks")`) degrades
+            // the dispatchers to no-ops; the addon still loads.
+            let asyncHooksBlockedNow = false;
+            try {
+                asyncHooksBlockedNow = typeof isBlockedBuiltin === "function"
+                    && isBlockedBuiltin("node:async_hooks");
+            } catch { /* policy lookup unavailable */ }
+            if (!asyncHooksBlockedNow && typeof getBuiltinModuleFn === "function") {
+                try {
+                    if (getBuiltinModuleFn("node:async_hooks") === undefined) asyncHooksBlockedNow = true;
+                } catch { /* lookup failure leaves dispatchers in place */ }
+            }
+            if (asyncHooksBlockedNow) napiHooks = null;
+            const noopHook = () => {};
             const loaded = nativeOpen(filename, exports, (buffer) => new nativeBuffer(buffer),
-                nativeIsBuffer, (error) => { throw error; }, () => {});
+                nativeIsBuffer, (error) => { throw error; },
+                napiHooks?.init ?? noopHook, napiHooks?.before ?? noopHook,
+                napiHooks?.after ?? noopHook, napiHooks?.destroy ?? noopHook);
             defineDataProp(mod, "exports", loaded);
         } catch (error) {
             // Translate host errors without touching arbitrary addon exceptions.
@@ -1556,8 +1582,10 @@
             if (typeof callback !== "function") {
                 throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Callback must be a function");
             }
-            const wrapped = wrapAsyncCallback ? wrapAsyncCallback(callback) : callback;
-            scheduleMicrotask(() => wrapped(...args));
+            // Single wrap: `scheduleMicrotask` applies the async-context
+            // wrapper once (NASYNC-07); wrapping here as well would nest two
+            // capture/restore pairs per tick.
+            scheduleMicrotask(() => callback(...args));
         },
         uptime() {
             const elapsed = BigInt(host.processHrtimeNanos()) - processStartNanos;

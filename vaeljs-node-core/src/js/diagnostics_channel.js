@@ -278,7 +278,25 @@
                     };
                     try {
                         if (entry.withScope !== null) {
-                            return reflectApplyIntrinsic(entry.withScope, entry.store, [val, guardedNext]);
+                            // Node's `withScope(store)` enters the store and
+                            // returns a disposable `RunScope` (a callback
+                            // second argument is ignored). Legacy callback-form
+                            // stores invoke the callback synchronously. Support
+                            // both: if the callback already ran, return its
+                            // result; otherwise run it inside the entered scope
+                            // and dispose afterwards.
+                            const scopeResult = reflectApplyIntrinsic(entry.withScope, entry.store, [val, guardedNext]);
+                            if (!nextCalled) {
+                                try {
+                                    return guardedNext();
+                                } finally {
+                                    if (scopeResult !== null && typeof scopeResult === "object"
+                                        && typeof scopeResult.dispose === "function") {
+                                        scopeResult.dispose();
+                                    }
+                                }
+                            }
+                            return scopeResult;
                         }
                         if (entry.run !== null) {
                             return reflectApplyIntrinsic(entry.run, entry.store, [val, guardedNext]);

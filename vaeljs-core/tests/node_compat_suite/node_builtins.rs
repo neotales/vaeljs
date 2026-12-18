@@ -80,14 +80,16 @@ fn node_test_runner_standalone_and_managed() {
         }
         if name == "nested.mjs" {
             assert!(
-                tap.contains("# Subtest: outer\n    not ok 1 - inner"),
+                tap.contains("# Subtest: outer\n    # Subtest: inner\n    not ok 1 - inner"),
                 "{tap}"
             );
         } else if name == "fail.mjs" {
-            assert!(tap.contains("# SKIP only filter"), "{tap}");
+            // Only-filtered tests are omitted from TAP entirely (NTEST-16).
+            assert!(!tap.contains("# SKIP only filter"), "{tap}");
+            assert!(!tap.contains("only filter did not run"), "{tap}");
         } else if name == "skip.mjs" {
             assert!(
-                tap.contains("# pass 0\n# fail 0\n# skipped 1\n# todo 1"),
+                tap.contains("# pass 0\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 1"),
                 "{tap}"
             );
         }
@@ -214,4 +216,58 @@ throw new Error("unreachable after process.exit");
         .run_cjs_file(&entry)
         .expect("process.exit in local CJS must be handled as a clean exit");
     assert_eq!(runtime.exit_code(), Some(7));
+}
+
+// NTEST-03: blocking transitive built-ins must degrade `node:test`
+// gracefully (fallback assert + fallback TAP reporter) instead of failing
+// every test with a late TypeError.
+#[test]
+fn node_test_degrades_when_transitive_builtins_blocked() {
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let options = RuntimeOptions::new()
+        .with_stdout(Arc::clone(&output))
+        .with_blocked_builtins(vec![
+            "node:test/reporters".into(),
+            "node:assert/strict".into(),
+        ]);
+    let mut runtime = Runtime::with_options(options).unwrap();
+    runtime
+        .run_source(
+            "blocked-deps.mjs",
+            r#"
+import test from "node:test";
+test("still runs", (t) => {
+    t.assert.ok(true);
+    t.assert.equal(1, 1);
+});
+"#,
+        )
+        .unwrap();
+    assert_eq!(runtime.exit_code().unwrap_or(0), 0);
+    let tap = String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();
+    assert!(tap.contains("TAP version 13"), "{tap}");
+    assert!(tap.contains("ok 1 - still runs"), "{tap}");
+}
+
+// NPERF-02: blocking `node:perf_hooks` must also remove the `performance`
+// web global, not just module resolution.
+#[test]
+fn perf_hooks_block_removes_global_performance() {
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new().with_blocked_builtins(vec!["node:perf_hooks".into()]),
+    )
+    .unwrap();
+    runtime
+        .run_source(
+            "blocked-perf.mjs",
+            r#"
+if (globalThis.performance !== undefined) {
+    throw new Error("performance global leaked past node:perf_hooks block");
+}
+if (globalThis.PerformanceObserver !== undefined) {
+    throw new Error("PerformanceObserver global leaked past node:perf_hooks block");
+}
+"#,
+        )
+        .unwrap();
 }

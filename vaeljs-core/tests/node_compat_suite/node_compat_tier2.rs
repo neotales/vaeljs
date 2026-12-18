@@ -1218,7 +1218,11 @@ performance.mark("t-start");
 performance.mark("t-end");
 const m = performance.measure("t-span", "t-start", "t-end");
 assert.equal(m.name, "t-span");
-await Promise.resolve();
+// Node delivers PerformanceObserver callbacks from the check phase
+// (setImmediate), not a microtask (NPERF-11).
+const { setImmediate: perfSetImmediate } = await import("node:timers");
+await new Promise((resolve) => perfSetImmediate(resolve));
+await new Promise((resolve) => perfSetImmediate(resolve));
 assert.ok(observed.includes("t-start") && observed.includes("t-span"));
 obs.disconnect();
 const eld = monitorEventLoopDelay();

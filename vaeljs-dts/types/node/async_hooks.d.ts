@@ -3,10 +3,14 @@
  * `executionAsyncId`, `triggerAsyncId`) (`node:async_hooks`).
  *
  * Available in `vjs` and `vjs-lite` when Node compatibility is enabled.
- * On Lite, context propagation is supported through patched promise `.then()`,
- * timers, and explicit callback/resource wrappers; QuickJS does not expose the
- * continuation hook needed to guarantee propagation across native `async`/`await`.
- * `createHook()` validates callbacks but is a no-op observer on both engines.
+ * On Lite (QuickJS), context propagation is supported through patched promise
+ * `.then()`, `queueMicrotask`, timers, and explicit callback/resource wrappers;
+ * QuickJS has no native async-context continuation hook (UP-QJS-09), so a store
+ * read after a bare `await` inside `run()` may be lost on Lite. Prefer explicit
+ * `.then()` chains, `AsyncResource`, or `AsyncLocalStorage.bind` there.
+ * `createHook()` hooks are created disabled (call `.enable()`), matching Node,
+ * and lifecycle events are emitted for `AsyncResource`s, wrapped callbacks,
+ * and Node-API async contexts.
  *
  * @example
  * ```ts
@@ -45,7 +49,12 @@ declare module "node:async_hooks" {
   export interface AsyncResourceOptions {
     /** Async execution ID of the triggering resource (default `executionAsyncId()`). @since 0.0.0-alpha.2 */
     triggerAsyncId?: number;
-    /** Disable automatic destroy hook emission on GC when `true`. @since 0.0.0-alpha.2 */
+    /**
+     * When `true`, only `emitDestroy()` emits the `destroy` hook. When
+     * omitted/false, a `FinalizationRegistry`-based best-effort `destroy`
+     * emission also occurs once the resource is garbage-collected.
+     * @since 0.0.0-alpha.2
+     */
     requireManualDestroy?: boolean;
   }
 
@@ -84,7 +93,7 @@ declare module "node:async_hooks" {
      * const als = new AsyncLocalStorage<string>();
      * als.enterWith("active");
      * als.disable();
-     * console.log(als.getStore()); // undefined
+     * console.log(als.getStore()); // undefined (the default value, if any)
      * ```
      * @since 0.0.0-alpha.2
      */
@@ -187,6 +196,27 @@ declare module "node:async_hooks" {
      * @since 0.0.0-alpha.2
      */
     enterWith(store: T): void;
+
+    /**
+     * Enter `store` for the current async context and return a disposable
+     * `RunScope`; call `dispose()` (or let a `using` block exit) to restore
+     * the previous context.
+     *
+     * @param store Context store value.
+     * @returns Scope whose `dispose()` restores the previous context.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * const scope = als.withScope("scoped");
+     * console.log(als.getStore()); // "scoped"
+     * scope.dispose();
+     * console.log(als.getStore()); // undefined
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    withScope(store: T): RunScope;
 
     /**
      * Bind `fn` to the currently active `AsyncLocalStorage` execution context.
@@ -373,7 +403,7 @@ declare module "node:async_hooks" {
   /**
    * Return the unique numeric ID of the current async execution context.
    *
-   * @returns Current execution async ID (`0` when outside an async scope).
+   * @returns Current execution async ID (`1` at the top level).
    * @example
    * ```ts
    * import { executionAsyncId } from "node:async_hooks";
@@ -399,6 +429,49 @@ declare module "node:async_hooks" {
    * @since 0.0.0-alpha.2
    */
   export function triggerAsyncId(): number;
+
+  /**
+   * Disposable scope returned by `AsyncLocalStorage.withScope()`.
+   * @since 0.0.0-alpha.2
+   */
+  export interface RunScope {
+    /**
+     * Restore the async context captured before `withScope()` entered.
+     * Idempotent.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * const scope = als.withScope("scoped");
+     * scope.dispose();
+     * console.log(als.getStore()); // undefined
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    dispose(): void;
+  }
+
+  /**
+   * Return the `AsyncResource` associated with the current execution, or an
+   * empty object at the top level.
+   *
+   * @returns Current execution resource.
+   * @example
+   * ```ts
+   * import { executionAsyncResource } from "node:async_hooks";
+   *
+   * console.log(executionAsyncResource());
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function executionAsyncResource(): object;
+
+  /**
+   * Stable provider-id table (`asyncWrapProviders`), mirroring Node v26.
+   * @since 0.0.0-alpha.2
+   */
+  export const asyncWrapProviders: Record<string, number>;
 
   /**
    * Callbacks accepted by `createHook`.
@@ -445,7 +518,10 @@ declare module "node:async_hooks" {
   }
 
   /**
-   * Create an async hook. Lifecycle callbacks are validated and then no-ops.
+   * Create an async hook. Hooks are created disabled; call `enable()` to
+   * receive `init`/`before`/`after`/`destroy` events for `AsyncResource`s,
+   * wrapped callbacks, and Node-API async contexts. `promiseResolve` is
+   * validated but has no producer (no promise-settlement hook is exposed).
    *
    * @param callbacks Hook callbacks. Each present field must be a function.
    * @returns Hook with `enable()` and `disable()`.
@@ -475,6 +551,10 @@ declare module "node:async_hooks" {
     triggerAsyncId: typeof triggerAsyncId;
     /** Create an async hook. */
     createHook: typeof createHook;
+    /** Return the current execution resource. @since 0.0.0-alpha.2 */
+    executionAsyncResource: typeof executionAsyncResource;
+    /** Stable async provider-id table. @since 0.0.0-alpha.2 */
+    asyncWrapProviders: typeof asyncWrapProviders;
   };
   /**
    * Default export object providing the `node:async_hooks` API.

@@ -220,6 +220,7 @@ macro_rules! build_node_compat_factory {
                 const cryptoBind = webCrypto?.bindWebDomException;
                 if (typeof cryptoBind === "function") cryptoBind(ctor);
             },
+            bindStructuredClone: (fn) => bindNodeStructuredClone(fn),
             getBlobState,
             getFileState,
             createBlobFromPrivateBytes,
@@ -699,6 +700,13 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         BigInt: bootProtos.NativeBigInt,
         queueMicrotask: bootQueueMicrotask,
         _channels,
+        _isRealAbortSignal: (signal) => {
+            try {
+                return isRealAbortSignal(signal);
+            } catch {
+                return false;
+            }
+        },
         _getBuiltin: (spec) => getBuiltinModuleFn(spec),
         _newAbortController: webFetchExports.newAbortController,
         _dgramSubscribeAbort: webFetchExports.subscribeSocketAbort,
@@ -806,6 +814,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
             const cryptoBind = webCrypto?.bindWebDomException;
             if (typeof cryptoBind === "function") cryptoBind(ctor);
         },
+        bindStructuredClone: (fn) => bindNodeStructuredClone(fn),
         getBlobState,
         getFileState,
         createBlobFromPrivateBytes,
@@ -960,6 +969,7 @@ const LAZY_GROUP_TEST_REPORTERS_SOURCE: &str = lazy_group_factory!(
 const LAZY_GROUP_TEST_SOURCE: &str = lazy_group_factory!(
     r#"const assertStrictCallable = deps._getBuiltin("node:assert/strict");
        const nodeTestNewController = deps._newAbortController;
+       const nodeTestAsyncHooksMod = deps._getBuiltin("node:async_hooks");
        const testReportersMod = deps._getBuiltin("node:test/reporters");"#,
     include_str!("js/test.js"),
     r#"{ modules: { "node:test": nodeTestMod } }"#

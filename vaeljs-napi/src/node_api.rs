@@ -174,9 +174,10 @@ fn napi_close_callback_scope(
 
 /// Opaque async context that mirrors Node.js async_hooks semantics.
 /// Stores an async_id and the resource object. The async_id is used
-/// to emit async_hooks init/before/after/destroy events so that
-/// native addons integrate with Node.js async_hooks and
-/// AsyncLocalStorage.
+/// to emit async_hooks init/before/after/destroy events into the JS
+/// dispatcher supplied at `dlopen` time (see `nativeDlopen` in the
+/// node-compat factory), which records the ALS context snapshot for
+/// the id and restores it around `napi_make_callback` executions.
 pub(super) struct NapiAsyncContext {
     #[allow(dead_code, reason = "prevents GC of the resource object")]
     resource: v8::Global<v8::Object>,
@@ -195,8 +196,9 @@ fn napi_async_init(
   // Node.js requires async_resource_name to be provided.
   check_arg!(env, async_resource_name);
 
-  let async_id = env.next_async_id;
-  env.next_async_id += 1;
+  let async_id = env
+    .next_async_id
+    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
   let resource = {
     v8::callback_scope!(unsafe scope, env.context());

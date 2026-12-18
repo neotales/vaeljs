@@ -144,11 +144,8 @@ test("node:perf_hooks marks, measures, constants, and PerformanceObserver", asyn
     vaelAssert.ok(typeof performance.timeOrigin === "number" && performance.timeOrigin > 0);
     vaelAssert.ok(perfConstants.NODE_PERFORMANCE_GC_MAJOR > 0);
 
-    if (Vael.engine === "vael-lite") {
-        vaelAssert.strictEquals(perfDefault.monitorEventLoopDelay, undefined);
-    } else {
-        vaelAssert.strictEquals(typeof perfDefault.monitorEventLoopDelay, "function");
-    }
+    // `monitorEventLoopDelay` is available on both engines now (NPERF-14).
+    vaelAssert.strictEquals(typeof perfDefault.monitorEventLoopDelay, "function");
 
     const recorded = [];
     const observer = new PerformanceObserver((list) => {
@@ -174,8 +171,10 @@ test("node:perf_hooks marks, measures, constants, and PerformanceObserver", asyn
     performance.clearMeasures("tier2-span");
     vaelAssert.strictEquals(performance.getEntriesByName("tier2-span", "measure").length, 0);
 
-    await Promise.resolve();
-    await Promise.resolve();
+    // Node delivers observer callbacks from the check phase (NPERF-11).
+    const { setImmediate } = await import("node:timers");
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
     vaelAssert.ok(recorded.includes("tier2-start"));
     vaelAssert.ok(recorded.includes("tier2-span"));
     observer.disconnect();

@@ -59,6 +59,16 @@
             const wrapped = bindAsyncContinuation(fn);
             reflectApplyIntrinsic(promiseThenIntrinsic, privateResolvedPromise, [wrapped]);
         }
+        function makeCreationRun() {
+            try {
+                return captureCreationContextRun();
+            } catch {
+                // Standalone harness without the factory binding: fall back
+                // to the continuation binder (never used in real factories,
+                // where `captureCreationContextRunFn` is always installed).
+                return bindAsyncContinuation((fn) => fn());
+            }
+        }
 
         const hostPortPost = typeof host.workerPortPost === "function" ? host.workerPortPost : null;
         const hostPortNext = typeof host.workerPortNext === "function" ? host.workerPortNext : null;
@@ -162,6 +172,14 @@
             state.onmessageFn = null;
             state.messageerrorFn = null;
             state.closeFn = null;
+            // Receiver-side async context captured at port creation
+            // (NASYNC-03, SEC-H4): deliveries run in the creator's context,
+            // never the poster's, matching Node's resource model. The
+            // factory-private capturer always records the current head
+            // (including `null` before any ALS exists) and always restores
+            // it, so a sender inside `als.run(...)` cannot leak its store
+            // into a port created before ALS activation.
+            state.creationRun = makeCreationRun();
             return state;
         }
         function makeHostPortState(hostId) {
@@ -321,7 +339,7 @@
                         state.started = false;
                         if (!state.closed) {
                             state.closed = true;
-                            dispatchPortEvent(port, "messageerror", { data: err, error: err });
+                            state.creationRun(() => dispatchPortEvent(port, "messageerror", { data: err, error: err }));
                         }
                         return;
                     }
@@ -330,7 +348,7 @@
                         state.started = false;
                         if (!state.closed) {
                             state.closed = true;
-                            dispatchPortEvent(port, "close", {});
+                            state.creationRun(() => dispatchPortEvent(port, "close", {}));
                         }
                         return;
                     }
@@ -338,10 +356,10 @@
                     try {
                         data = transport.decodeWorkerMessage(delivery);
                     } catch (err) {
-                        dispatchPortEvent(port, "messageerror", { data: err, error: err });
+                        state.creationRun(() => dispatchPortEvent(port, "messageerror", { data: err, error: err }));
                         continue;
                     }
-                    dispatchPortEvent(port, "message", workerMessageEvent(data));
+                    state.creationRun(() => dispatchPortEvent(port, "message", workerMessageEvent(data)));
                 }
             };
             const pumpPromise = pump();
@@ -465,7 +483,9 @@
                 const prepared = transport.prepareWorkerValue(value, transferList);
                 const target = state.peer;
                 const entry = workerQueuePush(target, prepared.cloned, transport.measureWorkerValue);
-                entry.runInContext = bindAsyncContinuation((fn) => fn());
+                // Deliver in the receiving port's creation context, not the
+                // sender's (NASYNC-03).
+                entry.runInContext = target.creationRun;
                 if (target.started) {
                     try {
                         scheduleLocalPortDrain(target);
@@ -626,6 +646,8 @@
                 state.closed = false;
                 state.listeners = [];
                 state.pendingTasks = new NativeSet();
+                // Creation-time receiver context (NASYNC-03, SEC-H4).
+                state.creationRun = makeCreationRun();
                 weakMapStore(broadcastStates, this, state);
                 if (!listeners) {
                     listeners = new NativeSet();
@@ -698,23 +720,27 @@
                     defineDataProp(tasks, i, null);
                     setAddIntrinsic(targetState.pendingTasks, task);
                     try {
-                        schedulePrivateMicrotask(() => {
-                            retireBroadcastTask(task);
-                            if (task.bytesReleased) return;
-                            const payload = task.data;
-                            releaseBroadcastBytes(task);
-                            setDeleteIntrinsic(targetState.pendingTasks, task);
-                            if (targetState.closed) return;
-                            const event = workerMessageEvent(payload);
-                            try {
-                                if (typeof target.onmessage === "function") target.onmessage(event);
-                            } finally {
-                                const copy = copyArray(targetState.listeners);
-                                for (let j = 0; j < copy.length; j += 1) {
-                                    reflectApplyIntrinsic(copy[j], target, [event]);
+                        // Deliver in the receiving channel's creation
+                        // context, not the publisher's (NASYNC-03).
+                        reflectApplyIntrinsic(promiseThenIntrinsic, privateResolvedPromise, [() => {
+                            targetState.creationRun(() => {
+                                retireBroadcastTask(task);
+                                if (task.bytesReleased) return;
+                                const payload = task.data;
+                                releaseBroadcastBytes(task);
+                                setDeleteIntrinsic(targetState.pendingTasks, task);
+                                if (targetState.closed) return;
+                                const event = workerMessageEvent(payload);
+                                try {
+                                    if (typeof target.onmessage === "function") target.onmessage(event);
+                                } finally {
+                                    const copy = copyArray(targetState.listeners);
+                                    for (let j = 0; j < copy.length; j += 1) {
+                                        reflectApplyIntrinsic(copy[j], target, [event]);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }]);
                     } catch (err) {
                         setDeleteIntrinsic(targetState.pendingTasks, task);
                         releaseBroadcastBytes(task);

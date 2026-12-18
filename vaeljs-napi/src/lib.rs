@@ -414,6 +414,9 @@ pub(crate) struct NapiState {
     pub(crate) napi_wrap: Option<v8::Global<v8::Private>>,
     /// Per-isolate V8 Private key for type tags.
     pub(crate) type_tag: Option<v8::Global<v8::Private>>,
+    /// Isolate-wide N-API async-id counter shared by every `Env` in this
+    /// isolate, so two `dlopen`'d addons can never collide on `async_id`.
+    pub(crate) next_async_id: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 #[repr(C)]
@@ -486,7 +489,7 @@ pub(crate) struct Env {
     pub(crate) async_hooks_before: v8::Global<v8::Function>,
     pub(crate) async_hooks_after: v8::Global<v8::Function>,
     pub(crate) async_hooks_destroy: v8::Global<v8::Function>,
-    pub(crate) next_async_id: i64,
+    pub(crate) next_async_id: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Env {
@@ -506,6 +509,7 @@ impl Env {
         shared: EnvShared,
         ref_tracker: Rc<RefCell<RefTracker>>,
         external_ops_tracker: ExternalOpsTracker,
+        next_async_id: std::sync::Arc<std::sync::atomic::AtomicI64>,
     ) -> Self {
         Self {
             isolate_ptr,
@@ -518,7 +522,7 @@ impl Env {
             async_hooks_before,
             async_hooks_after,
             async_hooks_destroy,
-            next_async_id: 1,
+            next_async_id,
             shared,
             scopes: scopes::Scopes::default(),
             work: HashMap::new(),
@@ -727,6 +731,7 @@ deno_core::extension!(vaeljs_native_addons,
             env_ptrs: Vec::new(),
             napi_wrap: None,
             type_tag: None,
+            next_async_id: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)),
         });
     },
 );
@@ -1040,9 +1045,12 @@ fn op_vael_native_open<'s>(
     create_buffer: v8::Local<'s, v8::Function>,
     is_buffer: v8::Local<'s, v8::Function>,
     report_error: v8::Local<'s, v8::Function>,
-    async_hook: v8::Local<'s, v8::Function>,
+    async_hooks_init: v8::Local<'s, v8::Function>,
+    async_hooks_before: v8::Local<'s, v8::Function>,
+    async_hooks_after: v8::Local<'s, v8::Function>,
+    async_hooks_destroy: v8::Local<'s, v8::Function>,
 ) -> Result<v8::Local<'s, v8::Value>, LoadError> {
-    let (sender, finalizer_sender, refs, tracker, local_cjs_root) = {
+    let (sender, finalizer_sender, refs, tracker, local_cjs_root, next_async_id) = {
         let state = state.borrow();
         let napi = state.borrow::<NapiState>();
         if !napi.allowed || napi.closing {
@@ -1054,6 +1062,7 @@ fn op_vael_native_open<'s>(
             napi.ref_tracker.clone(),
             state.external_ops_tracker.clone(),
             napi.local_cjs_root.clone(),
+            napi.next_async_id.clone(),
         )
     };
     // Native loading is a local-file grant. Only a trusted local `file://`
@@ -1094,15 +1103,16 @@ fn op_vael_native_open<'s>(
         v8::Global::new(scope, global),
         v8::Global::new(scope, create_buffer),
         v8::Global::new(scope, report_error),
-        v8::Global::new(scope, async_hook),
-        v8::Global::new(scope, async_hook),
-        v8::Global::new(scope, async_hook),
-        v8::Global::new(scope, async_hook),
+        v8::Global::new(scope, async_hooks_init),
+        v8::Global::new(scope, async_hooks_before),
+        v8::Global::new(scope, async_hooks_after),
+        v8::Global::new(scope, async_hooks_destroy),
         sender,
         finalizer_sender,
         EnvShared::new(wrap_key, tag_key),
         refs,
         tracker,
+        next_async_id,
     );
     env.is_buffer = Some(v8::Global::new(scope, is_buffer));
     let env = Box::into_raw(Box::new(env));

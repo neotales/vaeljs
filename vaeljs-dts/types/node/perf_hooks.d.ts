@@ -2,8 +2,10 @@
  * Node-compatible high-resolution timing and performance measurement utilities
  * (`node:perf_hooks`).
  *
- * Available in `vjs` (`vjs-lite` omits `monitorEventLoopDelay`). Enabled by
- * default unless `--no-node-compat` is passed.
+ * Available in `vjs` and `vjs-lite`. Enabled by default unless
+ * `--no-node-compat` is passed. `monitorEventLoopDelay` requires the timers
+ * feature; in timer-less builds its `enable()` throws
+ * `ERR_NOT_IMPLEMENTED`.
  *
  * @example
  * ```ts
@@ -56,7 +58,7 @@ declare module "node:perf_hooks" {
    *
    * @since 0.0.0-alpha.2
    */
-  export interface PerformanceObserverEntryList {
+  export class PerformanceObserverEntryList {
     /**
      * Return all observed entries in chronological order.
      *
@@ -142,6 +144,8 @@ declare module "node:perf_hooks" {
     readonly NODE_PERFORMANCE_GC_MAJOR: number;
     /** Minor (scavenge) GC kind constant. @since 0.0.0-alpha.2 */
     readonly NODE_PERFORMANCE_GC_MINOR: number;
+    /** Minor mark-sweep GC kind constant. @since 0.0.0-alpha.2 */
+    readonly NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP: number;
     /** Incremental GC kind constant. @since 0.0.0-alpha.2 */
     readonly NODE_PERFORMANCE_GC_INCREMENTAL: number;
     /** Weak-callback GC kind constant. @since 0.0.0-alpha.2 */
@@ -174,8 +178,8 @@ declare module "node:perf_hooks" {
     readonly startTime: number;
     /** Elapsed duration in milliseconds. @since 0.0.0-alpha.2 */
     readonly duration: number;
-    /** Optional user-supplied detail payload. @since 0.0.0-alpha.2 */
-    readonly detail?: unknown;
+    /** User-supplied detail payload (`null` when none was given). @since 0.0.0-alpha.2 */
+    readonly detail: unknown;
 
     /**
      * Return a plain JSON-serializable representation of this entry.
@@ -321,7 +325,11 @@ declare module "node:perf_hooks" {
    *
    * @since 0.0.0-alpha.2
    */
-  export interface Performance {
+  export class Performance {
+    /** Resource-timing buffer-full handler (`null` until assigned). @since 0.0.0-alpha.2 */
+    onresourcetimingbufferfull: ((this: Performance, event: { type: string }) => unknown) | null;
+    /** Node process timing details (`nodeTiming` entry). @since 0.0.0-alpha.2 */
+    readonly nodeTiming: NodeTiming;
     /** High-resolution Unix epoch origin timestamp in milliseconds. @since 0.0.0-alpha.2 */
     readonly timeOrigin: number;
     /**
@@ -444,6 +452,74 @@ declare module "node:perf_hooks" {
      */
     getEntriesByType(type: string): PerformanceEntry[];
     /**
+     * Wrap `fn` so connected `function` observers receive timing entries.
+     * Entries are delivered to observers only (never stored in the timeline)
+     * and no work happens when no `function` observer is connected.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     * const timed = performance.timerify(() => 42);
+     * console.log(timed());
+     * ```
+     */
+    timerify<F extends (...args: any[]) => any>(fn: F, options?: TimerifyOptions): F;
+    /**
+     * Return measured event-loop utilization counters, optionally as deltas
+     * from a previous `eventLoopUtilization()` result.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     * const before = performance.eventLoopUtilization();
+     * console.log(performance.eventLoopUtilization(before));
+     * ```
+     */
+    eventLoopUtilization(previous?: EventLoopUtilization): EventLoopUtilization;
+    /**
+     * Remove all resource entries from the timeline.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     * performance.clearResourceTimings();
+     * console.log(performance.getEntriesByType("resource").length);
+     * ```
+     */
+    clearResourceTimings(): void;
+    /**
+     * Record a resource timing entry from `entryInfo`.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     * const entry = performance.markResourceTiming({ name: "boot", startTime: 0, duration: 5 });
+     * console.log(entry.name);
+     * ```
+     */
+    markResourceTiming(
+      entryInfo: ResourceTimingInfo,
+      startTime?: number,
+      duration?: number,
+      initiatorType?: string,
+      deliveryType?: string,
+      nextHopProtocol?: string,
+      transferSize?: number,
+      encodedBodySize?: number,
+      decodedBodySize?: number,
+    ): PerformanceResourceTiming;
+    /**
+     * Bound the number of retained resource entries; oldest entries are
+     * dropped past the limit and `onresourcetimingbufferfull` fires.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     * performance.setResourceTimingBufferSize(100);
+     * ```
+     */
+    setResourceTimingBufferSize(size: number): void;
+    /**
      * Return a JSON representation containing `timeOrigin`.
      *
      * @example
@@ -454,7 +530,317 @@ declare module "node:perf_hooks" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    toJSON(): { timeOrigin: number };
+    toJSON(): { nodeTiming: NodeTiming; timeOrigin: number; eventLoopUtilization: EventLoopUtilization };
+  }
+
+
+  /**
+   * Event-loop utilization counters returned by `eventLoopUtilization()`.
+   * @since 0.0.0-alpha.2
+   */
+  export interface EventLoopUtilization {
+    /** Cumulative idle milliseconds. @since 0.0.0-alpha.2 */
+    readonly idle: number;
+    /** Cumulative active (busy) milliseconds. @since 0.0.0-alpha.2 */
+    readonly active: number;
+    /** `active / (active + idle)`, or `0` when no time has been measured. @since 0.0.0-alpha.2 */
+    readonly utilization: number;
+  }
+
+  /**
+   * Node process timing entry exposed as `performance.nodeTiming`.
+   * @since 0.0.0-alpha.2
+   */
+  export interface NodeTiming {
+    readonly name: string;
+    readonly entryType: string;
+    readonly startTime: number;
+    readonly duration: number;
+    readonly nodeStart: number;
+    readonly v8Start: number;
+    readonly bootstrapComplete: number;
+    readonly environment: number;
+    readonly loopStart: number;
+    readonly loopExit: number;
+    readonly idleTime: number;
+  }
+
+  /**
+   * Entry-info object accepted by `performance.markResourceTiming()`.
+   * @since 0.0.0-alpha.2
+   */
+  export interface ResourceTimingInfo {
+    readonly name?: string;
+    readonly initiatorType?: string;
+    readonly startTime?: number;
+    readonly duration?: number;
+    readonly deliveryType?: string;
+    readonly nextHopProtocol?: string;
+    readonly transferSize?: number;
+    readonly encodedBodySize?: number;
+    readonly decodedBodySize?: number;
+  }
+
+  /**
+   * Resource timing timeline entry.
+   * @since 0.0.0-alpha.2
+   */
+  export class PerformanceResourceTiming extends PerformanceEntry {
+    readonly initiatorType: string;
+    readonly deliveryType: string;
+    readonly nextHopProtocol: string;
+    readonly transferSize: number;
+    readonly encodedBodySize: number;
+    readonly decodedBodySize: number;
+    readonly serverTiming: readonly unknown[];
+    readonly workerStart: number;
+    readonly fetchStart: number;
+    readonly domainLookupStart: number;
+    readonly domainLookupEnd: number;
+    readonly connectStart: number;
+    readonly connectEnd: number;
+    readonly secureConnectionStart: number;
+    readonly redirectStart: number;
+    readonly redirectEnd: number;
+    readonly requestStart: number;
+    readonly responseStart: number;
+    readonly responseEnd: number;
+  }
+
+  /**
+   * Options accepted by `createHistogram()`.
+   * @since 0.0.0-alpha.2
+   */
+  export interface CreateHistogramOptions {
+    readonly min?: number;
+    readonly max?: number;
+    readonly figures?: number;
+    readonly significantFigures?: number;
+  }
+
+  /**
+   * Options accepted by `timerify()`.
+   * @since 0.0.0-alpha.2
+   */
+  export interface TimerifyOptions {
+    readonly histogram?: Histogram;
+  }
+
+  /**
+   * HDR-style histogram returned by `createHistogram()` and chunk snapshots.
+   * @since 0.0.0-alpha.2
+   */
+  export interface Histogram {
+    readonly min: number;
+    readonly minBigInt: bigint;
+    readonly max: number;
+    readonly maxBigInt: bigint;
+    readonly mean: number;
+    readonly stddev: number;
+    readonly count: number;
+    readonly countBigInt: bigint;
+    readonly exceeds: number;
+    readonly exceedsBigInt: bigint;
+    readonly skewness: number;
+    readonly kurtosis: number;
+    readonly ewmaMean: number;
+    readonly ewmaStddev: number;
+    readonly ewmaErrorRate: number;
+    readonly percentiles: Map<number, number>;
+    /**
+     * Record one integer sample (`>= 0`).
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(42);
+     * console.log(histogram.count);
+     * ```
+     */
+    record(value: number | bigint): void;
+    /**
+     * Return the value at `percentile` (`0 < percentile <= 100`).
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(10);
+     * console.log(histogram.percentile(99));
+     * ```
+     */
+    percentile(percentile: number): number;
+    /**
+     * BigInt variant of `percentile()`.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(10);
+     * console.log(histogram.percentileBigInt(99));
+     * ```
+     */
+    percentileBigInt(percentile: number): bigint;
+    /**
+     * Clear all recorded samples and statistics.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(10);
+     * histogram.reset();
+     * console.log(histogram.count);
+     * ```
+     */
+    reset(): void;
+    /**
+     * Return an independent snapshot copy of this histogram.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(10);
+     * const snap = histogram.snapshot();
+     * console.log(snap.count);
+     * ```
+     */
+    snapshot(): Histogram;
+    /**
+     * Export this histogram as opaque bytes for `importHistogram()`.
+     * @since 0.0.0-alpha.2
+          * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(10);
+     * const bytes = histogram.export();
+     * console.log(bytes.length);
+     * ```
+     */
+    export(): Uint8Array;
+    /**
+     * Fraction of samples less than or equal to `value`.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(10);
+     * console.log(histogram.cdf(10));
+     * ```
+     */
+    cdf(value: number): number;
+    /**
+     * Fraction of samples greater than `value`.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(10);
+     * console.log(histogram.ccdf(10));
+     * ```
+     */
+    ccdf(value: number): number;
+    /**
+     * Number of samples falling in the bucket containing `value`.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(10);
+     * console.log(histogram.countAt(10));
+     * ```
+     */
+    countAt(value: number): number;
+    /**
+     * Confidence interval `[low, high]` around the mean.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(10);
+     * const [lo, hi] = histogram.meanCI();
+     * console.log(lo, hi);
+     * ```
+     */
+    meanCI(): [number, number];
+    /**
+     * JSON representation of the aggregate statistics.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createHistogram } from "node:perf_hooks";
+     * const histogram = createHistogram();
+     * histogram.record(10);
+     * console.log(histogram.toJSON().count);
+     * ```
+     */
+    toJSON(): Record<string, unknown>;
+  }
+
+  /**
+   * Options accepted by `createSlidingWindowHistogram()`.
+   * Exactly one of `chunkDuration` / `recordsPerChunk` is required.
+   * @since 0.0.0-alpha.2
+   */
+  export interface SlidingWindowHistogramOptions {
+    readonly chunks: number;
+    readonly chunkDuration?: number;
+    readonly recordsPerChunk?: number;
+    readonly min?: number;
+    readonly max?: number;
+    readonly significantFigures?: number;
+  }
+
+  /**
+   * Sliding-chunk histogram; `snapshot()` merges the retained chunks.
+   * @since 0.0.0-alpha.2
+   */
+  export interface SlidingWindowHistogram {
+    /**
+     * Record one integer sample into the current chunk.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createSlidingWindowHistogram } from "node:perf_hooks";
+     * const sliding = createSlidingWindowHistogram({ chunks: 3, recordsPerChunk: 10 });
+     * sliding.record(42);
+     * console.log(sliding.snapshot().count);
+     * ```
+     */
+    record(value: number | bigint): void;
+    /**
+     * Merge the retained chunks into a `Histogram` snapshot.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createSlidingWindowHistogram } from "node:perf_hooks";
+     * const sliding = createSlidingWindowHistogram({ chunks: 3, recordsPerChunk: 10 });
+     * sliding.record(42);
+     * console.log(sliding.snapshot().mean);
+     * ```
+     */
+    snapshot(): Histogram;
+    /**
+     * Clear all chunks.
+     * @since 0.0.0-alpha.2
+     * @example
+     * ```ts
+     * import { createSlidingWindowHistogram } from "node:perf_hooks";
+     * const sliding = createSlidingWindowHistogram({ chunks: 3, recordsPerChunk: 10 });
+     * sliding.record(42);
+     * sliding.reset();
+     * console.log(sliding.snapshot().count);
+     * ```
+     */
+    reset(): void;
   }
 
   /**
@@ -547,6 +933,73 @@ declare module "node:perf_hooks" {
     percentile(percentile: number): number;
   }
 
+
+  /**
+   * Create an HDR-style histogram for integer samples.
+   * @since 0.0.0-alpha.2
+       * @example
+    * ```ts
+    * import { createHistogram } from "node:perf_hooks";
+    * const histogram = createHistogram({ min: 0, max: 1000000 });
+    * histogram.record(7);
+    * console.log(histogram.mean);
+    * ```
+    */
+  export function createHistogram(options?: CreateHistogramOptions): Histogram;
+
+  /**
+   * Create a sliding-chunk histogram over a ring of `chunks`.
+   * @since 0.0.0-alpha.2
+       * @example
+    * ```ts
+    * import { createSlidingWindowHistogram } from "node:perf_hooks";
+    * const sliding = createSlidingWindowHistogram({ chunks: 3, recordsPerChunk: 10 });
+    * sliding.record(42);
+    * console.log(sliding.snapshot().count);
+    * ```
+    */
+  export function createSlidingWindowHistogram(options: SlidingWindowHistogramOptions): SlidingWindowHistogram;
+
+  /**
+   * Return measured event-loop utilization counters, optionally as deltas
+   * from a previous result.
+   * @since 0.0.0-alpha.2
+       * @example
+    * ```ts
+    * import { eventLoopUtilization } from "node:perf_hooks";
+    * const before = eventLoopUtilization();
+    * console.log(eventLoopUtilization(before).utilization);
+    * ```
+    */
+  export function eventLoopUtilization(previous?: EventLoopUtilization): EventLoopUtilization;
+
+  /**
+   * Import a histogram previously produced by `Histogram.export()`.
+   * Experimental.
+   * @since 0.0.0-alpha.2
+       * @example
+    * ```ts
+    * import { createHistogram, importHistogram } from "node:perf_hooks";
+    * const histogram = createHistogram();
+    * histogram.record(7);
+    * const restored = importHistogram(histogram.export());
+    * console.log(restored.mean);
+    * ```
+    */
+  export function importHistogram(data: Uint8Array): Histogram;
+
+  /**
+   * Wrap `fn` so connected `function` observers receive timing entries.
+   * @since 0.0.0-alpha.2
+   * @example
+   * ```ts
+   * import { timerify } from "node:perf_hooks";
+   * const timed = timerify(() => 42);
+   * console.log(timed());
+   * ```
+   */
+  export function timerify<F extends (...args: any[]) => any>(fn: F, options?: TimerifyOptions): F;
+
   /**
    * Performance GC and entry-type constants.
    *
@@ -599,6 +1052,22 @@ declare module "node:perf_hooks" {
     readonly performance: Performance;
     /** Event-loop delay histogram monitor factory. @since 0.0.0-alpha.2 */
     monitorEventLoopDelay: typeof monitorEventLoopDelay;
+    /** `Performance` constructor (illegal to call directly). @since 0.0.0-alpha.2 */
+    Performance: typeof Performance;
+    /** `PerformanceObserverEntryList` constructor (illegal to call directly). @since 0.0.0-alpha.2 */
+    PerformanceObserverEntryList: typeof PerformanceObserverEntryList;
+    /** `PerformanceResourceTiming` constructor (illegal to call directly). @since 0.0.0-alpha.2 */
+    PerformanceResourceTiming: typeof PerformanceResourceTiming;
+    /** Histogram factory. @since 0.0.0-alpha.2 */
+    createHistogram: typeof createHistogram;
+    /** Sliding-chunk histogram factory. @since 0.0.0-alpha.2 */
+    createSlidingWindowHistogram: typeof createSlidingWindowHistogram;
+    /** Event-loop utilization counters. @since 0.0.0-alpha.2 */
+    eventLoopUtilization: typeof eventLoopUtilization;
+    /** Import an exported histogram. @since 0.0.0-alpha.2 */
+    importHistogram: typeof importHistogram;
+    /** Function timer wrapper. @since 0.0.0-alpha.2 */
+    timerify: typeof timerify;
   };
   /**
    * Default export object providing the `node:perf_hooks` API.

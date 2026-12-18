@@ -31,16 +31,17 @@
         }
     }
 
-    function enqueue(capture, restore, isActive) {
+    function enqueue(capture, restore, isActive, resolve) {
         if (typeof capture !== "function" || typeof restore !== "function") return;
         if (registry !== null && isTrusted(registry)) {
-            registry.register(capture, restore, isActive);
+            registry.register(capture, restore, isActive, resolve);
             return;
         }
         const entry = objectCreate(null);
         entry.capture = capture;
         entry.restore = restore;
         entry.isActive = isActive;
+        entry.resolve = resolve;
         pending[pendingLen] = entry;
         pendingLen += 1;
     }
@@ -71,7 +72,7 @@
         for (let i = 0; i < count; i += 1) {
             const entry = queued[i];
             try {
-                frozen.register(entry.capture, entry.restore, entry.isActive);
+                frozen.register(entry.capture, entry.restore, entry.isActive, entry.resolve);
             } catch {
                 // A failing subscriber must not block the others.
             }

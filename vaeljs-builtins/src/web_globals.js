@@ -187,7 +187,15 @@ function installWebGlobals(nodeModules) {
     installExport(timersMod, "setInterval", true);
     installExport(timersMod, "clearInterval", true);
 
-    const perfMod = readModule("node:perf_hooks");
+    // The embedder blocklist must also remove the `performance` global
+    // surface (NPERF-02): when the bootstrap object carries the
+    // blocklist-aware `__vaelGetBuiltin`, resolve `node:perf_hooks`
+    // through it instead of the raw module map.
+    let perfMod = readModule("node:perf_hooks");
+    const getBuiltinForGlobals = readModule("__vaelGetBuiltin");
+    if (typeof getBuiltinForGlobals === "function") {
+        perfMod = getBuiltinForGlobals("node:perf_hooks") ?? undefined;
+    }
     defineReplaceable("performance", readExport(perfMod, "performance"), true);
     installExport(perfMod, "PerformanceEntry", false);
     installExport(perfMod, "PerformanceMark", false);
@@ -1707,4 +1715,10 @@ function installWebGlobals(nodeModules) {
     }
 
     defineGlobal("structuredClone", structuredClone, true);
+    // Late-bind the real runtime `structuredClone` into the node-compat
+    // factory (same pattern as `bindDOMException` above): the factory ran
+    // before this installer, so `node:perf_hooks` detail cloning reads the
+    // bound function at call time instead of a factory-time snapshot.
+    const bindStructuredClone = readExport(webBag, "bindStructuredClone");
+    if (typeof bindStructuredClone === "function") bindStructuredClone(structuredClone);
 }

@@ -2262,6 +2262,26 @@ fn op_node_process_hrtime_nanos() -> String {
     hrtime_nanos().to_string()
 }
 
+#[op2(fast)]
+fn op_node_process_hrtime_millis() -> f64 {
+    vaeljs_node_core::process::hrtime_millis()
+}
+
+/// Cumulative host event-loop idle milliseconds (time the runtime spent
+/// parked in `poll_event_loop`/`run_event_loop` futures), backing
+/// `performance.eventLoopUtilization()` on V8. The counter lives in
+/// `runtime.rs` (`track_event_loop_idle`) and is read here via OpState-free
+/// thread-local access on the isolate thread.
+#[op2(fast)]
+fn op_node_process_event_loop_idle_millis() -> f64 {
+    crate::runtime::event_loop_idle_nanos() as f64 / 1_000_000.0
+}
+
+#[op2(fast)]
+fn op_node_process_epoch_millis() -> f64 {
+    vaeljs_node_core::process::hrtime_epoch_millis()
+}
+
 #[op2]
 fn op_node_process_getuid<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
     match process_uid() {
@@ -5734,6 +5754,32 @@ fn op_node_util_attach_promise_reaction<'s, 'i>(
     true
 }
 
+/// Like [`op_node_util_attach_promise_reaction`], but returns the derived
+/// promise to JS WITHOUT marking it handled: the caller owns the derived
+/// promise, so ignoring it emits exactly one `unhandledRejection` while
+/// the original promise is marked handled by the attach itself. This is
+/// the `performance.timerify` async path (Node v26 returns the derived
+/// promise). Species-free via `Promise::then2`, like the op above.
+#[op2]
+fn op_node_util_attach_promise_reaction_derived<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+    on_fulfilled: v8::Local<'s, v8::Value>,
+    on_rejected: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let Ok(promise) = v8::Local::<v8::Promise>::try_from(value) else {
+        return None;
+    };
+    let Ok(on_fulfilled) = v8::Local::<v8::Function>::try_from(on_fulfilled) else {
+        return None;
+    };
+    let Ok(on_rejected) = v8::Local::<v8::Function>::try_from(on_rejected) else {
+        return None;
+    };
+    let derived = promise.then2(scope, on_fulfilled, on_rejected)?;
+    Some(derived.into())
+}
+
 /// Per-isolate OS `SIGINT` subscription state for
 /// `util.setTraceSigInt` (R3/R4). The subscription callback (dispatcher
 /// thread) only bumps an atomic counter; JS polls and drains it.
@@ -6700,6 +6746,9 @@ deno_core::extension!(
         op_node_process_env_delete,
         op_node_process_env_entries,
         op_node_process_hrtime_nanos,
+        op_node_process_hrtime_millis,
+        op_node_process_event_loop_idle_millis,
+        op_node_process_epoch_millis,
         op_node_process_getuid,
         op_node_process_geteuid,
         op_node_process_getgid,
@@ -6848,6 +6897,7 @@ deno_core::extension!(
         op_node_util_is_promise,
         op_node_util_mark_promise_as_handled,
         op_node_util_attach_promise_reaction,
+        op_node_util_attach_promise_reaction_derived,
         op_node_util_set_trace_sigint,
         op_node_util_trace_sigint_pending,
         op_node_util_is_map_iterator,
@@ -7503,6 +7553,8 @@ const ASYNC_HOOKS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("AsyncResource"),
     ascii_str!("executionAsyncId"),
     ascii_str!("triggerAsyncId"),
+    ascii_str!("executionAsyncResource"),
+    ascii_str!("asyncWrapProviders"),
     ascii_str!("createHook"),
 ];
 
@@ -7696,13 +7748,21 @@ const NET_EXPORTS: &[FastStaticString] = &[
 ];
 
 const PERF_HOOKS_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Performance"),
     ascii_str!("PerformanceEntry"),
     ascii_str!("PerformanceMark"),
     ascii_str!("PerformanceMeasure"),
     ascii_str!("PerformanceObserver"),
+    ascii_str!("PerformanceObserverEntryList"),
+    ascii_str!("PerformanceResourceTiming"),
     ascii_str!("constants"),
-    ascii_str!("performance"),
+    ascii_str!("createHistogram"),
+    ascii_str!("createSlidingWindowHistogram"),
+    ascii_str!("eventLoopUtilization"),
+    ascii_str!("importHistogram"),
     ascii_str!("monitorEventLoopDelay"),
+    ascii_str!("performance"),
+    ascii_str!("timerify"),
 ];
 
 const READLINE_EXPORTS: &[FastStaticString] = &[
@@ -7883,6 +7943,14 @@ const TEST_EXPORTS: &[FastStaticString] = &[
     ascii_str!("beforeEach"),
     ascii_str!("afterEach"),
     ascii_str!("mock"),
+    ascii_str!("run"),
+    ascii_str!("snapshot"),
+    ascii_str!("getTestContext"),
+    ascii_str!("skip"),
+    ascii_str!("todo"),
+    ascii_str!("only"),
+    ascii_str!("expectFailure"),
+    ascii_str!("assert"),
 ];
 const TEST_REPORTERS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("tap"),
@@ -8424,6 +8492,9 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         processEnvDelete: ops.op_node_process_env_delete,
         processEnvEntries: ops.op_node_process_env_entries,
         processHrtimeNanos: ops.op_node_process_hrtime_nanos,
+        processHrtimeMs: ops.op_node_process_hrtime_millis,
+        processEventLoopIdleMs: ops.op_node_process_event_loop_idle_millis,
+        processEpochMs: ops.op_node_process_epoch_millis,
         processGetuid: ops.op_node_process_getuid,
         processGeteuid: ops.op_node_process_geteuid,
         processGetgid: ops.op_node_process_getgid,
@@ -8617,6 +8688,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         utilIsPromise: ops.op_node_util_is_promise,
         utilMarkPromiseAsHandled: ops.op_node_util_mark_promise_as_handled,
         utilAttachPromiseReaction: ops.op_node_util_attach_promise_reaction,
+        utilAttachPromiseReactionDerived: ops.op_node_util_attach_promise_reaction_derived,
         utilSetTraceSigInt: ops.op_node_util_set_trace_sigint,
         utilTraceSigIntPending: ops.op_node_util_trace_sigint_pending,
         utilIsAsyncFunction: ops.op_node_util_is_async_function,
@@ -8755,7 +8827,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         asyncContextHook: (hooks) => {{
             if (!hooks || typeof hooks.capture !== "function" || typeof hooks.restore !== "function") return;
             if (promiseHooks && typeof promiseHooks.enqueue === "function") {{
-                promiseHooks.enqueue(hooks.capture, hooks.restore, hooks.isActive);
+                promiseHooks.enqueue(hooks.capture, hooks.restore, hooks.isActive, hooks.resolve);
             }}
         }},
         webFetchAvailable: {web_fetch_available},

@@ -33,9 +33,15 @@ import workerThreads, {
     workerData,
 } from "node:worker_threads";
 
-test("local MessagePort delivers independent sender async contexts", async () => {
+test("local MessagePort delivers in the port-creation async context, not the sender's", async () => {
+    // Node captures the async context at port creation (NASYNC-03): the
+    // receiver must not observe the poster's store.
     const storage = new AsyncLocalStorage();
-    const { port1, port2 } = createLocalMessageChannel();
+    let channel;
+    storage.run("creator", () => {
+        channel = createLocalMessageChannel();
+    });
+    const { port1, port2 } = channel;
     const seen = [];
     try {
         await new Promise((resolve) => {
@@ -46,7 +52,7 @@ test("local MessagePort delivers independent sender async contexts", async () =>
             storage.run("first", () => port1.postMessage(1));
             storage.run("second", () => port1.postMessage(2));
         });
-        assert.equals(seen, [[1, "first"], [2, "second"]]);
+        assert.equals(seen, [[1, "creator"], [2, "creator"]]);
     } finally {
         port1.close();
         port2.close();

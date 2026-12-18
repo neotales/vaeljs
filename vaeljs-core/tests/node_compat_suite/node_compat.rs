@@ -1019,3 +1019,53 @@ for (const key of Object.keys(process.env)) {
 "#;
     run_with_options(source, RuntimeOptions::new()).expect("windows env casing");
 }
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn v8_blocked_assert_and_reporters_fallback_enforces_rejects_matcher_and_escapes_tap() {
+    // REV-13 / SEC-H1: with `node:assert` and `node:test/reporters`
+    // blocked, `node:test` falls back to its internal assert/TAP. The
+    // fallback `rejects` must enforce matchers, and `fallbackTap` must
+    // escape `#` and `\` in test names. The public async_hooks surface
+    // must never expose the N-API dispatcher bag.
+    let source = r#"
+const testMod = await import("node:test");
+const test = testMod.default;
+const run = testMod.run;
+const ah = await import("node:async_hooks");
+if ("__vaelNapiHooks" in ah) throw new Error("public __vaelNapiHooks leaked");
+if (Object.getOwnPropertyNames(ah).includes("__vaelNapiHooks")) {
+    throw new Error("own __vaelNapiHooks leaked");
+}
+test("fallback #hash \\ slash", async (t) => {
+    await t.assert.rejects(async () => { throw new TypeError("boom-42"); }, /boom-42/);
+    let matcherCaught = false;
+    try {
+        await t.assert.rejects(async () => { throw new TypeError("boom-42"); }, /no-match/);
+    } catch { matcherCaught = true; }
+    if (!matcherCaught) throw new Error("fallback rejects matcher was not enforced");
+    const coded = new Error("coded");
+    coded.code = "E_CODED";
+    await t.assert.rejects(async () => { throw coded; }, { code: "E_CODED" });
+    await t.assert.rejects(async () => { throw new RangeError("ranged"); }, RangeError);
+    await t.assert.rejects(async () => { throw new TypeError("t"); }, (e) => e instanceof TypeError);
+});
+let tapOut = "";
+for await (const chunk of run({ files: [], reporter: "tap" })) tapOut += chunk;
+if (!tapOut.includes("fallback \\#hash \\\\ slash")) {
+    throw new Error("fallbackTap did not escape name: " + tapOut);
+}
+"#;
+    let result = run_with_options(
+        source,
+        RuntimeOptions::new().with_blocked_builtins(vec![
+            "node:assert".to_owned(),
+            "node:test/reporters".to_owned(),
+        ]),
+    )
+    .expect("fallback assert/tap script must run");
+    assert!(
+        matches!(result, None | Some(0)),
+        "fallback test file must exit cleanly"
+    );
+}

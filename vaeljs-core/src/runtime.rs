@@ -22,6 +22,50 @@ thread_local! {
     static VAEL_IS_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
+// Cumulative nanoseconds this thread's isolate spent idle (parked inside
+// event-loop futures between polls). Thread-local so each isolate thread
+// (main or worker) accounts its own loop; `eventLoopUtilization()` reads
+// deltas of this counter. Zero overhead when the loop never pends.
+thread_local! {
+    static EVENT_LOOP_IDLE_NANOS: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+}
+
+/// Handle to this thread's cumulative event-loop idle nanosecond counter.
+pub(crate) fn event_loop_idle_handle() -> Arc<AtomicU64> {
+    EVENT_LOOP_IDLE_NANOS.with(Arc::clone)
+}
+
+/// Cumulative event-loop idle nanoseconds recorded on this thread.
+pub(crate) fn event_loop_idle_nanos() -> u64 {
+    EVENT_LOOP_IDLE_NANOS.with(|counter| counter.load(Ordering::Relaxed))
+}
+
+/// Wraps an event-loop-driving future so the span between a `Poll::Pending`
+/// and the next poll (time the executor spends parked waiting for timers /
+/// async ops) is credited to this thread's idle counter. This is real
+/// host idle accounting with no timers of its own: the wrapper is a plain
+/// `poll_fn` that timestamps pending polls.
+fn track_event_loop_idle<F>(fut: F) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future,
+{
+    let idle = event_loop_idle_handle();
+    let mut fut = Box::pin(fut);
+    let mut last_pending: Option<std::time::Instant> = None;
+    std::future::poll_fn(move |cx| {
+        if let Some(pending_since) = last_pending.take() {
+            idle.fetch_add(pending_since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(output) => std::task::Poll::Ready(output),
+            std::task::Poll::Pending => {
+                last_pending = Some(std::time::Instant::now());
+                std::task::Poll::Pending
+            }
+        }
+    })
+}
+
 /// Returns whether the current thread is a worker isolate.
 ///
 /// Owned by the runtime, not by `node-compat`.
@@ -4507,9 +4551,28 @@ fn promise_hooks_bootstrap_source() -> String {
             const registry = {
                 __proto__: null,
                 __vaelHookInstalled: true,
-                register(capture, restore) {
+                register(capture, restore, _isActive, resolve) {
                     if (typeof capture !== "function" || typeof restore !== "function") return;
-                    arrayPush(subs, { __proto__: null, capture, restore });
+                    arrayPush(subs, { __proto__: null, capture, restore, resolve });
+                },
+                __resolve(promise) {
+                    if (subs.length === 0) return;
+                    let m = null;
+                    try {
+                        m = weakMapGet(states, promise);
+                    } catch {
+                        m = null;
+                    }
+                    if (!m) return;
+                    for (let i = 0; i < subs.length; i += 1) {
+                        const resolve = subs[i].resolve;
+                        if (typeof resolve !== "function") continue;
+                        try {
+                            resolve(m[i]);
+                        } catch {
+                            // A failing subscriber must not block the others.
+                        }
+                    }
                 },
                 __init(promise) {
                     if (subs.length === 0) return;
@@ -4573,7 +4636,7 @@ fn promise_hooks_bootstrap_source() -> String {
                 (promise) => registry.__init(promise),
                 (promise) => registry.__before(promise),
                 () => registry.__after(),
-                null,
+                (promise) => registry.__resolve(promise),
             );
             return carrier;
         })()"#,
@@ -4825,6 +4888,9 @@ where
     F: std::future::Future<Output = Result<T, E>>,
     Error: From<E>,
 {
+    // All `await_or_exit` callers drive the event loop; credit parked
+    // pending time to the idle counter (see `track_event_loop_idle`).
+    let fut = track_event_loop_idle(fut);
     let Some(state) = exit_state else {
         return fut.await.map(Some).map_err(Error::from);
     };
@@ -4929,7 +4995,7 @@ async fn evaluate_and_drain_entry(
             }
         }
     }
-    Ok(js.run_event_loop(PollEventLoopOptions::default()).await?)
+    Ok(track_event_loop_idle(js.run_event_loop(PollEventLoopOptions::default())).await?)
 }
 
 /// The JavaScript expression the host evaluates to run the queued tests.
@@ -4983,10 +5049,11 @@ async fn run_tests(js: &mut JsRuntime, filter: Option<&str>) -> Result<TestRepor
     // itself; a timer or async op inside the runner would never settle. Drive
     // both until the report resolves.
     let resolution = js.resolve(value);
-    let value = js
-        .with_event_loop_promise(resolution, PollEventLoopOptions::default())
-        .await
-        .map_err(Error::Core)?;
+    let value = track_event_loop_idle(
+        js.with_event_loop_promise(resolution, PollEventLoopOptions::default()),
+    )
+    .await
+    .map_err(Error::Core)?;
     read_test_report(js, value)
 }
 

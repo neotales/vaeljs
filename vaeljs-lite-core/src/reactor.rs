@@ -283,6 +283,10 @@ pub(crate) struct CompletionQueue {
     inner: Mutex<CompletionQueueInner>,
     condvar: Condvar,
     park_entries: AtomicU64,
+    /// Cumulative nanoseconds the JS thread spent parked in
+    /// `wait_timeout` (real host event-loop idle time, backing
+    /// `performance.eventLoopUtilization()` on Lite).
+    idle_nanos: Arc<AtomicU64>,
     tree_budget: Option<Arc<CompletionTreeBudget>>,
     #[cfg(feature = "tokio-reactor")]
     tokio_notify: Arc<tokio::sync::Notify>,
@@ -303,6 +307,7 @@ impl CompletionQueue {
             inner: Mutex::new(CompletionQueueInner::default()),
             condvar: Condvar::new(),
             park_entries: AtomicU64::new(0),
+            idle_nanos: Arc::new(AtomicU64::new(0)),
             tree_budget,
             #[cfg(feature = "tokio-reactor")]
             tokio_notify: Arc::new(tokio::sync::Notify::new()),
@@ -853,7 +858,16 @@ impl CompletionQueue {
             return;
         }
         self.park_entries.fetch_add(1, Ordering::Release);
+        let before = Instant::now();
         let _ = self.condvar.wait_timeout(guard, timeout);
+        self.idle_nanos
+            .fetch_add(before.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// Cloneable handle to the cumulative parked-nanosecond counter.
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn idle_nanos_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.idle_nanos)
     }
 
     /// Marks the queue closed, drains all queued events and cancel hooks under
@@ -1312,6 +1326,13 @@ impl HostReactor {
     #[allow(dead_code)]
     pub(crate) fn completions_handle(&self) -> Arc<CompletionQueue> {
         Arc::clone(&self.completions)
+    }
+
+    /// Cloneable handle to this reactor's cumulative event-loop idle
+    /// nanosecond counter (parked time in the completion wait loop).
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn event_loop_idle_handle(&self) -> Arc<AtomicU64> {
+        self.completions.idle_nanos_handle()
     }
 
     /// Returns this reactor instance's unique process-local ID.

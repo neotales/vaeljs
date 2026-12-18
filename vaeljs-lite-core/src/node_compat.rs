@@ -775,6 +775,14 @@ const TEST_EXPORTS: &[&str] = &[
     "beforeEach",
     "afterEach",
     "mock",
+    "run",
+    "snapshot",
+    "getTestContext",
+    "skip",
+    "todo",
+    "only",
+    "expectFailure",
+    "assert",
 ];
 const TEST_REPORTERS_EXPORTS: &[&str] = &["tap", "spec", "dot", "junit", "lcov"];
 const WORKER_THREADS_EXPORTS: &[&str] = &[
@@ -825,18 +833,29 @@ const DIAGNOSTICS_CHANNEL_EXPORTS: &[&str] = &[
     "BoundedChannel",
 ];
 const PERF_HOOKS_EXPORTS: &[&str] = &[
+    "Performance",
     "PerformanceEntry",
     "PerformanceMark",
     "PerformanceMeasure",
     "PerformanceObserver",
+    "PerformanceObserverEntryList",
+    "PerformanceResourceTiming",
     "constants",
+    "createHistogram",
+    "createSlidingWindowHistogram",
+    "eventLoopUtilization",
+    "importHistogram",
+    "monitorEventLoopDelay",
     "performance",
+    "timerify",
 ];
 const ASYNC_HOOKS_EXPORTS: &[&str] = &[
     "AsyncLocalStorage",
     "AsyncResource",
     "executionAsyncId",
     "triggerAsyncId",
+    "executionAsyncResource",
+    "asyncWrapProviders",
     "createHook",
 ];
 const READLINE_EXPORTS: &[&str] = &[
@@ -2092,6 +2111,14 @@ fn host_process_env_entries<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
 
 fn host_process_hrtime_nanos() -> String {
     hrtime_nanos().to_string()
+}
+
+fn host_process_hrtime_millis() -> f64 {
+    vaeljs_node_core::process::hrtime_millis()
+}
+
+fn host_process_epoch_millis() -> f64 {
+    vaeljs_node_core::process::hrtime_epoch_millis()
 }
 
 fn opt_u32_to_js<'js>(ctx: &Ctx<'js>, value: Option<u32>) -> Value<'js> {
@@ -3829,6 +3856,55 @@ fn install_util_brand_checks<'js>(
                     qjs::JS_FreeValue(raw_ctx, derived);
                 }
                 true
+            },
+        )?,
+    )?;
+    // Derived-returning variant for `performance.timerify`: same
+    // species-free `JS_PromiseThen` attach, but the derived promise is
+    // handed to JS WITHOUT marking it handled (ownership of the raw
+    // reference transfers to the returned `Value`). The original promise
+    // is marked handled by the attach; ignoring the returned derived
+    // promise emits exactly one `unhandledRejection` (Node v26 parity).
+    // Non-promises / non-function handlers yield `undefined` so JS can
+    // fall back to its intrinsic-then path.
+    host.set(
+        "utilAttachPromiseReactionDerived",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             value: Value<'js>,
+             on_fulfilled: Value<'js>,
+             on_rejected: Value<'js>|
+             -> Value<'js> {
+                if !value.is_promise() {
+                    return Value::new_undefined(ctx.clone());
+                }
+                let Some(on_fulfilled) = on_fulfilled.into_function() else {
+                    return Value::new_undefined(ctx.clone());
+                };
+                let Some(on_rejected) = on_rejected.into_function() else {
+                    return Value::new_undefined(ctx.clone());
+                };
+                let raw_ctx = ctx.as_raw().as_ptr();
+                // SAFETY: `raw_ctx` is live for this call and `value`,
+                // `on_fulfilled`, and `on_rejected` are rooted handles
+                // for this call; the promise was brand-checked above.
+                let derived = unsafe {
+                    qjs::JS_PromiseThen(
+                        raw_ctx,
+                        value.as_raw(),
+                        on_fulfilled.as_raw(),
+                        on_rejected.as_raw(),
+                    )
+                };
+                if unsafe { qjs::JS_IsException(derived) } {
+                    let _ = ctx.catch();
+                    return Value::new_undefined(ctx.clone());
+                }
+                // SAFETY: `derived` is a live, owned reference returned by
+                // `JS_PromiseThen`; `Value::from_raw` takes ownership of
+                // that reference (no extra free, no handled-mark).
+                unsafe { Value::from_raw(ctx.clone(), derived) }
             },
         )?,
     )?;
@@ -8147,7 +8223,7 @@ pub(super) fn install<'js>(
                 r#"((carrier) => (hooks) => {
                     if (!hooks || typeof hooks.capture !== "function" || typeof hooks.restore !== "function") return;
                     if (carrier && typeof carrier.enqueue === "function") {
-                        carrier.enqueue(hooks.capture, hooks.restore, hooks.isActive);
+                        carrier.enqueue(hooks.capture, hooks.restore, hooks.isActive, hooks.resolve);
                     }
                 })"#,
             )?;
@@ -8208,12 +8284,20 @@ pub(super) fn install<'js>(
     crate::node_sqlite::install(ctx, &host, sqlite_memory_only)?;
     #[cfg(not(all(feature = "node-sqlite", not(target_arch = "wasm32"))))]
     let _ = sqlite_memory_only;
+    #[cfg(feature = "vael-test")]
     host.set(
         "nodeTestRegister",
         ctx.eval::<Function<'_>, _>(
             r#"((vael, options) => (name, fn) =>
                 vael.getBuiltInModule("vael:test").test(name, fn, options))(
                     Vael, { __proto__: null, [Symbol.for("vael.internal.nodeTestResult")]: true })"#,
+        )?,
+    )?;
+    #[cfg(not(feature = "vael-test"))]
+    host.set(
+        "nodeTestRegister",
+        ctx.eval::<Function<'_>, _>(
+            r#"() => { throw new Error("the `vael-test` feature is not enabled in this build"); }"#,
         )?,
     )?;
     let test_state = Rc::clone(&exit_state);
@@ -8381,6 +8465,27 @@ pub(super) fn install<'js>(
     host.set(
         "processHrtimeNanos",
         Function::new(ctx.clone(), host_process_hrtime_nanos)?,
+    )?;
+    host.set(
+        "processHrtimeMs",
+        Function::new(ctx.clone(), host_process_hrtime_millis)?,
+    )?;
+    // Real host event-loop idle accounting: parked nanoseconds from the
+    // reactor completion wait loop (see `CompletionQueue::wait_timeout`).
+    // Absent on wasm32 (no reactor), where JS falls back to idle = 0.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let idle_handle = reactor.borrow().event_loop_idle_handle();
+        host.set(
+            "processEventLoopIdleMs",
+            Function::new(ctx.clone(), move || {
+                idle_handle.load(Ordering::Relaxed) as f64 / 1_000_000.0
+            })?,
+        )?;
+    }
+    host.set(
+        "processEpochMs",
+        Function::new(ctx.clone(), host_process_epoch_millis)?,
     )?;
     host.set(
         "processGetuid",
@@ -9600,6 +9705,10 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
     }
     root.set("node:buffer", state.buffer.clone().restore(ctx)?)?;
     root.set("node:url", state.url.clone().restore(ctx)?)?;
+    // Blocklist-aware builtin lookup so the web-globals installer can gate
+    // the `performance` surface on `node:perf_hooks` not being blocked
+    // (NPERF-02).
+    root.set("__vaelGetBuiltin", state.get_builtin.clone().restore(ctx)?)?;
     root.set("node:perf_hooks", state.perf_hooks.clone().restore(ctx)?)?;
     root.set("node:stream/web", state.stream_web.clone().restore(ctx)?)?;
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]

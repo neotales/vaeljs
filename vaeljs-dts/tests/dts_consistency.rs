@@ -1288,7 +1288,7 @@ fn globals_and_index_match_profile_surfaces() {
 
     let lite_perf = module_dts(Profile::Lite, "node:perf_hooks").expect("Lite node:perf_hooks dts");
     let v8_perf = module_dts(Profile::V8, "node:perf_hooks").expect("V8 node:perf_hooks dts");
-    assert!(!lite_perf.contains("monitorEventLoopDelay"));
+    assert!(lite_perf.contains("export function monitorEventLoopDelay("));
     assert!(v8_perf.contains("export function monitorEventLoopDelay("));
 
     let lite_tty = module_dts(Profile::Lite, "node:tty").expect("Lite node:tty dts");

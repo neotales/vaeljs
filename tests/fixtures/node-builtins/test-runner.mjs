@@ -87,9 +87,9 @@ assert.equal(await collect(dot, events), ".X\n");
 assert.match(await collect(junit, events), /name="pass &amp;"/);
 assert.match(await collect(lcov, [{ type: "test:coverage", data: {
     summary: { files: [{ path: "file.js", lines: [{ line: 1, count: 2 }] }] },
-} }]), /SF:file.js\nDA:1,2\nend_of_record/);
+} }]), /SF:file\.js\nDA:1,2\nFNF:0\nFNH:0\nLF:1\nLH:1\nBRF:0\nBRH:0\nend_of_record/);
 assert.equal(await collect(tap, [{ type: "test:diagnostic", data: { message: "a\0b\r\nc\u2028d\x1be" } }]),
-    "TAP version 13\n# a b  c d e\n");
+    "TAP version 13\n# a b \n# c d e\n");
 assert.match(await collect(junit, [{ type: "test:fail", data: {
     name: "💩bad\0\x0b\x0c\x1f\ud800", details: { error: "a\x01<&" },
 } }]), /name="💩bad" time="0"><failure message="a&lt;&amp;"\/>/);

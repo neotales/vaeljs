@@ -90,14 +90,15 @@ unstarted.port2.close();
 assert.equal(unstartedState.queue.length, 0);
 assert.equal(unstartedState.queueBytes, 0);
 unstarted.port1.close();
-const scoped = new channels.MessageChannel();
+// Receivers run in the port-creation context, not the poster's (NASYNC-03).
+const scoped = storage.run("creator", () => new channels.MessageChannel());
 const stores = [];
 scoped.port2.onmessage = () => stores.push(storage.getStore());
 storage.run("first", () => scoped.port1.postMessage(1));
 storage.run("second", () => scoped.port1.postMessage(2));
 assert.equal(jobs.length, 1);
 jobs.shift()();
-assert.deepEqual(stores, ["first", "second"]);
+assert.deepEqual(stores, ["creator", "creator"]);
 const order = [];
 scoped.port2.onmessage = (e) => {
     order.push(e.data);
