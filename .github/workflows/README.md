@@ -51,7 +51,8 @@ Build & test speed and hardening highlights:
   and no `needs` build barrier — Linux V8 `test-v8` → `test-v8-default`,
   `test-v8-features`, `test-v8-repl-solo`, `test-v8-db-messaging`,
   `test-v8-embed`; Linux Lite `test-lite` → `test-lite-default`,
-  `test-lite-otel-manifest`, `test-lite-variants`, `test-lite-cli-solo`;
+  `test-lite-otel-manifest`, `test-lite-variants`, `test-lite-solo-clippy`,
+  `test-lite-cli` (Tier 3B splits the former `test-lite-cli-solo`);
   Linux Lite Tokio/DB → `test-lite-tokio-db` + `test-lite-embed-tokio`;
   Windows `test-cross-os-v8` → `test-win-v8-default` + `test-win-v8-napi`
   and `test-cross-os-lite` → `test-win-lite-shared` +
@@ -66,7 +67,7 @@ Build & test speed and hardening highlights:
   doctest/fuzz/native-fixture/`set -euo pipefail` command is preserved
   1:1 (verified by a before/after command inventory against `569ce60`),
   except two proven duplicates: the Lite REPL-only Clippy invocation
-  is owned solely by the Lite solo-feature loop (`test-lite-cli-solo`;
+  is owned solely by the Lite solo-feature loop (`test-lite-solo-clippy`;
   dropped from `fmt-and-lint`), and the Lite SBOM `--self-test` is
   owned solely by `engine-isolation` (the graph job; dropped from
   `fmt-and-lint`).
@@ -79,31 +80,33 @@ Build & test speed and hardening highlights:
   | Lane(s) | Tier 1 | Tier 2A |
   | --- | --- | --- |
   | `test-win-lite-core` "Windows Lite Tests (Lite + FFI + CLI/WPT)" | 18m18s (581s nextest + 39s `napi_cli` + 450s `vjs-lite` build/JS/WPT) | split: retained ID `test-win-lite-core` "Windows Lite Tests (Lite + FFI)" ~10m20s (581s nextest + 39s `napi_cli`, returned there — see run `50196967275` note below) + new `test-win-lite-cli` "Windows Lite Tests (CLI + JS/WPT)" ~7m30s (450s production-shaped `vjs-lite` build + shared JS/TS & WPT URL tests only), in parallel |
-  | `test-win-v8-default` / `test-win-v8-napi` | 15m54s / 4m56s | `vjs` CLI/WPT step (182s, `mbx build --locked -p vaeljs --bin vjs` **without** `native-addons` — the exact production-shaped non-native binary) moves default→napi: ~12m52s / ~7m58s, zero extra runners, job IDs stable, names now "(default)" / "(MSVC + N-API + CLI/WPT)", MSVC init still once before any compilation on both, `test-win-v8-default` still the sole Windows `gn_out` writer |
+  | `test-win-v8-default` / `test-win-v8-napi` | 15m54s / 4m56s | `vjs` CLI/WPT step (182s, `cargo build --locked -p vaeljs --bin vjs` **without** `native-addons` (run as `mbx build` at Tier 2A; plain Cargo since Tier 3A) — the exact production-shaped non-native binary) moves default→napi: ~12m52s / ~7m58s, zero extra runners, job IDs stable, names now "(default)" / "(MSVC + N-API + CLI/WPT)", MSVC init still once before any compilation on both, `test-win-v8-default` still the sole Windows `gn_out` writer |
   | `test-shared-crates` (Linux) | 10m16s (287s `vaeljs-std` + 101s `vaeljs-dbapi` + 64s neutral + 91s builtins/remote/npm/policy/sqlite/messaging + 34s post) | split: `test-shared-std` "Test Shared Crates (vaeljs-std)" ~5m + `test-shared-core-data` "Test Shared Crates (core + data)" ~4m30s, in parallel |
   | `test-macos-v8` / `test-macos-lite` | 12m45s / 17m50s | engine-neutral `Test shared and engine-neutral core crates` step (108s: `vaeljs-dbapi`, `vaeljs-sqlite`, `vaeljs-manifest`, `vaeljs-remote`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-node-core` — verified by `cargo tree -e normal` to contain zero QuickJS/V8/`deno_*` crates) moves lite→v8: ~14m33s / ~15m50s, still exactly two `macos-15` jobs, one Cargo profile per job (`debug=0` everywhere; no per-step `opt-level` divergence, which would recompile deps twice) |
 
-  Both new Windows Lite shards keep `backend: local`,
+  At Tier 2A both new Windows Lite shards kept `backend: local`,
   `empty-volume-fallback: "false"`, `MBX_TARGET_VIEWS=0`,
   `MBX_SHARE_OUT_DIR=0`, `CARGO_PROFILE_DEV_DEBUG=0`,
   `CARGO_PROFILE_TEST_DEBUG=0`, the verified `install-mbx` composite, and
-  the Windows `mbx.exe` DLL-shadowing guard; the CLI shard omits the
-  `cargo-nextest` install it never invokes (`mbx build` only — the
+  the Windows `mbx.exe` DLL-shadowing guard (all superseded by Tier 3A:
+  Windows lanes are now mbx-free plain Cargo); the CLI shard omits the
+  `cargo-nextest` install it never invokes (`cargo build` only — the
   `napi_cli` step moved back into `test-win-lite-core`, see below).
   Estimated Tier 2A wall-clock: ~16m (from 19m02s), now bounded
   by `test-macos-lite` (~15m50s) instead of Windows Lite.
 
   Follow-up rebalance (measured live run `50196967275`): `napi_cli`
-  (`mbx test --locked -p vaeljs-lite --test napi_cli`) lives in
+  (`cargo test --locked -p vaeljs-lite --test napi_cli`; `mbx test` at
+  Tier 2A, plain Cargo since Tier 3A) lives in
   `test-win-lite-core`, right after `Test vaeljs-lite-core and
   vaeljs-lite` and before post cleanup, not in `test-win-lite-cli`.
   In `test-win-lite-cli` it took **4m54s** cold — enabling
   `dev-dependencies` (`test-support` on `vaeljs-lite-core`) — and then
-  forced `mbx build --locked -p vaeljs-lite --bin vjs-lite` to compile
+  forced `cargo build --locked -p vaeljs-lite --bin vjs-lite` to compile
   `vaeljs-lite-core` a **second** time without `test-support`,
   hitting the 10m timeout. In `test-win-lite-core`, `vaeljs-lite`
   with `test-support` is already compiled by
-  `mbx nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite`,
+  `cargo nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite`,
   so `napi_cli` takes only **39s**. `test-win-lite-cli` stays at
   `timeout-minutes: 15` (raised from 10 after run `50213600219`, where
   adding 30+ Part A JS audit tests pushed the production-shaped
@@ -127,21 +130,82 @@ Build & test speed and hardening highlights:
   job IDs or display names, so the renames/splits above need no sync
   there (`bash eng/ci-targeted-run.test.sh` still passes).
 
+- **Tier 3B OS pipeline sharding (31 lanes + `CI Gate`, coverage-neutral,
+  zero extra infrastructure)**: the measured bottlenecks
+  `test-macos-lite-cli` (15m05s), `test-macos-v8-napi` (12m32s),
+  `test-lite-cli-solo` (12m24s), and `test-win-v8-napi` (11m04s) split
+  into parallel lanes with every step moved verbatim (no test, lint,
+  doctest, feature, or platform command dropped):
+  - macOS (matching the Windows Lite layout): new `test-macos-lite-shared`
+    "macOS Lite Tests (shared + neutral)" (`macos-15`, 15m, plain Cargo,
+    `CARGO_PROFILE_DEV_DEBUG=0`/`CARGO_PROFILE_TEST_DEBUG=0`, nextest
+    `--retries 1`) runs the feature-gated shared step (`vaeljs-builtins`,
+    `vaeljs-module-policy`, `vaeljs-npm`, `vaeljs-messaging-core`
+    `--all-features` + `vaeljs-std --all-features`) moved from
+    `test-macos-lite-cli` and the engine-neutral step
+    (`vaeljs-dbapi`, `vaeljs-sqlite`, `vaeljs-manifest`, `vaeljs-remote`,
+    `vaeljs-dts`, `vaeljs-lsp` + `vaeljs-node-core`) moved from
+    `test-macos-v8-napi`; `test-macos-lite-cli` "macOS Lite Tests
+    (CLI + JS/WPT)" (15m) keeps only the parallel `vjs-lite` CLI/WPT
+    step (no nextest install); `test-macos-v8-napi` "macOS V8 Tests
+    (N-API)" (15m) keeps only the native-addons step (no nextest
+    install); new `test-macos-v8-cli` "macOS V8 Tests (CLI + JS/WPT)"
+    (15m) takes the parallel `vjs` CLI/WPT step (no nextest install),
+    restore-only `gn_out`.
+  - Windows V8: `test-win-v8-napi` "Windows V8 Tests (MSVC + N-API)"
+    (15m) keeps MSVC init + `rust-lld` + restore-only `gn_out` +
+    native-addons; new `test-win-v8-cli` "Windows V8 Tests
+    (CLI + JS/WPT)" (`windows-latest`, 15m) takes the `vjs` CLI/WPT
+    step with identical MSVC/`rust-lld` setup.
+  - Linux Lite: `test-lite-cli-solo` splits into
+    `test-lite-solo-clippy` "Test Lite Core (solo-feature Clippy)"
+    (the exact 24-feature solo clippy loop) and `test-lite-cli`
+    "Test Lite CLI (JS/TS + Node conformance)" (the exact
+    `vjs-lite` build + shared JS/TS + Node conformance step); both
+    `backend: local`, `empty-volume-fallback: "false"`,
+    `MBX_TARGET_VIEWS=0`, `MBX_SHARE_OUT_DIR=0`, `debug=0`, neither
+    installs `cargo-nextest`.
+  - Linux V8: the `vjs` build + JS/TS + Node conformance + webapp step
+    moves from `test-v8-default` to new `test-v8-cli` "Test V8 CLI
+    (JS/TS + Node conformance + webapp)" (`ubuntu-24.04`, 15m,
+    `backend: local`, restore-only `gn_out`, no nextest);
+    `test-v8-default` "Test V8 Runtime (default)" keeps the default
+    nextest/doctests, its GitHub mbx cache (`cache-key-suffix:
+    test-v8-default`, same `cache-generation`), and remains the sole
+    Linux `gn_out` writer.
+  Estimated wall-clock: ~9-11m (from ~15-20m), bounded by the longest
+  remaining lanes. The three primary jobs remain the sole `gn_out`
+  writers (one per OS); every new lane reuses the existing 40-char
+  SHA pins and `ci-summary` now requires all 31 lanes fail-closed.
+
+- **Timeout ceiling on split lanes (15-20m)**: `timeout-minutes` is a
+  cold-compile ceiling, not the warm-run target — warm/cache-hit runs
+  target <= 10m per `ci-cd.md`, but a cold Rust compile (empty cache,
+  first run on a lane, or a toolchain/lockfile change) can legitimately
+  exceed 10m. New/trimmed Tier 3B split lanes therefore carry 15m
+  (matching `test-win-lite-cli` and `test-playground-wasm`); only lanes
+  whose sequential work cannot shard further carry 20m:
+  `test-lite-solo-clippy` (24 sequential solo-feature Clippy runs) and
+  `test-v8-default` (full nextest + doctests).
 - **`CI Gate` (`ci-summary`) aggregator**: a fail-closed aggregator job
   (`name: CI Gate`, `if: always()`, `permissions: {}`, `runs-on:
-  ubuntu-24.04`, `timeout-minutes: 5`) that `needs` all 24 lanes above.
+  ubuntu-24.04`, `timeout-minutes: 5`) that `needs` all 31 lanes above.
   It receives the lane results only via `env: NEEDS_JSON:
   ${{ toJSON(needs) }}` (never interpolated inside `run:`) and its
   `python3` step prints a per-job result table and exits non-zero if
   any expected job is missing or is not `success` (`failure`,
   `cancelled`, and `skipped` all fail the gate), so green-by-omission
   is impossible. Ruleset migration: add `CI Gate` as the required
-  status check for `dev`/`main` protection and remove the 24 individual
+  status check for `dev`/`main` protection and remove the 31 individual
   lane checks once the aggregator has passed on a push to the protected
   branch, keeping a single required check whose successes imply every
   lane succeeded. Tier 2A: the gate's `needs:` and fail-closed
-  result loop now list both `test-shared-std`/`test-shared-core-data`
-  and both `test-win-lite-core`/`test-win-lite-cli` (24 lanes).
+  result loop list both `test-shared-std`/`test-shared-core-data`
+  and both `test-win-lite-core`/`test-win-lite-cli`. Tier 3B: the
+  gate now lists all 31 lanes, including `test-v8-cli`,
+  `test-lite-solo-clippy`/`test-lite-cli`, `test-win-v8-cli`,
+  `test-macos-lite-shared`, and `test-macos-v8-cli` (and no longer
+  lists the retired `test-lite-cli-solo`).
 - **Per-lane `mbx` cache policy**: GitHub target caching is retained
   only on the primary lanes `fmt-and-lint`, `test-v8-default`,
   `test-shared-std`, `test-lite-default`, `test-lite-tokio-db`, and
@@ -159,13 +223,15 @@ Build & test speed and hardening highlights:
   even if the repository default branch changes. Every disposable shard
   (`test-v8-features`, `test-v8-repl-solo`, `test-v8-db-messaging`,
   `test-v8-embed`, `test-shared-core-data`, `test-lite-otel-manifest`,
-  `test-lite-variants`, `test-lite-cli-solo`, `test-lite-embed-tokio`)
-  and every oversized
-  Windows/macOS job (`test-win-*`, `test-macos-*`) uses pinned
+  `test-lite-variants`, `test-lite-solo-clippy`, `test-lite-cli`,
+  `test-v8-cli`, `test-lite-embed-tokio`)
+  uses pinned
   `backend: local` with `empty-volume-fallback: "false"` — the same
   verified `install-mbx` composite, SHA pins, and empty
   `github-token: ""` are preserved, but no multi-GB GitHub cache is
-  transferred or saved. Every job whose CLI binary (`./target/debug/vjs*`)
+  transferred or saved. Every Windows/macOS job (`test-win-*`,
+  `test-macos-*`) is mbx-free plain Cargo (Tier 3A/3A-2: no mbx action,
+  no `install-mbx` composite, no `MBX_*` env, no target-cache transfer). Every job whose CLI binary (`./target/debug/vjs*`)
   or `gn_out` path depends on the standard target layout explicitly
   exports `MBX_TARGET_VIEWS: "0"` and `MBX_SHARE_OUT_DIR: "0"` (the
   values the pinned action sets for GitHub target mode), so local-mode
@@ -191,16 +257,19 @@ Build & test speed and hardening highlights:
   dev profile). This is not set on `size-gate`,
   `test-playground-wasm`, `engine-isolation`, `release`, or Security/
   CodeQL, and no global `RUSTFLAGS` or `/DEBUG:NONE` is added.
-- **Windows MSVC ordering**: both Windows V8 jobs (`test-win-v8-default`
-  and `test-win-v8-napi`) load the MSVC x64 developer environment
+- **Windows MSVC ordering**: all three Windows V8 jobs
+  (`test-win-v8-default`, `test-win-v8-napi`, and `test-win-v8-cli`)
+  load the MSVC x64 developer environment
   (`vcvars64.bat` via `vswhere.exe`, verifying `cl.exe`, the Windows
-  SDK vars, and `link.exe`, keeping `MBX_LINKER=system`) once,
-  immediately after mbx setup and **before any Rust/Cargo
-  compilation**, so the linker/SDK environment never mutates mid-job.
-- **`mr-boxington` (`mbx` 2.2.0) on non-privileged jobs**: `fmt-and-lint`,
-  the `test-v8-*`, `test-shared-std`, `test-shared-core-data`, `test-lite-*`,
-  `test-lite-tokio-db`, `test-lite-embed-tokio`, `test-playground-wasm`,
-  `test-win-*`, and `test-macos-*` jobs use
+  SDK vars, and `link.exe`) once, after checkout/toolchain setup and
+  **before any Rust/Cargo compilation**, so the linker/SDK environment
+  never mutates mid-job. These lanes are mbx-free (Tier 3A/3A-2) and
+  run plain Cargo — only Linux V8/Lite lanes use mbx.
+- **`mr-boxington` (`mbx` 2.2.0) on non-privileged Linux jobs**:
+  `fmt-and-lint`, the `test-v8-*`, `test-shared-std`,
+  `test-shared-core-data`, the `test-lite-*` lanes, `test-lite-tokio-db`,
+  `test-lite-embed-tokio`, and `test-playground-wasm` (all
+  `ubuntu-24.04`) use
   `jdx/mr-boxington-action` (pinned above), preceded by the local
   `./.github/actions/install-mbx` composite (mbx 2.2.0 downloaded from the
   `jdx/mr-boxington` `v2.2.0` release, hardcoded per-OS/arch SHA-256
@@ -231,14 +300,10 @@ Build & test speed and hardening highlights:
   (OIDC/publish isolation); `security.yml` keeps mbx off, leaving its
   pre-existing explicit CodeQL Cargo cache (the `actions/cache` step in
   the `codeql` job, `security.yml:222`) and CodeQL's own action caching
-  unchanged. On Windows legs, a step right after
-  the mbx action re-prepends the fresh `${RUNNER_TEMP}/mbx-bin` directory
-  to `PATH` and deletes any `*.dll` files in the restored tool directory
-  (`${RUNNER_TEMP}/mbx-target-tool`): the action stages its `mbx.exe`
-  copy there and its post step executes that staged absolute path (saved
-  `MBX_STATE`; there is no separate `post.ts`), and Windows searches the
-  executable's own directory first, so a cached `VCRUNTIME140.dll` beside
-  the staged copy must never shadow the system DLL.
+  unchanged. Windows (`test-win-*`) and macOS (`test-macos-*`) lanes are
+  mbx-free since Tier 3A/3A-2: they run plain Cargo with no mbx action
+  and no `MBX_*` env, so no Windows `mbx.exe` DLL-shadowing guard is
+  needed (or present) there — only Linux V8/Lite lanes use mbx.
 - **Fast linker**: Linux mbx jobs (`fmt-and-lint`, the `test-v8-*`,
   `test-shared-std`, `test-shared-core-data`, `test-lite-*`, `test-lite-tokio-db`, and
   `test-lite-embed-tokio` jobs) link with mold
@@ -264,35 +329,34 @@ Build & test speed and hardening highlights:
   replaces the old `apt install lld` + `RUSTFLAGS: "-C link-arg=-fuse-ld=lld"`
   steps (mold installs only on Linux; non-`system` linkers route through
   `clang`, which the `ubuntu-24.04` image provides — see failure modes).
-  macOS (`macos-15`), Windows (`windows-latest`), and
-  `test-playground-wasm` set `MBX_LINKER: "system"`: the composite's mold
-  step is Linux-only and its `GITHUB_ENV` export is skipped when
-  `MBX_LINKER` is already set, so `system` is never overridden — macOS
-  keeps Apple's `ld_prime`, wasm keeps `wasm-ld` undisturbed, and Windows
-  **must** stay `system` because mbx does not support `rust-lld` selection
-  on Windows (mold/wild are Linux-only and fail the build otherwise —
-  verified in mbx `docs/linkers.md` at `v2.2.0`); with `system`, mbx
-  preserves Cargo's own linker choice, including the
-  `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` the MSVC step exports
+  `test-playground-wasm` (Linux) sets `MBX_LINKER: "system"` so `wasm-ld`
+  is never disturbed: the composite's mold step is Linux-only and its
+  `GITHUB_ENV` export is skipped when `MBX_LINKER` is already set, so
+  `system` is never overridden. Windows (`windows-latest`) and macOS
+  (`macos-15`) lanes set no `MBX_LINKER` at all — they are mbx-free
+  plain-Cargo lanes (Tier 3A/3A-2), so macOS keeps Apple's `ld_prime`
+  and Windows keeps the MSVC/`rust-lld` linker choice
+  (`CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`) the MSVC step exports
   before any compilation in `test-win-v8-default`/`test-win-v8-napi`.
 - **`librusty_v8` archive cache (kept, deliberately; single-writer)**:
-  Non-release V8 jobs (`fmt-and-lint`, every `test-v8-*`, both
-  `test-win-v8-*`, and `test-macos-v8`) still
+  Non-release V8 jobs (`fmt-and-lint`, every `test-v8-*`, every
+  `test-win-v8-*`, and every `test-macos-v8-*`) still
   extract the pinned `v8` crate version from `Cargo.lock` and restore
   `target/debug/build/gn_out` via `actions/cache/restore` (`id: v8-cache`)
-  **after** the mbx action and **before**
+  after toolchain setup (after the mbx action on Linux mbx lanes; the
+  Windows/macOS lanes are mbx-free plain Cargo) and **before**
   `bash eng/prune-stale-v8-cache.sh`, under the key
   `rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}`
   — the same key the dispatch/scheduled workflows restore from, so they
   warm-start from `dev` saves. Exactly **one writer per OS/arch/version**
   may save: `test-v8-default` (Linux), `test-win-v8-default` (Windows),
-  and `test-macos-v8` (macOS); every other V8 job (including
+  and `test-macos-v8-default` (macOS); every other V8 job (including
   `fmt-and-lint`) is restore-only. The matching `actions/cache/save` runs only
   at job end (after the V8 builds) and only when
   `github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.v8-cache.outputs.cache-hit != 'true'`:
   pull requests, `main` pushes, and every dispatch/scheduled run are
-  strictly restore-only and never write this cache. This composes with mbx: every
-  affected job explicitly exports `MBX_SHARE_OUT_DIR=0` (and
+  strictly restore-only and never write this cache. On Linux mbx jobs this
+  composes with mbx: those jobs explicitly export `MBX_SHARE_OUT_DIR=0` (and
   `MBX_TARGET_VIEWS=0`) so build-script output stays inside `target/` where
   the `target` payload carries it, and the separate `gn_out` cache remains as
   belt-and-suspenders if a pruned payload ever drops the archive (the prune
@@ -323,17 +387,23 @@ Jobs:
   `--no-default-features --features repl`), `vaeljs-remote --no-default-features`,
   `vaeljs-npm --all-features`, `vaeljs-lsp`, and `vaeljs-lite-core`/`vaeljs-lite`
   feature combinations (the `vaeljs-lite-core` solo `repl` Clippy
-  iteration is owned solely by the `test-lite-cli-solo` loop); checks
+  iteration is owned solely by the `test-lite-solo-clippy` loop); checks
   `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` across the documented
   engine-neutral/Lite crates; and runs `shellcheck` on `eng/size/*.sh`,
   `eng/publish-crates.sh`, and `eng/prune-stale-v8-cache.sh`.
 - **test-v8-default (`ubuntu-24.04`, GitHub mbx cache, sole Linux
-  `gn_out` writer)**: `cargo nextest run --locked -p vaeljs-core -p vaeljs`
-  plus doctests, and the single-build `./target/debug/vjs` execution of
+  `gn_out` writer, "Test V8 Runtime (default)")**: Tier 3B trimmed lane:
+  `cargo nextest run --locked -p vaeljs-core -p vaeljs` plus doctests
+  only; retains the `test-v8-default` GitHub mbx cache key/generation
+  and the `dev`-push `gn_out` save.
+- **test-v8-cli (`ubuntu-24.04`, local mbx, restore-only `gn_out`,
+  "Test V8 CLI (JS/TS + Node conformance + webapp)")**: Tier 3B shard
+  moved from `test-v8-default`: the single-build
+  `mbx build --locked -p vaeljs --bin vjs` execution of
   `tests/js/shared/*.test.{js,ts}`,
   `VJS_BIN=./target/debug/vjs ./target/debug/vjs tests/node_compat/run.mjs`
   (which includes `wpt_url.test.js` and `policy_divergences.test.js`), and
-  `examples/webapp/app.test.ts`.
+  `examples/webapp/app.test.ts` (no `cargo-nextest` install).
 - **test-v8-features (`ubuntu-24.04`, local mbx)**: `--features vael-otel`
   filtered suite, `--no-default-features`, and the real Node-API shared
   objects (`vaeljs-napi` + `native-addons` `napi`/`napi_cli`).
@@ -375,11 +445,17 @@ Jobs:
   `--no-default-features --features node-compat`, explicit
   `vaeljs-lite-core --features repl` tests/check, and without-`vael-archive`
   (`runtime_suite::feature_flags` + `runtime_suite::runtime`).
-- **test-lite-cli-solo (`ubuntu-24.04`, local mbx)**: solo-feature
-  `clippy` across 22 `vaeljs-lite-core` features (including the sole
-  authoritative `repl` iteration) and the single-build
-  `./target/debug/vjs-lite` execution of `tests/js/shared/*.test.{js,ts}` and
-  `VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs`.
+- **test-lite-solo-clippy (`ubuntu-24.04`, local mbx, "Test Lite Core
+  (solo-feature Clippy)")**: Tier 3B shard 1 of the former
+  `test-lite-cli-solo`: solo-feature `clippy` across the exact
+  24-feature `vaeljs-lite-core` loop (including the sole authoritative
+  `repl` iteration); no `cargo-nextest` install.
+- **test-lite-cli (`ubuntu-24.04`, local mbx, "Test Lite CLI (JS/TS +
+  Node conformance)")**: Tier 3B shard 2: the single-build
+  `mbx build --locked -p vaeljs-lite --bin vjs-lite` execution of
+  `tests/js/shared/*.test.{js,ts}` and
+  `VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs`
+  (no `cargo-nextest` install).
 - **test-lite-tokio-db (`ubuntu-24.04`, GitHub mbx cache)**: Tests
   `vaeljs-lite-core --features tokio-reactor`
   (`runtime_suite::embedder_host`, `vael_suite::async_std_parity`),
@@ -425,20 +501,29 @@ Jobs:
   (kept exact so release binary size tracking is never perturbed; this only
   tightens cache-write security, it adds no mbx/mold), populates metadata via
   `cargo fetch --locked`, and runs `bash eng/size/check.sh`.
-- **test-win-v8-default (`windows-latest`, local mbx, sole Windows
+- **test-win-v8-default (`windows-latest`, plain Cargo, sole Windows
   `gn_out` writer, `shell: bash`)**: MSVC initialisation first (see
-  above), then `mbx nextest run --locked --retries 1 -p vaeljs-core -p vaeljs`.
-  Tier 2A: the `vjs` CLI/WPT step moved to `test-win-v8-napi`.
-- **test-win-v8-napi (`windows-latest`, local mbx, `shell: bash`)**: MSVC
-  initialisation first, then the real Node-API shared objects
-  (`vaeljs-napi` + `native-addons` `napi`/`napi_cli`), then (Tier 2A) builds
-  the production-shaped non-native `vjs` once
-  (`mbx build --locked -p vaeljs --bin vjs`, no `native-addons`) and runs
-  `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js`.
-- **test-win-lite-shared (`windows-latest`, local mbx, `shell: bash`)**:
-  `mbx nextest run --locked --retries 1` across shared crates
+  above), then `cargo nextest run --locked --retries 1 -p vaeljs-core -p vaeljs`
+  (mbx-free since Tier 3A).
+  Tier 2A: the `vjs` CLI/WPT step moved to `test-win-v8-napi`; Tier 3B:
+  it moved on to `test-win-v8-cli`.
+- **test-win-v8-napi (`windows-latest`, plain Cargo, `shell: bash`,
+  "Windows V8 Tests (MSVC + N-API)")**: Tier 3B trimmed lane: MSVC
+  initialisation + `rust-lld` first, restore-only `gn_out`, then only
+  the real Node-API shared objects (`vaeljs-napi` +
+  `native-addons` `napi`/`napi_cli`).
+- **test-win-v8-cli (`windows-latest`, plain Cargo, `shell: bash`,
+  "Windows V8 Tests (CLI + JS/WPT)")**: Tier 3B shard: identical MSVC
+  initialisation + `rust-lld` + restore-only `gn_out`, then builds the
+  production-shaped non-native `vjs` once
+  (`cargo build --locked -p vaeljs --bin vjs`, no `native-addons`) and
+  runs `tests/js/shared/*.test.{js,ts}` plus
+  `tests/node_compat/wpt_url.test.js`; `test-win-v8-default` remains
+  the sole Windows `gn_out` writer.
+- **test-win-lite-shared (`windows-latest`, plain Cargo, `shell: bash`)**:
+  `cargo nextest run --locked --retries 1` across shared crates
   (`--all-features` and engine-neutral crates).
-- **test-win-lite-core (`windows-latest`, local mbx, `shell: bash`)**:
+- **test-win-lite-core (`windows-latest`, plain Cargo, `shell: bash`)**:
   Tier 2A shard 1 "Windows Lite Tests (Lite + FFI)":
   `vaeljs-lite-core` + `vaeljs-lite` nextest (+ `vaeljs-ffi`), then the
   explicit fail-closed native rejection (`vaeljs-lite/tests/napi_cli.rs`;
@@ -446,32 +531,46 @@ Jobs:
   `test-support` artifacts the preceding nextest step already compiled,
   vs 4m54s cold plus a second production compile in
   `test-win-lite-cli`).
-- **test-win-lite-cli (`windows-latest`, local mbx, `shell: bash`,
+- **test-win-lite-cli (`windows-latest`, plain Cargo, `shell: bash`,
   `timeout-minutes: 15`)**:
   Tier 2A shard 2 "Windows Lite Tests (CLI + JS/WPT)": builds the
   production-shaped `vjs-lite` once and runs
   `tests/js/shared/*.test.{js,ts}` plus
   `tests/node_compat/wpt_url.test.js` only (~7m30s; `napi_cli` lives in
   `test-win-lite-core`, above).
-- **test-macos-v8 (`macos-15`, local mbx, sole macOS `gn_out` writer,
-  `shell: bash`)**: the former `test-cross-os-v8` macOS leg verbatim —
-  default nextest (`--retries 1`), real Node-API fixtures, CLI build +
-  shared JS/WPT suites, plus (Tier 2A) the engine-neutral
-  `Test shared and engine-neutral core crates` step moved from
-  `test-macos-lite`. Kept as one of only two macOS jobs.
-- **test-macos-lite (`macos-15`, local mbx, `shell: bash`)**: the former
-  `test-cross-os-lite` macOS leg verbatim — shared crates, Lite + FFI,
-  explicit native rejection, CLI build + shared JS/WPT suites. Tier 2A:
-  the engine-neutral core step moved to `test-macos-v8` (see above).
+- **test-macos-v8-default (`macos-15`, plain Cargo, sole macOS
+  `gn_out` writer, `shell: bash`)**: default nextest (`--retries 1`,
+  `vaeljs-core` + `vaeljs`) plus the `dev`-push `gn_out` save.
+- **test-macos-v8-napi (`macos-15`, plain Cargo, `shell: bash`,
+  "macOS V8 Tests (N-API)")**: Tier 3B trimmed lane: restore-only
+  `gn_out`, then only the real Node-API shared objects
+  (`vaeljs-napi` + `native-addons` `napi`/`napi_cli`); no nextest
+  install (uses `cargo test`).
+- **test-macos-v8-cli (`macos-15`, plain Cargo, `shell: bash`,
+  "macOS V8 Tests (CLI + JS/WPT)")**: Tier 3B shard: restore-only
+  `gn_out`, then the parallel `vjs` CLI/WPT step (2 workers) moved
+  from `test-macos-v8-napi`; no nextest install.
+- **test-macos-lite-shared (`macos-15`, plain Cargo, `shell: bash`,
+  "macOS Lite Tests (shared + neutral)")**: Tier 3B shard (mirrors
+  `test-win-lite-shared`): the feature-gated shared step moved from
+  `test-macos-lite-cli` plus the engine-neutral core step moved from
+  `test-macos-v8-napi` (nextest `--retries 1` + `vaeljs-node-core`).
+- **test-macos-lite-core (`macos-15`, plain Cargo, `shell: bash`)**:
+  `vaeljs-lite-core` + `vaeljs-lite` nextest (+ `vaeljs-ffi`), then the
+  explicit fail-closed native rejection (`napi_cli`).
+- **test-macos-lite-cli (`macos-15`, plain Cargo, `shell: bash`,
+  "macOS Lite Tests (CLI + JS/WPT)")**: Tier 3B trimmed lane: only the
+  parallel `vjs-lite` CLI/WPT step (2 workers); no nextest install.
 
-Invariant checklist for `ci.yml` (Tier 1 + Tier 2A): no test/lint/doctest/
+Invariant checklist for `ci.yml` (Tier 1 + Tier 2A + Tier 3B): no test/lint/doctest/
 feature/platform/security coverage removed (see inventory note
 above); Wasm tests and both wasm32 Clippys, SBOM/graph isolation
 assertions, and the offline size ledger unchanged; no `mbx` in
-`size-gate`, `engine-isolation`, Security, `release`, or `publish`;
+`size-gate`, `engine-isolation`, Security, `release`, or `publish`, and
+none in any `test-win-*`/`test-macos-*` lane (Tier 3A/3A-2 plain Cargo);
 40-char SHA pins, `contents: read`, `persist-credentials: false`,
 verified `install-mbx` on `PATH` with empty `github-token: ""`
-preserved; `gn_out` single-writer per OS/arch/version on trusted
+preserved on the Linux mbx lanes; `gn_out` single-writer per OS/arch/version on trusted
 `push` to `dev` only; Windows/macOS decoupled (a `macos-15`
 capacity stall never delays Windows).
 
@@ -491,8 +590,9 @@ capacity stall never delays Windows).
 - **Stale `v8` partial cache (`could not find native static library 'rusty_v8'`)**:
   A pruned cache can drop `gn_out` while keeping `v8` build/fingerprint state.
   Non-release V8 jobs (`fmt-and-lint`, every `test-v8-*`,
-  both `test-win-v8-*`, `test-macos-v8`) restore
-  `target/debug/build/gn_out` via `actions/cache/restore` after the mbx action and
+  every `test-win-v8-*`, every `test-macos-v8-*`) restore
+  `target/debug/build/gn_out` via `actions/cache/restore` after toolchain
+  setup (after the mbx action on Linux mbx lanes) and
   **before** running `bash eng/prune-stale-v8-cache.sh` (saves are `dev`-push-only,
   see the cache bullet above); on a `gn_out` miss,
   `prune-stale-v8-cache.sh` invalidates stale `v8` build/fingerprint
@@ -501,14 +601,15 @@ capacity stall never delays Windows).
   jobs set no `MBX_LINKER`: the install-mbx composite installs mold only
   on Linux and exports `MBX_LINKER=path:${RUNNER_TEMP}/mold/bin/mold`
   only when `MBX_LINKER` is unset, so the explicit
-  `MBX_LINKER: "system"` on `test-playground-wasm`, macOS, and Windows is
-  never overridden. Never reintroduce `mold@3.0.0` (or bare `mold`, an
-  invalid selector): `mold@<version>` makes mbx query
+  `MBX_LINKER: "system"` on `test-playground-wasm` is never overridden.
+  Windows/macOS lanes set no `MBX_LINKER` (mbx-free plain Cargo), so there
+  is no mbx linker selection to leak there: Windows uses the MSVC/`rust-lld`
+  Cargo linker env and macOS keeps Apple's `ld_prime`. Never reintroduce
+  `mold@3.0.0` (or bare `mold`, an invalid selector) on Linux mbx lanes:
+  `mold@<version>` makes mbx query
   `api.github.com/repos/rui314/mold/releases/tags/<version>`
   unauthenticated even with mold on `PATH`, which 403-rate-limits on
-  shared runner IPs. mbx installs managed mold/wild on Linux only and does
-  not support `rust-lld` on Windows — a non-`system` selector there fails
-  before Cargo starts rather than silently relinking. Non-`system`
+  shared runner IPs. Non-`system`
   linkers route through `clang`, so a Linux image without `clang` on
   `PATH` fails the same way; the stock `ubuntu-24.04` image provides it.
 - **mbx invoked via plain `cargo` (silent bypass)**: The action installs no
@@ -527,15 +628,17 @@ capacity stall never delays Windows).
   (`if: ${{ !inputs.skip_cache }}`), so nothing is restored or saved
   (`cache-generation: v1` is unchanged but unused under the local backend).
   Restored debuginfo can retain the saving checkout's paths; this is cosmetic in CI.
-- **Windows `native-addons` missing `cl.exe` / Windows SDK**: both Windows
-  V8 jobs (`test-win-v8-default`, `test-win-v8-napi`)
+- **Windows `native-addons` missing `cl.exe` / Windows SDK**: all
+  three Windows V8 jobs (`test-win-v8-default`, `test-win-v8-napi`,
+  `test-win-v8-cli`)
   run under `shell: bash`, which does not inherit `vcvars64.bat` (`PATH`, `INCLUDE`,
   `LIB`, `LIBPATH`, `WindowsSdkDir`, `VCToolsInstallDir`). The `pwsh` step
-  `Load MSVC developer environment (Windows)` — which runs once,
-  immediately after mbx setup and before any compilation — locates
+  `Load MSVC developer environment (Windows)` — which runs once, after
+  checkout/toolchain setup and before any compilation — locates
   `vcvars64.bat` via `vswhere.exe`, exports the captured environment
   diff into `GITHUB_PATH`/`GITHUB_ENV`, and verifies `cl.exe` and
-  `link.exe` before any `mbx` compile/test step runs.
+  `link.exe` before any plain-Cargo compile/test step runs (these Windows
+  lanes are mbx-free since Tier 3A).
 
 ## `release.yml`
 

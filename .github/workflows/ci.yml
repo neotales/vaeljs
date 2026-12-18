@@ -53,9 +53,9 @@
 # test-v8-default (Linux), test-win-v8-default (Windows),
 # test-macos-v8-default (macOS) — every other V8 job is restore-only.
 # The duplicate Lite REPL-only Clippy invocation is owned solely by
-# the Lite solo-feature loop (test-lite-cli-solo); the duplicate SBOM
+# the Lite solo-feature loop (test-lite-solo-clippy); the duplicate SBOM
 # self-test is owned solely by engine-isolation (the graph job).
-# `ci-summary` (CI Gate) is a fail-closed aggregator over all 26 lanes
+# `ci-summary` (CI Gate) is a fail-closed aggregator over all 31 lanes
 # above (`if: always()`, `permissions: {}`); it passes `needs` results
 # via env only and fails unless every lane is `success`.
 # Tier 2A (24 lanes + CI Gate, coverage-neutral, measured on Tier 1 run
@@ -91,7 +91,7 @@
 # macOS mbx lanes untouched). `vaeljs-quickjs-sys` and `curve25519-dalek`
 # get a package-scoped `opt-level=2` via Cargo `--config` on the Windows
 # lanes that exercise them (debug assertions kept; no Cargo.toml change).
-# `test-win-lite-cli` and `test-win-v8-napi` run the shared JS/TS files via
+# `test-win-lite-cli`, `test-win-v8-napi`, and `test-win-v8-cli` run the shared JS/TS files via
 # `eng/run-js-tests-parallel.ts`, invoked by the just-built binary (2 workers,
 # LPT partition, isolated temp dirs, `vael:exec` process-tree timeout kill). `test-win-v8-default` alone pilots `rust-lld.exe` with the stable
 # `-C linker-flavor=lld-link` (rustc 1.100.0 emits `-flavor link` for a
@@ -115,6 +115,33 @@
 # Windows lanes now configure `rust-lld.exe` (`-C linker-flavor=lld-link`)
 # on every Cargo step, rolling out the passing `test-win-v8-default`
 # pilot from run 50246507208 (8m45s).
+# Tier 3B (zero-extra-infra OS pipeline sharding, coverage-neutral):
+# macOS Lite (15m05s) and macOS V8 (12m32s) rebalance into dedicated
+# lanes matching Windows Lite: new `test-macos-lite-shared`
+# ("macOS Lite Tests (shared + neutral)", 15m) runs the feature-gated
+# shared step moved from `test-macos-lite-cli` plus the engine-neutral
+# step moved from `test-macos-v8-napi`; `test-macos-lite-cli`
+# ("macOS Lite Tests (CLI + JS/WPT)", 15m) keeps only the parallel
+# `vjs-lite` CLI/WPT step (no nextest install); `test-macos-v8-napi`
+# ("macOS V8 Tests (N-API)", 15m) keeps only the native-addons step
+# (no nextest install); new `test-macos-v8-cli`
+# ("macOS V8 Tests (CLI + JS/WPT)", 15m) takes the parallel `vjs`
+# CLI/WPT step (no nextest install), restore-only `gn_out`.
+# Windows V8: `test-win-v8-napi` ("Windows V8 Tests (MSVC + N-API)",
+# 15m) keeps MSVC/`rust-lld`/restore-only `gn_out` + native-addons;
+# new `test-win-v8-cli` ("Windows V8 Tests (CLI + JS/WPT)", 15m) takes
+# the `vjs` CLI/WPT step with identical MSVC/`rust-lld` setup.
+# Linux Lite: `test-lite-cli-solo` splits into `test-lite-solo-clippy`
+# ("Test Lite Core (solo-feature Clippy)") and `test-lite-cli`
+# ("Test Lite CLI (JS/TS + Node conformance)"), neither needing
+# nextest. Linux V8: the CLI/JS/TS/Node-conformance/webapp step moves
+# from `test-v8-default` to new `test-v8-cli`
+# ("Test V8 CLI (JS/TS + Node conformance + webapp)", 15m, `backend:
+# local`, restore-only `gn_out`, no nextest); `test-v8-default` keeps
+# the default nextest/doctests, its GitHub mbx cache, and remains the
+# sole Linux `gn_out` writer. Topology is now 31 lanes + `ci-summary`
+# (CI Gate, 32 jobs), every lane required fail-closed; the three
+# primary jobs remain the sole `gn_out` writers (one per OS).
 name: CI
 
 on:
@@ -326,9 +353,9 @@ jobs:
           shellcheck eng/publish-crates.sh eng/prune-stale-v8-cache.sh
 
   test-v8-default:
-    name: Test V8 Runtime (default + CLI suites)
+    name: Test V8 Runtime (default)
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 20
 
 
     strategy:
@@ -397,6 +424,73 @@ jobs:
           mbx nextest run --locked -p vaeljs-core -p vaeljs
           mbx test --locked --doc -p vaeljs-core -p vaeljs
 
+      - name: Save librusty_v8 static archive (dev pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.v8-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
+
+  test-v8-cli:
+    name: Test V8 CLI (JS/TS + Node conformance + webapp)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+
+    strategy:
+      fail-fast: false
+
+
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      MBX_TARGET_VIEWS: "0"
+      MBX_SHARE_OUT_DIR: "0"
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
+        with:
+          github-token: ""
+          backend: local
+          empty-volume-fallback: "false"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: test-v8-cli
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
+
+      - name: Resolve pinned v8 version from Cargo.lock
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore librusty_v8 static archive
+        id: v8-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
+
+      - name: Prune stale v8 build cache when gn_out archive is missing
+        run: bash eng/prune-stale-v8-cache.sh
+
       - name: Build vjs binary and run JS/TS, Node.js conformance, and webapp suites
         run: |
           set -euo pipefail
@@ -410,13 +504,6 @@ jobs:
           ./target/debug/vjs test "${shared_tests[@]}"
           VJS_BIN=./target/debug/vjs ./target/debug/vjs tests/node_compat/run.mjs
           ./target/debug/vjs test examples/webapp/app.test.ts
-
-      - name: Save librusty_v8 static archive (dev pushes only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.v8-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/debug/build/gn_out
-          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
 
   test-v8-features:
     name: Test V8 Runtime (features + N-API)
@@ -1053,10 +1140,10 @@ jobs:
             --features "timers,vael-ansi,vael-assert,vael-chars,vael-concurrency,vael-console,vael-crypto,vael-error,vael-exec,vael-fetch,vael-fmt,vael-fs,vael-os,vael-path,vael-resilience,vael-results,vael-slices,vael-ssh,vael-strings,vael-template,vael-test,vael-uuid,node-compat,typescript,remote,npm" \
             --test runtime_suite -E '(binary(runtime_suite) & test(/^(feature_flags|runtime)::/))'
 
-  test-lite-cli-solo:
-    name: Test Lite Core and CLI (CLI suites + solo Clippy)
+  test-lite-solo-clippy:
+    name: Test Lite Core (solo-feature Clippy)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
 
 
     strategy:
@@ -1082,10 +1169,55 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - name: Install SHA-256-verified mbx 2.2.0
+        uses: ./.github/actions/install-mbx
+
+      - name: Set up mbx (mr-boxington)
+        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
-          tool: cargo-nextest@0.9.152
+          github-token: ""
+          backend: local
+          empty-volume-fallback: "false"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key-suffix: test-lite-solo-clippy
+          save-on-pull-request: false
+          save-on-workflow-dispatch: false
+
+      - name: Verify vaeljs-lite-core solo-feature clippy
+        run: |
+          set -euo pipefail
+          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html vael-win32-pe vael-darwin-plist vael-otel repl; do
+            mbx clippy --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets -- -D warnings
+          done
+
+  test-lite-cli:
+    name: Test Lite CLI (JS/TS + Node conformance)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+
+    strategy:
+      fail-fast: false
+
+
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      MBX_TARGET_VIEWS: "0"
+      MBX_SHARE_OUT_DIR: "0"
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install SHA-256-verified mbx 2.2.0
         uses: ./.github/actions/install-mbx
@@ -1097,16 +1229,9 @@ jobs:
           backend: local
           empty-volume-fallback: "false"
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          cache-key-suffix: test-lite-cli-solo
+          cache-key-suffix: test-lite-cli
           save-on-pull-request: false
           save-on-workflow-dispatch: false
-
-      - name: Verify vaeljs-lite-core solo-feature clippy
-        run: |
-          set -euo pipefail
-          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html vael-win32-pe vael-darwin-plist vael-otel repl; do
-            mbx clippy --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets -- -D warnings
-          done
 
       - name: Build vjs-lite binary and run shared JS/TS and Node.js conformance suites
         run: |
@@ -1912,9 +2037,9 @@ jobs:
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
 
   test-win-v8-napi:
-    name: Windows V8 Tests (MSVC + N-API + CLI/WPT)
+    name: Windows V8 Tests (MSVC + N-API)
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 15
 
 
     strategy:
@@ -2172,6 +2297,259 @@ jobs:
           set -euo pipefail
           cargo test --locked -p vaeljs-napi
           cargo test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
+
+  test-win-v8-cli:
+    name: Windows V8 Tests (CLI + JS/WPT)
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+
+    strategy:
+      fail-fast: false
+
+
+    defaults:
+      run:
+        shell: bash
+
+
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Load MSVC developer environment (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $existingCl = Get-Command cl.exe -CommandType Application -ErrorAction SilentlyContinue
+          if ($existingCl -and -not [string]::IsNullOrWhiteSpace($env:INCLUDE) -and -not [string]::IsNullOrWhiteSpace($env:LIB)) {
+            $msvcBin = Split-Path -Path $existingCl.Source -Parent
+            $msvcLink = Join-Path $msvcBin 'link.exe'
+            if (-not (Test-Path -LiteralPath $msvcLink -PathType Leaf)) {
+              throw "Expected MSVC linker at $msvcLink"
+            }
+            if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER)) {
+              [System.IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]@("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink"), [System.Text.UTF8Encoding]::new($false))
+            }
+            Write-Host "MSVC developer environment already loaded: cl=$($existingCl.Source) link=$msvcLink"
+            return
+          }
+
+          $pf86 = [System.Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          if ([string]::IsNullOrWhiteSpace($pf86)) {
+            $pf86 = 'C:\Program Files (x86)'
+          }
+          $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vcvars = $null
+
+          if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $queries = @(
+              @('-all', '-prerelease', '-products', '*', '-sort', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'),
+              @('-all', '-prerelease', '-products', '*', '-sort', '-property', 'installationPath')
+            )
+            foreach ($queryArgs in $queries) {
+              $candidates = @(& $vswhere @queryArgs)
+              if ($LASTEXITCODE -eq 0) {
+                foreach ($installPath in $candidates) {
+                  if ([string]::IsNullOrWhiteSpace($installPath)) { continue }
+                  $candidate = Join-Path $installPath.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
+                  if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                    $vcvars = $candidate
+                    break
+                  }
+                }
+              }
+              if ($vcvars) { break }
+            }
+          }
+
+          if (-not $vcvars) {
+            $roots = @($env:ProgramFiles, $pf86) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+            $patterns = foreach ($root in $roots) {
+              Join-Path $root 'Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat'
+            }
+            $found = @(Get-ChildItem -Path $patterns -File -ErrorAction SilentlyContinue | Sort-Object -Property { $_.FullName -replace '^.*?Microsoft Visual Studio[\\/]', '' } -Descending)
+            if ($found.Count -gt 0) {
+              $vcvars = $found[0].FullName
+            }
+          }
+
+          if (-not $vcvars) {
+            Write-Host '=== MSVC discovery diagnostics ==='
+            if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+              Write-Host "--- vswhere ($vswhere) ---"
+              (& $vswhere -all -prerelease -products '*' -format json 2>&1) | ForEach-Object { Write-Host $_ }
+            } else {
+              Write-Host "vswhere.exe not found at $vswhere"
+            }
+            $diagRoots = @($env:ProgramFiles, $pf86) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+            foreach ($root in $diagRoots) {
+              $vsRoot = Join-Path $root 'Microsoft Visual Studio'
+              Write-Host "--- Directory listing: $vsRoot ---"
+              if (Test-Path -LiteralPath $vsRoot -PathType Container) {
+                Get-ChildItem -LiteralPath $vsRoot -Force -ErrorAction SilentlyContinue |
+                  ForEach-Object { Write-Host $_.FullName }
+                Get-ChildItem -Path (Join-Path $vsRoot '*\*') -Directory -ErrorAction SilentlyContinue |
+                  ForEach-Object { Write-Host "  $($_.FullName)" }
+              } else {
+                Write-Host '  (not present)'
+              }
+            }
+            throw 'MSVC vcvars64.bat not found via vswhere.exe or standard Visual Studio installation roots.'
+          }
+          Write-Host "Using vcvars64.bat: $vcvars"
+
+          $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $cmdFile = Join-Path $tempRoot "vaeljs-vcvars64-$([guid]::NewGuid().ToString('N')).cmd"
+          $env:VAELJS_VCVARS_BAT = $vcvars
+          try {
+            $cmdLines = @(
+              '@echo off'
+              'echo __VAELJS_ENV_BEFORE__'
+              'set'
+              'echo __VAELJS_ENV_AFTER__'
+              'call "%VAELJS_VCVARS_BAT%"'
+              'if errorlevel 1 exit /b %errorlevel%'
+              'echo __VAELJS_ENV_VALUES__'
+              'set'
+            )
+            [System.IO.File]::WriteAllLines($cmdFile, [string[]]$cmdLines, [System.Text.Encoding]::ASCII)
+            $output = & cmd.exe /d /c $cmdFile
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "vcvars64.bat failed with exit code $LASTEXITCODE (path: $vcvars)"
+              foreach ($diagVar in @('VSCMD_VER', 'VisualStudioVersion', 'WindowsSDKVersion', 'VCToolsInstallDir')) {
+                $diagLine = $output | Where-Object { $_ -like "$diagVar=*" } | Select-Object -First 1
+                if ($null -ne $diagLine) { Write-Host $diagLine }
+              }
+              throw "vcvars64.bat failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            Remove-Item Env:VAELJS_VCVARS_BAT -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $cmdFile -Force -ErrorAction SilentlyContinue
+          }
+
+          $before = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $after = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $section = ''
+          foreach ($line in $output) {
+            if ($line -eq '__VAELJS_ENV_BEFORE__') { $section = 'before'; continue }
+            if ($line -eq '__VAELJS_ENV_AFTER__') { $section = 'ignore'; continue }
+            if ($line -eq '__VAELJS_ENV_VALUES__') { $section = 'after'; continue }
+            if ($section -ne 'before' -and $section -ne 'after') { continue }
+            $eq = $line.IndexOf('=')
+            if ($eq -le 0) { continue }
+            $key = $line.Substring(0, $eq)
+            $val = $line.Substring($eq + 1)
+            if ($section -eq 'before') { $before[$key] = $val } else { $after[$key] = $val }
+          }
+          if ($after.Count -eq 0) {
+            throw 'Failed to capture post-vcvars64.bat environment'
+          }
+
+          foreach ($requiredVar in @('INCLUDE', 'LIB', 'WindowsSdkDir', 'VCToolsInstallDir')) {
+            if (-not $after.ContainsKey($requiredVar) -or [string]::IsNullOrWhiteSpace($after[$requiredVar])) {
+              throw "Expected $requiredVar to be populated by vcvars64.bat"
+            }
+          }
+          if ($after.ContainsKey('PATH')) {
+            $env:PATH = $after['PATH']
+          }
+          $cl = Get-Command cl.exe -CommandType Application -ErrorAction Stop
+          $msvcBin = Split-Path -Path $cl.Source -Parent
+          $msvcLink = Join-Path $msvcBin 'link.exe'
+          if (-not (Test-Path -LiteralPath $msvcLink -PathType Leaf)) {
+            throw "Expected MSVC linker at $msvcLink"
+          }
+
+          $seenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          if ($before.ContainsKey('PATH')) {
+            foreach ($rawEntry in ($before['PATH'] -split ';')) {
+              $entry = $rawEntry.Trim().Trim('"')
+              if (-not [string]::IsNullOrWhiteSpace($entry)) { [void]$seenPaths.Add($entry) }
+            }
+          }
+          $pathUpdates = [System.Collections.Generic.List[string]]::new()
+          if (-not [string]::IsNullOrWhiteSpace($msvcBin) -and $msvcBin -notmatch '(?i)\\Git\\usr\\bin(\\|$)') {
+            $pathUpdates.Add($msvcBin)
+            [void]$seenPaths.Add($msvcBin)
+          }
+          if ($after.ContainsKey('PATH')) {
+            foreach ($rawEntry in ($after['PATH'] -split ';')) {
+              $entry = $rawEntry.Trim().Trim('"')
+              if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+              if ($entry -match '(?i)\\Git\\usr\\bin(\\|$)') { continue }
+              if ($seenPaths.Add($entry)) {
+                $pathUpdates.Add($entry)
+              }
+            }
+          }
+          if ($pathUpdates.Count -gt 0) {
+            [System.IO.File]::AppendAllLines($env:GITHUB_PATH, [string[]]$pathUpdates.ToArray(), [System.Text.UTF8Encoding]::new($false))
+          }
+
+          $envUpdates = [System.Collections.Generic.List[string]]::new()
+          foreach ($kv in $after.GetEnumerator()) {
+            if ($kv.Key -ieq 'PATH' -or $kv.Key -ieq 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER') { continue }
+            if ($before.ContainsKey($kv.Key) -and $before[$kv.Key] -ceq $kv.Value) { continue }
+            if ($kv.Value.IndexOfAny([char[]]@("`r", "`n")) -ge 0) {
+              $delimiter = "VAELJS_EOF_$([guid]::NewGuid().ToString('N'))"
+              $envUpdates.Add("$($kv.Key)<<$delimiter")
+              $envUpdates.Add($kv.Value)
+              $envUpdates.Add($delimiter)
+            } else {
+              $envUpdates.Add("$($kv.Key)=$($kv.Value)")
+            }
+          }
+          $envUpdates.Add("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink")
+          [System.IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]$envUpdates.ToArray(), [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "MSVC developer environment loaded: cl=$($cl.Source) link=$msvcLink"
+
+      - name: Configure rust-lld linker (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        id: rust-lld
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sysroot = (& rustc --print sysroot).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sysroot)) { throw 'rustc --print sysroot failed' }
+          $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          if (-not (Test-Path -LiteralPath $rustLld -PathType Leaf)) { throw "rust-lld.exe not found at $rustLld" }
+          & $rustLld -flavor link --version
+          if ($LASTEXITCODE -ne 0) { throw 'rust-lld.exe -flavor link --version failed' }
+          [System.IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]@("path=$rustLld"), [System.Text.UTF8Encoding]::new($false))
+          Write-Host "rust-lld linker: $rustLld"
+
+      - name: Resolve pinned v8 version from Cargo.lock
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore librusty_v8 static archive
+        id: v8-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
+
+      - name: Prune stale v8 build cache when gn_out archive is missing
+        run: bash eng/prune-stale-v8-cache.sh
 
       - name: Build vjs binary and run shared JS/TS and WPT URL tests
         env:
@@ -2453,9 +2831,9 @@ jobs:
           key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
 
   test-macos-v8-napi:
-    name: macOS V8 Tests (N-API + neutral + CLI/WPT)
+    name: macOS V8 Tests (N-API)
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 15
 
 
     strategy:
@@ -2484,11 +2862,6 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
-        with:
-          tool: cargo-nextest@0.9.152
-
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
         run: |
@@ -2506,23 +2879,60 @@ jobs:
       - name: Prune stale v8 build cache when gn_out archive is missing
         run: bash eng/prune-stale-v8-cache.sh
 
-      - name: Test shared and engine-neutral core crates
-        run: |
-          set -euo pipefail
-          cargo nextest run --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' --retries 1 \
-            -p vaeljs-dbapi \
-            -p vaeljs-sqlite \
-            -p vaeljs-manifest \
-            -p vaeljs-remote \
-            -p vaeljs-dts \
-            -p vaeljs-lsp
-          cargo test --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-node-core
-
       - name: Execute real Node-API shared objects (native-addons)
         run: |
           set -euo pipefail
           cargo test --locked -p vaeljs-napi
           cargo test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
+
+  test-macos-v8-cli:
+    name: macOS V8 Tests (CLI + JS/WPT)
+    runs-on: macos-15
+    timeout-minutes: 15
+
+
+    strategy:
+      fail-fast: false
+
+
+    defaults:
+      run:
+        shell: bash
+
+
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Resolve pinned v8 version from Cargo.lock
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore librusty_v8 static archive
+        id: v8-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
+
+      - name: Prune stale v8 build cache when gn_out archive is missing
+        run: bash eng/prune-stale-v8-cache.sh
 
       - name: Build vjs binary and run shared JS/TS and WPT URL tests
         run: |
@@ -2577,10 +2987,10 @@ jobs:
       - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
         run: cargo test --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-lite --test napi_cli
 
-  test-macos-lite-cli:
-    name: macOS Lite Tests (shared + CLI/WPT)
+  test-macos-lite-shared:
+    name: macOS Lite Tests (shared + neutral)
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 15
 
 
     strategy:
@@ -2625,6 +3035,50 @@ jobs:
             --all-features
           cargo test --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-std --all-features
 
+      - name: Test shared and engine-neutral core crates
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' --retries 1 \
+            -p vaeljs-dbapi \
+            -p vaeljs-sqlite \
+            -p vaeljs-manifest \
+            -p vaeljs-remote \
+            -p vaeljs-dts \
+            -p vaeljs-lsp
+          cargo test --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-node-core
+
+  test-macos-lite-cli:
+    name: macOS Lite Tests (CLI + JS/WPT)
+    runs-on: macos-15
+    timeout-minutes: 15
+
+
+    strategy:
+      fail-fast: false
+
+
+    defaults:
+      run:
+        shell: bash
+
+
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
       - name: Build vjs-lite binary and run shared JS/TS and WPT URL tests
         run: |
           set -euo pipefail
@@ -2638,6 +3092,7 @@ jobs:
     needs:
       - fmt-and-lint
       - test-v8-default
+      - test-v8-cli
       - test-v8-features
       - test-v8-repl-solo
       - test-v8-db-messaging
@@ -2647,7 +3102,8 @@ jobs:
       - test-lite-default
       - test-lite-otel-manifest
       - test-lite-variants
-      - test-lite-cli-solo
+      - test-lite-solo-clippy
+      - test-lite-cli
       - test-lite-tokio-db
       - test-lite-embed-tokio
       - test-playground-wasm
@@ -2655,12 +3111,15 @@ jobs:
       - size-gate
       - test-win-v8-default
       - test-win-v8-napi
+      - test-win-v8-cli
       - test-win-lite-shared
       - test-win-lite-core
       - test-win-lite-cli
       - test-macos-v8-default
       - test-macos-v8-napi
+      - test-macos-v8-cli
       - test-macos-lite-core
+      - test-macos-lite-shared
       - test-macos-lite-cli
     permissions: {}
     runs-on: ubuntu-24.04
@@ -2674,18 +3133,23 @@ jobs:
           python3 - <<'PY'
           import json, os, sys
           expected = [
-              "fmt-and-lint", "test-v8-default", "test-v8-features",
+              "fmt-and-lint", "test-v8-default", "test-v8-cli",
+              "test-v8-features",
               "test-v8-repl-solo", "test-v8-db-messaging", "test-v8-embed",
               "test-shared-std", "test-shared-core-data",
               "test-lite-default",
               "test-lite-otel-manifest", "test-lite-variants",
-              "test-lite-cli-solo", "test-lite-tokio-db",
+              "test-lite-solo-clippy", "test-lite-cli",
+              "test-lite-tokio-db",
               "test-lite-embed-tokio", "test-playground-wasm",
               "engine-isolation", "size-gate", "test-win-v8-default",
-              "test-win-v8-napi", "test-win-lite-shared",
+              "test-win-v8-napi", "test-win-v8-cli",
+              "test-win-lite-shared",
               "test-win-lite-core", "test-win-lite-cli",
               "test-macos-v8-default", "test-macos-v8-napi",
-              "test-macos-lite-core", "test-macos-lite-cli",
+              "test-macos-v8-cli",
+              "test-macos-lite-core", "test-macos-lite-shared",
+              "test-macos-lite-cli",
           ]
           try:
               needs = json.loads(os.environ["NEEDS_JSON"])
