@@ -58,6 +58,33 @@ pub struct CpuInfo {
     pub speed_mhz: f64,
     /// Zero-based logical processor index.
     pub logical_index: u32,
+    /// Cumulative milliseconds spent in user mode (`0` when unavailable).
+    pub user_ms: u64,
+    /// Cumulative milliseconds spent in nice mode (`0` when unavailable).
+    pub nice_ms: u64,
+    /// Cumulative milliseconds spent in system (kernel) mode (`0` when unavailable).
+    pub sys_ms: u64,
+    /// Cumulative milliseconds spent idle (`0` when unavailable).
+    pub idle_ms: u64,
+    /// Cumulative milliseconds spent servicing hardware interrupts (`0` when unavailable).
+    pub irq_ms: u64,
+}
+
+impl CpuInfo {
+    /// Builds a descriptor with zeroed cumulative times.
+    #[must_use]
+    pub const fn zero_times(model: String, speed_mhz: f64, logical_index: u32) -> Self {
+        Self {
+            model,
+            speed_mhz,
+            logical_index,
+            user_ms: 0,
+            nice_ms: 0,
+            sys_ms: 0,
+            idle_ms: 0,
+            irq_ms: 0,
+        }
+    }
 }
 
 /// Physical and swap memory statistics in bytes returned by [`memory`].
@@ -214,6 +241,102 @@ pub fn network_interfaces() -> Result<BTreeMap<String, Vec<NetworkInterfaceInfo>
     platform::network_interfaces()
 }
 
+/// Returns network interfaces in host enumeration order (first-seen name order).
+///
+/// # Errors
+///
+/// Returns [`SysInfoError`] if enumeration fails or is unsupported.
+pub fn network_interfaces_ordered() -> Result<Vec<(String, Vec<NetworkInterfaceInfo>)>, SysInfoError>
+{
+    platform::network_interfaces_ordered()
+}
+
+/// Returns the OS kernel release string (Node.js `os.release()`).
+///
+/// # Errors
+///
+/// Returns [`SysInfoError`] if the query fails or is unsupported.
+pub fn kernel_release() -> Result<String, SysInfoError> {
+    platform::kernel_release()
+}
+
+/// Returns the OS kernel version string (Node.js `os.version()`).
+///
+/// # Errors
+///
+/// Returns [`SysInfoError`] if the query fails or is unsupported.
+pub fn kernel_version() -> Result<String, SysInfoError> {
+    platform::kernel_version()
+}
+
+/// Returns the scheduling priority (`nice` value) of process `pid` (`0` = current).
+///
+/// # Errors
+///
+/// Returns [`SysInfoError::System`] with the OS error (for example `ESRCH`
+/// for an unknown pid) when the query fails.
+pub fn get_priority(pid: i32) -> Result<i32, SysInfoError> {
+    if pid < 0 {
+        return Err(SysInfoError::System(std::io::Error::from_raw_os_error(
+            invalid_pid_errno(),
+        )));
+    }
+    platform::get_priority(pid)
+}
+
+const fn invalid_pid_errno() -> i32 {
+    #[cfg(windows)]
+    {
+        87 // ERROR_INVALID_PARAMETER
+    }
+    #[cfg(not(windows))]
+    {
+        22 // EINVAL
+    }
+}
+
+/// Sets the scheduling priority (`nice` value, `-20..=19`) of process `pid` (`0` = current).
+///
+/// # Errors
+///
+/// Returns [`SysInfoError::System`] with the OS error when the call fails.
+pub fn set_priority(pid: i32, priority: i32) -> Result<(), SysInfoError> {
+    if pid < 0 {
+        return Err(SysInfoError::System(std::io::Error::from_raw_os_error(
+            invalid_pid_errno(),
+        )));
+    }
+    platform::set_priority(pid, priority)
+}
+
+/// Returns this process's CPU times `(user_us, system_us)`.
+///
+/// # Errors
+///
+/// Returns [`SysInfoError`] if the query fails or is unsupported.
+pub fn process_cpu_times() -> Result<(u64, u64), SysInfoError> {
+    platform::process_cpu_times()
+}
+
+/// Returns the current thread's CPU times `(user_us, system_us)`
+/// (`process.threadCpuUsage()`).
+///
+/// # Errors
+///
+/// Returns [`SysInfoError`] if the query fails or is unsupported.
+pub fn thread_cpu_times() -> Result<(u64, u64), SysInfoError> {
+    platform::thread_cpu_times()
+}
+
+/// Returns this process's `(working_set_bytes, peak_working_set_bytes)`.
+///
+/// # Errors
+///
+/// Returns [`SysInfoError`] if the query fails or is unsupported.
+pub fn process_memory_bytes() -> Result<(u64, u64), SysInfoError> {
+    platform::process_memory_bytes()
+}
+
 /// Parses Linux `/proc/uptime` text into uptime seconds.
 ///
 /// # Errors
@@ -313,11 +436,7 @@ pub fn parse_proc_cpuinfo(content: &str) -> Vec<CpuInfo> {
                 .take()
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .unwrap_or(0.0);
-            out.push(CpuInfo {
-                model,
-                speed_mhz,
-                logical_index: idx,
-            });
+            out.push(CpuInfo::zero_times(model, speed_mhz, idx));
         } else {
             *cur_model = None;
             *cur_mhz = None;
@@ -385,6 +504,87 @@ pub fn parse_proc_cpuinfo(content: &str) -> Vec<CpuInfo> {
         &global_model,
     );
     out
+}
+
+/// One per-logical-CPU line from Linux `/proc/stat`, converted to milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuStatTimes {
+    /// Zero-based logical processor index (`cpu0` -> `0`).
+    pub logical_index: u32,
+    /// Cumulative user-mode milliseconds.
+    pub user_ms: u64,
+    /// Cumulative nice-mode milliseconds.
+    pub nice_ms: u64,
+    /// Cumulative system-mode milliseconds.
+    pub sys_ms: u64,
+    /// Cumulative idle milliseconds (including iowait, matching libuv).
+    pub idle_ms: u64,
+    /// Cumulative hardware-interrupt milliseconds.
+    pub irq_ms: u64,
+}
+
+/// Parses Linux `/proc/stat` per-CPU lines into millisecond times.
+///
+/// `ticks_per_second` is the kernel `USER_HZ` (typically `100`, from
+/// `sysconf(_SC_CLK_TCK)`); values below `1` fall back to `100`. The
+/// aggregate `cpu` line is skipped; iowait is folded into idle and
+/// softirq into irq, matching libuv's `uv_cpu_info` accounting.
+#[must_use]
+pub fn parse_proc_stat_cpu_times(content: &str, ticks_per_second: u64) -> Vec<CpuStatTimes> {
+    let hz = if ticks_per_second == 0 {
+        100
+    } else {
+        ticks_per_second
+    };
+    let to_ms = |ticks: u64| ticks.saturating_mul(1000) / hz;
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let Some(index_str) = name.strip_prefix("cpu") else {
+            continue;
+        };
+        let Ok(index) = index_str.parse::<u32>() else {
+            continue;
+        };
+        let mut ticks = [0u64; 8];
+        for (slot, field) in ticks.iter_mut().zip(fields) {
+            *slot = field.parse::<u64>().unwrap_or(0);
+        }
+        out.push(CpuStatTimes {
+            logical_index: index,
+            user_ms: to_ms(ticks[0]),
+            nice_ms: to_ms(ticks[1]),
+            sys_ms: to_ms(ticks[2]),
+            idle_ms: to_ms(ticks[3].saturating_add(ticks[4])),
+            irq_ms: to_ms(ticks[5].saturating_add(ticks[6])),
+        });
+        if out.len() >= 4096 {
+            break;
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn push_ordered_interface(
+    out: &mut Vec<(String, Vec<NetworkInterfaceInfo>)>,
+    name: String,
+    info: NetworkInterfaceInfo,
+) {
+    match out.iter_mut().find(|(existing, _)| *existing == name) {
+        Some((_, infos)) => infos.push(info),
+        None => out.push((name, vec![info])),
+    }
+}
+
+#[allow(dead_code)]
+fn ordered_interfaces_to_map(
+    ordered: Vec<(String, Vec<NetworkInterfaceInfo>)>,
+) -> BTreeMap<String, Vec<NetworkInterfaceInfo>> {
+    ordered.into_iter().collect()
 }
 
 #[allow(dead_code)]
@@ -517,6 +717,212 @@ mod platform {
         Ok(buf)
     }
 
+    fn uname_field(release: bool) -> Result<String, SysInfoError> {
+        let mut uts: libc::utsname = unsafe { MaybeUninit::zeroed().assume_init() };
+        // SAFETY: `uts` is a valid writable utsname for uname(2).
+        if unsafe { libc::uname(&raw mut uts) } != 0 {
+            return Err(SysInfoError::System(std::io::Error::last_os_error()));
+        }
+        // SAFETY: uname NUL-terminates every field on success.
+        let field = if release {
+            unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(uts.version.as_ptr()) }
+        };
+        Ok(field.to_string_lossy().trim().to_owned())
+    }
+
+    pub(super) fn kernel_release() -> Result<String, SysInfoError> {
+        uname_field(true)
+    }
+
+    pub(super) fn kernel_version() -> Result<String, SysInfoError> {
+        match uname_field(false) {
+            Ok(version) if !version.is_empty() => Ok(version),
+            _ => kernel_release(),
+        }
+    }
+
+    fn clear_errno() {
+        #[cfg(target_os = "linux")]
+        // SAFETY: errno location is a valid writable thread-local cell.
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(target_os = "macos")]
+        // SAFETY: `__error` returns the thread-local errno cell.
+        unsafe {
+            *libc::__error() = 0;
+        }
+        #[cfg(target_os = "freebsd")]
+        // SAFETY: errno location is a valid writable thread-local cell.
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+        {}
+    }
+
+    fn last_errno_error() -> std::io::Error {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error().is_some_and(|code| code != 0) {
+            err
+        } else {
+            std::io::Error::from_raw_os_error(libc::EINVAL)
+        }
+    }
+
+    pub(super) fn get_priority(pid: i32) -> Result<i32, SysInfoError> {
+        if pid < 0 {
+            return Err(SysInfoError::System(std::io::Error::from_raw_os_error(
+                libc::EINVAL,
+            )));
+        }
+        clear_errno();
+        // SAFETY: getpriority with PRIO_PROCESS only reads process state.
+        let value = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+        if value == -1 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error().is_some_and(|code| code != 0) {
+                return Err(SysInfoError::System(err));
+            }
+            // A genuine priority of -1 with a cleared errno is success.
+            return Ok(-1);
+        }
+        Ok(value)
+    }
+
+    fn self_rusage() -> Result<libc::rusage, SysInfoError> {
+        rusage(libc::RUSAGE_SELF)
+    }
+
+    fn rusage(who: i32) -> Result<libc::rusage, SysInfoError> {
+        let mut usage: libc::rusage = unsafe { MaybeUninit::zeroed().assume_init() };
+        // SAFETY: `usage` is a valid writable rusage for getrusage.
+        if unsafe { libc::getrusage(who, &raw mut usage) } != 0 {
+            return Err(SysInfoError::System(std::io::Error::last_os_error()));
+        }
+        Ok(usage)
+    }
+
+    fn rusage_cpu_times(usage: &libc::rusage) -> (u64, u64) {
+        let to_us = |tv: libc::timeval| -> u64 {
+            u64::try_from(tv.tv_sec)
+                .unwrap_or(0)
+                .saturating_mul(1_000_000)
+                .saturating_add(u64::try_from(tv.tv_usec).unwrap_or(0))
+        };
+        (to_us(usage.ru_utime), to_us(usage.ru_stime))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_thread_cpu_times() -> Result<(u64, u64), SysInfoError> {
+        // `thread_info(THREAD_BASIC_INFO)` reports the calling thread's
+        // user/system times (mach/thread_info.h): `struct thread_basic_info`
+        // starts with `time_value_t user_time; time_value_t system_time;`,
+        // i.e. int[0]/int[1] and int[2]/int[3] (seconds/microseconds).
+        unsafe extern "system" {
+            fn mach_thread_self() -> u32;
+            fn thread_info(thread: u32, flavor: u32, info: *mut i32, info_count: *mut u32) -> i32;
+        }
+        const THREAD_BASIC_INFO: u32 = 3;
+        // SAFETY: `mach_thread_self` returns a thread send right.
+        let thread_port = unsafe { mach_thread_self() };
+        let mut info = [0i32; 18];
+        let mut count = info.len() as u32;
+        // SAFETY: `info` is writable storage for the basic-info ints and
+        // `count` is updated with the returned count on success.
+        let rc = unsafe {
+            thread_info(
+                thread_port,
+                THREAD_BASIC_INFO,
+                info.as_mut_ptr(),
+                &raw mut count,
+            )
+        };
+        // SAFETY: release the thread send right obtained above, when valid.
+        #[allow(deprecated)]
+        unsafe {
+            if thread_port != 0 {
+                let _ = mach_port_deallocate(libc::mach_task_self(), thread_port);
+            }
+        }
+        if rc != libc::KERN_SUCCESS {
+            return Err(SysInfoError::System(std::io::Error::from_raw_os_error(rc)));
+        }
+        if count < 4 {
+            return Err(SysInfoError::System(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "thread_info returned fewer than 4 ints",
+            )));
+        }
+        let time_us = |secs: i32, usecs: i32| -> u64 {
+            u64::try_from(secs)
+                .unwrap_or(0)
+                .saturating_mul(1_000_000)
+                .saturating_add(u64::try_from(usecs).unwrap_or(0))
+        };
+        Ok((time_us(info[0], info[1]), time_us(info[2], info[3])))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn thread_cpu_times() -> Result<(u64, u64), SysInfoError> {
+        if let Ok(times) = macos_thread_cpu_times() {
+            return Ok(times);
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let who = libc::RUSAGE_THREAD;
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let who = libc::RUSAGE_SELF;
+        Ok(rusage_cpu_times(&rusage(who)?))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn thread_cpu_times() -> Result<(u64, u64), SysInfoError> {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let who = libc::RUSAGE_THREAD;
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let who = libc::RUSAGE_SELF;
+        Ok(rusage_cpu_times(&rusage(who)?))
+    }
+
+    pub(super) fn process_cpu_times() -> Result<(u64, u64), SysInfoError> {
+        let usage = self_rusage()?;
+        let to_us = |tv: libc::timeval| -> u64 {
+            u64::try_from(tv.tv_sec)
+                .unwrap_or(0)
+                .saturating_mul(1_000_000)
+                .saturating_add(u64::try_from(tv.tv_usec).unwrap_or(0))
+        };
+        Ok((to_us(usage.ru_utime), to_us(usage.ru_stime)))
+    }
+
+    pub(super) fn process_memory_bytes() -> Result<(u64, u64), SysInfoError> {
+        let usage = self_rusage()?;
+        #[cfg(target_os = "linux")]
+        let bytes = u64::try_from(usage.ru_maxrss)
+            .unwrap_or(0)
+            .saturating_mul(1024);
+        #[cfg(not(target_os = "linux"))]
+        let bytes = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+        Ok((bytes, bytes))
+    }
+
+    pub(super) fn set_priority(pid: i32, priority: i32) -> Result<(), SysInfoError> {
+        if pid < 0 {
+            return Err(SysInfoError::System(std::io::Error::from_raw_os_error(
+                libc::EINVAL,
+            )));
+        }
+        clear_errno();
+        // SAFETY: setpriority only writes the requested priority value.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, priority) };
+        if rc != 0 {
+            return Err(SysInfoError::System(last_errno_error()));
+        }
+        Ok(())
+    }
+
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     unsafe fn read_bsd_sockaddr_header(sa: *const libc::sockaddr) -> Option<(i32, usize)> {
         if sa.is_null() {
@@ -572,6 +978,13 @@ mod platform {
 
     pub(super) fn network_interfaces()
     -> Result<BTreeMap<String, Vec<NetworkInterfaceInfo>>, SysInfoError> {
+        Ok(super::ordered_interfaces_to_map(
+            network_interfaces_ordered()?,
+        ))
+    }
+
+    pub(super) fn network_interfaces_ordered()
+    -> Result<Vec<(String, Vec<NetworkInterfaceInfo>)>, SysInfoError> {
         let mut head: *mut libc::ifaddrs = ptr::null_mut();
         // SAFETY: `getifaddrs` allocates a linked list freed by `IfAddrsGuard`.
         if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
@@ -643,7 +1056,7 @@ mod platform {
             }
         }
 
-        let mut out: BTreeMap<String, Vec<NetworkInterfaceInfo>> = BTreeMap::new();
+        let mut out: Vec<(String, Vec<NetworkInterfaceInfo>)> = Vec::new();
         cur = head;
         count = 0;
         while let Some(node) = ptr::NonNull::new(cur) {
@@ -703,15 +1116,19 @@ mod platform {
                     Ipv4Addr::UNSPECIFIED
                 };
                 let cidr = ipv4_prefix_len(netmask_addr).map(|p| format!("{addr}/{p}"));
-                out.entry(name).or_default().push(NetworkInterfaceInfo {
-                    address: addr.to_string(),
-                    netmask: netmask_addr.to_string(),
-                    family: IpFamily::IPv4,
-                    mac,
-                    internal,
-                    cidr,
-                    scope_id: None,
-                });
+                super::push_ordered_interface(
+                    &mut out,
+                    name,
+                    NetworkInterfaceInfo {
+                        address: addr.to_string(),
+                        netmask: netmask_addr.to_string(),
+                        family: IpFamily::IPv4,
+                        mac,
+                        internal,
+                        cidr,
+                        scope_id: None,
+                    },
+                );
             } else if family == libc::AF_INET6 {
                 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
                 if sa_len < size_of::<libc::sockaddr_in6>() {
@@ -742,15 +1159,19 @@ mod platform {
                     Ipv6Addr::UNSPECIFIED
                 };
                 let cidr = ipv6_prefix_len(netmask_addr).map(|p| format!("{addr}/{p}"));
-                out.entry(name).or_default().push(NetworkInterfaceInfo {
-                    address: addr.to_string(),
-                    netmask: netmask_addr.to_string(),
-                    family: IpFamily::IPv6,
-                    mac,
-                    internal,
-                    cidr,
-                    scope_id: Some(sin6.sin6_scope_id),
-                });
+                super::push_ordered_interface(
+                    &mut out,
+                    name,
+                    NetworkInterfaceInfo {
+                        address: addr.to_string(),
+                        netmask: netmask_addr.to_string(),
+                        family: IpFamily::IPv6,
+                        mac,
+                        internal,
+                        cidr,
+                        scope_id: Some(sin6.sin6_scope_id),
+                    },
+                );
             }
         }
 
@@ -788,17 +1209,36 @@ mod platform {
             Vec::new()
         };
 
+        // Per-core cumulative times from /proc/stat (kernel enumeration,
+        // never affinity). Also the enumeration fallback when cpuinfo is
+        // unreadable, so record count matches the host regardless of
+        // taskset/cgroup affinity limits.
+        let ticks_per_second = {
+            // SAFETY: sysconf with a standard constant cannot fail badly.
+            let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            u64::try_from(hz).unwrap_or(100)
+        };
+        let stat_times = read_bounded("/proc/stat", 1024 * 1024)
+            .map(|text| super::parse_proc_stat_cpu_times(&text, ticks_per_second))
+            .unwrap_or_default();
+
         if list.is_empty() {
-            let n = std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1)
-                .min(MAX_CPU_COUNT);
-            for i in 0..n {
-                list.push(CpuInfo {
-                    model: "unknown".to_owned(),
-                    speed_mhz: 0.0,
-                    logical_index: i as u32,
-                });
+            if stat_times.is_empty() {
+                let n = std::thread::available_parallelism()
+                    .map(std::num::NonZeroUsize::get)
+                    .unwrap_or(1)
+                    .min(MAX_CPU_COUNT);
+                for i in 0..n {
+                    list.push(CpuInfo::zero_times("unknown".to_owned(), 0.0, i as u32));
+                }
+            } else {
+                for times in &stat_times {
+                    list.push(CpuInfo::zero_times(
+                        "unknown".to_owned(),
+                        0.0,
+                        times.logical_index,
+                    ));
+                }
             }
         } else {
             list.truncate(MAX_CPU_COUNT);
@@ -822,6 +1262,18 @@ mod platform {
                         cpu.speed_mhz = khz / 1000.0;
                     }
                 }
+            }
+        }
+        for cpu in &mut list {
+            if let Some(times) = stat_times
+                .iter()
+                .find(|times| times.logical_index == cpu.logical_index)
+            {
+                cpu.user_ms = times.user_ms;
+                cpu.nice_ms = times.nice_ms;
+                cpu.sys_ms = times.sys_ms;
+                cpu.idle_ms = times.idle_ms;
+                cpu.irq_ms = times.irq_ms;
             }
         }
         Ok(list)
@@ -929,13 +1381,107 @@ mod platform {
             .or_else(|| sysctl_byname_u64(c"hw.cpufrequency_max"))
             .map(|hz| (hz as f64) / 1_000_000.0)
             .unwrap_or(0.0);
+        let times = macos_cpu_times(count);
         Ok((0..count)
-            .map(|idx| CpuInfo {
-                model: model.clone(),
-                speed_mhz,
-                logical_index: idx as u32,
+            .enumerate()
+            .map(|(idx, _)| {
+                let mut cpu = CpuInfo::zero_times(model.clone(), speed_mhz, idx as u32);
+                if let Some(&(user, nice, sys, idle)) = times.get(idx) {
+                    cpu.user_ms = user;
+                    cpu.nice_ms = nice;
+                    cpu.sys_ms = sys;
+                    cpu.idle_ms = idle;
+                }
+                cpu
             })
             .collect())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_cpu_times(expected: usize) -> Vec<(u64, u64, u64, u64)> {
+        // Per-CPU cumulative ticks via `host_processor_info` with
+        // `PROCESSOR_CPU_LOAD_INFO` (libuv `uv_cpu_info` accounting):
+        // cpu_ticks[USER], [SYSTEM], [IDLE], [NICE] per processor.
+        unsafe extern "system" {
+            fn host_processor_info(
+                host: u32,
+                flavor: u32,
+                processor_count: *mut u32,
+                processor_info: *mut *mut i32,
+                processor_info_count: *mut u32,
+            ) -> i32;
+            fn vm_deallocate(task: u32, address: usize, size: usize) -> i32;
+        }
+        const PROCESSOR_CPU_LOAD_INFO: u32 = 2;
+        const CPU_STATE_USER: usize = 0;
+        const CPU_STATE_SYSTEM: usize = 1;
+        const CPU_STATE_IDLE: usize = 2;
+        const CPU_STATE_NICE: usize = 3;
+        let host = MachHostPortGuard(unsafe { mach_host_self() });
+        let mut processor_count: u32 = 0;
+        let mut info: *mut i32 = ptr::null_mut();
+        let mut info_count: u32 = 0;
+        // SAFETY: all out-params are valid writable storage; the returned
+        // buffer is released with vm_deallocate below.
+        let kr = unsafe {
+            host_processor_info(
+                host.0,
+                PROCESSOR_CPU_LOAD_INFO,
+                &raw mut processor_count,
+                &raw mut info,
+                &raw mut info_count,
+            )
+        };
+        if kr != libc::KERN_SUCCESS || info.is_null() {
+            return Vec::new();
+        }
+        let ticks_total = info_count as usize;
+        let total_bytes = ticks_total.saturating_mul(size_of::<i32>());
+        if processor_count == 0 {
+            // Still release the buffer host_processor_info allocated.
+            #[allow(deprecated)]
+            let task = unsafe { libc::mach_task_self() };
+            // SAFETY: `info` was allocated by host_processor_info for
+            // `total_bytes` bytes and is released exactly once here.
+            unsafe {
+                let _ = vm_deallocate(task, info as usize, total_bytes);
+            }
+            return Vec::new();
+        }
+        // SAFETY: on success `info` points to `ticks_total` i32 tick values
+        // owned by the caller.
+        let ticks: Vec<u32> =
+            unsafe { std::slice::from_raw_parts(info.cast::<u32>(), ticks_total).to_vec() };
+        #[allow(deprecated)]
+        let task = unsafe { libc::mach_task_self() };
+        // SAFETY: `info` was allocated by host_processor_info for
+        // `total_bytes` bytes and is released exactly once here.
+        unsafe {
+            let _ = vm_deallocate(task, info as usize, total_bytes);
+        }
+        let hz = {
+            // SAFETY: sysconf with a standard constant cannot fail badly.
+            let raw = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            u64::try_from(raw).ok().filter(|v| *v > 0).unwrap_or(100)
+        };
+        let to_ms = |ticks: u32| u64::from(ticks).saturating_mul(1000) / hz;
+        let stride = ticks_total / processor_count as usize;
+        if stride <= CPU_STATE_NICE {
+            return Vec::new();
+        }
+        let count = (processor_count as usize).min(expected);
+        (0..count)
+            .map(|idx| {
+                let base = idx * stride;
+                let tick = |slot: usize| ticks.get(base + slot).copied().unwrap_or(0);
+                (
+                    to_ms(tick(CPU_STATE_USER)),
+                    to_ms(tick(CPU_STATE_NICE)),
+                    to_ms(tick(CPU_STATE_SYSTEM)),
+                    to_ms(tick(CPU_STATE_IDLE)),
+                )
+            })
+            .collect()
     }
 
     #[cfg(target_os = "macos")]
@@ -1039,11 +1585,7 @@ mod platform {
             .map(|mhz| mhz as f64)
             .unwrap_or(0.0);
         Ok((0..count)
-            .map(|idx| CpuInfo {
-                model: model.clone(),
-                speed_mhz,
-                logical_index: idx as u32,
-            })
+            .map(|idx| CpuInfo::zero_times(model.clone(), speed_mhz, idx as u32))
             .collect())
     }
 
@@ -1288,6 +1830,7 @@ mod platform {
         let fallback = sys_info.dwNumberOfProcessors as usize;
         let count = if active == 0 { fallback } else { active }.clamp(1, MAX_CPU_COUNT);
         let (fallback_model, fallback_mhz) = read_cpu_reg(0);
+        let times = windows_cpu_times(count);
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let (model, mhz) = if i == 0 {
@@ -1295,15 +1838,139 @@ mod platform {
             } else {
                 read_cpu_reg(i)
             };
-            out.push(CpuInfo {
-                model: model
+            let mut cpu = CpuInfo::zero_times(
+                model
                     .or_else(|| fallback_model.clone())
                     .unwrap_or_else(|| "unknown".to_owned()),
-                speed_mhz: mhz.or(fallback_mhz).unwrap_or(0.0),
-                logical_index: i as u32,
-            });
+                mhz.or(fallback_mhz).unwrap_or(0.0),
+                i as u32,
+            );
+            if let Some(&(user, sys, idle, irq)) = times.get(i) {
+                cpu.user_ms = user;
+                cpu.sys_ms = sys;
+                cpu.idle_ms = idle;
+                cpu.irq_ms = irq;
+            }
+            out.push(cpu);
         }
         Ok(out)
+    }
+
+    /// Per-processor cumulative times `(user_ms, sys_ms, idle_ms, irq_ms)`
+    /// from `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`
+    /// (100ns units), matching libuv's `uv_cpu_info` accounting: `KernelTime`
+    /// includes `IdleTime`, so system time excludes idle.
+    fn windows_cpu_times(count: usize) -> Vec<(u64, u64, u64, u64)> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ProcessorPerformance {
+            idle_time: i64,
+            kernel_time: i64,
+            user_time: i64,
+            dpc_time: i64,
+            interrupt_time: i64,
+            interrupt_count: u32,
+        }
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQuerySystemInformation(
+                info_class: u32,
+                info: *mut core::ffi::c_void,
+                info_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+        }
+        const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
+        let mut buffer: Vec<ProcessorPerformance> = Vec::new();
+        {
+            buffer.resize(
+                count,
+                ProcessorPerformance {
+                    idle_time: 0,
+                    kernel_time: 0,
+                    user_time: 0,
+                    dpc_time: 0,
+                    interrupt_time: 0,
+                    interrupt_count: 0,
+                },
+            );
+            let needed = (buffer.len() * size_of::<ProcessorPerformance>()) as u32;
+            let mut returned: u32 = 0;
+            // SAFETY: `buffer` is writable storage for `needed` bytes.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+                    buffer.as_mut_ptr().cast(),
+                    needed,
+                    &raw mut returned,
+                )
+            };
+            if status == 0 {
+                let present = ((returned as usize) / size_of::<ProcessorPerformance>())
+                    .min(buffer.len())
+                    .min(count);
+                return buffer[..present]
+                    .iter()
+                    .map(|perf| {
+                        let to_ms = |ticks: i64| u64::try_from(ticks).unwrap_or(0) / 10_000;
+                        let sys_ticks = perf.kernel_time.saturating_sub(perf.idle_time).max(0);
+                        (
+                            to_ms(perf.user_time),
+                            to_ms(sys_ticks),
+                            to_ms(perf.idle_time),
+                            to_ms(perf.interrupt_time),
+                        )
+                    })
+                    .collect();
+            }
+            // STATUS_INFO_LENGTH_MISMATCH (-1073741820): grow once if the
+            // kernel reports more processors than the outline count.
+            let required = (returned as usize) / size_of::<ProcessorPerformance>();
+            if required > count && required <= MAX_CPU_COUNT {
+                // SAFETY: `count` is a local binding; shadow it via the
+                // loop's next sizing pass by resizing directly.
+                buffer.resize(
+                    required,
+                    ProcessorPerformance {
+                        idle_time: 0,
+                        kernel_time: 0,
+                        user_time: 0,
+                        dpc_time: 0,
+                        interrupt_time: 0,
+                        interrupt_count: 0,
+                    },
+                );
+                let needed = (buffer.len() * size_of::<ProcessorPerformance>()) as u32;
+                let mut returned2: u32 = 0;
+                // SAFETY: `buffer` is writable storage for `needed` bytes.
+                let status = unsafe {
+                    NtQuerySystemInformation(
+                        SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+                        buffer.as_mut_ptr().cast(),
+                        needed,
+                        &raw mut returned2,
+                    )
+                };
+                if status == 0 {
+                    let present = ((returned2 as usize) / size_of::<ProcessorPerformance>())
+                        .min(buffer.len());
+                    return buffer[..present]
+                        .iter()
+                        .map(|perf| {
+                            let to_ms = |ticks: i64| u64::try_from(ticks).unwrap_or(0) / 10_000;
+                            let sys_ticks = perf.kernel_time.saturating_sub(perf.idle_time).max(0);
+                            (
+                                to_ms(perf.user_time),
+                                to_ms(sys_ticks),
+                                to_ms(perf.idle_time),
+                                to_ms(perf.interrupt_time),
+                            )
+                        })
+                        .collect();
+                }
+            }
+        }
+        Vec::new()
     }
 
     pub(super) fn memory() -> Result<MemoryInfo, SysInfoError> {
@@ -1359,8 +2026,217 @@ mod platform {
         Ok([0.0, 0.0, 0.0])
     }
 
+    pub(super) fn kernel_release() -> Result<String, SysInfoError> {
+        Ok(crate::os::release::release().kernel_version)
+    }
+
+    pub(super) fn kernel_version() -> Result<String, SysInfoError> {
+        kernel_release()
+    }
+
+    fn priority_class(priority: i32) -> u32 {
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+            IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS,
+        };
+        if priority <= -15 {
+            REALTIME_PRIORITY_CLASS
+        } else if priority < -7 {
+            HIGH_PRIORITY_CLASS
+        } else if priority < 0 {
+            ABOVE_NORMAL_PRIORITY_CLASS
+        } else if priority == 0 {
+            NORMAL_PRIORITY_CLASS
+        } else if priority >= 19 {
+            IDLE_PRIORITY_CLASS
+        } else {
+            BELOW_NORMAL_PRIORITY_CLASS
+        }
+    }
+
+    fn priority_value(class: u32) -> i32 {
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+            IDLE_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS,
+        };
+        match class {
+            REALTIME_PRIORITY_CLASS => -20,
+            HIGH_PRIORITY_CLASS => -14,
+            ABOVE_NORMAL_PRIORITY_CLASS => -7,
+            BELOW_NORMAL_PRIORITY_CLASS => 10,
+            IDLE_PRIORITY_CLASS => 19,
+            _ => 0,
+        }
+    }
+
+    struct ProcessHandleGuard(windows_sys::Win32::Foundation::HANDLE);
+
+    impl Drop for ProcessHandleGuard {
+        fn drop(&mut self) {
+            // The `GetCurrentProcess()` pseudo-handle (pid == 0) is owned by
+            // the kernel's per-process table and must never be closed.
+            if !self.0.is_null() && self.0 as isize != -1 {
+                // SAFETY: handle was opened by OpenProcess in this module.
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn open_process_for_priority(
+        pid: i32,
+        write_access: bool,
+    ) -> Result<ProcessHandleGuard, SysInfoError> {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SET_INFORMATION,
+        };
+        if pid < 0 {
+            // ERROR_INVALID_PARAMETER (87) is the Win32 EINVAL equivalent.
+            return Err(SysInfoError::System(std::io::Error::from_raw_os_error(87)));
+        }
+        if pid == 0 {
+            return Ok(ProcessHandleGuard(unsafe { GetCurrentProcess() }));
+        }
+        let access = if write_access {
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION
+        } else {
+            PROCESS_QUERY_LIMITED_INFORMATION
+        };
+        // SAFETY: OpenProcess with the requested access on a numeric pid.
+        let handle = unsafe { OpenProcess(access, 0, pid as u32) };
+        if handle.is_null() {
+            return Err(SysInfoError::System(std::io::Error::last_os_error()));
+        }
+        Ok(ProcessHandleGuard(handle))
+    }
+
+    pub(super) fn get_priority(pid: i32) -> Result<i32, SysInfoError> {
+        use windows_sys::Win32::System::Threading::GetPriorityClass;
+        let handle = open_process_for_priority(pid, false)?;
+        // SAFETY: handle is a live process handle owned by the guard.
+        let class = unsafe { GetPriorityClass(handle.0) };
+        if class == 0 {
+            return Err(SysInfoError::System(std::io::Error::last_os_error()));
+        }
+        Ok(priority_value(class))
+    }
+
+    pub(super) fn set_priority(pid: i32, priority: i32) -> Result<(), SysInfoError> {
+        use windows_sys::Win32::System::Threading::SetPriorityClass;
+        let handle = open_process_for_priority(pid, true)?;
+        // SAFETY: handle is a live process handle owned by the guard.
+        if unsafe { SetPriorityClass(handle.0, priority_class(priority)) } == 0 {
+            return Err(SysInfoError::System(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn process_cpu_times() -> Result<(u64, u64), SysInfoError> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+        let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+        let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        let mut user: FILETIME = unsafe { std::mem::zeroed() };
+        // SAFETY: all four FILETIME out-params are valid writable storage.
+        let rc = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if rc == 0 {
+            return Err(SysInfoError::System(std::io::Error::last_os_error()));
+        }
+        let to_us = |ft: FILETIME| -> u64 {
+            let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+            ticks / 10
+        };
+        Ok((to_us(user), to_us(kernel)))
+    }
+
+    pub(super) fn thread_cpu_times() -> Result<(u64, u64), SysInfoError> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+        let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+        let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        let mut user: FILETIME = unsafe { std::mem::zeroed() };
+        // SAFETY: all four FILETIME out-params are valid writable storage.
+        let rc = unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if rc == 0 {
+            return Err(SysInfoError::System(std::io::Error::last_os_error()));
+        }
+        let to_us = |ft: FILETIME| -> u64 {
+            let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+            ticks / 10
+        };
+        Ok((to_us(user), to_us(kernel)))
+    }
+
+    pub(super) fn process_memory_bytes() -> Result<(u64, u64), SysInfoError> {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        // `PROCESS_MEMORY_COUNTERS`/`K32GetProcessMemoryInfo` live in the
+        // windows-sys `Win32_System_ProcessStatus` feature, which is not
+        // enabled for this crate; declare the ABI directly instead.
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        unsafe extern "system" {
+            fn K32GetProcessMemoryInfo(
+                process: windows_sys::Win32::Foundation::HANDLE,
+                counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+
+        let mut counters: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+        counters.cb = size_of::<ProcessMemoryCounters>() as u32;
+        // SAFETY: `counters` is valid writable storage with cb initialized.
+        let rc =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) };
+        if rc == 0 {
+            return Err(SysInfoError::System(std::io::Error::last_os_error()));
+        }
+        Ok((
+            counters.working_set_size as u64,
+            counters.peak_working_set_size as u64,
+        ))
+    }
+
     pub(super) fn network_interfaces()
     -> Result<BTreeMap<String, Vec<NetworkInterfaceInfo>>, SysInfoError> {
+        Ok(super::ordered_interfaces_to_map(
+            network_interfaces_ordered()?,
+        ))
+    }
+
+    pub(super) fn network_interfaces_ordered()
+    -> Result<Vec<(String, Vec<NetworkInterfaceInfo>)>, SysInfoError> {
         const MAX_BUF_BYTES: u32 = 16 * 1024 * 1024;
         let mut buf_len: u32 = 16 * 1024;
         let mut buffer: Vec<u8> = Vec::new();
@@ -1385,7 +2261,7 @@ mod platform {
                 break;
             }
             if rc == ERROR_NO_DATA {
-                return Ok(BTreeMap::new());
+                return Ok(Vec::new());
             }
             if rc == ERROR_BUFFER_OVERFLOW && buf_len <= MAX_BUF_BYTES {
                 continue;
@@ -1402,12 +2278,12 @@ mod platform {
 
         let valid_len = (buf_len as usize).min(buffer.len());
         if valid_len < size_of::<IP_ADAPTER_ADDRESSES_LH>() {
-            return Ok(BTreeMap::new());
+            return Ok(Vec::new());
         }
         let base = buffer.as_ptr() as usize;
         let end = base + valid_len;
 
-        let mut out: BTreeMap<String, Vec<NetworkInterfaceInfo>> = BTreeMap::new();
+        let mut out: Vec<(String, Vec<NetworkInterfaceInfo>)> = Vec::new();
         let mut cur = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         let mut seen_adapters = HashSet::new();
         let mut adapter_count = 0usize;
@@ -1508,9 +2384,10 @@ mod platform {
                     } else {
                         (Ipv4Addr::UNSPECIFIED, None)
                     };
-                    out.entry(name.clone())
-                        .or_default()
-                        .push(NetworkInterfaceInfo {
+                    super::push_ordered_interface(
+                        &mut out,
+                        name.clone(),
+                        NetworkInterfaceInfo {
                             address: addr.to_string(),
                             netmask: netmask.to_string(),
                             family: IpFamily::IPv4,
@@ -1518,7 +2395,8 @@ mod platform {
                             internal,
                             cidr,
                             scope_id: None,
-                        });
+                        },
+                    );
                 } else if family == AF_INET6 && sa_len >= size_of::<SOCKADDR_IN6>() as i32 {
                     // SAFETY: `sa_len >= size_of::<SOCKADDR_IN6>()` and in bounds checked above.
                     let sin6 = unsafe { ptr::read_unaligned(sa_ptr.cast::<SOCKADDR_IN6>()) };
@@ -1535,9 +2413,10 @@ mod platform {
                     } else {
                         (Ipv6Addr::UNSPECIFIED, None)
                     };
-                    out.entry(name.clone())
-                        .or_default()
-                        .push(NetworkInterfaceInfo {
+                    super::push_ordered_interface(
+                        &mut out,
+                        name.clone(),
+                        NetworkInterfaceInfo {
                             address: addr.to_string(),
                             netmask: netmask.to_string(),
                             family: IpFamily::IPv6,
@@ -1545,7 +2424,8 @@ mod platform {
                             internal,
                             cidr,
                             scope_id: Some(scope_id),
-                        });
+                        },
+                    );
                 }
             }
         }
@@ -1585,6 +2465,39 @@ mod platform {
 
     pub(super) fn network_interfaces()
     -> Result<BTreeMap<String, Vec<NetworkInterfaceInfo>>, SysInfoError> {
+        Err(SysInfoError::Unsupported)
+    }
+
+    pub(super) fn network_interfaces_ordered()
+    -> Result<Vec<(String, Vec<NetworkInterfaceInfo>)>, SysInfoError> {
+        Err(SysInfoError::Unsupported)
+    }
+
+    pub(super) fn kernel_release() -> Result<String, SysInfoError> {
+        Err(SysInfoError::Unsupported)
+    }
+
+    pub(super) fn kernel_version() -> Result<String, SysInfoError> {
+        Err(SysInfoError::Unsupported)
+    }
+
+    pub(super) fn get_priority(_pid: i32) -> Result<i32, SysInfoError> {
+        Err(SysInfoError::Unsupported)
+    }
+
+    pub(super) fn set_priority(_pid: i32, _priority: i32) -> Result<(), SysInfoError> {
+        Err(SysInfoError::Unsupported)
+    }
+
+    pub(super) fn process_cpu_times() -> Result<(u64, u64), SysInfoError> {
+        Err(SysInfoError::Unsupported)
+    }
+
+    pub(super) fn thread_cpu_times() -> Result<(u64, u64), SysInfoError> {
+        Err(SysInfoError::Unsupported)
+    }
+
+    pub(super) fn process_memory_bytes() -> Result<(u64, u64), SysInfoError> {
         Err(SysInfoError::Unsupported)
     }
 }
@@ -1661,6 +2574,27 @@ Model\t\t: Raspberry Pi 4 Model B
         assert_eq!(arm_cpus.len(), 2);
         assert_eq!(arm_cpus[0].model, "unknown");
         assert_eq!(arm_cpus[0].speed_mhz, 0.0);
+    }
+
+    #[test]
+    fn parses_proc_stat_cpu_times() {
+        let sample = "\
+cpu  100 0 100 800 50 10 5 0 0 0
+cpu0 50 10 40 400 25 5 5 0 0 0
+cpu1 50 0 60 400 25 5 0 0 0 0
+";
+        let times = parse_proc_stat_cpu_times(sample, 100);
+        assert_eq!(times.len(), 2);
+        assert_eq!(times[0].logical_index, 0);
+        assert_eq!(times[0].user_ms, 500);
+        assert_eq!(times[0].nice_ms, 100);
+        assert_eq!(times[0].sys_ms, 400);
+        assert_eq!(times[0].idle_ms, 4250);
+        assert_eq!(times[0].irq_ms, 100);
+        assert_eq!(times[1].irq_ms, 50);
+        // 250 Hz scaling halves millisecond values.
+        let scaled = parse_proc_stat_cpu_times(sample, 250);
+        assert_eq!(scaled[0].user_ms, 200);
     }
 
     #[test]

@@ -1771,6 +1771,8 @@ pub(super) fn install<'js>(
 #[allow(dead_code)]
 #[derive(Default)]
 pub(super) struct SharedEnvStore {
+    /// Mutation counter backing the JS process.env snapshot cache (NPROC-06).
+    pub(super) version: u64,
     #[cfg(feature = "vael-env")]
     pub(super) memory: vaeljs_std::env::MemoryEnvStore,
     #[cfg(feature = "vael-env")]
@@ -2195,9 +2197,10 @@ impl SharedEnvStore {
         let mut store = Self::default();
         #[cfg(not(target_arch = "wasm32"))]
         for (key, value) in std::env::vars_os() {
-            let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) else {
+            let Ok(key) = key.into_string() else {
                 continue;
             };
+            let value = value.to_string_lossy().into_owned();
             if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
                 continue;
             }
@@ -2416,14 +2419,69 @@ impl SharedEnvStore {
         self.get_vael(key).is_some()
     }
 
+    /// Applies the shared env-store admission bounds to a `vael:` write,
+    /// mirroring V8's `WorkerEnvStore::vael_set` guard.
+    #[cfg(feature = "vael-env")]
+    fn admit_env_write(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
+        use vaeljs_std::env::StdEnvError;
+        match self.check_entry(key, value) {
+            Ok(()) => Ok(()),
+            Err(ProcessEnvError::InvalidKey) => Err(StdEnvError::InvalidKey {
+                key: key.to_owned(),
+            }),
+            Err(ProcessEnvError::InvalidValue) => Err(StdEnvError::NulValue),
+            Err(_) => Err(StdEnvError::LimitExceeded),
+        }
+    }
+
+    /// Applies a `PATH` mutation through the unified admission limit,
+    /// mirroring V8's `WorkerEnvStore::vael_update_path`: the trial store
+    /// is committed only when the resulting PATH passes admission, and a
+    /// changed PATH clears any overlay entry and bumps the version.
+    #[cfg(feature = "vael-env")]
+    pub(super) fn update_path(
+        &mut self,
+        mutate: impl FnOnce(
+            &mut vaeljs_std::env::MemoryEnvStore,
+        ) -> std::result::Result<(), vaeljs_std::env::StdEnvError>,
+    ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
+        let path_key = self.memory.platform().path_key();
+        let previous = if self.memory.has(path_key) {
+            Some(self.memory.get(path_key).unwrap_or_default())
+        } else {
+            None
+        };
+        let mut trial = self.memory.clone();
+        mutate(&mut trial)?;
+        let new_present = trial.has(path_key);
+        let new = trial.get(path_key).unwrap_or_default();
+        if new_present {
+            self.admit_env_write(path_key, &new)?;
+        }
+        let changed = new_present != previous.is_some()
+            || new_present && previous.as_deref() != Some(new.as_str());
+        self.memory = trial;
+        if changed {
+            process_env_map_remove(&mut self.extra, path_key);
+            self.version = self.version.wrapping_add(1);
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "vael-env")]
     pub(super) fn set_vael(
         &mut self,
         key: &str,
         value: &str,
     ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
+        self.admit_env_write(key, value)?;
         self.memory.set(key, value)?;
         process_env_map_remove(&mut self.extra, key);
+        self.version = self.version.wrapping_add(1);
         Ok(())
     }
 
@@ -2434,6 +2492,7 @@ impl SharedEnvStore {
     ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
         self.memory.remove(key)?;
         process_env_map_remove(&mut self.extra, key);
+        self.version = self.version.wrapping_add(1);
         Ok(())
     }
 
@@ -2515,7 +2574,17 @@ impl SharedEnvStore {
         key: &str,
         value: &str,
     ) -> std::result::Result<(), ProcessEnvError> {
-        self.insert_checked(key, value)
+        let result = self.insert_checked(key, value);
+        if result.is_ok() {
+            self.version = self.version.wrapping_add(1);
+        }
+        result
+    }
+
+    /// Monotonic mutation counter for the JS `process.env` snapshot cache.
+    #[cfg(feature = "node-compat")]
+    pub(super) fn version(&self) -> u64 {
+        self.version
     }
 
     #[cfg(feature = "node-compat")]
@@ -2534,6 +2603,7 @@ impl SharedEnvStore {
         {
             process_env_map_remove(&mut self.vars, key);
         }
+        self.version = self.version.wrapping_add(1);
     }
 
     #[cfg(feature = "node-compat")]
@@ -3086,6 +3156,18 @@ fn build_test<'js>(
         &host,
         "setUnhandledRejectionHandler",
         Function::new(ctx.clone(), test_set_rejection_handler)?,
+    )?;
+    #[cfg(feature = "node-compat")]
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "processDispatchUnhandled",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, reason: Value<'js>, promise: Value<'js>| -> bool {
+                crate::node_compat::dispatch_process_unhandled(&ctx, reason, promise)
+            },
+        )?,
     )?;
     crate::native::define_own_prop(
         ctx,

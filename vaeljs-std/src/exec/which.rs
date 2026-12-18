@@ -34,6 +34,34 @@ pub fn which_all(name: &str, prepend_path: Option<&OsStr>) -> Result<Vec<PathBuf
     which_impl(name, prepend_path, false)
 }
 
+/// Finds the first executable matching `name` using an explicit `PATH` /
+/// `PATHEXT` snapshot instead of the host process environment.
+///
+/// Runtime env stores (for example the per-runtime `process.env` overlay)
+/// pass their snapshot here so `which` agrees with `process.env.PATH` even
+/// though the host environment is never mutated. `None` for `path_var`
+/// means "unset" (no directories are searched).
+pub fn which_with_path(
+    name: &str,
+    prepend_path: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+    pathext_var: Option<&OsStr>,
+) -> Result<Option<PathBuf>, ExecError> {
+    let matches = which_impl_with_env(name, prepend_path, true, path_var, pathext_var)?;
+    Ok(matches.into_iter().next())
+}
+
+/// Finds all executables matching `name` using an explicit snapshot; see
+/// [`which_with_path`].
+pub fn which_all_with_path(
+    name: &str,
+    prepend_path: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+    pathext_var: Option<&OsStr>,
+) -> Result<Vec<PathBuf>, ExecError> {
+    which_impl_with_env(name, prepend_path, false, path_var, pathext_var)
+}
+
 /// Returns `true` iff `path` resolves to an existing regular executable file.
 ///
 /// Rejects empty paths and paths containing NUL bytes. Follows symlinks via
@@ -174,42 +202,75 @@ fn which_impl(
     prepend_path: Option<&OsStr>,
     stop_at_first: bool,
 ) -> Result<Vec<PathBuf>, ExecError> {
+    let path_var = std::env::var_os("PATH");
+    #[cfg(windows)]
+    let pathext_var = std::env::var_os("PATHEXT");
+    #[cfg(not(windows))]
+    let pathext_var: Option<std::ffi::OsString> = None;
+    which_impl_with_env(
+        name,
+        prepend_path,
+        stop_at_first,
+        path_var.as_deref(),
+        pathext_var.as_deref(),
+    )
+}
+
+fn which_impl_with_env(
+    name: &str,
+    prepend_path: Option<&OsStr>,
+    stop_at_first: bool,
+    path_var: Option<&OsStr>,
+    pathext_var: Option<&OsStr>,
+) -> Result<Vec<PathBuf>, ExecError> {
     validate_which_inputs(name, prepend_path)?;
 
     if !is_bare_program_name(name) {
-        return Ok(resolve_explicit_path(Path::new(name)));
+        return Ok(resolve_explicit_path_with_pathext(
+            Path::new(name),
+            pathext_var,
+        ));
     }
 
-    let path_var = std::env::var_os("PATH");
     #[cfg(windows)]
     {
-        let pathext_var = std::env::var_os("PATHEXT");
         Ok(collect_win_matches(
             name,
             prepend_path,
-            path_var.as_deref(),
-            pathext_var.as_deref(),
+            path_var,
+            pathext_var,
             ';',
             stop_at_first,
         ))
     }
     #[cfg(not(windows))]
     {
+        let _ = pathext_var;
         Ok(collect_unix_matches(
             name,
             prepend_path,
-            path_var.as_deref(),
+            path_var,
             stop_at_first,
             None,
         ))
     }
 }
 
+#[allow(dead_code)]
 fn resolve_explicit_path(path: &Path) -> Vec<PathBuf> {
+    resolve_explicit_path_with_pathext(path, None)
+}
+
+fn resolve_explicit_path_with_pathext(path: &Path, pathext_var: Option<&OsStr>) -> Vec<PathBuf> {
+    #[cfg(not(windows))]
+    let _ = pathext_var;
     #[cfg(windows)]
     {
-        let pathext_var = std::env::var_os("PATHEXT");
-        let pathext_list = parse_pathext(pathext_var.as_deref());
+        // Never fall back to the host `PATHEXT`: `None` here means the
+        // caller's explicit environment snapshot has no PATHEXT (scrubbed),
+        // and `parse_pathext` supplies the built-in default instead. The
+        // host-environment entry point passes its snapshot explicitly.
+        let pathext_list = parse_pathext(pathext_var);
         let mut results = Vec::new();
         collect_win_candidates_in_dir(
             path.parent().unwrap_or_else(|| Path::new("")),

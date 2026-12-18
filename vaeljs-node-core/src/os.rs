@@ -100,10 +100,13 @@ pub const fn eol() -> &'static str {
     if cfg!(windows) { "\r\n" } else { "\n" }
 }
 
-/// Returns the current user's home directory path from environment variables.
+/// Returns the current user's home directory path.
 ///
-/// On Unix, reads `HOME`. On Windows, checks `USERPROFILE`, then
-/// `HOMEDRIVE` + `HOMEPATH`, then `HOME`. Empty values are treated as unset.
+/// On POSIX, an explicitly set `HOME` is returned verbatim (even when
+/// empty, matching Node.js); when `HOME` is unset the effective user's
+/// passwd entry is consulted, and `""` is returned when no home directory
+/// can be determined. On Windows, checks `USERPROFILE`, then
+/// `HOMEDRIVE` + `HOMEPATH`, then `HOME`, then the user record.
 ///
 /// # Example
 ///
@@ -129,19 +132,95 @@ pub fn homedir() -> Result<PathBuf, NodeCoreError> {
         if let Some(dir) = non_empty_env_os("HOME") {
             return Ok(PathBuf::from(dir));
         }
-        Err(NodeCoreError::Unavailable {
-            reason: "user home directory environment variables are unset",
-        })
+        if let Ok(user) = vaeljs_std::os::current_user()
+            && let Some(dir) = user.home_dir.filter(|dir| !dir.is_empty())
+        {
+            return Ok(PathBuf::from(dir));
+        }
+        Ok(PathBuf::new())
     }
 
     #[cfg(not(windows))]
     {
-        if let Some(dir) = non_empty_env_os("HOME") {
+        if let Some(dir) = std::env::var_os("HOME") {
             return Ok(PathBuf::from(dir));
         }
-        Err(NodeCoreError::Unavailable {
-            reason: "HOME environment variable is unset or empty",
-        })
+        #[cfg(unix)]
+        {
+            let uid = vaeljs_std::unix::user::euid().unwrap_or(0);
+            if let Ok(Some(entry)) =
+                vaeljs_std::unix::user::get_passwd(vaeljs_std::unix::user::LookupKey::Id(uid))
+                && !entry.dir.is_empty()
+            {
+                return Ok(PathBuf::from(entry.dir));
+            }
+        }
+        Ok(PathBuf::new())
+    }
+}
+
+/// [`homedir`] resolved against an explicit environment lookup (an
+/// isolate's env store) instead of the host process environment.
+///
+/// Scrubbing `process.env.HOME` (or a worker `env: {}` snapshot without
+/// `HOME`) is respected: when the lookup has no home entry the result is
+/// empty rather than falling back to the host passwd record.
+#[must_use]
+pub fn homedir_with_lookup(lookup: impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let non_empty = |name: &str| lookup(name).filter(|v| !v.as_os_str().is_empty());
+        if let Some(dir) = non_empty("USERPROFILE") {
+            return dir;
+        }
+        if let (Some(drive), Some(path)) = (non_empty("HOMEDRIVE"), non_empty("HOMEPATH")) {
+            let mut combined = drive;
+            combined.push(path);
+            return combined;
+        }
+        if let Some(dir) = non_empty("HOME") {
+            return dir;
+        }
+        PathBuf::new()
+    }
+    #[cfg(not(windows))]
+    {
+        lookup("HOME").unwrap_or_default()
+    }
+}
+
+/// [`tmpdir`] resolved against an explicit environment lookup (an isolate's
+/// env store) instead of the host process environment.
+#[must_use]
+pub fn tmpdir_with_lookup(lookup: impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+    #[cfg(windows)]
+    let names = ["TMP", "TEMP", "USERPROFILE"];
+    #[cfg(not(windows))]
+    let names = ["TMPDIR", "TMP", "TEMP"];
+    for name in names {
+        if let Some(dir) = lookup(name).filter(|v| !v.as_os_str().is_empty()) {
+            return strip_one_trailing_separator(dir);
+        }
+    }
+    #[cfg(all(not(windows), unix))]
+    {
+        strip_one_trailing_separator(PathBuf::from("/tmp"))
+    }
+    #[cfg(windows)]
+    {
+        // Scrubbed-env fallback (SEC-L1): derive `<SystemRoot>\Temp` from
+        // the lookup itself so host TMP/USERPROFILE never leak via
+        // `std::env::temp_dir()` (GetTempPathW).
+        for name in ["SystemRoot", "windir"] {
+            if let Some(root) = lookup(name).filter(|v| !v.as_os_str().is_empty()) {
+                return strip_one_trailing_separator(root.join("Temp"));
+            }
+        }
+        strip_one_trailing_separator(PathBuf::from(r"C:\Windows\Temp"))
+    }
+    #[cfg(not(any(windows, all(not(windows), unix))))]
+    {
+        strip_one_trailing_separator(std::env::temp_dir())
     }
 }
 
@@ -152,7 +231,9 @@ fn non_empty_env_os(name: &str) -> Option<std::ffi::OsString> {
 
 /// Returns the operating system's default directory for temporary files.
 ///
-/// Delegates to [`std::env::temp_dir`].
+/// Follows libuv's `uv_os_tmpdir` precedence (`TMPDIR`, then `TMP`, then
+/// `TEMP` on POSIX; `TMP`, `TEMP`, `USERPROFILE` on Windows; empty values
+/// are skipped) and removes a single trailing separator, matching Node.js.
 ///
 /// # Example
 ///
@@ -163,16 +244,55 @@ fn non_empty_env_os(name: &str) -> Option<std::ffi::OsString> {
 /// ```
 #[must_use]
 pub fn tmpdir() -> PathBuf {
-    std::env::temp_dir()
+    #[cfg(windows)]
+    let names = ["TMP", "TEMP", "USERPROFILE"];
+    #[cfg(not(windows))]
+    let names = ["TMPDIR", "TMP", "TEMP"];
+    for name in names {
+        if let Some(dir) = non_empty_env_os(name) {
+            return strip_one_trailing_separator(PathBuf::from(dir));
+        }
+    }
+    strip_one_trailing_separator(std::env::temp_dir())
 }
 
-/// Returns the host name of the operating system without using `unsafe` FFI.
+/// Removes exactly one trailing path separator (libuv behaviour), keeping
+/// a lone root separator intact.
+fn strip_one_trailing_separator(path: PathBuf) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.len() > 1 && bytes[bytes.len() - 1] == b'/' {
+            return PathBuf::from(std::ffi::OsString::from_vec(
+                bytes[..bytes.len() - 1].to_vec(),
+            ));
+        }
+        path
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.len() > 3 && matches!(wide[wide.len() - 1], b'\\' as u16 | b'/' as u16) {
+            let trimmed: String = String::from_utf16_lossy(&wide[..wide.len() - 1]).into_owned();
+            return PathBuf::from(trimmed);
+        }
+        path
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path
+    }
+}
+
+/// Returns the host name of the operating system.
 ///
-/// * On Windows: reads `COMPUTERNAME`, falling back to `HOSTNAME`.
-/// * On Linux: reads `/proc/sys/kernel/hostname`, falling back to
-///   `/etc/hostname` and `HOSTNAME`.
-/// * On other Unix targets (such as macOS and BSD): checks `/etc/hostname` and
-///   `HOSTNAME`, then falls back to `/bin/hostname` with a short timeout.
+/// Uses the kernel hostname query (`gethostname(2)` on Unix,
+/// `GetComputerNameExW` on Windows) via `vaeljs-std`; on Linux the bounded
+/// `/proc/sys/kernel/hostname` and `/etc/hostname` files are fallbacks.
+/// The spoofable `HOSTNAME`/`COMPUTERNAME` environment variables are never
+/// consulted, and no helper program is spawned.
 ///
 /// # Example
 ///
@@ -183,104 +303,26 @@ pub fn tmpdir() -> PathBuf {
 /// assert!(!name.trim().is_empty());
 /// ```
 pub fn hostname() -> Result<String, NodeCoreError> {
-    #[cfg(windows)]
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some(name) = non_empty_env_utf8("COMPUTERNAME")? {
-            return Ok(name);
+        if let Ok(name) = vaeljs_std::os::sysinfo::hostname()
+            && !name.trim().is_empty()
+        {
+            return Ok(name.trim().to_owned());
         }
-        if let Some(name) = non_empty_env_utf8("HOSTNAME")? {
-            return Ok(name);
-        }
-        Err(NodeCoreError::Unavailable {
-            reason: "system hostname could not be determined",
-        })
     }
-
     #[cfg(target_os = "linux")]
     {
-        if let Some(name) = read_trimmed_hostname_file("/proc/sys/kernel/hostname") {
+        if let Some(name) = read_bounded_trimmed_file("/proc/sys/kernel/hostname", 256) {
             return Ok(name);
         }
-        if let Some(name) = read_trimmed_hostname_file("/etc/hostname") {
+        if let Some(name) = read_bounded_trimmed_file("/etc/hostname", 256) {
             return Ok(name);
         }
-        if let Some(name) = non_empty_env_utf8("HOSTNAME")? {
-            return Ok(name);
-        }
-        Err(NodeCoreError::Unavailable {
-            reason: "system hostname could not be determined",
-        })
     }
-
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        if let Some(name) = read_trimmed_hostname_file("/etc/hostname") {
-            return Ok(name);
-        }
-        if let Some(name) = non_empty_env_utf8("HOSTNAME")? {
-            return Ok(name);
-        }
-        let opts = crate::child_process::SpawnOptions {
-            timeout_ms: Some(1_000),
-            max_buffer: 4_096,
-            ..crate::child_process::SpawnOptions::default()
-        };
-        if let Ok(output) = crate::child_process::spawn_sync("/bin/hostname", &[], &opts)
-            && !output.timed_out
-            && output.status == Some(0)
-        {
-            let text =
-                String::from_utf8(output.stdout).map_err(|_| NodeCoreError::InvalidUtf8 {
-                    reason: "hostname output is not valid UTF-8",
-                })?;
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_owned());
-            }
-        }
-        Err(NodeCoreError::Unavailable {
-            reason: "system hostname could not be determined",
-        })
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        if let Some(name) = non_empty_env_utf8("HOSTNAME")? {
-            return Ok(name);
-        }
-        Err(NodeCoreError::Unavailable {
-            reason: "system hostname could not be determined",
-        })
-    }
-}
-
-#[cfg(unix)]
-fn read_trimmed_hostname_file(path: &str) -> Option<String> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    let trimmed = contents.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
-
-fn non_empty_env_utf8(name: &str) -> Result<Option<String>, NodeCoreError> {
-    let Some(val) = std::env::var_os(name) else {
-        return Ok(None);
-    };
-    if val.is_empty() {
-        return Ok(None);
-    }
-    let text = val.into_string().map_err(|_| NodeCoreError::InvalidUtf8 {
-        reason: "hostname environment variable is not valid UTF-8",
-    })?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed.to_owned()))
-    }
+    Err(NodeCoreError::Unavailable {
+        reason: "system hostname could not be determined",
+    })
 }
 
 /// Returns the estimated number of logical CPU cores available to the process.
@@ -309,6 +351,31 @@ pub fn available_parallelism() -> usize {
         .unwrap_or(1)
 }
 
+/// Returns one descriptor per logical CPU on the host (matching Node.js `os.cpus()`).
+///
+/// The count comes from host enumeration (`/proc/cpuinfo` + `/proc/stat`
+/// on Linux, `sysctl` on macOS/FreeBSD, processor data on Windows), never
+/// from CPU affinity, and cumulative per-core times are included where the
+/// platform reports them. Falls back to affinity-sized `unknown` records
+/// only when enumeration is unavailable.
+#[must_use]
+pub fn cpu_infos() -> Vec<vaeljs_std::os::sysinfo::CpuInfo> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(mut infos) = vaeljs_std::os::sysinfo::cpus()
+            && !infos.is_empty()
+        {
+            infos.truncate(4096);
+            infos.sort_by_key(|info| info.logical_index);
+            return infos;
+        }
+    }
+    let count = available_parallelism().min(4096);
+    (0..count)
+        .map(|i| vaeljs_std::os::sysinfo::CpuInfo::zero_times("unknown".to_owned(), 0.0, i as u32))
+        .collect()
+}
+
 /// Returns the platform null device path (`"/dev/null"` on Unix, `"\\\\.\\nul"` on Windows),
 /// matching Node.js `os.devNull`.
 #[must_use]
@@ -320,8 +387,11 @@ pub const fn dev_null() -> &'static str {
     }
 }
 
-/// Returns the operating system kernel release string (matching Node.js `os.release()`)
-/// without using `unsafe` FFI.
+/// Returns the operating system kernel release string (matching Node.js `os.release()`).
+///
+/// On Linux reads the bounded `/proc/sys/kernel/osrelease` file first;
+/// elsewhere (and as a fallback everywhere) uses `uname(2)` /
+/// `RtlGetVersion` via `vaeljs-std`. No helper program is spawned.
 #[must_use]
 pub fn release() -> String {
     #[cfg(target_os = "linux")]
@@ -330,53 +400,150 @@ pub fn release() -> String {
             return rel;
         }
     }
-
-    #[cfg(unix)]
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        let opts = crate::child_process::SpawnOptions {
-            timeout_ms: Some(1_000),
-            max_buffer: 512,
-            ..crate::child_process::SpawnOptions::default()
-        };
-        let args = ["-r".to_owned()];
-        if let Ok(output) = crate::child_process::spawn_sync("uname", &args, &opts)
-            && !output.timed_out
-            && output.status == Some(0)
-            && let Ok(text) = String::from_utf8(output.stdout)
-        {
-            let trimmed = text.trim();
+        if let Ok(rel) = vaeljs_std::os::sysinfo::kernel_release() {
+            let trimmed = rel.trim();
             if !trimmed.is_empty() {
                 return trimmed.to_owned();
             }
         }
-        String::new()
     }
+    String::new()
+}
 
-    #[cfg(windows)]
+/// Returns the operating system kernel version string (matching Node.js `os.version()`).
+///
+/// Uses the `uname` version field on Unix and the release string on
+/// Windows; falls back to [`release`] when unavailable.
+#[must_use]
+pub fn version() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        let opts = crate::child_process::SpawnOptions {
-            timeout_ms: Some(1_000),
-            max_buffer: 512,
-            ..crate::child_process::SpawnOptions::default()
-        };
-        let args = ["/c".to_owned(), "ver".to_owned()];
-        if let Ok(output) = crate::child_process::spawn_sync("cmd", &args, &opts)
-            && !output.timed_out
-            && output.status == Some(0)
-            && let Ok(text) = String::from_utf8(output.stdout)
-            && let Some(start) = text.find("[Version ")
-        {
-            let rest = &text[start + "[Version ".len()..];
-            if let Some(end) = rest.find(']') {
-                return rest[..end].trim().to_owned();
+        if let Ok(ver) = vaeljs_std::os::sysinfo::kernel_version() {
+            let trimmed = ver.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
             }
         }
-        String::new()
     }
+    release()
+}
 
-    #[cfg(not(any(unix, windows)))]
+/// Returns total physical memory in bytes (matching Node.js `os.totalmem()`),
+/// or `0` when the value cannot be determined.
+#[must_use]
+pub fn totalmem() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        String::new()
+        if let Ok(memory) = vaeljs_std::os::sysinfo::memory() {
+            return memory.total_bytes;
+        }
+    }
+    0
+}
+
+/// Returns free physical memory in bytes (matching Node.js `os.freemem()`),
+/// or `0` when the value cannot be determined.
+#[must_use]
+pub fn freemem() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(memory) = vaeljs_std::os::sysinfo::memory() {
+            return memory.free_bytes;
+        }
+    }
+    0
+}
+
+/// Returns system uptime in seconds (matching Node.js `os.uptime()`),
+/// or `0` when the value cannot be determined.
+#[must_use]
+pub fn uptime() -> f64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(secs) = vaeljs_std::os::sysinfo::uptime() {
+            return secs;
+        }
+    }
+    0.0
+}
+
+/// Returns the 1-, 5-, and 15-minute load averages (matching Node.js
+/// `os.loadavg()`), or `[0.0, 0.0, 0.0]` when unavailable.
+#[must_use]
+pub fn loadavg() -> [f64; 3] {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(avg) = vaeljs_std::os::sysinfo::loadavg() {
+            return avg;
+        }
+    }
+    [0.0, 0.0, 0.0]
+}
+
+/// Returns the scheduling priority of `pid` (`0` = current process),
+/// matching Node.js `os.getPriority()`.
+///
+/// # Errors
+///
+/// Returns [`NodeCoreError::Io`] carrying the OS error (for example
+/// `ESRCH` for an unknown pid) when the query fails.
+pub fn get_priority(pid: i32) -> Result<i32, NodeCoreError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        vaeljs_std::os::sysinfo::get_priority(pid).map_err(|err| match err {
+            vaeljs_std::os::sysinfo::SysInfoError::System(source) => NodeCoreError::Io {
+                context: "get process priority",
+                source,
+            },
+            vaeljs_std::os::sysinfo::SysInfoError::Unsupported => NodeCoreError::Unavailable {
+                reason: "os.getPriority is not supported on this platform",
+            },
+            other => NodeCoreError::Io {
+                context: "get process priority",
+                source: std::io::Error::other(other.to_string()),
+            },
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = pid;
+        Err(NodeCoreError::Unavailable {
+            reason: "os.getPriority is not supported on this platform",
+        })
+    }
+}
+
+/// Sets the scheduling priority of `pid` (`0` = current process),
+/// matching Node.js `os.setPriority()`.
+///
+/// # Errors
+///
+/// Returns [`NodeCoreError::Io`] carrying the OS error when the call fails.
+pub fn set_priority(pid: i32, priority: i32) -> Result<(), NodeCoreError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        vaeljs_std::os::sysinfo::set_priority(pid, priority).map_err(|err| match err {
+            vaeljs_std::os::sysinfo::SysInfoError::System(source) => NodeCoreError::Io {
+                context: "set process priority",
+                source,
+            },
+            vaeljs_std::os::sysinfo::SysInfoError::Unsupported => NodeCoreError::Unavailable {
+                reason: "os.setPriority is not supported on this platform",
+            },
+            other => NodeCoreError::Io {
+                context: "set process priority",
+                source: std::io::Error::other(other.to_string()),
+            },
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (pid, priority);
+        Err(NodeCoreError::Unavailable {
+            reason: "os.setPriority is not supported on this platform",
+        })
     }
 }
 
@@ -549,6 +716,13 @@ pub fn user_info() -> Result<UserInfo, NodeCoreError> {
     }
     #[cfg(all(not(target_arch = "wasm32"), any(unix, target_os = "windows")))]
     {
+        // Fast path on Unix: a single passwd lookup (Node never resolves
+        // the primary group), so a broken NSS group backend cannot fail
+        // or slow down `os.userInfo()` (NOS-08).
+        #[cfg(unix)]
+        if let Some(info) = unix_user_info_fast_path() {
+            return Ok(info);
+        }
         let user = vaeljs_std::os::current_user().map_err(|_| NodeCoreError::Unavailable {
             reason: "current user information is unavailable",
         })?;
@@ -577,6 +751,37 @@ pub fn user_info() -> Result<UserInfo, NodeCoreError> {
     }
 }
 
+/// Unix fast path for [`user_info`]: one `getpwuid_r` lookup for the
+/// effective user, with no group resolution.
+#[cfg(unix)]
+fn unix_user_info_fast_path() -> Option<UserInfo> {
+    let uid = vaeljs_std::unix::user::euid().ok()?;
+    let entry =
+        vaeljs_std::unix::user::get_passwd(vaeljs_std::unix::user::LookupKey::Id(uid)).ok()??;
+    if entry.name.is_empty() {
+        return None;
+    }
+    let homedir = if entry.dir.is_empty() {
+        homedir()
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .filter(|dir| !dir.is_empty())?
+    } else {
+        entry.dir
+    };
+    Some(UserInfo {
+        uid: posix_id_to_js(Some(entry.uid)),
+        gid: posix_id_to_js(Some(entry.gid)),
+        username: entry.name,
+        homedir,
+        shell: if entry.shell.is_empty() {
+            None
+        } else {
+            Some(entry.shell)
+        },
+    })
+}
+
 /// Returns network interface addresses, matching Node.js `os.networkInterfaces()`.
 ///
 /// On `wasm32` this returns [`NodeCoreError::Unavailable`]. The implementation
@@ -588,6 +793,22 @@ pub fn user_info() -> Result<UserInfo, NodeCoreError> {
 /// Returns [`NodeCoreError::Unavailable`] when interface enumeration fails or
 /// this target is `wasm32`.
 pub fn network_interfaces() -> Result<Vec<NetworkInterface>, NodeCoreError> {
+    let grouped = network_interfaces_grouped()?;
+    let mut out = Vec::new();
+    for (_, infos) in grouped {
+        out.extend(infos);
+    }
+    Ok(out)
+}
+
+/// Returns network interfaces grouped by name in host enumeration order,
+/// matching Node.js `os.networkInterfaces()` key order (NOS-15).
+///
+/// # Errors
+///
+/// Returns [`NodeCoreError::Unavailable`] when interface enumeration fails or
+/// this target is `wasm32`.
+pub fn network_interfaces_grouped() -> Result<Vec<(String, Vec<NetworkInterface>)>, NodeCoreError> {
     #[cfg(any(target_arch = "wasm32", not(any(unix, target_os = "windows"))))]
     {
         Err(NodeCoreError::Unavailable {
@@ -596,25 +817,32 @@ pub fn network_interfaces() -> Result<Vec<NetworkInterface>, NodeCoreError> {
     }
     #[cfg(all(not(target_arch = "wasm32"), any(unix, target_os = "windows")))]
     {
-        let map = vaeljs_std::os::network_interfaces().map_err(|_| NodeCoreError::Unavailable {
-            reason: "network interface enumeration is unavailable",
-        })?;
-        let mut out = Vec::new();
-        for (name, infos) in map {
-            for info in infos {
-                out.push(NetworkInterface {
-                    name: name.clone(),
-                    address: info.address,
-                    netmask: info.netmask,
-                    family: info.family.as_str(),
-                    mac: info.mac,
-                    internal: info.internal,
-                    cidr: info.cidr,
-                    scope_id: info.scope_id,
-                });
+        let groups = vaeljs_std::os::sysinfo::network_interfaces_ordered().map_err(|_| {
+            NodeCoreError::Unavailable {
+                reason: "network interface enumeration is unavailable",
             }
-        }
-        Ok(out)
+        })?;
+        Ok(groups
+            .into_iter()
+            .map(|(name, infos)| {
+                (
+                    name.clone(),
+                    infos
+                        .into_iter()
+                        .map(|info| NetworkInterface {
+                            name: name.clone(),
+                            address: info.address,
+                            netmask: info.netmask,
+                            family: info.family.as_str(),
+                            mac: info.mac,
+                            internal: info.internal,
+                            cidr: info.cidr,
+                            scope_id: info.scope_id,
+                        })
+                        .collect(),
+                )
+            })
+            .collect())
     }
 }
 
@@ -672,6 +900,38 @@ mod tests {
         } else {
             assert_eq!(dev_null(), "/dev/null");
         }
+    }
+
+    #[test]
+    fn tmpdir_strips_exactly_one_trailing_separator() {
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                strip_one_trailing_separator(PathBuf::from("/tmp/foo//")),
+                PathBuf::from("/tmp/foo/")
+            );
+            assert_eq!(
+                strip_one_trailing_separator(PathBuf::from("/tmp/foo/")),
+                PathBuf::from("/tmp/foo")
+            );
+            assert_eq!(
+                strip_one_trailing_separator(PathBuf::from("/")),
+                PathBuf::from("/")
+            );
+        }
+    }
+
+    #[test]
+    fn memory_and_uptime_queries_are_sane_off_wasm() {
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
+        assert!(totalmem() > 0);
+        assert!(freemem() > 0);
+        assert!(uptime() >= 0.0);
+        assert_eq!(loadavg().len(), 3);
+        assert!(loadavg().iter().all(|v| *v >= 0.0));
+        assert!(get_priority(0).is_ok());
     }
 
     #[test]

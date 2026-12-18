@@ -1811,7 +1811,7 @@ for (const key of ["", "A=B", "A\0B"]) {
     if (process.env[key] !== undefined) throw new Error(`invalid key accepted: ${JSON.stringify(key)}`);
 }
 process.env.NUL_VALUE = "x\0y";
-if (process.env.NUL_VALUE !== undefined) throw new Error("NUL value accepted");
+if (process.env.NUL_VALUE !== "x") throw new Error("NUL value not truncated like Node");
 delete process.env["A=B"];
 
 process.env.VAEL_ENV_VALID = "ok";

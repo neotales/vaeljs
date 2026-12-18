@@ -1,8 +1,9 @@
 /**
  * Node-compatible TTY detection (`node:tty`) for `vjs-lite`.
  *
- * Available in `vjs-lite` (`vaeljs-lite`). Provides `isatty` and `WriteStream`;
- * `ReadStream` is V8-only. Enabled by default unless `--no-node-compat` is passed.
+ * Available in `vjs-lite` (`vaeljs-lite`). Provides `isatty`, `WriteStream`,
+ * and `ReadStream` (backed by `stream.Readable`, unlike V8's
+ * `net.Socket` base). Enabled by default unless `--no-node-compat` is passed.
  *
  * @example
  * ```ts
@@ -14,7 +15,7 @@
  * @since 0.0.0-alpha.2
  */
 declare module "node:tty" {
-  import { Writable } from "node:stream";
+  import { Readable, Writable } from "node:stream";
 
   /**
    * Return `true` if `fd` refers to a TTY terminal device, otherwise `false`.
@@ -42,11 +43,52 @@ declare module "node:tty" {
    * console.log(out.hasColors(256), out.getColorDepth());
    * ```
    */
-  export class WriteStream extends Writable {
-    readonly fd: number;
+  export class ReadStream extends Readable {
+    /** Numeric file descriptor backing this stream. @since 0.0.0-alpha.24 */
+    fd: number;
+    /** Always `true` for a constructed `ReadStream` (non-terminal descriptors throw). @since 0.0.0-alpha.24 */
     readonly isTTY: boolean;
-    readonly columns: number;
-    readonly rows: number;
+    /** Whether the TTY is currently configured in raw mode. @since 0.0.0-alpha.24 */
+    isRaw: boolean;
+    /** Current raw mode (`false`, `"raw"`, or `"io"`). @since 0.0.0-alpha.24 */
+    rawMode: boolean | "raw" | "io";
+    /**
+     * @param fd Numeric file descriptor (for example `0`).
+     * @param options Optional stream configuration.
+     * @throws {TypeError} with `code = "ERR_INVALID_FD"` for invalid `fd` values.
+     * @throws {Error} with `code = "ERR_TTY_INIT_FAILED"` when `fd` is not a terminal.
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const stdin = new ReadStream(0);
+     * console.log(stdin.isTTY);
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    constructor(fd: number, options?: Record<string, unknown>);
+    /**
+     * Enable or disable raw terminal mode; restored on disable, destroy,
+     * and process exit.
+     * @param mode `true`/`"raw"` for raw mode, `"io"` for raw input, `false` to restore.
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const stdin = new ReadStream(0);
+     * stdin.setRawMode(true);
+     * stdin.setRawMode(false);
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    setRawMode(mode: boolean | "raw" | "io"): this;
+  }
+
+  export class WriteStream extends Writable {
+    fd: number;
+    readonly isTTY: boolean;
+    columns: number | undefined;
+    rows: number | undefined;
     /**
      * @example
      * ```ts
@@ -89,7 +131,7 @@ declare module "node:tty" {
      * const [columns, rows] = out.getWindowSize();
      * ```
      */
-    getWindowSize(): [number, number];
+    getWindowSize(): [number | undefined, number | undefined];
     /**
      * Return the color depth in bits, using `process.env` if omitted.
      * @example
@@ -123,11 +165,13 @@ declare module "node:tty" {
    */
   const _default: {
     WriteStream: typeof WriteStream;
+    /** TTY `ReadStream` constructor (Lite extends `stream.Readable`). @since 0.0.0-alpha.24 */
+    ReadStream: typeof ReadStream;
     /** Return `true` if `fd` is a TTY. @since 0.0.0-alpha.2 */
     isatty: typeof isatty;
   };
   /**
-   * Default export object providing `{ WriteStream, isatty }` in `vjs-lite`.
+   * Default export object providing `{ ReadStream, WriteStream, isatty }` in `vjs-lite`.
    *
    * @since 0.0.0-alpha.2
    */

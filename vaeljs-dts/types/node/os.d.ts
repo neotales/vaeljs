@@ -24,19 +24,21 @@ declare module "node:os" {
    */
   export interface CpuInfo {
     /**
-     * CPU model string (currently `"unknown"` in `vaeljs`).
+     * CPU model string reported by the host (`"unknown"` only when the
+     * platform cannot report one).
      *
      * @since 0.0.0-alpha.0
      */
     model: string;
     /**
-     * CPU clock speed in MHz (currently `0` in `vaeljs`).
+     * CPU clock speed in MHz as reported by the host (`0` when unavailable).
      *
      * @since 0.0.0-alpha.0
      */
     speed: number;
     /**
-     * Cumulative CPU time breakdown in milliseconds (zero-initialized in `vaeljs`).
+     * Cumulative CPU time breakdown in milliseconds since boot, from host
+     * enumeration (never CPU affinity).
      *
      * @since 0.0.0-alpha.0
      */
@@ -109,8 +111,9 @@ declare module "node:os" {
   /**
    * Return the current user's home directory path.
    *
-   * @returns Path string of the current user's home directory.
-   * @throws {Error} with `code = "ERR_UNAVAILABLE"` or `"EINVAL"` if the home directory cannot be determined or is not valid UTF-8.
+   * @returns Path string of the current user's home directory. An
+   * explicitly empty `HOME` returns `""`; an unset `HOME` falls back to
+   * the passwd entry. Non-UTF-8 bytes are decoded lossily.
    * @example
    * ```ts
    * import { homedir } from "node:os";
@@ -123,8 +126,9 @@ declare module "node:os" {
   /**
    * Return the operating system's default directory for temporary files.
    *
-   * @returns Path string of the system temporary directory.
-   * @throws {Error} with `code = "EINVAL"` if the temporary directory path is not valid UTF-8.
+   * @returns Path string of the system temporary directory, following
+   * `TMPDIR` → `TMP` → `TEMP` (empty values skipped) with a single
+   * trailing separator removed. Non-UTF-8 bytes are decoded lossily.
    * @example
    * ```ts
    * import { tmpdir } from "node:os";
@@ -137,8 +141,8 @@ declare module "node:os" {
   /**
    * Return the host name of the operating system.
    *
-   * @returns Hostname string of the machine.
-   * @throws {Error} with `code = "ERR_UNAVAILABLE"` or `"EINVAL"` if querying the hostname fails or returns invalid UTF-8.
+   * @returns Hostname string of the machine from the kernel hostname
+   * query (never the spoofable `HOSTNAME` environment variable).
    * @example
    * ```ts
    * import { hostname } from "node:os";
@@ -195,12 +199,12 @@ declare module "node:os" {
   export interface OsConstants {
     /** POSIX/platform signal numbers (`SIGINT`, `SIGTERM`, etc.). @since 0.0.0-alpha.2 */
     readonly signals: Readonly<Record<string, number>>;
-    /** POSIX/platform `errno` error codes (`ENOENT`, `EACCES`, etc.). @since 0.0.0-alpha.2 */
-    readonly errno: Readonly<Record<string, number>>;
-    /** Process scheduling priority constants (`PRIORITY_LOW`, `PRIORITY_NORMAL`, etc.). @since 0.0.0-alpha.2 */
-    readonly priority: Readonly<Record<string, number>>;
-    /** Dynamic linker flags (`RTLD_LAZY`, `RTLD_NOW`, etc.). @since 0.0.0-alpha.2 */
-    readonly dlopen: Readonly<Record<string, number>>;
+    /** POSIX/platform `errno` error codes (`ENOENT`, `EACCES`, etc.); mutable like Node. @since 0.0.0-alpha.2 */
+    errno: Record<string, number>;
+    /** Process scheduling priority constants (`PRIORITY_LOW`, `PRIORITY_NORMAL`, etc.); mutable like Node. @since 0.0.0-alpha.2 */
+    priority: Record<string, number>;
+    /** Dynamic linker flags (`RTLD_LAZY`, `RTLD_NOW`, etc.); mutable like Node. Empty on Windows. @since 0.0.0-alpha.2 */
+    dlopen: Record<string, number>;
     /** Socket address reuse constant (`UV_UDP_REUSEADDR`). @since 0.0.0-alpha.2 */
     readonly UV_UDP_REUSEADDR: number;
   }
@@ -286,8 +290,13 @@ declare module "node:os" {
    * @since 0.0.0-alpha.12
    */
   export interface UserInfoOptions {
-    /** `"utf8"` returns strings. `"buffer"` returns `Buffer`s. @since 0.0.0-alpha.12 */
-    encoding?: "utf8" | "buffer";
+    /**
+     * Any `Buffer` encoding: `"buffer"` returns `Buffer`s; every other
+     * supported encoding decodes the string fields with it (Node.js
+     * semantics). Unknown encodings throw `ERR_UNKNOWN_ENCODING`.
+     * @since 0.0.0-alpha.12
+     */
+    encoding?: string;
   }
 
   /**
@@ -336,8 +345,8 @@ declare module "node:os" {
    * Return string user fields. Omitted `encoding` defaults to `"utf8"`.
    *
    * @param options Encoding selector. `"utf8"` and omitted both return strings.
-   * @returns User identity with string fields.
-   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `options` is not an object.
+   * @returns User identity with string fields. Non-object `options`
+   * values are treated as defaults, matching Node.js.
    * @example
    * ```ts
    * import { userInfo } from "node:os";
@@ -352,7 +361,6 @@ declare module "node:os" {
    *
    * @param options Encoding selector with `encoding` set to `"buffer"`.
    * @returns User identity whose string fields are `Buffer`s.
-   * @throws {TypeError} with `code = "ERR_INVALID_ARG_VALUE"` when `encoding` is not `"utf8"` or `"buffer"`.
    * @example
    * ```ts
    * import { userInfo } from "node:os";
@@ -365,10 +373,10 @@ declare module "node:os" {
   /**
    * Return user fields as strings or `Buffer`s depending on `encoding`.
    *
-   * @param options Optional encoding selector.
+   * @param options Optional encoding selector. Non-object values are
+   * treated as defaults, matching Node.js.
    * @returns User identity. String fields are `Buffer`s when `encoding` is `"buffer"`.
-   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `options` is not an object.
-   * @throws {TypeError} with `code = "ERR_INVALID_ARG_VALUE"` when `encoding` is not `"utf8"` or `"buffer"`.
+   * @throws {TypeError} with `code = "ERR_UNKNOWN_ENCODING"` when `encoding` is unsupported.
    * @throws {Error} with `code = "ERR_UNSUPPORTED"` on `wasm32` or when the host cannot identify the user.
    * @example
    * ```ts
@@ -387,7 +395,8 @@ declare module "node:os" {
    * Available in both `vjs` and `vjs-lite` on Linux, macOS, and Windows.
    * `wasm32` throws `ERR_UNSUPPORTED`.
    *
-   * @returns Interface name to address list. The map has a null prototype.
+   * @returns Interface name to address list as a plain object in host
+   * enumeration order.
    * @throws {Error} with `code = "ERR_UNSUPPORTED"` on `wasm32` or when enumeration fails.
    * @example
    * ```ts
@@ -400,6 +409,97 @@ declare module "node:os" {
    * @since 0.0.0-alpha.12
    */
   export function networkInterfaces(): Record<string, NetworkInterfaceInfo[]>;
+
+  /**
+   * Return total physical memory in bytes.
+   *
+   * @example
+   * ```ts
+   * import { totalmem } from "node:os";
+   * console.log(totalmem());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function totalmem(): number;
+  /**
+   * Return free physical memory in bytes.
+   *
+   * @example
+   * ```ts
+   * import { freemem } from "node:os";
+   * console.log(freemem());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function freemem(): number;
+  /**
+   * Return system uptime in seconds.
+   *
+   * @example
+   * ```ts
+   * import { uptime } from "node:os";
+   * console.log(uptime());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function uptime(): number;
+  /**
+   * Return the 1-, 5-, and 15-minute load averages.
+   *
+   * @example
+   * ```ts
+   * import { loadavg } from "node:os";
+   * console.log(loadavg());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function loadavg(): number[];
+  /**
+   * Return the operating system kernel version string.
+   *
+   * @example
+   * ```ts
+   * import { version } from "node:os";
+   * console.log(version());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function version(): string;
+  /**
+   * Return the scheduling priority of `pid` (`0` = current process).
+   *
+   * @param pid Optional process identifier (defaults to the current process).
+   * @returns Priority in `[-20, 19]`.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` for non-numeric `pid`.
+   * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` for non-integer or out-of-range `pid`.
+   * @throws {Error} with `code = "ERR_SYSTEM_ERROR"` for OS failures such as `ESRCH`.
+   * @example
+   * ```ts
+   * import { getPriority } from "node:os";
+   * console.log(getPriority());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function getPriority(pid?: number): number;
+  /**
+   * Set the scheduling priority of a process.
+   *
+   * Accepts `setPriority(priority)` for the current process or
+   * `setPriority(pid, priority)`. `priority` must be an integer in
+   * `[-20, 19]` (see `constants.priority`).
+   *
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` for non-numeric arguments.
+   * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` for out-of-range values.
+   * @throws {Error} with `code = "ERR_SYSTEM_ERROR"` for OS failures such as `ESRCH`/`EPERM`.
+   * @example
+   * ```ts
+   * import { setPriority } from "node:os";
+   * setPriority(0);
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function setPriority(priority: number): void;
+  export function setPriority(pid: number, priority: number): void;
 
   /**
    * Default export mirroring `node:os` named exports.
@@ -439,6 +539,20 @@ declare module "node:os" {
     userInfo: typeof userInfo;
     /** Return network interface addresses. @since 0.0.0-alpha.12 */
     networkInterfaces: typeof networkInterfaces;
+    /** Return total physical memory in bytes. @since 0.0.0-alpha.24 */
+    totalmem: typeof totalmem;
+    /** Return free physical memory in bytes. @since 0.0.0-alpha.24 */
+    freemem: typeof freemem;
+    /** Return system uptime in seconds. @since 0.0.0-alpha.24 */
+    uptime: typeof uptime;
+    /** Return the 1-, 5-, and 15-minute load averages. @since 0.0.0-alpha.24 */
+    loadavg: typeof loadavg;
+    /** Return the operating system kernel version string. @since 0.0.0-alpha.24 */
+    version: typeof version;
+    /** Return the scheduling priority of a process. @since 0.0.0-alpha.24 */
+    getPriority: typeof getPriority;
+    /** Set the scheduling priority of a process. @since 0.0.0-alpha.24 */
+    setPriority: typeof setPriority;
   };
   /**
    * Default export object providing all `node:os` functions and `EOL`.

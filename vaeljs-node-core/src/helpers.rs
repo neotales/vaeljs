@@ -384,7 +384,9 @@ macro_rules! lazy_group_factory {
         mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectFromEntries, objectKeys, objectSetPrototypeOf, osMeta, osMod, ownOpt, inheritedOpt, pathMod,
         processMod, promiseThen, bootPromiseThen, bootArraySort, setForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
-        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
+        scheduleMicrotask, scheduleNextTick, applyTtyWriteStreamSurface, ttyWriteCursorTo, ttyWriteMoveCursor,
+        ttyWriteClearLine, ttyWriteClearScreenDown, bootBufferFrom,
+        setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringCoerce, stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
         stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt, bootStringValueOf,
@@ -687,7 +689,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectFromEntries, objectKeys, objectSetPrototypeOf, osMeta, osMod, ownOpt, inheritedOpt, pathMod,
         processMod, nativeDlopen, promiseThen, bootPromiseThen, bootArraySort, setForEach: bootSetForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
-        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
+        scheduleMicrotask, scheduleNextTick, applyTtyWriteStreamSurface, ttyWriteCursorTo, ttyWriteMoveCursor,
+        ttyWriteClearLine, ttyWriteClearScreenDown, bootBufferFrom,
+        setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringCoerce, stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
         stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt, bootStringValueOf,
@@ -889,7 +893,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
 const LAZY_GROUP_STREAM_SOURCE: &str = lazy_group_factory!(
     "",
     include_str!("js/stream.js"),
-    r#"{ modules: { "node:stream": streamMod, "node:stream/promises": streamPromisesMod, "node:stream/consumers": streamConsumersMod }, internal: { kReadableState } }"#
+    r#"{ modules: { "node:stream": streamMod, "node:stream/promises": streamPromisesMod, "node:stream/consumers": streamConsumersMod }, internal: { kReadableState, Readable, Writable, Duplex } }"#
 );
 
 const LAZY_GROUP_FS_SOURCE: &str = lazy_group_factory!(
@@ -1052,8 +1056,16 @@ const LAZY_GROUP_ZLIB_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_TTY_SOURCE: &str = lazy_group_factory!(
-    r#"    const netMod = isV8 && typeof host.netTcpConnect === "function" ? deps._getBuiltin("node:net") : null;
-    const Writable = netMod === null ? deps._getBuiltin("node:stream").Writable : undefined;"#,
+    r#"    const netModRaw = isV8 && typeof host.netTcpConnect === "function" ? deps._getBuiltin("node:net") : null;
+    const netMod = netModRaw && typeof netModRaw.Socket === "function" ? netModRaw : null;
+    const streamModForTty = deps._getBuiltin("node:stream");
+    const streamInternalForTty = streamModForTty ? null : deps._getInternal("stream");
+    const Writable = netMod === null
+        ? ((streamModForTty && streamModForTty.Writable) || (streamInternalForTty && streamInternalForTty.Writable))
+        : undefined;
+    const Readable = (streamModForTty && streamModForTty.Readable)
+        || (streamInternalForTty && streamInternalForTty.Readable)
+        || Writable;"#,
     include_str!("js/tty.js"),
     r#"{ modules: { "node:tty": ttyMod } }"#
 );

@@ -29,6 +29,7 @@ pub mod proc;
 pub mod release;
 pub mod signals;
 pub mod sysinfo;
+pub mod tty;
 pub mod user;
 
 pub use dirs::{

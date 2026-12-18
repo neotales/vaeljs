@@ -206,12 +206,15 @@ test("node:url urlToHttpOptions matches Node semantics for auth, port, path, and
 });
 
 test("node:constants and module constants objects inherit Object.prototype with hasOwnProperty", () => {
-    for (const obj of [constantsMod, fsMod.constants, osMod.constants, cryptoMod.constants, zlibMod.constants]) {
+    for (const obj of [constantsMod, fsMod.constants, cryptoMod.constants, zlibMod.constants]) {
         assert.equal(Object.getPrototypeOf(obj), Object.prototype);
         assert.equal(typeof obj.hasOwnProperty, "function");
         // NCONST-13: `O_SYMLINK` legitimately exists on darwin, so only
         // assert the stated intent (an inherited `hasOwnProperty`).
     }
+    // Node v26 os.constants (and its groups) are null-prototype objects.
+    assert.equal(Object.getPrototypeOf(osMod.constants), null);
+    assert.equal(Object.prototype.hasOwnProperty.call(osMod.constants, "O_SYMLINK"), false);
     assert.equal(constantsMod.hasOwnProperty("ENOENT"), true);
     assert.equal(fsMod.constants.hasOwnProperty("F_OK"), true);
     assert.equal(Object.isFrozen(constantsMod), true);

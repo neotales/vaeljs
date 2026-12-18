@@ -2040,7 +2040,7 @@ fn run(
         }
     }
     if matches!(input, Input::Path(_)) {
-        options = options.with_stdin(std::sync::Arc::new(std::sync::Mutex::new(std::io::stdin())));
+        options = options.with_stdin_from_stdin();
     }
     let mut runtime = match create_runtime(
         allow_remote,

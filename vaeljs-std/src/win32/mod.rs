@@ -113,6 +113,7 @@ impl Win32Error {
 
     /// Maps an `HRESULT` failure value to [`Win32Error`].
     #[cfg(target_os = "windows")]
+    #[allow(dead_code)]
     pub(crate) fn from_hresult(hr: i32) -> Self {
         let raw = hr as u32;
         if raw == 0x8007_0005 {

@@ -127,6 +127,210 @@ pub fn groups() -> Result<Vec<u32>, UnixError> {
     }
 }
 
+/// Per-process resource usage snapshot (`getrusage(RUSAGE_SELF)`).
+///
+/// `max_rss` is in Node.js units: kilobytes on Linux, bytes on macOS and
+/// FreeBSD (matching `ru_maxrss` and Node's `process.resourceUsage()`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResourceUsage {
+    /// User CPU time in microseconds.
+    pub user_cpu_time_us: u64,
+    /// System CPU time in microseconds.
+    pub system_cpu_time_us: u64,
+    /// Maximum resident set size (Node units, see type docs).
+    pub max_rss: u64,
+    /// Shared memory size (`ru_ixrss`).
+    pub shared_memory_size: u64,
+    /// Unshared data size (`ru_idrss`).
+    pub unshared_data_size: u64,
+    /// Unshared stack size (`ru_isrss`).
+    pub unshared_stack_size: u64,
+    /// Minor page faults (`ru_minflt`).
+    pub minor_page_faults: u64,
+    /// Major page faults (`ru_majflt`).
+    pub major_page_faults: u64,
+    /// Times a process was swapped out (`ru_nswap`).
+    pub swapped_out: u64,
+    /// Block input operations (`ru_inblock`).
+    pub fs_read: u64,
+    /// Block output operations (`ru_oublock`).
+    pub fs_write: u64,
+    /// IPC messages sent (`ru_msgsnd`).
+    pub ipc_sent: u64,
+    /// IPC messages received (`ru_msgrcv`).
+    pub ipc_received: u64,
+    /// Signals received (`ru_nsignals`).
+    pub signals_count: u64,
+    /// Voluntary context switches (`ru_nvcsw`, `0` where unavailable).
+    pub voluntary_context_switches: u64,
+    /// Involuntary context switches (`ru_nivsw`, `0` where unavailable).
+    pub involuntary_context_switches: u64,
+}
+
+/// Returns the system page size in bytes (`sysconf(_SC_PAGESIZE)`),
+/// falling back to `4096` when the query fails.
+#[must_use]
+pub fn page_size() -> u64 {
+    #[cfg(unix)]
+    {
+        unix_impl::page_size()
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
+}
+
+/// Returns the parent process ID (`getppid`).
+///
+/// # Errors
+///
+/// Returns [`UnixError::UnsupportedPlatform`] on non-Unix targets.
+pub fn ppid() -> Result<u32, UnixError> {
+    #[cfg(unix)]
+    {
+        Ok(unix_impl::ppid())
+    }
+    #[cfg(not(unix))]
+    {
+        Err(UnixError::UnsupportedPlatform)
+    }
+}
+
+/// Returns this process's resource usage (`getrusage(RUSAGE_SELF)`).
+///
+/// # Errors
+///
+/// Returns [`UnixError::UnsupportedPlatform`] on non-Unix targets or
+/// [`UnixError::System`] when the OS query fails.
+pub fn resource_usage() -> Result<ResourceUsage, UnixError> {
+    #[cfg(unix)]
+    {
+        unix_impl::resource_usage()
+    }
+    #[cfg(not(unix))]
+    {
+        Err(UnixError::UnsupportedPlatform)
+    }
+}
+
+/// Returns this process's CPU usage in microseconds (`(user, system)`).
+///
+/// # Errors
+///
+/// Returns [`UnixError::UnsupportedPlatform`] on non-Unix targets or
+/// [`UnixError::System`] when the OS query fails.
+pub fn cpu_usage() -> Result<(u64, u64), UnixError> {
+    let usage = resource_usage()?;
+    Ok((usage.user_cpu_time_us, usage.system_cpu_time_us))
+}
+
+/// Sets the real user ID (`setuid`). Callers must hold the necessary privilege.
+///
+/// # Errors
+///
+/// Returns [`UnixError::UnsupportedPlatform`] on non-Unix targets or
+/// [`UnixError::PermissionDenied`] / [`UnixError::System`] on OS failure.
+pub fn setuid(uid: u32) -> Result<(), UnixError> {
+    credential_call(Scw::SetUid(uid))
+}
+
+/// Sets the effective user ID (`seteuid`).
+///
+/// # Errors
+///
+/// See [`setuid`].
+pub fn seteuid(uid: u32) -> Result<(), UnixError> {
+    credential_call(Scw::SetEUid(uid))
+}
+
+/// Sets the real group ID (`setgid`).
+///
+/// # Errors
+///
+/// See [`setuid`].
+pub fn setgid(gid: u32) -> Result<(), UnixError> {
+    credential_call(Scw::SetGid(gid))
+}
+
+/// Sets the effective group ID (`setegid`).
+///
+/// # Errors
+///
+/// See [`setuid`].
+pub fn setegid(gid: u32) -> Result<(), UnixError> {
+    credential_call(Scw::SetEGid(gid))
+}
+
+/// Sets the supplementary group IDs (`setgroups`).
+///
+/// # Errors
+///
+/// See [`setuid`].
+pub fn setgroups(groups: &[u32]) -> Result<(), UnixError> {
+    credential_call(Scw::SetGroups(groups.to_vec()))
+}
+
+/// Initializes supplementary groups for `user` from its group database
+/// entry with primary group `gid` (`initgroups`).
+///
+/// # Errors
+///
+/// Returns [`UnixError::InvalidInput`] for an empty or NUL-containing name,
+/// [`UnixError::UnsupportedPlatform`] on non-Unix targets, or the OS error.
+pub fn initgroups(user: &str, gid: u32) -> Result<(), UnixError> {
+    if user.is_empty() || user.contains('\0') {
+        return Err(UnixError::InvalidInput(
+            "user name must not be empty or contain NUL",
+        ));
+    }
+    credential_call(Scw::InitGroups(user.to_owned(), gid))
+}
+
+/// Resolves `name` in the passwd database and sets the real user ID.
+///
+/// # Errors
+///
+/// Returns [`UnixError::NotFound`] when no such user exists, or the
+/// [`setuid`] errors.
+pub fn setuid_by_name(name: &str) -> Result<(), UnixError> {
+    let entry = get_passwd(LookupKey::Name(name))?.ok_or(UnixError::NotFound)?;
+    setuid(entry.uid)
+}
+
+/// Resolves `name` in the group database and sets the real group ID.
+///
+/// # Errors
+///
+/// Returns [`UnixError::NotFound`] when no such group exists, or the
+/// [`setgid`] errors.
+pub fn setgid_by_name(name: &str) -> Result<(), UnixError> {
+    let entry = get_group(LookupKey::Name(name))?.ok_or(UnixError::NotFound)?;
+    setgid(entry.gid)
+}
+
+/// Internal credential-change request dispatched by the public wrappers.
+enum Scw {
+    SetUid(u32),
+    SetEUid(u32),
+    SetGid(u32),
+    SetEGid(u32),
+    SetGroups(Vec<u32>),
+    InitGroups(String, u32),
+}
+
+fn credential_call(request: Scw) -> Result<(), UnixError> {
+    #[cfg(unix)]
+    {
+        unix_impl::credential_call(request)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request;
+        Err(UnixError::UnsupportedPlatform)
+    }
+}
+
 /// Looks up a POSIX `passwd` record via reentrant `getpwuid_r` / `getpwnam_r`.
 ///
 /// Returns `Ok(None)` when no matching user exists.
@@ -563,6 +767,121 @@ mod unix_impl {
         } else {
             None
         }
+    }
+
+    pub(super) fn page_size() -> u64 {
+        // SAFETY: sysconf with a standard constant is always safe to call.
+        let value = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        u64::try_from(value).ok().filter(|v| *v > 0).unwrap_or(4096)
+    }
+
+    pub(super) fn ppid() -> u32 {
+        // SAFETY: `getppid` has no preconditions and cannot fail.
+        unsafe { libc::getppid() as u32 }
+    }
+
+    pub(super) fn resource_usage() -> Result<super::ResourceUsage, UnixError> {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is a valid writable rusage for getrusage.
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
+        if rc != 0 {
+            return Err(UnixError::System(io::Error::last_os_error()));
+        }
+        let to_us = |tv: libc::timeval| -> u64 {
+            let secs = u64::try_from(tv.tv_sec).unwrap_or(0);
+            let micros = u64::try_from(tv.tv_usec).unwrap_or(0);
+            secs.saturating_mul(1_000_000).saturating_add(micros)
+        };
+        #[cfg(target_os = "linux")]
+        let (voluntary, involuntary) = (
+            u64::try_from(usage.ru_nvcsw).unwrap_or(0),
+            u64::try_from(usage.ru_nivcsw).unwrap_or(0),
+        );
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let (voluntary, involuntary) = (
+            u64::try_from(usage.ru_nvcsw).unwrap_or(0),
+            u64::try_from(usage.ru_nivcsw).unwrap_or(0),
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+        let (voluntary, involuntary) = (0u64, 0u64);
+        Ok(super::ResourceUsage {
+            user_cpu_time_us: to_us(usage.ru_utime),
+            system_cpu_time_us: to_us(usage.ru_stime),
+            max_rss: u64::try_from(usage.ru_maxrss).unwrap_or(0),
+            shared_memory_size: u64::try_from(usage.ru_ixrss).unwrap_or(0),
+            unshared_data_size: u64::try_from(usage.ru_idrss).unwrap_or(0),
+            unshared_stack_size: u64::try_from(usage.ru_isrss).unwrap_or(0),
+            minor_page_faults: u64::try_from(usage.ru_minflt).unwrap_or(0),
+            major_page_faults: u64::try_from(usage.ru_majflt).unwrap_or(0),
+            swapped_out: u64::try_from(usage.ru_nswap).unwrap_or(0),
+            fs_read: u64::try_from(usage.ru_inblock).unwrap_or(0),
+            fs_write: u64::try_from(usage.ru_oublock).unwrap_or(0),
+            ipc_sent: u64::try_from(usage.ru_msgsnd).unwrap_or(0),
+            ipc_received: u64::try_from(usage.ru_msgrcv).unwrap_or(0),
+            signals_count: u64::try_from(usage.ru_nsignals).unwrap_or(0),
+            voluntary_context_switches: voluntary,
+            involuntary_context_switches: involuntary,
+        })
+    }
+
+    pub(super) fn credential_call(request: super::Scw) -> Result<(), UnixError> {
+        use super::Scw;
+        let rc = match &request {
+            Scw::SetUid(uid) => {
+                // SAFETY: setuid takes a plain numeric id.
+                unsafe { libc::setuid(*uid as libc::uid_t) }
+            }
+            Scw::SetEUid(uid) => {
+                // SAFETY: seteuid takes a plain numeric id.
+                unsafe { libc::seteuid(*uid as libc::uid_t) }
+            }
+            Scw::SetGid(gid) => {
+                // SAFETY: setgid takes a plain numeric id.
+                unsafe { libc::setgid(*gid as libc::gid_t) }
+            }
+            Scw::SetEGid(gid) => {
+                // SAFETY: setegid takes a plain numeric id.
+                unsafe { libc::setegid(*gid as libc::gid_t) }
+            }
+            Scw::SetGroups(groups) => {
+                let _permit = nss_permit();
+                let converted: Vec<libc::gid_t> =
+                    groups.iter().map(|gid| *gid as libc::gid_t).collect();
+                let ptr = if converted.is_empty() {
+                    ptr::null()
+                } else {
+                    converted.as_ptr()
+                };
+                // SAFETY: `converted` outlives the call and has `count` ids.
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    libc::setgroups(converted.len(), ptr)
+                }
+                #[cfg(not(target_os = "linux"))]
+                unsafe {
+                    libc::setgroups(converted.len() as libc::c_int, ptr)
+                }
+            }
+            Scw::InitGroups(user, gid) => {
+                let c_user = to_cstring(user)?;
+                let _permit = nss_permit();
+                // SAFETY: `c_user` is NUL-terminated; gid is a plain group id.
+                #[cfg(target_os = "macos")]
+                let gid_arg = *gid as libc::c_int;
+                #[cfg(not(target_os = "macos"))]
+                let gid_arg = libc::gid_t::try_from(*gid)
+                    .map_err(|_| UnixError::InvalidInput("gid out of range"))?;
+                unsafe { libc::initgroups(c_user.as_ptr(), gid_arg) }
+            }
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                return Err(UnixError::PermissionDenied(err));
+            }
+            return Err(UnixError::System(err));
+        }
+        Ok(())
     }
 
     fn read_proc_umask() -> Option<u32> {

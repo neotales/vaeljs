@@ -1321,6 +1321,15 @@ impl RuntimeOptions {
         self
     }
 
+    /// Supplies the real process stdin as the `vael:stdio` reader,
+    /// preserving terminal detection for `node:tty` / `process.stdin`.
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn with_stdin_from_stdin(mut self) -> Self {
+        self.stdin = Some(vaeljs_builtins::stdio::Stdin::from_stdin());
+        self
+    }
+
     /// Injects a bounded, read-only single-executable application asset
     /// bundle exposed through `node:sea`.
     ///
@@ -2868,6 +2877,8 @@ impl Runtime {
                     all(feature = "vael-os", not(target_arch = "wasm32"))
                 )))]
                 let _ = script_argv;
+                #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+                let node_stdin_sink = stdin.clone();
                 crate::vael::install(
                     &ctx,
                     stdout.as_ref(),
@@ -2960,6 +2971,8 @@ impl Runtime {
                         worker_install.as_ref(),
                         #[cfg(not(target_arch = "wasm32"))]
                         vm.as_ref().expect("node compatibility is enabled"),
+                        #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+                        node_stdin_sink,
                     )?;
                     crate::vael::register_node_builtins(&ctx)?;
                 }
@@ -3909,8 +3922,18 @@ impl Runtime {
         let memory_limited = self.memory_limit.is_some();
         #[cfg(feature = "vael-test")]
         let oom_flag = &self.oom_flag;
+        #[cfg(feature = "node-compat")]
+        let single_shot = self.lifecycle == LifecycleState::SingleShotConsumed;
         let result = match result {
             Ok(()) => {
+                #[cfg(feature = "node-compat")]
+                if single_shot {
+                    let rejections = self.rejections.clone();
+                    self.ctx().with(|ctx| {
+                        crate::node_compat::dispatch_pending_process_signals(&ctx);
+                        lite_dispatch_unhandled_pending(&ctx, &rejections);
+                    });
+                }
                 #[cfg(feature = "vael-test")]
                 {
                     self.ctx().with(|ctx| {
@@ -3938,8 +3961,23 @@ impl Runtime {
             return Ok(());
         }
         match result {
-            Ok(()) => self.report_unhandled_rejections(display_name),
+            Ok(()) => {
+                #[cfg(feature = "node-compat")]
+                if single_shot {
+                    self.ctx().with(|ctx| {
+                        crate::node_compat::dispatch_pending_process_signals(&ctx);
+                        crate::node_compat::dispatch_process_finish(&ctx, false);
+                    });
+                }
+                self.report_unhandled_rejections(display_name)
+            }
             Err(error) => {
+                #[cfg(feature = "node-compat")]
+                if single_shot && !self.exit_state.borrow().exited {
+                    self.ctx().with(|ctx| {
+                        crate::node_compat::dispatch_process_finish(&ctx, true);
+                    });
+                }
                 self.cleanup_after_error();
                 Err(error)
             }
@@ -4697,6 +4735,13 @@ impl Runtime {
 
     /// Turns rejections still unhandled after the drain into one error.
     fn report_unhandled_rejections(&self, module: String) -> Result<(), Error> {
+        #[cfg(feature = "node-compat")]
+        {
+            let rejections = self.rejections.clone();
+            self.ctx().with(|ctx| {
+                lite_dispatch_unhandled_pending(&ctx, &rejections);
+            });
+        }
         let (unhandled, overflow, _events) = self.rejections.borrow_mut().take();
         if unhandled.is_empty() && !overflow {
             return Ok(());
@@ -5470,6 +5515,94 @@ enum DriveStep {
     Wait,
 }
 
+/// Dispatches a pending QuickJS exception (if any) to the JS
+/// `uncaughtException` listeners. Returns `true` when handled.
+#[cfg(feature = "node-compat")]
+fn lite_try_uncaught_pending(ctx: &Ctx<'_>) -> bool {
+    if !ctx.has_exception() {
+        return false;
+    }
+    let exc = ctx.catch();
+    if crate::node_compat::dispatch_process_uncaught(ctx, exc.clone()) {
+        true
+    } else {
+        // Restore the pending exception so fatal-path formatting is
+        // unchanged, preserving non-Error thrown values (strings, numbers,
+        // plain objects) that `into_exception()` would silently discard.
+        let _ = ctx.throw(exc);
+        false
+    }
+}
+
+/// Reconstructs an `Error` from a formatted job-throw message and
+/// dispatches it to the JS `uncaughtException` listeners.
+#[cfg(feature = "node-compat")]
+fn lite_try_uncaught_message(ctx: &Ctx<'_>, message: &str) -> bool {
+    let thrown = Err::<(), rquickjs::Error>(rquickjs::Exception::throw_message(ctx, message));
+    let value = match thrown.catch(ctx) {
+        Err(CaughtError::Exception(exc)) => exc.into_value(),
+        Err(CaughtError::Value(value)) => value,
+        _ => return false,
+    };
+    crate::node_compat::dispatch_process_uncaught(ctx, value)
+}
+
+/// Intercepts `uncaught exception in queued job: ...` errors from
+/// `step_job` and offers them to `uncaughtException` listeners.
+#[cfg(feature = "node-compat")]
+fn lite_try_uncaught_job_error(ctx: &Ctx<'_>, err: &Error) -> bool {
+    if let Error::Module { message, .. } = err
+        && let Some(rest) = message.strip_prefix("uncaught exception in queued job: ")
+    {
+        return lite_try_uncaught_message(ctx, rest);
+    }
+    false
+}
+
+/// Offers every retained unhandled rejection to the JS
+/// `unhandledRejection` listeners, keeping unhandled entries (and the
+/// overflow flag) for the existing test-handler/report paths.
+#[cfg(feature = "node-compat")]
+fn lite_dispatch_unhandled_pending(
+    ctx: &Ctx<'_>,
+    rejections: &Rc<RefCell<RejectionState>>,
+) -> bool {
+    let (pending, overflow, events) = rejections.borrow_mut().take();
+    if pending.is_empty() {
+        let mut state = rejections.borrow_mut();
+        state.unhandled_overflow = overflow;
+        state.overflow_events = events;
+        return false;
+    }
+    let mut handled_any = false;
+    let mut remaining: Vec<(usize, RetainedRejection)> = Vec::new();
+    for entry in pending {
+        let promise_value = entry.promise.clone().restore(ctx);
+        let reason_value = entry.reason.clone().restore(ctx);
+        let handled = match (&promise_value, &reason_value) {
+            (Ok(promise), Ok(reason)) => {
+                crate::node_compat::dispatch_process_unhandled(ctx, reason.clone(), promise.clone())
+            }
+            _ => false,
+        };
+        clear_pending_exception(ctx);
+        if handled {
+            handled_any = true;
+        } else if let Ok(promise) = &promise_value {
+            remaining.push((promise_identity(promise), entry));
+        }
+    }
+    {
+        let mut state = rejections.borrow_mut();
+        for (key, entry) in remaining {
+            state.unhandled.entry(key).or_insert(entry);
+        }
+        state.unhandled_overflow = overflow;
+        state.overflow_events = events;
+    }
+    handled_any
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_drive_promise<'js>(
     ctx: &Ctx<'js>,
@@ -5538,17 +5671,28 @@ fn step_drive_promise<'js>(
         if settled_output.is_none()
             && let Some(result) = promise.result::<Value<'js>>()
         {
-            let output = result.map_err(|error| {
-                map_module_error(
-                    ctx,
-                    module,
-                    error,
-                    memory_limited,
-                    oom_flag,
-                    #[cfg(feature = "remote")]
-                    redactions,
-                )
-            })?;
+            let output = match result {
+                Ok(value) => value,
+                Err(error) => {
+                    #[cfg(feature = "node-compat")]
+                    let handled_error = lite_try_uncaught_pending(ctx);
+                    #[cfg(not(feature = "node-compat"))]
+                    let handled_error = false;
+                    if handled_error {
+                        Value::new_undefined(ctx.clone())
+                    } else {
+                        return Err(map_module_error(
+                            ctx,
+                            module,
+                            error,
+                            memory_limited,
+                            oom_flag,
+                            #[cfg(feature = "remote")]
+                            redactions,
+                        ));
+                    }
+                }
+            };
             let saved = Persistent::save(ctx, output);
             if !drain_trailing {
                 return Ok(DriveStep::Ready(saved));
@@ -5606,8 +5750,12 @@ fn step_drive_promise<'js>(
             });
         }
 
+        #[cfg(feature = "node-compat")]
+        {
+            crate::node_compat::dispatch_pending_process_signals(ctx);
+        }
         if is_job_pending(ctx) {
-            step_job(
+            let job_result = step_job(
                 ctx,
                 module,
                 jobs,
@@ -5615,12 +5763,21 @@ fn step_drive_promise<'js>(
                 oom_flag,
                 #[cfg(feature = "remote")]
                 redactions,
-            )?;
+            );
+            #[cfg(feature = "node-compat")]
+            if let Err(err) = &job_result
+                && lite_try_uncaught_job_error(ctx, err)
+            {
+                continue;
+            }
+            job_result?;
             continue;
         }
 
         #[cfg(feature = "vael-test")]
         {
+            #[cfg(feature = "node-compat")]
+            lite_dispatch_unhandled_pending(ctx, rejections);
             flush_unhandled_rejections(ctx, rejections).map_err(|error| {
                 map_module_error(
                     ctx,
@@ -5697,24 +5854,32 @@ fn step_drive_promise<'js>(
                             if let Err(error) = func.call::<_, Value<'js>>((arg,))
                                 && !exit_state.borrow().exited
                             {
-                                let mapped = map_module_error(
-                                    ctx,
-                                    module,
-                                    error,
-                                    memory_limited,
-                                    oom_flag,
-                                    #[cfg(feature = "remote")]
-                                    redactions,
-                                );
-                                return Err(match mapped {
-                                    Error::Module { module, message } => Error::Module {
+                                #[cfg(feature = "node-compat")]
+                                let uncaught_handled = lite_try_uncaught_pending(ctx);
+                                #[cfg(not(feature = "node-compat"))]
+                                let uncaught_handled = false;
+                                if uncaught_handled {
+                                    // handled by uncaughtException listeners
+                                } else {
+                                    let mapped = map_module_error(
+                                        ctx,
                                         module,
-                                        message: format!(
-                                            "uncaught exception in async completion: {message}"
-                                        ),
-                                    },
-                                    other => other,
-                                });
+                                        error,
+                                        memory_limited,
+                                        oom_flag,
+                                        #[cfg(feature = "remote")]
+                                        redactions,
+                                    );
+                                    return Err(match mapped {
+                                        Error::Module { module, message } => Error::Module {
+                                            module,
+                                            message: format!(
+                                                "uncaught exception in async completion: {message}"
+                                            ),
+                                        },
+                                        other => other,
+                                    });
+                                }
                             }
                         }
                         crate::reactor::CompletionKind::Stream(handler) => {
@@ -5741,7 +5906,17 @@ fn step_drive_promise<'js>(
                                 }
                                 Err(rquickjs::Error::Exception) if ctx.has_exception() => {
                                     let exc = ctx.catch();
-                                    if let Some(pending) =
+                                    #[cfg(feature = "node-compat")]
+                                    let stream_handled =
+                                        crate::node_compat::dispatch_process_uncaught(
+                                            ctx,
+                                            exc.clone(),
+                                        );
+                                    #[cfg(not(feature = "node-compat"))]
+                                    let stream_handled = false;
+                                    if stream_handled {
+                                        // handled by uncaughtException listeners
+                                    } else if let Some(pending) =
                                         reactor.borrow_mut().cancel_op(event.op_id)
                                     {
                                         let reject =
@@ -5773,33 +5948,41 @@ fn step_drive_promise<'js>(
                                     }
                                 }
                                 Err(error) => {
-                                    let _ = reactor.borrow_mut().cancel_op(event.op_id);
-                                    if !exit_state.borrow().exited {
-                                        let mapped = map_module_error(
-                                            ctx,
-                                            module,
-                                            error,
-                                            memory_limited,
-                                            oom_flag,
-                                            #[cfg(feature = "remote")]
-                                            redactions,
-                                        );
-                                        return Err(match mapped {
-                                            Error::Module { module, message } => Error::Module {
+                                    #[cfg(feature = "node-compat")]
+                                    let handled_error = lite_try_uncaught_pending(ctx);
+                                    #[cfg(not(feature = "node-compat"))]
+                                    let handled_error = false;
+                                    if !handled_error {
+                                        let _ = reactor.borrow_mut().cancel_op(event.op_id);
+                                        if !exit_state.borrow().exited {
+                                            let mapped = map_module_error(
+                                                ctx,
                                                 module,
-                                                message: format!(
-                                                    "uncaught exception in stream callback: {message}"
-                                                ),
-                                            },
-                                            other => other,
-                                        });
+                                                error,
+                                                memory_limited,
+                                                oom_flag,
+                                                #[cfg(feature = "remote")]
+                                                redactions,
+                                            );
+                                            return Err(match mapped {
+                                                Error::Module { module, message } => {
+                                                    Error::Module {
+                                                        module,
+                                                        message: format!(
+                                                            "uncaught exception in stream callback: {message}"
+                                                        ),
+                                                    }
+                                                }
+                                                other => other,
+                                            });
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                     while is_job_pending(ctx) {
-                        step_job(
+                        let job_result = step_job(
                             ctx,
                             module,
                             jobs,
@@ -5807,7 +5990,14 @@ fn step_drive_promise<'js>(
                             oom_flag,
                             #[cfg(feature = "remote")]
                             redactions,
-                        )?;
+                        );
+                        #[cfg(feature = "node-compat")]
+                        if let Err(err) = &job_result
+                            && lite_try_uncaught_job_error(ctx, err)
+                        {
+                            break;
+                        }
+                        job_result?;
                         if exit_state.borrow().exited {
                             break;
                         }
@@ -5853,27 +6043,33 @@ fn step_drive_promise<'js>(
                     if let Err(error) = func.call::<_, Value<'js>>(())
                         && !exit_state.borrow().exited
                     {
-                        let mapped = map_module_error(
-                            ctx,
-                            module,
-                            error,
-                            memory_limited,
-                            oom_flag,
-                            #[cfg(feature = "remote")]
-                            redactions,
-                        );
-                        return Err(match mapped {
-                            Error::Module { module, message } => Error::Module {
+                        #[cfg(feature = "node-compat")]
+                        let uncaught_handled = lite_try_uncaught_pending(ctx);
+                        #[cfg(not(feature = "node-compat"))]
+                        let uncaught_handled = false;
+                        if !uncaught_handled {
+                            let mapped = map_module_error(
+                                ctx,
                                 module,
-                                message: format!(
-                                    "uncaught exception in immediate callback: {message}"
-                                ),
-                            },
-                            other => other,
-                        });
+                                error,
+                                memory_limited,
+                                oom_flag,
+                                #[cfg(feature = "remote")]
+                                redactions,
+                            );
+                            return Err(match mapped {
+                                Error::Module { module, message } => Error::Module {
+                                    module,
+                                    message: format!(
+                                        "uncaught exception in immediate callback: {message}"
+                                    ),
+                                },
+                                other => other,
+                            });
+                        }
                     }
                     while is_job_pending(ctx) {
-                        step_job(
+                        let job_result = step_job(
                             ctx,
                             module,
                             jobs,
@@ -5881,7 +6077,14 @@ fn step_drive_promise<'js>(
                             oom_flag,
                             #[cfg(feature = "remote")]
                             redactions,
-                        )?;
+                        );
+                        #[cfg(feature = "node-compat")]
+                        if let Err(err) = &job_result
+                            && lite_try_uncaught_job_error(ctx, err)
+                        {
+                            break;
+                        }
+                        job_result?;
                         if exit_state.borrow().exited {
                             break;
                         }
@@ -5912,22 +6115,28 @@ fn step_drive_promise<'js>(
                 if let Err(error) = func.call::<_, Value<'js>>(())
                     && !exit_state.borrow().exited
                 {
-                    let mapped = map_module_error(
-                        ctx,
-                        module,
-                        error,
-                        memory_limited,
-                        oom_flag,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    );
-                    return Err(match mapped {
-                        Error::Module { module, message } => Error::Module {
+                    #[cfg(feature = "node-compat")]
+                    let uncaught_handled = lite_try_uncaught_pending(ctx);
+                    #[cfg(not(feature = "node-compat"))]
+                    let uncaught_handled = false;
+                    if !uncaught_handled {
+                        let mapped = map_module_error(
+                            ctx,
                             module,
-                            message: format!("uncaught exception in timer callback: {message}"),
-                        },
-                        other => other,
-                    });
+                            error,
+                            memory_limited,
+                            oom_flag,
+                            #[cfg(feature = "remote")]
+                            redactions,
+                        );
+                        return Err(match mapped {
+                            Error::Module { module, message } => Error::Module {
+                                module,
+                                message: format!("uncaught exception in timer callback: {message}"),
+                            },
+                            other => other,
+                        });
+                    }
                 }
                 continue;
             }
@@ -6068,6 +6277,67 @@ mod tests {
         .unwrap()
         .run_file(&main)
         .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn blocked_builtin_parent_blocks_subpaths() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:fs".into()]))
+            .unwrap()
+            .run_source(
+                "blocked-fs-subpaths.mjs",
+                r#"
+            import process from "node:process";
+            if (process.getBuiltinModule("node:fs/promises") !== undefined) {
+                throw new Error("node:fs/promises escaped the node:fs block");
+            }
+            if (process.getBuiltinModule("fs/promises") !== undefined) {
+                throw new Error("fs/promises escaped the node:fs block");
+            }
+            let imported = false;
+            try { await import("node:fs/promises"); imported = true; } catch {}
+            if (imported) throw new Error("node:fs/promises is importable");
+            if (typeof process.getBuiltinModule("node:path").join !== "function") {
+                throw new Error("allowed node:path is missing");
+            }
+            "#,
+            )
+            .unwrap();
+        // Blocking node:stream must not crash an allowed node:tty import (NTTY-02).
+        Runtime::with_options(
+            RuntimeOptions::new().with_blocked_builtins(vec!["node:stream".into()]),
+        )
+        .unwrap()
+        .run_source(
+            "blocked-stream-tty.mjs",
+            r#"
+            import tty from "node:tty";
+            if (typeof tty.isatty !== "function") throw new Error("tty isatty missing");
+            if (typeof tty.WriteStream !== "function") throw new Error("tty WriteStream missing");
+            if (typeof tty.ReadStream !== "function") throw new Error("tty ReadStream missing");
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn process_exit_with_pending_interval_terminates() {
+        use super::{Runtime, RuntimeOptions};
+        let mut runtime = Runtime::with_options(RuntimeOptions::new()).unwrap();
+        runtime
+            .run_source(
+                "exit-interval.mjs",
+                r#"
+            import process from "node:process";
+            setInterval(() => { throw new Error("interval ran after exit"); }, 10);
+            setTimeout(() => { throw new Error("late timer ran after exit"); }, 5000);
+            setTimeout(() => process.exit(7), 20);
+            "#,
+            )
+            .unwrap();
+        assert_eq!(runtime.exit_code(), Some(7));
     }
 
     #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]

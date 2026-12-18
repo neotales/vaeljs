@@ -36,7 +36,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use vaeljs_std::exec::{
     CommandOutput, CommandSpec, CommandStatus, ExecError, FileLock, LockMode, LockOptions,
     MAX_OUTPUT_BYTES, Signal, SpawnedChild, StdioMode, env_var, exec_sync, expand_env_path,
-    is_executable_file, run_sync, spawn, split_command_line, which, which_all,
+    is_executable_file, run_sync, spawn, split_command_line, which, which_all, which_all_with_path,
+    which_with_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use vaeljs_std::exec::{
@@ -328,6 +329,80 @@ fn script_env_base(state: &OpState) -> Option<BTreeMap<String, String>> {
 #[cfg(not(target_arch = "wasm32"))]
 fn script_env_base(_state: &OpState) -> Option<BTreeMap<String, String>> {
     None
+}
+
+/// PATH/PATHEXT snapshot from the runtime env store for `which` lookups,
+/// so they agree with `process.env.PATH` mutations (NPROC-01/02 residual).
+/// `None` means no store is installed (fall back to the host environment).
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn runtime_which_path_env(state: &OpState) -> Option<(Option<String>, Option<String>)> {
+    let store = state.try_borrow::<crate::runtime::WorkerEnvStore>()?;
+    let entries = store.entries_snapshot();
+    let find = |want: &str| -> Option<String> {
+        entries
+            .iter()
+            .find(|(key, _)| key == want)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(want))
+            })
+            .map(|(_, value)| value.clone())
+    };
+    Some((find("PATH"), find("PATHEXT")))
+}
+
+#[cfg(not(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+)))]
+fn runtime_which_path_env(_state: &OpState) -> Option<(Option<String>, Option<String>)> {
+    None
+}
+
+fn which_with_runtime_env(
+    state: &OpState,
+    name: &str,
+    prepend: Option<&std::ffi::OsStr>,
+) -> Result<Option<std::path::PathBuf>, ExecError> {
+    match runtime_which_path_env(state) {
+        Some((path, pathext)) => which_with_path(
+            name,
+            prepend,
+            path.as_deref().map(std::ffi::OsStr::new),
+            pathext.as_deref().map(std::ffi::OsStr::new),
+        ),
+        None => which(name, prepend),
+    }
+}
+
+fn which_all_with_runtime_env(
+    state: &OpState,
+    name: &str,
+    prepend: Option<&std::ffi::OsStr>,
+) -> Result<Vec<std::path::PathBuf>, ExecError> {
+    match runtime_which_path_env(state) {
+        Some((path, pathext)) => which_all_with_path(
+            name,
+            prepend,
+            path.as_deref().map(std::ffi::OsStr::new),
+            pathext.as_deref().map(std::ffi::OsStr::new),
+        ),
+        None => which_all(name, prepend),
+    }
 }
 
 fn response_obj<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
@@ -4754,6 +4829,7 @@ fn op_vael_exec_runner_spawn<'s>(
 #[op2]
 fn op_vael_exec_which_sync<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
     name_val: v8::Local<'s, v8::Value>,
     opts_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
@@ -4761,7 +4837,7 @@ fn op_vael_exec_which_sync<'s>(
     let res = (|| -> Result<Option<PathBuf>, ExecBindingError> {
         let name = copy_strict_string(scope, name_val, "executable name must be a string")?;
         let prepend = parse_which_prepend(scope, opts_val)?;
-        which(&name, prepend.as_deref()).map_err(ExecBindingError::from)
+        which_with_runtime_env(state, &name, prepend.as_deref()).map_err(ExecBindingError::from)
     })();
     match res {
         Ok(Some(p)) => {
@@ -4791,7 +4867,19 @@ async fn op_vael_exec_which_async(
         Ok(p) => p,
         Err(err) => return ExecOpOutcome::Err(err),
     };
-    let join = match spawn_blocking_work(&state, move || which(&name, prepend.as_deref())) {
+    let path_snapshot = {
+        let borrowed = state.borrow();
+        runtime_which_path_env(&borrowed)
+    };
+    let join = match spawn_blocking_work(&state, move || match &path_snapshot {
+        Some((path, pathext)) => which_with_path(
+            &name,
+            prepend.as_deref(),
+            path.as_deref().map(std::ffi::OsStr::new),
+            pathext.as_deref().map(std::ffi::OsStr::new),
+        ),
+        None => which(&name, prepend.as_deref()),
+    }) {
         Ok(h) => h,
         Err(err) => return ExecOpOutcome::Err(err),
     };
@@ -4808,6 +4896,7 @@ async fn op_vael_exec_which_async(
 #[op2]
 fn op_vael_exec_which_all_sync<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
     name_val: v8::Local<'s, v8::Value>,
     opts_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
@@ -4815,7 +4904,7 @@ fn op_vael_exec_which_all_sync<'s>(
     let res = (|| -> Result<Vec<PathBuf>, ExecBindingError> {
         let name = copy_strict_string(scope, name_val, "executable name must be a string")?;
         let prepend = parse_which_prepend(scope, opts_val)?;
-        which_all(&name, prepend.as_deref()).map_err(ExecBindingError::from)
+        which_all_with_runtime_env(state, &name, prepend.as_deref()).map_err(ExecBindingError::from)
     })();
     match res {
         Ok(paths) => {
@@ -4850,7 +4939,19 @@ async fn op_vael_exec_which_all_async(
         Ok(p) => p,
         Err(err) => return ExecOpOutcome::Err(err),
     };
-    let join = match spawn_blocking_work(&state, move || which_all(&name, prepend.as_deref())) {
+    let path_snapshot = {
+        let borrowed = state.borrow();
+        runtime_which_path_env(&borrowed)
+    };
+    let join = match spawn_blocking_work(&state, move || match &path_snapshot {
+        Some((path, pathext)) => which_all_with_path(
+            &name,
+            prepend.as_deref(),
+            path.as_deref().map(std::ffi::OsStr::new),
+            pathext.as_deref().map(std::ffi::OsStr::new),
+        ),
+        None => which_all(&name, prepend.as_deref()),
+    }) {
         Ok(h) => h,
         Err(err) => return ExecOpOutcome::Err(err),
     };

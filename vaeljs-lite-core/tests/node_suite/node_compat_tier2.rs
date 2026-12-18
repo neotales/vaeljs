@@ -109,7 +109,7 @@ strictEqual(typeof perfDefault.monitorEventLoopDelay, "function");
 
 strictEqual(typeof isatty, "function");
 strictEqual(ttyDefault.isatty, isatty);
-strictEqual(ttyDefault.ReadStream, undefined);
+strictEqual(typeof ttyDefault.ReadStream, "function");
 strictEqual(typeof WriteStream, "function");
 strictEqual(ttyDefault.WriteStream, WriteStream);
 

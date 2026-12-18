@@ -188,13 +188,8 @@ test("node:tty isatty returns boolean for stdio and false for invalid fds", () =
     vaelAssert.strictEquals(typeof isatty(1), "boolean");
     vaelAssert.strictEquals(typeof isatty(2), "boolean");
 
-    if (Vael.engine === "vael-lite") {
-        vaelAssert.strictEquals(ttyDefault.ReadStream, undefined);
-        vaelAssert.strictEquals(typeof ttyDefault.WriteStream, "function");
-    } else {
-        vaelAssert.strictEquals(typeof ttyDefault.ReadStream, "function");
-        vaelAssert.strictEquals(typeof ttyDefault.WriteStream, "function");
-    }
+    vaelAssert.strictEquals(typeof ttyDefault.ReadStream, "function");
+    vaelAssert.strictEquals(typeof ttyDefault.WriteStream, "function");
 });
 
 test("node:module builtinModules, isBuiltin, findPackageJSON, and createRequire", async () => {

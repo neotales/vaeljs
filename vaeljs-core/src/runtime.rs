@@ -332,6 +332,78 @@ pub(crate) fn register_native_esm_alias(js: &mut JsRuntime, specifier: &str) -> 
     Ok(())
 }
 
+/// JS lifecycle dispatchers registered by the `node:process` factory
+/// (`exit`/`beforeExit` finish, signal delivery). Invoked by the runtime
+/// drain so `process.on("exit")` and friends fire on every engine path.
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct ProcessLifecycleState {
+    pub(crate) finish: Option<v8::Global<v8::Function>>,
+    pub(crate) finish_fatal: Option<v8::Global<v8::Function>>,
+    pub(crate) signal: Option<v8::Global<v8::Function>>,
+    /// Private `unhandledRejection` dispatcher used by `vael:test`
+    /// (never exposed as a guest-visible `process` property).
+    pub(crate) unhandled: Option<v8::Global<v8::Function>>,
+}
+
+/// Maximum OS signals queued for JS dispatch before extras are coalesced
+/// away (the queue stores Copy signal tags, not strings).
+pub(crate) const MAX_PENDING_PROCESS_SIGNALS: usize = 256;
+
+/// OS signal subscriptions backing `process.on("SIGINT")` and friends
+/// (NPROC-18), plus tty `SIGWINCH` resize delivery (NTTY-04).
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+pub(crate) struct ProcessSignalState {
+    pub(crate) subscriptions:
+        std::collections::HashMap<String, vaeljs_std::os::signals::Subscription>,
+    pub(crate) pending: Arc<Mutex<std::collections::VecDeque<vaeljs_std::os::signals::Signal>>>,
+    /// Wakes the drain loop's select when a signal arrives. Using a
+    /// Notify (instead of `terminate_execution`) keeps pending timer/op
+    /// futures alive across signal dispatch.
+    pub(crate) notify: Arc<tokio::sync::Notify>,
+    pub(crate) in_drain: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ProcessSignalState {
+    pub(crate) fn new() -> Self {
+        Self {
+            subscriptions: std::collections::HashMap::new(),
+            pending: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            in_drain: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+
+    /// Drops every OS subscription (restoring default dispositions).
+    /// Called from runtime drop before the isolate is freed.
+    pub(crate) fn clear_subscriptions(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        self.in_drain.store(false, Ordering::Release);
+        self.subscriptions.clear();
+    }
+
+    pub(crate) fn take_pending(&self) -> Vec<String> {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .drain(..)
+            .map(|signal| signal.as_str().to_owned())
+            .collect()
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+}
+
 /// Shared per-runtime exit state mutated by `node:process` (`exit` / `exitCode`).
 #[derive(Debug, Default)]
 pub(crate) struct ProcessExitState {
@@ -387,6 +459,8 @@ pub(crate) struct WorkerEnvStore {
 ))]
 #[derive(Default)]
 struct WorkerEnvData {
+    /// Mutation counter backing the JS process.env snapshot cache (NPROC-06).
+    version: u64,
     #[cfg(feature = "vael-env")]
     memory: vaeljs_std::env::MemoryEnvStore,
     #[cfg(feature = "vael-env")]
@@ -844,9 +918,10 @@ impl WorkerEnvStore {
         let mut data = WorkerEnvData::default();
         #[cfg(not(target_arch = "wasm32"))]
         for (key, value) in std::env::vars_os() {
-            let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) else {
+            let Ok(key) = key.into_string() else {
                 continue;
             };
+            let value = value.to_string_lossy().into_owned();
             if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
                 continue;
             }
@@ -925,6 +1000,7 @@ impl WorkerEnvStore {
         admit_env_write(&guard, key, value)?;
         guard.memory.set(key, value)?;
         process_env_map_remove(&mut guard.extra, key);
+        guard.version = guard.version.wrapping_add(1);
         Ok(())
     }
 
@@ -955,6 +1031,7 @@ impl WorkerEnvStore {
         guard.memory = trial;
         if changed {
             process_env_map_remove(&mut guard.extra, path_key);
+            guard.version = guard.version.wrapping_add(1);
         }
         Ok(())
     }
@@ -969,6 +1046,7 @@ impl WorkerEnvStore {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         guard.memory.remove(key)?;
         process_env_map_remove(&mut guard.extra, key);
+        guard.version = guard.version.wrapping_add(1);
         Ok(())
     }
 
@@ -1003,6 +1081,7 @@ impl WorkerEnvStore {
                 }
             }
         }
+        guard.version = guard.version.wrapping_add(1);
         Ok(())
     }
 
@@ -1025,6 +1104,7 @@ impl WorkerEnvStore {
                 vaeljs_std::env::validate_store_key(key)?;
             }
         }
+        guard.version = guard.version.wrapping_add(1);
         Ok(())
     }
 
@@ -1082,7 +1162,20 @@ impl WorkerEnvStore {
     #[cfg(feature = "node-compat")]
     pub(crate) fn process_set(&self, key: &str, value: &str) -> Result<(), ProcessEnvError> {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        guard.insert_checked(key, value)
+        let result = guard.insert_checked(key, value);
+        if result.is_ok() {
+            guard.version = guard.version.wrapping_add(1);
+        }
+        result
+    }
+
+    /// Monotonic mutation counter for the JS `process.env` snapshot cache.
+    #[cfg(feature = "node-compat")]
+    pub(crate) fn version(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .version
     }
 
     #[cfg(feature = "node-compat")]
@@ -1102,6 +1195,7 @@ impl WorkerEnvStore {
         {
             process_env_map_remove(&mut guard.vars, key);
         }
+        guard.version = guard.version.wrapping_add(1);
     }
 
     /// Full snapshot of the store, for consumers (e.g. `vael:config`)
@@ -1994,6 +2088,14 @@ impl RuntimeOptions {
     #[must_use]
     pub fn with_stdin<R: io::Read + Send + 'static>(mut self, reader: Arc<Mutex<R>>) -> Self {
         self.stdin = Some(vaeljs_builtins::stdio::Stdin::new(reader));
+        self
+    }
+
+    /// Supplies the real process stdin as the `vael:stdio` reader,
+    /// preserving terminal detection for `node:tty` / `process.stdin`.
+    #[must_use]
+    pub fn with_stdin_from_stdin(mut self) -> Self {
+        self.stdin = Some(vaeljs_builtins::stdio::Stdin::from_stdin());
         self
     }
 
@@ -4321,6 +4423,22 @@ impl Drop for Runtime {
                 crate::fs::shutdown(js);
                 #[cfg(feature = "node-compat")]
                 crate::node_compat::cancel_web_fetches(js);
+                #[cfg(feature = "node-compat")]
+                {
+                    let op_state_rc = js.op_state();
+                    let mut op_state = op_state_rc.borrow_mut();
+                    if let Some(signals) = op_state.try_borrow_mut::<ProcessSignalState>() {
+                        // Dropping subscriptions restores default signal
+                        // dispositions while the isolate is still alive.
+                        signals.clear_subscriptions();
+                    }
+                    if let Some(process) =
+                        op_state.try_borrow_mut::<crate::node_compat::NodeProcessState>()
+                    {
+                        // Release only this runtime's raw-mode leases.
+                        process.release_raw_mode_leases();
+                    }
+                }
                 js.v8_isolate().cancel_terminate_execution();
                 #[cfg(feature = "native-addons")]
                 vaeljs_napi::shutdown(js);
@@ -4909,6 +5027,118 @@ where
     }
 }
 
+fn process_signal_pending_names(js: &JsRuntime) -> Vec<String> {
+    let op_state = js.op_state();
+    let borrowed = op_state.borrow();
+    match borrowed.try_borrow::<ProcessSignalState>() {
+        Some(state) => state.take_pending(),
+        None => Vec::new(),
+    }
+}
+
+fn process_signal_has_pending(js: &JsRuntime) -> bool {
+    let op_state = js.op_state();
+    let borrowed = op_state.borrow();
+    match borrowed.try_borrow::<ProcessSignalState>() {
+        Some(state) => state.has_pending(),
+        None => false,
+    }
+}
+
+fn process_signal_notify(js: &JsRuntime) -> Option<Arc<tokio::sync::Notify>> {
+    let op_state = js.op_state();
+    let borrowed = op_state.borrow();
+    borrowed
+        .try_borrow::<ProcessSignalState>()
+        .map(|state| Arc::clone(&state.notify))
+}
+
+async fn dispatch_pending_process_signals(
+    js: &mut JsRuntime,
+    exit_state: Option<&Rc<RefCell<ProcessExitState>>>,
+) -> Result<bool, Error> {
+    let mut dispatched_any = false;
+    loop {
+        let names = process_signal_pending_names(js);
+        if names.is_empty() {
+            return Ok(dispatched_any);
+        }
+        let dispatch_fn = {
+            let op_state = js.op_state();
+            let borrowed = op_state.borrow();
+            borrowed
+                .try_borrow::<ProcessLifecycleState>()
+                .and_then(|state| state.signal.clone())
+        };
+        let Some(dispatch_fn) = dispatch_fn else {
+            return Ok(dispatched_any);
+        };
+        for name in &names {
+            dispatched_any = true;
+            let arg_globals = {
+                deno_core::scope!(scope, js);
+                let Some(value) = v8::String::new(scope, name) else {
+                    continue;
+                };
+                let local: v8::Local<'_, v8::Value> = value.into();
+                vec![v8::Global::new(scope, local)]
+            };
+            let call_fut = js.call_with_args(&dispatch_fn, &arg_globals);
+            match await_or_exit(
+                exit_state,
+                js.with_event_loop_promise(call_fut, PollEventLoopOptions::default()),
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(err) => {
+                    let exited = exit_state.is_some_and(|state| state.borrow().exited);
+                    if exited {
+                        return Ok(dispatched_any);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+async fn call_process_finish(
+    js: &mut JsRuntime,
+    exit_state: Option<&Rc<RefCell<ProcessExitState>>>,
+    fatal: bool,
+) -> Result<(), Error> {
+    let finish_fn = {
+        let op_state = js.op_state();
+        let borrowed = op_state.borrow();
+        borrowed
+            .try_borrow::<ProcessLifecycleState>()
+            .and_then(|state| {
+                if fatal {
+                    state.finish_fatal.clone()
+                } else {
+                    state.finish.clone()
+                }
+            })
+    };
+    let Some(finish_fn) = finish_fn else {
+        return Ok(());
+    };
+    let call_fut = js.call(&finish_fn);
+    match await_or_exit(
+        exit_state,
+        js.with_event_loop_promise(call_fut, PollEventLoopOptions::default()),
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let exited = exit_state.is_some_and(|state| state.borrow().exited);
+            if exited { Ok(()) } else { Err(err) }
+        }
+    }
+}
+
 async fn evaluate_and_drain_entry(
     js: &mut JsRuntime,
     module: deno_core::ModuleId,
@@ -4952,6 +5182,7 @@ async fn evaluate_and_drain_entry(
             if exited() {
                 return Ok(());
             }
+            let _ = call_process_finish(js, exit_state.as_ref(), true).await;
             return Err(err);
         }
     }
@@ -4972,6 +5203,7 @@ async fn evaluate_and_drain_entry(
                 if exited() {
                     return Ok(());
                 }
+                let _ = call_process_finish(js, exit_state.as_ref(), true).await;
                 return Err(err);
             }
         }
@@ -4980,21 +5212,100 @@ async fn evaluate_and_drain_entry(
         return Ok(());
     }
     if exit_state.is_some() {
-        match await_or_exit(
-            exit_state.as_ref(),
-            js.run_event_loop(PollEventLoopOptions::default()),
-        )
-        .await
-        {
-            Ok(None) => return Ok(()),
-            Ok(Some(())) => return Ok(()),
-            Err(err) => {
+        // Signals queued during evaluation dispatch before the drain.
+        if let Err(err) = dispatch_pending_process_signals(js, exit_state.as_ref()).await {
+            if exited() {
+                return Ok(());
+            }
+            let _ = call_process_finish(js, exit_state.as_ref(), true).await;
+            return Err(err);
+        }
+        loop {
+            // Select signal wakeups against the event-loop drain instead
+            // of terminating execution: dropping and re-entering the poll
+            // future keeps pending timer/op futures alive across dispatch.
+            let Some(notify) = process_signal_notify(js) else {
+                match await_or_exit(
+                    exit_state.as_ref(),
+                    js.run_event_loop(PollEventLoopOptions::default()),
+                )
+                .await
+                {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(())) => break,
+                    Err(err) => {
+                        if exited() {
+                            return Ok(());
+                        }
+                        let _ = call_process_finish(js, exit_state.as_ref(), true).await;
+                        return Err(err);
+                    }
+                }
+            };
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            let dispatched_pending = process_signal_has_pending(js)
+                && dispatch_pending_process_signals(js, exit_state.as_ref()).await?;
+            if dispatched_pending {
                 if exited() {
                     return Ok(());
                 }
-                return Err(err);
+                continue;
+            }
+            enum DrainOutcome {
+                Signaled,
+                Completed(Result<Option<()>, Error>),
+            }
+            let outcome = {
+                let run_fut = await_or_exit(
+                    exit_state.as_ref(),
+                    js.run_event_loop(PollEventLoopOptions::default()),
+                );
+                tokio::pin!(run_fut);
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => DrainOutcome::Signaled,
+                    drained = &mut run_fut => DrainOutcome::Completed(drained),
+                }
+            };
+            match outcome {
+                DrainOutcome::Signaled => continue,
+                DrainOutcome::Completed(drained) => match drained {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(())) => {
+                        if dispatch_pending_process_signals(js, exit_state.as_ref()).await? {
+                            if exited() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        if exited() {
+                            js.v8_isolate().cancel_terminate_execution();
+                            return Ok(());
+                        }
+                        if process_signal_has_pending(js)
+                            && dispatch_pending_process_signals(js, exit_state.as_ref()).await?
+                        {
+                            if exited() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        let _ = call_process_finish(js, exit_state.as_ref(), true).await;
+                        return Err(err);
+                    }
+                },
             }
         }
+        if exited() {
+            return Ok(());
+        }
+        call_process_finish(js, exit_state.as_ref(), false).await?;
+        return Ok(());
     }
     Ok(track_event_loop_idle(js.run_event_loop(PollEventLoopOptions::default())).await?)
 }
@@ -5437,6 +5748,68 @@ if ({node_compat}) {{
         .unwrap()
         .run_file(&main)
         .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn blocked_builtin_parent_blocks_subpaths() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:fs".into()]))
+            .unwrap()
+            .run_source(
+                "blocked-fs-subpaths.mjs",
+                r#"
+            import process from "node:process";
+            if (process.getBuiltinModule("node:fs/promises") !== undefined) {
+                throw new Error("node:fs/promises escaped the node:fs block");
+            }
+            if (process.getBuiltinModule("fs/promises") !== undefined) {
+                throw new Error("fs/promises escaped the node:fs block");
+            }
+            if (Vael.getBuiltInModule("node:fs/promises") !== undefined) {
+                throw new Error("node:fs/promises is in the Vael registry");
+            }
+            let imported = false;
+            try { await import("node:fs/promises"); imported = true; } catch {}
+            if (imported) throw new Error("node:fs/promises is importable");
+            if (typeof process.getBuiltinModule("node:path").join !== "function") {
+                throw new Error("allowed node:path is missing");
+            }
+            "#,
+            )
+            .unwrap();
+        // Blocking node:net must not crash an allowed node:tty import (NTTY-02).
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:net".into()]))
+            .unwrap()
+            .run_source(
+                "blocked-net-tty.mjs",
+                r#"
+            import tty from "node:tty";
+            if (typeof tty.isatty !== "function") throw new Error("tty isatty missing");
+            if (typeof tty.WriteStream !== "function") throw new Error("tty WriteStream missing");
+            if (typeof tty.ReadStream !== "function") throw new Error("tty ReadStream missing");
+            "#,
+            )
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn process_exit_with_pending_interval_terminates() {
+        use super::{Runtime, RuntimeOptions};
+        let mut runtime = Runtime::with_options(RuntimeOptions::new()).unwrap();
+        runtime
+            .run_source(
+                "exit-interval.mjs",
+                r#"
+            import process from "node:process";
+            setInterval(() => { throw new Error("interval ran after exit"); }, 10);
+            setTimeout(() => { throw new Error("late timer ran after exit"); }, 5000);
+            setTimeout(() => process.exit(7), 20);
+            "#,
+            )
+            .unwrap();
+        assert_eq!(runtime.exit_code(), Some(7));
     }
 
     #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]

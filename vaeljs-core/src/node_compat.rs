@@ -84,9 +84,12 @@ use vaeljs_node_core::helpers::{
     random_uuid, timing_safe_equal,
 };
 use vaeljs_node_core::os::{
-    arch as os_arch, available_parallelism, cpus_count, dev_null, endianness, eol, homedir,
-    hostname, machine, network_interfaces as os_network_interfaces, os_type,
-    platform as os_platform, release as os_release, tmpdir, user_info as os_user_info,
+    arch as os_arch, available_parallelism, cpu_infos as os_cpu_infos, cpus_count, dev_null,
+    endianness, eol, freemem as os_freemem, get_priority as os_get_priority, homedir,
+    homedir_with_lookup, hostname, loadavg as os_loadavg, machine,
+    network_interfaces_grouped as os_network_interfaces_grouped, os_type, platform as os_platform,
+    release as os_release, set_priority as os_set_priority, tmpdir, tmpdir_with_lookup,
+    totalmem as os_totalmem, uptime as os_uptime, user_info as os_user_info, version as os_version,
 };
 use vaeljs_node_core::path::{
     MAX_AGGREGATE_PATH_BYTES, MAX_SINGLE_PATH_BYTES, ParsedPath, Style, basename, delimiter,
@@ -94,10 +97,16 @@ use vaeljs_node_core::path::{
     relative_with_cwd_and_env, resolve_with_env_lookup, sep, to_namespaced_path_with_cwd_and_env,
 };
 use vaeljs_node_core::process::{
-    chdir, cwd, egid as process_egid, env_entries, env_get, euid as process_euid, exec_path,
-    gid as process_gid, groups as process_groups, hrtime_nanos,
-    identity_available as process_identity_available, pid, uid as process_uid, write_stderr,
-    write_stdout,
+    chdir, constrained_memory as process_constrained_memory, cwd, egid as process_egid,
+    env_entries, env_get, euid as process_euid, exec_path, gid as process_gid,
+    groups as process_groups, hrtime_nanos, hrtime_parts,
+    identity_available as process_identity_available, initgroups as process_initgroups,
+    kill as process_kill_fn, pid, ppid as process_ppid, resident_bytes as process_resident_bytes,
+    resource_usage as process_resource_usage, setegid as process_setegid,
+    seteuid as process_seteuid, setgid as process_setgid, setgid_by_name as process_setgid_by_name,
+    setgroups as process_setgroups, setuid as process_setuid,
+    setuid_by_name as process_setuid_by_name, thread_cpu_times as process_thread_cpu_times,
+    uid as process_uid, umask_for_role as process_umask_for_role_fn, write_stderr, write_stdout,
 };
 use vaeljs_node_core::sea::SeaAssets;
 use vaeljs_node_core::url::{
@@ -170,9 +179,75 @@ const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0;
 /// its parent stay local, matching Node's "`process.env` is a copy" worker
 /// semantics.
 #[derive(Default)]
-struct NodeProcessState {
+pub(crate) struct NodeProcessState {
     env: Option<HashMap<String, String>>,
-    is_worker: bool,
+    pub(crate) is_worker: bool,
+    /// Raw-mode stream acquisitions held by this isolate (SEC-H3), mapping
+    /// each fd to this isolate's stream count. This isolate holds exactly
+    /// one global raw-mode lease per fd (acquired on the `0 -> 1`
+    /// transition), regardless of how many streams share the fd, so
+    /// closing one stream never restores the terminal while another in
+    /// this isolate still needs raw mode. Released on Drop so a sibling
+    /// isolate's raw mode is never disturbed.
+    pub(crate) raw_mode_fds: std::collections::HashMap<i32, usize>,
+}
+
+impl NodeProcessState {
+    /// Releases the one global lease held by this isolate for each fd
+    /// (idempotent), once per fd with a positive stream count.
+    pub(crate) fn release_raw_mode_leases(&mut self) {
+        for (fd, count) in std::mem::take(&mut self.raw_mode_fds) {
+            if count > 0 {
+                vaeljs_node_core::tty::release_raw_mode_lease(fd);
+            }
+        }
+    }
+}
+
+impl Drop for NodeProcessState {
+    fn drop(&mut self) {
+        self.release_raw_mode_leases();
+    }
+}
+
+fn process_is_worker(state: &OpState) -> bool {
+    state
+        .try_borrow::<NodeProcessState>()
+        .is_some_and(|process| process.is_worker)
+        || crate::worker_threads::is_worker()
+}
+
+fn worker_unsupported(message: &'static str) -> NodeOpError {
+    NodeOpError::new(
+        "TypeError",
+        Some("ERR_WORKER_UNSUPPORTED_OPERATION"),
+        message,
+    )
+}
+
+/// Validates a JS-number fd without i32 wraparound (SEC-C1).
+fn validated_tty_fd(fd: f64) -> Option<i32> {
+    if !fd.is_finite() || fd.fract() != 0.0 || fd < 0.0 || fd > f64::from(i32::MAX) {
+        return None;
+    }
+    Some(fd as i32)
+}
+
+/// Whether a custom embedder sink/capture owns this standard descriptor,
+/// in which case host tty operations on it must be refused (SEC-C1).
+fn tty_fd_blocked_by_custom_io(state: &OpState, fd: i32) -> bool {
+    match fd {
+        0 => state
+            .try_borrow::<vaeljs_builtins::stdio::Stdin>()
+            .is_some_and(|stdin| !stdin.is_host_stdin()),
+        1 => state
+            .try_borrow::<crate::host_bridge::HostIoSinks>()
+            .is_some_and(|sinks| sinks.stdout.is_some()),
+        2 => state
+            .try_borrow::<crate::host_bridge::HostIoSinks>()
+            .is_some_and(|sinks| sinks.stderr.is_some()),
+        _ => false,
+    }
 }
 
 #[derive(Debug)]
@@ -2186,18 +2261,50 @@ fn op_node_os_info() -> OsInfoDto {
     }
 }
 
-#[op2]
-#[string]
-fn op_node_os_homedir() -> Result<String, NodeOpError> {
-    homedir()
-        .map_err(NodeOpError::from_core)
-        .and_then(path_to_string)
+/// Lossy path decoding for display-only `os` values (NOS-16): Node
+/// converts environment bytes with U+FFFD replacement instead of throwing.
+fn lossy_path_string(path: std::path::PathBuf) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 #[op2]
 #[string]
-fn op_node_os_tmpdir() -> Result<String, NodeOpError> {
-    path_to_string(tmpdir())
+fn op_node_os_homedir(state: &mut OpState) -> Result<String, NodeOpError> {
+    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        return Ok(lossy_path_string(homedir_with_lookup(|key| {
+            store.process_get(key).map(std::path::PathBuf::from)
+        })));
+    }
+    if let Some(process) = state.try_borrow::<NodeProcessState>()
+        && let Some(env) = process.env.as_ref()
+    {
+        let env = env.clone();
+        return Ok(lossy_path_string(homedir_with_lookup(|key| {
+            env.get(key).cloned().map(std::path::PathBuf::from)
+        })));
+    }
+    homedir()
+        .map(lossy_path_string)
+        .map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[string]
+fn op_node_os_tmpdir(state: &mut OpState) -> String {
+    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        return lossy_path_string(tmpdir_with_lookup(|key| {
+            store.process_get(key).map(std::path::PathBuf::from)
+        }));
+    }
+    if let Some(process) = state.try_borrow::<NodeProcessState>()
+        && let Some(env) = process.env.as_ref()
+    {
+        let env = env.clone();
+        return lossy_path_string(tmpdir_with_lookup(|key| {
+            env.get(key).cloned().map(std::path::PathBuf::from)
+        }));
+    }
+    lossy_path_string(tmpdir())
 }
 
 #[op2]
@@ -2237,17 +2344,35 @@ struct OsUserInfoDto {
     shell: Option<String>,
 }
 
+/// Flat `[name, address, netmask, family, mac, internal, cidr, scopeId]`
+/// row, grouped by interface name in host enumeration order (NOS-15/NOS-19).
+type OsNetworkInterfaceRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    bool,
+    Option<String>,
+    Option<u32>,
+);
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct OsNetworkInterfaceDto {
-    name: String,
-    address: String,
-    netmask: String,
-    family: String,
-    mac: String,
-    internal: bool,
-    cidr: Option<String>,
-    scope_id: Option<u32>,
+struct OsCpuTimesDto {
+    user: u64,
+    nice: u64,
+    sys: u64,
+    idle: u64,
+    irq: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OsCpuDto {
+    model: String,
+    speed: u64,
+    times: OsCpuTimesDto,
 }
 
 #[op2]
@@ -2265,21 +2390,123 @@ fn op_node_os_user_info() -> Result<OsUserInfoDto, NodeOpError> {
 
 #[op2]
 #[serde]
-fn op_node_os_network_interfaces() -> Result<Vec<OsNetworkInterfaceDto>, NodeOpError> {
-    let rows = os_network_interfaces().map_err(NodeOpError::from_core)?;
-    Ok(rows
+fn op_node_os_network_interfaces() -> Result<Vec<OsNetworkInterfaceRow>, NodeOpError> {
+    let groups = os_network_interfaces_grouped().map_err(NodeOpError::from_core)?;
+    let mut rows = Vec::new();
+    for (name, infos) in groups {
+        for info in infos {
+            rows.push((
+                name.clone(),
+                info.address,
+                info.netmask,
+                info.family.to_owned(),
+                info.mac,
+                info.internal,
+                info.cidr,
+                info.scope_id,
+            ));
+        }
+    }
+    Ok(rows)
+}
+
+#[op2]
+#[serde]
+fn op_node_os_cpus() -> Vec<OsCpuDto> {
+    os_cpu_infos()
         .into_iter()
-        .map(|row| OsNetworkInterfaceDto {
-            name: row.name,
-            address: row.address,
-            netmask: row.netmask,
-            family: row.family.to_owned(),
-            mac: row.mac,
-            internal: row.internal,
-            cidr: row.cidr,
-            scope_id: row.scope_id,
+        .map(|info| OsCpuDto {
+            speed: if info.speed_mhz.is_finite() && info.speed_mhz > 0.0 {
+                info.speed_mhz.round() as u64
+            } else {
+                0
+            },
+            model: info.model,
+            times: OsCpuTimesDto {
+                user: info.user_ms,
+                nice: info.nice_ms,
+                sys: info.sys_ms,
+                idle: info.idle_ms,
+                irq: info.irq_ms,
+            },
         })
-        .collect())
+        .collect()
+}
+
+#[op2(fast)]
+#[number]
+fn op_node_os_totalmem() -> u64 {
+    os_totalmem()
+}
+
+#[op2(fast)]
+#[number]
+fn op_node_os_freemem() -> u64 {
+    os_freemem()
+}
+
+#[op2(fast)]
+#[number]
+fn op_node_os_available_memory() -> u64 {
+    match vaeljs_std::os::sysinfo::memory() {
+        Ok(memory) => memory.available_bytes,
+        Err(_) => os_freemem(),
+    }
+}
+
+#[op2(fast)]
+fn op_node_os_uptime() -> f64 {
+    os_uptime()
+}
+
+#[op2]
+#[serde]
+fn op_node_os_loadavg() -> Vec<f64> {
+    os_loadavg().to_vec()
+}
+
+#[op2]
+#[string]
+fn op_node_os_version() -> String {
+    os_version()
+}
+
+fn errno_code_str(raw: Option<i32>) -> &'static str {
+    match raw {
+        Some(1) => "EPERM",
+        Some(2) => "ENOENT",
+        Some(3) => "ESRCH",
+        Some(4) => "EINTR",
+        Some(5) => "EIO",
+        Some(11) => "EAGAIN",
+        Some(13) => "EACCES",
+        Some(22) => "EINVAL",
+        _ => "EIO",
+    }
+}
+
+fn errno_op_error(err: NodeCoreError, context: &str) -> NodeOpError {
+    let source = match &err {
+        NodeCoreError::PermissionDenied { source }
+        | NodeCoreError::NotFound { source }
+        | NodeCoreError::Io { source, .. } => Some(source),
+        _ => None,
+    };
+    if let Some(source) = source {
+        let code = errno_code_str(source.raw_os_error());
+        return NodeOpError::new("Error", Some(code), format!("{context}: {source}"));
+    }
+    NodeOpError::from_core(err)
+}
+
+#[op2(fast)]
+fn op_node_os_get_priority(#[smi] pid: i32) -> Result<i32, NodeOpError> {
+    os_get_priority(pid).map_err(|err| errno_op_error(err, "uv_os_getpriority"))
+}
+
+#[op2(fast)]
+fn op_node_os_set_priority(#[smi] pid: i32, #[smi] priority: i32) -> Result<(), NodeOpError> {
+    os_set_priority(pid, priority).map_err(|err| errno_op_error(err, "uv_os_setpriority"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2309,6 +2536,17 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
                 std::io::stderr().is_terminal(),
             )
         };
+    // Custom embedder stdin (vael:stdio) is not a terminal unless forced (NTTY-01).
+    let custom_stdin_terminal = state
+        .try_borrow::<vaeljs_builtins::stdio::Stdin>()
+        .map(|stdin| stdin.is_terminal());
+    let forced_tty = state
+        .try_borrow::<crate::host_bridge::HostIoSinks>()
+        .and_then(|sinks| sinks.force_tty);
+    let stdin_is_tty = match forced_tty {
+        Some(forced) => forced,
+        None => custom_stdin_terminal.unwrap_or_else(|| std::io::stdin().is_terminal()),
+    };
     #[cfg(feature = "native-addons")]
     let napi = state
         .try_borrow::<NativeAddonsAllowed>()
@@ -2330,7 +2568,7 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
             vjs: env!("CARGO_PKG_VERSION"),
             v8: v8::VERSION_STRING,
         },
-        stdin_is_tty: std::io::stdin().is_terminal(),
+        stdin_is_tty,
         stdout_is_tty,
         stderr_is_tty,
         has_unix_identity: process_identity_available(),
@@ -2595,6 +2833,576 @@ fn op_node_process_exit<'s, 'i>(
         guard.exit_notify.notify_waiters();
     }
     scope.terminate_execution();
+}
+
+#[op2]
+#[serde]
+fn op_node_process_hrtime_parts() -> (u64, u64) {
+    hrtime_parts()
+}
+
+#[op2]
+#[serde]
+fn op_node_process_env_version(state: &mut OpState) -> u64 {
+    state
+        .try_borrow::<crate::runtime::WorkerEnvStore>()
+        .map(|store| store.version())
+        .unwrap_or(0)
+}
+
+#[op2(fast)]
+fn op_node_process_ppid() -> u32 {
+    process_ppid()
+}
+
+#[op2(fast)]
+fn op_node_process_umask(
+    state: &mut OpState,
+    scope: &mut v8::PinScope<'_, '_>,
+    code: v8::Local<'_, v8::Value>,
+) -> Result<u32, NodeOpError> {
+    let mask = if code.is_null() || code.is_undefined() {
+        None
+    } else {
+        Some(
+            code.uint32_value(scope)
+                .ok_or_else(|| NodeOpError::type_err("umask must be a number"))?,
+        )
+    };
+    let is_worker = process_is_worker(state);
+    if mask.is_some() && is_worker {
+        return Err(worker_unsupported(
+            "Setting process.umask() is not supported in workers",
+        ));
+    }
+    process_umask_for_role_fn(is_worker, mask).map_err(|err| errno_op_error(err, "umask"))
+}
+
+#[op2(fast)]
+fn op_node_process_kill(#[smi] pid: i32, #[smi] signal: i32) -> Result<(), NodeOpError> {
+    process_kill_fn(pid, signal).map_err(|err| errno_op_error(err, "kill"))
+}
+
+#[op2(fast)]
+fn op_node_process_setuid(state: &mut OpState, uid: u32) -> Result<(), NodeOpError> {
+    if process_is_worker(state) {
+        return Err(worker_unsupported(
+            "process.setuid() is not supported in workers",
+        ));
+    }
+    process_setuid(uid).map_err(|err| errno_op_error(err, "setuid"))
+}
+
+#[op2(fast)]
+fn op_node_process_setuid_by_name(
+    state: &mut OpState,
+    #[string] name: String,
+) -> Result<(), NodeOpError> {
+    if process_is_worker(state) {
+        return Err(worker_unsupported(
+            "process.setuid() is not supported in workers",
+        ));
+    }
+    process_setuid_by_name(&name).map_err(|err| errno_op_error(err, "setuid"))
+}
+
+#[op2(fast)]
+fn op_node_process_seteuid(state: &mut OpState, uid: u32) -> Result<(), NodeOpError> {
+    if process_is_worker(state) {
+        return Err(worker_unsupported(
+            "process.seteuid() is not supported in workers",
+        ));
+    }
+    process_seteuid(uid).map_err(|err| errno_op_error(err, "seteuid"))
+}
+
+#[op2(fast)]
+fn op_node_process_setgid(state: &mut OpState, gid: u32) -> Result<(), NodeOpError> {
+    if process_is_worker(state) {
+        return Err(worker_unsupported(
+            "process.setgid() is not supported in workers",
+        ));
+    }
+    process_setgid(gid).map_err(|err| errno_op_error(err, "setgid"))
+}
+
+#[op2(fast)]
+fn op_node_process_setgid_by_name(
+    state: &mut OpState,
+    #[string] name: String,
+) -> Result<(), NodeOpError> {
+    if process_is_worker(state) {
+        return Err(worker_unsupported(
+            "process.setgid() is not supported in workers",
+        ));
+    }
+    process_setgid_by_name(&name).map_err(|err| errno_op_error(err, "setgid"))
+}
+
+#[op2(fast)]
+fn op_node_process_setegid(state: &mut OpState, gid: u32) -> Result<(), NodeOpError> {
+    if process_is_worker(state) {
+        return Err(worker_unsupported(
+            "process.setegid() is not supported in workers",
+        ));
+    }
+    process_setegid(gid).map_err(|err| errno_op_error(err, "setegid"))
+}
+
+#[op2]
+fn op_node_process_setgroups(
+    state: &mut OpState,
+    #[serde] groups: Vec<u32>,
+) -> Result<(), NodeOpError> {
+    if process_is_worker(state) {
+        return Err(worker_unsupported(
+            "process.setgroups() is not supported in workers",
+        ));
+    }
+    process_setgroups(&groups).map_err(|err| errno_op_error(err, "setgroups"))
+}
+
+#[op2(fast)]
+fn op_node_process_initgroups(
+    state: &mut OpState,
+    #[string] user: String,
+    gid: u32,
+) -> Result<(), NodeOpError> {
+    if process_is_worker(state) {
+        return Err(worker_unsupported(
+            "process.initgroups() is not supported in workers",
+        ));
+    }
+    process_initgroups(&user, gid).map_err(|err| errno_op_error(err, "initgroups"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessResourceUsageDto {
+    #[serde(rename = "userCPUTime")]
+    user_cpu_time: u64,
+    #[serde(rename = "systemCPUTime")]
+    system_cpu_time: u64,
+    #[serde(rename = "maxRSS")]
+    max_rss: u64,
+    shared_memory_size: u64,
+    unshared_data_size: u64,
+    unshared_stack_size: u64,
+    minor_page_fault: u64,
+    major_page_fault: u64,
+    swapped_out: u64,
+    fs_read: u64,
+    fs_write: u64,
+    ipc_sent: u64,
+    ipc_received: u64,
+    signals_count: u64,
+    voluntary_context_switches: u64,
+    involuntary_context_switches: u64,
+}
+
+#[op2]
+#[serde]
+fn op_node_process_resource_usage() -> ProcessResourceUsageDto {
+    let usage = process_resource_usage();
+    ProcessResourceUsageDto {
+        user_cpu_time: usage.user_cpu_time_us,
+        system_cpu_time: usage.system_cpu_time_us,
+        max_rss: usage.max_rss,
+        shared_memory_size: usage.shared_memory_size,
+        unshared_data_size: usage.unshared_data_size,
+        unshared_stack_size: usage.unshared_stack_size,
+        minor_page_fault: usage.minor_page_faults,
+        major_page_fault: usage.major_page_faults,
+        swapped_out: usage.swapped_out,
+        fs_read: usage.fs_read,
+        fs_write: usage.fs_write,
+        ipc_sent: usage.ipc_sent,
+        ipc_received: usage.ipc_received,
+        signals_count: usage.signals_count,
+        voluntary_context_switches: usage.voluntary_context_switches,
+        involuntary_context_switches: usage.involuntary_context_switches,
+    }
+}
+
+#[op2(fast)]
+#[number]
+fn op_node_process_rss() -> u64 {
+    process_resident_bytes()
+}
+
+#[op2]
+#[serde]
+fn op_node_process_thread_cpu_usage() -> (u64, u64) {
+    process_thread_cpu_times()
+}
+
+#[op2(fast)]
+#[number]
+fn op_node_process_constrained_memory() -> u64 {
+    process_constrained_memory()
+}
+
+#[op2(fast)]
+fn op_node_process_abort(state: &mut OpState) -> Result<(), NodeOpError> {
+    if process_is_worker(state) {
+        return Err(worker_unsupported(
+            "process.abort() is not supported in workers",
+        ));
+    }
+    vaeljs_node_core::tty::restore_all_raw_modes();
+    std::process::abort()
+}
+
+// ---------------------------------------------------------------------------
+// tty + stdin ops
+// ---------------------------------------------------------------------------
+
+#[op2]
+#[serde]
+fn op_node_tty_window_size(state: &mut OpState, fd: f64) -> Option<(u16, u16)> {
+    let fd = validated_tty_fd(fd)?;
+    if tty_fd_blocked_by_custom_io(state, fd) {
+        return None;
+    }
+    vaeljs_node_core::tty::window_size(i64::from(fd))
+}
+
+#[op2(fast)]
+fn op_node_tty_set_raw_mode(state: &mut OpState, fd: f64, raw: bool) -> bool {
+    let Some(fd) = validated_tty_fd(fd) else {
+        return false;
+    };
+    if tty_fd_blocked_by_custom_io(state, fd) {
+        return false;
+    }
+    if raw {
+        // Per-isolate stream counting: acquire the one global lease only
+        // on this isolate's 0 -> 1 transition; further streams sharing the
+        // fd just increment the local count.
+        let Some(process) = state.try_borrow_mut::<NodeProcessState>() else {
+            return vaeljs_node_core::tty::acquire_raw_mode(fd);
+        };
+        let existing = process.raw_mode_fds.get(&fd).copied().unwrap_or(0);
+        if existing == 0 && !vaeljs_node_core::tty::acquire_raw_mode(fd) {
+            return false;
+        }
+        let count = process.raw_mode_fds.entry(fd).or_insert(0);
+        match count.checked_add(1) {
+            Some(next) => {
+                *count = next;
+                true
+            }
+            None => false,
+        }
+    } else {
+        // Only this isolate's own acquisitions count: decrement if held,
+        // and release the global lease only when the count reaches zero.
+        // A sibling isolate with count 0 is a no-op.
+        let held = state
+            .try_borrow::<NodeProcessState>()
+            .map(|process| process.raw_mode_fds.get(&fd).copied().unwrap_or(0))
+            .unwrap_or(0);
+        if held == 0 {
+            return true;
+        }
+        if held > 1 {
+            if let Some(process) = state.try_borrow_mut::<NodeProcessState>()
+                && let Some(count) = process.raw_mode_fds.get_mut(&fd)
+            {
+                *count -= 1;
+            }
+            return true;
+        }
+        let ok = vaeljs_node_core::tty::release_raw_mode_lease(fd);
+        if ok && let Some(process) = state.try_borrow_mut::<NodeProcessState>() {
+            process.raw_mode_fds.remove(&fd);
+        }
+        ok
+    }
+}
+
+#[op2(fast)]
+fn op_node_tty_restore_all_raw_modes(state: &mut OpState) -> bool {
+    // Release only this isolate's leases; a sibling isolate's raw mode
+    // must survive this runtime's exit.
+    if let Some(process) = state.try_borrow_mut::<NodeProcessState>() {
+        process.release_raw_mode_leases();
+    }
+    true
+}
+
+#[op2]
+fn op_node_tty_read<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    fd: f64,
+    #[smi] max_bytes: i32,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let fd = validated_tty_fd(fd)?;
+    if tty_fd_blocked_by_custom_io(state, fd) {
+        return None;
+    }
+    let cap = usize::try_from(max_bytes.max(0))
+        .unwrap_or(0)
+        .min(1024 * 1024);
+    let bytes = vaeljs_node_core::tty::read_fd_polled(fd, cap)?;
+    let len = bytes.len();
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    let array = v8::Uint8Array::new(scope, buffer, 0, len).unwrap();
+    Some(array.into())
+}
+
+#[op2(nofast)]
+fn op_node_tty_write<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    fd: f64,
+    data: v8::Local<'s, v8::Value>,
+) -> Result<(), NodeOpError> {
+    let bytes = read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
+    let Some(fd) = validated_tty_fd(fd) else {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ENOTTY"),
+            "fd is not a terminal",
+        ));
+    };
+    if tty_fd_blocked_by_custom_io(state, fd) {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ENOTTY"),
+            "fd is owned by a custom host I/O sink",
+        ));
+    }
+    vaeljs_node_core::tty::write_fd(fd, &bytes)
+        .map(|_| ())
+        .map_err(NodeOpError::from_core)
+}
+
+#[op2]
+fn op_node_process_read_stdin<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    #[smi] max_bytes: i32,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let cap = usize::try_from(max_bytes.max(0))
+        .unwrap_or(0)
+        .min(1024 * 1024);
+    if cap == 0 {
+        return None;
+    }
+    let bytes = if let Some(stdin) = state.try_borrow::<vaeljs_builtins::stdio::Stdin>() {
+        // Host stdin can block forever on a terminal/pipe; only read when
+        // the descriptor is already readable. Custom embedder readers
+        // (in-memory cursors etc.) are read directly.
+        if stdin.is_host_stdin() && !vaeljs_node_core::tty::poll_readable(0, 0) {
+            return None;
+        }
+        match stdin.read(cap) {
+            Ok(bytes) => bytes,
+            Err(_) => return None,
+        }
+    } else {
+        // No embedder stdin installed: gate fd 0 with a zero-timeout poll
+        // so the JS thread never blocks, then read via std::io stdin (this
+        // path serves piped stdin, which is not a TTY).
+        if !vaeljs_node_core::tty::poll_readable(0, 0) {
+            return None;
+        }
+        use std::io::Read as _;
+        let handle = std::io::stdin();
+        let mut buf = vec![0u8; cap];
+        match handle.lock().read(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                buf
+            }
+            Err(_) => return None,
+        }
+    };
+    let len = bytes.len();
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    let array = v8::Uint8Array::new(scope, buffer, 0, len).unwrap();
+    Some(array.into())
+}
+
+#[op2(nofast)]
+fn op_node_process_write_stdout_string(
+    state: &mut OpState,
+    #[string] text: String,
+) -> Result<(), NodeOpError> {
+    write_stdout_text(state, true, &text)
+}
+
+#[op2(nofast)]
+fn op_node_process_write_stderr_string(
+    state: &mut OpState,
+    #[string] text: String,
+) -> Result<(), NodeOpError> {
+    write_stdout_text(state, false, &text)
+}
+
+fn write_stdout_text(state: &mut OpState, stdout: bool, text: &str) -> Result<(), NodeOpError> {
+    if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>() {
+        let result = if stdout {
+            sinks.write_stdout(text.as_bytes())
+        } else {
+            sinks.write_stderr(text.as_bytes())
+        };
+        return result.map_err(|err| {
+            NodeOpError::new(
+                "Error",
+                Some(errno_code_str(err.raw_os_error())),
+                err.to_string(),
+            )
+        });
+    }
+    if stdout {
+        write_stdout(text.as_bytes())
+            .map(|_| ())
+            .map_err(NodeOpError::from_core)
+    } else {
+        write_stderr(text.as_bytes())
+            .map(|_| ())
+            .map_err(NodeOpError::from_core)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// process lifecycle + signals
+// ---------------------------------------------------------------------------
+
+#[op2(fast)]
+fn op_node_process_register_lifecycle<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    hooks: v8::Local<'s, v8::Object>,
+) {
+    let read_fn = |name: &str| -> Option<v8::Global<v8::Function>> {
+        let key = v8::String::new(scope, name)?;
+        let value = hooks.get(scope, key.into())?;
+        let func = v8::Local::<v8::Function>::try_from(value).ok()?;
+        Some(v8::Global::new(scope, func))
+    };
+    let lifecycle = state.borrow_mut::<crate::runtime::ProcessLifecycleState>();
+    lifecycle.finish = read_fn("finish");
+    lifecycle.finish_fatal = read_fn("finishFatal");
+    lifecycle.signal = read_fn("signal");
+    lifecycle.unhandled = read_fn("unhandled");
+}
+
+/// Dispatches an unhandled rejection to the JS `node:process` listeners
+/// through the privately registered lifecycle hook (never a guest-visible
+/// property on the `process` object).
+#[op2(nofast)]
+fn op_node_process_dispatch_unhandled<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    reason: v8::Local<'s, v8::Value>,
+    promise: v8::Local<'s, v8::Value>,
+) -> bool {
+    let func_global = {
+        let borrowed = state.borrow::<crate::runtime::ProcessLifecycleState>();
+        borrowed.unhandled.clone()
+    };
+    let Some(func_global) = func_global else {
+        return false;
+    };
+    let func = v8::Local::new(scope, &func_global);
+    let receiver = v8::undefined(scope);
+    match func.call(scope, receiver.into(), &[reason, promise]) {
+        Some(value) => value.is_true(),
+        None => false,
+    }
+}
+
+#[op2(fast)]
+fn op_node_process_signal_subscribe(state: &mut OpState, #[string] name: String) -> bool {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    {
+        if crate::worker_threads::is_worker() {
+            return false;
+        }
+        let Some(signal) = vaeljs_std::os::signals::Signal::from_name(&name) else {
+            return false;
+        };
+        // Already subscribed for this signal: don't churn dispatcher slots.
+        if state
+            .borrow::<crate::runtime::ProcessSignalState>()
+            .subscriptions
+            .contains_key(&name)
+        {
+            return true;
+        }
+        // Borrow the shared wake state first, then subscribe.
+        let (pending, notify, alive) = {
+            let signals = state.borrow::<crate::runtime::ProcessSignalState>();
+            (
+                std::sync::Arc::clone(&signals.pending),
+                std::sync::Arc::clone(&signals.notify),
+                std::sync::Arc::clone(&signals.alive),
+            )
+        };
+        let callback_pending = std::sync::Arc::clone(&pending);
+        let callback_notify = std::sync::Arc::clone(&notify);
+        let callback_alive = std::sync::Arc::clone(&alive);
+        match vaeljs_std::os::signals::subscribe(
+            signal,
+            std::sync::Arc::new(move |sig| {
+                if !callback_alive.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                // Bounded queue of Copy signal tags: no per-signal String
+                // allocation, and a signal flood cannot grow memory.
+                let mut pending = callback_pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if pending.len() < crate::runtime::MAX_PENDING_PROCESS_SIGNALS {
+                    pending.push_back(sig);
+                }
+                drop(pending);
+                callback_notify.notify_waiters();
+            }),
+        ) {
+            Ok(subscription) => {
+                state
+                    .borrow_mut::<crate::runtime::ProcessSignalState>()
+                    .subscriptions
+                    .insert(name, subscription);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+    {
+        let _ = (state, name);
+        false
+    }
+}
+
+#[op2(fast)]
+fn op_node_process_signal_unsubscribe(state: &mut OpState, #[string] name: String) -> bool {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    {
+        state
+            .borrow_mut::<crate::runtime::ProcessSignalState>()
+            .subscriptions
+            .remove(&name)
+            .is_some()
+    }
+    #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+    {
+        let _ = (state, name);
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7890,6 +8698,15 @@ deno_core::extension!(
         op_node_os_dev_null,
         op_node_os_user_info,
         op_node_os_network_interfaces,
+        op_node_os_cpus,
+        op_node_os_totalmem,
+        op_node_os_freemem,
+        op_node_os_available_memory,
+        op_node_os_uptime,
+        op_node_os_loadavg,
+        op_node_os_version,
+        op_node_os_get_priority,
+        op_node_os_set_priority,
         op_node_process_info,
         op_node_process_exec_path,
         op_node_process_write_stdout,
@@ -7912,6 +8729,31 @@ deno_core::extension!(
         op_node_process_get_exit_code,
         op_node_process_set_exit_code,
         op_node_process_exit,
+        op_node_process_hrtime_parts,
+        op_node_process_env_version,
+        op_node_process_ppid,
+        op_node_process_umask,
+        op_node_process_kill,
+        op_node_process_setuid,
+        op_node_process_setuid_by_name,
+        op_node_process_seteuid,
+        op_node_process_setgid,
+        op_node_process_setgid_by_name,
+        op_node_process_setegid,
+        op_node_process_setgroups,
+        op_node_process_initgroups,
+        op_node_process_resource_usage,
+        op_node_process_rss,
+        op_node_process_abort,
+        op_node_process_thread_cpu_usage,
+        op_node_process_constrained_memory,
+        op_node_process_dispatch_unhandled,
+        op_node_process_read_stdin,
+        op_node_process_write_stdout_string,
+        op_node_process_write_stderr_string,
+        op_node_process_register_lifecycle,
+        op_node_process_signal_subscribe,
+        op_node_process_signal_unsubscribe,
         op_node_reject_sab,
         op_node_buffer_encode,
         op_node_buffer_encode_utf16,
@@ -8098,6 +8940,11 @@ deno_core::extension!(
         op_node_web_fetch_read,
         op_node_web_fetch_cancel,
         op_node_tty_isatty,
+        op_node_tty_window_size,
+        op_node_tty_set_raw_mode,
+        op_node_tty_restore_all_raw_modes,
+        op_node_tty_read,
+        op_node_tty_write,
         op_node_dgram_create,
         op_node_dgram_close,
         op_node_dgram_ip_family,
@@ -8260,6 +9107,13 @@ const OS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("constants"),
     ascii_str!("userInfo"),
     ascii_str!("networkInterfaces"),
+    ascii_str!("totalmem"),
+    ascii_str!("freemem"),
+    ascii_str!("uptime"),
+    ascii_str!("loadavg"),
+    ascii_str!("version"),
+    ascii_str!("getPriority"),
+    ascii_str!("setPriority"),
 ];
 
 const PROCESS_EXPORTS: &[FastStaticString] = &[
@@ -8303,6 +9157,45 @@ const PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("sourceMapsEnabled"),
     ascii_str!("setSourceMapsEnabled"),
     ascii_str!("emitWarning"),
+    ascii_str!("ppid"),
+    ascii_str!("umask"),
+    ascii_str!("memoryUsage"),
+    ascii_str!("cpuUsage"),
+    ascii_str!("resourceUsage"),
+    ascii_str!("threadCpuUsage"),
+    ascii_str!("availableMemory"),
+    ascii_str!("constrainedMemory"),
+    ascii_str!("release"),
+    ascii_str!("config"),
+    ascii_str!("allowedNodeEnvironmentFlags"),
+    ascii_str!("title"),
+    ascii_str!("kill"),
+    ascii_str!("abort"),
+    ascii_str!("reallyExit"),
+    ascii_str!("openStdin"),
+    ascii_str!("loadEnvFile"),
+    ascii_str!("hasUncaughtExceptionCaptureCallback"),
+    ascii_str!("setUncaughtExceptionCaptureCallback"),
+    ascii_str!("addUncaughtExceptionCaptureCallback"),
+    ascii_str!("getActiveResourcesInfo"),
+    ascii_str!("debugPort"),
+    ascii_str!("binding"),
+    ascii_str!("execve"),
+    ascii_str!("moduleLoadList"),
+    ascii_str!("ref"),
+    ascii_str!("unref"),
+    ascii_str!("channel"),
+    ascii_str!("permission"),
+    ascii_str!("report"),
+    ascii_str!("setuid"),
+    ascii_str!("seteuid"),
+    ascii_str!("setgid"),
+    ascii_str!("setegid"),
+    ascii_str!("setgroups"),
+    ascii_str!("initgroups"),
+    ascii_str!("prependListener"),
+    ascii_str!("prependOnceListener"),
+    ascii_str!("rawListeners"),
 ];
 
 const FS_EXPORTS: &[FastStaticString] = &[
@@ -9909,6 +10802,15 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         osDevNull: ops.op_node_os_dev_null,
         osUserInfo: ops.op_node_os_user_info,
         osNetworkInterfaces: ops.op_node_os_network_interfaces,
+        osCpus: ops.op_node_os_cpus,
+        osTotalmem: ops.op_node_os_totalmem,
+        osFreemem: ops.op_node_os_freemem,
+        osAvailableMemory: ops.op_node_os_available_memory,
+        osUptime: ops.op_node_os_uptime,
+        osLoadavg: ops.op_node_os_loadavg,
+        osVersion: ops.op_node_os_version,
+        osGetPriority: ops.op_node_os_get_priority,
+        osSetPriority: ops.op_node_os_set_priority,
         processInfo: ops.op_node_process_info,
         nativeOpen: ops.op_vael_native_open,
         processExecPath: ops.op_node_process_exec_path,
@@ -9932,6 +10834,30 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         processGetExitCode: ops.op_node_process_get_exit_code,
         processSetExitCode: ops.op_node_process_set_exit_code,
         processExit: ops.op_node_process_exit,
+        processHrtimeParts: ops.op_node_process_hrtime_parts,
+        processEnvVersion: ops.op_node_process_env_version,
+        processPpid: ops.op_node_process_ppid,
+        processUmask: ops.op_node_process_umask,
+        processKill: ops.op_node_process_kill,
+        processSetuid: ops.op_node_process_setuid,
+        processSetuidByName: ops.op_node_process_setuid_by_name,
+        processSeteuid: ops.op_node_process_seteuid,
+        processSetgid: ops.op_node_process_setgid,
+        processSetgidByName: ops.op_node_process_setgid_by_name,
+        processSetegid: ops.op_node_process_setegid,
+        processSetgroups: ops.op_node_process_setgroups,
+        processInitgroups: ops.op_node_process_initgroups,
+        processResourceUsage: ops.op_node_process_resource_usage,
+        processRss: ops.op_node_process_rss,
+        processAbort: ops.op_node_process_abort,
+        processThreadCpuUsage: ops.op_node_process_thread_cpu_usage,
+        processConstrainedMemory: ops.op_node_process_constrained_memory,
+        processReadStdin: ops.op_node_process_read_stdin,
+        processWriteStdoutString: ops.op_node_process_write_stdout_string,
+        processWriteStderrString: ops.op_node_process_write_stderr_string,
+        processRegisterLifecycle: ops.op_node_process_register_lifecycle,
+        processSignalSubscribe: ops.op_node_process_signal_subscribe,
+        processSignalUnsubscribe: ops.op_node_process_signal_unsubscribe,
         bufferEncode: ops.op_node_buffer_encode,
         bufferEncodeUtf16: ops.op_node_buffer_encode_utf16,
         bufferCompare: ops.op_node_buffer_compare,
@@ -10170,6 +11096,20 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         utilIsSetIterator: ops.op_node_util_is_set_iterator,
         utilIsModuleNamespaceObject: ops.op_node_util_is_module_namespace_object,
         ttyIsatty: ops.op_node_tty_isatty,
+        ttyWindowSize: ops.op_node_tty_window_size,
+        ttySetRawMode: ops.op_node_tty_set_raw_mode,
+        ttyRestoreAllRawModes: ops.op_node_tty_restore_all_raw_modes,
+        ttyRead: ops.op_node_tty_read,
+        ttyWrite: ops.op_node_tty_write,
+        coreSetUnhandledPromiseRejectionHandler: (typeof Deno !== "undefined" && Deno.core && typeof Deno.core.setUnhandledPromiseRejectionHandler === "function")
+            ? Deno.core.setUnhandledPromiseRejectionHandler.bind(Deno.core)
+            : null,
+        coreSetReportExceptionCallback: (typeof Deno !== "undefined" && Deno.core && typeof Deno.core.setReportExceptionCallback === "function")
+            ? Deno.core.setReportExceptionCallback.bind(Deno.core)
+            : null,
+        coreReportUnhandledException: (typeof Deno !== "undefined" && Deno.core && typeof Deno.core.reportUnhandledException === "function")
+            ? Deno.core.reportUnhandledException.bind(Deno.core)
+            : null,
         dgramCreate: ops.op_node_dgram_create,
         dgramClose: ops.op_node_dgram_close,
         dgramIpFamily: ops.op_node_dgram_ip_family,
@@ -10488,6 +11428,12 @@ pub(crate) fn install(
     sea_assets: Option<Arc<SeaAssets>>,
     promise_hooks: &v8::Global<v8::Value>,
 ) -> Result<(), String> {
+    js.op_state()
+        .borrow_mut()
+        .put(crate::runtime::ProcessLifecycleState::default());
+    js.op_state()
+        .borrow_mut()
+        .put(crate::runtime::ProcessSignalState::new());
     js.op_state().borrow_mut().put(exit_state);
     js.op_state().borrow_mut().put(NodeProcessState::default());
     js.op_state()
@@ -10510,7 +11456,10 @@ pub(crate) fn install(
     let allow_web_crypto = !["vael:crypto", "node:crypto"].iter().any(|name| {
         vaeljs_module_policy::is_builtin_blocked(name, blocked_builtins.iter().map(String::as_str))
     });
-    let ffi_enabled = !blocked_builtins.iter().any(|name| name == "node:ffi");
+    let ffi_enabled = !vaeljs_module_policy::is_builtin_blocked(
+        "node:ffi",
+        blocked_builtins.iter().map(String::as_str),
+    );
     let blocked_json =
         serde_json::to_string(blocked_builtins).map_err(|error| error.to_string())?;
     js.execute_script(

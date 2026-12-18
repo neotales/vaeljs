@@ -481,7 +481,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
             vaeljs_builtins::path::FACTORY_SOURCE
         ))),
         "test" => Some(cached_lazy_vael!(format!(
-            "const h = (\n{}\n)(makeBag({{ __proto__: null, isNativePromise: coreIsPromise, observePromise, print, createTimer: coreCreateTimer, cancelTimer: coreCancelTimer, setUnhandledRejectionHandler, eventLoopHasMoreWork, activeWorkIds, flushUnhandledRejections: undefined }}), testIntrinsics);\nreturn makeBag({{ __proto__: null, modules: makeBag({{ __proto__: null, \"vael:test\": h.module }}), ensureHandler: h.ensureHandler }});",
+            "const h = (\n{}\n)(makeBag({{ __proto__: null, isNativePromise: coreIsPromise, observePromise, print, createTimer: coreCreateTimer, cancelTimer: coreCancelTimer, setUnhandledRejectionHandler, eventLoopHasMoreWork, activeWorkIds, flushUnhandledRejections: undefined, processDispatchUnhandled: (reason, promise) => {{ try {{ return typeof ops.op_node_process_dispatch_unhandled === \"function\" ? ops.op_node_process_dispatch_unhandled(reason, promise) : false; }} catch {{ return false; }} }} }}), testIntrinsics);\nreturn makeBag({{ __proto__: null, modules: makeBag({{ __proto__: null, \"vael:test\": h.module }}), ensureHandler: h.ensureHandler }});",
             vaeljs_builtins::test::FACTORY_SOURCE
         ))),
         "fs_acl" => Some(cached_lazy_vael!(format!(

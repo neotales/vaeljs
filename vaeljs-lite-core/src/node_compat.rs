@@ -73,9 +73,12 @@ use vaeljs_node_core::helpers::{
     random_uuid, timing_safe_equal,
 };
 use vaeljs_node_core::os::{
-    arch as os_arch, available_parallelism, cpus_count, dev_null, endianness, eol, homedir,
-    hostname, machine, network_interfaces as os_network_interfaces, os_type,
-    platform as os_platform, release as os_release, tmpdir, user_info as os_user_info,
+    arch as os_arch, available_parallelism, cpu_infos as os_cpu_infos, cpus_count, dev_null,
+    endianness, eol, freemem as os_freemem, get_priority as os_get_priority, homedir,
+    homedir_with_lookup, hostname, loadavg as os_loadavg, machine,
+    network_interfaces_grouped as os_network_interfaces_grouped, os_type, platform as os_platform,
+    release as os_release, set_priority as os_set_priority, tmpdir, tmpdir_with_lookup,
+    totalmem as os_totalmem, uptime as os_uptime, user_info as os_user_info, version as os_version,
 };
 use vaeljs_node_core::path::{
     MAX_AGGREGATE_PATH_BYTES, MAX_SINGLE_PATH_BYTES, ParsedPath, Style, basename, delimiter,
@@ -83,10 +86,16 @@ use vaeljs_node_core::path::{
     relative_with_cwd_and_env, resolve_with_env_lookup, sep, to_namespaced_path_with_cwd_and_env,
 };
 use vaeljs_node_core::process::{
-    chdir, cwd, egid as process_egid, env_entries, env_get, euid as process_euid, exec_path,
-    gid as process_gid, groups as process_groups, hrtime_nanos,
-    identity_available as process_identity_available, pid, uid as process_uid, write_stderr,
-    write_stdout,
+    chdir, constrained_memory as process_constrained_memory, cwd, egid as process_egid,
+    env_entries, env_get, euid as process_euid, exec_path, gid as process_gid,
+    groups as process_groups, hrtime_nanos, hrtime_parts,
+    identity_available as process_identity_available, initgroups as process_initgroups,
+    kill as process_kill_fn, pid, ppid as process_ppid, resident_bytes as process_resident_bytes,
+    resource_usage as process_resource_usage, setegid as process_setegid,
+    seteuid as process_seteuid, setgid as process_setgid, setgid_by_name as process_setgid_by_name,
+    setgroups as process_setgroups, setuid as process_setuid,
+    setuid_by_name as process_setuid_by_name, thread_cpu_times as process_thread_cpu_times,
+    uid as process_uid, umask_for_role as process_umask_for_role_fn, write_stderr, write_stdout,
 };
 use vaeljs_node_core::tty::isatty as tty_isatty;
 use vaeljs_node_core::url::{
@@ -118,6 +127,51 @@ use crate::native::{
     with_uint8_array_bytes, with_uint8_array_bytes_mut, with_uint8_array_bytes_non_shared,
 };
 use crate::runtime::ProcessExitState;
+
+fn errno_code_str(raw: Option<i32>) -> &'static str {
+    match raw {
+        Some(1) => "EPERM",
+        Some(2) => "ENOENT",
+        Some(3) => "ESRCH",
+        Some(4) => "EINTR",
+        Some(5) => "EIO",
+        Some(11) => "EAGAIN",
+        Some(13) => "EACCES",
+        Some(22) => "EINVAL",
+        _ => "EIO",
+    }
+}
+
+fn throw_errno_error<'js>(
+    ctx: &Ctx<'js>,
+    err: vaeljs_node_core::NodeCoreError,
+    context: &str,
+) -> rquickjs::Error {
+    use vaeljs_node_core::NodeCoreError;
+    let source = match &err {
+        NodeCoreError::PermissionDenied { source }
+        | NodeCoreError::NotFound { source }
+        | NodeCoreError::Io { source, .. } => Some(source),
+        _ => None,
+    };
+    if let Some(source) = source {
+        let code = errno_code_str(source.raw_os_error());
+        return throw_with_code(
+            ctx,
+            Some("Error"),
+            Some(code),
+            &format!("{context}: {source}"),
+        );
+    }
+    throw_core_error(ctx, err)
+}
+
+/// Clears any pending QuickJS exception without formatting it.
+pub(super) fn clear_pending_exception(ctx: &Ctx<'_>) {
+    if ctx.has_exception() {
+        let _ = ctx.catch();
+    }
+}
 
 const MAX_CHILD_ARGS: usize = 4096;
 const MAX_CHILD_ENV: usize = 4096;
@@ -161,6 +215,13 @@ const OS_EXPORTS: &[&str] = &[
     "constants",
     "userInfo",
     "networkInterfaces",
+    "totalmem",
+    "freemem",
+    "uptime",
+    "loadavg",
+    "version",
+    "getPriority",
+    "setPriority",
 ];
 
 #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
@@ -216,6 +277,45 @@ const PROCESS_EXPORTS: &[&str] = &[
     "sourceMapsEnabled",
     "setSourceMapsEnabled",
     "emitWarning",
+    "ppid",
+    "umask",
+    "memoryUsage",
+    "cpuUsage",
+    "resourceUsage",
+    "threadCpuUsage",
+    "availableMemory",
+    "constrainedMemory",
+    "release",
+    "config",
+    "allowedNodeEnvironmentFlags",
+    "title",
+    "kill",
+    "abort",
+    "reallyExit",
+    "openStdin",
+    "loadEnvFile",
+    "hasUncaughtExceptionCaptureCallback",
+    "setUncaughtExceptionCaptureCallback",
+    "addUncaughtExceptionCaptureCallback",
+    "getActiveResourcesInfo",
+    "debugPort",
+    "binding",
+    "execve",
+    "moduleLoadList",
+    "ref",
+    "unref",
+    "channel",
+    "permission",
+    "report",
+    "setuid",
+    "seteuid",
+    "setgid",
+    "setegid",
+    "setgroups",
+    "initgroups",
+    "prependListener",
+    "prependOnceListener",
+    "rawListeners",
 ];
 
 const FS_EXPORTS: &[&str] = &[
@@ -1327,7 +1427,7 @@ const HTTP2_EXPORTS: &[&str] = &[
     "Http2ServerResponse",
 ];
 
-const TTY_EXPORTS: &[&str] = &["WriteStream", "isatty"];
+const TTY_EXPORTS: &[&str] = &["ReadStream", "WriteStream", "isatty"];
 const MODULE_EXPORTS: &[&str] = &[
     "Module",
     "_cache",
@@ -1375,6 +1475,18 @@ const CONSOLE_EXPORTS: &[&str] = &[
 /// Context-local native state holding the cached `node:*` module objects,
 /// bounded open file descriptor table, open incremental digest table, and open
 /// symmetric cipher table.
+/// Lifecycle dispatchers captured by `processRegisterLifecycle` before
+/// [`NodeCompatState`] itself is stored as context userdata; moved into
+/// the state at construction time.
+pub(super) struct PendingProcessLifecycle {
+    // (fields below)
+    pub(super) uncaught: RefCell<Option<Persistent<Function<'static>>>>,
+    pub(super) unhandled: RefCell<Option<Persistent<Function<'static>>>>,
+    pub(super) finish: RefCell<Option<Persistent<Function<'static>>>>,
+    pub(super) finish_fatal: RefCell<Option<Persistent<Function<'static>>>>,
+    pub(super) signal: RefCell<Option<Persistent<Function<'static>>>>,
+}
+
 pub(super) struct NodeCompatState {
     pub(super) path: Persistent<Object<'static>>,
     pub(super) path_posix: Persistent<Object<'static>>,
@@ -1461,6 +1573,30 @@ pub(super) struct NodeCompatState {
     /// `Arc` the host closures capture, kept here so `Drop` can clear
     /// the OS subscription when the context goes away.
     trace_sigint: Option<Arc<LiteTraceSigIntState>>,
+    /// JS lifecycle dispatchers registered by the node:process factory.
+    pub(super) lifecycle_uncaught: RefCell<Option<Persistent<Function<'static>>>>,
+    pub(super) lifecycle_unhandled: RefCell<Option<Persistent<Function<'static>>>>,
+    pub(super) lifecycle_finish: RefCell<Option<Persistent<Function<'static>>>>,
+    pub(super) lifecycle_finish_fatal: RefCell<Option<Persistent<Function<'static>>>>,
+    pub(super) lifecycle_signal: RefCell<Option<Persistent<Function<'static>>>>,
+    /// Embedder stdin sink shared with the node:process stdin reader.
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    pub(super) custom_stdin: Option<vaeljs_builtins::stdio::Stdin>,
+    /// OS signals delivered by the vaeljs-std dispatcher thread (bounded
+    /// queue of Copy tags; see `MAX_PENDING_PROCESS_SIGNALS`).
+    pub(super) signal_pending: std::sync::Arc<
+        std::sync::Mutex<std::collections::VecDeque<vaeljs_std::os::signals::Signal>>,
+    >,
+    /// Raw-mode stream acquisitions held by this runtime (SEC-H3), mapping
+    /// each fd to this runtime's stream count. This runtime holds exactly
+    /// one global raw-mode lease per fd (acquired on the `0 -> 1`
+    /// transition), regardless of how many streams share the fd, so
+    /// closing one stream never restores the terminal while another in
+    /// this runtime still needs raw mode.
+    pub(super) raw_mode_fds: RefCell<std::collections::HashMap<i32, usize>>,
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    pub(super) signal_subscriptions:
+        RefCell<std::collections::HashMap<String, vaeljs_std::os::signals::Subscription>>,
     pub(super) fd_table: Arc<FdTable>,
     pub(super) digest_table: RefCell<DigestTable>,
     pub(super) cipher_table: RefCell<CipherTable>,
@@ -1483,8 +1619,24 @@ unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
     type Changed<'to> = NodeCompatState;
 }
 
+// SAFETY: fields are `Persistent` JS handles owned by this slot.
+unsafe impl<'js> JsLifetime<'js> for PendingProcessLifecycle {
+    type Changed<'to> = PendingProcessLifecycle;
+}
+
+/// Maximum OS signals queued for JS dispatch (extras are coalesced away).
+#[allow(dead_code)] // unused in builds without the `vael-os` signal backend
+const MAX_PENDING_PROCESS_SIGNALS: usize = 256;
+
 impl Drop for NodeCompatState {
     fn drop(&mut self) {
+        // Release only this runtime's raw-mode leases (SEC-H3): exactly one
+        // global lease per fd with a positive stream count.
+        for (fd, count) in std::mem::take(&mut *self.raw_mode_fds.borrow_mut()) {
+            if count > 0 {
+                vaeljs_node_core::tty::release_raw_mode_lease(fd);
+            }
+        }
         // Clear any live `util.setTraceSigInt` OS subscription (R4),
         // matching the V8 runtime's `OpState` drop of its trace state.
         if let Some(trace) = &self.trace_sigint {
@@ -2113,14 +2265,52 @@ fn host_os_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     Ok(obj)
 }
 
-fn host_os_homedir(ctx: Ctx<'_>) -> Result<String> {
-    homedir()
-        .map_err(|e| throw_core_error(&ctx, e))
-        .and_then(|p| path_to_string(&ctx, p))
+/// Reads `key` from this isolate's env store (VaelState store, worker
+/// store, or snapshot), returning `None` when no store is installed.
+fn lite_store_env_get(ctx: &Ctx<'_>, key: &str) -> Option<String> {
+    if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+        return state.env_store.borrow().process_get(key);
+    }
+    if let Some(state) = ctx.userdata::<NodeCompatState>() {
+        if let Some(worker_env) = state.worker_env.as_ref() {
+            return worker_env.borrow().process_get(key);
+        }
+        if let Some(env) = state.process_env.borrow().as_ref() {
+            return env.get(key).cloned();
+        }
+    }
+    None
 }
 
-fn host_os_tmpdir(ctx: Ctx<'_>) -> Result<String> {
-    path_to_string(&ctx, tmpdir())
+fn lite_has_env_store(ctx: &Ctx<'_>) -> bool {
+    ctx.userdata::<crate::vael::VaelState>().is_some()
+        || ctx
+            .userdata::<NodeCompatState>()
+            .is_some_and(|state| state.worker_env.is_some() || state.process_env.borrow().is_some())
+}
+
+fn host_os_homedir(ctx: Ctx<'_>) -> Result<String> {
+    // Lossy decoding (NOS-16): Node returns U+FFFD replacements for
+    // non-UTF-8 environment bytes instead of throwing. When an env store
+    // is installed, HOME resolution follows it (scrubbed/worker envs are
+    // respected) instead of the host process environment.
+    if lite_has_env_store(&ctx) {
+        let path =
+            homedir_with_lookup(|key| lite_store_env_get(&ctx, key).map(std::path::PathBuf::from));
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    homedir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_os_tmpdir(ctx: Ctx<'_>) -> String {
+    if lite_has_env_store(&ctx) {
+        let path =
+            tmpdir_with_lookup(|key| lite_store_env_get(&ctx, key).map(std::path::PathBuf::from));
+        return path.to_string_lossy().into_owned();
+    }
+    tmpdir().to_string_lossy().into_owned()
 }
 
 fn host_os_hostname(ctx: Ctx<'_>) -> Result<String> {
@@ -2153,21 +2343,89 @@ fn host_os_user_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
 }
 
 fn host_os_network_interfaces<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
-    let rows = os_network_interfaces().map_err(|err| throw_core_error(&ctx, err))?;
+    let groups = os_network_interfaces_grouped().map_err(|err| throw_core_error(&ctx, err))?;
     let out = Array::new(ctx.clone())?;
-    for (idx, row) in rows.into_iter().enumerate() {
-        let obj = Object::new(ctx.clone())?;
-        obj.set("name", row.name)?;
-        obj.set("address", row.address)?;
-        obj.set("netmask", row.netmask)?;
-        obj.set("family", row.family)?;
-        obj.set("mac", row.mac)?;
-        obj.set("internal", row.internal)?;
-        obj.set("cidr", row.cidr)?;
-        obj.set("scopeId", row.scope_id)?;
-        out.set(idx, obj)?;
+    let mut index = 0usize;
+    for (name, infos) in groups {
+        for info in infos {
+            let row = Array::new(ctx.clone())?;
+            row.set(0, name.clone())?;
+            row.set(1, info.address)?;
+            row.set(2, info.netmask)?;
+            row.set(3, info.family)?;
+            row.set(4, info.mac)?;
+            row.set(5, info.internal)?;
+            row.set(6, info.cidr)?;
+            row.set(7, info.scope_id)?;
+            out.set(index, row)?;
+            index += 1;
+        }
     }
     Ok(out)
+}
+
+fn host_os_cpus<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    let out = Array::new(ctx.clone())?;
+    for (index, info) in os_cpu_infos().into_iter().enumerate() {
+        let times = Object::new(ctx.clone())?;
+        times.set("user", info.user_ms as f64)?;
+        times.set("nice", info.nice_ms as f64)?;
+        times.set("sys", info.sys_ms as f64)?;
+        times.set("idle", info.idle_ms as f64)?;
+        times.set("irq", info.irq_ms as f64)?;
+        let obj = Object::new(ctx.clone())?;
+        obj.set("model", info.model)?;
+        obj.set(
+            "speed",
+            if info.speed_mhz.is_finite() && info.speed_mhz > 0.0 {
+                info.speed_mhz.round()
+            } else {
+                0.0
+            },
+        )?;
+        obj.set("times", times)?;
+        out.set(index, obj)?;
+    }
+    Ok(out)
+}
+
+fn host_os_totalmem() -> f64 {
+    os_totalmem() as f64
+}
+
+fn host_os_freemem() -> f64 {
+    os_freemem() as f64
+}
+
+fn host_os_available_memory() -> f64 {
+    match vaeljs_std::os::sysinfo::memory() {
+        Ok(memory) => memory.available_bytes as f64,
+        Err(_) => os_freemem() as f64,
+    }
+}
+
+fn host_os_uptime() -> f64 {
+    os_uptime()
+}
+
+fn host_os_loadavg<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    let out = Array::new(ctx.clone())?;
+    for (index, value) in os_loadavg().into_iter().enumerate() {
+        out.set(index, value)?;
+    }
+    Ok(out)
+}
+
+fn host_os_version() -> String {
+    os_version()
+}
+
+fn host_os_get_priority(ctx: Ctx<'_>, pid: i32) -> Result<i32> {
+    os_get_priority(pid).map_err(|err| throw_errno_error(&ctx, err, "uv_os_getpriority"))
+}
+
+fn host_os_set_priority(ctx: Ctx<'_>, pid: i32, priority: i32) -> Result<()> {
+    os_set_priority(pid, priority).map_err(|err| throw_errno_error(&ctx, err, "uv_os_setpriority"))
 }
 
 fn host_process_info<'js>(
@@ -2175,6 +2433,7 @@ fn host_process_info<'js>(
     stdout: Option<&crate::runtime::StdoutSink>,
     stderr: Option<&crate::runtime::StdoutSink>,
     force_tty: Option<bool>,
+    stdin_terminal: Option<bool>,
 ) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     let argv = Array::new(ctx.clone())?;
@@ -2196,13 +2455,20 @@ fn host_process_info<'js>(
     let versions = Object::new(ctx)?;
     versions.set("node", "22.0.0")?;
     versions.set("vaeljs", env!("CARGO_PKG_VERSION"))?;
+    versions.set("vjs", env!("CARGO_PKG_VERSION"))?;
     versions.set("quickjs", "quickjs-ng")?;
 
     obj.set("argv", argv)?;
     obj.set("argv0", argv0)?;
     obj.set("execPath", exec_path_val)?;
     obj.set("execArgv", exec_argv)?;
-    obj.set("stdinIsTTY", std::io::stdin().is_terminal())?;
+    obj.set(
+        "stdinIsTTY",
+        match force_tty {
+            Some(forced) => forced,
+            None => stdin_terminal.unwrap_or_else(|| std::io::stdin().is_terminal()),
+        },
+    )?;
     obj.set(
         "stdoutIsTTY",
         crate::runtime::is_stdout_tty(stdout, force_tty, false),
@@ -2422,6 +2688,667 @@ fn host_process_getgroups<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
         arr.set(idx, f64::from(value))?;
     }
     Ok(arr.into_value())
+}
+
+fn host_process_hrtime_parts<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    let (secs, nanos) = hrtime_parts();
+    let out = Array::new(ctx.clone())?;
+    out.set(0, secs as f64)?;
+    out.set(1, nanos as f64)?;
+    Ok(out)
+}
+
+fn host_process_env_version(ctx: Ctx<'_>) -> u64 {
+    if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+        return state.env_store.borrow().version();
+    }
+    if let Some(state) = ctx.userdata::<NodeCompatState>()
+        && let Some(worker_env) = state.worker_env.as_ref()
+    {
+        return worker_env.borrow().version();
+    }
+    0
+}
+
+fn host_process_ppid() -> u32 {
+    process_ppid()
+}
+
+fn lite_is_worker(ctx: &Ctx<'_>) -> bool {
+    ctx.userdata::<NodeCompatState>()
+        .is_some_and(|state| state.is_worker)
+}
+
+fn throw_worker_unsupported(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
+    throw_with_code(
+        ctx,
+        Some("TypeError"),
+        Some("ERR_WORKER_UNSUPPORTED_OPERATION"),
+        message,
+    )
+}
+
+fn host_process_umask(ctx: Ctx<'_>, mask: Opt<Option<f64>>) -> Result<u32> {
+    let mask = mask.0.flatten().map(|value| value as u32);
+    let is_worker = lite_is_worker(&ctx);
+    if mask.is_some() && is_worker {
+        return Err(throw_worker_unsupported(
+            &ctx,
+            "Setting process.umask() is not supported in workers",
+        ));
+    }
+    process_umask_for_role_fn(is_worker, mask).map_err(|err| throw_errno_error(&ctx, err, "umask"))
+}
+
+fn host_process_kill(ctx: Ctx<'_>, pid: i32, signal: i32) -> Result<bool> {
+    process_kill_fn(pid, signal)
+        .map(|_| true)
+        .map_err(|err| throw_errno_error(&ctx, err, "kill"))
+}
+
+fn host_process_setuid(ctx: Ctx<'_>, uid: u32) -> Result<()> {
+    if lite_is_worker(&ctx) {
+        return Err(throw_worker_unsupported(
+            &ctx,
+            "process.setuid() is not supported in workers",
+        ));
+    }
+    process_setuid(uid).map_err(|err| throw_errno_error(&ctx, err, "setuid"))
+}
+
+fn host_process_setuid_by_name(ctx: Ctx<'_>, name: String) -> Result<()> {
+    if lite_is_worker(&ctx) {
+        return Err(throw_worker_unsupported(
+            &ctx,
+            "process.setuid() is not supported in workers",
+        ));
+    }
+    process_setuid_by_name(&name).map_err(|err| throw_errno_error(&ctx, err, "setuid"))
+}
+
+fn host_process_seteuid(ctx: Ctx<'_>, uid: u32) -> Result<()> {
+    if lite_is_worker(&ctx) {
+        return Err(throw_worker_unsupported(
+            &ctx,
+            "process.seteuid() is not supported in workers",
+        ));
+    }
+    process_seteuid(uid).map_err(|err| throw_errno_error(&ctx, err, "seteuid"))
+}
+
+fn host_process_setgid(ctx: Ctx<'_>, gid: u32) -> Result<()> {
+    if lite_is_worker(&ctx) {
+        return Err(throw_worker_unsupported(
+            &ctx,
+            "process.setgid() is not supported in workers",
+        ));
+    }
+    process_setgid(gid).map_err(|err| throw_errno_error(&ctx, err, "setgid"))
+}
+
+fn host_process_setgid_by_name(ctx: Ctx<'_>, name: String) -> Result<()> {
+    if lite_is_worker(&ctx) {
+        return Err(throw_worker_unsupported(
+            &ctx,
+            "process.setgid() is not supported in workers",
+        ));
+    }
+    process_setgid_by_name(&name).map_err(|err| throw_errno_error(&ctx, err, "setgid"))
+}
+
+fn host_process_setegid(ctx: Ctx<'_>, gid: u32) -> Result<()> {
+    if lite_is_worker(&ctx) {
+        return Err(throw_worker_unsupported(
+            &ctx,
+            "process.setegid() is not supported in workers",
+        ));
+    }
+    process_setegid(gid).map_err(|err| throw_errno_error(&ctx, err, "setegid"))
+}
+
+fn host_process_setgroups(ctx: Ctx<'_>, groups: Vec<u32>) -> Result<()> {
+    if lite_is_worker(&ctx) {
+        return Err(throw_worker_unsupported(
+            &ctx,
+            "process.setgroups() is not supported in workers",
+        ));
+    }
+    process_setgroups(&groups).map_err(|err| throw_errno_error(&ctx, err, "setgroups"))
+}
+
+fn host_process_initgroups(ctx: Ctx<'_>, user: String, gid: u32) -> Result<()> {
+    if lite_is_worker(&ctx) {
+        return Err(throw_worker_unsupported(
+            &ctx,
+            "process.initgroups() is not supported in workers",
+        ));
+    }
+    process_initgroups(&user, gid).map_err(|err| throw_errno_error(&ctx, err, "initgroups"))
+}
+
+fn host_process_thread_cpu_usage<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+    let (user, system) = process_thread_cpu_times();
+    let obj = Object::new(ctx.clone())?;
+    obj.set("user", user as f64)?;
+    obj.set("system", system as f64)?;
+    Ok(obj)
+}
+
+fn host_process_constrained_memory() -> f64 {
+    process_constrained_memory() as f64
+}
+
+fn host_process_resource_usage<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+    let usage = process_resource_usage();
+    let obj = Object::new(ctx.clone())?;
+    obj.set("userCPUTime", usage.user_cpu_time_us as f64)?;
+    obj.set("systemCPUTime", usage.system_cpu_time_us as f64)?;
+    obj.set("maxRSS", usage.max_rss as f64)?;
+    obj.set("sharedMemorySize", usage.shared_memory_size as f64)?;
+    obj.set("unsharedDataSize", usage.unshared_data_size as f64)?;
+    obj.set("unsharedStackSize", usage.unshared_stack_size as f64)?;
+    obj.set("minorPageFault", usage.minor_page_faults as f64)?;
+    obj.set("majorPageFault", usage.major_page_faults as f64)?;
+    obj.set("swappedOut", usage.swapped_out as f64)?;
+    obj.set("fsRead", usage.fs_read as f64)?;
+    obj.set("fsWrite", usage.fs_write as f64)?;
+    obj.set("ipcSent", usage.ipc_sent as f64)?;
+    obj.set("ipcReceived", usage.ipc_received as f64)?;
+    obj.set("signalsCount", usage.signals_count as f64)?;
+    obj.set(
+        "voluntaryContextSwitches",
+        usage.voluntary_context_switches as f64,
+    )?;
+    obj.set(
+        "involuntaryContextSwitches",
+        usage.involuntary_context_switches as f64,
+    )?;
+    Ok(obj)
+}
+
+fn host_process_rss() -> f64 {
+    process_resident_bytes() as f64
+}
+
+fn host_process_abort(ctx: Ctx<'_>) -> Result<bool> {
+    if lite_is_worker(&ctx) {
+        return Err(throw_worker_unsupported(
+            &ctx,
+            "process.abort() is not supported in workers",
+        ));
+    }
+    vaeljs_node_core::tty::restore_all_raw_modes();
+    std::process::abort()
+}
+
+fn host_process_write_stdout_string<'js>(
+    ctx: Ctx<'js>,
+    sink: Option<&crate::runtime::StdoutSink>,
+    text: String,
+) -> Result<()> {
+    if let Some(sink) = sink {
+        return sink
+            .write_bytes(text.as_bytes())
+            .map(|_| ())
+            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()));
+    }
+    write_stdout(text.as_bytes())
+        .map(|_| ())
+        .map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_process_write_stderr_string<'js>(
+    ctx: Ctx<'js>,
+    sink: Option<&crate::runtime::StdoutSink>,
+    text: String,
+) -> Result<()> {
+    if let Some(sink) = sink {
+        return sink
+            .write_bytes(text.as_bytes())
+            .map(|_| ())
+            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()));
+    }
+    write_stderr(text.as_bytes())
+        .map(|_| ())
+        .map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_process_read_stdin<'js>(ctx: Ctx<'js>, max_bytes: usize) -> Result<Value<'js>> {
+    let cap = max_bytes.min(1024 * 1024);
+    if cap == 0 {
+        return Ok(Value::new_null(ctx.clone()));
+    }
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    {
+        let custom_stdin = ctx
+            .userdata::<NodeCompatState>()
+            .and_then(|state| state.custom_stdin.clone());
+        if let Some(stdin) = custom_stdin {
+            if stdin.is_host_stdin() && !vaeljs_node_core::tty::poll_readable(0, 0) {
+                return Ok(Value::new_null(ctx));
+            }
+            return match stdin.read(cap) {
+                Ok(bytes) => Ok(TypedArray::<u8>::new(ctx, bytes)?.into_value()),
+                Err(_) => Ok(Value::new_null(ctx)),
+            };
+        }
+    }
+    // No embedder stdin: gate fd 0 (piped stdin is not a TTY) with a
+    // zero-timeout poll, then read via std::io stdin.
+    if !vaeljs_node_core::tty::poll_readable(0, 0) {
+        return Ok(Value::new_null(ctx));
+    }
+    {
+        use std::io::Read as _;
+        let handle = std::io::stdin();
+        let mut buf = vec![0u8; cap];
+        return match handle.lock().read(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(TypedArray::<u8>::new(ctx, buf)?.into_value())
+            }
+            Err(_) => Ok(Value::new_null(ctx)),
+        };
+    }
+}
+
+/// Validates a JS-number fd without i32 wraparound (SEC-C1).
+fn validated_tty_fd(fd: f64) -> Option<i32> {
+    if !fd.is_finite() || fd.fract() != 0.0 || fd < 0.0 || fd > f64::from(i32::MAX) {
+        return None;
+    }
+    Some(fd as i32)
+}
+
+/// Whether a custom embedder sink/capture owns this standard descriptor.
+fn lite_tty_fd_blocked(ctx: &Ctx<'_>, fd: i32, stdout_custom: bool, stderr_custom: bool) -> bool {
+    match fd {
+        0 => {
+            #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+            {
+                ctx.userdata::<NodeCompatState>()
+                    .and_then(|state| state.custom_stdin.clone())
+                    .is_some_and(|stdin| !stdin.is_host_stdin())
+            }
+            #[cfg(not(all(feature = "vael-stdio", not(target_arch = "wasm32"))))]
+            {
+                let _ = ctx;
+                false
+            }
+        }
+        1 => stdout_custom,
+        2 => stderr_custom,
+        _ => false,
+    }
+}
+
+fn host_tty_window_size<'js>(
+    ctx: Ctx<'js>,
+    fd: f64,
+    stdout_custom: bool,
+    stderr_custom: bool,
+) -> Result<Value<'js>> {
+    let Some(fd) = validated_tty_fd(fd) else {
+        return Ok(Value::new_null(ctx.clone()));
+    };
+    if lite_tty_fd_blocked(&ctx, fd, stdout_custom, stderr_custom) {
+        return Ok(Value::new_null(ctx));
+    }
+    match vaeljs_node_core::tty::window_size(i64::from(fd)) {
+        Some((cols, rows)) => {
+            let out = Array::new(ctx.clone())?;
+            out.set(0, f64::from(cols))?;
+            out.set(1, f64::from(rows))?;
+            Ok(out.into_value())
+        }
+        None => Ok(Value::new_null(ctx)),
+    }
+}
+
+fn host_tty_set_raw_mode(
+    ctx: Ctx<'_>,
+    fd: f64,
+    raw: bool,
+    stdout_custom: bool,
+    stderr_custom: bool,
+) -> bool {
+    let Some(fd) = validated_tty_fd(fd) else {
+        return false;
+    };
+    if lite_tty_fd_blocked(&ctx, fd, stdout_custom, stderr_custom) {
+        return false;
+    }
+    if raw {
+        // Per-runtime stream counting: acquire the one global lease only
+        // on this runtime's 0 -> 1 transition; further streams sharing the
+        // fd just increment the local count.
+        let Some(state) = ctx.userdata::<NodeCompatState>() else {
+            return vaeljs_node_core::tty::acquire_raw_mode(fd);
+        };
+        let existing = state.raw_mode_fds.borrow().get(&fd).copied().unwrap_or(0);
+        if existing == 0 && !vaeljs_node_core::tty::acquire_raw_mode(fd) {
+            return false;
+        }
+        let mut fds = state.raw_mode_fds.borrow_mut();
+        let count = fds.entry(fd).or_insert(0);
+        match count.checked_add(1) {
+            Some(next) => {
+                *count = next;
+                true
+            }
+            None => false,
+        }
+    } else {
+        // Only this runtime's own acquisitions count: decrement if held,
+        // and release the global lease only when the count reaches zero.
+        // A sibling runtime with count 0 is a no-op.
+        let held = ctx
+            .userdata::<NodeCompatState>()
+            .map(|state| state.raw_mode_fds.borrow().get(&fd).copied().unwrap_or(0))
+            .unwrap_or(0);
+        if held == 0 {
+            return true;
+        }
+        if held > 1 {
+            if let Some(state) = ctx.userdata::<NodeCompatState>() {
+                let mut fds = state.raw_mode_fds.borrow_mut();
+                if let Some(count) = fds.get_mut(&fd) {
+                    *count = held - 1;
+                }
+            }
+            return true;
+        }
+        let ok = vaeljs_node_core::tty::release_raw_mode_lease(fd);
+        if ok && let Some(state) = ctx.userdata::<NodeCompatState>() {
+            state.raw_mode_fds.borrow_mut().remove(&fd);
+        }
+        ok
+    }
+}
+
+fn host_tty_restore_all_raw_modes(ctx: Ctx<'_>) -> bool {
+    if let Some(state) = ctx.userdata::<NodeCompatState>() {
+        for (fd, count) in std::mem::take(&mut *state.raw_mode_fds.borrow_mut()) {
+            if count > 0 {
+                vaeljs_node_core::tty::release_raw_mode_lease(fd);
+            }
+        }
+    }
+    true
+}
+
+fn host_tty_read<'js>(
+    ctx: Ctx<'js>,
+    fd: f64,
+    max_bytes: usize,
+    stdout_custom: bool,
+    stderr_custom: bool,
+) -> Result<Value<'js>> {
+    let Some(fd) = validated_tty_fd(fd) else {
+        return Ok(Value::new_null(ctx.clone()));
+    };
+    if lite_tty_fd_blocked(&ctx, fd, stdout_custom, stderr_custom) {
+        return Ok(Value::new_null(ctx));
+    }
+    let cap = max_bytes.min(1024 * 1024);
+    if cap == 0 {
+        return Ok(Value::new_null(ctx.clone()));
+    }
+    match vaeljs_node_core::tty::read_fd_polled(fd, cap) {
+        Some(bytes) => Ok(TypedArray::<u8>::new(ctx, bytes)?.into_value()),
+        None => Ok(Value::new_null(ctx)),
+    }
+}
+
+fn host_tty_write<'js>(
+    ctx: Ctx<'js>,
+    fd: f64,
+    data: Value<'js>,
+    stdout_custom: bool,
+    stderr_custom: bool,
+) -> Result<()> {
+    let bytes = read_bytes(&ctx, &data, "expected Uint8Array")?;
+    let Some(fd) = validated_tty_fd(fd) else {
+        return Err(throw_with_code(
+            &ctx,
+            Some("Error"),
+            Some("ENOTTY"),
+            "fd is not a terminal",
+        ));
+    };
+    if lite_tty_fd_blocked(&ctx, fd, stdout_custom, stderr_custom) {
+        return Err(throw_with_code(
+            &ctx,
+            Some("Error"),
+            Some("ENOTTY"),
+            "fd is owned by a custom host I/O sink",
+        ));
+    }
+    vaeljs_node_core::tty::write_fd(fd, &bytes)
+        .map(|_| ())
+        .map_err(|err| throw_core_error(&ctx, err))
+}
+
+fn host_process_register_lifecycle<'js>(ctx: Ctx<'js>, hooks: Object<'js>) -> Result<()> {
+    let read_fn = |name: &str| -> Option<Persistent<Function<'static>>> {
+        let value: Value<'_> = hooks.get(name).ok()?;
+        let func = value.into_function()?;
+        Some(Persistent::save(&ctx, func))
+    };
+    let uncaught = read_fn("uncaught");
+    let unhandled = read_fn("unhandled");
+    let finish = read_fn("finish");
+    let finish_fatal = read_fn("finishFatal");
+    let signal = read_fn("signal");
+    // The factory runs before NodeCompatState is stored; park the
+    // dispatchers in a pending slot that construction then moves over.
+    if let Some(state) = ctx.userdata::<NodeCompatState>() {
+        *state.lifecycle_uncaught.borrow_mut() = uncaught;
+        *state.lifecycle_unhandled.borrow_mut() = unhandled;
+        *state.lifecycle_finish.borrow_mut() = finish;
+        *state.lifecycle_finish_fatal.borrow_mut() = finish_fatal;
+        *state.lifecycle_signal.borrow_mut() = signal;
+        return Ok(());
+    }
+    let pending = PendingProcessLifecycle {
+        uncaught: RefCell::new(uncaught),
+        unhandled: RefCell::new(unhandled),
+        finish: RefCell::new(finish),
+        finish_fatal: RefCell::new(finish_fatal),
+        signal: RefCell::new(signal),
+    };
+    let _ = ctx.store_userdata(pending);
+    Ok(())
+}
+
+fn host_process_signal_subscribe(ctx: Ctx<'_>, name: String) -> bool {
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    {
+        let confined = ctx
+            .userdata::<crate::vael::VaelState>()
+            .is_some_and(|state| state.in_virtual_fs)
+            || ctx
+                .userdata::<NodeCompatState>()
+                .is_some_and(|state| state.is_worker);
+        if confined {
+            return false;
+        }
+        let Some(signal) = vaeljs_std::os::signals::Signal::from_name(&name) else {
+            return false;
+        };
+        let Some(state) = ctx.userdata::<NodeCompatState>() else {
+            return false;
+        };
+        if state.signal_subscriptions.borrow().contains_key(&name) {
+            return true;
+        }
+        let pending = std::sync::Arc::clone(&state.signal_pending);
+        match vaeljs_std::os::signals::subscribe(
+            signal,
+            std::sync::Arc::new(move |sig| {
+                let mut pending = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if pending.len() < MAX_PENDING_PROCESS_SIGNALS {
+                    pending.push_back(sig);
+                }
+            }),
+        ) {
+            Ok(subscription) => {
+                state
+                    .signal_subscriptions
+                    .borrow_mut()
+                    .insert(name, subscription);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(all(feature = "vael-os", not(target_arch = "wasm32"))))]
+    {
+        let _ = (ctx, name);
+        false
+    }
+}
+
+fn host_process_signal_unsubscribe(ctx: Ctx<'_>, name: String) -> bool {
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    {
+        let Some(state) = ctx.userdata::<NodeCompatState>() else {
+            return false;
+        };
+        state
+            .signal_subscriptions
+            .borrow_mut()
+            .remove(&name)
+            .is_some()
+    }
+    #[cfg(not(all(feature = "vael-os", not(target_arch = "wasm32"))))]
+    {
+        let _ = (ctx, name);
+        false
+    }
+}
+
+/// Calls one registered lifecycle dispatcher; `true` when it was invoked
+/// and reported the event handled.
+fn call_lifecycle_dispatcher<'js>(
+    ctx: &Ctx<'js>,
+    slot: &std::cell::RefCell<Option<Persistent<Function<'static>>>>,
+    args: (Value<'js>,),
+) -> bool {
+    let saved = slot.borrow().clone();
+    let Some(saved) = saved else {
+        return false;
+    };
+    let Ok(func) = saved.restore(ctx) else {
+        return false;
+    };
+    match func.call::<_, Value<'js>>(args) {
+        Ok(value) => {
+            clear_pending_exception(ctx);
+            value.as_bool().unwrap_or(false)
+        }
+        Err(_) => {
+            clear_pending_exception(ctx);
+            false
+        }
+    }
+}
+
+/// Dispatches an uncaught exception to the JS `node:process` listeners.
+pub(super) fn dispatch_process_uncaught<'js>(ctx: &Ctx<'js>, err: Value<'js>) -> bool {
+    let Some(state) = ctx.userdata::<NodeCompatState>() else {
+        return false;
+    };
+    call_lifecycle_dispatcher(ctx, &state.lifecycle_uncaught, (err,))
+}
+
+/// Dispatches an unhandled rejection to the JS `node:process` listeners.
+pub(super) fn dispatch_process_unhandled<'js>(
+    ctx: &Ctx<'js>,
+    reason: Value<'js>,
+    promise: Value<'js>,
+) -> bool {
+    let Some(state) = ctx.userdata::<NodeCompatState>() else {
+        return false;
+    };
+    let saved = state.lifecycle_unhandled.borrow().clone();
+    let Some(saved) = saved else {
+        return false;
+    };
+    let Ok(func) = saved.restore(ctx) else {
+        return false;
+    };
+    match func.call::<_, Value<'js>>((reason, promise)) {
+        Ok(value) => {
+            clear_pending_exception(ctx);
+            value.as_bool().unwrap_or(false)
+        }
+        Err(_) => {
+            clear_pending_exception(ctx);
+            false
+        }
+    }
+}
+
+/// Emits `beforeExit`/`exit` (or only `exit` when `fatal`) through JS.
+pub(super) fn dispatch_process_finish(ctx: &Ctx<'_>, fatal: bool) -> bool {
+    let Some(state) = ctx.userdata::<NodeCompatState>() else {
+        return false;
+    };
+    let slot = if fatal {
+        &state.lifecycle_finish_fatal
+    } else {
+        &state.lifecycle_finish
+    };
+    let saved = slot.borrow().clone();
+    let Some(saved) = saved else {
+        return false;
+    };
+    let Ok(func) = saved.restore(ctx) else {
+        return false;
+    };
+    let _ = func.call::<_, Value<'_>>(());
+    clear_pending_exception(ctx);
+    true
+}
+
+/// Dispatches every queued OS signal to the JS `node:process` listeners.
+pub(super) fn dispatch_pending_process_signals(ctx: &Ctx<'_>) -> bool {
+    let Some(state) = ctx.userdata::<NodeCompatState>() else {
+        return false;
+    };
+    let names: Vec<String> = {
+        let mut guard = state
+            .signal_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .drain(..)
+            .map(|signal| signal.as_str().to_owned())
+            .collect()
+    };
+    if names.is_empty() {
+        return false;
+    }
+    let saved = state.lifecycle_signal.borrow().clone();
+    let Some(saved) = saved else {
+        return true;
+    };
+    let Ok(func) = saved.restore(ctx) else {
+        return true;
+    };
+    let mut dispatched = false;
+    for name in &names {
+        dispatched = true;
+        let Ok(value) = rquickjs::String::from_str(ctx.clone(), name) else {
+            continue;
+        };
+        let _: Result<Value<'_>> = func.call((value,));
+        clear_pending_exception(ctx);
+    }
+    dispatched
 }
 
 fn host_buffer_encode<'js>(ctx: Ctx<'js>, bytes: Value<'js>, encoding: String) -> Result<String> {
@@ -4865,12 +5792,17 @@ fn host_tty_isatty(
     stdout: Option<&crate::runtime::StdoutSink>,
     stderr: Option<&crate::runtime::StdoutSink>,
     force_tty: Option<bool>,
+    stdin_terminal: Option<bool>,
     fd: i32,
 ) -> bool {
     match fd {
+        0 => match force_tty {
+            Some(forced) => forced,
+            None => stdin_terminal.unwrap_or_else(|| tty_isatty(i64::from(fd))),
+        },
         1 => crate::runtime::is_stdout_tty(stdout, force_tty, false),
         2 => crate::runtime::is_stderr_tty(stderr, force_tty),
-        _ => tty_isatty(fd),
+        _ => tty_isatty(i64::from(fd)),
     }
 }
 
@@ -9252,6 +10184,9 @@ pub(super) fn install<'js>(
         &crate::worker_threads::WorkerInstall,
     >,
     #[cfg(not(target_arch = "wasm32"))] vm: &Rc<crate::node_vm::VmState>,
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))] stdin_sink: Option<
+        vaeljs_builtins::stdio::Stdin,
+    >,
 ) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     let child_table = Arc::new(Mutex::new(
@@ -9331,7 +10266,10 @@ pub(super) fn install<'js>(
         crate::node_http2::install(ctx, &host, reactor, memory_limit)?;
     }
     #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-    let ffi_enabled = !blocked_builtins.iter().any(|name| name == "node:ffi");
+    let ffi_enabled = !vaeljs_module_policy::is_builtin_blocked(
+        "node:ffi",
+        blocked_builtins.iter().map(String::as_str),
+    );
     #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
     let ffi_enabled = false;
     #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
@@ -9474,13 +10412,41 @@ pub(super) fn install<'js>(
         "osNetworkInterfaces",
         Function::new(ctx.clone(), host_os_network_interfaces)?,
     )?;
+    host.set("osCpus", Function::new(ctx.clone(), host_os_cpus)?)?;
+    host.set("osTotalmem", Function::new(ctx.clone(), host_os_totalmem)?)?;
+    host.set("osFreemem", Function::new(ctx.clone(), host_os_freemem)?)?;
+    host.set(
+        "osAvailableMemory",
+        Function::new(ctx.clone(), host_os_available_memory)?,
+    )?;
+    host.set("osUptime", Function::new(ctx.clone(), host_os_uptime)?)?;
+    host.set("osLoadavg", Function::new(ctx.clone(), host_os_loadavg)?)?;
+    host.set("osVersion", Function::new(ctx.clone(), host_os_version)?)?;
+    host.set(
+        "osGetPriority",
+        Function::new(ctx.clone(), host_os_get_priority)?,
+    )?;
+    host.set(
+        "osSetPriority",
+        Function::new(ctx.clone(), host_os_set_priority)?,
+    )?;
 
     let info_stdout = stdout.clone();
     let info_stderr = stderr.clone();
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    let info_stdin_terminal = stdin_sink.as_ref().map(|stdin| stdin.is_terminal());
+    #[cfg(not(all(feature = "vael-stdio", not(target_arch = "wasm32"))))]
+    let info_stdin_terminal: Option<bool> = None;
     host.set(
         "processInfo",
         Function::new(ctx.clone(), move |ctx| {
-            host_process_info(ctx, info_stdout.as_ref(), info_stderr.as_ref(), force_tty)
+            host_process_info(
+                ctx,
+                info_stdout.as_ref(),
+                info_stderr.as_ref(),
+                force_tty,
+                info_stdin_terminal,
+            )
         })?,
     )?;
     host.set(
@@ -9489,6 +10455,8 @@ pub(super) fn install<'js>(
     )?;
     let tty_stdout = stdout.clone();
     let tty_stderr = stderr.clone();
+    let out_sink_string = stdout.clone();
+    let err_sink_string = stderr.clone();
     let out_sink = stdout;
     host.set(
         "processWriteStdout",
@@ -9501,6 +10469,18 @@ pub(super) fn install<'js>(
         "processWriteStderr",
         Function::new(ctx.clone(), move |ctx, data| {
             host_process_write_stderr(ctx, err_sink.as_ref(), data)
+        })?,
+    )?;
+    host.set(
+        "processWriteStdoutString",
+        Function::new(ctx.clone(), move |ctx, text: String| {
+            host_process_write_stdout_string(ctx, out_sink_string.as_ref(), text)
+        })?,
+    )?;
+    host.set(
+        "processWriteStderrString",
+        Function::new(ctx.clone(), move |ctx, text: String| {
+            host_process_write_stderr_string(ctx, err_sink_string.as_ref(), text)
         })?,
     )?;
     host.set("processCwd", Function::new(ctx.clone(), host_process_cwd)?)?;
@@ -9568,6 +10548,91 @@ pub(super) fn install<'js>(
     host.set(
         "processGetgroups",
         Function::new(ctx.clone(), host_process_getgroups)?,
+    )?;
+    host.set(
+        "processHrtimeParts",
+        Function::new(ctx.clone(), host_process_hrtime_parts)?,
+    )?;
+    host.set(
+        "processEnvVersion",
+        Function::new(ctx.clone(), host_process_env_version)?,
+    )?;
+    host.set(
+        "processPpid",
+        Function::new(ctx.clone(), host_process_ppid)?,
+    )?;
+    host.set(
+        "processUmask",
+        Function::new(ctx.clone(), host_process_umask)?,
+    )?;
+    host.set(
+        "processKill",
+        Function::new(ctx.clone(), host_process_kill)?,
+    )?;
+    host.set(
+        "processSetuid",
+        Function::new(ctx.clone(), host_process_setuid)?,
+    )?;
+    host.set(
+        "processSetuidByName",
+        Function::new(ctx.clone(), host_process_setuid_by_name)?,
+    )?;
+    host.set(
+        "processSeteuid",
+        Function::new(ctx.clone(), host_process_seteuid)?,
+    )?;
+    host.set(
+        "processSetgid",
+        Function::new(ctx.clone(), host_process_setgid)?,
+    )?;
+    host.set(
+        "processSetgidByName",
+        Function::new(ctx.clone(), host_process_setgid_by_name)?,
+    )?;
+    host.set(
+        "processSetegid",
+        Function::new(ctx.clone(), host_process_setegid)?,
+    )?;
+    host.set(
+        "processSetgroups",
+        Function::new(ctx.clone(), host_process_setgroups)?,
+    )?;
+    host.set(
+        "processInitgroups",
+        Function::new(ctx.clone(), host_process_initgroups)?,
+    )?;
+    host.set(
+        "processResourceUsage",
+        Function::new(ctx.clone(), host_process_resource_usage)?,
+    )?;
+    host.set("processRss", Function::new(ctx.clone(), host_process_rss)?)?;
+    host.set(
+        "processThreadCpuUsage",
+        Function::new(ctx.clone(), host_process_thread_cpu_usage)?,
+    )?;
+    host.set(
+        "processConstrainedMemory",
+        Function::new(ctx.clone(), host_process_constrained_memory)?,
+    )?;
+    host.set(
+        "processAbort",
+        Function::new(ctx.clone(), host_process_abort)?,
+    )?;
+    host.set(
+        "processReadStdin",
+        Function::new(ctx.clone(), host_process_read_stdin)?,
+    )?;
+    host.set(
+        "processRegisterLifecycle",
+        Function::new(ctx.clone(), host_process_register_lifecycle)?,
+    )?;
+    host.set(
+        "processSignalSubscribe",
+        Function::new(ctx.clone(), host_process_signal_subscribe)?,
+    )?;
+    host.set(
+        "processSignalUnsubscribe",
+        Function::new(ctx.clone(), host_process_signal_unsubscribe)?,
     )?;
 
     let exit_get_state = Rc::clone(&exit_state);
@@ -10000,11 +11065,53 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_util_promise_result)?,
     )?;
     let trace_sigint_state = install_util_brand_checks(ctx, &host)?;
+    let tty_stdout_custom = tty_stdout.is_some();
+    let tty_stderr_custom = tty_stderr.is_some();
     host.set(
         "ttyIsatty",
         Function::new(ctx.clone(), move |fd| {
-            host_tty_isatty(tty_stdout.as_ref(), tty_stderr.as_ref(), force_tty, fd)
+            host_tty_isatty(
+                tty_stdout.as_ref(),
+                tty_stderr.as_ref(),
+                force_tty,
+                info_stdin_terminal,
+                fd,
+            )
         })?,
+    )?;
+    host.set(
+        "ttyWindowSize",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, fd: f64| {
+            host_tty_window_size(ctx, fd, tty_stdout_custom, tty_stderr_custom)
+        })?,
+    )?;
+    host.set(
+        "ttySetRawMode",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, fd: f64, raw: bool| {
+            host_tty_set_raw_mode(ctx, fd, raw, tty_stdout_custom, tty_stderr_custom)
+        })?,
+    )?;
+    host.set(
+        "ttyRestoreAllRawModes",
+        Function::new(ctx.clone(), host_tty_restore_all_raw_modes)?,
+    )?;
+    host.set(
+        "ttyRead",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, fd: f64, max_bytes: usize| {
+                host_tty_read(ctx, fd, max_bytes, tty_stdout_custom, tty_stderr_custom)
+            },
+        )?,
+    )?;
+    host.set(
+        "ttyWrite",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, fd: f64, data: Value<'js>| {
+                host_tty_write(ctx, fd, data, tty_stdout_custom, tty_stderr_custom)
+            },
+        )?,
     )?;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -10786,6 +11893,23 @@ pub(super) fn install<'js>(
     #[cfg(target_arch = "wasm32")]
     let is_worker = false;
 
+    let (
+        pending_lifecycle_uncaught,
+        pending_lifecycle_unhandled,
+        pending_lifecycle_finish,
+        pending_lifecycle_finish_fatal,
+        pending_lifecycle_signal,
+    ) = match ctx.userdata::<PendingProcessLifecycle>() {
+        Some(pending) => (
+            pending.uncaught.take(),
+            pending.unhandled.take(),
+            pending.finish.take(),
+            pending.finish_fatal.take(),
+            pending.signal.take(),
+        ),
+        None => (None, None, None, None, None),
+    };
+
     let state = NodeCompatState {
         path: get_mod("node:path")?,
         path_posix: get_mod("node:path/posix")?,
@@ -10869,6 +11993,19 @@ pub(super) fn install<'js>(
         process_env: RefCell::new(None),
         is_worker,
         trace_sigint: Some(trace_sigint_state),
+        lifecycle_uncaught: RefCell::new(pending_lifecycle_uncaught),
+        lifecycle_unhandled: RefCell::new(pending_lifecycle_unhandled),
+        lifecycle_finish: RefCell::new(pending_lifecycle_finish),
+        lifecycle_finish_fatal: RefCell::new(pending_lifecycle_finish_fatal),
+        lifecycle_signal: RefCell::new(pending_lifecycle_signal),
+        #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+        custom_stdin: stdin_sink.clone(),
+        signal_pending: std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::new(),
+        )),
+        raw_mode_fds: RefCell::new(std::collections::HashMap::new()),
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        signal_subscriptions: RefCell::new(std::collections::HashMap::new()),
         fd_table: Arc::new(FdTable::new()),
         digest_table: RefCell::new(DigestTable::default()),
         cipher_table: RefCell::new(CipherTable::new(CipherLimits::default(), cipher_budget)),

@@ -599,7 +599,7 @@ test("node:os userInfo and networkInterfaces", () => {
     assert.strictEquals(Buffer.isBuffer(buffered.username), true);
     assert.strictEquals(buffered.username.toString("utf8"), user.username);
     const ifaces = networkInterfaces();
-    assert.strictEquals(Object.getPrototypeOf(ifaces), null);
+    assert.strictEquals(Object.getPrototypeOf(ifaces), Object.prototype);
     const names = Object.keys(ifaces);
     assert.strictEquals(names.length > 0, true);
     const first = ifaces[names[0]][0];
@@ -608,8 +608,11 @@ test("node:os userInfo and networkInterfaces", () => {
     assert.strictEquals(first.family === "IPv4" || first.family === "IPv6", true);
     assert.strictEquals(typeof first.mac, "string");
     assert.strictEquals(typeof first.internal, "boolean");
-    const userTypeErr = assert.throws(() => userInfo("utf8"), TypeError);
-    assert.strictEquals(userTypeErr.code, "ERR_INVALID_ARG_TYPE");
-    const userValueErr = assert.throws(() => userInfo({ encoding: "latin1" }), TypeError);
-    assert.strictEquals(userValueErr.code, "ERR_INVALID_ARG_VALUE");
+    // Node treats non-object options as defaults and decodes with any
+    // Buffer-supported encoding (NOS-11).
+    assert.strictEquals(userInfo("utf8").username, user.username);
+    assert.strictEquals(userInfo(null).username, user.username);
+    assert.strictEquals(userInfo({ encoding: "latin1" }).username, user.username);
+    const userValueErr = assert.throws(() => userInfo({ encoding: "bogus-enc" }), TypeError);
+    assert.strictEquals(userValueErr.code, "ERR_UNKNOWN_ENCODING");
 });

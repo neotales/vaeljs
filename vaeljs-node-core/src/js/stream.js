@@ -386,6 +386,23 @@
         EventEmitter.call(self);
     });
 
+    // True when the `close` event has actually been emitted. `closed`
+    // becomes true synchronously in destroy() (Node semantics), ahead of
+    // the asynchronous `error`/`close` emission, so internal consumers
+    // that must keep `error` listeners attached until emission cannot
+    // key on the public `closed` flag for our own streams; for foreign
+    // streams without Vael stream state, fall back to `closed`.
+    function streamCloseEmitted(stream) {
+        if (stream === null || (typeof stream !== "object" && typeof stream !== "function")) return false;
+        if (ownOpt(stream, "_closeEmitted")) return true;
+        let rs = null;
+        let ws = null;
+        try { rs = ownOpt(stream, kReadableState) || stream[kReadableState]; } catch { rs = null; }
+        try { ws = ownOpt(stream, "_writableState"); } catch { ws = null; }
+        if (rs || ws) return false;
+        return Boolean(stream.closed);
+    }
+
     function destroyStreamCommon(stream, error, destroyImpl) {
         const rs = stream[kReadableState];
         const ws = ownOpt(stream, "_writableState");
@@ -394,10 +411,14 @@
 
         if (rs) {
             rs.destroyed = true;
+            // Node marks the stream closed synchronously in destroy()
+            // (the 'close' event still emits asynchronously).
+            rs.closed = true;
             if (error) rs.errored = error;
         }
         if (ws) {
             ws.destroyed = true;
+            ws.closed = true;
             if (error) ws.errored = error;
         }
 
@@ -415,12 +436,9 @@
                 }
                 const emitClose = (rs || ws) ? Boolean((rs && rs.emitClose) || (ws && ws.emitClose)) : true;
                 const closeEmitted = Boolean(ownOpt(stream, "_closeEmitted"));
-                const alreadyClosed = (rs && rs.closed) || (ws && ws.closed) || closeEmitted;
-                if (closeEmitted) {
-                    if (rs) rs.closed = true;
-                    if (ws) ws.closed = true;
-                }
-                if (emitClose && !alreadyClosed) {
+                // `closed` is set synchronously by destroy() (Node
+                // semantics); emission is gated on _closeEmitted only.
+                if (emitClose && !closeEmitted) {
                     if (rs) rs.closed = true;
                     if (ws) ws.closed = true;
                     stream._closeEmitted = true;
@@ -485,8 +503,13 @@
         // EOF receipt is not end delivery. If the write side finished first,
         // destroying on `ended` suppresses a queued `end` or discards buffered
         // bytes on a paused socket.
-        if (ownOpt(stream, "allowHalfOpen") === false) return rs.endEmitted && ws.finished;
-        return rs.endEmitted && ws.finished && (rs.autoDestroy || ws.autoDestroy);
+        // Require the `finish` event itself, not just the finished flag:
+        // readable `end` can be delivered while the `finish` microtask is
+        // still queued, and destroying then would flip `closed` to true
+        // before `finish` listeners run (Node keeps it false there). The
+        // finish microtask re-checks after emitting `finish`.
+        if (ownOpt(stream, "allowHalfOpen") === false) return rs.endEmitted && ws.finishEmitted;
+        return rs.endEmitted && ws.finishEmitted && (rs.autoDestroy || ws.autoDestroy);
     }
 
     function maybeDestroyAfterShutdown(stream, rs) {
@@ -1182,6 +1205,7 @@
             ended: false,
             ending: false,
             finished: false,
+            finishEmitted: false,
             needDrain: false,
             corked: 0,
             writing: false,
@@ -1244,6 +1268,7 @@
                                 scheduleMicrotask(() => {
                                     if (ws.destroyed && ws.errored) return;
                                     stream.emit("finish");
+                                    ws.finishEmitted = true;
                                     while (ws.finishCallbacks.length > 0) {
                                         streamArrayShift(ws.finishCallbacks)();
                                     }
@@ -2022,7 +2047,7 @@
                 && (!rsState || isR || rsState.endEmitted)
                 && (!wsState || isW || wsState.finished))
         );
-        const isClosed = Boolean(stream.closed || ownOpt(stream, "_closeEmitted"));
+        const isClosed = streamCloseEmitted(stream);
         let cDone = !willEmitClose || isClosed;
         const onEnd = () => {
             rDone = true;
@@ -2116,7 +2141,7 @@
         const scheduleStageRemoval = (i) => {
             const s = streams[i];
             if (!s || typeof s !== "object") return;
-            const isClosedStream = Boolean(s.closed || ownOpt(s, "_closeEmitted"));
+            const isClosedStream = streamCloseEmitted(s);
             if (isClosedStream) {
                 removeStageListeners(i);
                 return;

@@ -313,7 +313,7 @@ fn host_set_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'j
     let Some(val) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "value must be a string");
     };
-    let res = with_memory_store(&ctx, |m| m.set_path(&val))?;
+    let res = with_env_store(&ctx, |s| s.update_path(|m| m.set_path(&val)))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -361,7 +361,7 @@ fn host_prepend_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
-    let res = with_memory_store(&ctx, |m| m.prepend_path(&entry))?;
+    let res = with_env_store(&ctx, |s| s.update_path(|m| m.prepend_path(&entry)))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -372,7 +372,7 @@ fn host_append_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
-    let res = with_memory_store(&ctx, |m| m.append_path(&entry))?;
+    let res = with_env_store(&ctx, |s| s.update_path(|m| m.append_path(&entry)))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -391,7 +391,7 @@ fn host_remove_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
-    let res = with_memory_store(&ctx, |m| m.remove_path(&entry))?;
+    let res = with_env_store(&ctx, |s| s.update_path(|m| m.remove_path(&entry)))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -405,7 +405,9 @@ fn host_replace_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
     let Some(new_entry) = args.0.get(1).and_then(read_strict_string) else {
         return err_type(&ctx, "newEntry must be a string");
     };
-    let res = with_memory_store(&ctx, |m| m.replace_path(&old_entry, &new_entry))?;
+    let res = with_env_store(&ctx, |s| {
+        s.update_path(|m| m.replace_path(&old_entry, &new_entry))
+    })?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),

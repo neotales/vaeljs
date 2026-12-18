@@ -520,14 +520,24 @@ async fn write_all_stream<W: AsyncWrite + Unpin>(
 
 #[op2(fast)]
 pub(crate) fn op_node_tty_isatty(state: &mut OpState, fd: i32) -> bool {
+    // The JS layer validates the full fd range before calling, so this
+    // i32 conversion can never wrap an out-of-range value onto stdio.
     if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>() {
         match fd {
+            0 => {
+                if let Some(forced) = sinks.force_tty {
+                    return forced;
+                }
+                if let Some(stdin) = state.try_borrow::<vaeljs_builtins::stdio::Stdin>() {
+                    return stdin.is_terminal();
+                }
+            }
             1 => return sinks.is_stdout_tty(),
             2 => return sinks.is_stderr_tty(),
             _ => {}
         }
     }
-    isatty(fd)
+    isatty(i64::from(fd))
 }
 
 #[op2(fast)]

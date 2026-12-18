@@ -310,6 +310,9 @@
                 if (patchedPromiseThen !== null) return;
                 const origPromiseThen = bootProtos.promiseThen;
                 patchedPromiseThen = function then(onFulfilled, onRejected) {
+                    // Preserve the nextTick-before-promise checkpoint this
+                    // patch replaces (see node_compat.js NPROC-16).
+                    if (typeof enqueueNextTickCheckpoint === "function") enqueueNextTickCheckpoint();
                     const wrappedFulfilled = typeof onFulfilled === "function"
                         ? wrapCallbackWithContext(onFulfilled, true)
                         : onFulfilled;

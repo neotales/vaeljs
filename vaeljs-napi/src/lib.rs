@@ -782,23 +782,30 @@ struct ImageKey {
     ino: u64,
 }
 
-/// A verified addon file. On Linux the descriptor stays open so the loader can
-/// open `/proc/self/fd/<fd>` instead of re-resolving the path.
+/// A verified addon file. On Unix the descriptor stays open so the loader
+/// can open it through the fd path instead of re-resolving the path
+/// (closing the check-to-load TOCTOU window, NPROC-05). On Windows the open
+/// handle is retained through the load and the path metadata is re-verified
+/// immediately before loading.
 struct VerifiedAddon {
     key: ImageKey,
     load_path: PathBuf,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(unix, windows))]
     file: Option<std::fs::File>,
+    #[cfg(windows)]
+    fingerprint: (u64, core::time::Duration, core::time::Duration),
 }
 
-/// A cached image. On Linux the verified descriptor is retained for the
-/// process lifetime: the loader name is `/proc/self/fd/<fd>`, and letting the
+/// A cached image. On Unix the verified descriptor is retained for the
+/// process lifetime: the loader name is the fd path, and letting the
 /// number be reused for a different addon would make `dlopen` return the
 /// previously loaded library by name.
 struct LoadedImage {
     init: Result<napi_addon_register_func, LoadError>,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     _file: Option<std::fs::File>,
+    #[cfg(windows)]
+    _held_open: bool,
 }
 
 static IMAGES: LazyLock<
@@ -951,21 +958,119 @@ fn open_verified_addon(
         })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(not(target_os = "linux"), unix))]
     {
-        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
 
+        // Pin the inspected inode: open once with O_NOFOLLOW, verify the
+        // descriptor is the same file canonicalize() approved, and load
+        // through /dev/fd so a post-check path swap cannot substitute
+        // another image (NPROC-05).
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&canonical)
+            .map_err(|_| LoadError::InvalidPath)?;
+        let metadata = file.metadata().map_err(|_| LoadError::InvalidPath)?;
+        if !metadata.is_file()
+            || is_symlink_or_reparse(&metadata)
+            || metadata.dev() != canonical_metadata.dev()
+            || metadata.ino() != canonical_metadata.ino()
+        {
+            return Err(LoadError::InvalidPath);
+        }
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        Ok(VerifiedAddon {
+            key: ImageKey {
+                path: canonical,
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            },
+            load_path: PathBuf::from(format!("/dev/fd/{fd}")),
+            file: Some(file),
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        fn fingerprint(
+            metadata: &std::fs::Metadata,
+        ) -> Result<(u64, core::time::Duration, core::time::Duration), LoadError> {
+            let modified = metadata
+                .modified()
+                .map_err(|_| LoadError::InvalidPath)?
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map_err(|_| LoadError::InvalidPath)?;
+            let created = metadata
+                .created()
+                .map_err(|_| LoadError::InvalidPath)?
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map_err(|_| LoadError::InvalidPath)?;
+            Ok((metadata.len(), modified, created))
+        }
+        // Hold the file with FILE_SHARE_READ-only sharing so no other
+        // process can write, rename, or delete it between the fingerprint
+        // verification and `load_image`.
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&canonical)
+            .map_err(|_| LoadError::InvalidPath)?;
+        let opened_metadata = file.metadata().map_err(|_| LoadError::InvalidPath)?;
+        let pinned = fingerprint(&canonical_metadata)?;
+        if !opened_metadata.is_file()
+            || is_symlink_or_reparse(&opened_metadata)
+            || fingerprint(&opened_metadata)? != pinned
+        {
+            return Err(LoadError::InvalidPath);
+        }
         Ok(VerifiedAddon {
             key: ImageKey {
                 path: canonical.clone(),
-                #[cfg(unix)]
-                dev: canonical_metadata.dev(),
-                #[cfg(unix)]
-                ino: canonical_metadata.ino(),
+            },
+            load_path: canonical,
+            file: Some(file),
+            fingerprint: pinned,
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(VerifiedAddon {
+            key: ImageKey {
+                path: canonical.clone(),
             },
             load_path: canonical,
         })
+    }
+}
+
+#[cfg(windows)]
+fn verify_windows_fingerprint(
+    path: &Path,
+    expected: (u64, core::time::Duration, core::time::Duration),
+) -> Result<(), LoadError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| LoadError::InvalidPath)?;
+    if is_symlink_or_reparse(&metadata) || !metadata.is_file() {
+        return Err(LoadError::InvalidPath);
+    }
+    let modified = metadata
+        .modified()
+        .map_err(|_| LoadError::InvalidPath)?
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_err(|_| LoadError::InvalidPath)?;
+    let created = metadata
+        .created()
+        .map_err(|_| LoadError::InvalidPath)?
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_err(|_| LoadError::InvalidPath)?;
+    if metadata.len() == expected.0 && modified == expected.1 && created == expected.2 {
+        Ok(())
+    } else {
+        Err(LoadError::InvalidPath)
     }
 }
 
@@ -978,16 +1083,27 @@ fn image(addon: VerifiedAddon) -> Result<napi_addon_register_func, LoadError> {
     let VerifiedAddon {
         key,
         load_path,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(unix, windows))]
         file,
+        #[cfg(windows)]
+        fingerprint,
     } = addon;
     let entry = IMAGES.lock().entry(key).or_default().clone();
     let loaded = entry.get_or_init(|| {
+        #[cfg(windows)]
+        let init = {
+            // Keep the verified handle open across the load.
+            let _held = file.as_ref();
+            verify_windows_fingerprint(&key.path, fingerprint).and_then(|()| load_image(&load_path))
+        };
+        #[cfg(not(windows))]
         let init = load_image(&load_path);
         LoadedImage {
             init,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             _file: file,
+            #[cfg(windows)]
+            _held_open: true,
         }
     });
     loaded.init

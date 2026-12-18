@@ -100,6 +100,11 @@
     }
     function isBlockedBuiltin(key) {
         if (typeof key !== "string" || key.length === 0) return false;
+        // Blocked entries were normalized (lowercased, trailing slashes
+        // trimmed) when the policy set was built; normalize lookups the
+        // same way so e.g. "NODE:FS" or "node:fs/" cannot slip past.
+        key = normalizeBlockedBuiltin(key);
+        if (key.length === 0) return false;
         let candidate = key;
         while (candidate.length > 0) {
             if (blockedExact(candidate)) return true;
@@ -457,6 +462,7 @@
             booleanValueOfIntrinsic: fnCallBind(Boolean.prototype.valueOf),
             bigintValueOfIntrinsic: fnCallBind(BigInt.prototype.valueOf),
             symbolValueOfIntrinsic: fnCallBind(NativeSymbolCtor.prototype.valueOf),
+            symbolAsyncIterator: NativeSymbolCtor.asyncIterator,
             mapForEach: fnCallBind(NativeMapCtor.prototype.forEach),
             weakSetAddBound: fnCallBind(NativeWeakSetCtor.prototype.add),
             weakSetHasBound: fnCallBind(NativeWeakSetCtor.prototype.has),
@@ -564,6 +570,86 @@
             queueMicrotask(wrapped);
         } else {
             bootPromiseThen(bootPromiseResolve(), wrapped);
+        }
+    }
+
+    // Real `process.nextTick` queue (NPROC-16): Node drains the tick queue
+    // completely before promise reactions at every checkpoint. A plain
+    // `queueMicrotask` alias cannot reorder a tick scheduled after a
+    // `Promise.resolve().then(...)` call, so a checkpoint microtask is
+    // enqueued before promise reactions (via the `then` wrapper below and
+    // the `queueMicrotask` wrapper) and at tick-scheduling time; whichever
+    // enqueues first places the drain ahead of later reactions.
+    const nextTickQueue = [];
+    let nextTickHead = 0;
+    let nextTickCheckpointScheduled = false;
+    function drainNextTickQueue() {
+        nextTickCheckpointScheduled = false;
+        try {
+            while (nextTickHead < nextTickQueue.length) {
+                const task = nextTickQueue[nextTickHead];
+                nextTickQueue[nextTickHead] = undefined;
+                nextTickHead += 1;
+                if (nextTickHead === nextTickQueue.length) {
+                    nextTickQueue.length = 0;
+                    nextTickHead = 0;
+                }
+                reflectApplyIntrinsic(task.fn, undefined, task.args);
+            }
+        } finally {
+            // If a callback threw (and is handled by uncaughtException
+            // reporting), remaining queued ticks must still drain.
+            if (nextTickHead < nextTickQueue.length) {
+                enqueueNextTickCheckpoint();
+            }
+        }
+    }
+    function enqueueNextTickCheckpoint() {
+        if (nextTickCheckpointScheduled) return;
+        nextTickCheckpointScheduled = true;
+        if (bootQueueMicrotask !== null) {
+            bootQueueMicrotask(drainNextTickQueue);
+        } else {
+            bootPromiseThen(bootPromiseResolve(), drainNextTickQueue);
+        }
+    }
+    function scheduleNextTick(fn, args) {
+        const wrapped = wrapAsyncCallback ? wrapAsyncCallback(fn) : fn;
+        arrayPushIntrinsic(nextTickQueue, { fn: wrapped, args });
+        enqueueNextTickCheckpoint();
+    }
+    {
+        // Enqueue the tick checkpoint before any promise reaction queued
+        // from now on, so ticks scheduled later in this turn still run
+        // first. Internal code uses the captured `bootPromiseThen`, which
+        // bypasses this wrapper and is unaffected.
+        const origPromiseThen = bootProtos.promiseThen;
+        function vaelPromiseThen(onFulfilled, onRejected) {
+            enqueueNextTickCheckpoint();
+            return reflectApplyIntrinsic(origPromiseThen, this, [onFulfilled, onRejected]);
+        }
+        try {
+            objectDefineProperty(bootProtos.NativePromise.prototype, "then", {
+                value: vaelPromiseThen,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+            });
+        } catch { /* immutable Promise.prototype: ticks keep FIFO order */ }
+        const bootGlobal = bootProtos.globalObject;
+        if (bootGlobal !== null && typeof bootGlobal.queueMicrotask === "function") {
+            const plainQueueMicrotask = bootGlobal.queueMicrotask;
+            try {
+                objectDefineProperty(bootGlobal, "queueMicrotask", {
+                    value: function queueMicrotask(callback) {
+                        enqueueNextTickCheckpoint();
+                        return plainQueueMicrotask(callback);
+                    },
+                    writable: true,
+                    configurable: true,
+                    enumerable: false,
+                });
+            } catch { /* immutable global: ticks keep FIFO order */ }
         }
     }
 
@@ -1024,8 +1110,10 @@
     // environment overlay (`process.env` writes), probing both letter
     // cases without scanning the whole environment snapshot.
     function processEnvOverlayGet(key) {
-        if (envOverrides.has(key)) return envOverrides.get(key);
-        if (envDeleted.has(key)) return undefined;
+        if (bootProtos.mapHasIntrinsic(envOverrides, key)) {
+            return bootProtos.mapGetIntrinsic(envOverrides, key);
+        }
+        if (reflectApplyIntrinsic(bootProtos.setHas, envDeleted, [key])) return undefined;
         return processEnvGet(key);
     }
 
@@ -2834,6 +2922,7 @@
     SlowBuffer.prototype = Buffer.prototype;
     const bootBufferToString = fnCallBind(BufferImpl.prototype.toString);
     const bootBufferFrom = BufferImpl.from;
+    const bootBufferIsEncoding = fnCallBind(BufferImpl.isEncoding);
 
     function toBuffer(u8) {
         if (u8 instanceof Buffer) return u8;
@@ -3776,456 +3865,148 @@
     // node:os
     // -------------------------------------------------------------------------
     const osMeta = host.osInfo();
-    // Platform constant tables (NCONST-05/06/07): Node derives these from
-    // the target headers, so the values (and, on win32, the key set) must
-    // follow the host platform instead of always publishing Linux numbers.
-    // Linux/Android values are exact against Node v26; darwin uses the XNU
-    // encoding and win32 the UCRT/WSA encoding.
-    const isWin32Platform = osMeta.platform === "win32";
-    const isDarwinPlatform = osMeta.platform === "darwin" || osMeta.platform === "freebsd"
-        || osMeta.platform === "openbsd" || osMeta.platform === "netbsd"
-        || osMeta.platform === "dragonfly" || osMeta.platform === "sunos"
-        || osMeta.platform === "aix";
-        const errnoTableLinux = Object.freeze({
-                E2BIG: 7,
-                EACCES: 13,
-                EADDRINUSE: 98,
-                EADDRNOTAVAIL: 99,
-                EAFNOSUPPORT: 97,
-                EAGAIN: 11,
-                EALREADY: 114,
-                EBADF: 9,
-                EBADMSG: 74,
-                EBUSY: 16,
-                ECANCELED: 125,
-                ECHILD: 10,
-                ECONNABORTED: 103,
-                ECONNREFUSED: 111,
-                ECONNRESET: 104,
-                EDEADLK: 35,
-                EDESTADDRREQ: 89,
-                EDOM: 33,
-                EDQUOT: 122,
-                EEXIST: 17,
-                EFAULT: 14,
-                EFBIG: 27,
-                EHOSTUNREACH: 113,
-                EIDRM: 43,
-                EILSEQ: 84,
-                EINPROGRESS: 115,
-                EINTR: 4,
-                EINVAL: 22,
-                EIO: 5,
-                EISCONN: 106,
-                EISDIR: 21,
-                ELOOP: 40,
-                EMFILE: 24,
-                EMLINK: 31,
-                EMSGSIZE: 90,
-                EMULTIHOP: 72,
-                ENAMETOOLONG: 36,
-                ENETDOWN: 100,
-                ENETRESET: 102,
-                ENETUNREACH: 101,
-                ENFILE: 23,
-                ENOBUFS: 105,
-                ENODATA: 61,
-                ENODEV: 19,
-                ENOENT: 2,
-                ENOEXEC: 8,
-                ENOLCK: 37,
-                ENOLINK: 67,
-                ENOMEM: 12,
-                ENOMSG: 42,
-                ENOPROTOOPT: 92,
-                ENOSPC: 28,
-                ENOSR: 63,
-                ENOSTR: 60,
-                ENOSYS: 38,
-                ENOTCONN: 107,
-                ENOTDIR: 20,
-                ENOTEMPTY: 39,
-                ENOTSOCK: 88,
-                ENOTSUP: 95,
-                ENOTTY: 25,
-                ENXIO: 6,
-                EOPNOTSUPP: 95,
-                EOVERFLOW: 75,
-                EPERM: 1,
-                EPIPE: 32,
-                EPROTO: 71,
-                EPROTONOSUPPORT: 93,
-                EPROTOTYPE: 91,
-                ERANGE: 34,
-                EROFS: 30,
-                ESPIPE: 29,
-                ESRCH: 3,
-                ESTALE: 116,
-                ETIME: 62,
-                ETIMEDOUT: 110,
-                ETXTBSY: 26,
-                EWOULDBLOCK: 11,
-                EXDEV: 18,
-        });
-        const errnoTableDarwin = Object.freeze({
-                EPERM: 1,
-                ENOENT: 2,
-                ESRCH: 3,
-                EINTR: 4,
-                EIO: 5,
-                ENXIO: 6,
-                E2BIG: 7,
-                ENOEXEC: 8,
-                EBADF: 9,
-                ECHILD: 10,
-                EDEADLK: 11,
-                ENOMEM: 12,
-                EACCES: 13,
-                EFAULT: 14,
-                EBUSY: 16,
-                EEXIST: 17,
-                EXDEV: 18,
-                ENODEV: 19,
-                ENOTDIR: 20,
-                EISDIR: 21,
-                EINVAL: 22,
-                ENFILE: 23,
-                EMFILE: 24,
-                ENOTTY: 25,
-                EFBIG: 27,
-                ENOSPC: 28,
-                ESPIPE: 29,
-                EROFS: 30,
-                EMLINK: 31,
-                EPIPE: 32,
-                EDOM: 33,
-                ERANGE: 34,
-                EAGAIN: 35,
-                EWOULDBLOCK: 35,
-                EINPROGRESS: 36,
-                EALREADY: 37,
-                ENOTSOCK: 38,
-                EDESTADDRREQ: 39,
-                EMSGSIZE: 40,
-                EPROTOTYPE: 41,
-                ENOPROTOOPT: 42,
-                EPROTONOSUPPORT: 43,
-                ESOCKTNOSUPPORT: 44,
-                EOPNOTSUPP: 45,
-                ENOTSUP: 45,
-                EAFNOSUPPORT: 46,
-                EADDRINUSE: 48,
-                EADDRNOTAVAIL: 49,
-                ENETDOWN: 50,
-                ENETUNREACH: 51,
-                ENETRESET: 52,
-                ECONNABORTED: 53,
-                ECONNRESET: 54,
-                ENOBUFS: 55,
-                EISCONN: 56,
-                ENOTCONN: 57,
-                ESHUTDOWN: 58,
-                ETOOMANYREFS: 59,
-                ETIMEDOUT: 60,
-                ECONNREFUSED: 61,
-                ELOOP: 62,
-                ENAMETOOLONG: 63,
-                EHOSTDOWN: 64,
-                EHOSTUNREACH: 65,
-                ENOTEMPTY: 66,
-                EPROCLIM: 67,
-                EUSERS: 68,
-                EDQUOT: 69,
-                ESTALE: 70,
-                EREMOTE: 71,
-                EBADRPC: 72,
-                ERPCMISMATCH: 73,
-                EPROGUNMISMATCH: 74,
-                EAUTH: 75,
-                ENEEDAUTH: 76,
-                EBADE: 78,
-                EBADMSG: 79,
-                EOVERFLOW: 80,
-                EILSEQ: 81,
-                EIDRM: 82,
-                ENOMSG: 83,
-                EPROTO: 84,
-                EMULTIHOP: 85,
-                ENODATA: 86,
-                ENOLINK: 87,
-                ENOSR: 88,
-                ENOSTR: 89,
-                ETIME: 91,
-                ENOSYS: 38,
-                ENOLCK: 77,
-        });
-        const errnoTableWin32 = Object.freeze({
-                EPERM: 1,
-                ENOENT: 2,
-                ESRCH: 3,
-                EINTR: 4,
-                EIO: 5,
-                ENXIO: 6,
-                E2BIG: 7,
-                ENOEXEC: 8,
-                EBADF: 9,
-                ECHILD: 10,
-                EAGAIN: 11,
-                ENOMEM: 12,
-                EACCES: 13,
-                EFAULT: 14,
-                EBUSY: 16,
-                EEXIST: 17,
-                EXDEV: 18,
-                ENODEV: 19,
-                ENOTDIR: 20,
-                EISDIR: 21,
-                EINVAL: 22,
-                ENFILE: 23,
-                EMFILE: 24,
-                ENOTTY: 25,
-                EFBIG: 27,
-                ENOSPC: 28,
-                ESPIPE: 29,
-                EROFS: 30,
-                EMLINK: 31,
-                EPIPE: 32,
-                EDOM: 33,
-                ERANGE: 34,
-                EDEADLK: 36,
-                ENAMETOOLONG: 38,
-                ENOLCK: 39,
-                ENOSYS: 40,
-                ENOTEMPTY: 41,
-                ELOOP: 42,
-                EWOULDBLOCK: 140,
-                EADDRINUSE: 100,
-                EADDRNOTAVAIL: 101,
-                EAFNOSUPPORT: 102,
-                EALREADY: 103,
-                EBADMSG: 104,
-                ECANCELED: 105,
-                ECONNABORTED: 103,
-                ECONNREFUSED: 107,
-                ECONNRESET: 108,
-                EDESTADDRREQ: 109,
-                EHOSTUNREACH: 110,
-                EIDRM: 111,
-                EINPROGRESS: 112,
-                EISCONN: 113,
-                EMSGSIZE: 114,
-                ENETDOWN: 115,
-                ENETRESET: 116,
-                ENETUNREACH: 117,
-                ENOBUFS: 118,
-                ENODATA: 119,
-                ENOLINK: 120,
-                ENOMSG: 121,
-                ENOPROTOOPT: 122,
-                ENOSR: 123,
-                ENOSTR: 124,
-                ENOTCONN: 125,
-                ENOTSOCK: 126,
-                ENOTSUP: 127,
-                EOPNOTSUPP: 127,
-                EOVERFLOW: 128,
-                EPROTO: 129,
-                EPROTONOSUPPORT: 130,
-                EPROTOTYPE: 131,
-                ESTALE: 132,
-                ETIME: 133,
-                ETIMEDOUT: 138,
-                ETXTBSY: 139,
-                EILSEQ: 135,
-                EDQUOT: 122,
-                WSAEINTR: 10004,
-                WSAEBADF: 10009,
-                WSAEACCES: 10013,
-                WSAEFAULT: 10014,
-                WSAEINVAL: 10022,
-                WSAEMFILE: 10024,
-                WSAEWOULDBLOCK: 10035,
-                WSAEINPROGRESS: 10036,
-                WSAEALREADY: 10037,
-                WSAENOTSOCK: 10038,
-                WSAEDESTADDRREQ: 10039,
-                WSAEMSGSIZE: 10040,
-                WSAEPROTOTYPE: 10041,
-                WSAENOPROTOOPT: 10042,
-                WSAEPROTONOSUPPORT: 10043,
-                WSAESOCKTNOSUPPORT: 10044,
-                WSAEOPNOTSUPP: 10045,
-                WSAEAFNOSUPPORT: 10047,
-                WSAEADDRINUSE: 10048,
-                WSAEADDRNOTAVAIL: 10049,
-                WSAENETDOWN: 10050,
-                WSAENETUNREACH: 10051,
-                WSAENETRESET: 10052,
-                WSAECONNABORTED: 10053,
-                WSAECONNRESET: 10054,
-                WSAENOBUFS: 10055,
-                WSAEISCONN: 10056,
-                WSAENOTCONN: 10057,
-                WSAESHUTDOWN: 10058,
-                WSAETOOMANYREFS: 10059,
-                WSAETIMEDOUT: 10060,
-                WSAECONNREFUSED: 10061,
-                WSAELOOP: 10062,
-                WSAENAMETOOLONG: 10063,
-                WSAEHOSTDOWN: 10064,
-                WSAEHOSTUNREACH: 10065,
-                WSAENOTEMPTY: 10066,
-                WSAEPROCLIM: 10067,
-                WSAEUSERS: 10068,
-                WSAEDQUOT: 10069,
-                WSAESTALE: 10070,
-                WSAEREMOTE: 10071,
-                WSAEBADMSG: 10072,
-                WSASYSNOTREADY: 10091,
-                WSAVERNOTSUPPORTED: 10092,
-                WSANOTINITIALISED: 10093,
-                WSAEDISCON: 10101,
-        });
-        const errnoTable = isWin32Platform ? errnoTableWin32
-            : isDarwinPlatform ? errnoTableDarwin : errnoTableLinux;
-        const signalsTableLinux = Object.freeze({
-                SIGHUP: 1,
-                SIGINT: 2,
-                SIGQUIT: 3,
-                SIGILL: 4,
-                SIGTRAP: 5,
-                SIGABRT: 6,
-                SIGIOT: 6,
-                SIGBUS: 7,
-                SIGFPE: 8,
-                SIGKILL: 9,
-                SIGUSR1: 10,
-                SIGSEGV: 11,
-                SIGUSR2: 12,
-                SIGPIPE: 13,
-                SIGALRM: 14,
-                SIGTERM: 15,
-                SIGCHLD: 17,
-                SIGSTKFLT: 16,
-                SIGCONT: 18,
-                SIGSTOP: 19,
-                SIGTSTP: 20,
-                SIGTTIN: 21,
-                SIGTTOU: 22,
-                SIGURG: 23,
-                SIGXCPU: 24,
-                SIGXFSZ: 25,
-                SIGVTALRM: 26,
-                SIGPROF: 27,
-                SIGWINCH: 28,
-                SIGIO: 29,
-                SIGPOLL: 29,
-                SIGPWR: 30,
-                SIGSYS: 31,
-        });
-        const signalsTableDarwin = Object.freeze({
-                SIGHUP: 1,
-                SIGINT: 2,
-                SIGQUIT: 3,
-                SIGILL: 4,
-                SIGTRAP: 5,
-                SIGABRT: 6,
-                SIGIOT: 6,
-                SIGEMT: 7,
-                SIGFPE: 8,
-                SIGKILL: 9,
-                SIGBUS: 10,
-                SIGSEGV: 11,
-                SIGSYS: 12,
-                SIGPIPE: 13,
-                SIGALRM: 14,
-                SIGTERM: 15,
-                SIGURG: 16,
-                SIGSTOP: 17,
-                SIGTSTP: 18,
-                SIGCONT: 19,
-                SIGCHLD: 20,
-                SIGTTIN: 21,
-                SIGTTOU: 22,
-                SIGIO: 23,
-                SIGPOLL: 23,
-                SIGXCPU: 24,
-                SIGXFSZ: 25,
-                SIGVTALRM: 26,
-                SIGPROF: 27,
-                SIGWINCH: 28,
-                SIGINFO: 29,
-                SIGUSR1: 30,
-                SIGUSR2: 31,
-        });
-        const signalsTableWin32 = Object.freeze({
-                SIGINT: 2,
-                SIGILL: 4,
-                SIGFPE: 8,
-                SIGSEGV: 11,
-                SIGTERM: 15,
-                SIGBREAK: 21,
-                SIGABRT: 22,
-        });
-        const signalsTable = isWin32Platform ? signalsTableWin32
-            : isDarwinPlatform ? signalsTableDarwin : signalsTableLinux;
-        const dlopenTableLinux = Object.freeze({
-                RTLD_LAZY: 1,
-                RTLD_NOW: 2,
-                RTLD_GLOBAL: 256,
-                RTLD_LOCAL: 0,
-                RTLD_DEEPBIND: 8,
-        });
-        const dlopenTableDarwin = Object.freeze({
-                RTLD_LAZY: 1,
-                RTLD_NOW: 2,
-                RTLD_LOCAL: 0,
-                RTLD_GLOBAL: 4,
-                RTLD_FIRST: 256,
-        });
-        const dlopenTableWin32 = Object.freeze({
-
-        });
-        const dlopenTable = isWin32Platform ? dlopenTableWin32
-            : isDarwinPlatform ? dlopenTableDarwin : dlopenTableLinux;
-    const osConstants = Object.freeze({
-        UV_UDP_REUSEADDR: 4,
-        signals: signalsTable,
-        errno: errnoTable,
-        priority: Object.freeze({
-            PRIORITY_LOW: 19,
-            PRIORITY_BELOW_NORMAL: 10,
-            PRIORITY_NORMAL: 0,
-            PRIORITY_ABOVE_NORMAL: -7,
-            PRIORITY_HIGH: -14,
-            PRIORITY_HIGHEST: -20,
-        }),
-        dlopen: dlopenTable,
-    });
+    // Platform-derived constants (NOS-02/NOS-03, merged with the 5A-1
+    // NCONST-05/06/07 platform tables): values mirror Node
+    // v26's per-platform tables (Linux/glibc, Darwin/BSD, Windows/MSVC+WSA).
+    // Only `signals` is frozen, matching Node; the container and the other
+    // groups are null-prototype and extensible (NOS-10).
+    function makeOsConstantsTable(entries) {
+        const table = objectCreate(null);
+        const keys = objectKeys(entries);
+        for (let i = 0; i < keys.length; i++) {
+            defineDataProp(table, keys[i], entries[keys[i]]);
+        }
+        return table;
+    }
+    const osLinuxSignals = {
+        SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
+        SIGIOT: 6, SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11,
+        SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGCHLD: 17,
+        SIGSTKFLT: 16, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21,
+        SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26,
+        SIGPROF: 27, SIGWINCH: 28, SIGIO: 29, SIGPOLL: 29, SIGPWR: 30, SIGSYS: 31,
+    };
+    const osLinuxErrno = {
+        E2BIG: 7, EACCES: 13, EADDRINUSE: 98, EADDRNOTAVAIL: 99, EAFNOSUPPORT: 97,
+        EAGAIN: 11, EALREADY: 114, EBADF: 9, EBADMSG: 74, EBUSY: 16, ECANCELED: 125,
+        ECHILD: 10, ECONNABORTED: 103, ECONNREFUSED: 111, ECONNRESET: 104,
+        EDEADLK: 35, EDESTADDRREQ: 89, EDOM: 33, EDQUOT: 122, EEXIST: 17, EFAULT: 14,
+        EFBIG: 27, EHOSTUNREACH: 113, EIDRM: 43, EILSEQ: 84, EINPROGRESS: 115,
+        EINTR: 4, EINVAL: 22, EIO: 5, EISCONN: 106, EISDIR: 21, ELOOP: 40, EMFILE: 24,
+        EMLINK: 31, EMSGSIZE: 90, EMULTIHOP: 72, ENAMETOOLONG: 36, ENETDOWN: 100,
+        ENETRESET: 102, ENETUNREACH: 101, ENFILE: 23, ENOBUFS: 105, ENODATA: 61,
+        ENODEV: 19, ENOENT: 2, ENOEXEC: 8, ENOLCK: 37, ENOLINK: 67, ENOMEM: 12, ENXIO: 6,
+        ENOMSG: 42, ENOPROTOOPT: 92, ENOSPC: 28, ENOSR: 63, ENOSTR: 60, ENOSYS: 38,
+        ENOTCONN: 107, ENOTDIR: 20, ENOTEMPTY: 39, ENOTSOCK: 88, ENOTSUP: 95,
+        ENOTTY: 25, EOPNOTSUPP: 95, EOVERFLOW: 75, EPERM: 1, EPIPE: 32, EPROTO: 71,
+        EPROTONOSUPPORT: 93, EPROTOTYPE: 91, ERANGE: 34, EROFS: 30, ESPIPE: 29,
+        ESRCH: 3, ESTALE: 116, ETIME: 62, ETIMEDOUT: 110, ETXTBSY: 26,
+        EWOULDBLOCK: 11, EXDEV: 18,
+    };
+    const osBsdSignals = {
+        SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
+        SIGIOT: 6, SIGBUS: 10, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 30, SIGSEGV: 11,
+        SIGUSR2: 31, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGCHLD: 20,
+        SIGCONT: 19, SIGSTOP: 17, SIGTSTP: 18, SIGTTIN: 21, SIGTTOU: 22,
+        SIGURG: 16, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27,
+        SIGWINCH: 28, SIGIO: 23, SIGPOLL: 23, SIGINFO: 29, SIGSYS: 12,
+    };
+    const osBsdErrno = {
+        E2BIG: 7, EACCES: 13, EADDRINUSE: 48, EADDRNOTAVAIL: 49, EAFNOSUPPORT: 47,
+        EAGAIN: 35, EALREADY: 37, EBADF: 9, EBADMSG: 94, EBUSY: 16, ECANCELED: 89,
+        ECHILD: 10, ECONNABORTED: 53, ECONNREFUSED: 61, ECONNRESET: 54, EDEADLK: 11,
+        EDESTADDRREQ: 39, EDOM: 33, EDQUOT: 69, EEXIST: 17, EFAULT: 14, EFBIG: 27,
+        EHOSTUNREACH: 65, EIDRM: 90, EILSEQ: 92, EINPROGRESS: 36, EINTR: 4,
+        EINVAL: 22, EIO: 5, EISCONN: 56, EISDIR: 21, ELOOP: 62, EMFILE: 24,
+        EMLINK: 31, EMSGSIZE: 40, EMULTIHOP: 95, ENAMETOOLONG: 63, ENETDOWN: 50,
+        ENETRESET: 52, ENETUNREACH: 51, ENFILE: 23, ENOBUFS: 55, ENODATA: 96,
+        ENODEV: 19, ENOENT: 2, ENOEXEC: 8, ENOLCK: 77, ENOLINK: 97, ENOMEM: 12, ENXIO: 6,
+        ENOMSG: 91, ENOPROTOOPT: 42, ENOSPC: 28, ENOSR: 98, ENOSTR: 99, ENOSYS: 78,
+        ENOTCONN: 57, ENOTDIR: 20, ENOTEMPTY: 66, ENOTSOCK: 38, ENOTSUP: 45,
+        ENOTTY: 25, EOPNOTSUPP: 102, EOVERFLOW: 84, EPERM: 1, EPIPE: 32, EPROTO: 100,
+        EPROTONOSUPPORT: 43, EPROTOTYPE: 41, ERANGE: 34, EROFS: 30, ESPIPE: 29,
+        ESRCH: 3, ESTALE: 70, ETIME: 101, ETIMEDOUT: 60, ETXTBSY: 26,
+        EWOULDBLOCK: 35, EXDEV: 18,
+    };
+    const osWindowsSignals = {
+        SIGINT: 2, SIGILL: 4, SIGFPE: 8, SIGSEGV: 11, SIGTERM: 15, SIGBREAK: 21,
+        SIGABRT: 22,
+    };
+    const osWindowsErrno = {
+        E2BIG: 7, EACCES: 13, EADDRINUSE: 100, EADDRNOTAVAIL: 101, EAFNOSUPPORT: 102,
+        EAGAIN: 11, EALREADY: 103, EBADF: 9, EBADMSG: 104, EBUSY: 16, ECANCELED: 105,
+        ECHILD: 10, ECONNABORTED: 106, ECONNREFUSED: 107, ECONNRESET: 108, EDEADLK: 36,
+        EDESTADDRREQ: 109, EDOM: 33, EEXIST: 17, EFAULT: 14, EFBIG: 27, EHOSTUNREACH: 110,
+        EIDRM: 111, EILSEQ: 42, EINPROGRESS: 112, EINTR: 4, EINVAL: 22, EIO: 5,
+        EISCONN: 113, EISDIR: 21, ELOOP: 114, EMFILE: 24, EMLINK: 31, EMSGSIZE: 115,
+        ENAMETOOLONG: 38, ENETDOWN: 116, ENETRESET: 117, ENETUNREACH: 118, ENFILE: 23,
+        ENOBUFS: 119, ENODATA: 120, ENODEV: 19, ENOENT: 2, ENOEXEC: 8, ENOLCK: 39,
+        ENOLINK: 121, ENOMEM: 12, ENOMSG: 122, ENOPROTOOPT: 123, ENOSPC: 28, ENOSR: 124,
+        ENOSTR: 125, ENOSYS: 40, ENOTCONN: 126, ENOTDIR: 20, ENOTEMPTY: 41, ENOTSOCK: 128,
+        ENOTSUP: 129, ENOTTY: 25, ENXIO: 6, EOPNOTSUPP: 130, EOVERFLOW: 132, EPERM: 1,
+        EPIPE: 32, EPROTO: 134, EPROTONOSUPPORT: 135, EPROTOTYPE: 136, ERANGE: 34,
+        EROFS: 30, ESPIPE: 29, ESRCH: 3, ETIME: 137, ETIMEDOUT: 138, ETXTBSY: 139,
+        EWOULDBLOCK: 140, EXDEV: 18,
+        WSAEINTR: 10004, WSAEBADF: 10009, WSAEACCES: 10013, WSAEFAULT: 10014,
+        WSAEINVAL: 10022, WSAEMFILE: 10024, WSAEWOULDBLOCK: 10035,
+        WSAEINPROGRESS: 10036, WSAEALREADY: 10037, WSAENOTSOCK: 10038,
+        WSAEDESTADDRREQ: 10039, WSAEMSGSIZE: 10040, WSAEPROTOTYPE: 10041,
+        WSAENOPROTOOPT: 10042, WSAEPROTONOSUPPORT: 10043, WSAESOCKTNOSUPPORT: 10044,
+        WSAEOPNOTSUPP: 10045, WSAEPFNOSUPPORT: 10046, WSAEAFNOSUPPORT: 10047,
+        WSAEADDRINUSE: 10048, WSAEADDRNOTAVAIL: 10049, WSAENETDOWN: 10050,
+        WSAENETUNREACH: 10051, WSAENETRESET: 10052, WSAECONNABORTED: 10053,
+        WSAECONNRESET: 10054, WSAENOBUFS: 10055, WSAEISCONN: 10056,
+        WSAENOTCONN: 10057, WSAESHUTDOWN: 10058, WSAETOOMANYREFS: 10059,
+        WSAETIMEDOUT: 10060, WSAECONNREFUSED: 10061, WSAELOOP: 10062,
+        WSAENAMETOOLONG: 10063, WSAEHOSTDOWN: 10064, WSAEHOSTUNREACH: 10065,
+        WSAENOTEMPTY: 10066, WSAEPROCLIM: 10067, WSAEUSERS: 10068, WSAEDQUOT: 10069,
+        WSAESTALE: 10070, WSAEREMOTE: 10071, WSASYSNOTREADY: 10091,
+        WSAVERNOTSUPPORTED: 10092, WSANOTINITIALISED: 10093, WSAEDISCON: 10101,
+        WSAENOMORE: 10102, WSAECANCELLED: 10103, WSAEINVALIDPROCTABLE: 10104,
+        WSAEINVALIDPROVIDER: 10105, WSAEPROVIDERFAILEDINIT: 10106,
+        WSASERVICE_NOT_FOUND: 10108, WSATYPE_NOT_FOUND: 10109, WSA_E_NO_MORE: 10110,
+        WSA_E_CANCELLED: 10111, WSAEREFUSED: 10112,
+    };
+    const osIsWindows = osMeta.platform === "win32";
+    const osIsBsd = osMeta.platform === "darwin" || osMeta.platform === "freebsd"
+        || osMeta.platform === "openbsd" || osMeta.platform === "netbsd";
+    const osConstants = objectCreate(null);
+    defineDataProp(osConstants, "UV_UDP_REUSEADDR", 4);
+    defineDataProp(osConstants, "dlopen", makeOsConstantsTable(osIsWindows
+        ? {}
+        : osIsBsd
+          ? { RTLD_LAZY: 1, RTLD_NOW: 2, RTLD_GLOBAL: 8, RTLD_LOCAL: 4 }
+          : { RTLD_LAZY: 1, RTLD_NOW: 2, RTLD_GLOBAL: 256, RTLD_LOCAL: 0, RTLD_DEEPBIND: 8 }));
+    defineDataProp(osConstants, "errno", makeOsConstantsTable(osIsWindows
+        ? osWindowsErrno
+        : osIsBsd ? osBsdErrno : osLinuxErrno));
+    defineDataProp(osConstants, "signals", objectFreeze(makeOsConstantsTable(osIsWindows
+        ? osWindowsSignals
+        : osIsBsd ? osBsdSignals : osLinuxSignals)));
+    defineDataProp(osConstants, "priority", makeOsConstantsTable({
+        PRIORITY_LOW: 19,
+        PRIORITY_BELOW_NORMAL: 10,
+        PRIORITY_NORMAL: 0,
+        PRIORITY_ABOVE_NORMAL: -7,
+        PRIORITY_HIGH: -14,
+        PRIORITY_HIGHEST: -20,
+    }));
 
     function unsupportedOs(name) {
         throw makeNodeError(makeError, "ERR_UNSUPPORTED", `os.${name} is not supported on this platform`);
     }
 
     function readOsUserInfo(options) {
-        if (options !== undefined && (options === null || typeof options !== "object")) {
-            throw makeNodeError(
-                makeTypeError,
-                "ERR_INVALID_ARG_TYPE",
-                `The "options" argument must be of type object.${formatArgTypeReceived(options)}`,
-            );
-        }
+        // Node treats non-object options as defaults (NOS-11).
         let encoding = "utf8";
-        if (options) {
+        if (options !== null && typeof options === "object") {
             const requested = ownOpt(options, "encoding");
             if (requested !== undefined) encoding = requested;
         }
-        if (encoding !== "utf8" && encoding !== "buffer") {
-            throw makeNodeError(
-                makeTypeError,
-                "ERR_INVALID_ARG_VALUE",
-                'The "encoding" argument must be one of: utf8, buffer',
-            );
+        if (encoding !== "buffer") {
+            if (typeof encoding !== "string" || !bootBufferIsEncoding(undefined, encoding)) {
+                throw makeNodeError(makeTypeError, "ERR_UNKNOWN_ENCODING", `Unknown encoding: ${stringCoerce(encoding)}`);
+            }
         }
         if (typeof host.osUserInfo !== "function") unsupportedOs("userInfo");
         let info;
@@ -4240,18 +4021,30 @@
         const username = stringCoerce(info.username);
         const homedirValue = stringCoerce(info.homedir);
         const shell = info.shell === undefined || info.shell === null ? null : stringCoerce(info.shell);
+        const uid = numberCoerce(info.uid);
+        const gid = numberCoerce(info.gid);
         if (encoding === "buffer") {
             return {
-                uid: Number(info.uid),
-                gid: Number(info.gid),
-                username: Buffer.from(username),
-                homedir: Buffer.from(homedirValue),
-                shell: shell === null ? null : Buffer.from(shell),
+                uid,
+                gid,
+                username: bootBufferFrom(username, "utf8"),
+                homedir: bootBufferFrom(homedirValue, "utf8"),
+                shell: shell === null ? null : bootBufferFrom(shell, "utf8"),
+            };
+        }
+        if (encoding !== "utf8" && encoding !== "utf-8") {
+            const decodeField = (value) => bootBufferToString(bootBufferFrom(value, "utf8"), encoding);
+            return {
+                uid,
+                gid,
+                username: decodeField(username),
+                homedir: decodeField(homedirValue),
+                shell: shell === null ? null : decodeField(shell),
             };
         }
         return {
-            uid: Number(info.uid),
-            gid: Number(info.gid),
+            uid,
+            gid,
             username,
             homedir: homedirValue,
             shell,
@@ -4269,40 +4062,123 @@
             throw err;
         }
         if (!arrayIsArray(rows)) unsupportedOs("networkInterfaces");
-        const out = objectCreate(null);
+        // Plain object in host enumeration order (NOS-15); rows arrive as
+        // flat [name, address, netmask, family, mac, internal, cidr, scopeId]
+        // tuples grouped by interface name (NOS-19).
+        const out = {};
         for (let i = 0; i < rows.length; i++) {
             const row = rows[i];
-            if (!row || typeof row !== "object") continue;
-            const name = stringCoerce(row.name);
-            if (!out[name]) out[name] = [];
+            if (!arrayIsArray(row) || row.length < 7) continue;
+            const name = row[0];
+            if (typeof name !== "string") continue;
+            if (!hasOwn(out, name)) defineDataProp(out, name, []);
             const entry = {
-                address: stringCoerce(row.address),
-                netmask: stringCoerce(row.netmask),
-                family: stringCoerce(row.family),
-                mac: stringCoerce(row.mac),
-                internal: !!row.internal,
-                cidr: row.cidr === undefined || row.cidr === null ? null : stringCoerce(row.cidr),
+                address: row[1],
+                netmask: row[2],
+                family: row[3],
+                mac: row[4],
+                internal: !!row[5],
+                cidr: row[6] === undefined ? null : row[6],
             };
-            if (row.scopeId !== undefined && row.scopeId !== null) {
-                entry.scopeid = Number(row.scopeId);
+            if (row[7] !== undefined && row[7] !== null) {
+                entry.scopeid = row[7];
             }
-            out[name].push(entry);
+            arrayPushIntrinsic(out[name], entry);
         }
         return out;
     }
 
-    const osMod = Object.freeze({
+    function validateOsPriorityPid(pid) {
+        if (typeof pid !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "pid" argument must be of type number.${formatArgTypeReceived(pid)}`);
+        }
+        if (!numberIsInteger(pid) || pid < -2147483648 || pid > 2147483647) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "pid" is out of range. It must be >= -2147483648 && <= 2147483647. Received ${pid}`);
+        }
+        return pid;
+    }
+
+    function validateOsPriorityValue(priority) {
+        if (typeof priority !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "priority" argument must be of type number.${formatArgTypeReceived(priority)}`);
+        }
+        if (!numberIsInteger(priority) || priority < -20 || priority > 19) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "priority" is out of range. It must be >= -20 && <= 19. Received ${priority}`);
+        }
+        return priority;
+    }
+
+    function translateOsPriorityError(err, fnName) {
+        const code = err && ownOpt(err, "code");
+        if (code === "ESRCH" || code === "EPERM" || code === "EINVAL" || code === "EACCES") {
+            const desc = code === "ESRCH"
+                ? "no such process"
+                : code === "EINVAL" ? "invalid argument" : "operation not permitted";
+            throw makeNodeError(makeError, "ERR_SYSTEM_ERROR", `A system error occurred: uv_os_${fnName} returned ${code} (${desc})`);
+        }
+        throw err;
+    }
+
+    function osGetPriority(pid) {
+        const target = pid === undefined ? 0 : validateOsPriorityPid(pid);
+        try {
+            return host.osGetPriority(target);
+        } catch (err) {
+            translateOsPriorityError(err, "getpriority");
+        }
+    }
+
+    function osSetPriority(pidOrPriority, maybePriority) {
+        let pid = 0;
+        let priority;
+        if (maybePriority === undefined) {
+            priority = validateOsPriorityValue(pidOrPriority);
+        } else {
+            pid = validateOsPriorityPid(pidOrPriority);
+            priority = validateOsPriorityValue(maybePriority);
+        }
+        try {
+            host.osSetPriority(pid, priority);
+        } catch (err) {
+            translateOsPriorityError(err, "setpriority");
+        }
+    }
+
+    function osCpus() {
+        if (typeof host.osCpus !== "function") {
+            return bootArrayFrom({ length: osMeta.cpusCount }, () => ({
+                model: "unknown",
+                speed: 0,
+                times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 },
+            }));
+        }
+        const rows = host.osCpus();
+        if (!arrayIsArray(rows)) return [];
+        const out = [];
+        for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            if (arrayIsArray(row)) {
+                // Flat [model, speed, user, nice, sys, idle, irq] rows.
+                arrayPushIntrinsic(out, {
+                    model: row[0],
+                    speed: row[1],
+                    times: { user: row[2], nice: row[3], sys: row[4], idle: row[5], irq: row[6] },
+                });
+            } else if (row && typeof row === "object") {
+                arrayPushIntrinsic(out, row);
+            }
+        }
+        return out;
+    }
+
+    const osMod = {
         platform: () => osMeta.platform,
         arch: () => osMeta.arch,
         EOL: osMeta.EOL,
         homedir: () => host.osHomedir(),
         tmpdir: () => host.osTmpdir(),
         hostname: () => host.osHostname(),
-        cpus: () => Array.from({ length: osMeta.cpusCount }, () => ({
-            model: "unknown",
-            speed: 0,
-            times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 },
-        })),
+        cpus: osCpus,
         endianness: () => osMeta.endianness,
         type: () => osMeta.type,
         machine: () => osMeta.machine,
@@ -4312,6 +4188,22 @@
         constants: osConstants,
         userInfo: readOsUserInfo,
         networkInterfaces: readNetworkInterfaces,
+        totalmem: () => host.osTotalmem(),
+        freemem: () => host.osFreemem(),
+        uptime: () => host.osUptime(),
+        loadavg: () => host.osLoadavg(),
+        version: () => host.osVersion(),
+        getPriority: osGetPriority,
+        setPriority: osSetPriority,
+    };
+    // Node's default export is the mutable CommonJS exports object with a
+    // non-writable but configurable EOL (NOS-10). The ESM namespace stays
+    // immutable by module semantics.
+    objectDefineProperty(osMod, "EOL", {
+        value: osMeta.EOL,
+        writable: false,
+        enumerable: true,
+        configurable: true,
     });
 
     function isSharedArrayBuffer(value) {

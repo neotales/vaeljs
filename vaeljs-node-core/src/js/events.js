@@ -27,6 +27,7 @@
     const evWeakSetHas = bootProtos.weakSetHasBound;
     const evWeakSetAdd = bootProtos.weakSetAddBound;
     const evWeakSetDelete = bootProtos.weakSetDeleteBound;
+    const bootSymbolAsyncIterator = bootProtos.symbolAsyncIterator;
     const evWarnedLists = new bootProtos.NativeWeakSet();
     const evFacades = new makeWeakMap();
 
@@ -105,7 +106,7 @@
                 if (ctor && typeof ctor.name === "string" && ctor.name.length > 0) ctorName = ctor.name;
             } catch { /* keep default */ }
             const warnErr = new makeError(
-                `Possible EventEmitter memory leak detected. ${list.length} ${String(eventName)} listeners added to [${ctorName}]. MaxListeners is ${max}. Use emitter.setMaxListeners() to increase limit`,
+                `Possible EventEmitter memory leak detected. ${list.length} ${stringCoerce(eventName)} listeners added to [${ctorName}]. MaxListeners is ${max}. Use emitter.setMaxListeners() to increase limit`,
             );
             warnErr.name = "MaxListenersExceededWarning";
             defineDataProp(warnErr, "code", "ERR_MAX_LISTENERS_EXCEEDED");
@@ -873,7 +874,7 @@
                 }
                 return undefined;
             },
-            [Symbol.asyncIterator]() {
+            [bootSymbolAsyncIterator]() {
                 return this;
             },
         };
@@ -1107,39 +1108,90 @@
     // node:process
     // -------------------------------------------------------------------------
     const procMeta = host.processInfo();
-    const processStartNanos = BigInt(host.processHrtimeNanos());
-    const envOverrides = new Map();
-    const envDeleted = new Set();
+    const processStartNanos = BigIntCtor(host.processHrtimeNanos());
+    const processStartMs = typeof host.processHrtimeMs === "function"
+        ? host.processHrtimeMs()
+        : numberCoerce(processStartNanos) / 1e6;
+    // Captured env-overlay intrinsics (NPROC-04): guest replacement of
+    // Map/Set/Array.prototype methods must not change process.env reads.
+    const envMapGet = fnCallBind(makeMap.prototype.get);
+    const envMapSet = fnCallBind(makeMap.prototype.set);
+    const envMapHas = fnCallBind(makeMap.prototype.has);
+    const envMapDelete = fnCallBind(makeMap.prototype.delete);
+    const envMapForEach = fnCallBind(makeMap.prototype.forEach);
+    const envSetAdd = fnCallBind(makeSet.prototype.add);
+    const envSetHas = fnCallBind(makeSet.prototype.has);
+    const envSetDelete = fnCallBind(makeSet.prototype.delete);
+    const envOverrides = new makeMap();
+    const envDeleted = new makeSet();
     const hostProcessEnvGet = host.processEnvGet;
     const hostProcessEnvEntries = host.processEnvEntries;
     const hostProcessEnvSet = typeof host.processEnvSet === "function" ? host.processEnvSet : null;
     const hostProcessEnvDelete = typeof host.processEnvDelete === "function" ? host.processEnvDelete : null;
+    const hostProcessEnvVersion = typeof host.processEnvVersion === "function" ? host.processEnvVersion : null;
+    // Captured at factory time (after the fs.js npm-routing wrappers were
+    // installed on the host bag) so `process.loadEnvFile` reads through an
+    // unpatched internal helper, never the mutable `node:fs` module object.
+    const hostFsReadFileSync = typeof host.fsReadFileSync === "function" ? host.fsReadFileSync : null;
+    // Captured at bootstrap (SEC-M2): `loadEnvFile` must never resolve
+    // `toFsPath` / `isNpmFsPath` through the mutable global object, where
+    // guest pollution of the global object could hijack it.
+    const hostFsIsNpmPath = typeof host.fsIsNpmPath === "function" ? host.fsIsNpmPath : null;
+    // Host snapshot cache (NPROC-06): rebuilt only when the host store
+    // version changes (process.env / vael:os/env mutations bump it), so
+    // steady-state reads are plain JS object lookups with no FFI crossing.
+    let envCache = null;
+    let envCacheKeys = null;
+    let envCacheHostVersion = -1;
+    let envJsVersion = 0;
+    function refreshEnvCache() {
+        const version = hostProcessEnvVersion !== null ? hostProcessEnvVersion() : envJsVersion;
+        if (envCache !== null && version === envCacheHostVersion) return;
+        envCache = objectCreate(null);
+        envCacheKeys = [];
+        const entries = hostProcessEnvEntries();
+        if (arrayIsArray(entries)) {
+            for (let i = 0; i < entries.length; i++) {
+                const pair = entries[i];
+                if (!arrayIsArray(pair) || pair.length < 2) continue;
+                defineDataProp(envCache, pair[0], pair[1]);
+                arrayPushIntrinsic(envCacheKeys, pair[0]);
+            }
+        }
+        envCacheHostVersion = version;
+    }
     // V8's optional-string op represents an absent value as null; QuickJS
     // returns undefined. Both mean the property is absent.
     function processEnvGet(key) {
-        const value = hostProcessEnvGet(key);
-        return value === null ? undefined : value;
+        refreshEnvCache();
+        return hasOwn(envCache, key) ? envCache[key] : undefined;
     }
 
     const processEnv = new Proxy(objectCreate(null), {
         get(_target, prop) {
             if (typeof prop === "symbol") return undefined;
-            if (envOverrides.has(prop)) return envOverrides.get(prop);
-            if (envDeleted.has(prop)) return undefined;
+            if (envMapHas(envOverrides, prop)) return envMapGet(envOverrides, prop);
+            if (envSetHas(envDeleted, prop)) return undefined;
             return processEnvGet(prop);
         },
         set(_target, prop, value) {
             if (typeof prop === "symbol") return false;
-            const nextValue = String(value);
+            let nextValue = stringCoerce(value);
+            // Node truncates values at the first NUL (NPROC-15).
+            const nulAt = reflectApplyIntrinsic(nativeStringIndexOf, nextValue, ["\0"]);
+            if (nulAt !== -1) {
+                nextValue = stringSlice(nextValue, 0, nulAt);
+            }
             if (hostProcessEnvSet !== null && hostProcessEnvSet(prop, nextValue) === true) {
-                envDeleted.delete(prop);
-                envOverrides.delete(prop);
+                envSetDelete(envDeleted, prop);
+                envMapDelete(envOverrides, prop);
+                envJsVersion += 1;
                 return true;
             }
             // Without a host store, mirror its Node.js semantics: ignore
             // invalid-syntax writes and brand-new keys containing `=`, but keep
             // capacity failures as RangeError.
-            if (!isValidProcessEnvKey(prop) || !isValidProcessEnvValue(nextValue)) {
+            if (!isValidProcessEnvKey(prop)) {
                 return true;
             }
             // Per-drive Win32 cwd keys (`=C:`) are the one legal
@@ -1162,44 +1214,65 @@
                     "process.env entry exceeds supported limits",
                 );
             }
-            envDeleted.delete(prop);
-            envOverrides.set(prop, nextValue);
+            // Prune no-op shadows (NPROC-10): an override equal to the host
+            // value needs no tombstone or entry of its own.
+            if (processEnvGet(prop) === nextValue) {
+                envMapDelete(envOverrides, prop);
+                envSetDelete(envDeleted, prop);
+                return true;
+            }
+            envSetDelete(envDeleted, prop);
+            envMapSet(envOverrides, prop, nextValue);
+            envJsVersion += 1;
             return true;
         },
         has(_target, prop) {
             if (typeof prop === "symbol") return false;
-            if (envOverrides.has(prop)) return true;
-            if (envDeleted.has(prop)) return false;
+            if (envMapHas(envOverrides, prop)) return true;
+            if (envSetHas(envDeleted, prop)) return false;
             return processEnvGet(prop) !== undefined;
         },
         deleteProperty(_target, prop) {
             if (typeof prop === "symbol") return false;
             if (!isValidProcessEnvKey(prop)) return true;
             if (hostProcessEnvDelete !== null && hostProcessEnvDelete(prop) === true) {
-                envOverrides.delete(prop);
-                envDeleted.delete(prop);
+                envMapDelete(envOverrides, prop);
+                envSetDelete(envDeleted, prop);
+                envJsVersion += 1;
                 return true;
             }
-            envOverrides.delete(prop);
-            envDeleted.add(prop);
+            envMapDelete(envOverrides, prop);
+            // Only tombstone keys the host actually provides (NPROC-10).
+            if (processEnvGet(prop) !== undefined) {
+                envSetAdd(envDeleted, prop);
+            }
+            envJsVersion += 1;
             return true;
         },
         ownKeys() {
-            const keys = new Set();
-            for (const [k] of hostProcessEnvEntries()) {
-                if (!envDeleted.has(k)) keys.add(k);
+            refreshEnvCache();
+            const keys = [];
+            const seen = new makeSet();
+            for (let i = 0; i < envCacheKeys.length; i++) {
+                const k = envCacheKeys[i];
+                if (envSetHas(envDeleted, k)) continue;
+                bootSetAdd(seen, k);
+                arrayPushIntrinsic(keys, k);
             }
-            for (const k of envOverrides.keys()) {
-                keys.add(k);
-            }
-            return Array.from(keys);
+            envMapForEach(envOverrides, (_value, k) => {
+                if (!bootSetHas(seen, k)) {
+                    bootSetAdd(seen, k);
+                    arrayPushIntrinsic(keys, k);
+                }
+            });
+            return keys;
         },
         getOwnPropertyDescriptor(_target, prop) {
             if (typeof prop === "symbol") return undefined;
             let value;
-            if (envOverrides.has(prop)) {
-                value = envOverrides.get(prop);
-            } else if (envDeleted.has(prop)) {
+            if (envMapHas(envOverrides, prop)) {
+                value = envMapGet(envOverrides, prop);
+            } else if (envSetHas(envDeleted, prop)) {
                 return undefined;
             } else {
                 value = processEnvGet(prop);
@@ -1217,93 +1290,419 @@
     // Effective `process.env` entries: host entries minus deletions, plus overrides.
     // Called later by `parseChildArgs` so child processes see the same map reads and keys do.
     function snapshotProcessEnv() {
+        refreshEnvCache();
         const entries = [];
-        const seen = new Set();
-        const hostEntries = hostProcessEnvEntries();
-        for (let i = 0; i < hostEntries.length; i++) {
-            const pair = hostEntries[i];
-            const key = pair[0];
-            if (!isOsProcessEnvKey(key) || envDeleted.has(key)) continue;
-            const value = envOverrides.has(key) ? envOverrides.get(key) : pair[1];
-            const text = String(value);
+        const seen = new makeSet();
+        for (let i = 0; i < envCacheKeys.length; i++) {
+            const key = envCacheKeys[i];
+            if (!isOsProcessEnvKey(key) || envSetHas(envDeleted, key)) continue;
+            const value = envMapHas(envOverrides, key) ? envMapGet(envOverrides, key) : envCache[key];
+            const text = stringCoerce(value);
             if (reflectApplyIntrinsic(nativeStringIndexOf, text, ["\0"]) !== -1) continue;
-            entries.push([key, text]);
-            seen.add(key);
+            arrayPushIntrinsic(entries, [key, text]);
+            bootSetAdd(seen, key);
         }
-        for (const key of envOverrides.keys()) {
-            if (!isOsProcessEnvKey(key) || seen.has(key) || envDeleted.has(key)) continue;
-            const text = String(envOverrides.get(key));
-            if (reflectApplyIntrinsic(nativeStringIndexOf, text, ["\0"]) !== -1) continue;
-            entries.push([key, text]);
-        }
+        envMapForEach(envOverrides, (value, key) => {
+            if (!isOsProcessEnvKey(key) || bootSetHas(seen, key) || envSetHas(envDeleted, key)) return;
+            const text = stringCoerce(value);
+            if (reflectApplyIntrinsic(nativeStringIndexOf, text, ["\0"]) !== -1) return;
+            arrayPushIntrinsic(entries, [key, text]);
+        });
         return entries;
     }
 
     function hrtime(prev) {
-        let nanos = BigInt(host.processHrtimeNanos());
-        if (prev !== undefined) {
-            if (!arrayIsArray(prev) || prev.length !== 2) {
-                throw new makeTypeError("The \"time\" argument must be an array of [seconds, nanoseconds]");
+        if (prev !== undefined && (!arrayIsArray(prev) || prev.length !== 2)) {
+            throw new makeTypeError("The \"time\" argument must be an array of [seconds, nanoseconds]");
+        }
+        if (typeof host.processHrtimeParts === "function") {
+            const parts = host.processHrtimeParts();
+            if (prev === undefined) {
+                return [parts[0], parts[1]];
             }
-            const prevNanos = BigInt(mathTrunc(prev[0])) * 1000000000n + BigInt(mathTrunc(prev[1]));
+            let nanos = BigIntCtor(parts[0]) * 1000000000n + BigIntCtor(parts[1]);
+            nanos -= BigIntCtor(mathTrunc(prev[0])) * 1000000000n + BigIntCtor(mathTrunc(prev[1]));
+            const secs = nanos / 1000000000n;
+            const rem = nanos % 1000000000n;
+            return [numberCoerce(secs), numberCoerce(rem)];
+        }
+        let nanos = BigIntCtor(host.processHrtimeNanos());
+        if (prev !== undefined) {
+            const prevNanos = BigIntCtor(mathTrunc(prev[0])) * 1000000000n + BigIntCtor(mathTrunc(prev[1]));
             nanos -= prevNanos;
         }
         const secs = nanos / 1000000000n;
         const rem = nanos % 1000000000n;
-        return [Number(secs), Number(rem)];
+        return [numberCoerce(secs), numberCoerce(rem)];
     }
-    hrtime.bigint = () => BigInt(host.processHrtimeNanos());
+    hrtime.bigint = () => BigIntCtor(host.processHrtimeNanos());
 
+    // Node v26 exitCode validation (NPROC-22): undefined/null clear the
+    // code, numbers and numeric strings must be safe integers, everything
+    // else is a type error. The stored value wraps through int32.
     function normalizeExitCode(code) {
         if (code === undefined || code === null) return undefined;
-        const n = Number(code);
-        if (!numberIsFinite(n)) {
-            throw new makeTypeError("exitCode must be a finite integer");
+        let n;
+        if (typeof code === "number") {
+            n = code;
+        } else if (typeof code === "string") {
+            n = numberCoerce(code);
+            if (bootNumberIsNaN(n)) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "code" argument must be of type number.${formatArgTypeReceived(code)}`);
+            }
+        } else {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "code" argument must be of type number.${formatArgTypeReceived(code)}`);
+        }
+        if (!bootNumberIsSafeInteger(n)) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "code" is out of range. It must be a safe integer. Received ${n}`);
         }
         return n | 0;
     }
 
+    // Node v26 getColorDepth port (NTTY-06/NTTY-10/NTTY-11). Env keys are
+    // read exactly once into locals and all string operations use captured
+    // intrinsics, so guest replacement of String/Number/String.prototype
+    // methods cannot affect the decision.
+    const ttyTermEnvs = objectCreate(null);
+    defineDataProp(ttyTermEnvs, "eterm", 4);
+    defineDataProp(ttyTermEnvs, "cons25", 4);
+    defineDataProp(ttyTermEnvs, "console", 4);
+    defineDataProp(ttyTermEnvs, "cygwin", 4);
+    defineDataProp(ttyTermEnvs, "dtterm", 4);
+    defineDataProp(ttyTermEnvs, "gnome", 4);
+    defineDataProp(ttyTermEnvs, "hurd", 4);
+    defineDataProp(ttyTermEnvs, "jfbterm", 4);
+    defineDataProp(ttyTermEnvs, "konsole", 4);
+    defineDataProp(ttyTermEnvs, "kterm", 4);
+    defineDataProp(ttyTermEnvs, "mlterm", 4);
+    defineDataProp(ttyTermEnvs, "mosh", 24);
+    defineDataProp(ttyTermEnvs, "putty", 4);
+    defineDataProp(ttyTermEnvs, "st", 4);
+    defineDataProp(ttyTermEnvs, "rxvt-unicode-24bit", 24);
+    defineDataProp(ttyTermEnvs, "terminator", 24);
+    defineDataProp(ttyTermEnvs, "xterm-kitty", 24);
+    const ttyCiEnvs = [
+        ["APPVEYOR", 8],
+        ["BUILDKITE", 8],
+        ["CIRCLECI", 24],
+        ["DRONE", 8],
+        ["GITEA_ACTIONS", 24],
+        ["GITHUB_ACTIONS", 24],
+        ["GITLAB_CI", 8],
+        ["TRAVIS", 8],
+    ];
+    const ttyTermEnvRegexps = [/ansi/, /color/, /linux/, /direct/, /^con[0-9]*x[0-9]/, /^rxvt/, /^screen/, /^xterm/, /^vt100/, /^vt220/];
+    const ttyTruecolorRe = /truecolor/;
+    const ttyXterm256Re = /^xterm-256/;
+    const ttyTeamcityRe = /^(9\.(0*[1-9]\d*)\.|\d{2,}\.)/;
+    const ttyITermOldRe = /^[0-2]\./;
+    let ttyColorWarned = false;
+    let ttyWindowsReleaseParts = null;
+    function warnOnDeactivatedColors(nodeDisable, noColor) {
+        if (ttyColorWarned) return;
+        let name = "";
+        if (nodeDisable !== undefined && nodeDisable !== "") name = "NODE_DISABLE_COLORS";
+        if (noColor !== undefined && noColor !== "") {
+            if (name !== "") name += "' and '";
+            name += "NO_COLOR";
+        }
+        if (name !== "") {
+            ttyColorWarned = true;
+            try {
+                if (typeof processMod !== "undefined" && processMod && typeof processMod.emitWarning === "function") {
+                    processMod.emitWarning(`The '${name}' env is ignored due to the 'FORCE_COLOR' env being set.`, "Warning");
+                }
+            } catch { /* warning delivery must never break color queries */ }
+        }
+    }
     function computeTtyColorDepth(isTty, envArg) {
         const env = envArg && typeof envArg === "object" ? envArg : processMod.env;
-        if (env.NO_COLOR !== undefined && env.NO_COLOR !== "") return 1;
-        if (env.FORCE_COLOR !== undefined) {
-            const fc = String(env.FORCE_COLOR).trim();
-            if (fc === "0" || fc === "false") return 1;
-            if (fc === "2") return 8;
-            if (fc === "3") return 24;
-            if (fc === "1" || fc === "true" || fc === "") return 4;
+        const forceColor = env.FORCE_COLOR;
+        const nodeDisableColors = env.NODE_DISABLE_COLORS;
+        const noColor = env.NO_COLOR;
+        const termVal = env.TERM;
+        const colorterm = env.COLORTERM;
+        const tmux = env.TMUX;
+        const termProgram = env.TERM_PROGRAM;
+        const termProgramVersion = env.TERM_PROGRAM_VERSION;
+        const teamcityVersion = env.TEAMCITY_VERSION;
+        const ciName = env.CI_NAME;
+        if (forceColor !== undefined) {
+            if (forceColor === "" || forceColor === "1" || forceColor === "true") {
+                warnOnDeactivatedColors(nodeDisableColors, noColor);
+                return 4;
+            }
+            if (forceColor === "2") {
+                warnOnDeactivatedColors(nodeDisableColors, noColor);
+                return 8;
+            }
+            if (forceColor === "3") {
+                warnOnDeactivatedColors(nodeDisableColors, noColor);
+                return 24;
+            }
+            return 1;
         }
-        if (!isTty) return 1;
-        const colorterm = String(env.COLORTERM || "").toLowerCase();
-        if (colorterm === "truecolor" || colorterm === "24bit") return 24;
-        const term = String(env.TERM || "").toLowerCase();
-        if (term.includes("256color")) return 8;
-        if (term === "dumb") return 1;
-        return 4;
+        if ((nodeDisableColors !== undefined && nodeDisableColors !== "")
+            || (noColor !== undefined && noColor !== "")
+            || termVal === "dumb") {
+            return 1;
+        }
+        if (procMeta.platform === "win32") {
+            if (ttyWindowsReleaseParts === null) {
+                let releaseStr = "";
+                try {
+                    releaseStr = typeof host.osRelease === "function" ? stringCoerce(host.osRelease()) : "";
+                } catch { releaseStr = ""; }
+                ttyWindowsReleaseParts = bootProtos.stringSplitIntrinsic(releaseStr, ".");
+            }
+            const major = numberCoerce(ttyWindowsReleaseParts[0]);
+            if (major >= 10) {
+                const build = numberCoerce(ttyWindowsReleaseParts[2]);
+                if (build >= 14931) return 24;
+                if (build >= 10586) return 8;
+            }
+            return 4;
+        }
+        if (tmux) {
+            return 24;
+        }
+        if (hasOwn(env, "TF_BUILD") && hasOwn(env, "AGENT_NAME")) {
+            return 4;
+        }
+        if (hasOwn(env, "CI")) {
+            for (let i = 0; i < ttyCiEnvs.length; i++) {
+                if (hasOwn(env, ttyCiEnvs[i][0])) return ttyCiEnvs[i][1];
+            }
+            if (ciName === "codeship") return 8;
+            return 1;
+        }
+        if ("TEAMCITY_VERSION" in env) {
+            return vmRegexExec(ttyTeamcityRe, stringCoerce(teamcityVersion)) !== null ? 4 : 1;
+        }
+        if (termProgram === "iTerm.app") {
+            if (!termProgramVersion || vmRegexExec(ttyITermOldRe, stringCoerce(termProgramVersion)) !== null) {
+                return 8;
+            }
+            return 24;
+        }
+        if (termProgram === "HyperTerm" || termProgram === "MacTerm") {
+            return 24;
+        }
+        if (termProgram === "Apple_Terminal") {
+            return 8;
+        }
+        if (colorterm === "truecolor" || colorterm === "24bit") {
+            return 24;
+        }
+        if (termVal) {
+            const termStr = stringCoerce(termVal);
+            if (vmRegexExec(ttyTruecolorRe, termStr) !== null) {
+                return 24;
+            }
+            if (vmRegexExec(ttyXterm256Re, termStr) !== null) {
+                return 8;
+            }
+            const termEnv = stringToLowerCase(termStr);
+            if (hasOwn(ttyTermEnvs, termEnv)) {
+                return ttyTermEnvs[termEnv];
+            }
+            for (let i = 0; i < ttyTermEnvRegexps.length; i++) {
+                if (vmRegexExec(ttyTermEnvRegexps[i], termEnv) !== null) {
+                    return 4;
+                }
+            }
+        }
+        if (colorterm) {
+            return 4;
+        }
+        return 1;
+    }
+
+    function validateTtyColorCount(count) {
+        if (typeof count !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "count" argument must be of type number.${formatArgTypeReceived(count)}`);
+        }
+        if (!numberIsInteger(count) || count < 2 || count > 9007199254740991) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "count" is out of range. It must be an integer >= 2. Received ${count}`);
+        }
+        return count;
     }
 
     function ttyHasColors(countOrEnv, maybeEnv) {
         let count = 16;
         let env = maybeEnv;
-        if (typeof countOrEnv === "object" && countOrEnv !== null) {
+        if (maybeEnv === undefined && (countOrEnv === undefined || (typeof countOrEnv === "object" && countOrEnv !== null))) {
             env = countOrEnv;
-        } else if (countOrEnv !== undefined) {
-            count = Number(countOrEnv);
+        } else {
+            count = validateTtyColorCount(countOrEnv);
         }
-        if (!numberIsFinite(count) || count < 2) {
-            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "count must be >= 2");
-        }
-        return 2 ** this.getColorDepth(env) >= count;
+        return count <= 2 ** this.getColorDepth(env);
     }
 
-    function makeProcessWritableStream(fd, writeHostFn, isTTY) {
+    // Shared tty.WriteStream surface (NTTY-05/NTTY-08). Cursor/clear
+    // argument semantics mirror Node's internal/readline/callbacks.
+    function ttyValidateCallback(callback) {
+        if (callback !== undefined && typeof callback !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "callback" argument must be of type function.${formatArgTypeReceived(callback)}`);
+        }
+    }
+    function ttyWriteCursorTo(stream, x, y, callback) {
+        ttyValidateCallback(callback);
+        let cb = callback;
+        let row = y;
+        if (typeof row === "function") {
+            cb = row;
+            row = undefined;
+        }
+        if (bootNumberIsNaN(x)) {
+            throw makeNodeError(makeRangeError, "ERR_INVALID_ARG_VALUE", `The argument 'x' must not be NaN. Received ${x}`);
+        }
+        if (bootNumberIsNaN(row)) {
+            throw makeNodeError(makeRangeError, "ERR_INVALID_ARG_VALUE", `The argument 'y' must not be NaN. Received ${row}`);
+        }
+        if (typeof x !== "number" && typeof row !== "number") {
+            if (typeof cb === "function") scheduleNextTick(cb, [null]);
+            return true;
+        }
+        if (typeof x !== "number") {
+            throw makeNodeError(makeRangeError, "ERR_INVALID_CURSOR_POS", "The cursor position must not have y without x");
+        }
+        const seq = typeof row !== "number" ? `\x1b[${x + 1}G` : `\x1b[${row + 1};${x + 1}H`;
+        return stream.write(seq, cb);
+    }
+    function ttyWriteMoveCursor(stream, dx, dy, callback) {
+        ttyValidateCallback(callback);
+        if (!dx && !dy) {
+            if (typeof callback === "function") scheduleNextTick(callback, [null]);
+            return true;
+        }
+        let seq = "";
+        if (dx < 0) {
+            seq += `\x1b[${-dx}D`;
+        } else if (dx > 0) {
+            seq += `\x1b[${dx}C`;
+        }
+        if (dy < 0) {
+            seq += `\x1b[${-dy}A`;
+        } else if (dy > 0) {
+            seq += `\x1b[${dy}B`;
+        }
+        if (seq.length > 0) {
+            return stream.write(seq, callback);
+        }
+        if (typeof callback === "function") scheduleNextTick(callback, [null]);
+        return true;
+    }
+    function ttyWriteClearLine(stream, dir, callback) {
+        ttyValidateCallback(callback);
+        const seq = dir < 0 ? "\x1b[1K" : dir > 0 ? "\x1b[0K" : "\x1b[2K";
+        return stream.write(seq, callback);
+    }
+    function ttyWriteClearScreenDown(stream, callback) {
+        ttyValidateCallback(callback);
+        return stream.write("\x1b[0J", callback);
+    }
+
+    const liveTtyWriteStreams = new makeSet();
+    let liveTtyWriteStreamsCount = 0;
+    // SIGWINCH is subscribed internally by live-tty-stream refcount (and by
+    // user "SIGWINCH" listeners) without attaching a user-visible listener
+    // on `processMod`; dispatch refreshes every live stream (see
+    // dispatchProcessSignal).
+    function syncTtySigwinchSubscription() {
+        try {
+            if (typeof host.processSignalSubscribe !== "function") return;
+            const userWants = typeof processEmitter !== "undefined"
+                && processEmitter !== null && processEmitter !== undefined
+                && typeof processEmitter.listenerCount === "function"
+                && processEmitter.listenerCount("SIGWINCH") > 0;
+            if (liveTtyWriteStreamsCount > 0 || userWants) {
+                host.processSignalSubscribe("SIGWINCH");
+            } else if (typeof host.processSignalUnsubscribe === "function") {
+                host.processSignalUnsubscribe("SIGWINCH");
+            }
+        } catch { /* signal subscription is best-effort */ }
+    }
+    function ensureTtyResizeWatcher() {
+        syncTtySigwinchSubscription();
+    }
+    function applyTtyWriteStreamSurface(stream, fd, emitResize) {
+        let winSize = null;
+        if (typeof host.ttyWindowSize === "function") {
+            try {
+                winSize = host.ttyWindowSize(fd);
+            } catch {
+                winSize = null;
+            }
+        }
+        stream.columns = arrayIsArray(winSize) && numberIsInteger(winSize[0]) ? winSize[0] : undefined;
+        stream.rows = arrayIsArray(winSize) && numberIsInteger(winSize[1]) ? winSize[1] : undefined;
+        stream.getWindowSize = function getWindowSize() {
+            if (typeof host.ttyWindowSize === "function") {
+                let next = null;
+                try {
+                    next = host.ttyWindowSize(fd);
+                } catch {
+                    next = null;
+                }
+                if (arrayIsArray(next) && numberIsInteger(next[0]) && numberIsInteger(next[1])) {
+                    stream.columns = next[0];
+                    stream.rows = next[1];
+                }
+            }
+            return [stream.columns, stream.rows];
+        };
+        stream._refreshSize = function _refreshSize() {
+            const prevColumns = stream.columns;
+            const prevRows = stream.rows;
+            stream.getWindowSize();
+            if ((stream.columns !== prevColumns || stream.rows !== prevRows)
+                && typeof stream.emit === "function") {
+                stream.emit("resize");
+            }
+        };
+        stream.getColorDepth = (env) => computeTtyColorDepth(true, env);
+        stream.hasColors = function hasColors(countOrEnv, maybeEnv) {
+            return reflectApplyIntrinsic(ttyHasColors, this, [countOrEnv, maybeEnv]);
+        };
+        stream.cursorTo = function cursorTo(x, y, callback) {
+            return ttyWriteCursorTo(this, x, y, callback);
+        };
+        stream.moveCursor = function moveCursor(dx, dy, callback) {
+            return ttyWriteMoveCursor(this, dx, dy, callback);
+        };
+        stream.clearLine = function clearLine(dir, callback) {
+            return ttyWriteClearLine(this, dir, callback);
+        };
+        stream.clearScreenDown = function clearScreenDown(callback) {
+            return ttyWriteClearScreenDown(this, callback);
+        };
+        if (emitResize !== false) {
+            if (!envSetHas(liveTtyWriteStreams, stream)) {
+                envSetAdd(liveTtyWriteStreams, stream);
+                liveTtyWriteStreamsCount += 1;
+            }
+        }
+        syncTtySigwinchSubscription();
+        if (emitResize !== false && typeof stream.on === "function") {
+            try {
+                stream.on("close", () => {
+                    if (envSetHas(liveTtyWriteStreams, stream)) {
+                        envSetDelete(liveTtyWriteStreams, stream);
+                        liveTtyWriteStreamsCount -= 1;
+                        if (liveTtyWriteStreamsCount < 0) liveTtyWriteStreamsCount = 0;
+                    }
+                    syncTtySigwinchSubscription();
+                });
+            } catch { /* close tracking is best-effort */ }
+        }
+        return stream;
+    }
+
+    function makeProcessWritableStream(fd, writeHostFn, writeStringHostFn, isTTY) {
         const stream = new EventEmitter();
         stream.fd = fd;
         stream.isTTY = Boolean(isTTY);
-        if (isTTY) {
-            stream.getColorDepth = (env) => computeTtyColorDepth(true, env);
-            stream.hasColors = ttyHasColors;
-        }
         stream.writable = true;
         stream.write = (chunk, encodingOrCb, maybeCb) => {
             let enc = "utf8";
@@ -1314,8 +1713,17 @@
                 if (encodingOrCb !== undefined && encodingOrCb !== null) enc = encodingOrCb;
                 if (typeof maybeCb === "function") cb = maybeCb;
             }
-            const bytes = toBytes(chunk, enc);
-            writeHostFn(bytes);
+            // Fast path (NPROC-09): string writes skip the typed-array
+            // round trip. Writes are synchronous and unbuffered, so the
+            // return value honestly never signals backpressure.
+            if (typeof chunk === "string"
+                && (enc === "utf8" || enc === "utf-8")
+                && typeof writeStringHostFn === "function") {
+                writeStringHostFn(chunk);
+            } else {
+                const bytes = toBytes(chunk, enc);
+                writeHostFn(bytes);
+            }
             if (cb) scheduleMicrotask(() => cb(null));
             return true;
         };
@@ -1327,27 +1735,358 @@
             }
             return stream;
         };
+        if (isTTY) {
+            applyTtyWriteStreamSurface(stream, fd);
+        }
         return stream;
+    }
+
+    // Real process.stdin (NPROC-19): backed by the host fd-0 reader (or the
+    // embedder stdin sink when one is installed). Data is polled on a timer
+    // only while flowing (a `data` listener, resume(), or async iteration
+    // is active), so an idle stdin never keeps the process alive.
+    const stdinState = {
+        chunks: [],
+        chunkOffset: 0,
+        eof: false,
+        ended: false,
+        encoding: null,
+        flowing: false,
+        pollTimer: null,
+        iteratorWaiters: [],
+    };
+    function stdinTakeRaw(size) {
+        while (stdinState.chunks.length > 0) {
+            const chunk = stdinState.chunks[0];
+            const remaining = chunk.length - stdinState.chunkOffset;
+            if (remaining <= 0) {
+                bootProtos.arrayShiftIntrinsic(stdinState.chunks);
+                stdinState.chunkOffset = 0;
+                continue;
+            }
+            const count = size === undefined ? remaining : mathMin(size, remaining);
+            const taken = uint8ViewSlice(chunk, stdinState.chunkOffset, stdinState.chunkOffset + count);
+            stdinState.chunkOffset += count;
+            if (stdinState.chunkOffset >= chunk.length) {
+                bootProtos.arrayShiftIntrinsic(stdinState.chunks);
+                stdinState.chunkOffset = 0;
+            }
+            return taken;
+        }
+        return null;
+    }
+    function stdinFormatChunk(raw) {
+        if (stdinState.encoding !== null) {
+            return bootBufferToString(toBuffer(raw), stdinState.encoding);
+        }
+        return toBuffer(raw);
+    }
+    function stdinFill() {
+        if (stdinState.eof) return false;
+        if (typeof host.processReadStdin !== "function") {
+            stdinState.eof = true;
+            return true;
+        }
+        let chunk = null;
+        try {
+            chunk = host.processReadStdin(65536);
+        } catch {
+            stdinState.eof = true;
+            return true;
+        }
+        if (chunk === null || chunk === undefined) return false;
+        if (chunk.length === 0) {
+            stdinState.eof = true;
+            return true;
+        }
+        arrayPushIntrinsic(stdinState.chunks, chunk);
+        return true;
+    }
+    function stdinPump() {
+        for (;;) {
+            if (stdinState.chunks.length === 0 || stdinState.chunkOffset >= stdinState.chunks[0].length) {
+                while (stdinState.chunks.length > 0 && stdinState.chunkOffset >= stdinState.chunks[0].length) {
+                    bootProtos.arrayShiftIntrinsic(stdinState.chunks);
+                    stdinState.chunkOffset = 0;
+                }
+                break;
+            }
+            if (stdinState.iteratorWaiters.length > 0) {
+                const waiter = bootProtos.arrayShiftIntrinsic(stdinState.iteratorWaiters);
+                waiter.resolve({ value: stdinFormatChunk(stdinTakeRaw(undefined)), done: false });
+                continue;
+            }
+            if (stdinState.flowing && processStdin.listenerCount("data") > 0) {
+                processStdin.emit("data", stdinFormatChunk(stdinTakeRaw(undefined)));
+                continue;
+            }
+            break;
+        }
+        if (stdinState.eof && stdinState.chunks.length === 0) {
+            while (stdinState.iteratorWaiters.length > 0) {
+                bootProtos.arrayShiftIntrinsic(stdinState.iteratorWaiters).resolve({ value: undefined, done: true });
+            }
+            if (stdinState.flowing && !stdinState.ended) {
+                stdinState.ended = true;
+                stdinState.flowing = false;
+                processStdin.emit("end");
+            }
+        }
+    }
+    function stdinStopPolling() {
+        if (stdinState.pollTimer !== null) {
+            try {
+                if (typeof timersMod !== "undefined" && timersMod && typeof timersMod.clearTimeout === "function") {
+                    timersMod.clearTimeout(stdinState.pollTimer);
+                }
+            } catch { /* timer already fired or cleared */ }
+            stdinState.pollTimer = null;
+        }
+    }
+    function stdinEnsurePolling() {
+        if (stdinState.pollTimer !== null || stdinState.eof) return;
+        if (typeof timersMod === "undefined" || !timersMod || typeof timersMod.setTimeout !== "function") return;
+        stdinState.pollTimer = timersMod.setTimeout(() => {
+            stdinState.pollTimer = null;
+            stdinFill();
+            stdinPump();
+            if ((stdinState.flowing || stdinState.iteratorWaiters.length > 0) && !stdinState.eof) {
+                stdinEnsurePolling();
+            }
+        }, 5);
+    }
+    function stdinStartFlowing() {
+        if (stdinState.ended) return;
+        stdinState.flowing = true;
+        processStdin.readableFlowing = true;
+        stdinFill();
+        stdinPump();
+        stdinEnsurePolling();
     }
 
     const processStdin = new EventEmitter();
     processStdin.fd = 0;
     processStdin.isTTY = Boolean(procMeta.stdinIsTTY);
     processStdin.readable = true;
+    processStdin.readableFlowing = null;
     processStdin.setEncoding = function setEncoding(enc) {
-        normalizeEncoding(enc);
+        stdinState.encoding = normalizeEncoding(enc);
         return this;
     };
-    processStdin.read = () => null;
-    processStdin.pause = function pause() { return this; };
-    processStdin.resume = function resume() { return this; };
-    processStdin[Symbol.asyncIterator] = async function* stdinIter() {};
+    processStdin.read = function read(size) {
+        if (size !== undefined && (typeof size !== "number" || !numberIsInteger(size) || size < 0)) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "size" is out of range. It must be a non-negative integer. Received ${size}`);
+        }
+        if (size === 0) return null;
+        for (;;) {
+            const raw = stdinTakeRaw(size === 0 ? undefined : size);
+            if (raw !== null) return stdinFormatChunk(raw);
+            if (stdinState.eof) return null;
+            if (!stdinFill()) return null;
+        }
+    };
+    processStdin.pause = function pause() {
+        stdinState.flowing = false;
+        processStdin.readableFlowing = false;
+        stdinStopPolling();
+        return this;
+    };
+    processStdin.resume = function resume() {
+        stdinStartFlowing();
+        return this;
+    };
+    processStdin.isPaused = function isPaused() {
+        return !stdinState.flowing;
+    };
+    {
+        const eeOn = fnCallBind(EventEmitter.prototype.on);
+        const eeAddListener = fnCallBind(EventEmitter.prototype.addListener);
+        const eeOnce = fnCallBind(EventEmitter.prototype.once);
+        processStdin.on = function on(eventName, listener) {
+            const result = eeOn(processStdin, eventName, listener);
+            if (eventName === "data") stdinStartFlowing();
+            return result;
+        };
+        processStdin.addListener = function addListener(eventName, listener) {
+            const result = eeAddListener(processStdin, eventName, listener);
+            if (eventName === "data") stdinStartFlowing();
+            return result;
+        };
+        processStdin.once = function once(eventName, listener) {
+            const result = eeOnce(processStdin, eventName, listener);
+            if (eventName === "data") stdinStartFlowing();
+            return result;
+        };
+    }
+    processStdin[bootSymbolAsyncIterator] = function stdinAsyncIterator() {
+        return {
+            next() {
+                if (stdinState.chunks.length > 0 && stdinState.chunkOffset < stdinState.chunks[0].length) {
+                    return bootPromiseResolve({ value: stdinFormatChunk(stdinTakeRaw(undefined)), done: false });
+                }
+                if (stdinState.eof) {
+                    stdinFill();
+                    stdinPump();
+                    if (stdinState.chunks.length > 0 && stdinState.chunkOffset < stdinState.chunks[0].length) {
+                        return bootPromiseResolve({ value: stdinFormatChunk(stdinTakeRaw(undefined)), done: false });
+                    }
+                    return bootPromiseResolve({ value: undefined, done: true });
+                }
+                stdinFill();
+                stdinPump();
+                if (stdinState.chunks.length > 0 && stdinState.chunkOffset < stdinState.chunks[0].length) {
+                    return bootPromiseResolve({ value: stdinFormatChunk(stdinTakeRaw(undefined)), done: false });
+                }
+                if (stdinState.eof) {
+                    return bootPromiseResolve({ value: undefined, done: true });
+                }
+                stdinEnsurePolling();
+                return new bootProtos.NativePromise((resolve, reject) => {
+                    arrayPushIntrinsic(stdinState.iteratorWaiters, { resolve, reject });
+                    stdinEnsurePolling();
+                });
+            },
+            return() {
+                while (stdinState.iteratorWaiters.length > 0) {
+                    bootProtos.arrayShiftIntrinsic(stdinState.iteratorWaiters).resolve({ value: undefined, done: true });
+                }
+                if (!stdinState.flowing) stdinStopPolling();
+                return bootPromiseResolve({ value: undefined, done: true });
+            },
+            throw(error) {
+                while (stdinState.iteratorWaiters.length > 0) {
+                    bootProtos.arrayShiftIntrinsic(stdinState.iteratorWaiters).reject(error);
+                }
+                if (!stdinState.flowing) stdinStopPolling();
+                return bootPromiseReject(error);
+            },
+            [bootSymbolAsyncIterator]() {
+                return this;
+            },
+        };
+    };
 
-    const processStdout = makeProcessWritableStream(1, (b) => host.processWriteStdout(b), procMeta.stdoutIsTTY);
-    const processStderr = makeProcessWritableStream(2, (b) => host.processWriteStderr(b), procMeta.stderrIsTTY);
+    const processStdout = makeProcessWritableStream(
+        1,
+        (b) => host.processWriteStdout(b),
+        typeof host.processWriteStdoutString === "function" ? (s) => host.processWriteStdoutString(s) : null,
+        procMeta.stdoutIsTTY,
+    );
+    const processStderr = makeProcessWritableStream(
+        2,
+        (b) => host.processWriteStderr(b),
+        typeof host.processWriteStderrString === "function" ? (s) => host.processWriteStderrString(s) : null,
+        procMeta.stderrIsTTY,
+    );
 
     const processEmitter = new EventEmitter();
     let sourceMapsEnabledState = false;
+    let uncaughtCaptureCallbacks = [];
+    let processExitEmitted = false;
+    let processTitleState = stringCoerce(procMeta.execPath ?? procMeta.argv0 ?? procMeta.argv[0] ?? "vjs");
+
+    function dispatchProcessUncaught(err) {
+        try {
+            if (uncaughtCaptureCallbacks.length > 0) {
+                const callbacks = [];
+                for (let i = 0; i < uncaughtCaptureCallbacks.length; i++) {
+                    arrayPushIntrinsic(callbacks, uncaughtCaptureCallbacks[i]);
+                }
+                for (let i = 0; i < callbacks.length; i++) {
+                    reflectApplyIntrinsic(callbacks[i], undefined, [err]);
+                }
+                return true;
+            }
+            if (processEmitter.listenerCount("uncaughtExceptionMonitor") > 0) {
+                processEmitter.emit("uncaughtExceptionMonitor", err);
+            }
+            if (processEmitter.listenerCount("uncaughtException") > 0) {
+                processEmitter.emit("uncaughtException", err);
+                return true;
+            }
+            return false;
+        } catch {
+            return false;
+        }
+    }
+    function dispatchProcessUnhandledRejection(reason, promise) {
+        try {
+            if (processEmitter.listenerCount("unhandledRejection") > 0) {
+                processEmitter.emit("unhandledRejection", reason, promise);
+                return true;
+            }
+            return false;
+        } catch {
+            return false;
+        }
+    }
+    function finishProcessLifecycle(explicitCode, isExplicitExit) {
+        if (processExitEmitted) return;
+        processExitEmitted = true;
+        try {
+            if (typeof host.ttyRestoreAllRawModes === "function") host.ttyRestoreAllRawModes();
+        } catch { /* terminal restore must never block exit */ }
+        let finalCode = explicitCode !== undefined ? explicitCode : host.processGetExitCode();
+        if (finalCode === undefined || finalCode === null) finalCode = 0;
+        // Only materialize the host exit code for an explicit code: Node
+        // keeps `process.exitCode` undefined when it was never set, even
+        // though the event argument defaults to 0.
+        if (explicitCode !== undefined) {
+            try {
+                host.processSetExitCode(finalCode);
+            } catch { /* host exit-code store unavailable */ }
+        }
+        if (!isExplicitExit) {
+            try {
+                processEmitter.emit("beforeExit", finalCode);
+            } catch (err) {
+                dispatchProcessUncaught(err);
+            }
+            const afterBefore = host.processGetExitCode();
+            if (afterBefore !== undefined && afterBefore !== null) finalCode = afterBefore;
+        }
+        try {
+            processEmitter.emit("exit", finalCode);
+        } catch { /* exit handlers must not mask the exit code */ }
+    }
+    function dispatchProcessSignal(signalName) {
+        try {
+            if (signalName === "SIGWINCH") {
+                bootSetForEach(liveTtyWriteStreams, (stream) => {
+                    try {
+                        if (typeof stream._refreshSize === "function") stream._refreshSize();
+                    } catch { /* one broken stream must not block resizing others */ }
+                });
+            }
+            if (processEmitter.listenerCount(signalName) > 0) {
+                processEmitter.emit(signalName, signalName);
+                return true;
+            }
+            return false;
+        } catch {
+            return false;
+        }
+    }
+    function syncProcessSignalSubscription(eventName) {
+        if (typeof eventName !== "string") return;
+        if (eventName === "SIGKILL" || eventName === "SIGSTOP") return;
+        if (eventName === "SIGWINCH") {
+            syncTtySigwinchSubscription();
+            return;
+        }
+        try {
+            if (processEmitter.listenerCount(eventName) > 0) {
+                if (typeof host.processSignalSubscribe === "function") host.processSignalSubscribe(eventName);
+            } else if (typeof host.processSignalUnsubscribe === "function") {
+                host.processSignalUnsubscribe(eventName);
+            }
+        } catch { /* signal subscription is best-effort */ }
+    }
+    function assertProcessSignalRegistration(eventName) {
+        if (eventName === "SIGKILL" || eventName === "SIGSTOP") {
+            throw makeNodeError(makeError, "EINVAL", "uv_signal_start EINVAL");
+        }
+    }
 
     function setSourceMapsEnabledFn(val) {
         if (typeof val !== "boolean") {
@@ -1455,7 +2194,7 @@
             if (processEmitter.listenerCount("warning") > 0) {
                 processEmitter.emit("warning", warnErr);
             }
-            const wMsg = warnErr.message !== undefined ? String(warnErr.message) : "";
+            const wMsg = warnErr.message !== undefined ? stringCoerce(warnErr.message) : "";
             const codeTag = typeof warnErr.code === "string" && warnErr.code.length > 0
                 ? `[${warnErr.code}] `
                 : "";
@@ -1535,104 +2274,576 @@
         }
     }
 
-    const processMod = {
-        dlopen: nativeDlopen,
-        argv: Object.freeze(procMeta.argv.slice()),
-        argv0: procMeta.argv0 ?? procMeta.argv[0] ?? "vjs",
-        execPath: typeof host.processExecPath === "function"
-            ? host.processExecPath()
-            : (procMeta.execPath ?? procMeta.argv[0] ?? "vjs"),
-        execArgv: Object.freeze(arrayIsArray(procMeta.execArgv) ? procMeta.execArgv.slice() : []),
-        cwd: () => host.processCwd(),
-        chdir: (dir) => host.processChdir(assertString(dir, "directory")),
-        env: processEnv,
-        exit: (code) => {
-            const normalized = code === undefined ? undefined : normalizeExitCode(code);
-            host.processExit(normalized);
-        },
-        platform: procMeta.platform,
-        arch: procMeta.arch,
-        pid: procMeta.pid,
-        version: procMeta.version,
-        versions: Object.freeze({ ...procMeta.versions }),
-        // Node-compatible capability flags. `require_module` is true because
-        // confined `require(esm)` is supported on both engines; the TLS flags
-        // are true only where the native TLS backend exists (V8).
-        features: Object.freeze({
-            inspector: false,
-            debug: false,
-            uv: false,
-            ipv6: true,
-            tls_alpn: typeof host.netTcpConnect === "function",
-            tls_sni: typeof host.netTcpConnect === "function",
-            tls_ocsp: false,
-            tls: typeof host.netTcpConnect === "function",
-            openssl_is_boringssl: false,
-            cached_builtins: false,
-            require_module: true,
-            dtls: false,
-            quic: host.hasQuic === true,
-            typescript: "strip",
-        }),
-        hrtime,
-        stdin: processStdin,
-        stdout: processStdout,
-        stderr: processStderr,
-        nextTick(callback, ...args) {
-            if (typeof callback !== "function") {
-                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Callback must be a function");
-            }
-            // Single wrap: `scheduleMicrotask` applies the async-context
-            // wrapper once (NASYNC-07); wrapping here as well would nest two
-            // capture/restore pairs per tick.
-            scheduleMicrotask(() => callback(...args));
-        },
-        uptime() {
-            const elapsed = BigInt(host.processHrtimeNanos()) - processStartNanos;
-            return Number(elapsed) / 1e9;
-        },
-        setSourceMapsEnabled: setSourceMapsEnabledFn,
-        emitWarning: emitWarningFn,
-        on(eventName, listener) {
-            processEmitter.on(eventName, listener);
-            return processMod;
-        },
-        once(eventName, listener) {
-            processEmitter.once(eventName, listener);
-            return processMod;
-        },
-        off(eventName, listener) {
-            processEmitter.off(eventName, listener);
-            return processMod;
-        },
-        emit(eventName, ...args) {
-            return processEmitter.emit(eventName, ...args);
-        },
-        addListener(eventName, listener) {
-            processEmitter.addListener(eventName, listener);
-            return processMod;
-        },
-        removeListener(eventName, listener) {
-            processEmitter.removeListener(eventName, listener);
-            return processMod;
-        },
-        removeAllListeners(eventName) {
-            processEmitter.removeAllListeners(eventName);
-            return processMod;
-        },
-        listeners(eventName) {
-            return processEmitter.listeners(eventName);
-        },
-        listenerCount(eventName, listener) {
-            return processEmitter.listenerCount(eventName, listener);
-        },
+    // `process` is a genuine EventEmitter instance (NPROC-23): the
+    // internal emitter above becomes the public object, augmented with
+    // the process fields. Registration wrappers keep OS signal
+    // subscriptions in sync with listener counts (NPROC-18).
+    const processMod = processEmitter;
+    {
+        const eeOn = fnCallBind(EventEmitter.prototype.on);
+        const eeOnce = fnCallBind(EventEmitter.prototype.once);
+        const eeAddListener = fnCallBind(EventEmitter.prototype.addListener);
+        const eePrependListener = fnCallBind(EventEmitter.prototype.prependListener);
+        const eePrependOnceListener = fnCallBind(EventEmitter.prototype.prependOnceListener);
+        const eeRemoveListener = fnCallBind(EventEmitter.prototype.removeListener);
+        const eeOff = fnCallBind(EventEmitter.prototype.off);
+        const eeRemoveAllListeners = fnCallBind(EventEmitter.prototype.removeAllListeners);
+        processMod.on = function on(eventName, listener) {
+            eventName = coerceEventName(eventName);
+            assertProcessSignalRegistration(eventName);
+            const result = eeOn(processMod, eventName, listener);
+            if (eventName === "SIGWINCH") ensureTtyResizeWatcher();
+            syncProcessSignalSubscription(eventName);
+            return result;
+        };
+        processMod.addListener = function addListener(eventName, listener) {
+            eventName = coerceEventName(eventName);
+            assertProcessSignalRegistration(eventName);
+            const result = eeAddListener(processMod, eventName, listener);
+            syncProcessSignalSubscription(eventName);
+            return result;
+        };
+        processMod.once = function once(eventName, listener) {
+            eventName = coerceEventName(eventName);
+            assertProcessSignalRegistration(eventName);
+            const result = eeOnce(processMod, eventName, listener);
+            syncProcessSignalSubscription(eventName);
+            return result;
+        };
+        processMod.prependListener = function prependListener(eventName, listener) {
+            eventName = coerceEventName(eventName);
+            assertProcessSignalRegistration(eventName);
+            const result = eePrependListener(processMod, eventName, listener);
+            syncProcessSignalSubscription(eventName);
+            return result;
+        };
+        processMod.prependOnceListener = function prependOnceListener(eventName, listener) {
+            eventName = coerceEventName(eventName);
+            assertProcessSignalRegistration(eventName);
+            const result = eePrependOnceListener(processMod, eventName, listener);
+            syncProcessSignalSubscription(eventName);
+            return result;
+        };
+        processMod.removeListener = function removeListener(eventName, listener) {
+            const result = eeRemoveListener(processMod, eventName, listener);
+            syncProcessSignalSubscription(eventName);
+            return result;
+        };
+        processMod.off = function off(eventName, listener) {
+            const result = eeOff(processMod, eventName, listener);
+            syncProcessSignalSubscription(eventName);
+            return result;
+        };
+        processMod.removeAllListeners = function removeAllListeners(eventName) {
+            const before = eventName === undefined ? processMod.eventNames() : [eventName];
+            const result = eeRemoveAllListeners(processMod, eventName);
+            for (let i = 0; i < before.length; i++) syncProcessSignalSubscription(before[i]);
+            return result;
+        };
+        // Own enumerable delegates for the remaining EventEmitter surface
+        // exported on `node:process` (namespace/default parity): without
+        // these, `emit`/`listeners`/`listenerCount`/`rawListeners` would
+        // only be inherited from EventEmitter.prototype.
+        const eeEmit = fnCallBind(EventEmitter.prototype.emit);
+        const eeListeners = fnCallBind(EventEmitter.prototype.listeners);
+        const eeListenerCount = fnCallBind(EventEmitter.prototype.listenerCount);
+        const eeRawListeners = fnCallBind(EventEmitter.prototype.rawListeners);
+        processMod.emit = function emit(eventName, ...args) {
+            return eeEmit(processMod, eventName, ...args);
+        };
+        processMod.listeners = function listeners(eventName) {
+            return eeListeners(processMod, eventName);
+        };
+        processMod.listenerCount = function listenerCount(eventName, listener) {
+            return eeListenerCount(processMod, eventName, listener);
+        };
+        processMod.rawListeners = function rawListeners(eventName) {
+            return eeRawListeners(processMod, eventName);
+        };
+    }
+    processMod.dlopen = nativeDlopen;
+    processMod.argv = [];
+    if (arrayIsArray(procMeta.argv)) {
+        for (let i = 0; i < procMeta.argv.length; i++) {
+            arrayPushIntrinsic(processMod.argv, procMeta.argv[i]);
+        }
+    }
+    processMod.argv0 = procMeta.argv0 ?? procMeta.argv[0] ?? "vjs";
+    processMod.execPath = typeof host.processExecPath === "function"
+        ? host.processExecPath()
+        : (procMeta.execPath ?? procMeta.argv[0] ?? "vjs");
+    processMod.execArgv = [];
+    if (arrayIsArray(procMeta.execArgv)) {
+        for (let i = 0; i < procMeta.execArgv.length; i++) {
+            arrayPushIntrinsic(processMod.execArgv, procMeta.execArgv[i]);
+        }
+    }
+    processMod.cwd = () => host.processCwd();
+    processMod.chdir = (dir) => host.processChdir(assertString(dir, "directory"));
+    processMod.env = processEnv;
+    processMod.exit = (code) => {
+        const normalized = normalizeExitCode(code);
+        finishProcessLifecycle(normalized, true);
+        host.processExit(undefined);
     };
+    processMod.reallyExit = (code) => {
+        const normalized = normalizeExitCode(code);
+        processExitEmitted = true;
+        try {
+            if (typeof host.ttyRestoreAllRawModes === "function") host.ttyRestoreAllRawModes();
+        } catch { /* best-effort restore */ }
+        host.processExit(normalized);
+    };
+    processMod.abort = () => {
+        if (typeof host.processAbort === "function") {
+            host.processAbort();
+        }
+        throw makeNodeError(makeError, "ERR_UNSUPPORTED", "process.abort is not supported on this platform");
+    };
+    processMod.platform = procMeta.platform;
+    processMod.arch = procMeta.arch;
+    processMod.pid = procMeta.pid;
+    processMod.ppid = typeof host.processPpid === "function" ? host.processPpid() : 0;
+    processMod.version = procMeta.version;
+    {
+        const versionsCopy = { ...procMeta.versions };
+        versionsCopy.vjs = versionsCopy.vjs ?? versionsCopy.vaeljs;
+        versionsCopy.vaeljs = versionsCopy.vaeljs ?? versionsCopy.vjs;
+        processMod.versions = Object.freeze(versionsCopy);
+    }
+    processMod.release = Object.freeze({
+        name: "node",
+        lts: "",
+        sourceUrl: "https://nodejs.org/download/release/",
+        headersUrl: "https://nodejs.org/download/release/",
+    });
+    processMod.config = Object.freeze({
+        variables: Object.freeze({
+            node_prefix: "/",
+            node_use_node_code_cache: false,
+            node_use_node_snapshot: false,
+            node_shared_v8: false,
+            node_shared_zlib: false,
+            node_shared_http_parser: false,
+            node_shared_libuv: false,
+            node_shared_cares: false,
+            node_shared_openssl: false,
+            host_arch: procMeta.arch,
+            target_arch: procMeta.arch,
+            node_byteorder: osMeta.endianness === "BE" ? "big" : "little",
+            node_module_version: 147,
+            napi_build_version: 10,
+            node_use_builtins: true,
+        }),
+    });
+    processMod.allowedNodeEnvironmentFlags = new makeSet([
+        "--max-old-space-size",
+        "--trace-warnings",
+        "--no-trace-warnings",
+        "--trace-deprecation",
+        "--no-trace-deprecation",
+        "--throw-deprecation",
+        "--no-deprecation",
+        "--experimental-vm-modules",
+        "--experimental-fetch",
+        "--experimental-strip-types",
+        "--env-file",
+        "--test",
+        "--test-reporter",
+        "--test-reporter-destination",
+        "--input-type",
+        "--eval",
+        "--print",
+        "--check",
+        "--watch",
+        "--conditions",
+        "--import",
+        "--require",
+        "--inspect",
+        "--inspect-brk",
+        "--title",
+    ]);
+    processMod.debugPort = 9229;
+    processMod.channel = undefined;
+    processMod.permission = undefined;
+    processMod.moduleLoadList = [];
+    processMod.binding = (name) => {
+        throw new makeError(`No such module: ${stringCoerce(name)}`);
+    };
+    processMod.execve = () => {
+        throw makeNodeError(makeError, "ERR_UNSUPPORTED", "process.execve is not supported");
+    };
+    processMod.ref = () => undefined;
+    processMod.unref = () => undefined;
+    processMod.openStdin = () => processStdin;
+    processMod.getActiveResourcesInfo = () => [];
+    processMod.hasUncaughtExceptionCaptureCallback = () => uncaughtCaptureCallbacks.length > 0;
+    processMod.setUncaughtExceptionCaptureCallback = (fn) => {
+        if (fn === null || fn === undefined) {
+            uncaughtCaptureCallbacks = [];
+            return;
+        }
+        if (typeof fn !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "fn" argument must be of type function.${formatArgTypeReceived(fn)}`);
+        }
+        uncaughtCaptureCallbacks = [fn];
+    };
+    processMod.addUncaughtExceptionCaptureCallback = (fn) => {
+        if (typeof fn !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "fn" argument must be of type function.${formatArgTypeReceived(fn)}`);
+        }
+        arrayPushIntrinsic(uncaughtCaptureCallbacks, fn);
+    };
+    processMod.report = {
+        getReport: () => ({
+            header: {
+                processId: procMeta.pid,
+                versions: { ...processMod.versions },
+            },
+            javascriptStack: { message: "", errorProperties: {} },
+            javascriptHeap: { totalMemory: 0, totalCommittedMemory: 0, usedMemory: 0, availableMemory: 0, memoryLimit: 0, heapSpaceStatistics: [] },
+            nativeStack: [],
+            resourceUsage: {},
+            uvthreadResourceUsage: {},
+            libuv: [],
+            workers: [],
+            environmentVariables: {},
+            userLimits: [],
+            sharedObjects: [],
+        }),
+        writeReport: () => "",
+        directory: ".",
+        filename: "",
+        compact: true,
+        excludeNetwork: false,
+        signal: "",
+        reportOnFatalError: false,
+        reportOnSignal: false,
+        reportOnUncaughtException: false,
+        excludeEnv: false,
+    };
+    processMod.loadEnvFile = (pathArg) => {
+        let filePath = pathArg;
+        if (filePath === undefined) {
+            filePath = ".env";
+        } else if (typeof filePath !== "string") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "path" argument must be of type string.${formatArgTypeReceived(filePath)}`);
+        }
+        // Internal read path (SEC-M7): gated on the fs policy, resolved
+        // through the captured host helper (with npm virtual-path routing),
+        // never through the mutable `node:fs` module object a guest could
+        // have patched (`fsMod.readFileSync = ...`).
+        if (typeof isBlockedBuiltin === "function" && isBlockedBuiltin("node:fs")) {
+            throw makeNodeError(makeError, "ERR_UNKNOWN_BUILTIN_MODULE", "No such built-in module: node:fs");
+        }
+        if (hostFsReadFileSync === null) {
+            throw makeNodeError(makeError, "ERR_UNKNOWN_BUILTIN_MODULE", "No such built-in module: node:fs");
+        }
+        // `filePath` is already validated as a string above, so no
+        // `toFsPath` conversion (and no global lookup) is needed here.
+        const resolvedPath = filePath;
+        const rawBytes = (hostFsIsNpmPath !== null && hostFsIsNpmPath(resolvedPath)
+            && typeof host.fsNpmRead === "function")
+            ? host.fsNpmRead(resolvedPath)
+            : hostFsReadFileSync(resolvedPath);
+        let content;
+        if (typeof rawBytes === "string") {
+            content = rawBytes;
+        } else if (typeof host.bufferEncode === "function") {
+            content = stringCoerce(host.bufferEncode(rawBytes, "utf8"));
+        } else {
+            content = bootBufferToString(toBuffer(rawBytes), "utf8");
+        }
+        // Node-compatible dotenv parsing (`util.parseEnv` semantics):
+        // `A=abc#comment`, multiline quoted values, `export KEY=val`,
+        // single/double/backtick quotes, `\n` escapes in double quotes.
+        if (typeof parseEnvFn !== "function") return;
+        const parsed = parseEnvFn(content);
+        const keys = reflectOwnKeys(parsed);
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            if (typeof key !== "string") continue;
+            if (processEnvGet(key) === undefined && !envMapHas(envOverrides, key) && !envSetHas(envDeleted, key)) {
+                // Write to the private captured env store directly, not
+                // whatever object `processMod.env` currently references.
+                processEnv[key] = parsed[key];
+            }
+        }
+    };
+    processMod.umask = (mask) => {
+        if (mask === undefined) {
+            return typeof host.processUmask === "function" ? host.processUmask(null) : 0;
+        }
+        let value;
+        if (typeof mask === "number") {
+            if (!numberIsInteger(mask) || mask < 0 || mask > 4294967295) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "mask" is out of range. It must be >= 0 && <= 4294967295. Received ${mask}`);
+            }
+            value = mask >>> 0;
+        } else if (typeof mask === "string") {
+            // Node parses string masks as OCTAL (`"22"` -> 0o22; `"0o22"`
+            // and `"18"` are invalid because `o`/`8` are not octal digits).
+            let parsed = 0;
+            let valid = mask.length > 0;
+            for (let i = 0; i < mask.length; i++) {
+                const code = bootStringCharCodeAt(mask, i);
+                if (code < 48 || code > 55) {
+                    valid = false;
+                    break;
+                }
+                parsed = parsed * 8 + (code - 48);
+                if (parsed > 4294967295) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", `The argument 'mask' must be a 32-bit unsigned integer or an octal string. Received '${mask}'`);
+            }
+            value = parsed >>> 0;
+        } else {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "mask" argument must be of type number.${formatArgTypeReceived(mask)}`);
+        }
+        return typeof host.processUmask === "function" ? host.processUmask(value & 0o777) : 0;
+    };
+    processMod.kill = (pid, signal) => {
+        if (typeof pid !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "pid" argument must be of type number.${formatArgTypeReceived(pid)}`);
+        }
+        if (!numberIsInteger(pid) || pid < -2147483648 || pid > 2147483647) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "pid" is out of range. It must be >= -2147483648 && <= 2147483647. Received ${pid}`);
+        }
+        let sigNumber;
+        if (signal === undefined) {
+            sigNumber = 15;
+        } else if (typeof signal === "number") {
+            if (!numberIsInteger(signal) || signal < -2147483648 || signal > 2147483647) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "signal" is out of range. Received ${signal}`);
+            }
+            sigNumber = signal;
+        } else if (typeof signal === "string") {
+            if (hasOwn(osConstants.signals, signal)) {
+                sigNumber = osConstants.signals[signal];
+            } else if (procMeta.platform === "win32" && signal === "SIGKILL") {
+                sigNumber = 9;
+            } else {
+                throw makeNodeError(makeTypeError, "ERR_UNKNOWN_SIGNAL", `Unknown signal: ${signal}`);
+            }
+        } else {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "signal" argument must be of type number or string.${formatArgTypeReceived(signal)}`);
+        }
+        if (typeof host.processKill !== "function") {
+            throw makeNodeError(makeError, "ERR_UNSUPPORTED", "process.kill is not supported on this platform");
+        }
+        try {
+            host.processKill(pid, sigNumber);
+        } catch (err) {
+            const code = err && ownOpt(err, "code");
+            if (code === "ESRCH" || code === "EPERM" || code === "EINVAL" || code === "EACCES") {
+                throw makeNodeError(makeError, code, `kill ${code}`);
+            }
+            throw err;
+        }
+        return true;
+    };
+    processMod.memoryUsage = () => {
+        let heapTotal = 0;
+        let heapUsed = 0;
+        try {
+            if (typeof host.v8Heap === "function") {
+                const heap = host.v8Heap();
+                heapTotal = heap && typeof heap.total_heap_size === "number" ? heap.total_heap_size : 0;
+                heapUsed = heap && typeof heap.used_heap_size === "number" ? heap.used_heap_size : 0;
+            }
+        } catch { /* heap stats are best-effort */ }
+        return {
+            rss: typeof host.processRss === "function" ? host.processRss() : 0,
+            heapTotal,
+            heapUsed,
+            external: 0,
+            arrayBuffers: 0,
+        };
+    };
+    // Node v26 `cpuUsage`/`threadCpuUsage` previousValue validation:
+    // an optional `{ user, system }` object (the shape those functions
+    // return), with finite non-negative numbers.
+    function validateCpuUsagePrev(prev) {
+        if (prev === undefined || prev === null) return null;
+        if (typeof prev !== "object" || arrayIsArray(prev)) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "prevValue" argument must be of type object.${formatArgTypeReceived(prev)}`);
+        }
+        const user = prev.user;
+        const system = prev.system;
+        if (typeof user !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "prevValue.user" property must be of type number.${formatArgTypeReceived(user)}`);
+        }
+        if (typeof system !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "prevValue.system" property must be of type number.${formatArgTypeReceived(system)}`);
+        }
+        if (!numberIsFinite(user) || user < 0) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", `The property 'prevValue.user' is invalid. Received ${user}`);
+        }
+        if (!numberIsFinite(system) || system < 0) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", `The property 'prevValue.system' is invalid. Received ${system}`);
+        }
+        return { user, system };
+    }
+    function cpuUsageSince(current, prev) {
+        if (prev === null) return current;
+        return {
+            user: current.user - prev.user,
+            system: current.system - prev.system,
+        };
+    }
+    processMod.cpuUsage = (prev) => {
+        const prevValue = validateCpuUsagePrev(prev);
+        const usage = typeof host.processResourceUsage === "function"
+            ? host.processResourceUsage()
+            : { userCPUTime: 0, systemCPUTime: 0 };
+        return cpuUsageSince(
+            { user: usage.userCPUTime, system: usage.systemCPUTime },
+            prevValue,
+        );
+    };
+    processMod.threadCpuUsage = (prev) => {
+        const prevValue = validateCpuUsagePrev(prev);
+        let current = { user: 0, system: 0 };
+        if (typeof host.processThreadCpuUsage === "function") {
+            const raw = host.processThreadCpuUsage();
+            if (arrayIsArray(raw)) {
+                current = { user: raw[0], system: raw[1] };
+            } else if (raw !== null && typeof raw === "object") {
+                current = { user: raw.user, system: raw.system };
+            }
+        } else {
+            const usage = typeof host.processResourceUsage === "function"
+                ? host.processResourceUsage()
+                : { userCPUTime: 0, systemCPUTime: 0 };
+            current = { user: usage.userCPUTime, system: usage.systemCPUTime };
+        }
+        return cpuUsageSince(current, prevValue);
+    };
+    processMod.resourceUsage = () => (typeof host.processResourceUsage === "function"
+        ? host.processResourceUsage()
+        : {
+            userCPUTime: 0, systemCPUTime: 0, maxRSS: 0, sharedMemorySize: 0,
+            unsharedDataSize: 0, unsharedStackSize: 0, minorPageFault: 0,
+            majorPageFault: 0, swappedOut: 0, fsRead: 0, fsWrite: 0,
+            ipcSent: 0, ipcReceived: 0, signalsCount: 0,
+            voluntaryContextSwitches: 0, involuntaryContextSwitches: 0,
+        });
+    processMod.availableMemory = () => (typeof host.osAvailableMemory === "function"
+        ? host.osAvailableMemory()
+        : (typeof host.osFreemem === "function" ? host.osFreemem() : 0));
+    processMod.constrainedMemory = () => (typeof host.processConstrainedMemory === "function"
+        ? host.processConstrainedMemory()
+        : 0);
+    // Node-compatible capability flags. `require_module` is true because
+    // confined `require(esm)` is supported on both engines; the TLS flags
+    // are true only where the native TLS backend exists (V8).
+    processMod.features = Object.freeze({
+        inspector: false,
+        debug: false,
+        uv: false,
+        ipv6: true,
+        tls_alpn: typeof host.netTcpConnect === "function",
+        tls_sni: typeof host.netTcpConnect === "function",
+        tls_ocsp: false,
+        tls: typeof host.netTcpConnect === "function",
+        openssl_is_boringssl: false,
+        cached_builtins: false,
+        require_module: true,
+        dtls: false,
+        quic: host.hasQuic === true,
+        typescript: "strip",
+    });
+    processMod.hrtime = hrtime;
+    processMod.stdin = processStdin;
+    processMod.stdout = processStdout;
+    processMod.stderr = processStderr;
+    processMod.nextTick = function nextTick(callback, ...args) {
+        if (typeof callback !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Callback must be a function");
+        }
+        scheduleNextTick(callback, args);
+    };
+    processMod.uptime = () => {
+        if (typeof host.processHrtimeMs === "function") {
+            return (host.processHrtimeMs() - processStartMs) / 1000;
+        }
+        const elapsed = BigIntCtor(host.processHrtimeNanos()) - processStartNanos;
+        return numberCoerce(elapsed) / 1e9;
+    };
+    processMod.setSourceMapsEnabled = setSourceMapsEnabledFn;
+    processMod.emitWarning = emitWarningFn;
     if (procMeta.hasUnixIdentity === true) {
+        const credentialError = (err) => {
+            const code = err && ownOpt(err, "code");
+            if (code === "VAEL_NODE_PERMISSION_DENIED" || code === "EPERM") {
+                throw makeNodeError(makeError, "EPERM", "EPERM, Operation not permitted");
+            }
+            if (code === "VAEL_NODE_NOT_FOUND" || code === "ENOENT") {
+                throw makeNodeError(makeError, "ENOENT", "ENOENT, no such file or directory");
+            }
+            throw err;
+        };
+        const validateCredentialId = (value, name) => {
+            if (typeof value !== "number") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must be of type number.${formatArgTypeReceived(value)}`);
+            }
+            if (!numberIsInteger(value) || value < 0 || value > 4294967295) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "${name}" is out of range. It must be >= 0 && <= 4294967295. Received ${value}`);
+            }
+            return value >>> 0;
+        };
         processMod.getuid = () => host.processGetuid();
         processMod.geteuid = () => host.processGeteuid();
         processMod.getgid = () => host.processGetgid();
         processMod.getegid = () => host.processGetegid();
         processMod.getgroups = () => host.processGetgroups();
+        processMod.setuid = (uid) => {
+            try {
+                if (typeof uid === "string") host.processSetuidByName(uid);
+                else host.processSetuid(validateCredentialId(uid, "uid"));
+            } catch (err) { credentialError(err); }
+        };
+        processMod.seteuid = (uid) => {
+            try {
+                host.processSeteuid(validateCredentialId(uid, "uid"));
+            } catch (err) { credentialError(err); }
+        };
+        processMod.setgid = (gid) => {
+            try {
+                if (typeof gid === "string") host.processSetgidByName(gid);
+                else host.processSetgid(validateCredentialId(gid, "gid"));
+            } catch (err) { credentialError(err); }
+        };
+        processMod.setegid = (gid) => {
+            try {
+                host.processSetegid(validateCredentialId(gid, "gid"));
+            } catch (err) { credentialError(err); }
+        };
+        processMod.setgroups = (groups) => {
+            if (!arrayIsArray(groups)) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "groups" argument must be of type array.${formatArgTypeReceived(groups)}`);
+            }
+            const validated = [];
+            for (let i = 0; i < groups.length; i++) {
+                arrayPushIntrinsic(validated, validateCredentialId(groups[i], "gid"));
+            }
+            try {
+                host.processSetgroups(validated);
+            } catch (err) { credentialError(err); }
+        };
+        processMod.initgroups = (user, gid) => {
+            if (typeof user !== "string") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "user" argument must be of type string.${formatArgTypeReceived(user)}`);
+            }
+            const validatedGid = validateCredentialId(gid, "gid");
+            try {
+                host.processInitgroups(user, validatedGid);
+            } catch (err) { credentialError(err); }
+        };
     }
     Object.defineProperty(processMod, Symbol.toStringTag, { value: "process", configurable: true });
     Object.defineProperty(processMod, "exitCode", {
@@ -1652,3 +2863,57 @@
             return sourceMapsEnabledState;
         },
     });
+    Object.defineProperty(processMod, "title", {
+        enumerable: true,
+        configurable: true,
+        get() {
+            return processTitleState;
+        },
+        set(val) {
+            processTitleState = stringCoerce(val);
+        },
+    });
+    // No guest-visible dispatch hook: `vael:test` reaches
+    // `dispatchProcessUnhandledRejection` through the private host
+    // lifecycle registration below (V8 op / Lite Rust dispatch), so guest
+    // code cannot spoof rejection reporting via a process property.
+    // Engine lifecycle registration (NPROC-13/NPROC-14/NPROC-18): the host
+    // stores these dispatchers and invokes them from the runtime drain.
+    try {
+        if (typeof host.processRegisterLifecycle === "function") {
+            host.processRegisterLifecycle({
+                __proto__: null,
+                uncaught: dispatchProcessUncaught,
+                unhandled: dispatchProcessUnhandledRejection,
+                finish: (code) => finishProcessLifecycle(code, false),
+                finishFatal: (code) => finishProcessLifecycle(code === undefined ? 1 : code, true),
+                signal: dispatchProcessSignal,
+            });
+        }
+    } catch { /* lifecycle wiring is best-effort on hosts without it */ }
+    try {
+        if (typeof host.coreSetReportExceptionCallback === "function") {
+            host.coreSetReportExceptionCallback((err) => {
+                if (!dispatchProcessUncaught(err)) {
+                    // Delegate to deno_core's fatal dispatcher so the
+                    // runtime terminates non-zero (throwing here would be
+                    // swallowed by the microtask wrapper).
+                    if (typeof host.coreReportUnhandledException === "function") {
+                        host.coreReportUnhandledException(err);
+                    } else {
+                        throw err;
+                    }
+                }
+            });
+        }
+    } catch { /* deno_core report callback unavailable */ }
+    try {
+        if (typeof host.coreSetUnhandledPromiseRejectionHandler === "function") {
+            host.coreSetUnhandledPromiseRejectionHandler((promise, reason) => {
+                if (dispatchProcessUnhandledRejection(reason, promise)) return true;
+                // deno_core also routes module-evaluation throws here;
+                // surface those through uncaughtException (see NPROC-14).
+                return dispatchProcessUncaught(reason);
+            });
+        }
+    } catch { /* deno_core rejection handler unavailable */ }

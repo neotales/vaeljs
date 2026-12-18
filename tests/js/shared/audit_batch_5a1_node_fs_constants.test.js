@@ -613,7 +613,7 @@ test("NCONST-05/06/07/08/09/10/15: node:constants completeness and values", () =
     } else if (process.platform === "darwin") {
         assert.strictEquals(constants.SIGUSR1, 30);
         assert.strictEquals(constants.EAGAIN, 35);
-        assert.strictEquals(constants.RTLD_GLOBAL, 4);
+        assert.strictEquals(constants.RTLD_GLOBAL, 8);
     }
     // Frozen descriptors (NCONST-12 runtime side).
     const desc = Object.getOwnPropertyDescriptor(constants, "ENOENT");

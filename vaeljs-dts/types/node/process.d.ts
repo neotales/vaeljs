@@ -66,7 +66,7 @@ declare module "node:process" {
    *
    * @since 0.0.0-alpha.0
    */
-  export const argv: readonly string[];
+  export const argv: string[];
   /**
    * Return the current working directory.
    *
@@ -113,7 +113,8 @@ declare module "node:process" {
    * `specifier` is normalized with a `node:` prefix when missing. Non-string
    * arguments, prototype keys (`"toString"`, `"__proto__"`, `"constructor"`),
    * and unshipped names (`"inspector"`, `"node:inspector"`) return `undefined` and never throw.
-   * `node:async_hooks` is the module on `vjs` and `undefined` on `vjs-lite`.
+   * `node:async_hooks` is shipped on both engines (a pure-JS fallback on
+   * `vjs-lite`).
    * `wasm32` does not install `node:process`.
    *
    * @param specifier Builtin name, with or without a `node:` prefix.
@@ -132,10 +133,14 @@ declare module "node:process" {
   /**
    * Terminate the process synchronously with `code`.
    *
-   * Uses `process.exitCode` (default `0`) when `code` is `undefined`. Never returns.
+   * Uses `process.exitCode` (default `0`) when `code` is `undefined` or
+   * `null`. Emits `'exit'` (never `'beforeExit'`), then terminates
+   * immediately: pending timers and handles do not run afterwards.
+   * Never returns on success.
    *
    * @param code Optional integer exit status code.
-   * @throws {TypeError} when `code` is provided and is not a finite number.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` for non-numeric/non-string values.
+   * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` for non-integer or unsafe values.
    * @example
    * ```ts
    * import { exit } from "node:process";
@@ -146,9 +151,8 @@ declare module "node:process" {
    */
   export function exit(code?: number): never;
   /**
-   * Exit code to use when the process exits normally.
-   *
-   * Setting a non-finite number throws a `TypeError`.
+   * Exit code to use when the process exits normally. `undefined`/`null`
+   * clears it; numbers and numeric strings must be safe integers.
    *
    * @since 0.0.0-alpha.0
    */
@@ -257,6 +261,391 @@ declare module "node:process" {
    */
   export const getgroups: (() => number[]) | undefined;
   /**
+   * Parent process ID (`0` when unavailable).
+   *
+   * @since 0.0.0-alpha.24
+      */
+  export const ppid: number;
+  /**
+   * Read (`umask()`) or set (`umask(mask)`, returning the previous mask)
+   * the process file mode creation mask. Always `0` on Windows.
+   *
+   * @example
+   * ```ts
+   * import { umask } from "node:process";
+   *
+   * umask(0o022);
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function umask(mask?: number): number;
+  /**
+   * Send `signal` (name like `"SIGTERM"` or a number; default `SIGTERM`)
+   * to `pid` (`0` = own process group, negative = process group).
+   *
+   * @returns `true` on success.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` for non-numeric `pid`.
+   * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` for out-of-range `pid`.
+   * @throws {TypeError} with `code = "ERR_UNKNOWN_SIGNAL"` for unknown signal names.
+   * @throws {Error} with `code = "ESRCH"`/`"EPERM"`/`"EINVAL"` for OS failures.
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { kill } from "node:process";
+   *
+   * kill(process.pid, 0);
+   * ```
+   */
+  export function kill(pid: number, signal?: number | string): boolean;
+  /** Memory usage snapshot returned by {@link memoryUsage}. @since 0.0.0-alpha.24 */
+  export interface MemoryUsage {
+    /** Resident set size in bytes. */
+    rss: number;
+    /** Heap allocated size in bytes (engine heap when available). */
+    heapTotal: number;
+    /** Heap used size in bytes. */
+    heapUsed: number;
+    /** External (off-heap) memory in bytes; `0` in VaelJS. */
+    external: number;
+    /** ArrayBuffer memory in bytes; `0` in VaelJS. */
+    arrayBuffers: number;
+  }
+  /**
+   * Return memory usage statistics.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { memoryUsage } from "node:process";
+   *
+   * console.log(memoryUsage().rss);
+   * ```
+   */
+  export function memoryUsage(): MemoryUsage;
+  /** CPU time usage in microseconds, as returned by {@link cpuUsage} and {@link threadCpuUsage}. */
+  export interface CpuUsage {
+    user: number;
+    system: number;
+  }
+  /**
+   * Return CPU time usage in microseconds, optionally relative to `previousValue`.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { cpuUsage } from "node:process";
+   *
+   * console.log(cpuUsage().user);
+   * ```
+   */
+  export function cpuUsage(previousValue?: CpuUsage): CpuUsage;
+  /** Resource usage returned by {@link resourceUsage}. @since 0.0.0-alpha.24 */
+  export interface ResourceUsage {
+    userCPUTime: number;
+    systemCPUTime: number;
+    maxRSS: number;
+    sharedMemorySize: number;
+    unsharedDataSize: number;
+    unsharedStackSize: number;
+    minorPageFault: number;
+    majorPageFault: number;
+    swappedOut: number;
+    fsRead: number;
+    fsWrite: number;
+    ipcSent: number;
+    ipcReceived: number;
+    signalsCount: number;
+    voluntaryContextSwitches: number;
+    involuntaryContextSwitches: number;
+  }
+  /**
+   * Return per-process resource usage (`getrusage` on Unix; CPU/memory
+   * counters on Windows).
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { resourceUsage } from "node:process";
+   *
+   * console.log(resourceUsage().maxRSS);
+   * ```
+   */
+  export function resourceUsage(): ResourceUsage;
+  /**
+   * Return current-thread CPU time usage in microseconds, optionally
+   * relative to a previous `threadCpuUsage()` result.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { threadCpuUsage } from "node:process";
+   *
+   * console.log(threadCpuUsage().user);
+   * ```
+   */
+  export function threadCpuUsage(previousValue?: CpuUsage): CpuUsage;
+  /**
+   * Return available system memory in bytes.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { availableMemory } from "node:process";
+   *
+   * console.log(availableMemory());
+   * ```
+   */
+  export function availableMemory(): number;
+  /**
+   * Return constrained memory in bytes (physical total in VaelJS).
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { constrainedMemory } from "node:process";
+   *
+   * console.log(constrainedMemory());
+   * ```
+   */
+  export function constrainedMemory(): number;
+  /** Release info returned by {@link release}. @since 0.0.0-alpha.24 */
+  export interface ProcessRelease {
+    name: string;
+    lts: string;
+    sourceUrl: string;
+    headersUrl: string;
+  }
+  /**
+   * Node release information (VaelJS reports the `node` compatibility
+   * surface with empty LTS/URL fields).
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export const release: ProcessRelease;
+  /** Build configuration returned by {@link config}. @since 0.0.0-alpha.24 */
+  export interface ProcessConfig {
+    variables: Record<string, string | number | boolean>;
+  }
+  /**
+   * Build-time configuration variables (supported subset).
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export const config: ProcessConfig;
+  /**
+   * Flags allowed in `NODE_OPTIONS`-style environment variables.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export const allowedNodeEnvironmentFlags: ReadonlySet<string>;
+  /**
+   * Process title (settable; stored in-process only).
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export let title: string;
+  /**
+   * Abort the process with `SIGABRT` (never returns).
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { abort } from "node:process";
+   *
+   * abort();
+   * ```
+   */
+  export function abort(): never;
+  /**
+   * Exit immediately without emitting `'exit'`/`'beforeExit'`.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { reallyExit } from "node:process";
+   *
+   * reallyExit(1);
+   * ```
+   */
+  export function reallyExit(code?: number): never;
+  /**
+   * Return `process.stdin`.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { openStdin } from "node:process";
+   *
+   * const stdin = openStdin();
+   * ```
+   */
+  export function openStdin(): ProcessReadableStream;
+  /**
+   * Load environment variables from a dotenv file (`.env` by default)
+   * without overwriting variables that are already set.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { loadEnvFile } from "node:process";
+   *
+   * loadEnvFile(".env");
+   * ```
+   */
+  export function loadEnvFile(path?: string): void;
+  /**
+   * Whether an uncaught-exception capture callback is registered.
+   * @example
+   * ```ts
+   * import { hasUncaughtExceptionCaptureCallback } from "node:process";
+   *
+   * console.log(hasUncaughtExceptionCaptureCallback());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function hasUncaughtExceptionCaptureCallback(): boolean;
+  /**
+   * Set (or clear with `null`) the uncaught-exception capture callback.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { setUncaughtExceptionCaptureCallback } from "node:process";
+   *
+   * setUncaughtExceptionCaptureCallback((err) => console.error(err));
+   * ```
+   */
+  export function setUncaughtExceptionCaptureCallback(fn: ((err: Error) => void) | null): void;
+  /**
+   * Add an uncaught-exception capture callback.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { addUncaughtExceptionCaptureCallback } from "node:process";
+   *
+   * addUncaughtExceptionCaptureCallback((err) => console.error(err));
+   * ```
+   */
+  export function addUncaughtExceptionCaptureCallback(fn: (err: Error) => void): void;
+  /**
+   * Names of active resources (empty in VaelJS; no handle is tracked).
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { getActiveResourcesInfo } from "node:process";
+   *
+   * console.log(getActiveResourcesInfo());
+   * ```
+   */
+  export function getActiveResourcesInfo(): string[];
+  /** Inspector port (no inspector is attached in VaelJS). @since 0.0.0-alpha.24 */
+  export const debugPort: number;
+  /**
+   * Legacy internal binding access; always throws `No such module`.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { binding } from "node:process";
+   *
+   * binding("http_parser");
+   * ```
+   */
+  export function binding(name?: string): never;
+  /**
+   * Replace the current process image; unsupported in VaelJS.
+   *
+   * @throws {Error} with `code = "ERR_UNSUPPORTED"`.
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { execve } from "node:process";
+   *
+   * execve("/bin/true", [], {});
+   * ```
+   */
+  export function execve(file: string, args?: string[], env?: Record<string, string>): never;
+  /** Internal module load list (empty in VaelJS). @since 0.0.0-alpha.24 */
+  export const moduleLoadList: string[];
+  /**
+   * No-op (kept for Node parity).
+   * @example
+   * ```ts
+   * import { ref } from "node:process";
+   *
+   * ref();
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function ref(): void;
+  /**
+   * No-op (kept for Node parity).
+   * @example
+   * ```ts
+   * import { unref } from "node:process";
+   *
+   * unref();
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function unref(): void;
+  /** IPC channel; `undefined` when not spawned with IPC. @since 0.0.0-alpha.24 */
+  export const channel: unknown;
+  /** Permission model handle; `undefined` (model not enabled) in VaelJS. @since 0.0.0-alpha.24 */
+  export const permission: { has(permission: string, path?: string): boolean } | undefined;
+  /** Diagnostic report helpers (minimal snapshot). @since 0.0.0-alpha.24 */
+  export const report: {
+    /**
+     * Return a diagnostic report snapshot.
+     * @example
+     * ```ts
+     * import { report } from "node:process";
+     *
+     * console.log(Object.keys(report.getReport()));
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    getReport(): Record<string, unknown>;
+    /**
+     * Write a diagnostic report; returns the filename (empty in VaelJS).
+     * @example
+     * ```ts
+     * import { report } from "node:process";
+     *
+     * console.log(report.writeReport());
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    writeReport(filename?: string, error?: Error): string;
+    directory: string;
+    filename: string;
+    compact: boolean;
+    excludeNetwork: boolean;
+    signal: string;
+    reportOnFatalError: boolean;
+    reportOnSignal: boolean;
+    reportOnUncaughtException: boolean;
+    excludeEnv: boolean;
+  };
+  /**
+   * Set the real user ID (number or username) on Unix; `undefined` on Windows.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export const setuid: ((uid: number | string) => void) | undefined;
+  /** Set the effective user ID on Unix; `undefined` on Windows. @since 0.0.0-alpha.24 */
+  export const seteuid: ((uid: number) => void) | undefined;
+  /** Set the real group ID (number or group name) on Unix; `undefined` on Windows. @since 0.0.0-alpha.24 */
+  export const setgid: ((gid: number | string) => void) | undefined;
+  /** Set the effective group ID on Unix; `undefined` on Windows. @since 0.0.0-alpha.24 */
+  export const setegid: ((gid: number) => void) | undefined;
+  /** Set supplementary group IDs on Unix; `undefined` on Windows. @since 0.0.0-alpha.24 */
+  export const setgroups: ((groups: number[]) => void) | undefined;
+  /** Initialize supplementary groups for a user on Unix; `undefined` on Windows. @since 0.0.0-alpha.24 */
+  export const initgroups: ((user: string, gid: number) => void) | undefined;
+  /**
    * Runtime Node-compatibility version string (for example `"v22.0.0"`).
    *
    * @since 0.0.0-alpha.0
@@ -277,8 +666,10 @@ declare module "node:process" {
     napi?: string;
     /** Node-compatibility version. */
     node: string;
-    /** VaelJS version. */
+    /** VaelJS version (also mirrored as `vaeljs` on both engines). */
     vjs: string;
+    /** VaelJS version alias, present on both engines. */
+    vaeljs?: string;
     /** V8 version on the `vjs` runtime. */
     v8?: string;
     /** QuickJS version on the `vjs-lite` runtime. */
@@ -287,8 +678,8 @@ declare module "node:process" {
   }
 
   /**
-   * Runtime component version map (includes `node` and engine keys such as
-   * `vjs`/`v8` or `vaeljs`/`quickjs`).
+   * Runtime component version map (includes `node`, `vjs` and `vaeljs` on
+   * both engines, plus `v8` on V8 or `quickjs` on Lite).
    *
    * @since 0.0.0-alpha.0
    */
@@ -500,16 +891,71 @@ declare module "node:process" {
      * ```
      */
     hasColors?(env?: Record<string, string | undefined>): boolean;
-    /** Terminal column width when `isTTY` is `true`. @since 0.0.0-alpha.2 */
-    readonly columns?: number;
-    /** Terminal row height when `isTTY` is `true`. @since 0.0.0-alpha.2 */
-    readonly rows?: number;
+    /** Terminal column width when `isTTY` is `true`; refreshed on resize. @since 0.0.0-alpha.2 */
+    columns?: number;
+    /** Terminal row height when `isTTY` is `true`; refreshed on resize. @since 0.0.0-alpha.2 */
+    rows?: number;
+    /**
+     * Current `[columns, rows]` terminal size; available on a TTY.
+     * @since 0.0.0-alpha.24
+        * @example
+   * ```ts
+   * import { getWindowSize } from "node:process";
+   *
+   * console.log(stdout.getWindowSize?.());
+   * ```
+   */
+    getWindowSize?(): [number | undefined, number | undefined];
+    /**
+     * Move the cursor to absolute coordinates; available on a TTY.
+     * @since 0.0.0-alpha.24
+        * @example
+   * ```ts
+   * import { cursorTo } from "node:process";
+   *
+   * stdout.cursorTo?.(0, 0);
+   * ```
+   */
+    cursorTo?(x: number, y?: number | (() => void), callback?: () => void): boolean;
+    /**
+     * Move the cursor relative to its current position; available on a TTY.
+     * @since 0.0.0-alpha.24
+        * @example
+   * ```ts
+   * import { moveCursor } from "node:process";
+   *
+   * stdout.moveCursor?.(1, 0);
+   * ```
+   */
+    moveCursor?(dx: number, dy: number, callback?: () => void): boolean;
+    /**
+     * Clear the current line in the specified direction; available on a TTY.
+     * @since 0.0.0-alpha.24
+        * @example
+   * ```ts
+   * import { clearLine } from "node:process";
+   *
+   * stdout.clearLine?.(0);
+   * ```
+   */
+    clearLine?(dir: -1 | 0 | 1, callback?: () => void): boolean;
+    /**
+     * Clear the screen from the cursor downward; available on a TTY.
+     * @since 0.0.0-alpha.24
+        * @example
+   * ```ts
+   * import { clearScreenDown } from "node:process";
+   *
+   * stdout.clearScreenDown?.();
+   * ```
+   */
+    clearScreenDown?(callback?: () => void): boolean;
     /**
      * Write string or byte data to the stream.
      *
      * @param chunk String or byte view to write.
      * @param callback Optional completion callback.
-     * @returns `true` if flushed immediately, `false` under backpressure.
+     * @returns Always `true`: VaelJS stdio writes are synchronous and unbuffered, so backpressure is never signalled.
      * @example
      * ```ts
      * import { stdout } from "node:process";
@@ -533,7 +979,7 @@ declare module "node:process" {
      * @param chunk String to write.
      * @param encoding Character encoding.
      * @param callback Optional completion callback.
-     * @returns `true` if flushed immediately, `false` under backpressure.
+     * @returns Always `true`: VaelJS stdio writes are synchronous and unbuffered, so backpressure is never signalled.
      * @since 0.0.0-alpha.2
      */
     write(
@@ -623,6 +1069,84 @@ declare module "node:process" {
     getegid?: () => number;
     /** Return supplementary group IDs on Unix (`undefined` on Windows). @since 0.0.0-alpha.21 */
     getgroups?: () => number[];
+    /** Parent process ID. @since 0.0.0-alpha.24 */
+    readonly ppid: typeof ppid;
+    /** Read or set the file mode creation mask. @since 0.0.0-alpha.24 */
+    umask: typeof umask;
+    /** Send a signal to a process. @since 0.0.0-alpha.24 */
+    kill: typeof kill;
+    /** Return memory usage statistics. @since 0.0.0-alpha.24 */
+    memoryUsage: typeof memoryUsage;
+    /** Return CPU time usage. @since 0.0.0-alpha.24 */
+    cpuUsage: typeof cpuUsage;
+    /** Return resource usage. @since 0.0.0-alpha.24 */
+    resourceUsage: typeof resourceUsage;
+    /** Return thread CPU time usage. @since 0.0.0-alpha.24 */
+    threadCpuUsage: typeof threadCpuUsage;
+    /** Return available system memory. @since 0.0.0-alpha.24 */
+    availableMemory: typeof availableMemory;
+    /** Return constrained memory. @since 0.0.0-alpha.24 */
+    constrainedMemory: typeof constrainedMemory;
+    /** Release information. @since 0.0.0-alpha.24 */
+    readonly release: typeof release;
+    /** Build configuration. @since 0.0.0-alpha.24 */
+    readonly config: typeof config;
+    /** Allowed environment flags. @since 0.0.0-alpha.24 */
+    readonly allowedNodeEnvironmentFlags: typeof allowedNodeEnvironmentFlags;
+    /** Process title. @since 0.0.0-alpha.24 */
+    title: string;
+    /** Abort with SIGABRT. @since 0.0.0-alpha.24 */
+    abort: typeof abort;
+    /** Exit without exit events. @since 0.0.0-alpha.24 */
+    reallyExit: typeof reallyExit;
+    /** Return `process.stdin`. @since 0.0.0-alpha.24 */
+    openStdin: typeof openStdin;
+    /** Load a dotenv file into `process.env`. @since 0.0.0-alpha.24 */
+    loadEnvFile: typeof loadEnvFile;
+    /** Whether an uncaught-exception capture callback is registered. @since 0.0.0-alpha.24 */
+    hasUncaughtExceptionCaptureCallback: typeof hasUncaughtExceptionCaptureCallback;
+    /** Set the uncaught-exception capture callback. @since 0.0.0-alpha.24 */
+    setUncaughtExceptionCaptureCallback: typeof setUncaughtExceptionCaptureCallback;
+    /** Add an uncaught-exception capture callback. @since 0.0.0-alpha.24 */
+    addUncaughtExceptionCaptureCallback: typeof addUncaughtExceptionCaptureCallback;
+    /** Active resource names (empty in VaelJS). @since 0.0.0-alpha.24 */
+    getActiveResourcesInfo: typeof getActiveResourcesInfo;
+    /** Inspector port. @since 0.0.0-alpha.24 */
+    readonly debugPort: typeof debugPort;
+    /** Legacy binding access (always throws). @since 0.0.0-alpha.24 */
+    binding: typeof binding;
+    /** Replace process image (unsupported). @since 0.0.0-alpha.24 */
+    execve: typeof execve;
+    /** Internal module load list. @since 0.0.0-alpha.24 */
+    readonly moduleLoadList: typeof moduleLoadList;
+    /** No-op handle ref. @since 0.0.0-alpha.24 */
+    ref: typeof ref;
+    /** No-op handle unref. @since 0.0.0-alpha.24 */
+    unref: typeof unref;
+    /** IPC channel (`undefined` without IPC). @since 0.0.0-alpha.24 */
+    readonly channel: typeof channel;
+    /** Permission model handle (`undefined` in VaelJS). @since 0.0.0-alpha.24 */
+    readonly permission: typeof permission;
+    /** Diagnostic report helpers. @since 0.0.0-alpha.24 */
+    readonly report: typeof report;
+    /** Set real user ID on Unix. @since 0.0.0-alpha.24 */
+    setuid?: (uid: number | string) => void;
+    /** Set effective user ID on Unix. @since 0.0.0-alpha.24 */
+    seteuid?: (uid: number) => void;
+    /** Set real group ID on Unix. @since 0.0.0-alpha.24 */
+    setgid?: (gid: number | string) => void;
+    /** Set effective group ID on Unix. @since 0.0.0-alpha.24 */
+    setegid?: (gid: number) => void;
+    /** Set supplementary groups on Unix. @since 0.0.0-alpha.24 */
+    setgroups?: (groups: number[]) => void;
+    /** Initialize supplementary groups on Unix. @since 0.0.0-alpha.24 */
+    initgroups?: (user: string, gid: number) => void;
+    /** Prepend a process event listener. @since 0.0.0-alpha.24 */
+    prependListener: typeof prependListener;
+    /** Prepend a one-time process event listener. @since 0.0.0-alpha.24 */
+    prependOnceListener: typeof prependOnceListener;
+    /** Return raw process event listeners. @since 0.0.0-alpha.24 */
+    rawListeners: typeof rawListeners;
     /** Runtime Node-compatibility version string. @since 0.0.0-alpha.0 */
     readonly version: typeof version;
     /** Runtime component version map. @since 0.0.0-alpha.0 */
@@ -911,6 +1435,48 @@ declare module "node:process" {
     eventName: string | symbol,
     listener?: (...args: any[]) => void,
   ): number;
+  /**
+   * Prepend a listener for process event `eventName`.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { prependListener } from "node:process";
+   *
+   * prependListener("exit", () => {});
+   * ```
+   */
+  export function prependListener(
+    eventName: string | symbol,
+    listener: (...args: any[]) => void,
+  ): ProcessObject;
+  /**
+   * Prepend a one-time listener for process event `eventName`.
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { prependOnceListener } from "node:process";
+   *
+   * prependOnceListener("exit", () => {});
+   * ```
+   */
+  export function prependOnceListener(
+    eventName: string | symbol,
+    listener: (...args: any[]) => void,
+  ): ProcessObject;
+  /**
+   * Return the raw listener list for `eventName` (including `once` wrappers).
+   *
+   * @since 0.0.0-alpha.24
+      * @example
+   * ```ts
+   * import { rawListeners } from "node:process";
+   *
+   * console.log(rawListeners("exit").length);
+   * ```
+   */
+  export function rawListeners(eventName: string | symbol): Array<(...args: any[]) => void>;
 
   /**
    * Compatibility boolean flag set by {@link setSourceMapsEnabled}.

@@ -36,6 +36,7 @@ use vaeljs_std::exec::{
     CommandOutput, CommandSpec, CommandStatus, ExecError, ExecErrorCode, FileLock, LockMode,
     LockOptions, MAX_OUTPUT_BYTES, Signal, SpawnedChild, StdioMode, env_var, exec_sync,
     expand_env_path, is_executable_file, run_sync, spawn, split_command_line, which, which_all,
+    which_all_with_path, which_with_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use vaeljs_std::exec::{
@@ -5057,12 +5058,61 @@ fn host_runner_spawn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
     Ok(out)
 }
 
+fn runtime_which_snapshot(ctx: &Ctx<'_>) -> Option<(Option<String>, Option<String>)> {
+    let state = ctx.userdata::<crate::vael::VaelState>()?;
+    let entries = state.env_store.borrow().entries_snapshot();
+    let find = |want: &str| -> Option<String> {
+        entries
+            .iter()
+            .find(|(key, _)| key == want)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(want))
+            })
+            .map(|(_, value)| value.clone())
+    };
+    Some((find("PATH"), find("PATHEXT")))
+}
+
+fn which_with_runtime_env(
+    ctx: &Ctx<'_>,
+    name: &str,
+    prepend: Option<&std::ffi::OsStr>,
+) -> std::result::Result<Option<std::path::PathBuf>, ExecError> {
+    match runtime_which_snapshot(ctx) {
+        Some((path, pathext)) => which_with_path(
+            name,
+            prepend,
+            path.as_deref().map(std::ffi::OsStr::new),
+            pathext.as_deref().map(std::ffi::OsStr::new),
+        ),
+        None => which(name, prepend),
+    }
+}
+
+fn which_all_with_runtime_env(
+    ctx: &Ctx<'_>,
+    name: &str,
+    prepend: Option<&std::ffi::OsStr>,
+) -> std::result::Result<Vec<std::path::PathBuf>, ExecError> {
+    match runtime_which_snapshot(ctx) {
+        Some((path, pathext)) => which_all_with_path(
+            name,
+            prepend,
+            path.as_deref().map(std::ffi::OsStr::new),
+            pathext.as_deref().map(std::ffi::OsStr::new),
+        ),
+        None => which_all(name, prepend),
+    }
+}
+
 fn host_which_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let (name, prepend) = match parse_which_args(&ctx, &args, "whichSync requires a name")? {
         Ok(pair) => pair,
         Err(e) => return error_object(&ctx, &e),
     };
-    let found = match which(&name, prepend.as_deref()) {
+    let found = match which_with_runtime_env(&ctx, &name, prepend.as_deref()) {
         Ok(p) => p,
         Err(e) => return error_object(&ctx, &e),
     };
@@ -5087,10 +5137,19 @@ fn host_which_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
             Ok(pair) => pair,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
+        let path_snapshot = runtime_which_snapshot(ctx);
         dispatch_exec_worker(
             ctx,
             None,
-            move || which(&name, prepend.as_deref()),
+            move || match &path_snapshot {
+                Some((path, pathext)) => which_with_path(
+                    &name,
+                    prepend.as_deref(),
+                    path.as_deref().map(std::ffi::OsStr::new),
+                    pathext.as_deref().map(std::ffi::OsStr::new),
+                ),
+                None => which(&name, prepend.as_deref()),
+            },
             |ctx, res| match res {
                 Ok(found) => {
                     let out = ok_object(ctx)?;
@@ -5120,7 +5179,7 @@ fn host_which_all_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
         Ok(pair) => pair,
         Err(e) => return error_object(&ctx, &e),
     };
-    let found = match which_all(&name, prepend.as_deref()) {
+    let found = match which_all_with_runtime_env(&ctx, &name, prepend.as_deref()) {
         Ok(p) => p,
         Err(e) => return error_object(&ctx, &e),
     };
@@ -5148,10 +5207,19 @@ fn host_which_all_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Va
             Ok(pair) => pair,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
+        let path_snapshot = runtime_which_snapshot(ctx);
         dispatch_exec_worker(
             ctx,
             None,
-            move || which_all(&name, prepend.as_deref()),
+            move || match &path_snapshot {
+                Some((path, pathext)) => which_all_with_path(
+                    &name,
+                    prepend.as_deref(),
+                    path.as_deref().map(std::ffi::OsStr::new),
+                    pathext.as_deref().map(std::ffi::OsStr::new),
+                ),
+                None => which_all(&name, prepend.as_deref()),
+            },
             |ctx, res| match res {
                 Ok(found) => {
                     let arr = Array::new(ctx.clone())?;

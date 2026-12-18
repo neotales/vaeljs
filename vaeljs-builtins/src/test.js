@@ -119,6 +119,7 @@ function createVaelTest(host, intrinsics) {
     const hasTimers =
         typeof testCreateTimer === "function" && typeof testCancelTimer === "function";
     const testSetUnhandledRejectionHandler = host.setUnhandledRejectionHandler;
+    const testProcessDispatchUnhandled = host.processDispatchUnhandled;
     const testEventLoopHasMoreWork = host.eventLoopHasMoreWork;
     const testActiveWorkIds = host.activeWorkIds;
     const testFlushUnhandled = host.flushUnhandledRejections;
@@ -1174,6 +1175,16 @@ function createVaelTest(host, intrinsics) {
     }
 
     function testUnhandledRejection(promise, reason, count, overflow) {
+        // A user `process.on("unhandledRejection")` listener (or capture
+        // callback) that handles this rejection suppresses the test
+        // failure, matching Node's node:test runner behaviour.
+        try {
+            if (overflow !== true
+                && typeof testProcessDispatchUnhandled === "function"
+                && testProcessDispatchUnhandled(reason, promise) === true) {
+                return true;
+            }
+        } catch { /* fall through to test accounting */ }
         try {
             if (overflow === true) {
                 if (!testUnhandledOverflow) {

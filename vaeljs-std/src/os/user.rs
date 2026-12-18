@@ -256,7 +256,9 @@ mod unix_impl {
         let shell = unsafe { cstr_opt(pwd.pw_shell) };
         let uid = pwd.pw_uid;
         let gid = pwd.pw_gid;
-        let primary_group = lookup_group_by_gid(pwd.pw_gid)?;
+        // The primary-group record is advisory metadata (NOS-08): a broken
+        // or slow NSS group backend must not fail a successful passwd lookup.
+        let primary_group = lookup_group_by_gid(pwd.pw_gid).ok().flatten();
         Ok(OsUser {
             username,
             uid: Some(uid),

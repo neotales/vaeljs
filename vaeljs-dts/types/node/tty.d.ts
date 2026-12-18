@@ -1,7 +1,7 @@
 /**
  * Node-compatible TTY detection and terminal stream classes (`node:tty`).
  *
- * Available in `vjs` (`vjs-lite` omits `ReadStream`). Enabled by default unless `--no-node-compat`
+ * Available in `vjs` and `vjs-lite`. Enabled by default unless `--no-node-compat`
  * is passed.
  *
  * @example
@@ -28,10 +28,18 @@ declare module "node:tty" {
    * @since 0.0.0-alpha.2
    */
   export class ReadStream {
-    /** Always `true` for a TTY `ReadStream`. @since 0.0.0-alpha.2 */
+    /** Numeric file descriptor backing this stream. @since 0.0.0-alpha.24 */
+    fd: number;
+    /** Always `true` for a constructed `ReadStream` (non-terminal descriptors throw). @since 0.0.0-alpha.2 */
     readonly isTTY: boolean;
     /** Whether the TTY is currently configured in raw mode. @since 0.0.0-alpha.2 */
-    readonly isRaw: boolean;
+    isRaw: boolean;
+    /**
+     * Current raw mode: `false`, `true` (`"raw"` semantics), `"raw"`, or
+     * `"io"` (raw input), mirroring Node.js.
+     * @since 0.0.0-alpha.24
+     */
+    rawMode: boolean | "raw" | "io";
     /** Whether the stream is currently readable. @since 0.0.0-alpha.2 */
     readonly readable: boolean;
     /** Whether `"end"` has been emitted. @since 0.0.0-alpha.2 */
@@ -40,10 +48,13 @@ declare module "node:tty" {
     readonly destroyed: boolean;
 
     /**
-     * Construct a TTY `ReadStream` for file descriptor `fd`.
+     * Construct a TTY `ReadStream` for file descriptor `fd`. May also be
+     * called without `new`.
      *
      * @param fd Numeric file descriptor (for example `0`).
      * @param options Optional stream configuration.
+     * @throws {TypeError} with `code = "ERR_INVALID_FD"` for invalid `fd` values.
+     * @throws {Error} with `code = "ERR_TTY_INIT_FAILED"` when `fd` is not a terminal.
      * @example
      * ```ts
      * import { ReadStream } from "node:tty";
@@ -56,9 +67,12 @@ declare module "node:tty" {
     constructor(fd: number, options?: Record<string, unknown>);
 
     /**
-     * Enable or disable raw mode on the underlying terminal device.
+     * Enable or disable raw mode on the underlying terminal device. The
+     * original terminal settings are restored when raw mode is disabled,
+     * the stream is destroyed, or the process exits.
      *
-     * @param mode `true` to enable raw mode, `false` to restore cooked mode.
+     * @param mode `true`/`"raw"` for raw mode, `"io"` for raw input only,
+     *   `false` to restore cooked mode.
      * @returns `this` for chaining.
      * @example
      * ```ts
@@ -70,7 +84,7 @@ declare module "node:tty" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    setRawMode(mode: boolean): this;
+    setRawMode(mode: boolean | "raw" | "io"): this;
 
     /**
      * Set character encoding for emitted data chunks.
@@ -283,22 +297,25 @@ declare module "node:tty" {
    */
   export class WriteStream {
     /** Numeric file descriptor backing this stream. @since 0.0.0-alpha.15 */
-    readonly fd: number;
-    /** Always `true` for a TTY `WriteStream`. @since 0.0.0-alpha.2 */
+    fd: number;
+    /** Always `true` for a constructed `WriteStream` (non-terminal descriptors throw). @since 0.0.0-alpha.2 */
     readonly isTTY: boolean;
-    /** Current terminal column count. @since 0.0.0-alpha.2 */
-    readonly columns: number;
-    /** Current terminal row count. @since 0.0.0-alpha.2 */
-    readonly rows: number;
+    /** Current terminal column count (`undefined` when the size is unknown); refreshed by `getWindowSize()` and, for `process.stdout`/`stderr`, on resize. @since 0.0.0-alpha.2 */
+    columns: number | undefined;
+    /** Current terminal row count (`undefined` when the size is unknown). @since 0.0.0-alpha.2 */
+    rows: number | undefined;
     /** Whether the stream is currently writable. @since 0.0.0-alpha.2 */
     readonly writable: boolean;
     /** Whether `destroy()` has been called. @since 0.0.0-alpha.2 */
     readonly destroyed: boolean;
 
     /**
-     * Construct a TTY `WriteStream` for file descriptor `fd`.
+     * Construct a TTY `WriteStream` for file descriptor `fd`. May also be
+     * called without `new`.
      *
      * @param fd Numeric file descriptor (for example `1` or `2`).
+     * @throws {TypeError} with `code = "ERR_INVALID_FD"` for invalid `fd` values.
+     * @throws {Error} with `code = "ERR_TTY_INIT_FAILED"` when `fd` is not a terminal.
      * @example
      * ```ts
      * import { WriteStream } from "node:tty";
@@ -443,7 +460,7 @@ declare module "node:tty" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    getWindowSize(): [number, number];
+    getWindowSize(): [number | undefined, number | undefined];
 
     /**
      * Write data to the TTY stream.

@@ -3503,11 +3503,11 @@ try {
         // the merge sources in `node:constants` (`createConstantsModule`:
         // os dlopen/errno/priority/signals, then fs, then crypto):
         // - dlopen/errno/signals tables (`node_compat.js`): linux has
-        //   every named key; darwin lacks `RTLD_DEEPBIND` (has
-        //   `RTLD_FIRST` instead), `ECANCELED`, `ETXTBSY`, `SIGSTKFLT`,
-        //   `SIGPWR`; win32 has an empty dlopen table, lacks `EMULTIHOP`
-        //   and every signal except SIGINT/SIGILL/SIGFPE/SIGSEGV/SIGTERM/
-        //   SIGABRT.
+        //   every named key; darwin lacks `RTLD_DEEPBIND`, `SIGSTKFLT`,
+        //   and `SIGPWR`; win32 has an empty dlopen table, lacks
+        //   `EMULTIHOP`, `EDQUOT`, and `ESTALE` (not in MSVC UCRT
+        //   `<errno.h>`; only `WSAEDQUOT`/`WSAESTALE` exist), and every
+        //   signal except SIGINT/SIGILL/SIGFPE/SIGSEGV/SIGTERM/SIGABRT.
         // - fs group (`vaelMakeFsConstants` in `fs_constants.js`, plus
         //   the host `O_*` override, which adds no public key beyond
         //   that table and filters `O_CLOEXEC`): linux adds
@@ -3518,8 +3518,8 @@ try {
         //   eight conditional `O_*` keys above.
         // - priority and crypto groups are unconditional on every
         //   platform, so no key from them is ever absent.
-        // Hence linux/android absent = [], darwin absent = 7 keys,
-        // win32 absent = 41 keys. Any other platform fails loudly
+        // Hence linux/android absent = [], darwin absent = 5 keys,
+        // win32 absent = 43 keys. Any other platform fails loudly
         // rather than silently shrinking the allowlist.
         const isConstants = spec === "node:constants";
         let constantsAbsent = null;
@@ -3531,8 +3531,6 @@ try {
                 android: [],
                 darwin: [
                     "RTLD_DEEPBIND",
-                    "ECANCELED",
-                    "ETXTBSY",
                     "SIGSTKFLT",
                     "SIGPWR",
                     "O_NOATIME",
@@ -3545,6 +3543,8 @@ try {
                     "RTLD_LOCAL",
                     "RTLD_DEEPBIND",
                     "EMULTIHOP",
+                    "EDQUOT",
+                    "ESTALE",
                     "SIGHUP",
                     "SIGQUIT",
                     "SIGTRAP",

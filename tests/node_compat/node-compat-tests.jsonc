@@ -200,12 +200,8 @@
     "parallel/test-os-eol.mjs": {
       "module": "node:os",
       "mode": "adapted-esm",
-      "vjs": "skip",
-      "vjsLite": "skip",
-      "vjsExpectedError": "Cannot redefine property: EOL",
-      "vjsLiteExpectedError": "property is not configurable",
-      "category": "policy-divergence",
-      "reason": "VaelJS freezes module export objects; test attempts Object.defineProperties(os, { EOL: ... })"
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-path-basename.mjs": {
       "module": "node:path",
