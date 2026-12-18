@@ -35,6 +35,27 @@ pub(super) const SPECIFIER: &str = vaeljs_std::config::SPECIFIER;
     not(target_arch = "wasm32")
 ))]
 pub(super) const KEEPASS_SPECIFIER: &str = vaeljs_std::config::KEEPASS_SPECIFIER;
+/// Canonical specifier for `vael:config/dotenv`.
+#[cfg(feature = "vael-config")]
+pub(super) const DOTENV_SPECIFIER: &str = vaeljs_std::config::DOTENV_SPECIFIER;
+/// Canonical specifier for `vael:config/env`.
+#[cfg(feature = "vael-config")]
+pub(super) const ENV_SPECIFIER: &str = vaeljs_std::config::ENV_SPECIFIER;
+/// Canonical specifier for `vael:config/json`.
+#[cfg(feature = "vael-config")]
+pub(super) const JSON_SPECIFIER: &str = vaeljs_std::config::JSON_SPECIFIER;
+/// Canonical specifier for `vael:config/jsonc`.
+#[cfg(feature = "vael-config")]
+pub(super) const JSONC_SPECIFIER: &str = vaeljs_std::config::JSONC_SPECIFIER;
+/// Canonical specifier for `vael:config/map`.
+#[cfg(feature = "vael-config")]
+pub(super) const MAP_SPECIFIER: &str = vaeljs_std::config::MAP_SPECIFIER;
+/// Canonical specifier for `vael:config/toml`.
+#[cfg(feature = "vael-config")]
+pub(super) const TOML_SPECIFIER: &str = vaeljs_std::config::TOML_SPECIFIER;
+/// Canonical specifier for `vael:config/yaml`.
+#[cfg(feature = "vael-config")]
+pub(super) const YAML_SPECIFIER: &str = vaeljs_std::config::YAML_SPECIFIER;
 
 /// Captures the runtime isolation ports from the QuickJS context.
 fn capture_runtime(ctx: &Ctx<'_>) -> vaeljs_std::config::ConfigRuntime {
@@ -167,11 +188,55 @@ fn eval_factory<'js>(ctx: &Ctx<'js>, source: &str) -> Result<Function<'js>> {
 }
 
 /// Defines the bootstrap-captured bound intrinsics on a host bag.
+///
+/// Every value comes from the frozen bootstrap intrinsics bag captured
+/// before user code ran (`captured_boot_intrinsics`), never from the
+/// mutable globals, so pre-import replacement of `globalThis` properties
+/// or prototypes cannot redirect the config facades. A few bag keys use
+/// different names than the host keys and are mapped explicitly
+/// (`objectPrototype` -> `objectProto`, `toNativeNumber` -> `Number`).
 fn define_intrinsics<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<()> {
     if let Ok(bag) = super::vael::captured_boot_intrinsics(ctx) {
-        for name in ["weakMapGet", "weakMapSet", "weakMapHas", "weakMapDelete"] {
-            if let Ok(v) = bag.get::<_, Value<'js>>(name) {
-                define_own_prop(ctx, host, name, v)?;
+        const PAIRS: &[(&str, &str)] = &[
+            ("weakMapGet", "weakMapGet"),
+            ("weakMapSet", "weakMapSet"),
+            ("weakMapHas", "weakMapHas"),
+            ("weakMapDelete", "weakMapDelete"),
+            ("objectCreate", "objectCreate"),
+            ("objectDefineProperty", "objectDefineProperty"),
+            ("objectKeys", "objectKeys"),
+            (
+                "objectGetOwnPropertyDescriptor",
+                "objectGetOwnPropertyDescriptor",
+            ),
+            ("objectGetPrototypeOf", "objectGetPrototypeOf"),
+            ("objectPrototype", "objectProto"),
+            ("arrayIsArray", "arrayIsArray"),
+            ("jsonParse", "jsonParse"),
+            ("jsonStringify", "jsonStringify"),
+            ("toNativeNumber", "Number"),
+            ("numberIsFinite", "numberIsFinite"),
+            ("numberIsInteger", "numberIsInteger"),
+            ("numberIsSafeInteger", "numberIsSafeInteger"),
+            ("maxSafeInteger", "maxSafeInteger"),
+            ("BigInt", "BigInt"),
+            ("String", "String"),
+            ("Set", "Set"),
+            ("setHas", "setHas"),
+            ("setAdd", "setAdd"),
+            ("setDelete", "setDelete"),
+            ("stringSplit", "stringSplit"),
+            ("stringIncludes", "stringIncludes"),
+            ("stringCharCodeAt", "stringCharCodeAt"),
+            ("stringSlice", "stringSlice"),
+            ("arrayJoin", "arrayJoin"),
+            ("arrayPush", "arrayPush"),
+            ("Promise", "Promise"),
+            ("Error", "Error"),
+        ];
+        for &(bag_name, host_name) in PAIRS {
+            if let Ok(v) = bag.get::<_, Value<'js>>(bag_name) {
+                define_own_prop(ctx, host, host_name, v)?;
             }
         }
     }
@@ -268,28 +333,23 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         super::vael::captured_object_freeze(ctx)?,
     )?;
     define_intrinsics(ctx, &host)?;
+    // Forward the bootstrap-captured inspect symbol (derived through
+    // the captured bound `Symbol.for`) so the facade never reads the
+    // live global `Symbol` during lazy initialization.
+    if let Ok(bag) = super::vael::captured_boot_intrinsics(ctx)
+        && let Ok(symbol_for) = bag.get::<_, Function<'js>>("symbolFor")
+        && let Ok(inspect_sym) = symbol_for.call::<_, Value<'js>>(("nodejs.util.inspect.custom",))
+    {
+        define_own_prop(ctx, &host, "inspectSym", inspect_sym)?;
+    }
     #[cfg(all(
         feature = "vael-config",
         feature = "config-keepass",
         not(target_arch = "wasm32")
     ))]
     define_own_prop(ctx, &host, "keepassCreds", keepass_creds_value(ctx)?)?;
-    let globals = ctx.globals();
     if let Some(weak_map) = captured_weak_map(ctx) {
         define_own_prop(ctx, &host, "WeakMap", weak_map)?;
-    }
-    if let Ok(promise) = globals.get::<_, Value<'js>>("Promise") {
-        define_own_prop(ctx, &host, "Promise", promise)?;
-    }
-    if let Ok(obj) = globals.get::<_, Value<'js>>("Object")
-        && let Some(obj_val) = obj.into_object()
-    {
-        if let Ok(create) = obj_val.get::<_, Value<'js>>("create") {
-            define_own_prop(ctx, &host, "objectCreate", create)?;
-        }
-        if let Ok(dp) = obj_val.get::<_, Value<'js>>("defineProperty") {
-            define_own_prop(ctx, &host, "objectDefineProperty", dp)?;
-        }
     }
     freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
@@ -320,15 +380,11 @@ pub(super) fn keepass_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
     define_intrinsics(ctx, &host)?;
     define_own_prop(ctx, &host, "keepassCreds", keepass_creds_value(ctx)?)?;
-    if let Ok(obj) = ctx.globals().get::<_, Value<'js>>("Object")
-        && let Some(obj_val) = obj.into_object()
+    if let Ok(Some(main)) = super::vael::resolve_builtin(ctx, SPECIFIER)
+        && let Ok(main_obj) = Object::from_value(main)
+        && let Ok(config_error) = main_obj.get::<_, Value<'js>>("ConfigError")
     {
-        if let Ok(create) = obj_val.get::<_, Value<'js>>("create") {
-            define_own_prop(ctx, &host, "objectCreate", create)?;
-        }
-        if let Ok(dp) = obj_val.get::<_, Value<'js>>("defineProperty") {
-            define_own_prop(ctx, &host, "objectDefineProperty", dp)?;
-        }
+        define_own_prop(ctx, &host, "ConfigError", config_error)?;
     }
     if let Some(weak_map) = captured_weak_map(ctx) {
         define_own_prop(ctx, &host, "WeakMap", weak_map)?;
@@ -337,6 +393,28 @@ pub(super) fn keepass_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
     Ok(module)
+}
+
+/// Creates the frozen public registry object for a per-provider
+/// `vael:config/*` subpath, re-exporting the exact same function object
+/// as `vael:config`. The caller must have ensured the main `vael:config`
+/// object is cached first so function identity is preserved.
+#[cfg(feature = "vael-config")]
+pub(super) fn subpath_object<'js>(ctx: &Ctx<'js>, export_name: &str) -> Result<Object<'js>> {
+    let main = {
+        let state = ctx
+            .userdata::<crate::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        match state.config.borrow().as_ref() {
+            Some(existing) => existing.clone().restore(ctx)?,
+            None => object(ctx)?,
+        }
+    };
+    let value: Value<'js> = main.get(export_name)?;
+    let out = new_null_proto_object(ctx)?;
+    define_own_prop(ctx, &out, export_name, value)?;
+    freeze_native(ctx, &out)?;
+    Ok(out)
 }
 
 /// Native QuickJS module served for `vael:config`.
@@ -380,6 +458,160 @@ impl ModuleDef for ConfigKeepassModule {
             exports,
             KEEPASS_SPECIFIER,
             vaeljs_std::config::KEEPASS_EXPORTS,
+        )
+    }
+}
+
+/// Native QuickJS module served for `vael:config/dotenv`.
+#[cfg(feature = "vael-config")]
+pub(super) struct ConfigDotenvModule;
+
+#[cfg(feature = "vael-config")]
+impl ModuleDef for ConfigDotenvModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in vaeljs_std::config::DOTENV_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        super::vael::export_builtin_ref(
+            ctx,
+            exports,
+            DOTENV_SPECIFIER,
+            vaeljs_std::config::DOTENV_EXPORTS,
+        )
+    }
+}
+
+/// Native QuickJS module served for `vael:config/env`.
+#[cfg(feature = "vael-config")]
+pub(super) struct ConfigEnvModule;
+
+#[cfg(feature = "vael-config")]
+impl ModuleDef for ConfigEnvModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in vaeljs_std::config::ENV_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        super::vael::export_builtin_ref(
+            ctx,
+            exports,
+            ENV_SPECIFIER,
+            vaeljs_std::config::ENV_EXPORTS,
+        )
+    }
+}
+
+/// Native QuickJS module served for `vael:config/json`.
+#[cfg(feature = "vael-config")]
+pub(super) struct ConfigJsonModule;
+
+#[cfg(feature = "vael-config")]
+impl ModuleDef for ConfigJsonModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in vaeljs_std::config::JSON_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        super::vael::export_builtin_ref(
+            ctx,
+            exports,
+            JSON_SPECIFIER,
+            vaeljs_std::config::JSON_EXPORTS,
+        )
+    }
+}
+
+/// Native QuickJS module served for `vael:config/jsonc`.
+#[cfg(feature = "vael-config")]
+pub(super) struct ConfigJsoncModule;
+
+#[cfg(feature = "vael-config")]
+impl ModuleDef for ConfigJsoncModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in vaeljs_std::config::JSONC_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        super::vael::export_builtin_ref(
+            ctx,
+            exports,
+            JSONC_SPECIFIER,
+            vaeljs_std::config::JSONC_EXPORTS,
+        )
+    }
+}
+
+/// Native QuickJS module served for `vael:config/map`.
+#[cfg(feature = "vael-config")]
+pub(super) struct ConfigMapModule;
+
+#[cfg(feature = "vael-config")]
+impl ModuleDef for ConfigMapModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in vaeljs_std::config::MAP_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        super::vael::export_builtin_ref(
+            ctx,
+            exports,
+            MAP_SPECIFIER,
+            vaeljs_std::config::MAP_EXPORTS,
+        )
+    }
+}
+
+/// Native QuickJS module served for `vael:config/toml`.
+#[cfg(feature = "vael-config")]
+pub(super) struct ConfigTomlModule;
+
+#[cfg(feature = "vael-config")]
+impl ModuleDef for ConfigTomlModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in vaeljs_std::config::TOML_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        super::vael::export_builtin_ref(
+            ctx,
+            exports,
+            TOML_SPECIFIER,
+            vaeljs_std::config::TOML_EXPORTS,
+        )
+    }
+}
+
+/// Native QuickJS module served for `vael:config/yaml`.
+#[cfg(feature = "vael-config")]
+pub(super) struct ConfigYamlModule;
+
+#[cfg(feature = "vael-config")]
+impl ModuleDef for ConfigYamlModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in vaeljs_std::config::YAML_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        super::vael::export_builtin_ref(
+            ctx,
+            exports,
+            YAML_SPECIFIER,
+            vaeljs_std::config::YAML_EXPORTS,
         )
     }
 }

@@ -140,6 +140,10 @@ fn expected_list() -> String {
     }
     if cfg!(feature = "vael-config") {
         entries.push(r#""vael:config""#);
+        entries.push(r#""vael:config/dotenv""#);
+        entries.push(r#""vael:config/env""#);
+        entries.push(r#""vael:config/json""#);
+        entries.push(r#""vael:config/jsonc""#);
     }
     if cfg!(all(
         feature = "vael-config",
@@ -147,6 +151,11 @@ fn expected_list() -> String {
         not(target_arch = "wasm32")
     )) {
         entries.push(r#""vael:config/keepass""#);
+    }
+    if cfg!(feature = "vael-config") {
+        entries.push(r#""vael:config/map""#);
+        entries.push(r#""vael:config/toml""#);
+        entries.push(r#""vael:config/yaml""#);
     }
     if cfg!(feature = "vael-console") {
         entries.push(r#""vael:console""#);

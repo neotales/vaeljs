@@ -155,7 +155,14 @@ console.log(typeof Vael.getBuiltInModule("vael:win32/scheduler"));
 console.log(typeof Vael.getBuiltInModule("vael:win32/service"));
 console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
 console.log(typeof Vael.getBuiltInModule("vael:config"));
+console.log(typeof Vael.getBuiltInModule("vael:config/dotenv"));
+console.log(typeof Vael.getBuiltInModule("vael:config/env"));
+console.log(typeof Vael.getBuiltInModule("vael:config/json"));
+console.log(typeof Vael.getBuiltInModule("vael:config/jsonc"));
 console.log(typeof Vael.getBuiltInModule("vael:config/keepass"));
+console.log(typeof Vael.getBuiltInModule("vael:config/map"));
+console.log(typeof Vael.getBuiltInModule("vael:config/toml"));
+console.log(typeof Vael.getBuiltInModule("vael:config/yaml"));
 console.log(typeof Vael.getBuiltInModule("vael:log"));
 console.log(typeof Vael.getBuiltInModule("vael:metrics"));
 console.log(typeof Vael.getBuiltInModule("vael:s3"));
@@ -198,6 +205,7 @@ console.log(typeof Vael.getBuiltInModule("vael:trace"));
         }
         + 2 * usize::from(cfg!(feature = "vael-db"))
         + usize::from(cfg!(feature = "vael-config"))
+        + 7 * usize::from(cfg!(feature = "vael-config"))
         + usize::from(cfg!(all(
             feature = "vael-config",
             feature = "config-keepass",

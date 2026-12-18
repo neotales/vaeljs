@@ -10,13 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 79 `vael:*` built-in modules — 75 default
+//!   `console.{log,debug,info,warn,error}`, 86 `vael:*` built-in modules — 82 default
 //!   plus 3 opt-in messaging and 1 opt-in native OTLP module — and 54 `node:*`
-//!   compatibility modules — 133 modules total).
+//!   compatibility modules — 140 modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   71 `vael:*` built-in modules, and 54 `node:*` compatibility modules —
-//!   125 default modules. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
+//!   78 `vael:*` built-in modules, and 54 `node:*` compatibility modules —
+//!   132 modules total. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
 //!   `node:quic`, `node:ffi` and `node:repl` are native-only, excluded with
 //!   `node:vm` on `wasm32`).
 
@@ -49,13 +49,13 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 79 `vael:*` built-ins — 75 default + 3 opt-in messaging + 1 opt-in
-    /// native OTLP module — and 54 `node:*` compatibility modules — 133
+    /// methods, 86 `vael:*` built-ins — 82 default + 3 opt-in messaging + 1 opt-in
+    /// native OTLP module — and 54 `node:*` compatibility modules — 140
     /// modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 71 `vael:*` built-ins, and 54
-    /// `node:*` compatibility modules — 125 default modules).
+    /// `console.{log,debug,info,warn,error}`, 78 `vael:*` built-ins, and 54
+    /// `node:*` compatibility modules — 132 modules total).
     Lite,
 }
 
@@ -211,7 +211,14 @@ const VAEL_CHARS_DTS: &str = include_str!("../types/vael/chars.d.ts");
 const VAEL_CONCURRENCY_DTS: &str = include_str!("../types/vael/concurrency.d.ts");
 const VAEL_CONSOLE_DTS: &str = include_str!("../types/vael/console.d.ts");
 const VAEL_CONFIG_DTS: &str = include_str!("../types/vael/config.d.ts");
+const VAEL_CONFIG_DOTENV_DTS: &str = include_str!("../types/vael/config/dotenv.d.ts");
+const VAEL_CONFIG_ENV_DTS: &str = include_str!("../types/vael/config/env.d.ts");
+const VAEL_CONFIG_JSON_DTS: &str = include_str!("../types/vael/config/json.d.ts");
+const VAEL_CONFIG_JSONC_DTS: &str = include_str!("../types/vael/config/jsonc.d.ts");
 const VAEL_CONFIG_KEEPASS_DTS: &str = include_str!("../types/vael/config/keepass.d.ts");
+const VAEL_CONFIG_MAP_DTS: &str = include_str!("../types/vael/config/map.d.ts");
+const VAEL_CONFIG_TOML_DTS: &str = include_str!("../types/vael/config/toml.d.ts");
+const VAEL_CONFIG_YAML_DTS: &str = include_str!("../types/vael/config/yaml.d.ts");
 const VAEL_LOG_DTS: &str = include_str!("../types/vael/log.d.ts");
 const VAEL_METRICS_DTS: &str = include_str!("../types/vael/metrics.d.ts");
 const VAEL_TRACE_DTS: &str = include_str!("../types/vael/trace.d.ts");
@@ -391,9 +398,44 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_CONFIG_DTS,
     },
     DtsFile {
+        path: "vael/config/dotenv.d.ts",
+        specifier: Some("vael:config/dotenv"),
+        content: VAEL_CONFIG_DOTENV_DTS,
+    },
+    DtsFile {
+        path: "vael/config/env.d.ts",
+        specifier: Some("vael:config/env"),
+        content: VAEL_CONFIG_ENV_DTS,
+    },
+    DtsFile {
+        path: "vael/config/json.d.ts",
+        specifier: Some("vael:config/json"),
+        content: VAEL_CONFIG_JSON_DTS,
+    },
+    DtsFile {
+        path: "vael/config/jsonc.d.ts",
+        specifier: Some("vael:config/jsonc"),
+        content: VAEL_CONFIG_JSONC_DTS,
+    },
+    DtsFile {
         path: "vael/config/keepass.d.ts",
         specifier: Some("vael:config/keepass"),
         content: VAEL_CONFIG_KEEPASS_DTS,
+    },
+    DtsFile {
+        path: "vael/config/map.d.ts",
+        specifier: Some("vael:config/map"),
+        content: VAEL_CONFIG_MAP_DTS,
+    },
+    DtsFile {
+        path: "vael/config/toml.d.ts",
+        specifier: Some("vael:config/toml"),
+        content: VAEL_CONFIG_TOML_DTS,
+    },
+    DtsFile {
+        path: "vael/config/yaml.d.ts",
+        specifier: Some("vael:config/yaml"),
+        content: VAEL_CONFIG_YAML_DTS,
     },
     DtsFile {
         path: "vael/console.d.ts",
@@ -1059,9 +1101,44 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_CONFIG_DTS,
     },
     DtsFile {
+        path: "vael/config/dotenv.d.ts",
+        specifier: Some("vael:config/dotenv"),
+        content: VAEL_CONFIG_DOTENV_DTS,
+    },
+    DtsFile {
+        path: "vael/config/env.d.ts",
+        specifier: Some("vael:config/env"),
+        content: VAEL_CONFIG_ENV_DTS,
+    },
+    DtsFile {
+        path: "vael/config/json.d.ts",
+        specifier: Some("vael:config/json"),
+        content: VAEL_CONFIG_JSON_DTS,
+    },
+    DtsFile {
+        path: "vael/config/jsonc.d.ts",
+        specifier: Some("vael:config/jsonc"),
+        content: VAEL_CONFIG_JSONC_DTS,
+    },
+    DtsFile {
         path: "vael/config/keepass.d.ts",
         specifier: Some("vael:config/keepass"),
         content: VAEL_CONFIG_KEEPASS_DTS,
+    },
+    DtsFile {
+        path: "vael/config/map.d.ts",
+        specifier: Some("vael:config/map"),
+        content: VAEL_CONFIG_MAP_DTS,
+    },
+    DtsFile {
+        path: "vael/config/toml.d.ts",
+        specifier: Some("vael:config/toml"),
+        content: VAEL_CONFIG_TOML_DTS,
+    },
+    DtsFile {
+        path: "vael/config/yaml.d.ts",
+        specifier: Some("vael:config/yaml"),
+        content: VAEL_CONFIG_YAML_DTS,
     },
     DtsFile {
         path: "vael/console.d.ts",
@@ -2167,23 +2244,65 @@ const CONFIG_EXPORTS: ModuleExports = ModuleExports {
         "ConfigSnapshot",
         "ConfigBuilder",
         "createBuilder",
-        "loadConfig",
-        "loadConfigSync",
-        "mapSource",
-        "envSource",
-        "dotenvSource",
-        "jsonSource",
-        "jsoncSource",
-        "tomlSource",
-        "yamlSource",
+        "buildConfig",
+        "buildConfigSync",
+        "map",
+        "env",
+        "dotenvFile",
+        "jsonFile",
+        "jsoncFile",
+        "tomlFile",
+        "yamlFile",
         "defineProvider",
     ],
     has_default: false,
 };
 
+const CONFIG_DOTENV_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:config/dotenv",
+    exports: &["dotenvFile"],
+    has_default: false,
+};
+
+const CONFIG_ENV_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:config/env",
+    exports: &["env"],
+    has_default: false,
+};
+
+const CONFIG_JSON_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:config/json",
+    exports: &["jsonFile"],
+    has_default: false,
+};
+
+const CONFIG_JSONC_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:config/jsonc",
+    exports: &["jsoncFile"],
+    has_default: false,
+};
+
 const CONFIG_KEEPASS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:config/keepass",
-    exports: &["keepassSource"],
+    exports: &["keepassFile"],
+    has_default: false,
+};
+
+const CONFIG_MAP_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:config/map",
+    exports: &["map"],
+    has_default: false,
+};
+
+const CONFIG_TOML_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:config/toml",
+    exports: &["tomlFile"],
+    has_default: false,
+};
+
+const CONFIG_YAML_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:config/yaml",
+    exports: &["yamlFile"],
     has_default: false,
 };
 
@@ -4461,7 +4580,14 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     CHARS_EXPORTS,
     CONCURRENCY_EXPORTS,
     CONFIG_EXPORTS,
+    CONFIG_DOTENV_EXPORTS,
+    CONFIG_ENV_EXPORTS,
+    CONFIG_JSON_EXPORTS,
+    CONFIG_JSONC_EXPORTS,
     CONFIG_KEEPASS_EXPORTS,
+    CONFIG_MAP_EXPORTS,
+    CONFIG_TOML_EXPORTS,
+    CONFIG_YAML_EXPORTS,
     CONSOLE_EXPORTS,
     CRON_EXPORTS,
     CRYPTO_EXPORTS,
@@ -4595,7 +4721,14 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     CHARS_EXPORTS,
     CONCURRENCY_EXPORTS,
     CONFIG_EXPORTS,
+    CONFIG_DOTENV_EXPORTS,
+    CONFIG_ENV_EXPORTS,
+    CONFIG_JSON_EXPORTS,
+    CONFIG_JSONC_EXPORTS,
     CONFIG_KEEPASS_EXPORTS,
+    CONFIG_MAP_EXPORTS,
+    CONFIG_TOML_EXPORTS,
+    CONFIG_YAML_EXPORTS,
     CONSOLE_EXPORTS,
     CRYPTO_EXPORTS,
     DARWIN_KEYCHAIN_EXPORTS,

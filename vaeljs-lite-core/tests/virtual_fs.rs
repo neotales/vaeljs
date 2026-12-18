@@ -1356,28 +1356,28 @@ fn virtual_fs_config_reads_only_virtual_files_and_env() {
     );
     let source = format!(
         r##"
-import {{ loadConfig, loadConfigSync, jsonSource, dotenvSource, envSource }} from "vael:config";
+import {{ buildConfig, buildConfigSync, jsonFile, dotenvFile, env }} from "vael:config";
 function check(ok, message) {{ if (!ok) throw new Error(message); }}
-const cfg = loadConfigSync({{ sources: [
-  jsonSource({{ name: "json", path: "/cfg/app.json" }}),
-  dotenvSource({{ name: "dotenv", path: "/cfg/app.env" }}),
+const cfg = buildConfigSync({{ sources: [
+  jsonFile({{ name: "json", path: "/cfg/app.json" }}),
+  dotenvFile({{ name: "dotenv", path: "/cfg/app.env" }}),
 ] }});
-check(cfg.getString("from") === "vfs", "virtual json not read: " + cfg.get("from"));
+check(cfg.get("from") === "vfs", "virtual json not read: " + cfg.get("from"));
 check(cfg.getNumber("n") === 7, "virtual json number");
-check(cfg.getString("NAME") === "vfs", "virtual dotenv not read");
-check(cfg.getString("DERIVED") === "vfs-x", "dotenv interpolation against file scope");
+check(cfg.get("NAME") === "vfs", "virtual dotenv not read");
+check(cfg.get("DERIVED") === "vfs-x", "dotenv interpolation against file scope");
 // Host escape: a real host file must be invisible in virtual-fs mode.
 let code;
-try {{ loadConfigSync({{ sources: [jsonSource({{ name: "host", path: "{host_path}" }})] }}); }} catch (e) {{ code = e.code; }}
+try {{ buildConfigSync({{ sources: [jsonFile({{ name: "host", path: "{host_path}" }})] }}); }} catch (e) {{ code = e.code; }}
 check(code === "VAEL_CONFIG_NOT_FOUND", "host file leaked into virtual-fs config: " + code);
 // Environment isolation: the virtual-fs runtime env store starts empty;
 // PATH exists in the host process but must never fall back to it.
-const envCfg = loadConfigSync({{ sources: [envSource({{ name: "env" }})] }});
+const envCfg = buildConfigSync({{ sources: [env({{ name: "env" }})] }});
 check(envCfg.has("PATH") === false, "host PATH leaked into isolated config env");
 // Async loading dispatches the captured VFS snapshot off-thread (no
 // synchronous JS-thread fallback, no hang).
-const asyncCfg = await loadConfig({{ sources: [jsonSource({{ name: "asyncjson", path: "/cfg/app.json" }})] }});
-check(asyncCfg.getString("from") === "vfs", "async virtual json not read");
+const asyncCfg = await buildConfig({{ sources: [jsonFile({{ name: "asyncjson", path: "/cfg/app.json" }})] }});
+check(asyncCfg.get("from") === "vfs", "async virtual json not read");
 "##
     );
     let result = Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files))

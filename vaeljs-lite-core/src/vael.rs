@@ -184,6 +184,27 @@ pub(super) struct VaelState {
     /// The frozen public `vael:config` object, when the feature is selected.
     #[cfg(feature = "vael-config")]
     pub(super) config: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:config/dotenv` object, when selected.
+    #[cfg(feature = "vael-config")]
+    pub(super) config_dotenv: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:config/env` object, when selected.
+    #[cfg(feature = "vael-config")]
+    pub(super) config_env: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:config/json` object, when selected.
+    #[cfg(feature = "vael-config")]
+    pub(super) config_json: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:config/jsonc` object, when selected.
+    #[cfg(feature = "vael-config")]
+    pub(super) config_jsonc: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:config/map` object, when selected.
+    #[cfg(feature = "vael-config")]
+    pub(super) config_map: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:config/toml` object, when selected.
+    #[cfg(feature = "vael-config")]
+    pub(super) config_toml: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:config/yaml` object, when selected.
+    #[cfg(feature = "vael-config")]
+    pub(super) config_yaml: RefCell<Option<Persistent<Object<'static>>>>,
     /// The frozen public `vael:config/keepass` object, when selected.
     #[cfg(all(
         feature = "vael-config",
@@ -1345,6 +1366,20 @@ pub(super) fn install<'js>(
         dotenv: RefCell::new(None),
         #[cfg(feature = "vael-config")]
         config: RefCell::new(None),
+        #[cfg(feature = "vael-config")]
+        config_dotenv: RefCell::new(None),
+        #[cfg(feature = "vael-config")]
+        config_env: RefCell::new(None),
+        #[cfg(feature = "vael-config")]
+        config_json: RefCell::new(None),
+        #[cfg(feature = "vael-config")]
+        config_jsonc: RefCell::new(None),
+        #[cfg(feature = "vael-config")]
+        config_map: RefCell::new(None),
+        #[cfg(feature = "vael-config")]
+        config_toml: RefCell::new(None),
+        #[cfg(feature = "vael-config")]
+        config_yaml: RefCell::new(None),
         #[cfg(all(
             feature = "vael-config",
             feature = "config-keepass",
@@ -3983,6 +4018,73 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(ctx, |s| &s.config, super::config::object)?;
         return Ok(Some(obj.into_value()));
     }
+    #[cfg(feature = "vael-config")]
+    if name == super::config::DOTENV_SPECIFIER
+        || name == super::config::ENV_SPECIFIER
+        || name == super::config::JSON_SPECIFIER
+        || name == super::config::JSONC_SPECIFIER
+        || name == super::config::MAP_SPECIFIER
+        || name == super::config::TOML_SPECIFIER
+        || name == super::config::YAML_SPECIFIER
+    {
+        // Ensure the main object exists first so subpath functions keep
+        // exact identity with `vael:config`.
+        let _main = get_or_init_obj(ctx, |s| &s.config, super::config::object)?;
+        if name == super::config::DOTENV_SPECIFIER {
+            let obj = get_or_init_obj(
+                ctx,
+                |s| &s.config_dotenv,
+                |c| super::config::subpath_object(c, "dotenvFile"),
+            )?;
+            return Ok(Some(obj.into_value()));
+        }
+        if name == super::config::ENV_SPECIFIER {
+            let obj = get_or_init_obj(
+                ctx,
+                |s| &s.config_env,
+                |c| super::config::subpath_object(c, "env"),
+            )?;
+            return Ok(Some(obj.into_value()));
+        }
+        if name == super::config::JSON_SPECIFIER {
+            let obj = get_or_init_obj(
+                ctx,
+                |s| &s.config_json,
+                |c| super::config::subpath_object(c, "jsonFile"),
+            )?;
+            return Ok(Some(obj.into_value()));
+        }
+        if name == super::config::JSONC_SPECIFIER {
+            let obj = get_or_init_obj(
+                ctx,
+                |s| &s.config_jsonc,
+                |c| super::config::subpath_object(c, "jsoncFile"),
+            )?;
+            return Ok(Some(obj.into_value()));
+        }
+        if name == super::config::MAP_SPECIFIER {
+            let obj = get_or_init_obj(
+                ctx,
+                |s| &s.config_map,
+                |c| super::config::subpath_object(c, "map"),
+            )?;
+            return Ok(Some(obj.into_value()));
+        }
+        if name == super::config::TOML_SPECIFIER {
+            let obj = get_or_init_obj(
+                ctx,
+                |s| &s.config_toml,
+                |c| super::config::subpath_object(c, "tomlFile"),
+            )?;
+            return Ok(Some(obj.into_value()));
+        }
+        let obj = get_or_init_obj(
+            ctx,
+            |s| &s.config_yaml,
+            |c| super::config::subpath_object(c, "yamlFile"),
+        )?;
+        return Ok(Some(obj.into_value()));
+    }
     #[cfg(all(
         feature = "vael-config",
         feature = "config-keepass",
@@ -4553,12 +4655,26 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     specs.push(vaeljs_builtins::concurrency::SPECIFIER);
     #[cfg(feature = "vael-config")]
     specs.push(super::config::SPECIFIER);
+    #[cfg(feature = "vael-config")]
+    specs.push(super::config::DOTENV_SPECIFIER);
+    #[cfg(feature = "vael-config")]
+    specs.push(super::config::ENV_SPECIFIER);
+    #[cfg(feature = "vael-config")]
+    specs.push(super::config::JSON_SPECIFIER);
+    #[cfg(feature = "vael-config")]
+    specs.push(super::config::JSONC_SPECIFIER);
     #[cfg(all(
         feature = "vael-config",
         feature = "config-keepass",
         not(target_arch = "wasm32")
     ))]
     specs.push(super::config::KEEPASS_SPECIFIER);
+    #[cfg(feature = "vael-config")]
+    specs.push(super::config::MAP_SPECIFIER);
+    #[cfg(feature = "vael-config")]
+    specs.push(super::config::TOML_SPECIFIER);
+    #[cfg(feature = "vael-config")]
+    specs.push(super::config::YAML_SPECIFIER);
     #[cfg(feature = "vael-console")]
     specs.push(vaeljs_builtins::console::SPECIFIER);
     #[cfg(feature = "vael-crypto")]

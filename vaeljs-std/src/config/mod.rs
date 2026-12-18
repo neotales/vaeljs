@@ -67,19 +67,47 @@ pub const EXPORTS: &[&str] = &[
     "ConfigSnapshot",
     "ConfigBuilder",
     "createBuilder",
-    "loadConfig",
-    "loadConfigSync",
-    "mapSource",
-    "envSource",
-    "dotenvSource",
-    "jsonSource",
-    "jsoncSource",
-    "tomlSource",
-    "yamlSource",
+    "buildConfig",
+    "buildConfigSync",
+    "map",
+    "env",
+    "dotenvFile",
+    "jsonFile",
+    "jsoncFile",
+    "tomlFile",
+    "yamlFile",
     "defineProvider",
 ];
+/// Canonical specifier for `vael:config/dotenv`.
+pub const DOTENV_SPECIFIER: &str = "vael:config/dotenv";
+/// Canonical specifier for `vael:config/env`.
+pub const ENV_SPECIFIER: &str = "vael:config/env";
+/// Canonical specifier for `vael:config/json`.
+pub const JSON_SPECIFIER: &str = "vael:config/json";
+/// Canonical specifier for `vael:config/jsonc`.
+pub const JSONC_SPECIFIER: &str = "vael:config/jsonc";
+/// Canonical specifier for `vael:config/map`.
+pub const MAP_SPECIFIER: &str = "vael:config/map";
+/// Canonical specifier for `vael:config/toml`.
+pub const TOML_SPECIFIER: &str = "vael:config/toml";
+/// Canonical specifier for `vael:config/yaml`.
+pub const YAML_SPECIFIER: &str = "vael:config/yaml";
+/// Named exports of `vael:config/dotenv`.
+pub const DOTENV_EXPORTS: &[&str] = &["dotenvFile"];
+/// Named exports of `vael:config/env`.
+pub const ENV_EXPORTS: &[&str] = &["env"];
+/// Named exports of `vael:config/json`.
+pub const JSON_EXPORTS: &[&str] = &["jsonFile"];
+/// Named exports of `vael:config/jsonc`.
+pub const JSONC_EXPORTS: &[&str] = &["jsoncFile"];
+/// Named exports of `vael:config/map`.
+pub const MAP_EXPORTS: &[&str] = &["map"];
+/// Named exports of `vael:config/toml`.
+pub const TOML_EXPORTS: &[&str] = &["tomlFile"];
+/// Named exports of `vael:config/yaml`.
+pub const YAML_EXPORTS: &[&str] = &["yamlFile"];
 /// Named exports of `vael:config/keepass`.
-pub const KEEPASS_EXPORTS: &[&str] = &["keepassSource"];
+pub const KEEPASS_EXPORTS: &[&str] = &["keepassFile"];
 /// Shared JS facade source (a `createVaelConfig` factory function).
 pub const JS_FACADE: &str = include_str!("facade.js");
 /// Shared JS facade source for `vael:config/keepass` (a `createVaelConfigKeepass` factory).
@@ -600,7 +628,7 @@ fn map_data_to_value(desc: &JsonMap<String, Json>, src: &str) -> CoreResult<Valu
         (Some(_), Some(_)) => Err(invalid("map source must not set both data and typedData")),
         (Some(typed), None) => node_to_value(typed, src),
         (None, Some(data)) => json_to_value(data, src),
-        (None, None) => Err(invalid("mapSource requires data")),
+        (None, None) => Err(invalid("map requires data")),
     }
 }
 
@@ -667,10 +695,17 @@ fn segments_match(segs: &[String], patterns: &[Vec<String>]) -> bool {
     for pat in patterns {
         if pat.last().is_some_and(|last| last == "*") {
             let prefix = &pat[..pat.len() - 1];
-            if segs.len() >= prefix.len() && segs.iter().zip(prefix.iter()).all(|(s, p)| s == p) {
+            if segs.len() >= prefix.len()
+                && segs
+                    .iter()
+                    .zip(prefix.iter())
+                    .all(|(s, p)| s == p || p == "*")
+            {
                 return true;
             }
-        } else if segs.len() == pat.len() && segs.iter().zip(pat.iter()).all(|(s, p)| s == p) {
+        } else if segs.len() == pat.len()
+            && segs.iter().zip(pat.iter()).all(|(s, p)| s == p || p == "*")
+        {
             return true;
         }
     }
@@ -716,21 +751,22 @@ fn build_snode(
         Value::String(s) => ("string", SPayload::Str(s.clone())),
         Value::DateTime(d) => ("datetime", SPayload::Str(d.as_str().to_owned())),
         Value::Array(a) => {
-            let items = a
-                .iter()
-                .map(|item| {
-                    build_snode(
-                        item,
-                        segs,
-                        secret,
-                        all,
-                        patterns,
-                        origin,
-                        origin_index,
-                        scrub,
-                    )
-                })
-                .collect();
+            let mut items = Vec::with_capacity(a.len());
+            for (i, item) in a.iter().enumerate() {
+                segs.push(i.to_string());
+                let child = build_snode(
+                    item,
+                    segs,
+                    secret,
+                    all,
+                    patterns,
+                    origin,
+                    origin_index,
+                    scrub,
+                );
+                segs.pop();
+                items.push(child);
+            }
             ("array", SPayload::Array(items))
         }
         Value::Map(m) => {
@@ -820,8 +856,10 @@ fn apply_global_secret(
     let secret = node.secret;
     match &mut node.payload {
         SPayload::Array(items) => {
-            for item in items {
+            for (i, item) in items.iter_mut().enumerate() {
+                segs.push(i.to_string());
                 apply_global_secret(item, segs, secret, patterns);
+                segs.pop();
             }
         }
         SPayload::Map(entries) => {
@@ -842,8 +880,10 @@ fn collect_secret_paths(node: &SNode, segs: &mut Vec<String>, out: &mut BTreeSet
     }
     match &node.payload {
         SPayload::Array(items) => {
-            for item in items {
+            for (i, item) in items.iter().enumerate() {
+                segs.push(i.to_string());
                 collect_secret_paths(item, segs, out);
+                segs.pop();
             }
         }
         SPayload::Map(entries) => {
@@ -948,7 +988,7 @@ pub fn load_from_json_with_runtime(
 
     // Sources are loaded directly, in registration order, keyed by index
     // rather than name: two layers may share a default name (e.g. two
-    // `mapSource()` layers), and provenance is disambiguated by index.
+    // `map()` layers), and provenance is disambiguated by index.
     let mut meta: Vec<Layer> = Vec::new();
     let mut sources: Vec<Arc<dyn Source>> = Vec::new();
 
@@ -1918,7 +1958,7 @@ fn build_source(
                         let a = opt_strs_strict(desc, "allow")?.unwrap_or_default();
                         let b = opt_strs_strict(desc, "allowlist")?.unwrap_or_default();
                         if a != b {
-                            return Err(invalid("envSource allow and allowlist disagree"));
+                            return Err(invalid("env allow and allowlist disagree"));
                         }
                         Some(a)
                     }
@@ -1962,7 +2002,7 @@ fn build_source(
                     Some("upper") => src = src.case(neotales_config::Case::Upper),
                     Some("preserve") | None => {}
                     Some(_) => {
-                        return Err(invalid("envSource case must be preserve, lower, or upper"));
+                        return Err(invalid("env case must be preserve, lower, or upper"));
                     }
                 }
                 Ok(Arc::new(src))
@@ -1978,7 +2018,7 @@ fn build_source(
             {
                 let path = opt_str(desc, "path")?
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| invalid("dotenvSource requires path"))?;
+                    .ok_or_else(|| invalid("dotenvFile requires path"))?;
                 let cap = max_bytes(desc, name)?;
                 // Interpolation flag: `interpolate:false` and
                 // `noInterpolate:true` both disable; conflicting explicit
@@ -1989,9 +2029,7 @@ fn build_source(
                     (interpolate, no_interpolate),
                     (Some(true), Some(true)) | (Some(false), Some(false))
                 ) {
-                    return Err(invalid(
-                        "dotenvSource interpolate and noInterpolate conflict",
-                    ));
+                    return Err(invalid("dotenvFile interpolate and noInterpolate conflict"));
                 }
                 let enabled = !(interpolate == Some(false) || no_interpolate == Some(true));
                 // Interpolation environment: explicit env/vars win;
@@ -2001,7 +2039,7 @@ fn build_source(
                 let env_pairs = match (opt_pairs(desc, "env")?, opt_pairs(desc, "vars")?) {
                     (Some(a), Some(b)) => {
                         if a != b {
-                            return Err(invalid("dotenvSource env and vars disagree"));
+                            return Err(invalid("dotenvFile env and vars disagree"));
                         }
                         Some(a)
                     }
@@ -2253,7 +2291,7 @@ fn build_keepass_source(
         use neotales_keepass::KdbxReadLimits;
         let path = opt_str(desc, "path")?
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| invalid("keepassSource requires path"))?;
+            .ok_or_else(|| invalid("keepassFile requires path"))?;
         let cap = max_bytes(desc, name)?;
         let _ = opt_bool(desc, "secret")?;
         let password: Option<zeroize::Zeroizing<String>> =
@@ -2262,7 +2300,7 @@ fn build_keepass_source(
             match (opt_str(desc, "keyFile")?, opt_str(desc, "keyFilePath")?) {
                 (Some(a), Some(b)) => {
                     if a != b {
-                        return Err(invalid("keepassSource keyFile and keyFilePath disagree"));
+                        return Err(invalid("keepassFile keyFile and keyFilePath disagree"));
                     }
                     Some(a)
                 }
@@ -2274,7 +2312,7 @@ fn build_keepass_source(
                 let mut out = Vec::with_capacity(a.len());
                 for m in a {
                     let Some(o) = m.as_object() else {
-                        return Err(invalid("keepassSource mappings entries must be objects"));
+                        return Err(invalid("keepassFile mappings entries must be objects"));
                     };
                     let (Some(u), Some(f), Some(p)) = (
                         opt_str(o, "entryUuid")?,
@@ -2282,14 +2320,14 @@ fn build_keepass_source(
                         opt_str(o, "path")?,
                     ) else {
                         return Err(invalid(
-                            "keepassSource mapping requires entryUuid, field, and path strings",
+                            "keepassFile mapping requires entryUuid, field, and path strings",
                         ));
                     };
                     out.push((u, f, p));
                 }
                 out
             }
-            Some(_) => return Err(invalid("keepassSource mappings must be an array")),
+            Some(_) => return Err(invalid("keepassFile mappings must be an array")),
         };
 
         let creds = Arc::new(KeepassCreds {

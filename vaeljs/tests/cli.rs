@@ -1325,6 +1325,10 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     }
     if cfg!(feature = "vael-config") {
         expected_specifiers.push("vael:config");
+        expected_specifiers.push("vael:config/dotenv");
+        expected_specifiers.push("vael:config/env");
+        expected_specifiers.push("vael:config/json");
+        expected_specifiers.push("vael:config/jsonc");
     }
     if cfg!(all(
         feature = "vael-config",
@@ -1332,6 +1336,11 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
         not(target_arch = "wasm32")
     )) {
         expected_specifiers.push("vael:config/keepass");
+    }
+    if cfg!(feature = "vael-config") {
+        expected_specifiers.push("vael:config/map");
+        expected_specifiers.push("vael:config/toml");
+        expected_specifiers.push("vael:config/yaml");
     }
     expected_specifiers.extend(["vael:console", "vael:cron", "vael:crypto"]);
     if cfg!(feature = "vael-darwin") {

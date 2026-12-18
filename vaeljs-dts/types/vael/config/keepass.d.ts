@@ -7,13 +7,13 @@
  *
  * @example
  * ```ts
- * import { loadConfig } from "vael:config";
- * import { keepassSource } from "vael:config/keepass";
+ * import { buildConfig } from "vael:config";
+ * import { keepassFile } from "vael:config/keepass";
  *
- * const cfg = await loadConfig({ sources: [
- *   keepassSource({ path: "secrets.kdbx", password: "…" }),
+ * const cfg = await buildConfig({ sources: [
+ *   keepassFile({ path: "secrets.kdbx", password: "…" }),
  * ] });
- * console.log(cfg.getSecret("database.primary").expose());
+ * console.log(cfg.getSecret("database.primary")?.expose());
  * ```
  *
  * @since 0.0.0-alpha.19
@@ -29,7 +29,7 @@ declare module "vael:config/keepass" {
     readonly path: string;
   }
 
-  /** Options for `keepassSource`. @since 0.0.0-alpha.19 */
+  /** Options for `keepassFile`. @since 0.0.0-alpha.19 */
   export interface KeePassSourceOptions {
     /** Source name (default `"keepass"`). @since 0.0.0-alpha.19 */
     readonly name?: string;
@@ -68,7 +68,7 @@ declare module "vael:config/keepass" {
   }
 
   /**
-   * Descriptor returned by `keepassSource`. Credentials are stored in an
+   * Descriptor returned by `keepassFile`. Credentials are stored in an
    * opaque WeakMap handle and never appear as properties of this object,
    * so serializing or logging the descriptor cannot expose them.
    *
@@ -82,21 +82,21 @@ declare module "vael:config/keepass" {
   }
 
   /**
-   * Build a KeePass source descriptor for `loadConfig` / `loadConfigSync`.
+   * Build a KeePass source descriptor for `buildConfig` / `buildConfigSync`.
    * Tree mode maps each entry's `Password` field to `<group>.<title>`.
    *
    * @example
    * ```ts
-   * import { loadConfig } from "vael:config";
-   * import { keepassSource } from "vael:config/keepass";
+   * import { buildConfig } from "vael:config";
+   * import { keepassFile } from "vael:config/keepass";
    *
-   * const cfg = await loadConfig({ sources: [
-   *   keepassSource({ path: "secrets.kdbx", password: "…" }),
+   * const cfg = await buildConfig({ sources: [
+   *   keepassFile({ path: "secrets.kdbx", password: "…" }),
    * ] });
    * console.log(cfg.has("database.primary"));
    * ```
    *
    * @since 0.0.0-alpha.19
    */
-  export function keepassSource(options: KeePassSourceOptions): KeepassSourceDescriptor;
+  export function keepassFile(options: KeePassSourceOptions): KeepassSourceDescriptor;
 }

@@ -126,8 +126,22 @@ interface VaelBuiltInModuleMap {
   "vael:darwin/plist": typeof import("vael:darwin/plist");
   /** Built-in `vael:config` module object. @since 0.0.0-alpha.19 */
   "vael:config": typeof import("vael:config");
+  /** Built-in `vael:config/dotenv` module object. @since 0.0.0-alpha.19 */
+  "vael:config/dotenv": typeof import("vael:config/dotenv");
+  /** Built-in `vael:config/env` module object. @since 0.0.0-alpha.19 */
+  "vael:config/env": typeof import("vael:config/env");
+  /** Built-in `vael:config/json` module object. @since 0.0.0-alpha.19 */
+  "vael:config/json": typeof import("vael:config/json");
+  /** Built-in `vael:config/jsonc` module object. @since 0.0.0-alpha.19 */
+  "vael:config/jsonc": typeof import("vael:config/jsonc");
   /** Built-in `vael:config/keepass` module object. @since 0.0.0-alpha.19 */
   "vael:config/keepass": typeof import("vael:config/keepass");
+  /** Built-in `vael:config/map` module object. @since 0.0.0-alpha.19 */
+  "vael:config/map": typeof import("vael:config/map");
+  /** Built-in `vael:config/toml` module object. @since 0.0.0-alpha.19 */
+  "vael:config/toml": typeof import("vael:config/toml");
+  /** Built-in `vael:config/yaml` module object. @since 0.0.0-alpha.19 */
+  "vael:config/yaml": typeof import("vael:config/yaml");
   /** Built-in `vael:dotenv` module object. @since 0.0.0-alpha.8 */
   "vael:dotenv": typeof import("vael:dotenv");
   /** Built-in `vael:error` module object. @since 0.0.0-alpha.5 */

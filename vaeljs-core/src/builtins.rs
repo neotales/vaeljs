@@ -512,14 +512,14 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
             // bridge closure — never a public realm-global registry.
             let kp = if cfg!(all(feature = "config-keepass", not(target_arch = "wasm32"))) {
                 format!(
-                    ", \"vael:config/keepass\": ((\n{}\n))(makeBag({{ __proto__: null, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapHas, weakMapDelete, isProxy: ops.op_vael_config_is_proxy, keepassCreds }}))",
+                    ", \"vael:config/keepass\": ((\n{}\n))(makeBag({{ __proto__: null, objectFreeze: freeze, objectDefineProperty, objectCreate, objectKeys: primordials.objectKeys, objectGetOwnPropertyDescriptor, objectGetPrototypeOf, objectProto, arrayIsArray, jsonParse: primordials.jsonParse, jsonStringify: primordials.jsonStringify, Number, numberIsFinite: primordials.numberIsFinite, numberIsInteger: primordials.numberIsInteger, numberIsSafeInteger, maxSafeInteger: primordials.maxSafeInteger, BigInt: primordials.BigInt, String, Set, setHas: primordials.setHas, setAdd: primordials.setAdd, setDelete: primordials.setDelete, stringSplit: primordials.stringSplit, stringIncludes: primordials.stringIncludes, stringCharCodeAt: primordials.stringCharCodeAt, stringSlice: primordials.stringSlice, arrayJoin: primordials.arrayJoin, arrayPush: primordials.arrayPush, WeakMap, weakMapGet, weakMapSet, weakMapHas, weakMapDelete, Promise, Error, isProxy: ops.op_vael_config_is_proxy, keepassCreds, ConfigError: cfg.ConfigError }}))",
                     vaeljs_std::config::JS_KEEPASS_FACADE
                 )
             } else {
                 String::new()
             };
             format!(
-                "const keepassCreds = new WeakMap();\nreturn makeBag({{ __proto__: null, \"vael:config\": ((\n{}\n))(makeBag({{ __proto__: null, loadNative: ops.op_vael_config_load, loadNativeAsync: ops.op_vael_config_load_async, isProxy: ops.op_vael_config_is_proxy, enabledProviders: ops.op_vael_config_providers(), jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapHas, weakMapDelete, Promise, keepassCreds }})){kp} }});",
+                "const keepassCreds = new WeakMap();\nconst cfg = ((\n{}\n))(makeBag({{ __proto__: null, loadNative: ops.op_vael_config_load, loadNativeAsync: ops.op_vael_config_load_async, isProxy: ops.op_vael_config_is_proxy, enabledProviders: ops.op_vael_config_providers(), jsonParse: primordials.jsonParse, jsonStringify: primordials.jsonStringify, objectFreeze: freeze, objectDefineProperty, objectCreate, objectKeys: primordials.objectKeys, objectGetOwnPropertyDescriptor, objectGetPrototypeOf, objectProto, arrayIsArray, Number, numberIsFinite: primordials.numberIsFinite, numberIsInteger: primordials.numberIsInteger, numberIsSafeInteger, maxSafeInteger: primordials.maxSafeInteger, BigInt: primordials.BigInt, String, Set, setHas: primordials.setHas, setAdd: primordials.setAdd, setDelete: primordials.setDelete, stringSplit: primordials.stringSplit, stringIncludes: primordials.stringIncludes, stringCharCodeAt: primordials.stringCharCodeAt, stringSlice: primordials.stringSlice, arrayJoin: primordials.arrayJoin, arrayPush: primordials.arrayPush, WeakMap, weakMapGet, weakMapSet, weakMapHas, weakMapDelete, Promise, Error, inspectSym: Symbol.for(\"nodejs.util.inspect.custom\"), keepassCreds }}));\nreturn makeBag({{ __proto__: null, \"vael:config\": cfg, \"vael:config/dotenv\": makeBag({{ dotenvFile: cfg.dotenvFile }}), \"vael:config/env\": makeBag({{ env: cfg.env }}), \"vael:config/json\": makeBag({{ jsonFile: cfg.jsonFile }}), \"vael:config/jsonc\": makeBag({{ jsoncFile: cfg.jsoncFile }}), \"vael:config/map\": makeBag({{ map: cfg.map }}), \"vael:config/toml\": makeBag({{ tomlFile: cfg.tomlFile }}), \"vael:config/yaml\": makeBag({{ yamlFile: cfg.yamlFile }}){kp} }});",
                 vaeljs_std::config::JS_FACADE
             )
         })),
@@ -1033,10 +1033,12 @@ fn build_lazy_factories_init() -> String {
     if cfg!(feature = "vael-config") {
         if cfg!(all(feature = "config-keepass", not(target_arch = "wasm32"))) {
             out.push_str(
-                "        registerLazy(\"config\", [\"vael:config\", \"vael:config/keepass\"]);\n",
+                "        registerLazy(\"config\", [\"vael:config\", \"vael:config/dotenv\", \"vael:config/env\", \"vael:config/json\", \"vael:config/jsonc\", \"vael:config/keepass\", \"vael:config/map\", \"vael:config/toml\", \"vael:config/yaml\"]);\n",
             );
         } else {
-            out.push_str("        registerLazy(\"config\", [\"vael:config\"]);\n");
+            out.push_str(
+                "        registerLazy(\"config\", [\"vael:config\", \"vael:config/dotenv\", \"vael:config/env\", \"vael:config/json\", \"vael:config/jsonc\", \"vael:config/map\", \"vael:config/toml\", \"vael:config/yaml\"]);\n",
+            );
         }
     }
     if cfg!(feature = "vael-exec") {
@@ -1229,7 +1231,11 @@ fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
             ""
         })),
         CONFIG_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-config") {
-            "[\"vael:config\", null],\n        [\"vael:config/keepass\", null],"
+            if cfg!(all(feature = "config-keepass", not(target_arch = "wasm32"))) {
+                "[\"vael:config\", null],\n        [\"vael:config/dotenv\", null],\n        [\"vael:config/env\", null],\n        [\"vael:config/json\", null],\n        [\"vael:config/jsonc\", null],\n        [\"vael:config/keepass\", null],\n        [\"vael:config/map\", null],\n        [\"vael:config/toml\", null],\n        [\"vael:config/yaml\", null],"
+            } else {
+                "[\"vael:config\", null],\n        [\"vael:config/dotenv\", null],\n        [\"vael:config/env\", null],\n        [\"vael:config/json\", null],\n        [\"vael:config/jsonc\", null],\n        [\"vael:config/map\", null],\n        [\"vael:config/toml\", null],\n        [\"vael:config/yaml\", null],"
+            }
         } else {
             ""
         })),
@@ -1704,6 +1710,48 @@ pub(crate) const CONFIG_KEEPASS_SPECIFIER: &str = vaeljs_std::config::KEEPASS_SP
     not(target_arch = "wasm32")
 ))]
 const CONFIG_KEEPASS_MODULE: &str = include_str!("builtins/config-keepass.esm.js");
+/// The canonical module specifier for the `config/dotenv` built-in.
+#[cfg(feature = "vael-config")]
+pub(crate) const CONFIG_DOTENV_SPECIFIER: &str = vaeljs_std::config::DOTENV_SPECIFIER;
+/// The ECMAScript module source served for [`CONFIG_DOTENV_SPECIFIER`].
+#[cfg(feature = "vael-config")]
+const CONFIG_DOTENV_MODULE: &str = include_str!("builtins/config-dotenv.esm.js");
+/// The canonical module specifier for the `config/env` built-in.
+#[cfg(feature = "vael-config")]
+pub(crate) const CONFIG_ENV_SPECIFIER: &str = vaeljs_std::config::ENV_SPECIFIER;
+/// The ECMAScript module source served for [`CONFIG_ENV_SPECIFIER`].
+#[cfg(feature = "vael-config")]
+const CONFIG_ENV_MODULE: &str = include_str!("builtins/config-env.esm.js");
+/// The canonical module specifier for the `config/json` built-in.
+#[cfg(feature = "vael-config")]
+pub(crate) const CONFIG_JSON_SPECIFIER: &str = vaeljs_std::config::JSON_SPECIFIER;
+/// The ECMAScript module source served for [`CONFIG_JSON_SPECIFIER`].
+#[cfg(feature = "vael-config")]
+const CONFIG_JSON_MODULE: &str = include_str!("builtins/config-json.esm.js");
+/// The canonical module specifier for the `config/jsonc` built-in.
+#[cfg(feature = "vael-config")]
+pub(crate) const CONFIG_JSONC_SPECIFIER: &str = vaeljs_std::config::JSONC_SPECIFIER;
+/// The ECMAScript module source served for [`CONFIG_JSONC_SPECIFIER`].
+#[cfg(feature = "vael-config")]
+const CONFIG_JSONC_MODULE: &str = include_str!("builtins/config-jsonc.esm.js");
+/// The canonical module specifier for the `config/map` built-in.
+#[cfg(feature = "vael-config")]
+pub(crate) const CONFIG_MAP_SPECIFIER: &str = vaeljs_std::config::MAP_SPECIFIER;
+/// The ECMAScript module source served for [`CONFIG_MAP_SPECIFIER`].
+#[cfg(feature = "vael-config")]
+const CONFIG_MAP_MODULE: &str = include_str!("builtins/config-map.esm.js");
+/// The canonical module specifier for the `config/toml` built-in.
+#[cfg(feature = "vael-config")]
+pub(crate) const CONFIG_TOML_SPECIFIER: &str = vaeljs_std::config::TOML_SPECIFIER;
+/// The ECMAScript module source served for [`CONFIG_TOML_SPECIFIER`].
+#[cfg(feature = "vael-config")]
+const CONFIG_TOML_MODULE: &str = include_str!("builtins/config-toml.esm.js");
+/// The canonical module specifier for the `config/yaml` built-in.
+#[cfg(feature = "vael-config")]
+pub(crate) const CONFIG_YAML_SPECIFIER: &str = vaeljs_std::config::YAML_SPECIFIER;
+/// The ECMAScript module source served for [`CONFIG_YAML_SPECIFIER`].
+#[cfg(feature = "vael-config")]
+const CONFIG_YAML_MODULE: &str = include_str!("builtins/config-yaml.esm.js");
 
 /// The canonical module specifier for the `vael:os/env` built-in.
 #[cfg(feature = "vael-env")]
@@ -2187,12 +2235,26 @@ const BUILTINS: &[(&str, &str)] = &[
     ("concurrency", CONCURRENCY_SPECIFIER),
     #[cfg(feature = "vael-config")]
     ("config", CONFIG_SPECIFIER),
+    #[cfg(feature = "vael-config")]
+    ("config/dotenv", CONFIG_DOTENV_SPECIFIER),
+    #[cfg(feature = "vael-config")]
+    ("config/env", CONFIG_ENV_SPECIFIER),
+    #[cfg(feature = "vael-config")]
+    ("config/json", CONFIG_JSON_SPECIFIER),
+    #[cfg(feature = "vael-config")]
+    ("config/jsonc", CONFIG_JSONC_SPECIFIER),
     #[cfg(all(
         feature = "vael-config",
         feature = "config-keepass",
         not(target_arch = "wasm32")
     ))]
     ("config/keepass", CONFIG_KEEPASS_SPECIFIER),
+    #[cfg(feature = "vael-config")]
+    ("config/map", CONFIG_MAP_SPECIFIER),
+    #[cfg(feature = "vael-config")]
+    ("config/toml", CONFIG_TOML_SPECIFIER),
+    #[cfg(feature = "vael-config")]
+    ("config/yaml", CONFIG_YAML_SPECIFIER),
     ("console", CONSOLE_SPECIFIER),
     ("cron", CRON_SPECIFIER),
     ("crypto", CRYPTO_SPECIFIER),
@@ -2383,12 +2445,26 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         DB_MIGRATE_SPECIFIER => Some(DB_MIGRATE_MODULE),
         #[cfg(feature = "vael-config")]
         CONFIG_SPECIFIER => Some(CONFIG_MODULE),
+        #[cfg(feature = "vael-config")]
+        CONFIG_DOTENV_SPECIFIER => Some(CONFIG_DOTENV_MODULE),
+        #[cfg(feature = "vael-config")]
+        CONFIG_ENV_SPECIFIER => Some(CONFIG_ENV_MODULE),
+        #[cfg(feature = "vael-config")]
+        CONFIG_JSON_SPECIFIER => Some(CONFIG_JSON_MODULE),
+        #[cfg(feature = "vael-config")]
+        CONFIG_JSONC_SPECIFIER => Some(CONFIG_JSONC_MODULE),
         #[cfg(all(
             feature = "vael-config",
             feature = "config-keepass",
             not(target_arch = "wasm32")
         ))]
         CONFIG_KEEPASS_SPECIFIER => Some(CONFIG_KEEPASS_MODULE),
+        #[cfg(feature = "vael-config")]
+        CONFIG_MAP_SPECIFIER => Some(CONFIG_MAP_MODULE),
+        #[cfg(feature = "vael-config")]
+        CONFIG_TOML_SPECIFIER => Some(CONFIG_TOML_MODULE),
+        #[cfg(feature = "vael-config")]
+        CONFIG_YAML_SPECIFIER => Some(CONFIG_YAML_MODULE),
         #[cfg(feature = "vael-dotenv")]
         DOTENV_SPECIFIER => Some(DOTENV_MODULE),
         #[cfg(feature = "vael-env")]

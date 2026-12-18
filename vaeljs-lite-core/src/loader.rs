@@ -260,6 +260,22 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::config::SPECIFIER {
         return Some(crate::config::SPECIFIER);
     }
+    #[cfg(feature = "vael-config")]
+    if name == crate::config::DOTENV_SPECIFIER {
+        return Some(crate::config::DOTENV_SPECIFIER);
+    }
+    #[cfg(feature = "vael-config")]
+    if name == crate::config::ENV_SPECIFIER {
+        return Some(crate::config::ENV_SPECIFIER);
+    }
+    #[cfg(feature = "vael-config")]
+    if name == crate::config::JSON_SPECIFIER {
+        return Some(crate::config::JSON_SPECIFIER);
+    }
+    #[cfg(feature = "vael-config")]
+    if name == crate::config::JSONC_SPECIFIER {
+        return Some(crate::config::JSONC_SPECIFIER);
+    }
     #[cfg(all(
         feature = "vael-config",
         feature = "config-keepass",
@@ -267,6 +283,18 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     ))]
     if name == crate::config::KEEPASS_SPECIFIER {
         return Some(crate::config::KEEPASS_SPECIFIER);
+    }
+    #[cfg(feature = "vael-config")]
+    if name == crate::config::MAP_SPECIFIER {
+        return Some(crate::config::MAP_SPECIFIER);
+    }
+    #[cfg(feature = "vael-config")]
+    if name == crate::config::TOML_SPECIFIER {
+        return Some(crate::config::TOML_SPECIFIER);
+    }
+    #[cfg(feature = "vael-config")]
+    if name == crate::config::YAML_SPECIFIER {
+        return Some(crate::config::YAML_SPECIFIER);
     }
     #[cfg(feature = "vael-dotenv")]
     if name == crate::dotenv::SPECIFIER {
@@ -2468,6 +2496,22 @@ impl Loader for FileLoader {
         if name == crate::config::SPECIFIER {
             return Module::declare_def::<crate::config::ConfigModule, _>(ctx.clone(), name);
         }
+        #[cfg(feature = "vael-config")]
+        if name == crate::config::DOTENV_SPECIFIER {
+            return Module::declare_def::<crate::config::ConfigDotenvModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-config")]
+        if name == crate::config::ENV_SPECIFIER {
+            return Module::declare_def::<crate::config::ConfigEnvModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-config")]
+        if name == crate::config::JSON_SPECIFIER {
+            return Module::declare_def::<crate::config::ConfigJsonModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-config")]
+        if name == crate::config::JSONC_SPECIFIER {
+            return Module::declare_def::<crate::config::ConfigJsoncModule, _>(ctx.clone(), name);
+        }
         #[cfg(all(
             feature = "vael-config",
             feature = "config-keepass",
@@ -2475,6 +2519,18 @@ impl Loader for FileLoader {
         ))]
         if name == crate::config::KEEPASS_SPECIFIER {
             return Module::declare_def::<crate::config::ConfigKeepassModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-config")]
+        if name == crate::config::MAP_SPECIFIER {
+            return Module::declare_def::<crate::config::ConfigMapModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-config")]
+        if name == crate::config::TOML_SPECIFIER {
+            return Module::declare_def::<crate::config::ConfigTomlModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-config")]
+        if name == crate::config::YAML_SPECIFIER {
+            return Module::declare_def::<crate::config::ConfigYamlModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-dotenv")]
         if name == crate::dotenv::SPECIFIER {

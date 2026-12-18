@@ -121,9 +121,29 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-concurrency") {
         entries.push(r#""vael:concurrency""#);
     }
-    if cfg!(feature = "vael-config") {
+    if cfg!(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    )) {
         entries.push(r#""vael:config""#);
+        entries.push(r#""vael:config/dotenv""#);
+        entries.push(r#""vael:config/env""#);
+        entries.push(r#""vael:config/json""#);
+        entries.push(r#""vael:config/jsonc""#);
         entries.push(r#""vael:config/keepass""#);
+        entries.push(r#""vael:config/map""#);
+        entries.push(r#""vael:config/toml""#);
+        entries.push(r#""vael:config/yaml""#);
+    } else if cfg!(feature = "vael-config") {
+        entries.push(r#""vael:config""#);
+        entries.push(r#""vael:config/dotenv""#);
+        entries.push(r#""vael:config/env""#);
+        entries.push(r#""vael:config/json""#);
+        entries.push(r#""vael:config/jsonc""#);
+        entries.push(r#""vael:config/map""#);
+        entries.push(r#""vael:config/toml""#);
+        entries.push(r#""vael:config/yaml""#);
     }
     if cfg!(feature = "vael-console") {
         entries.push(r#""vael:console""#);
@@ -2688,7 +2708,16 @@ fn lazy_native_capability_tables_ignore_object_prototype_setters() {
     }
     if cfg!(feature = "vael-config") {
         specs.push("vael:config");
-        specs.push("vael:config/keepass");
+        specs.push("vael:config/dotenv");
+        specs.push("vael:config/env");
+        specs.push("vael:config/json");
+        specs.push("vael:config/jsonc");
+        if cfg!(all(feature = "config-keepass", not(target_arch = "wasm32"))) {
+            specs.push("vael:config/keepass");
+        }
+        specs.push("vael:config/map");
+        specs.push("vael:config/toml");
+        specs.push("vael:config/yaml");
     }
     if cfg!(feature = "vael-dotenv") {
         specs.push("vael:dotenv");

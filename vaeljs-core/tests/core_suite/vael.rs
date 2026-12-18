@@ -33,7 +33,16 @@ fn expected_specifiers() -> String {
     }
     if cfg!(feature = "vael-config") {
         entries.push("vael:config");
-        entries.push("vael:config/keepass");
+        entries.push("vael:config/dotenv");
+        entries.push("vael:config/env");
+        entries.push("vael:config/json");
+        entries.push("vael:config/jsonc");
+        if cfg!(all(feature = "config-keepass", not(target_arch = "wasm32"))) {
+            entries.push("vael:config/keepass");
+        }
+        entries.push("vael:config/map");
+        entries.push("vael:config/toml");
+        entries.push("vael:config/yaml");
     }
     entries.extend(["vael:console", "vael:cron", "vael:crypto"]);
     if cfg!(feature = "vael-darwin") {
