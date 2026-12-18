@@ -432,6 +432,57 @@ impl CommandSpec {
     pub const fn get_max_output_bytes(&self) -> usize {
         self.max_output_bytes
     }
+
+    /// Computes the effective child value of environment variable `target`
+    /// after `env_clear`, an `env_base` block, and later `env`/`env_remove`
+    /// operations, without reading any other ambient state.
+    ///
+    /// Returns `None` when the variable is cleared, removed, or unset. When
+    /// no base block is configured and the environment is not cleared, the
+    /// host process environment supplies the value (matching normal child
+    /// inheritance). On Windows the lookup is ASCII case-insensitive.
+    #[must_use]
+    pub fn effective_env_value(&self, target: &str) -> Option<std::ffi::OsString> {
+        let matches = |key: &str| -> bool {
+            #[cfg(windows)]
+            {
+                key.eq_ignore_ascii_case(target)
+            }
+            #[cfg(not(windows))]
+            {
+                key == target
+            }
+        };
+        let mut removed = false;
+        let mut value: Option<String> = None;
+        for op in &self.env_ops {
+            match op {
+                EnvOp::Set(k, v) if matches(k) => {
+                    removed = false;
+                    value = Some(v.clone());
+                }
+                EnvOp::Remove(k) if matches(k) => {
+                    removed = true;
+                    value = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(v) = value {
+            return Some(std::ffi::OsString::from(v));
+        }
+        if removed || self.clear_env {
+            return None;
+        }
+        if let Some(base) = &self.env_base {
+            return base
+                .iter()
+                .rev()
+                .find(|(k, _)| matches(k))
+                .map(|(_, v)| std::ffi::OsString::from(v));
+        }
+        std::env::var_os(target)
+    }
 }
 
 /// Captured output and termination metadata from [`crate::exec::exec_sync`] or

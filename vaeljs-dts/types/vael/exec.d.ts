@@ -4,7 +4,7 @@
  *
  * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`)
  * with both async and `*Sync` APIs (`exec`, `execSync`, `run`, `runSync`,
- * `spawn`, `which`, `whichSync`, `whichAll`, `whichAllSync`, `lockFile`,
+ * `spawn`, `splitArgs`, `which`, `whichSync`, `whichAll`, `whichAllSync`, `lockFile`,
  * `lockFileSync`, `cmd`, `Command`, `ChildProcess`, `Output`, `CommandError`,
  * `NotFoundOnPathError`, `FileLock`); not available on `wasm32`.
  *
@@ -12,9 +12,21 @@
  * arguments, working directories, and environment entries are validated against
  * NUL bytes and invalid structure before spawning.
  *
+ * @breaking Pre-`0.1.0` behavior change: a string program with no explicit
+ * `args` array (for `Command` / `cmd` / `exec` / `execSync` / `run` /
+ * `runSync` / `spawn`) is split quote-aware into `[program, ...args]` with
+ * zero shell evaluation — the program string is **not** taken as one literal
+ * executable path. To run a literal executable path containing spaces, pass
+ * it as a one-element argv array (`exec(["/path with spaces/tool"])`) or as
+ * the program with an explicit (possibly empty) args array
+ * (`exec("/path with spaces/tool", [])`); both forms keep argv literal.
+ *
  * @example
  * ```ts
- * import { cmd, exec, execSync, lockFileSync, whichSync } from "vael:exec";
+ * import { cmd, exec, execSync, lockFileSync, splitArgs, whichSync } from "vael:exec";
+ *
+ * const output2 = await exec("git config --list");
+ * console.log(output2.lines());
  *
  * const sh = whichSync("sh");
  * if (sh !== null) {
@@ -797,7 +809,8 @@ declare module "vael:exec" {
     /**
      * Construct a `Command` specification for `program`, `(program, args, options?)`, or `(argv, options?)`.
      *
-     * @param program Executable name/path or non-empty `[program, ...args]` array.
+     * @param program Executable name/path or non-empty `[program, ...args]` array. A string program with no explicit `args` array is split quote-aware (zero shell evaluation) into `[program, ...args]`; an argv array or explicit `args` array is kept as literal argv.
+     * @param argsOrOptions Literal argument array or command options. When omitted (or an options object), a string `program` is split via `splitArgs` semantics.
      * @param argsOrOptions Literal argument array or command options.
      * @param options Optional command configuration when `argsOrOptions` is an argument array.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) when `program` is empty or contains NUL bytes.
@@ -2123,6 +2136,32 @@ declare module "vael:exec" {
     args: readonly string[],
     options?: CommandOptions,
   ): ChildProcess;
+
+  /**
+   * Split a single command-line string into argv tokens with quote-aware,
+   * shell-free parsing (`'...'` / `"..."` quotes and backslash escapes are
+   * honored; `;`, `|`, `&&`, `||`, `$(...)`, and backticks stay literal).
+   *
+   * This is the exact splitting applied when `Command` / `cmd` / `exec` /
+   * `execSync` / `run` / `runSync` / `spawn` receive a string program with no
+   * explicit `args` array. Array form and explicit `args` arrays are never
+   * split.
+   *
+   * @param commandLine Command-line string (max 256 KiB, no NUL bytes).
+   * @returns Fresh plain array of token strings, starting with the program.
+   * @throws {CommandError} (`"VAEL_EXEC_INVALID_ARGUMENT"`) on empty or
+   *   whitespace-only input, unclosed quotes, NUL bytes, or oversized input.
+   * @example
+   * ```ts
+   * import { splitArgs } from "vael:exec";
+   *
+   * console.log(splitArgs("git config --list")); // ["git", "config", "--list"]
+   * console.log(splitArgs("echo 'hello world' \"a b\"")); // ["echo", "hello world", "a b"]
+   * console.log(splitArgs("echo a;b $(x)")); // ["echo", "a;b", "$(x)"]
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function splitArgs(commandLine: string): string[];
 
   /**
    * Asynchronously find the first executable matching `name` on `PATH`

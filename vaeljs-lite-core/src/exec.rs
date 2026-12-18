@@ -16,10 +16,10 @@ use std::ffi::OsString;
 use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,13 @@ use rquickjs::{
 use vaeljs_std::exec::{
     CommandOutput, CommandSpec, CommandStatus, ExecError, ExecErrorCode, FileLock, LockMode,
     LockOptions, MAX_OUTPUT_BYTES, Signal, SpawnedChild, StdioMode, env_var, exec_sync,
-    expand_env_path, is_executable_file, run_sync, spawn, which, which_all,
+    expand_env_path, is_executable_file, run_sync, spawn, split_command_line, which, which_all,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use vaeljs_std::exec::{
+    PreparedRunnerCommand, RunnerInputKind, ScriptExecution, ScriptOptions, ScriptRunner,
+    exec_prepared_sync, exec_script, exec_script_file, parse_script,
+    prepare_runner_command_with_spec, preview_runner_command, run_prepared_sync, spawn_prepared,
 };
 
 use crate::native::{
@@ -69,16 +75,76 @@ pub(super) const EXPORTS: &[&str] = &[
     "run",
     "runSync",
     "spawn",
+    "splitArgs",
     "which",
     "whichAll",
     "whichAllSync",
     "whichSync",
 ];
 
+/// Canonical `vael:exec/script` specifier (native only).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const SCRIPT_SPECIFIER: &str = vaeljs_std::exec::SCRIPT_SPECIFIER;
+
+/// Exact named exports of `vael:exec/script` (native only).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const SCRIPT_EXPORTS: &[&str] = vaeljs_std::exec::SCRIPT_EXPORTS;
+
+/// Exact named exports of every `vael:exec/<runner>` module (native only).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const RUNNER_EXPORTS: &[&str] = vaeljs_std::exec::RUNNER_EXPORTS;
+
+/// All 13 runner specifiers (native only).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const RUNNER_SPECIFIERS: &[&str] = &[
+    "vael:exec/sh",
+    "vael:exec/bash",
+    "vael:exec/pwsh",
+    "vael:exec/powershell",
+    "vael:exec/cmd",
+    "vael:exec/python",
+    "vael:exec/uv",
+    "vael:exec/node",
+    "vael:exec/deno",
+    "vael:exec/bun",
+    "vael:exec/go",
+    "vael:exec/dotnet",
+    "vael:exec/ruby",
+];
+
 const FACTORY_SOURCE: &str = concat!("(\n", include_str!("exec.js"), "\n)");
 const MAX_ARRAY_LEN: usize = 16_384;
 const MAX_OPEN_LOCKS: usize = 1_024;
 const MAX_OPEN_CHILDREN: usize = 256;
+const MAX_ENV_ENTRIES: usize = 4_096;
+const MAX_SCRIPT_IN_FLIGHT: usize = 16;
+
+/// Process-wide in-flight async `vael:exec/script` executions. The slot is
+/// released by the worker thread itself when the bounded runner finishes,
+/// so prompt JS-side abort rejection never leaks unbounded workers.
+#[cfg(not(target_arch = "wasm32"))]
+static SCRIPT_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Cooperative cancellation flags for in-flight script executions, keyed by
+/// the id handed to JS from `host_script_begin_cancel`.
+#[cfg(not(target_arch = "wasm32"))]
+static SCRIPT_CANCELS: std::sync::LazyLock<Mutex<HashMap<u32, Arc<AtomicBool>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_SCRIPT_CANCEL: AtomicU32 = AtomicU32::new(1);
+
+/// Releases one in-flight script slot when the worker closure finishes or
+/// is dropped unrun (queue-full dispatch failure).
+#[cfg(not(target_arch = "wasm32"))]
+struct ScriptInFlightGuard;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ScriptInFlightGuard {
+    fn drop(&mut self) {
+        SCRIPT_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 const DEFAULT_READ_CHUNK_BYTES: usize = 64 * 1024;
 
 fn set_null_proto<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<()> {
@@ -326,6 +392,9 @@ struct ChildInner {
     next_io: AtomicU64,
     /// Stdin write tokens. `closeStdin` cancels these and does not signal waiters.
     stdin_tokens: Mutex<Vec<Arc<AtomicBool>>>,
+    /// Prepared runner temp-file guard held across the child lifetime.
+    #[cfg(not(target_arch = "wasm32"))]
+    runner_guard: Mutex<Option<PreparedRunnerCommand>>,
 }
 
 fn escalate_dispose(child: &mut SpawnedChild, signal: Signal, grace: Duration) {
@@ -339,6 +408,16 @@ fn escalate_dispose(child: &mut SpawnedChild, signal: Signal, grace: Duration) {
     let _ = child.kill(Signal::SigKill);
     let _ = child.wait();
     child.end_termination();
+}
+
+/// Drops the runner temp-file guard once the child has been reaped.
+#[cfg(not(target_arch = "wasm32"))]
+fn release_runner_guard(inner: &ChildInner) {
+    if let Ok(mut guard) = inner.runner_guard.lock()
+        && let Some(prepared) = guard.take()
+    {
+        drop(prepared);
+    }
 }
 
 fn cancel_registered(tokens: &Mutex<Vec<Arc<AtomicBool>>>) {
@@ -520,6 +599,9 @@ impl ChildInner {
         if let Some(mut child) = guard.take() {
             escalate_dispose(&mut child, self.kill_signal, self.kill_grace);
         }
+        drop(guard);
+        #[cfg(not(target_arch = "wasm32"))]
+        release_runner_guard(self);
     }
 }
 
@@ -839,6 +921,100 @@ pub(super) fn object<'js>(
     define_own_method(
         ctx,
         &host,
+        "splitCommandLine",
+        Function::new(ctx.clone(), host_split_command_line)?,
+        1,
+    )?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        define_own_method(
+            ctx,
+            &host,
+            "scriptValidate",
+            Function::new(ctx.clone(), host_script_validate)?,
+            1,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "scriptOutputSync",
+            Function::new(ctx.clone(), host_script_output_sync)?,
+            1,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "scriptOutputAsync",
+            Function::new(ctx.clone(), host_script_output_async)?,
+            1,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "scriptBeginCancel",
+            Function::new(ctx.clone(), host_script_begin_cancel)?,
+            0,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "scriptCancel",
+            Function::new(ctx.clone(), host_script_cancel)?,
+            1,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "scriptEndCancel",
+            Function::new(ctx.clone(), host_script_end_cancel)?,
+            1,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "runnerPreview",
+            Function::new(ctx.clone(), host_runner_preview)?,
+            1,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "runnerOutputSync",
+            Function::new(ctx.clone(), host_runner_output_sync)?,
+            2,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "runnerOutputAsync",
+            Function::new(ctx.clone(), host_runner_output_async)?,
+            2,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "runnerStatusSync",
+            Function::new(ctx.clone(), host_runner_status_sync)?,
+            2,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "runnerStatusAsync",
+            Function::new(ctx.clone(), host_runner_status_async)?,
+            2,
+        )?;
+        define_own_method(
+            ctx,
+            &host,
+            "runnerSpawn",
+            Function::new(ctx.clone(), host_runner_spawn)?,
+            2,
+        )?;
+    }
+    define_own_method(
+        ctx,
+        &host,
         "decodeUtf8Lossy",
         Function::new(ctx.clone(), host_decode_utf8_lossy)?,
         1,
@@ -889,6 +1065,29 @@ pub(super) fn object<'js>(
     let math_floor: Value<'_> = boot.get("mathFloor")?;
     define_own_prop(ctx, &host, "mathFloor", math_floor)?;
     define_own_prop(ctx, &host, "boot", boot)?;
+    // Wire the private bootstrap AbortSignal hooks (same slot `vael:fetch`
+    // uses) so `exec.js` can brand-check signals and read pristine state
+    // instead of guest-shadowable instance properties.
+    #[cfg(any(
+        feature = "vael-fs",
+        feature = "virtual-fs",
+        feature = "node-compat",
+        feature = "vael-fetch"
+    ))]
+    {
+        let saved_hooks = ctx
+            .userdata::<super::vael::VaelState>()
+            .and_then(|state| state.fs_signal_hooks.borrow().clone());
+        if let Some(saved_hooks) = saved_hooks {
+            let hooks: Object<'js> = saved_hooks.restore(ctx)?;
+            for name in ["signalState", "signalSubscribe"] {
+                let hook_value: Value<'js> = hooks.get(name)?;
+                if hook_value.is_function() {
+                    define_own_prop(ctx, &host, name, hook_value)?;
+                }
+            }
+        }
+    }
     freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
@@ -1258,6 +1457,8 @@ struct RawCommandOptions<'js> {
     kill_grace_ms: Option<Value<'js>>,
     kill_grace: Option<Value<'js>>,
     log: Option<Value<'js>>,
+    shell_args: Option<Value<'js>>,
+    inherit_stdio: Option<Value<'js>>,
 }
 
 fn host_parse_command_options<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
@@ -1287,6 +1488,8 @@ fn host_parse_command_options<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Res
                 "killGraceMs" => fields.kill_grace_ms = Some(val.clone()),
                 "killGrace" => fields.kill_grace = Some(val.clone()),
                 "log" => fields.log = Some(val.clone()),
+                "shellArgs" => fields.shell_args = Some(val.clone()),
+                "inheritStdio" => fields.inherit_stdio = Some(val.clone()),
                 "signal" => {}
                 _ => unknown = true,
             }
@@ -1661,6 +1864,41 @@ fn host_parse_command_options<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Res
         out.prop(
             "killGraceMs",
             Property::from(val).writable().enumerable().configurable(),
+        )?;
+    }
+
+    if let Some(ref val) = fields.shell_args
+        && !val.is_undefined()
+    {
+        let items = match parse_string_array_inner(&ctx, val, "options.shellArgs", false)? {
+            Ok(items) => items,
+            Err(e) => return error_object(&ctx, &e),
+        };
+        let arr = Array::new(ctx.clone())?;
+        for (idx, item) in items.into_iter().enumerate() {
+            arr.as_object().prop(
+                idx as u32,
+                Property::from(item).writable().enumerable().configurable(),
+            )?;
+        }
+        out.prop(
+            "shellArgs",
+            Property::from(arr).writable().enumerable().configurable(),
+        )?;
+    }
+
+    if let Some(ref val) = fields.inherit_stdio
+        && !val.is_undefined()
+    {
+        let Some(b) = val.as_bool() else {
+            return Err(Exception::throw_type(
+                &ctx,
+                "options.inheritStdio must be a boolean",
+            ));
+        };
+        out.prop(
+            "inheritStdio",
+            Property::from(b).writable().enumerable().configurable(),
         )?;
     }
 
@@ -2385,6 +2623,44 @@ fn apply_runtime_env<'js>(
     Ok(spec)
 }
 
+/// Worker-env snapshot for `vael:exec/script`, mirroring
+/// [`apply_runtime_env`] on `Command`: the runner is seeded from this block
+/// alone and never reads the ambient host process environment.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn script_env_base<'js>(ctx: &Ctx<'js>) -> Option<BTreeMap<String, String>> {
+    ctx.userdata::<crate::vael::VaelState>().map(|state| {
+        state
+            .env_store
+            .borrow()
+            .entries_snapshot()
+            .into_iter()
+            .collect()
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+)))]
+fn script_env_base<'js>(_ctx: &Ctx<'js>) -> Option<BTreeMap<String, String>> {
+    None
+}
+
 fn host_exec_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let Some(spec_val) = args.0.first() else {
         return Err(Exception::throw_type(&ctx, "execSync requires a spec"));
@@ -2538,6 +2814,8 @@ fn host_spawn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
         io_slots: Mutex::new(HashMap::new()),
         next_io: AtomicU64::new(1),
         stdin_tokens: Mutex::new(Vec::new()),
+        #[cfg(not(target_arch = "wasm32"))]
+        runner_guard: Mutex::new(None),
     });
 
     let (id, weak_table) = {
@@ -3022,6 +3300,8 @@ fn host_child_try_wait<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
     match child.try_wait() {
         // `try_wait` refuses to reap while the termination latch is set.
         Ok(Some(status)) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            release_runner_guard(&inner);
             let status_obj = command_status_to_js(&ctx, status)?;
             let out = ok_object(&ctx)?;
             out.prop(
@@ -3532,16 +3812,25 @@ fn host_child_wait<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
                     if let Some(ref mut child) = *child_guard {
                         escalate_dispose(child, inner.kill_signal, inner.kill_grace);
                     }
+                    // The child was reaped above; release the runner
+                    // temp-file guard just like the completed-wait path.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    release_runner_guard(&inner);
                     return Err(ExecError::Aborted);
                 }
-                wait_with_optional_timeout(
+                let waited = wait_with_optional_timeout(
                     &inner,
                     timeout_override,
                     None,
                     None,
                     Some(&cancel_token),
                 )
-                .map(|(s, _)| s)
+                .map(|(s, _)| s);
+                // Release the runner temp-file guard on every completed wait,
+                // including Aborted/disposed error paths that reaped the child.
+                #[cfg(not(target_arch = "wasm32"))]
+                release_runner_guard(&inner);
+                waited
             },
             |ctx, res| match res {
                 Ok(status) => command_status_to_js(ctx, status),
@@ -3759,6 +4048,13 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
                     h.finish(drain_deadline.is_some());
                 }
 
+                // The child has been reaped by the wait above at this point on
+                // every path (including Aborted/OutputTooLarge/
+                // OutputBudgetExceeded errors): release the runner temp-file
+                // guard deterministically instead of leaking it to disposal.
+                #[cfg(not(target_arch = "wasm32"))]
+                release_runner_guard(&inner);
+
                 if budget_exceeded.load(Ordering::Acquire) {
                     return Err(ExecError::OutputBudgetExceeded);
                 }
@@ -3802,6 +4098,8 @@ fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
                 if let Some(hold) = stderr_hold {
                     budget.push(Arc::new(hold));
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                release_runner_guard(&inner);
                 Ok(CommandOutput {
                     code: status.code,
                     signal: status.signal,
@@ -3931,6 +4229,832 @@ fn parse_which_args<'js>(
         Err(e) => return Ok(Err(e)),
     };
     Ok(Ok((name, prepend)))
+}
+
+// ---------------------------------------------------------------------------
+// script / runner host operations (native only)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+fn script_output_to_js<'js>(ctx: &Ctx<'js>, out: ScriptExecution) -> Result<Object<'js>> {
+    let success = out.is_ok();
+    // Charge aggregate script output against the process-wide budget BEFORE
+    // transferring either buffer into QuickJS; both views retain the hold.
+    let total = out.stdout.len().saturating_add(out.stderr.len());
+    let hold = match vaeljs_std::exec::OutputBudgetHold::charge(total) {
+        Ok(hold) => hold,
+        Err(err) => return error_object(ctx, &err),
+    };
+    let holds = vec![Arc::new(hold)];
+    let stdout_ta = uint8_array_retaining_budget(ctx, out.stdout, holds.clone())?;
+    let stderr_ta = uint8_array_retaining_budget(ctx, out.stderr, holds)?;
+    let obj = ok_object(ctx)?;
+    obj.prop(
+        "code",
+        Property::from(f64::from(out.code))
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    obj.prop(
+        "stdoutBytes",
+        Property::from(stdout_ta)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    obj.prop(
+        "stderrBytes",
+        Property::from(stderr_ta)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    obj.prop(
+        "signal",
+        Property::from(Value::new_null(ctx.clone()))
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    obj.prop(
+        "success",
+        Property::from(success)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    obj.prop(
+        "timedOut",
+        Property::from(out.timed_out)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    obj.prop(
+        "stdoutTruncated",
+        Property::from(out.stdout_truncated)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    obj.prop(
+        "stderrTruncated",
+        Property::from(out.stderr_truncated)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    let pairs = Array::new(ctx.clone())?;
+    for (idx, (k, v)) in out.env.iter().take(MAX_ENV_ENTRIES).enumerate() {
+        let pair = Array::new(ctx.clone())?;
+        pair.as_object().prop(
+            0,
+            Property::from(JsString::from_str(ctx.clone(), k)?)
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+        pair.as_object().prop(
+            1,
+            Property::from(JsString::from_str(ctx.clone(), v)?)
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+        pairs.as_object().prop(
+            idx as u32,
+            Property::from(pair).writable().enumerable().configurable(),
+        )?;
+    }
+    obj.prop(
+        "envPairs",
+        Property::from(pairs).writable().enumerable().configurable(),
+    )?;
+    Ok(obj)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ScriptDescriptor {
+    source: Option<String>,
+    file: Option<String>,
+    options: ScriptOptions,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn own_opt_string<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Value<'js>,
+    name: &'static std::ffi::CStr,
+    label: &'static str,
+) -> Result<std::result::Result<Option<String>, ExecError>> {
+    let Some(val) = own_data_property(ctx, obj.as_raw(), name, "invalid script descriptor")? else {
+        return Ok(Ok(None));
+    };
+    if val.is_undefined() {
+        return Ok(Ok(None));
+    }
+    match read_strict_string(
+        ctx,
+        &val,
+        label,
+        "string contains an unpaired UTF-16 surrogate",
+    )? {
+        Ok(s) => Ok(Ok(Some(s))),
+        Err(e) => Ok(Err(e)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_script_descriptor<'js>(
+    ctx: &Ctx<'js>,
+    val: &Value<'js>,
+) -> Result<std::result::Result<ScriptDescriptor, ExecError>> {
+    let source = match own_opt_string(ctx, val, c"source", "script source must be a string")? {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    let file = match own_opt_string(ctx, val, c"file", "script file must be a string")? {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut options = ScriptOptions::default();
+    if let Some(cwd_val) =
+        own_data_property(ctx, val.as_raw(), c"cwd", "invalid script descriptor")?
+        && !cwd_val.is_undefined()
+    {
+        match read_strict_string(
+            ctx,
+            &cwd_val,
+            "options.cwd must be a string",
+            "working directory contains an unpaired UTF-16 surrogate",
+        )? {
+            Ok(s) => options.cwd = Some(PathBuf::from(s)),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if let Some(flag) =
+        own_data_property(ctx, val.as_raw(), c"clearEnv", "invalid script descriptor")?
+        && flag.as_bool() == Some(true)
+    {
+        options.clear_env = true;
+    }
+    if let Some(ops_val) =
+        own_data_property(ctx, val.as_raw(), c"envOps", "invalid script descriptor")?
+        && !ops_val.is_undefined()
+        && let Some(ops_arr) = ops_val.as_array()
+    {
+        if ops_arr.len() > MAX_ENV_ENTRIES {
+            return Ok(Err(ExecError::InvalidArgument {
+                reason: "envOps exceeds maximum entry count",
+            }));
+        }
+        for idx in 0..ops_arr.len() as u32 {
+            let Some(op_val) = own_array_element(ctx, ops_arr, idx, "invalid env op")? else {
+                continue;
+            };
+            let Some(op_arr) = op_val.as_array() else {
+                continue;
+            };
+            let Some(kind_val) = own_array_element(ctx, op_arr, 0, "invalid env op")? else {
+                continue;
+            };
+            let kind = JsString::from_value(kind_val)
+                .and_then(|s| s.to_string())
+                .unwrap_or_default();
+            let Some(key_val) = own_array_element(ctx, op_arr, 1, "invalid env op")? else {
+                continue;
+            };
+            let key = match read_strict_string(
+                ctx,
+                &key_val,
+                "env key must be a string",
+                "env key contains an unpaired UTF-16 surrogate",
+            )? {
+                Ok(k) => k,
+                Err(e) => return Ok(Err(e)),
+            };
+            if kind == "remove" {
+                options.env_remove.push(key);
+            } else if kind == "set" {
+                let Some(v_val) = own_array_element(ctx, op_arr, 2, "invalid env op")? else {
+                    continue;
+                };
+                let v = match read_strict_string(
+                    ctx,
+                    &v_val,
+                    "env value must be a string",
+                    "env value contains an unpaired UTF-16 surrogate",
+                )? {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(e)),
+                };
+                options.env.push((key, v));
+            }
+        }
+    }
+    if let Some(args_val) =
+        own_data_property(ctx, val.as_raw(), c"args", "invalid script descriptor")?
+        && !args_val.is_undefined()
+    {
+        match parse_string_array_inner(ctx, &args_val, "options.args", false)? {
+            Ok(a) => options.args = a,
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if let Some(to_val) =
+        own_data_property(ctx, val.as_raw(), c"timeoutMs", "invalid script descriptor")?
+        && !to_val.is_undefined()
+    {
+        match parse_duration_ms(ctx, &to_val, false, "timeout")? {
+            Ok(d) => options.timeout = Some(d),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if let Some(max_val) = own_data_property(
+        ctx,
+        val.as_raw(),
+        c"maxOutputBytes",
+        "invalid script descriptor",
+    )? && !max_val.is_undefined()
+    {
+        let Some(num) = max_val.as_number().filter(|_| max_val.is_number()) else {
+            return Err(Exception::throw_type(
+                ctx,
+                "maxOutputBytes must be a number",
+            ));
+        };
+        if !num.is_finite() || num.fract() != 0.0 || num < 0.0 || num > MAX_OUTPUT_BYTES as f64 {
+            return Ok(Err(ExecError::InvalidArgument {
+                reason: "maxOutputBytes exceeds hard limit of 64 MiB",
+            }));
+        }
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        {
+            options.max_output_bytes = Some(num as usize);
+        }
+    }
+    if let Some(flag) = own_data_property(
+        ctx,
+        val.as_raw(),
+        c"inheritStdio",
+        "invalid script descriptor",
+    )? && let Some(b) = flag.as_bool()
+    {
+        options.inherit_stdio = b;
+    }
+    if source.is_some() == file.is_some() {
+        return Ok(Err(ExecError::InvalidArgument {
+            reason: "script descriptor needs exactly one of source or file",
+        }));
+    }
+    Ok(Ok(ScriptDescriptor {
+        source,
+        file,
+        options,
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_script_descriptor(
+    descriptor: &ScriptDescriptor,
+) -> std::result::Result<ScriptExecution, ExecError> {
+    descriptor.options.validate()?;
+    if let Some(file) = &descriptor.file {
+        exec_script_file(Path::new(file), &descriptor.options)
+    } else if let Some(source) = &descriptor.source {
+        exec_script(source, &descriptor.options)
+    } else {
+        Err(ExecError::InvalidArgument {
+            reason: "script descriptor needs source or file",
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_script_validate<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(val) = args.0.first() else {
+        return Err(Exception::throw_type(
+            &ctx,
+            "script source must be a string",
+        ));
+    };
+    let source = match read_strict_string(
+        &ctx,
+        val,
+        "script source must be a string",
+        "script source contains an unpaired UTF-16 surrogate",
+    )? {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    match parse_script(&source) {
+        Ok(()) => ok_object(&ctx),
+        Err(e) => error_object(&ctx, &e),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_script_begin_cancel<'js>(ctx: Ctx<'js>, _args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let mut id = NEXT_SCRIPT_CANCEL.fetch_add(1, Ordering::AcqRel);
+    if id == 0 {
+        id = NEXT_SCRIPT_CANCEL.fetch_add(1, Ordering::AcqRel);
+    }
+    if let Ok(mut cancels) = SCRIPT_CANCELS.lock() {
+        cancels.insert(id, Arc::new(AtomicBool::new(false)));
+    }
+    let out = ok_object(&ctx)?;
+    out.prop(
+        "id",
+        Property::from(f64::from(id))
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_script_cancel<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    if let Some(id) = args.0.first().and_then(Value::as_number).map(|n| n as u32)
+        && let Ok(cancels) = SCRIPT_CANCELS.lock()
+        && let Some(flag) = cancels.get(&id)
+    {
+        flag.store(true, Ordering::Release);
+    }
+    ok_object(&ctx)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_script_end_cancel<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    if let Some(id) = args.0.first().and_then(Value::as_number).map(|n| n as u32)
+        && id != 0
+        && let Ok(mut cancels) = SCRIPT_CANCELS.lock()
+    {
+        cancels.remove(&id);
+    }
+    ok_object(&ctx)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_script_output_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "script descriptor required"));
+    };
+    let mut descriptor = match parse_script_descriptor(&ctx, val)? {
+        Ok(d) => d,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    if !descriptor.options.clear_env {
+        descriptor.options.env_base = script_env_base(&ctx);
+    }
+    match run_script_descriptor(&descriptor) {
+        Ok(out) => script_output_to_js(&ctx, out),
+        Err(e) => error_object(&ctx, &e),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_script_output_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let Some(val) = args.0.first() else {
+            return Err(Exception::throw_type(ctx, "script descriptor required"));
+        };
+        let mut descriptor = match parse_script_descriptor(ctx, val)? {
+            Ok(d) => d,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        if !descriptor.options.clear_env {
+            descriptor.options.env_base = script_env_base(ctx);
+        }
+        let cancel_id = args
+            .0
+            .get(1)
+            .and_then(Value::as_number)
+            .map(|n| n as u32)
+            .unwrap_or(0);
+        if cancel_id != 0
+            && let Ok(cancels) = SCRIPT_CANCELS.lock()
+            && let Some(flag) = cancels.get(&cancel_id)
+        {
+            descriptor.options.cancel = Some(Arc::clone(flag));
+        }
+        // In-flight bound; released by the worker thread when the bounded
+        // runner actually finishes (JS abort rejection is prompt via the
+        // facade race, the background thread stays counted until done).
+        if SCRIPT_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= MAX_SCRIPT_IN_FLIGHT {
+            SCRIPT_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            return resolved_promise(
+                ctx,
+                error_object(
+                    ctx,
+                    &ExecError::InvalidArgument {
+                        reason: "maximum number of in-flight script executions exceeded",
+                    },
+                )?
+                .into_value(),
+            );
+        }
+        let _slot_guard = ScriptInFlightGuard;
+        dispatch_exec_worker(
+            ctx,
+            None,
+            move || {
+                let _guard = _slot_guard;
+                run_script_descriptor(&descriptor)
+            },
+            |ctx, res| match res {
+                Ok(out) => script_output_to_js(ctx, out),
+                Err(e) => error_object(ctx, &e),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RunnerDescriptor {
+    runner: ScriptRunner,
+    kind: RunnerInputKind,
+    input: String,
+    args: Vec<String>,
+    shell_args: Option<Vec<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_runner_descriptor<'js>(
+    ctx: &Ctx<'js>,
+    val: &Value<'js>,
+) -> Result<std::result::Result<RunnerDescriptor, ExecError>> {
+    let runner_name = match own_opt_string(ctx, val, c"runner", "runner must be a string")? {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    let kind_name = match own_opt_string(ctx, val, c"kind", "runner kind must be a string")? {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    let input = match own_opt_string(ctx, val, c"input", "runner input must be a string")? {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut args = Vec::new();
+    if let Some(args_val) =
+        own_data_property(ctx, val.as_raw(), c"args", "invalid runner descriptor")?
+        && !args_val.is_undefined()
+    {
+        match parse_string_array_inner(ctx, &args_val, "runner args", false)? {
+            Ok(a) => args = a,
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    let mut shell_args = None;
+    if let Some(shell_val) =
+        own_data_property(ctx, val.as_raw(), c"shellArgs", "invalid runner descriptor")?
+        && !shell_val.is_undefined()
+        && !shell_val.is_null()
+    {
+        match parse_string_array_inner(ctx, &shell_val, "runner shellArgs", false)? {
+            Ok(a) => shell_args = Some(a),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    let runner = runner_name
+        .as_deref()
+        .and_then(ScriptRunner::parse)
+        .ok_or_else(|| ExecError::InvalidArgument {
+            reason: "unknown script runner",
+        });
+    let runner = match runner {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(e)),
+    };
+    let kind = kind_name
+        .as_deref()
+        .and_then(RunnerInputKind::parse)
+        .ok_or_else(|| ExecError::InvalidArgument {
+            reason: "unknown runner input kind",
+        });
+    let kind = match kind {
+        Ok(k) => k,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(Ok(RunnerDescriptor {
+        runner,
+        kind,
+        input,
+        args,
+        shell_args,
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_from_descriptor(
+    descriptor: &RunnerDescriptor,
+    spec: &CommandSpec,
+) -> std::result::Result<PreparedRunnerCommand, ExecError> {
+    prepare_runner_command_with_spec(
+        descriptor.runner,
+        descriptor.kind,
+        &descriptor.input,
+        &descriptor.args,
+        descriptor.shell_args.as_deref(),
+        spec,
+    )
+}
+
+fn host_split_command_line<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "command line must be a string"));
+    };
+    let input = match read_strict_string(
+        &ctx,
+        val,
+        "command line must be a string",
+        "command line contains an unpaired UTF-16 surrogate",
+    )? {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    match split_command_line(&input) {
+        Ok(tokens) => {
+            let out = ok_object(&ctx)?;
+            let arr = Array::new(ctx.clone())?;
+            for (idx, tok) in tokens.iter().enumerate() {
+                let js = JsString::from_str(ctx.clone(), tok)?;
+                arr.as_object().prop(
+                    idx as u32,
+                    Property::from(js).writable().enumerable().configurable(),
+                )?;
+            }
+            out.prop(
+                "value",
+                Property::from(arr).writable().enumerable().configurable(),
+            )?;
+            Ok(out)
+        }
+        Err(e) => error_object(&ctx, &e),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_runner_preview<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "runner descriptor required"));
+    };
+    let descriptor = match parse_runner_descriptor(&ctx, val)? {
+        Ok(d) => d,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    // Preview is pure: nothing is created on disk and temp-backed inline
+    // scripts appear as `<inline-script.*>` placeholders.
+    match preview_runner_command(
+        descriptor.runner,
+        descriptor.kind,
+        &descriptor.input,
+        &descriptor.args,
+        descriptor.shell_args.as_deref(),
+    ) {
+        Ok(tokens) => {
+            let out = ok_object(&ctx)?;
+            let arr = Array::new(ctx.clone())?;
+            for (idx, tok) in tokens.iter().enumerate() {
+                arr.as_object().prop(
+                    idx as u32,
+                    Property::from(JsString::from_str(ctx.clone(), tok)?)
+                        .writable()
+                        .enumerable()
+                        .configurable(),
+                )?;
+            }
+            out.prop(
+                "value",
+                Property::from(arr).writable().enumerable().configurable(),
+            )?;
+            Ok(out)
+        }
+        Err(e) => error_object(&ctx, &e),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_runner_output_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let (Some(desc_val), Some(spec_val)) = (args.0.first(), args.0.get(1)) else {
+        return Err(Exception::throw_type(
+            &ctx,
+            "runner descriptor and spec required",
+        ));
+    };
+    let descriptor = match parse_runner_descriptor(&ctx, desc_val)? {
+        Ok(d) => d,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let prepared = match prepare_from_descriptor(&descriptor, &spec) {
+        Ok(p) => p,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    match exec_prepared_sync(&prepared, &spec) {
+        Ok(out) => command_output_to_js(&ctx, out),
+        Err(e) => error_object(&ctx, &e),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_runner_output_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let (Some(desc_val), Some(spec_val)) = (args.0.first(), args.0.get(1)) else {
+            return Err(Exception::throw_type(
+                ctx,
+                "runner descriptor and spec required",
+            ));
+        };
+        let descriptor = match parse_runner_descriptor(ctx, desc_val)? {
+            Ok(d) => d,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        let spec = match build_spec_from_js(ctx, spec_val)?.and_then(|s| apply_runtime_env(ctx, s))
+        {
+            Ok(s) => s,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        dispatch_exec_worker(
+            ctx,
+            None,
+            move || {
+                let prepared = prepare_from_descriptor(&descriptor, &spec)?;
+                exec_prepared_sync(&prepared, &spec)
+            },
+            |ctx, res| match res {
+                Ok(out) => command_output_to_js(ctx, out),
+                Err(e) => error_object(ctx, &e),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_runner_status_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let (Some(desc_val), Some(spec_val)) = (args.0.first(), args.0.get(1)) else {
+        return Err(Exception::throw_type(
+            &ctx,
+            "runner descriptor and spec required",
+        ));
+    };
+    let descriptor = match parse_runner_descriptor(&ctx, desc_val)? {
+        Ok(d) => d,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let prepared = match prepare_from_descriptor(&descriptor, &spec) {
+        Ok(p) => p,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    match run_prepared_sync(&prepared, &spec) {
+        Ok(status) => command_status_to_js(&ctx, status),
+        Err(e) => error_object(&ctx, &e),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_runner_status_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let (Some(desc_val), Some(spec_val)) = (args.0.first(), args.0.get(1)) else {
+            return Err(Exception::throw_type(
+                ctx,
+                "runner descriptor and spec required",
+            ));
+        };
+        let descriptor = match parse_runner_descriptor(ctx, desc_val)? {
+            Ok(d) => d,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        let spec = match build_spec_from_js(ctx, spec_val)?.and_then(|s| apply_runtime_env(ctx, s))
+        {
+            Ok(s) => s,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        dispatch_exec_worker(
+            ctx,
+            None,
+            move || {
+                let prepared = prepare_from_descriptor(&descriptor, &spec)?;
+                run_prepared_sync(&prepared, &spec)
+            },
+            |ctx, res| match res {
+                Ok(status) => command_status_to_js(ctx, status),
+                Err(e) => error_object(ctx, &e),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_runner_spawn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let (Some(desc_val), Some(spec_val)) = (args.0.first(), args.0.get(1)) else {
+        return Err(Exception::throw_type(
+            &ctx,
+            "runner descriptor and spec required",
+        ));
+    };
+    let descriptor = match parse_runner_descriptor(&ctx, desc_val)? {
+        Ok(d) => d,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        if state.exec_children.borrow().is_full() {
+            let _ = &descriptor;
+            return error_object(
+                &ctx,
+                &ExecError::InvalidArgument {
+                    reason: "maximum number of open ChildProcess handles exceeded",
+                },
+            );
+        }
+    }
+    let prepared = match prepare_from_descriptor(&descriptor, &spec) {
+        Ok(p) => p,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let max_output_bytes = spec.get_max_output_bytes();
+    let timeout = spec.get_timeout();
+    let kill_signal = spec.get_kill_signal();
+    let kill_grace = spec.get_kill_grace();
+    let (mut spawned, guard) = match spawn_prepared(prepared, &spec) {
+        Ok(pair) => pair,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let pid = spawned.pid();
+    let stdin = spawned.take_stdin();
+    let stdout = spawned.take_stdout();
+    let stderr = spawned.take_stderr();
+    let inner = Arc::new(ChildInner {
+        max_output_bytes,
+        timeout,
+        kill_signal,
+        kill_grace,
+        child: Mutex::new(Some(spawned)),
+        stdin: Arc::new(Mutex::new(stdin)),
+        stdout: Arc::new(Mutex::new(stdout)),
+        stderr: Arc::new(Mutex::new(stderr)),
+        stdin_closed: AtomicBool::new(false),
+        disposed: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
+        io_slots: Mutex::new(HashMap::new()),
+        next_io: AtomicU64::new(1),
+        stdin_tokens: Mutex::new(Vec::new()),
+        runner_guard: Mutex::new(Some(guard)),
+    });
+    let (id, weak_table) = {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let Some(id) = state.exec_children.borrow_mut().insert(Arc::clone(&inner)) else {
+            inner.dispose_blocking();
+            return error_object(
+                &ctx,
+                &ExecError::InvalidArgument {
+                    reason: "maximum number of open ChildProcess handles exceeded",
+                },
+            );
+        };
+        (id, Rc::downgrade(&state.exec_children))
+    };
+    let handle = Class::instance(
+        ctx.clone(),
+        ChildProcessBrand {
+            id,
+            table: weak_table,
+        },
+    )?;
+    let out = ok_object(&ctx)?;
+    out.prop(
+        "handle",
+        Property::from(handle)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    out.prop(
+        "pid",
+        Property::from(f64::from(pid))
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    Ok(out)
 }
 
 fn host_which_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
@@ -4380,6 +5504,62 @@ impl ModuleDef for ExecModule {
         super::vael::export_builtin(ctx, exports, SPECIFIER, EXPORTS, false)
     }
 }
+
+/// Native module definition for `vael:exec/script` (native only).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct ExecScriptModule;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ModuleDef for ExecScriptModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in SCRIPT_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        super::vael::export_builtin(ctx, exports, SCRIPT_SPECIFIER, SCRIPT_EXPORTS, false)
+    }
+}
+
+macro_rules! runner_module_def {
+    ($name:ident, $spec:expr) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(super) struct $name;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        impl ModuleDef for $name {
+            fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+                for export in RUNNER_EXPORTS {
+                    declarations.declare(*export)?;
+                }
+                Ok(())
+            }
+
+            fn evaluate<'js>(
+                ctx: &Ctx<'js>,
+                exports: &rquickjs::module::Exports<'js>,
+            ) -> Result<()> {
+                super::vael::export_builtin(ctx, exports, $spec, RUNNER_EXPORTS, false)
+            }
+        }
+    };
+}
+
+runner_module_def!(ExecShModule, "vael:exec/sh");
+runner_module_def!(ExecBashModule, "vael:exec/bash");
+runner_module_def!(ExecPwshModule, "vael:exec/pwsh");
+runner_module_def!(ExecPowershellModule, "vael:exec/powershell");
+runner_module_def!(ExecCmdModule, "vael:exec/cmd");
+runner_module_def!(ExecPythonModule, "vael:exec/python");
+runner_module_def!(ExecUvModule, "vael:exec/uv");
+runner_module_def!(ExecNodeModule, "vael:exec/node");
+runner_module_def!(ExecDenoModule, "vael:exec/deno");
+runner_module_def!(ExecBunModule, "vael:exec/bun");
+runner_module_def!(ExecGoModule, "vael:exec/go");
+runner_module_def!(ExecDotnetModule, "vael:exec/dotnet");
+runner_module_def!(ExecRubyModule, "vael:exec/ruby");
 
 // Keep unused error code imports honest for exhaustive lint coverage.
 const _: fn(ExecErrorCode) -> &'static str = ExecErrorCode::as_str;

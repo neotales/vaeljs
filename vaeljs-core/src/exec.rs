@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 #[cfg(unix)]
@@ -36,13 +36,20 @@ use tokio::sync::Mutex as AsyncMutex;
 use vaeljs_std::exec::{
     CommandOutput, CommandSpec, CommandStatus, ExecError, FileLock, LockMode, LockOptions,
     MAX_OUTPUT_BYTES, Signal, SpawnedChild, StdioMode, env_var, exec_sync, expand_env_path,
-    is_executable_file, run_sync, spawn, which, which_all,
+    is_executable_file, run_sync, spawn, split_command_line, which, which_all,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use vaeljs_std::exec::{
+    PreparedRunnerCommand, RunnerInputKind, ScriptExecution, ScriptOptions, ScriptRunner,
+    exec_prepared_sync, exec_script, exec_script_file, parse_script,
+    prepare_runner_command_with_spec, preview_runner_command, run_prepared_sync, spawn_prepared,
 };
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 const MAX_EXEC_ARGS: usize = 16_384;
 const MAX_ENV_ENTRIES: usize = 4_096;
 const MAX_OPEN_CHILDREN: usize = 256;
+const MAX_SCRIPT_IN_FLIGHT: usize = 16;
 const MAX_OPEN_LOCKS: usize = 1_024;
 const DEFAULT_READ_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -93,6 +100,13 @@ struct ExecCounts {
 struct ExecState {
     driver: Option<tokio::runtime::Handle>,
     counts: Arc<ExecCounts>,
+    /// In-flight asynchronous `vael:exec/script` executions (background
+    /// workers included until their blocking thread actually finishes).
+    script_in_flight: Arc<AtomicUsize>,
+    /// Cooperative cancellation flags for in-flight script executions,
+    /// keyed by the id handed to JS from `op_vael_exec_script_begin_cancel`.
+    script_cancels: StdMutex<HashMap<u32, Arc<AtomicBool>>>,
+    next_script_cancel: AtomicU32,
 }
 
 impl ExecState {
@@ -100,7 +114,23 @@ impl ExecState {
         Self {
             driver: tokio::runtime::Handle::try_current().ok(),
             counts: Arc::new(ExecCounts::default()),
+            script_in_flight: Arc::new(AtomicUsize::new(0)),
+            script_cancels: StdMutex::new(HashMap::new()),
+            next_script_cancel: AtomicU32::new(1),
         }
+    }
+}
+
+/// Releases one in-flight async script slot when the worker closure
+/// finishes, panics, or is dropped unrun (dispatch failure), so the slot
+/// can never leak past the bound.
+struct ScriptInFlightGuard {
+    slot: Arc<AtomicUsize>,
+}
+
+impl Drop for ScriptInFlightGuard {
+    fn drop(&mut self) {
+        self.slot.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -146,6 +176,10 @@ struct ChildInner {
     next_io: AtomicU64,
     /// Stdin write tokens. `closeStdin` cancels these and does not signal waiters.
     stdin_tokens: StdMutex<Vec<Arc<AtomicBool>>>,
+    /// Prepared runner temp-file guard, held across the child lifetime for
+    /// `vael:exec/<runner>` spawns; released on reap/dispose. Native only.
+    #[cfg(not(target_arch = "wasm32"))]
+    runner_guard: StdMutex<Option<PreparedRunnerCommand>>,
 }
 
 struct IoTokenGuard {
@@ -185,6 +219,8 @@ impl Drop for ChildProcessResource {
         {
             escalate_dispose(&mut child, self.inner.kill_signal, self.inner.kill_grace);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        release_runner_guard(&self.inner);
         if let Ok(mut stdin_guard) = self.inner.stdin.try_lock() {
             drop(stdin_guard.take());
         }
@@ -259,6 +295,39 @@ fn apply_runtime_env(
 )))]
 fn apply_runtime_env(_state: &OpState, spec: CommandSpec) -> Result<CommandSpec, ExecBindingError> {
     Ok(spec)
+}
+
+/// Worker-env snapshot for `vael:exec/script`, mirroring [`apply_runtime_env`]
+/// on `Command`: the script runner is seeded from this block alone and never
+/// reads the ambient host process environment.
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+#[cfg(not(target_arch = "wasm32"))]
+fn script_env_base(state: &OpState) -> Option<BTreeMap<String, String>> {
+    state
+        .try_borrow::<crate::runtime::WorkerEnvStore>()
+        .map(|store| store.entries_snapshot().into_iter().collect())
+}
+
+#[cfg(not(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+)))]
+#[cfg(not(target_arch = "wasm32"))]
+fn script_env_base(_state: &OpState) -> Option<BTreeMap<String, String>> {
+    None
 }
 
 fn response_obj<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
@@ -1272,10 +1341,15 @@ enum ExecOpOutcome {
     Unit,
     Output(CommandOutput),
     Status(CommandStatus),
+    #[cfg(not(target_arch = "wasm32"))]
+    Script(ScriptExecution),
     Bytes(Vec<u8>),
     WhichOne(Option<String>),
     WhichAll(Vec<String>),
-    LockCreated { rid: ResourceId, mode: &'static str },
+    LockCreated {
+        rid: ResourceId,
+        mode: &'static str,
+    },
     Err(ExecBindingError),
 }
 
@@ -1301,6 +1375,14 @@ impl<'a> ToV8<'a> for ExecOpOutcome {
                 let val = command_status_to_v8(scope, &status);
                 set(scope, obj, "value", val.into());
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Script(out) => match script_output_to_v8(scope, out) {
+                Ok(val) => {
+                    set_bool(scope, obj, "ok", true);
+                    set(scope, obj, "value", val.into());
+                }
+                Err(err) => set_failure(scope, obj, &err),
+            },
             Self::Bytes(bytes) => match bytes_to_v8(scope, bytes) {
                 Ok(val) => {
                     set_bool(scope, obj, "ok", true);
@@ -1342,6 +1424,11 @@ impl<'a> ToV8<'a> for ExecOpOutcome {
 // ---------------------------------------------------------------------------
 // Eager Command builder validation ops
 // ---------------------------------------------------------------------------
+
+#[op2(fast)]
+fn op_vael_exec_is_proxy(value: v8::Local<v8::Value>) -> bool {
+    value.is_proxy()
+}
 
 #[op2]
 fn op_vael_exec_validate_program<'s>(
@@ -1894,6 +1981,37 @@ fn op_vael_exec_parse_command_options<'s>(
                 }
                 Ok(())
             }
+            "shellArgs" => {
+                if !val.is_undefined() {
+                    let vs = read_string_array(
+                        scope,
+                        val,
+                        "options.shellArgs must be an array of strings",
+                    )?;
+                    let items: Vec<v8::Local<'s, v8::Value>> = vs
+                        .iter()
+                        .map(|s| {
+                            v8::String::new(scope, s)
+                                .map(Into::into)
+                                .unwrap_or_else(|| v8::String::empty(scope).into())
+                        })
+                        .collect();
+                    let arr = v8::Array::new_with_elements(scope, &items);
+                    set(scope, out, "shellArgs", arr.into());
+                }
+                Ok(())
+            }
+            "inheritStdio" => {
+                if !val.is_undefined() {
+                    if !val.is_boolean() {
+                        return Err(ExecBindingError::Type(
+                            "options.inheritStdio must be a boolean",
+                        ));
+                    }
+                    set_bool(scope, out, "inheritStdio", val.boolean_value(scope));
+                }
+                Ok(())
+            }
             "signal" => Ok(()),
             "log" => {
                 if !val.is_undefined() {
@@ -2302,6 +2420,8 @@ fn op_vael_exec_spawn<'s>(
         io_slots: StdMutex::new(HashMap::new()),
         next_io: AtomicU64::new(1),
         stdin_tokens: StdMutex::new(Vec::new()),
+        #[cfg(not(target_arch = "wasm32"))]
+        runner_guard: StdMutex::new(None),
     });
 
     let rid = state
@@ -2312,6 +2432,16 @@ fn op_vael_exec_spawn<'s>(
     set_number(scope, obj, "id", f64::from(rid));
     set_number(scope, obj, "pid", f64::from(pid));
     obj.into()
+}
+
+/// Drops the runner temp-file guard once the child has been reaped.
+#[cfg(not(target_arch = "wasm32"))]
+fn release_runner_guard(inner: &ChildInner) {
+    if let Ok(mut guard) = inner.runner_guard.lock()
+        && let Some(prepared) = guard.take()
+    {
+        drop(prepared);
+    }
 }
 
 fn cancel_registered(tokens: &StdMutex<Vec<Arc<AtomicBool>>>) {
@@ -2895,6 +3025,8 @@ fn op_vael_exec_child_try_wait<'s>(
     match child.try_wait() {
         // `try_wait` refuses to reap while the termination latch is set.
         Ok(Some(status)) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            release_runner_guard(&inner);
             set_bool(scope, obj, "ok", true);
             let val = command_status_to_v8(scope, &status);
             set(scope, obj, "value", val.into());
@@ -2926,6 +3058,8 @@ async fn op_vael_exec_child_wait(
     } else {
         Some(Duration::from_millis(u64::from(timeout_ms)))
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let release_inner = Arc::clone(&inner);
     let join = match spawn_blocking_work(&state, move || {
         wait_child_inner_blocking(&inner, timeout_override, &cancel)
     }) {
@@ -2933,8 +3067,19 @@ async fn op_vael_exec_child_wait(
         Err(err) => return ExecOpOutcome::Err(err),
     };
     match join.await {
-        Ok(Ok(status)) => ExecOpOutcome::Status(status),
-        Ok(Err(err)) => ExecOpOutcome::Err(ExecBindingError::from(err)),
+        Ok(Ok(status)) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            release_runner_guard(&release_inner);
+            ExecOpOutcome::Status(status)
+        }
+        Ok(Err(err)) => {
+            // Errored waits that already reaped the child (Aborted,
+            // OutputTooLarge, OutputBudgetExceeded, disposed) must still
+            // release the runner temp-file guard deterministically.
+            #[cfg(not(target_arch = "wasm32"))]
+            release_runner_guard(&release_inner);
+            ExecOpOutcome::Err(ExecBindingError::from(err))
+        }
         Err(_) => ExecOpOutcome::Err(ExecBindingError::from(ExecError::Io {
             context: "wait for child process",
             source: io::Error::other("child wait task panicked or was cancelled"),
@@ -3483,6 +3628,8 @@ async fn op_vael_exec_child_output(
         .and_then(|d| Instant::now().checked_add(d));
 
     let (cancel, _guard) = begin_io_token(&inner, false, u64::from(op_id));
+    #[cfg(not(target_arch = "wasm32"))]
+    let release_inner = Arc::clone(&inner);
     let join = match spawn_blocking_work(&state, move || {
         let max_bytes = opts.max_output_bytes.unwrap_or(inner.max_output_bytes);
         let out_exceeded = Arc::new(AtomicBool::new(false));
@@ -3625,8 +3772,19 @@ async fn op_vael_exec_child_output(
     };
 
     match join.await {
-        Ok(Ok(out)) => ExecOpOutcome::Output(out),
-        Ok(Err(err)) => ExecOpOutcome::Err(ExecBindingError::from(err)),
+        Ok(Ok(out)) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            release_runner_guard(&release_inner);
+            ExecOpOutcome::Output(out)
+        }
+        Ok(Err(err)) => {
+            // Same release discipline as `wait`: errored paths that reaped
+            // the child (Aborted/OutputTooLarge/OutputBudgetExceeded) drop
+            // the runner temp-file guard here instead of leaking it.
+            #[cfg(not(target_arch = "wasm32"))]
+            release_runner_guard(&release_inner);
+            ExecOpOutcome::Err(ExecBindingError::from(err))
+        }
         Err(_) => ExecOpOutcome::Err(ExecBindingError::from(ExecError::Io {
             context: "wait_with_output child process",
             source: io::Error::other("child output task panicked or was cancelled"),
@@ -3660,6 +3818,8 @@ async fn op_vael_exec_child_dispose(
     }) {
         let _ = join.await;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    release_runner_guard(&resource.inner);
     if let Ok(mut g) = resource.inner.stdin.try_lock() {
         drop(g.take());
     }
@@ -3672,6 +3832,919 @@ async fn op_vael_exec_child_dispose(
     // `resource` drops here and decrements `open_children` (child already taken & reaped).
     drop(resource);
     ExecOpOutcome::Unit
+}
+
+// ---------------------------------------------------------------------------
+// split_command_line / script / runner ops (native script+runners)
+// ---------------------------------------------------------------------------
+
+#[op2]
+fn op_vael_exec_split_command_line<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    let res = copy_strict_string(scope, value, "command line must be a string")
+        .and_then(|s| split_command_line(&s).map_err(ExecBindingError::from));
+    match res {
+        Ok(tokens) => {
+            set_bool(scope, obj, "ok", true);
+            let items: Vec<v8::Local<'s, v8::Value>> = tokens
+                .iter()
+                .map(|s| {
+                    v8::String::new(scope, s)
+                        .map(Into::into)
+                        .unwrap_or_else(|| v8::String::empty(scope).into())
+                })
+                .collect();
+            let arr = v8::Array::new_with_elements(scope, &items);
+            set(scope, obj, "value", arr.into());
+        }
+        Err(err) => set_failure(scope, obj, &err),
+    }
+    obj.into()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn script_output_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    out: ScriptExecution,
+) -> Result<v8::Local<'s, v8::Object>, ExecBindingError> {
+    let success = out.is_ok();
+    // Charge the aggregate script output against the process-wide budget
+    // BEFORE transferring either buffer into V8; both JS buffers retain the
+    // same hold (Arc clones never double-charge).
+    let total = out.stdout.len().saturating_add(out.stderr.len());
+    let hold = vaeljs_std::exec::OutputBudgetHold::charge(total).map_err(ExecBindingError::from)?;
+    let holds = vec![Arc::new(hold)];
+    let stdout = bytes_to_v8_with_budget(scope, out.stdout, holds.clone())?;
+    let stderr = bytes_to_v8_with_budget(scope, out.stderr, holds)?;
+    let obj = response_obj(scope);
+    set_number(scope, obj, "code", f64::from(out.code));
+    set(scope, obj, "stdout", stdout);
+    set(scope, obj, "stderr", stderr);
+    set_bool(scope, obj, "stdoutTruncated", out.stdout_truncated);
+    set_bool(scope, obj, "stderrTruncated", out.stderr_truncated);
+    set_bool(scope, obj, "timedOut", out.timed_out);
+    set_bool(scope, obj, "success", success);
+    let env_items: Vec<v8::Local<'s, v8::Value>> = out
+        .env
+        .iter()
+        .take(MAX_ENV_ENTRIES)
+        .map(|(k, v)| {
+            let ks = v8::String::new(scope, k)
+                .map(Into::into)
+                .unwrap_or_else(|| v8::String::empty(scope).into());
+            let vs = v8::String::new(scope, v)
+                .map(Into::into)
+                .unwrap_or_else(|| v8::String::empty(scope).into());
+            v8::Array::new_with_elements(scope, &[ks, vs]).into()
+        })
+        .collect();
+    let env_arr = v8::Array::new_with_elements(scope, &env_items);
+    set(scope, obj, "envPairs", env_arr.into());
+    Ok(obj)
+}
+
+/// Parsed script descriptor: exactly one of `source` / `file` plus options.
+#[cfg(not(target_arch = "wasm32"))]
+struct ScriptDescriptor {
+    source: Option<String>,
+    file: Option<String>,
+    options: ScriptOptions,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_script_descriptor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<ScriptDescriptor, ExecBindingError> {
+    let mut source: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut options = ScriptOptions::default();
+    visit_plain_object_own(
+        scope,
+        value,
+        "script descriptor must be a plain object",
+        |scope, key, val| match key {
+            "source" => {
+                if !val.is_undefined() {
+                    source = Some(copy_strict_string(
+                        scope,
+                        val,
+                        "script source must be a string",
+                    )?);
+                }
+                Ok(())
+            }
+            "file" => {
+                if !val.is_undefined() {
+                    file = Some(copy_strict_string(
+                        scope,
+                        val,
+                        "script file must be a string",
+                    )?);
+                }
+                Ok(())
+            }
+            "cwd" => {
+                if !val.is_undefined() {
+                    options.cwd = Some(PathBuf::from(copy_strict_string(
+                        scope,
+                        val,
+                        "options.cwd must be a string",
+                    )?));
+                }
+                Ok(())
+            }
+            "clearEnv" => {
+                if !val.is_undefined() {
+                    if !val.is_boolean() {
+                        return Err(ExecBindingError::Type("options.clearEnv must be a boolean"));
+                    }
+                    options.clear_env = val.boolean_value(scope);
+                }
+                Ok(())
+            }
+            "envOps" => {
+                if !val.is_undefined() {
+                    if !val.is_array() || val.is_proxy() {
+                        return Err(ExecBindingError::Type("envOps must be an array"));
+                    }
+                    let arr = v8::Local::<v8::Array>::try_from(val)
+                        .map_err(|_| ExecBindingError::Type("envOps must be an array"))?;
+                    let arr_obj: v8::Local<'_, v8::Object> = arr.into();
+                    if arr.length() as usize > MAX_ENV_ENTRIES {
+                        return Err(ExecBindingError::Type("envOps exceeds maximum entry count"));
+                    }
+                    for i in 0..arr.length() {
+                        let idx_num = v8::Integer::new_from_unsigned(scope, i);
+                        let Some(k_str) = idx_num.to_string(scope) else {
+                            return Err(ExecBindingError::Type("invalid envOp"));
+                        };
+                        let Some(desc_val) =
+                            arr_obj.get_own_property_descriptor(scope, k_str.into())
+                        else {
+                            return Err(ExecBindingError::Type("invalid envOp"));
+                        };
+                        let Ok(desc) = v8::Local::<v8::Object>::try_from(desc_val) else {
+                            return Err(ExecBindingError::Type("invalid envOp"));
+                        };
+                        let Some(entry_val) = own_descriptor_field(scope, desc, "value")? else {
+                            return Err(ExecBindingError::Type("invalid envOp"));
+                        };
+                        if !entry_val.is_array() {
+                            return Err(ExecBindingError::Type("invalid envOp"));
+                        }
+                        let entry = v8::Local::<v8::Array>::try_from(entry_val)
+                            .map_err(|_| ExecBindingError::Type("invalid envOp"))?;
+                        let entry_obj: v8::Local<'_, v8::Object> = entry.into();
+                        let read_idx =
+                            |idx: u32| -> Result<v8::Local<'_, v8::Value>, ExecBindingError> {
+                                let n = v8::Integer::new_from_unsigned(scope, idx);
+                                let ks = n
+                                    .to_string(scope)
+                                    .ok_or(ExecBindingError::Type("invalid envOp"))?;
+                                let dv = entry_obj
+                                    .get_own_property_descriptor(scope, ks.into())
+                                    .ok_or(ExecBindingError::Type("invalid envOp"))?;
+                                let d = v8::Local::<v8::Object>::try_from(dv)
+                                    .map_err(|_| ExecBindingError::Type("invalid envOp"))?;
+                                own_descriptor_field(scope, d, "value")?
+                                    .ok_or(ExecBindingError::Type("invalid envOp"))
+                            };
+                        let op_kind =
+                            copy_strict_string(scope, read_idx(0)?, "invalid envOp kind")?;
+                        let k =
+                            copy_strict_string(scope, read_idx(1)?, "env key must be a string")?;
+                        if op_kind == "set" {
+                            let v = copy_strict_string(
+                                scope,
+                                read_idx(2)?,
+                                "env value must be a string",
+                            )?;
+                            options.env.push((k, v));
+                        } else if op_kind == "remove" {
+                            options.env_remove.push(k);
+                        } else {
+                            return Err(ExecBindingError::Type("invalid envOp kind"));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "args" => {
+                if !val.is_undefined() {
+                    options.args =
+                        read_string_array(scope, val, "options.args must be an array of strings")?;
+                }
+                Ok(())
+            }
+            "timeoutMs" => {
+                if !val.is_undefined() {
+                    options.timeout = Some(parse_positive_duration_ms(
+                        scope,
+                        val,
+                        "options.timeoutMs must be a number",
+                        "timeoutMs must be greater than zero",
+                    )?);
+                }
+                Ok(())
+            }
+            "maxOutputBytes" => {
+                if !val.is_undefined() {
+                    options.max_output_bytes = Some(parse_max_output_bytes(scope, val)?);
+                }
+                Ok(())
+            }
+            "inheritStdio" => {
+                if !val.is_undefined() {
+                    if !val.is_boolean() {
+                        return Err(ExecBindingError::Type(
+                            "options.inheritStdio must be a boolean",
+                        ));
+                    }
+                    options.inherit_stdio = val.boolean_value(scope);
+                }
+                Ok(())
+            }
+            _ => Err(ExecBindingError::Type("unknown script descriptor field")),
+        },
+    )?;
+    if source.is_some() == file.is_some() {
+        return Err(ExecBindingError::Type(
+            "script descriptor needs exactly one of source or file",
+        ));
+    }
+    Ok(ScriptDescriptor {
+        source,
+        file,
+        options,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ScriptDescriptorArg(Result<ScriptDescriptor, ExecBindingError>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> FromV8<'a> for ScriptDescriptorArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_script_descriptor(scope, value)))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_script_descriptor(
+    descriptor: &ScriptDescriptor,
+) -> Result<ScriptExecution, ExecBindingError> {
+    descriptor
+        .options
+        .validate()
+        .map_err(ExecBindingError::from)?;
+    if let Some(file) = &descriptor.file {
+        exec_script_file(Path::new(file), &descriptor.options).map_err(ExecBindingError::from)
+    } else if let Some(source) = &descriptor.source {
+        exec_script(source, &descriptor.options).map_err(ExecBindingError::from)
+    } else {
+        Err(ExecBindingError::Type(
+            "script descriptor needs source or file",
+        ))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+fn op_vael_exec_script_validate<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    let res = copy_strict_string(scope, value, "script source must be a string")
+        .and_then(|source| parse_script(&source).map_err(ExecBindingError::from));
+    match res {
+        Ok(()) => set_bool(scope, obj, "ok", true),
+        Err(err) => set_failure(scope, obj, &err),
+    }
+    obj.into()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+fn op_vael_exec_script_output_sync<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[scoped] descriptor: ScriptDescriptorArg,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    let mut descriptor = match descriptor.0 {
+        Ok(d) => d,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    if !descriptor.options.clear_env {
+        descriptor.options.env_base = script_env_base(state);
+    }
+    match run_script_descriptor(&descriptor) {
+        Ok(out) => match script_output_to_v8(scope, out) {
+            Ok(val) => {
+                set_bool(scope, obj, "ok", true);
+                set(scope, obj, "value", val.into());
+            }
+            Err(err) => set_failure(scope, obj, &err),
+        },
+        Err(err) => set_failure(scope, obj, &err),
+    }
+    obj.into()
+}
+
+/// Allocates a cooperative cancellation slot for one async script run.
+/// Returns `{ ok, id }`; JS passes the id to
+/// `op_vael_exec_script_output_async` and to
+/// `op_vael_exec_script_cancel` when its `AbortSignal` fires.
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+fn op_vael_exec_script_begin_cancel<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    let id = state
+        .try_borrow::<ExecState>()
+        .map(|exec_state| {
+            let id = exec_state.next_script_cancel.fetch_add(1, Ordering::AcqRel);
+            let id = if id == 0 {
+                exec_state.next_script_cancel.fetch_add(1, Ordering::AcqRel)
+            } else {
+                id
+            };
+            if let Ok(mut cancels) = exec_state.script_cancels.lock() {
+                cancels.insert(id, Arc::new(AtomicBool::new(false)));
+            }
+            id
+        })
+        .unwrap_or(0);
+    set_bool(scope, obj, "ok", true);
+    set_number(scope, obj, "id", f64::from(id));
+    obj.into()
+}
+
+/// Flips the cooperative cancellation flag registered by
+/// `op_vael_exec_script_begin_cancel`. The async op observes the flag and
+/// rejects promptly with `VAEL_EXEC_ABORTED`; the blocking runner (which has
+/// no external cancel handle upstream) finishes under its own timeout in
+/// the background under the in-flight bound.
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+fn op_vael_exec_script_cancel<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[smi] cancel_id: u32,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    if let Some(exec_state) = state.try_borrow::<ExecState>()
+        && let Ok(cancels) = exec_state.script_cancels.lock()
+        && let Some(flag) = cancels.get(&cancel_id)
+    {
+        flag.store(true, Ordering::Release);
+    }
+    set_bool(scope, obj, "ok", true);
+    obj.into()
+}
+
+/// Drops a cancellation slot allocated by `op_vael_exec_script_begin_cancel`.
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+fn op_vael_exec_script_end_cancel<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[smi] cancel_id: u32,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    if cancel_id != 0
+        && let Some(exec_state) = state.try_borrow::<ExecState>()
+        && let Ok(mut cancels) = exec_state.script_cancels.lock()
+    {
+        cancels.remove(&cancel_id);
+    }
+    set_bool(scope, obj, "ok", true);
+    obj.into()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+async fn op_vael_exec_script_output_async(
+    state: Rc<RefCell<OpState>>,
+    #[scoped] descriptor: ScriptDescriptorArg,
+    #[smi] cancel_id: u32,
+) -> ExecOpOutcome {
+    let mut descriptor = match descriptor.0 {
+        Ok(d) => d,
+        Err(err) => return ExecOpOutcome::Err(err),
+    };
+    let (cancel_flag, in_flight_slot) = {
+        let borrowed = state.borrow();
+        if !descriptor.options.clear_env {
+            descriptor.options.env_base = script_env_base(&borrowed);
+        }
+        let flag = if cancel_id == 0 {
+            None
+        } else {
+            borrowed.try_borrow::<ExecState>().and_then(|exec_state| {
+                exec_state
+                    .script_cancels
+                    .lock()
+                    .ok()
+                    .and_then(|cancels| cancels.get(&cancel_id).map(Arc::clone))
+            })
+        };
+        let slot = borrowed
+            .try_borrow::<ExecState>()
+            .map(|exec_state| Arc::clone(&exec_state.script_in_flight))
+            .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
+        (flag, slot)
+    };
+    descriptor.options.cancel = cancel_flag.clone();
+    // In-flight bound: the slot is released by the blocking thread itself
+    // when the runner actually finishes, so an aborted JS promise never
+    // leaks an unbounded background worker past the bound.
+    if in_flight_slot.fetch_add(1, Ordering::AcqRel) >= MAX_SCRIPT_IN_FLIGHT {
+        in_flight_slot.fetch_sub(1, Ordering::AcqRel);
+        return ExecOpOutcome::Err(ExecBindingError::invalid_arg(
+            "maximum number of in-flight script executions exceeded",
+        ));
+    }
+    // The RAII guard moves into the worker closure: it releases the slot
+    // when the runner finishes, and also when the closure is dropped
+    // unrun on dispatch failure (or unwinds on panic). The error branch
+    // below must not decrement again — the dropped closure already did.
+    let guard = ScriptInFlightGuard {
+        slot: Arc::clone(&in_flight_slot),
+    };
+    let join = match spawn_blocking_work(&state, move || {
+        let _guard = guard;
+        run_script_descriptor(&descriptor)
+    }) {
+        Ok(h) => h,
+        Err(err) => return ExecOpOutcome::Err(err),
+    };
+    tokio::pin!(join);
+    loop {
+        tokio::select! {
+            biased;
+            result = join.as_mut() => {
+                return match result {
+                    Ok(Ok(out)) => ExecOpOutcome::Script(out),
+                    Ok(Err(err)) => ExecOpOutcome::Err(err),
+                    Err(_) => ExecOpOutcome::Err(ExecBindingError::from(ExecError::Io {
+                        context: "script worker task",
+                        source: io::Error::other("script worker task panicked or was cancelled"),
+                    })),
+                };
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                if cancel_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return ExecOpOutcome::Err(ExecBindingError::from(ExecError::Aborted));
+                }
+            }
+        }
+    }
+}
+
+/// Parsed runner descriptor.
+#[cfg(not(target_arch = "wasm32"))]
+struct RunnerDescriptor {
+    runner: ScriptRunner,
+    kind: RunnerInputKind,
+    input: String,
+    args: Vec<String>,
+    shell_args: Option<Vec<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_runner_descriptor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<RunnerDescriptor, ExecBindingError> {
+    let mut runner_name: Option<String> = None;
+    let mut kind_name: Option<String> = None;
+    let mut input: Option<String> = None;
+    let mut args: Vec<String> = Vec::new();
+    let mut shell_args: Option<Vec<String>> = None;
+    visit_plain_object_own(
+        scope,
+        value,
+        "runner descriptor must be a plain object",
+        |scope, key, val| match key {
+            "runner" => {
+                if !val.is_undefined() {
+                    runner_name = Some(copy_strict_string(scope, val, "runner must be a string")?);
+                }
+                Ok(())
+            }
+            "kind" => {
+                if !val.is_undefined() {
+                    kind_name = Some(copy_strict_string(
+                        scope,
+                        val,
+                        "runner kind must be a string",
+                    )?);
+                }
+                Ok(())
+            }
+            "input" => {
+                if !val.is_undefined() {
+                    input = Some(copy_strict_string(
+                        scope,
+                        val,
+                        "runner input must be a string",
+                    )?);
+                }
+                Ok(())
+            }
+            "args" => {
+                if !val.is_undefined() {
+                    args =
+                        read_string_array(scope, val, "runner args must be an array of strings")?;
+                }
+                Ok(())
+            }
+            "shellArgs" => {
+                if !val.is_undefined() && !val.is_null() {
+                    shell_args = Some(read_string_array(
+                        scope,
+                        val,
+                        "runner shellArgs must be an array of strings",
+                    )?);
+                }
+                Ok(())
+            }
+            _ => Err(ExecBindingError::Type("unknown runner descriptor field")),
+        },
+    )?;
+    let runner = runner_name
+        .as_deref()
+        .and_then(ScriptRunner::parse)
+        .ok_or(ExecBindingError::invalid_arg("unknown script runner"))?;
+    let kind = kind_name
+        .as_deref()
+        .and_then(RunnerInputKind::parse)
+        .ok_or(ExecBindingError::invalid_arg("unknown runner input kind"))?;
+    Ok(RunnerDescriptor {
+        runner,
+        kind,
+        input: input.unwrap_or_default(),
+        args,
+        shell_args,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RunnerDescriptorArg(Result<RunnerDescriptor, ExecBindingError>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> FromV8<'a> for RunnerDescriptorArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_runner_descriptor(scope, value)))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_from_descriptor(
+    descriptor: &RunnerDescriptor,
+    spec: &CommandSpec,
+) -> Result<PreparedRunnerCommand, ExecBindingError> {
+    prepare_runner_command_with_spec(
+        descriptor.runner,
+        descriptor.kind,
+        &descriptor.input,
+        &descriptor.args,
+        descriptor.shell_args.as_deref(),
+        spec,
+    )
+    .map_err(|err| ExecBindingError::exec(err, Some(descriptor.runner.as_str().to_owned()), false))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+fn op_vael_exec_runner_preview<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    #[scoped] descriptor: RunnerDescriptorArg,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    let descriptor = match descriptor.0 {
+        Ok(d) => d,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    // Preview is pure: it materializes nothing on disk and emits synthetic
+    // `<inline-script.*>` placeholders for temp-file-backed inline scripts.
+    match preview_runner_command(
+        descriptor.runner,
+        descriptor.kind,
+        &descriptor.input,
+        &descriptor.args,
+        descriptor.shell_args.as_deref(),
+    ) {
+        Ok(tokens) => {
+            set_bool(scope, obj, "ok", true);
+            let items: Vec<v8::Local<'s, v8::Value>> = tokens
+                .iter()
+                .map(|s| {
+                    v8::String::new(scope, s)
+                        .map(Into::into)
+                        .unwrap_or_else(|| v8::String::empty(scope).into())
+                })
+                .collect();
+            let arr = v8::Array::new_with_elements(scope, &items);
+            set(scope, obj, "value", arr.into());
+        }
+        Err(err) => set_failure(
+            scope,
+            obj,
+            &ExecBindingError::exec(err, Some(descriptor.runner.as_str().to_owned()), false),
+        ),
+    }
+    obj.into()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+fn op_vael_exec_runner_output_sync<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[scoped] descriptor: RunnerDescriptorArg,
+    spec_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    let descriptor = match descriptor.0 {
+        Ok(d) => d,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    let spec =
+        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
+            Ok(s) => s,
+            Err(err) => {
+                set_failure(scope, obj, &err);
+                return obj.into();
+            }
+        };
+    let prepared = match prepare_from_descriptor(&descriptor, &spec) {
+        Ok(p) => p,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    match exec_prepared_sync(&prepared, &spec) {
+        Ok(out) => match command_output_to_v8(scope, out) {
+            Ok(val) => {
+                set_bool(scope, obj, "ok", true);
+                set(scope, obj, "value", val.into());
+            }
+            Err(err) => set_failure(scope, obj, &err),
+        },
+        Err(err) => set_failure(
+            scope,
+            obj,
+            &ExecBindingError::exec(err, Some(prepared.program()), true),
+        ),
+    }
+    obj.into()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+async fn op_vael_exec_runner_output_async(
+    state: Rc<RefCell<OpState>>,
+    #[scoped] descriptor: RunnerDescriptorArg,
+    #[scoped] spec: CommandSpecArg,
+) -> ExecOpOutcome {
+    let descriptor = match descriptor.0 {
+        Ok(d) => d,
+        Err(err) => return ExecOpOutcome::Err(err),
+    };
+    let spec = match spec.0.and_then(|s| {
+        let borrowed = state.borrow();
+        apply_runtime_env(&borrowed, s)
+    }) {
+        Ok(s) => s,
+        Err(err) => return ExecOpOutcome::Err(err),
+    };
+    let join = match spawn_blocking_work(&state, move || {
+        let prepared = prepare_from_descriptor(&descriptor, &spec)?;
+        let program = prepared.program();
+        exec_prepared_sync(&prepared, &spec)
+            .map_err(|err| ExecBindingError::exec(err, Some(program), true))
+        // `prepared` drops when this closure returns.
+    }) {
+        Ok(h) => h,
+        Err(err) => return ExecOpOutcome::Err(err),
+    };
+    match join.await {
+        Ok(Ok(out)) => ExecOpOutcome::Output(out),
+        Ok(Err(err)) => ExecOpOutcome::Err(err),
+        Err(_) => ExecOpOutcome::Err(ExecBindingError::from(ExecError::Io {
+            context: "runner worker task",
+            source: io::Error::other("runner worker task panicked or was cancelled"),
+        })),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+fn op_vael_exec_runner_status_sync<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[scoped] descriptor: RunnerDescriptorArg,
+    spec_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    let descriptor = match descriptor.0 {
+        Ok(d) => d,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    let spec =
+        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
+            Ok(s) => s,
+            Err(err) => {
+                set_failure(scope, obj, &err);
+                return obj.into();
+            }
+        };
+    let prepared = match prepare_from_descriptor(&descriptor, &spec) {
+        Ok(p) => p,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    match run_prepared_sync(&prepared, &spec) {
+        Ok(status) => {
+            set_bool(scope, obj, "ok", true);
+            let val = command_status_to_v8(scope, &status);
+            set(scope, obj, "value", val.into());
+        }
+        Err(err) => set_failure(
+            scope,
+            obj,
+            &ExecBindingError::exec(err, Some(prepared.program()), true),
+        ),
+    }
+    obj.into()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+async fn op_vael_exec_runner_status_async(
+    state: Rc<RefCell<OpState>>,
+    #[scoped] descriptor: RunnerDescriptorArg,
+    #[scoped] spec: CommandSpecArg,
+) -> ExecOpOutcome {
+    let descriptor = match descriptor.0 {
+        Ok(d) => d,
+        Err(err) => return ExecOpOutcome::Err(err),
+    };
+    let spec = match spec.0.and_then(|s| {
+        let borrowed = state.borrow();
+        apply_runtime_env(&borrowed, s)
+    }) {
+        Ok(s) => s,
+        Err(err) => return ExecOpOutcome::Err(err),
+    };
+    let join = match spawn_blocking_work(&state, move || {
+        let prepared = prepare_from_descriptor(&descriptor, &spec)?;
+        let program = prepared.program();
+        run_prepared_sync(&prepared, &spec)
+            .map_err(|err| ExecBindingError::exec(err, Some(program), true))
+    }) {
+        Ok(h) => h,
+        Err(err) => return ExecOpOutcome::Err(err),
+    };
+    match join.await {
+        Ok(Ok(status)) => ExecOpOutcome::Status(status),
+        Ok(Err(err)) => ExecOpOutcome::Err(err),
+        Err(_) => ExecOpOutcome::Err(ExecBindingError::from(ExecError::Io {
+            context: "runner worker task",
+            source: io::Error::other("runner worker task panicked or was cancelled"),
+        })),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[op2]
+fn op_vael_exec_runner_spawn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[scoped] descriptor: RunnerDescriptorArg,
+    spec_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response_obj(scope);
+    let descriptor = match descriptor.0 {
+        Ok(d) => d,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    let spec =
+        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
+            Ok(s) => s,
+            Err(err) => {
+                set_failure(scope, obj, &err);
+                return obj.into();
+            }
+        };
+    // The open-children bound is charged BEFORE materializing any runner
+    // temp script, so a rejected spawn never touches the filesystem.
+    let counts = state
+        .try_borrow::<ExecState>()
+        .map(|s| Arc::clone(&s.counts))
+        .unwrap_or_default();
+    let prev = counts.open_children.fetch_add(1, Ordering::Relaxed);
+    if prev >= MAX_OPEN_CHILDREN {
+        counts.open_children.fetch_sub(1, Ordering::Relaxed);
+        set_failure(
+            scope,
+            obj,
+            &ExecBindingError::invalid_arg("maximum number of open ChildProcess handles exceeded"),
+        );
+        return obj.into();
+    }
+    let prepared = match prepare_from_descriptor(&descriptor, &spec) {
+        Ok(p) => p,
+        Err(err) => {
+            counts.open_children.fetch_sub(1, Ordering::Relaxed);
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    let (mut spawned, guard) = match spawn_prepared(prepared, &spec) {
+        Ok(pair) => pair,
+        Err(err) => {
+            counts.open_children.fetch_sub(1, Ordering::Relaxed);
+            set_failure(
+                scope,
+                obj,
+                &ExecBindingError::exec(err, Some(spec.program().to_owned()), true),
+            );
+            return obj.into();
+        }
+    };
+    let pid = spawned.pid();
+    let max_output_bytes = spec.get_max_output_bytes();
+    let timeout = spec.get_timeout();
+    let kill_signal = spec.get_kill_signal();
+    let kill_grace = spec.get_kill_grace();
+    let stdin = spawned.take_stdin();
+    let stdout = spawned.take_stdout();
+    let stderr = spawned.take_stderr();
+    let inner = Arc::new(ChildInner {
+        max_output_bytes,
+        timeout,
+        kill_signal,
+        kill_grace,
+        child: StdMutex::new(Some(spawned)),
+        stdin: AsyncMutex::new(stdin),
+        stdout: AsyncMutex::new(stdout),
+        stderr: AsyncMutex::new(stderr),
+        stdin_closed: AtomicBool::new(false),
+        disposed: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
+        io_slots: StdMutex::new(HashMap::new()),
+        next_io: AtomicU64::new(1),
+        stdin_tokens: StdMutex::new(Vec::new()),
+        runner_guard: StdMutex::new(Some(guard)),
+    });
+    let rid = state
+        .resource_table
+        .add(ChildProcessResource { inner, counts });
+    set_bool(scope, obj, "ok", true);
+    set_number(scope, obj, "id", f64::from(rid));
+    set_number(scope, obj, "pid", f64::from(pid));
+    obj.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -3943,6 +5016,7 @@ fn op_vael_exec_lock_unlock<'s>(
 deno_core::extension!(
     vaeljs_exec,
     ops = [
+        op_vael_exec_is_proxy,
         op_vael_exec_validate_program,
         op_vael_exec_validate_arg,
         op_vael_exec_validate_args,
@@ -3989,6 +5063,31 @@ deno_core::extension!(
         op_vael_exec_lock_sync,
         op_vael_exec_lock_async,
         op_vael_exec_lock_unlock,
+        op_vael_exec_split_command_line,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_script_validate,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_script_output_sync,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_script_output_async,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_script_begin_cancel,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_script_cancel,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_script_end_cancel,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_runner_preview,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_runner_output_sync,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_runner_output_async,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_runner_status_sync,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_runner_status_async,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_vael_exec_runner_spawn,
     ],
     state = |state| {
         state.put(ExecState::capture());

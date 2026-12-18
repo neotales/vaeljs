@@ -70,7 +70,7 @@ vael-env = ["vaeljs-std/env", "dep:serde", "dep:serde_json"]
 vael-error = ["vaeljs-builtins/error"]
 # The `vael:exec` argv-only process execution, PATH lookup, and advisory file
 # locking module backed by `vaeljs-std/exec`.
-vael-exec = ["vaeljs-std/exec"]
+vael-exec = ["vaeljs-std/exec", "vaeljs-builtins/vael-exec"]
 # The `vael:fetch` SSRF-guarded HTTP fetch and atomic streaming download module
 # backed by `vaeljs-std/fetch`.
 vael-fetch = ["vaeljs-std/fetch", "dep:serde_json"]

@@ -9,7 +9,7 @@ use vaeljs_std::exec::{
 
 #[test]
 fn exports_match_the_javascript_module() {
-    assert_eq!(EXPORTS.len(), 22);
+    assert_eq!(EXPORTS.len(), 23);
     let mut sorted = EXPORTS.to_vec();
     sorted.sort_unstable();
     assert_eq!(sorted, EXPORTS);

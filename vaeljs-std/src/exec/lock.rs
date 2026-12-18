@@ -286,7 +286,7 @@ fn is_path_sep(byte: u8) -> bool {
     byte == b'/' || (cfg!(windows) && byte == b'\\')
 }
 
-fn has_trailing_dot_segment(path: &Path) -> bool {
+pub(crate) fn has_trailing_dot_segment(path: &Path) -> bool {
     let mut bytes = path.as_os_str().as_encoded_bytes();
     while bytes.len() > 1 && is_path_sep(bytes[bytes.len() - 1]) {
         bytes = &bytes[..bytes.len() - 1];

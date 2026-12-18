@@ -308,6 +308,17 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::exec::SPECIFIER {
         return Some(crate::exec::SPECIFIER);
     }
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    if name == crate::exec::SCRIPT_SPECIFIER {
+        return Some(crate::exec::SCRIPT_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    if let Some(spec) = crate::exec::RUNNER_SPECIFIERS
+        .iter()
+        .find(|spec| **spec == name)
+    {
+        return Some(spec);
+    }
     #[cfg(feature = "vael-fetch")]
     if name == crate::fetch::SPECIFIER {
         return Some(crate::fetch::SPECIFIER);
@@ -1351,7 +1362,9 @@ impl Resolver for FileResolver {
                     | "win32/scheduler"
                     | "win32/service"
                     | "win32/shortcut"
-            ) {
+            ) || path == "exec"
+                || path.starts_with("exec/")
+            {
                 return Err(Error::new_resolving_message(
                     display_referrer(base),
                     display_specifier(name),
@@ -2461,7 +2474,7 @@ impl Loader for FileLoader {
         if self.virtual_fs.is_some()
             && let Some((scheme, path)) = name.split_once(':')
             && scheme.eq_ignore_ascii_case("vael")
-            && matches!(
+            && (matches!(
                 path,
                 "archive"
                     | "darwin/keychain"
@@ -2497,7 +2510,8 @@ impl Loader for FileLoader {
                     | "win32/scheduler"
                     | "win32/service"
                     | "win32/shortcut"
-            )
+            ) || path == "exec"
+                || path.starts_with("exec/"))
         {
             return Err(Error::new_loading_message(
                 display_specifier(name),
@@ -2579,6 +2593,62 @@ impl Loader for FileLoader {
         #[cfg(feature = "vael-exec")]
         if name == crate::exec::SPECIFIER {
             return Module::declare_def::<crate::exec::ExecModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == crate::exec::SCRIPT_SPECIFIER {
+            return Module::declare_def::<crate::exec::ExecScriptModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/sh" {
+            return Module::declare_def::<crate::exec::ExecShModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/bash" {
+            return Module::declare_def::<crate::exec::ExecBashModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/pwsh" {
+            return Module::declare_def::<crate::exec::ExecPwshModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/powershell" {
+            return Module::declare_def::<crate::exec::ExecPowershellModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/cmd" {
+            return Module::declare_def::<crate::exec::ExecCmdModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/python" {
+            return Module::declare_def::<crate::exec::ExecPythonModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/uv" {
+            return Module::declare_def::<crate::exec::ExecUvModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/node" {
+            return Module::declare_def::<crate::exec::ExecNodeModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/deno" {
+            return Module::declare_def::<crate::exec::ExecDenoModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/bun" {
+            return Module::declare_def::<crate::exec::ExecBunModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/go" {
+            return Module::declare_def::<crate::exec::ExecGoModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/dotnet" {
+            return Module::declare_def::<crate::exec::ExecDotnetModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        if name == "vael:exec/ruby" {
+            return Module::declare_def::<crate::exec::ExecRubyModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-fetch")]
         if name == crate::fetch::SPECIFIER {

@@ -1361,6 +1361,22 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     }
     if cfg!(feature = "vael-exec") {
         expected_specifiers.push("vael:exec");
+        expected_specifiers.extend([
+            "vael:exec/script",
+            "vael:exec/sh",
+            "vael:exec/bash",
+            "vael:exec/pwsh",
+            "vael:exec/powershell",
+            "vael:exec/cmd",
+            "vael:exec/python",
+            "vael:exec/uv",
+            "vael:exec/node",
+            "vael:exec/deno",
+            "vael:exec/bun",
+            "vael:exec/go",
+            "vael:exec/dotnet",
+            "vael:exec/ruby",
+        ]);
     }
     if cfg!(feature = "vael-fetch") {
         expected_specifiers.push("vael:fetch");

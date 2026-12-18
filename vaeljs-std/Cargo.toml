@@ -39,7 +39,11 @@ dotenv = ["dep:neotales-dotenv"]
 # Environment store, PATH manipulation, expansion, and shell diff core for `vael:os/env`.
 env = ["dep:indexmap", "dep:neotales-env", "dep:thiserror", "dep:libc"]
 # Argv-only synchronous process execution, PATH lookup, and advisory file locking core for `vael:exec`.
-exec = ["dep:libc", "dep:thiserror"]
+# Also provides quote-aware single-string splitting (`neotales-args`), the portable
+# `.vrun` script runner (`neotales-exec-script`, native only), and the 13
+# `vael:exec/<runner>` script-runtime builders (pure Rust in this crate, native
+# only; zero MPL-2.0 dependencies).
+exec = ["dep:getrandom", "dep:libc", "dep:thiserror", "dep:neotales-args", "dep:neotales-exec", "dep:neotales-exec-script"]
 # Synchronous SSRF-guarded HTTP fetch and streaming atomic download core for `vael:fetch`.
 fetch = [
     "dep:brotli",
@@ -160,6 +164,7 @@ neotales-sprig = { workspace = true, optional = true }
 neotales-config = { workspace = true, optional = true }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"], optional = true }
 saphyr = { version = "0.0.12", default-features = false, optional = true }
+neotales-args = { workspace = true, optional = true }
 neotales-ssh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
 scrypt = { workspace = true, optional = true }
@@ -174,6 +179,10 @@ zstd = { workspace = true, optional = true }
 # KeePass vault support is native-only: the KDBX codec stack is not built
 # for wasm32 (where `vael:config/keepass` is not registered at all).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Native-only script/runners backends: `vael:exec/script` and the 13
+# `vael:exec/<runner>` subpaths are never compiled for `wasm32`.
+neotales-exec = { workspace = true, optional = true }
+neotales-exec-script = { workspace = true, optional = true }
 neotales-keepass = { workspace = true, optional = true, features = ["otp", "legacy-kdbx3-write"] }
 neotales-config-keepass = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }

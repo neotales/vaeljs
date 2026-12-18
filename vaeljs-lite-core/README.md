@@ -215,7 +215,7 @@ fn run_with_manifest() -> Result<(), Box<dyn std::error::Error>> {
 | `vael-dotenv` | Yes | `vael:dotenv` zero-I/O dotenv parser, document builder, and expansion (Wasm-compatible). |
 | `vael-env` | Yes | `vael:os/env` env store, `PATH` helpers, expansion, and `EnvDiff` (`wasm32`: in-memory store, no `$(cmd)`). |
 | `vael-error` | Yes | `vael:error` tagged errors, `Panic`, cause chains, and formatting (`vaeljs-builtins/error`). |
-| `vael-exec` | Yes | `vael:exec` argv-only sync + async `exec`/`run`/`which`/`lockFile`/`spawn` (`vaeljs-std/exec`). |
+| `vael-exec` | Yes | `vael:exec` argv-only sync + async `exec`/`run`/`which`/`lockFile`/`spawn` with quote-aware single-string splitting, plus `vael:exec/script` and 13 `vael:exec/<runner>` subpaths (native only) (`vaeljs-std/exec`). |
 | `vael-fetch` | Yes | `vael:fetch` SSRF-guarded sync + async `fetch`/`download` with `AbortSignal` & progress (`vaeljs-std/fetch`; global WHATWG `fetch()` uses this backend via `HostReactor` with loopback/private IPs permitted). |
 | `vael-fmt` | Yes | `vael:fmt` and subpaths `bytes`, `duration`, `inspect`, `printf`, `strip-ansi-code`. |
 | `vael-freebsd` | Yes | Both `vael:freebsd/*` modules (`jails`, `rc`; native-only). |

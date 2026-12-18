@@ -39,6 +39,10 @@ console = []
 # wrappers, and descriptors. Zero engine dependencies and zero I/O; each engine
 # supplies host database/migration ops and an `isProxy` predicate.
 db = []
+# Descriptors for `vael:exec/script` and the 13 `vael:exec/<runner>` subpaths
+# (native only; absent on wasm32). Zero dependencies; implementations live in
+# each engine's exec factory over `vaeljs-std` ops.
+vael-exec = []
 # The shared `vael:error` ECMAScript installer, ESM wrapper, and descriptor.
 # Zero engine dependencies and zero I/O.
 error = []

@@ -450,6 +450,85 @@ pub(crate) fn collect_win_matches(
     results
 }
 
+/// Looks up a bare program name against an explicit `PATH` value only.
+///
+/// Unlike [`which`], this never reads the host process `PATH`: `name` is
+/// searched solely in `path_var` (interpreted with the platform separator),
+/// skipping empty entries. Explicit paths (containing a separator) are
+/// checked directly. `PermissionDenied` and other non-`NotFound` I/O errors
+/// encountered while probing a candidate are propagated instead of being
+/// swallowed as a miss, so callers can distinguish "not found" from
+/// "lookup failed".
+pub(crate) fn which_in_path(
+    name: &str,
+    path_var: Option<&OsStr>,
+    pathext_var: Option<&OsStr>,
+    cwd: Option<&Path>,
+) -> Result<Option<PathBuf>, ExecError> {
+    validate_which_inputs(name, None)?;
+    if !is_bare_program_name(name) {
+        let path = PathBuf::from(name);
+        let hit = is_executable_file(&path)
+            || (path.is_file() && {
+                #[cfg(windows)]
+                {
+                    !is_batch_path(&path)
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            });
+        return Ok(if hit { Some(path) } else { None });
+    }
+    #[cfg(windows)]
+    {
+        let _ = cwd;
+        Ok(
+            collect_win_matches(name, None, path_var, pathext_var, ';', true)
+                .into_iter()
+                .next(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pathext_var;
+        let Some(path_var) = path_var else {
+            return Ok(None);
+        };
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = probe_unix_candidate(&dir, name, cwd);
+            match std::fs::metadata(&candidate) {
+                Ok(meta) => {
+                    #[cfg(unix)]
+                    let executable = meta.is_file()
+                        && (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111)
+                            != 0;
+                    #[cfg(not(unix))]
+                    let executable = meta.is_file();
+                    if executable {
+                        return Ok(Some(candidate));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(ExecError::PermissionDenied { source: err });
+                }
+                Err(err) => {
+                    return Err(ExecError::Io {
+                        context: "executable lookup",
+                        source: err,
+                    });
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Resolves a bare Unix program name against the configured child `PATH`.
 ///
 /// Explicit paths (containing `/`) are returned unchanged. Bare names are

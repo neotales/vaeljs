@@ -182,6 +182,20 @@ fn expected_list() -> String {
     }
     if cfg!(feature = "vael-exec") {
         entries.push(r#""vael:exec""#);
+        entries.push(r#""vael:exec/script""#);
+        entries.push(r#""vael:exec/sh""#);
+        entries.push(r#""vael:exec/bash""#);
+        entries.push(r#""vael:exec/pwsh""#);
+        entries.push(r#""vael:exec/powershell""#);
+        entries.push(r#""vael:exec/cmd""#);
+        entries.push(r#""vael:exec/python""#);
+        entries.push(r#""vael:exec/uv""#);
+        entries.push(r#""vael:exec/node""#);
+        entries.push(r#""vael:exec/deno""#);
+        entries.push(r#""vael:exec/bun""#);
+        entries.push(r#""vael:exec/go""#);
+        entries.push(r#""vael:exec/dotnet""#);
+        entries.push(r#""vael:exec/ruby""#);
     }
     if cfg!(feature = "vael-fetch") {
         entries.push(r#""vael:fetch""#);
@@ -1126,6 +1140,7 @@ const expected = [
     "run",
     "runSync",
     "spawn",
+    "splitArgs",
     "which",
     "whichAll",
     "whichAllSync",

@@ -148,6 +148,34 @@ interface VaelBuiltInModuleMap {
   "vael:error": typeof import("vael:error");
   /** Built-in `vael:exec` module object. @since 0.0.0-alpha.2 */
   "vael:exec": typeof import("vael:exec");
+  /** Built-in `vael:exec/script` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/script": typeof import("vael:exec/script");
+  /** Built-in `vael:exec/sh` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/sh": typeof import("vael:exec/sh");
+  /** Built-in `vael:exec/bash` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/bash": typeof import("vael:exec/bash");
+  /** Built-in `vael:exec/pwsh` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/pwsh": typeof import("vael:exec/pwsh");
+  /** Built-in `vael:exec/powershell` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/powershell": typeof import("vael:exec/powershell");
+  /** Built-in `vael:exec/cmd` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/cmd": typeof import("vael:exec/cmd");
+  /** Built-in `vael:exec/python` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/python": typeof import("vael:exec/python");
+  /** Built-in `vael:exec/uv` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/uv": typeof import("vael:exec/uv");
+  /** Built-in `vael:exec/node` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/node": typeof import("vael:exec/node");
+  /** Built-in `vael:exec/deno` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/deno": typeof import("vael:exec/deno");
+  /** Built-in `vael:exec/bun` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/bun": typeof import("vael:exec/bun");
+  /** Built-in `vael:exec/go` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/go": typeof import("vael:exec/go");
+  /** Built-in `vael:exec/dotnet` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/dotnet": typeof import("vael:exec/dotnet");
+  /** Built-in `vael:exec/ruby` module object. @since 0.0.0-alpha.24 */
+  "vael:exec/ruby": typeof import("vael:exec/ruby");
   /** Built-in `vael:fetch` module object. @since 0.0.0-alpha.2 */
   "vael:fetch": typeof import("vael:fetch");
   /** Built-in `vael:fmt` module object. @since 0.0.0-alpha.2 */

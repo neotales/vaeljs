@@ -235,6 +235,20 @@ const VAEL_DOTENV_DTS: &str = include_str!("../types/vael/dotenv.d.ts");
 const VAEL_ENV_DTS: &str = include_str!("../types/vael/os/env.d.ts");
 const VAEL_ERROR_DTS: &str = include_str!("../types/vael/error.d.ts");
 const VAEL_EXEC_DTS: &str = include_str!("../types/vael/exec.d.ts");
+const VAEL_EXEC_SCRIPT_DTS: &str = include_str!("../types/vael/exec/script.d.ts");
+const VAEL_EXEC_SH_DTS: &str = include_str!("../types/vael/exec/sh.d.ts");
+const VAEL_EXEC_BASH_DTS: &str = include_str!("../types/vael/exec/bash.d.ts");
+const VAEL_EXEC_PWSH_DTS: &str = include_str!("../types/vael/exec/pwsh.d.ts");
+const VAEL_EXEC_POWERSHELL_DTS: &str = include_str!("../types/vael/exec/powershell.d.ts");
+const VAEL_EXEC_CMD_DTS: &str = include_str!("../types/vael/exec/cmd.d.ts");
+const VAEL_EXEC_PYTHON_DTS: &str = include_str!("../types/vael/exec/python.d.ts");
+const VAEL_EXEC_UV_DTS: &str = include_str!("../types/vael/exec/uv.d.ts");
+const VAEL_EXEC_NODE_DTS: &str = include_str!("../types/vael/exec/node.d.ts");
+const VAEL_EXEC_DENO_DTS: &str = include_str!("../types/vael/exec/deno.d.ts");
+const VAEL_EXEC_BUN_DTS: &str = include_str!("../types/vael/exec/bun.d.ts");
+const VAEL_EXEC_GO_DTS: &str = include_str!("../types/vael/exec/go.d.ts");
+const VAEL_EXEC_DOTNET_DTS: &str = include_str!("../types/vael/exec/dotnet.d.ts");
+const VAEL_EXEC_RUBY_DTS: &str = include_str!("../types/vael/exec/ruby.d.ts");
 const VAEL_FETCH_DTS: &str = include_str!("../types/vael/fetch.d.ts");
 const VAEL_S3_DTS: &str = include_str!("../types/vael/s3.d.ts");
 const VAEL_FMT_DTS: &str = include_str!("../types/vael/fmt.d.ts");
@@ -493,6 +507,76 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/exec.d.ts",
         specifier: Some("vael:exec"),
         content: VAEL_EXEC_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/script.d.ts",
+        specifier: Some("vael:exec/script"),
+        content: VAEL_EXEC_SCRIPT_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/sh.d.ts",
+        specifier: Some("vael:exec/sh"),
+        content: VAEL_EXEC_SH_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/bash.d.ts",
+        specifier: Some("vael:exec/bash"),
+        content: VAEL_EXEC_BASH_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/pwsh.d.ts",
+        specifier: Some("vael:exec/pwsh"),
+        content: VAEL_EXEC_PWSH_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/powershell.d.ts",
+        specifier: Some("vael:exec/powershell"),
+        content: VAEL_EXEC_POWERSHELL_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/cmd.d.ts",
+        specifier: Some("vael:exec/cmd"),
+        content: VAEL_EXEC_CMD_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/python.d.ts",
+        specifier: Some("vael:exec/python"),
+        content: VAEL_EXEC_PYTHON_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/uv.d.ts",
+        specifier: Some("vael:exec/uv"),
+        content: VAEL_EXEC_UV_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/node.d.ts",
+        specifier: Some("vael:exec/node"),
+        content: VAEL_EXEC_NODE_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/deno.d.ts",
+        specifier: Some("vael:exec/deno"),
+        content: VAEL_EXEC_DENO_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/bun.d.ts",
+        specifier: Some("vael:exec/bun"),
+        content: VAEL_EXEC_BUN_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/go.d.ts",
+        specifier: Some("vael:exec/go"),
+        content: VAEL_EXEC_GO_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/dotnet.d.ts",
+        specifier: Some("vael:exec/dotnet"),
+        content: VAEL_EXEC_DOTNET_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/ruby.d.ts",
+        specifier: Some("vael:exec/ruby"),
+        content: VAEL_EXEC_RUBY_DTS,
     },
     DtsFile {
         path: "vael/fetch.d.ts",
@@ -1191,6 +1275,76 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/exec.d.ts",
         specifier: Some("vael:exec"),
         content: VAEL_EXEC_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/script.d.ts",
+        specifier: Some("vael:exec/script"),
+        content: VAEL_EXEC_SCRIPT_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/sh.d.ts",
+        specifier: Some("vael:exec/sh"),
+        content: VAEL_EXEC_SH_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/bash.d.ts",
+        specifier: Some("vael:exec/bash"),
+        content: VAEL_EXEC_BASH_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/pwsh.d.ts",
+        specifier: Some("vael:exec/pwsh"),
+        content: VAEL_EXEC_PWSH_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/powershell.d.ts",
+        specifier: Some("vael:exec/powershell"),
+        content: VAEL_EXEC_POWERSHELL_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/cmd.d.ts",
+        specifier: Some("vael:exec/cmd"),
+        content: VAEL_EXEC_CMD_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/python.d.ts",
+        specifier: Some("vael:exec/python"),
+        content: VAEL_EXEC_PYTHON_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/uv.d.ts",
+        specifier: Some("vael:exec/uv"),
+        content: VAEL_EXEC_UV_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/node.d.ts",
+        specifier: Some("vael:exec/node"),
+        content: VAEL_EXEC_NODE_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/deno.d.ts",
+        specifier: Some("vael:exec/deno"),
+        content: VAEL_EXEC_DENO_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/bun.d.ts",
+        specifier: Some("vael:exec/bun"),
+        content: VAEL_EXEC_BUN_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/go.d.ts",
+        specifier: Some("vael:exec/go"),
+        content: VAEL_EXEC_GO_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/dotnet.d.ts",
+        specifier: Some("vael:exec/dotnet"),
+        content: VAEL_EXEC_DOTNET_DTS,
+    },
+    DtsFile {
+        path: "vael/exec/ruby.d.ts",
+        specifier: Some("vael:exec/ruby"),
+        content: VAEL_EXEC_RUBY_DTS,
     },
     DtsFile {
         path: "vael/fetch.d.ts",
@@ -2202,10 +2356,134 @@ const EXEC_EXPORTS: ModuleExports = ModuleExports {
         "run",
         "runSync",
         "spawn",
+        "splitArgs",
         "which",
         "whichAll",
         "whichAllSync",
         "whichSync",
+    ],
+    has_default: false,
+};
+
+const EXEC_SCRIPT_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/script",
+    exports: &[
+        "CommandError",
+        "ScriptOutput",
+        "exec",
+        "execFile",
+        "execFileSync",
+        "execSync",
+        "parse",
+        "run",
+        "runFile",
+        "runFileSync",
+        "runSync",
+        "validate",
+    ],
+    has_default: false,
+};
+
+const EXEC_SH_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/sh",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_BASH_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/bash",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_PWSH_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/pwsh",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_POWERSHELL_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/powershell",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_CMD_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/cmd",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_PYTHON_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/python",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_UV_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/uv",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_NODE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/node",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_DENO_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/deno",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_BUN_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/bun",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_GO_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/go",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_DOTNET_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/dotnet",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
+    ],
+    has_default: false,
+};
+
+const EXEC_RUBY_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:exec/ruby",
+    exports: &[
+        "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
     ],
     has_default: false,
 };
@@ -4710,6 +4988,20 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     DOTENV_EXPORTS,
     ERROR_EXPORTS,
     EXEC_EXPORTS,
+    EXEC_SCRIPT_EXPORTS,
+    EXEC_SH_EXPORTS,
+    EXEC_BASH_EXPORTS,
+    EXEC_PWSH_EXPORTS,
+    EXEC_POWERSHELL_EXPORTS,
+    EXEC_CMD_EXPORTS,
+    EXEC_PYTHON_EXPORTS,
+    EXEC_UV_EXPORTS,
+    EXEC_NODE_EXPORTS,
+    EXEC_DENO_EXPORTS,
+    EXEC_BUN_EXPORTS,
+    EXEC_GO_EXPORTS,
+    EXEC_DOTNET_EXPORTS,
+    EXEC_RUBY_EXPORTS,
     FETCH_EXPORTS,
     FMT_EXPORTS,
     FMT_BYTES_EXPORTS,
@@ -4850,6 +5142,20 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     DOTENV_EXPORTS,
     ERROR_EXPORTS,
     EXEC_EXPORTS,
+    EXEC_SCRIPT_EXPORTS,
+    EXEC_SH_EXPORTS,
+    EXEC_BASH_EXPORTS,
+    EXEC_PWSH_EXPORTS,
+    EXEC_POWERSHELL_EXPORTS,
+    EXEC_CMD_EXPORTS,
+    EXEC_PYTHON_EXPORTS,
+    EXEC_UV_EXPORTS,
+    EXEC_NODE_EXPORTS,
+    EXEC_DENO_EXPORTS,
+    EXEC_BUN_EXPORTS,
+    EXEC_GO_EXPORTS,
+    EXEC_DOTNET_EXPORTS,
+    EXEC_RUBY_EXPORTS,
     FETCH_EXPORTS,
     FMT_EXPORTS,
     FMT_BYTES_EXPORTS,

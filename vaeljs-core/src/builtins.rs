@@ -556,9 +556,16 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
             }
         ))),
         #[cfg(feature = "vael-exec")]
-        "exec" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:exec\": (\n{EXEC_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, FinalizationRegistry }})) }});"
-        ))),
+        "exec" => Some(cached_lazy_vael!({
+            let extra = if cfg!(not(target_arch = "wasm32")) {
+                ", \"vael:exec/script\": m.script, \"vael:exec/sh\": m.runners.sh, \"vael:exec/bash\": m.runners.bash, \"vael:exec/pwsh\": m.runners.pwsh, \"vael:exec/powershell\": m.runners.powershell, \"vael:exec/cmd\": m.runners.cmd, \"vael:exec/python\": m.runners.python, \"vael:exec/uv\": m.runners.uv, \"vael:exec/node\": m.runners.node, \"vael:exec/deno\": m.runners.deno, \"vael:exec/bun\": m.runners.bun, \"vael:exec/go\": m.runners.go, \"vael:exec/dotnet\": m.runners.dotnet, \"vael:exec/ruby\": m.runners.ruby"
+            } else {
+                ""
+            };
+            format!(
+                "const m = (\n{EXEC_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, primordials, intrinsics, FinalizationRegistry, makeError, makeTypeError, makeRegExp: RegExp, makeUint8Array, freeze, defineProperty, objectGetOwnPropertyDescriptor, objectGetPrototypeOf, hasOwn, arrayIsArray, typedArrayByteLength, registryRegister, registryUnregister, abortSignalCtor, abortSignalAbortedGet, eventTargetAddEventListener, eventTargetRemoveEventListener, signalState: intrinsics.abortSignalSlot && typeof intrinsics.abortSignalSlot.signalState === \"function\" ? intrinsics.abortSignalSlot.signalState : null, signalSubscribe: intrinsics.abortSignalSlot && typeof intrinsics.abortSignalSlot.subscribe === \"function\" ? intrinsics.abortSignalSlot.subscribe : null }}));\nreturn makeBag({{ __proto__: null, \"vael:exec\": m.exec{extra} }});"
+            )
+        })),
         #[cfg(feature = "vael-fetch")]
         "fetch" => Some(cached_lazy_vael!(format!(
             "return makeBag({{ __proto__: null, \"vael:fetch\": (\n{FETCH_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, makeUint8Array, taByteLength: typedArrayByteLength, uint8Set: typedArraySet, typedArrayIndexOf, typedArrayToStringTag, uint8Slice, stringToLowerCase, arrayIsArray, fetchInstrumentation, signalState: intrinsics.abortSignalSlot && typeof intrinsics.abortSignalSlot.signalState === \"function\" ? intrinsics.abortSignalSlot.signalState : null, signalSubscribe: intrinsics.abortSignalSlot && typeof intrinsics.abortSignalSlot.subscribe === \"function\" ? intrinsics.abortSignalSlot.subscribe : null }})) }});"
@@ -1218,7 +1225,11 @@ fn build_lazy_factories_init() -> String {
         }
     }
     if cfg!(feature = "vael-exec") {
-        out.push_str("        registerLazy(\"exec\", [\"vael:exec\"]);\n");
+        if cfg!(not(target_arch = "wasm32")) {
+            out.push_str("        registerLazy(\"exec\", [\"vael:exec\", \"vael:exec/script\", \"vael:exec/sh\", \"vael:exec/bash\", \"vael:exec/pwsh\", \"vael:exec/powershell\", \"vael:exec/cmd\", \"vael:exec/python\", \"vael:exec/uv\", \"vael:exec/node\", \"vael:exec/deno\", \"vael:exec/bun\", \"vael:exec/go\", \"vael:exec/dotnet\", \"vael:exec/ruby\"]);\n");
+        } else {
+            out.push_str("        registerLazy(\"exec\", [\"vael:exec\"]);\n");
+        }
     }
     if cfg!(feature = "vael-fetch") {
         out.push_str("        registerLazy(\"fetch\", [\"vael:fetch\"]);\n");
@@ -1427,11 +1438,15 @@ fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
         } else {
             ""
         })),
-        EXEC_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-exec") {
-            "[\"vael:exec\", null],"
-        } else {
-            ""
-        })),
+        EXEC_REGISTRY_TOKEN => Some(Cow::Borrowed(
+            if cfg!(all(feature = "vael-exec", not(target_arch = "wasm32"))) {
+                "[\"vael:exec\", null],\n        [\"vael:exec/script\", null],\n        [\"vael:exec/sh\", null],\n        [\"vael:exec/bash\", null],\n        [\"vael:exec/pwsh\", null],\n        [\"vael:exec/powershell\", null],\n        [\"vael:exec/cmd\", null],\n        [\"vael:exec/python\", null],\n        [\"vael:exec/uv\", null],\n        [\"vael:exec/node\", null],\n        [\"vael:exec/deno\", null],\n        [\"vael:exec/bun\", null],\n        [\"vael:exec/go\", null],\n        [\"vael:exec/dotnet\", null],\n        [\"vael:exec/ruby\", null],"
+            } else if cfg!(feature = "vael-exec") {
+                "[\"vael:exec\", null],"
+            } else {
+                ""
+            },
+        )),
         FETCH_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-fetch") {
             "[\"vael:fetch\", null],"
         } else {
@@ -1983,6 +1998,68 @@ pub(crate) const EXEC_SPECIFIER: &str = vaeljs_std::exec::SPECIFIER;
 #[cfg(feature = "vael-exec")]
 const EXEC_MODULE: &str = include_str!("builtins/exec.esm.js");
 
+/// The canonical `vael:exec/script` specifier (native only).
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_SCRIPT_SPECIFIER: &str = "vael:exec/script";
+
+/// The ECMAScript module source served for [`EXEC_SCRIPT_SPECIFIER`].
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_SCRIPT_MODULE: &str = include_str!("builtins/exec-script.esm.js");
+
+/// Runner subpath specifiers and ESM sources (native only).
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_SH_SPECIFIER: &str = "vael:exec/sh";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_SH_MODULE: &str = include_str!("builtins/exec-sh.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_BASH_SPECIFIER: &str = "vael:exec/bash";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_BASH_MODULE: &str = include_str!("builtins/exec-bash.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_PWSH_SPECIFIER: &str = "vael:exec/pwsh";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_PWSH_MODULE: &str = include_str!("builtins/exec-pwsh.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_POWERSHELL_SPECIFIER: &str = "vael:exec/powershell";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_POWERSHELL_MODULE: &str = include_str!("builtins/exec-powershell.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_CMD_SPECIFIER: &str = "vael:exec/cmd";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_CMD_MODULE: &str = include_str!("builtins/exec-cmd.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_PYTHON_SPECIFIER: &str = "vael:exec/python";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_PYTHON_MODULE: &str = include_str!("builtins/exec-python.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_UV_SPECIFIER: &str = "vael:exec/uv";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_UV_MODULE: &str = include_str!("builtins/exec-uv.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_NODE_SPECIFIER: &str = "vael:exec/node";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_NODE_MODULE: &str = include_str!("builtins/exec-node.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_DENO_SPECIFIER: &str = "vael:exec/deno";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_DENO_MODULE: &str = include_str!("builtins/exec-deno.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_BUN_SPECIFIER: &str = "vael:exec/bun";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_BUN_MODULE: &str = include_str!("builtins/exec-bun.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_GO_SPECIFIER: &str = "vael:exec/go";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_GO_MODULE: &str = include_str!("builtins/exec-go.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_DOTNET_SPECIFIER: &str = "vael:exec/dotnet";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_DOTNET_MODULE: &str = include_str!("builtins/exec-dotnet.esm.js");
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+pub(crate) const EXEC_RUBY_SPECIFIER: &str = "vael:exec/ruby";
+#[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+const EXEC_RUBY_MODULE: &str = include_str!("builtins/exec-ruby.esm.js");
+
 /// The canonical module specifier for the `fetch` built-in.
 ///
 /// Only `vael:fetch` resolves to this URL. With `vael-fetch` off, the specifier is
@@ -2477,6 +2554,34 @@ const BUILTINS: &[(&str, &str)] = &[
     ("error", ERROR_SPECIFIER),
     #[cfg(feature = "vael-exec")]
     ("exec", EXEC_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/script", EXEC_SCRIPT_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/sh", EXEC_SH_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/bash", EXEC_BASH_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/pwsh", EXEC_PWSH_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/powershell", EXEC_POWERSHELL_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/cmd", EXEC_CMD_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/python", EXEC_PYTHON_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/uv", EXEC_UV_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/node", EXEC_NODE_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/deno", EXEC_DENO_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/bun", EXEC_BUN_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/go", EXEC_GO_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/dotnet", EXEC_DOTNET_SPECIFIER),
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    ("exec/ruby", EXEC_RUBY_SPECIFIER),
     #[cfg(feature = "vael-fetch")]
     ("fetch", FETCH_SPECIFIER),
     #[cfg(feature = "vael-fmt")]
@@ -2680,6 +2785,34 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         ERROR_SPECIFIER => Some(ERROR_MODULE),
         #[cfg(feature = "vael-exec")]
         EXEC_SPECIFIER => Some(EXEC_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_SCRIPT_SPECIFIER => Some(EXEC_SCRIPT_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_SH_SPECIFIER => Some(EXEC_SH_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_BASH_SPECIFIER => Some(EXEC_BASH_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_PWSH_SPECIFIER => Some(EXEC_PWSH_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_POWERSHELL_SPECIFIER => Some(EXEC_POWERSHELL_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_CMD_SPECIFIER => Some(EXEC_CMD_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_PYTHON_SPECIFIER => Some(EXEC_PYTHON_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_UV_SPECIFIER => Some(EXEC_UV_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_NODE_SPECIFIER => Some(EXEC_NODE_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_DENO_SPECIFIER => Some(EXEC_DENO_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_BUN_SPECIFIER => Some(EXEC_BUN_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_GO_SPECIFIER => Some(EXEC_GO_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_DOTNET_SPECIFIER => Some(EXEC_DOTNET_MODULE),
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        EXEC_RUBY_SPECIFIER => Some(EXEC_RUBY_MODULE),
         #[cfg(feature = "vael-fetch")]
         FETCH_SPECIFIER => Some(FETCH_MODULE),
         #[cfg(feature = "vael-s3")]

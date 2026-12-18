@@ -99,7 +99,7 @@ vael-error = ["vaeljs-builtins/error"]
 # execution, child streaming, PATH lookup, and advisory file locking module
 # backed by `vaeljs-std/exec` (zero Tokio/hyper). `--no-default-features` keeps
 # it out.
-vael-exec = ["dep:vaeljs-std", "vaeljs-std/exec"]
+vael-exec = ["dep:vaeljs-std", "vaeljs-std/exec", "vaeljs-builtins/vael-exec"]
 # The shared `fetch` (`vael:fetch`) sync and `HostReactor`-backed async HTTP
 # fetch and streaming download module backed by `vaeljs-std/fetch` (zero
 # Tokio/hyper). `--no-default-features` keeps it and `ureq`/`rustls` out.

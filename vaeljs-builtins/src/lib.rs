@@ -94,6 +94,8 @@ pub mod console;
 pub mod db;
 #[cfg(feature = "error")]
 pub mod error;
+#[cfg(feature = "vael-exec")]
+pub mod exec;
 #[cfg(feature = "fmt")]
 pub mod fmt;
 #[cfg(feature = "fs")]
@@ -155,6 +157,34 @@ pub static MODULES: &[BuiltinModule] = &[
     fmt::BYTES_MODULE,
     #[cfg(feature = "fmt")]
     fmt::DURATION_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::SCRIPT_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::SH_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::BASH_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::PWSH_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::POWERSHELL_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::CMD_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::PYTHON_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::UV_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::NODE_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::DENO_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::BUN_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::GO_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::DOTNET_MODULE,
+    #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+    exec::RUBY_MODULE,
     #[cfg(feature = "os")]
     os::MODULE,
     #[cfg(feature = "path")]
@@ -638,9 +668,44 @@ mod tests {
             assert!(module("vael:uuid/v7").is_none());
         }
 
+        #[cfg(all(feature = "vael-exec", not(target_arch = "wasm32")))]
+        {
+            for specifier in [
+                "vael:exec/script",
+                "vael:exec/sh",
+                "vael:exec/bash",
+                "vael:exec/pwsh",
+                "vael:exec/powershell",
+                "vael:exec/cmd",
+                "vael:exec/python",
+                "vael:exec/uv",
+                "vael:exec/node",
+                "vael:exec/deno",
+                "vael:exec/bun",
+                "vael:exec/go",
+                "vael:exec/dotnet",
+                "vael:exec/ruby",
+            ] {
+                assert_eq!(
+                    module(specifier).map(|builtin| builtin.specifier),
+                    Some(specifier)
+                );
+                assert_eq!(module(specifier).unwrap().backend, Backend::Ecmascript);
+            }
+            for invalid in ["exec/script", "vael:exec/unknown", "VAEL:exec/sh"] {
+                assert!(module(invalid).is_none(), "{invalid}");
+            }
+        }
+        #[cfg(not(all(feature = "vael-exec", not(target_arch = "wasm32"))))]
+        {
+            assert!(module("vael:exec/script").is_none());
+            assert!(module("vael:exec/bash").is_none());
+        }
+
         #[cfg(not(any(
             feature = "ansi",
             feature = "assert",
+            feature = "vael-exec",
             feature = "chars",
             feature = "concurrency",
             feature = "console",
@@ -675,6 +740,20 @@ mod tests {
                 }
                 "vael:ansi"
                 | "vael:assert"
+                | "vael:exec/script"
+                | "vael:exec/sh"
+                | "vael:exec/bash"
+                | "vael:exec/pwsh"
+                | "vael:exec/powershell"
+                | "vael:exec/cmd"
+                | "vael:exec/python"
+                | "vael:exec/uv"
+                | "vael:exec/node"
+                | "vael:exec/deno"
+                | "vael:exec/bun"
+                | "vael:exec/go"
+                | "vael:exec/dotnet"
+                | "vael:exec/ruby"
                 | "vael:concurrency"
                 | "vael:console"
                 | "vael:db"

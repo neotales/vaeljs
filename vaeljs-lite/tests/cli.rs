@@ -186,6 +186,10 @@ console.log(typeof Vael.getBuiltInModule("vael:trace"));
         + usize::from(cfg!(feature = "vael-dotenv"))
         + usize::from(cfg!(feature = "vael-env"))
         + usize::from(cfg!(feature = "vael-exec"))
+        + 14 * usize::from(cfg!(all(
+            feature = "vael-exec",
+            not(target_arch = "wasm32")
+        )))
         + usize::from(cfg!(feature = "vael-fetch"))
         + 6 * usize::from(cfg!(feature = "vael-fmt"))
         + usize::from(cfg!(feature = "vael-html"))

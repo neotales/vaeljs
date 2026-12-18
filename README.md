@@ -162,6 +162,7 @@ and does not require Node, npm, or Tokio; Wasm does not expose it.
 | `vael:log`, `vael:trace`, `vael:metrics` | Structured logging with secret redaction and provider locking, W3C `traceparent`/`tracestate` spans with async context propagation, and cardinality-guarded Prometheus metrics (`vael-log`, `vael-trace`, `vael-metrics`) | Both | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:otel` | Opt-in native OTLP/HTTP exporter (`http/protobuf` | `http/json`, gzip/none) for logs, traces and metrics over `vael:log`/`vael:trace`/`vael:metrics`, with SSRF/loopback policy, bounded queues, retries and explicit shutdown (`vael-otel`; never default) | Both native (non-`wasm32`) | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:cron`, `vael:console`, `vael:stdio`, `vael:uuid` | UTC cron (`vjs`), formatted console, synchronous byte streams, UUID v4/v7 | Both native engines except cron | [vael:cron](https://vaeljs.com/modules/vael-cron/), [vael:console](https://vaeljs.com/modules/vael-console/), [vael:stdio](https://vaeljs.com/modules/vael-stdio/), [vael:uuid](https://vaeljs.com/modules/vael-uuid/) |
+| `vael:exec`, `vael:exec/script`, `vael:exec/<runner>` | Argv-only process execution with quote-aware single-string splitting (`exec("git config --list")`, `splitArgs`), portable `.vrun` scripts, and 13 script-runtime subpaths (`sh`, `bash`, `pwsh`, `powershell`, `cmd`, `python`, `uv`, `node`, `deno`, `bun`, `go`, `dotnet`, `ruby`; native only for script/runners) | Both (native for script/runners) | [all modules](https://vaeljs.com/modules/overview/) |
 
 **Migration:** `vael:env` was moved to `vael:os/env`. There is no legacy alias — `vael:env` is reserved for a future multi-tool namespace. Import `vael:os/env`.
 
@@ -221,7 +222,7 @@ fn main() -> Result<(), vaeljs_lite_core::Error> {
 }
 ```
 
-Default `vaeljs-lite-core` features include zero-Tokio `HostReactor` + `timers`, `intl-segmenter` (`Intl.Segmenter`), `remote` (`ureq` + `rustls`), `npm`, `node-compat`, `typescript`, and 71 `vael:*` modules (125 total with 54 `node:*` modules on native Lite); opt out with `--no-default-features` or opt in to `tokio-reactor` / `vael-db`..`vael-db-all`. `vaeljs-playground-wasm` exposes `32` `vael:*` modules on `wasm32-unknown-unknown`. Unshipped standalone embedding examples live in [`examples/embed-v8/`](examples/embed-v8/README.md) (`vaeljs-core`) and `examples/embed-lite-tokio/` (`vaeljs-lite-core` + `tokio-reactor`/`vael-db-all`). See also the [VaelJS Lite Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
+Default `vaeljs-lite-core` features include zero-Tokio `HostReactor` + `timers`, `intl-segmenter` (`Intl.Segmenter`), `remote` (`ureq` + `rustls`), `npm`, `node-compat`, `typescript`, and 85 `vael:*` modules (139 total with 54 `node:*` modules on native Lite); opt out with `--no-default-features` or opt in to `tokio-reactor` / `vael-db`..`vael-db-all`. `vaeljs-playground-wasm` exposes `32` `vael:*` modules on `wasm32-unknown-unknown`. Unshipped standalone embedding examples live in [`examples/embed-v8/`](examples/embed-v8/README.md) (`vaeljs-core`) and `examples/embed-lite-tokio/` (`vaeljs-lite-core` + `tokio-reactor`/`vael-db-all`). See also the [VaelJS Lite Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
 
 ## Building & Testing from Source
 

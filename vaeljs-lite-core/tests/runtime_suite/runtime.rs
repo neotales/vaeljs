@@ -170,6 +170,20 @@ fn expected_list() -> (String, usize) {
     }
     if cfg!(feature = "vael-exec") {
         entries.push(r#""vael:exec""#);
+        entries.push(r#""vael:exec/script""#);
+        entries.push(r#""vael:exec/sh""#);
+        entries.push(r#""vael:exec/bash""#);
+        entries.push(r#""vael:exec/pwsh""#);
+        entries.push(r#""vael:exec/powershell""#);
+        entries.push(r#""vael:exec/cmd""#);
+        entries.push(r#""vael:exec/python""#);
+        entries.push(r#""vael:exec/uv""#);
+        entries.push(r#""vael:exec/node""#);
+        entries.push(r#""vael:exec/deno""#);
+        entries.push(r#""vael:exec/bun""#);
+        entries.push(r#""vael:exec/go""#);
+        entries.push(r#""vael:exec/dotnet""#);
+        entries.push(r#""vael:exec/ruby""#);
     }
     if cfg!(feature = "vael-fetch") {
         entries.push(r#""vael:fetch""#);
@@ -2732,6 +2746,20 @@ fn lazy_native_capability_tables_ignore_object_prototype_setters() {
     }
     if cfg!(feature = "vael-exec") {
         specs.push("vael:exec");
+        specs.push("vael:exec/script");
+        specs.push("vael:exec/sh");
+        specs.push("vael:exec/bash");
+        specs.push("vael:exec/pwsh");
+        specs.push("vael:exec/powershell");
+        specs.push("vael:exec/cmd");
+        specs.push("vael:exec/python");
+        specs.push("vael:exec/uv");
+        specs.push("vael:exec/node");
+        specs.push("vael:exec/deno");
+        specs.push("vael:exec/bun");
+        specs.push("vael:exec/go");
+        specs.push("vael:exec/dotnet");
+        specs.push("vael:exec/ruby");
     }
     if cfg!(feature = "vael-fetch") {
         specs.push("vael:fetch");

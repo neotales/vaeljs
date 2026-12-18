@@ -44,6 +44,11 @@ mod contain;
 mod error;
 mod lock;
 mod process;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod runners;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod script;
+mod split;
 mod types;
 mod which;
 
@@ -57,6 +62,18 @@ pub use contain::{
 pub use error::{ExecError, ExecErrorCode};
 pub use lock::{FileLock, LockMode, LockOptions};
 pub use process::{SpawnedChild, TerminationGuard, exec_sync, run_sync, spawn};
+#[cfg(not(target_arch = "wasm32"))]
+pub use runners::{
+    MAX_RUNNER_ARGS, MAX_RUNNER_SOURCE_BYTES, MAX_RUNNER_TOTAL_ARGV_BYTES, PreparedRunnerCommand,
+    RunnerInputKind, ScriptRunner, apply_prepared, exec_prepared_sync, prepare_runner_command,
+    prepare_runner_command_with_spec, preview_runner_command, run_prepared_sync, spawn_prepared,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use script::{
+    MAX_SCRIPT_FILE_BYTES, MAX_SCRIPT_SOURCE_BYTES, MAX_SCRIPT_TIMEOUT, ScriptExecution,
+    ScriptOptions, exec_script, exec_script_file, parse_script, read_script_file,
+};
+pub use split::{MAX_COMMAND_LINE_ARGS, MAX_COMMAND_LINE_BYTES, split_command_line};
 pub use types::{
     CommandOutput, CommandSpec, CommandStatus, DEFAULT_KILL_GRACE, DEFAULT_MAX_OUTPUT_BYTES,
     MAX_OUTPUT_BYTES, Signal, StdioMode,
@@ -86,8 +103,36 @@ pub const EXPORTS: &[&str] = &[
     "run",
     "runSync",
     "spawn",
+    "splitArgs",
     "which",
     "whichAll",
     "whichAllSync",
     "whichSync",
+];
+
+/// The canonical `vael:exec/script` import specifier and module registry key.
+#[cfg(not(target_arch = "wasm32"))]
+pub const SCRIPT_SPECIFIER: &str = "vael:exec/script";
+
+/// The named exports of the `vael:exec/script` JavaScript module, in property order.
+#[cfg(not(target_arch = "wasm32"))]
+pub const SCRIPT_EXPORTS: &[&str] = &[
+    "CommandError",
+    "ScriptOutput",
+    "exec",
+    "execFile",
+    "execFileSync",
+    "execSync",
+    "parse",
+    "run",
+    "runFile",
+    "runFileSync",
+    "runSync",
+    "validate",
+];
+
+/// The named exports of every `vael:exec/<runner>` JavaScript module, in property order.
+#[cfg(not(target_arch = "wasm32"))]
+pub const RUNNER_EXPORTS: &[&str] = &[
+    "cmd", "exec", "execSync", "file", "inline", "run", "runSync", "script", "spawn",
 ];

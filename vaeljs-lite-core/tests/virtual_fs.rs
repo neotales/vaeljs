@@ -948,6 +948,8 @@ assert(builtins.includes("vael:fs"), "expected virtual vael:fs in builtins list"
 for (const forbidden of [
     "vael:archive",
     "vael:exec",
+    "vael:exec/script",
+    "vael:exec/bash",
     "vael:fetch",
     "vael:fs/acl",
     "vael:os/proc",
@@ -996,6 +998,9 @@ if (ansi) {
 for (const spec of [
     "vael:archive",
     "vael:exec",
+    "vael:exec/script",
+    "vael:exec/bash",
+    "VAEL:exec/script",
     "vael:fetch",
     "vael:fs/acl",
     "vael:os/proc",

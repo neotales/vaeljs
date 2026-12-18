@@ -1162,6 +1162,8 @@ pub(super) fn install<'js>(
                     typedArrayTagGet: bind(Object.getOwnPropertyDescriptor(tp, Symbol.toStringTag).get),
                     arrayPop: bind(Array.prototype.pop),
                     isProxy: globalThis.__vaelConsoleIsProxy,
+                    eventTargetAddEventListener: typeof EventTarget === "function" ? EventTarget.prototype.addEventListener : undefined,
+                    eventTargetRemoveEventListener: typeof EventTarget === "function" ? EventTarget.prototype.removeEventListener : undefined,
                     getRegExpParts: globalThis.__vaelConsoleRegExpParts,
                     arrayPrototype: Array.prototype,
                 });
@@ -4439,7 +4441,26 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         return Ok(Some(ensure_error(ctx)?.into_value()));
     }
     #[cfg(feature = "vael-exec")]
-    if name == super::exec::SPECIFIER {
+    if name == super::exec::SPECIFIER
+        || (!cfg!(target_arch = "wasm32")
+            && matches!(
+                name,
+                "vael:exec/script"
+                    | "vael:exec/sh"
+                    | "vael:exec/bash"
+                    | "vael:exec/pwsh"
+                    | "vael:exec/powershell"
+                    | "vael:exec/cmd"
+                    | "vael:exec/python"
+                    | "vael:exec/uv"
+                    | "vael:exec/node"
+                    | "vael:exec/deno"
+                    | "vael:exec/bun"
+                    | "vael:exec/go"
+                    | "vael:exec/dotnet"
+                    | "vael:exec/ruby"
+            ))
+    {
         if in_virtual_fs {
             return Ok(None);
         }
@@ -4448,8 +4469,21 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
                 .ok_or(rquickjs::Error::Unknown)?
                 .exec_locks,
         );
-        let obj = get_or_init_obj(ctx, |s| &s.exec, |c| super::exec::object(c, &exec_locks))?;
-        return Ok(Some(obj.into_value()));
+        // `exec` state caches the whole group bag ({exec, script, runners})
+        // built by one factory evaluation so classes are shared.
+        let bag = get_or_init_obj(ctx, |s| &s.exec, |c| super::exec::object(c, &exec_locks))?;
+        if name == super::exec::SPECIFIER {
+            let sub: Object<'js> = bag.get("exec")?;
+            return Ok(Some(sub.into_value()));
+        }
+        if name == "vael:exec/script" {
+            let sub: Object<'js> = bag.get("script")?;
+            return Ok(Some(sub.into_value()));
+        }
+        let runner_name = name.strip_prefix("vael:exec/").unwrap_or(name);
+        let runners: Object<'js> = bag.get("runners")?;
+        let sub: Object<'js> = runners.get(runner_name)?;
+        return Ok(Some(sub.into_value()));
     }
     #[cfg(feature = "vael-fetch")]
     if name == super::fetch::SPECIFIER {
@@ -5012,6 +5046,13 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     #[cfg(feature = "vael-exec")]
     if !in_virtual_fs {
         specs.push(super::exec::SPECIFIER);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            specs.push(super::exec::SCRIPT_SPECIFIER);
+            for runner_spec in super::exec::RUNNER_SPECIFIERS {
+                specs.push(runner_spec);
+            }
+        }
     }
     #[cfg(feature = "vael-fetch")]
     if !in_virtual_fs {

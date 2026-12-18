@@ -59,7 +59,7 @@ if (Object.prototype.hasOwnProperty.call(ns, "default")) {
     throw new Error("vael:exec must not have a default export");
 }
 
-const expected = "ChildProcess,Command,CommandError,FileLock,NotFoundOnPathError,Output,PathFinder,addLogger,clearLoggers,cmd,exec,execSync,lockFile,lockFileSync,pathFinder,run,runSync,spawn,which,whichAll,whichAllSync,whichSync";
+const expected = "ChildProcess,Command,CommandError,FileLock,NotFoundOnPathError,Output,PathFinder,addLogger,clearLoggers,cmd,exec,execSync,lockFile,lockFileSync,pathFinder,run,runSync,spawn,splitArgs,which,whichAll,whichAllSync,whichSync";
 const keys = Object.keys(ns).sort().join(",");
 if (keys !== expected) {
     throw new Error(`unexpected exports: ${keys}`);
@@ -980,4 +980,79 @@ if (globalThis.held.stdout.byteLength !== 5) {
         after + 5 <= during,
         "dropping JS output must restore the budget: during={during} after={after}"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn blocked_vael_exec_blocks_script_and_all_runner_subpaths() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("main.js");
+    fs::write(
+        &file,
+        r#"
+const specs = [
+    "vael:exec",
+    "vael:exec/script",
+    "vael:exec/sh",
+    "vael:exec/bash",
+    "vael:exec/pwsh",
+    "vael:exec/powershell",
+    "vael:exec/cmd",
+    "vael:exec/python",
+    "vael:exec/uv",
+    "vael:exec/node",
+    "vael:exec/deno",
+    "vael:exec/bun",
+    "vael:exec/go",
+    "vael:exec/dotnet",
+    "vael:exec/ruby",
+];
+const list = Vael.getBuiltInModulesList();
+for (const spec of specs) {
+    if (list.includes(spec)) throw new Error(`blocked ${spec} still listed`);
+    if (Vael.getBuiltInModule(spec) !== undefined) throw new Error(`blocked ${spec} still registered`);
+    let imported = false;
+    try { await import(spec); imported = true; } catch {}
+    if (imported) throw new Error(`blocked ${spec} still importable`);
+}
+"#,
+    )
+    .expect("write source");
+    let options =
+        vaeljs_core::RuntimeOptions::new().with_blocked_builtins(vec!["vael:exec".to_owned()]);
+    let mut runtime = Runtime::with_options(options).expect("runtime");
+    runtime
+        .run_file(&file)
+        .expect("blocking vael:exec must block script and runner subpaths");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn blocked_runner_subpath_blocks_only_that_runner() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("main.js");
+    fs::write(
+        &file,
+        r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:exec/bash")) throw new Error("blocked bash still listed");
+if (Vael.getBuiltInModule("vael:exec/bash") !== undefined) throw new Error("blocked bash still registered");
+let imported = false;
+try { await import("vael:exec/bash"); imported = true; } catch {}
+if (imported) throw new Error("blocked bash still importable");
+if (!list.includes("vael:exec")) throw new Error("vael:exec must stay available");
+if (Vael.getBuiltInModule("vael:exec") === undefined) throw new Error("vael:exec must stay registered");
+if (Vael.getBuiltInModule("vael:exec/script") === undefined) throw new Error("vael:exec/script must stay registered");
+if (Vael.getBuiltInModule("vael:exec/sh") === undefined) throw new Error("vael:exec/sh must stay registered");
+const sh = await import("vael:exec/sh");
+if (typeof sh.inline !== "function") throw new Error("vael:exec/sh must stay importable");
+"#,
+    )
+    .expect("write source");
+    let options =
+        vaeljs_core::RuntimeOptions::new().with_blocked_builtins(vec!["vael:exec/bash".to_owned()]);
+    let mut runtime = Runtime::with_options(options).expect("runtime");
+    runtime
+        .run_file(&file)
+        .expect("blocking vael:exec/bash must block only that runner");
 }

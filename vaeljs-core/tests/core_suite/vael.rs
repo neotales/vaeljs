@@ -64,6 +64,22 @@ fn expected_specifiers() -> String {
     }
     if cfg!(feature = "vael-exec") {
         entries.push("vael:exec");
+        entries.extend([
+            "vael:exec/script",
+            "vael:exec/sh",
+            "vael:exec/bash",
+            "vael:exec/pwsh",
+            "vael:exec/powershell",
+            "vael:exec/cmd",
+            "vael:exec/python",
+            "vael:exec/uv",
+            "vael:exec/node",
+            "vael:exec/deno",
+            "vael:exec/bun",
+            "vael:exec/go",
+            "vael:exec/dotnet",
+            "vael:exec/ruby",
+        ]);
     }
     if cfg!(feature = "vael-fetch") {
         entries.push("vael:fetch");

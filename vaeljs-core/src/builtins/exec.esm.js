@@ -24,6 +24,7 @@ export const pathFinder = execMod.pathFinder;
 export const run = execMod.run;
 export const runSync = execMod.runSync;
 export const spawn = execMod.spawn;
+export const splitArgs = execMod.splitArgs;
 export const which = execMod.which;
 export const whichAll = execMod.whichAll;
 export const whichAllSync = execMod.whichAllSync;

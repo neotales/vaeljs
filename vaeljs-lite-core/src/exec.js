@@ -1,59 +1,152 @@
 function createVaelExec(host) {
     "use strict";
 
+    // Bootstrap-captured intrinsics exclusively (`host.boot`): this factory
+    // may run after guest code poisoned live globals, so nothing here may
+    // read `Error`, `Function.prototype.*`, `Map.prototype.*`, etc. live.
     const boot = host.boot;
-    const makeError = Error;
-    const makeTypeError = TypeError;
-    const makeString = String;
-    const makeRegExp = RegExp;
-    const makeUint8Array = boot ? boot.makeUint8Array : Uint8Array;
-    const makeMap = Map;
-    const makeWeakMap = boot ? boot.makeWeakMap : WeakMap;
-    const freeze = boot ? boot.objectFreeze : Object.freeze;
-    const defineProperty = boot ? boot.objectDefineProperty : Object.defineProperty;
-    const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-    const getPrototypeOf = Object.getPrototypeOf;
-    const objectCreate = boot ? boot.objectCreate : Object.create;
-    const arrayIsArray = Array.isArray;
-    const numberIsInteger = Number.isInteger;
-    const numberIsFinite = Number.isFinite;
+    const makeError = boot.Error;
+    const makeTypeError = boot.TypeError;
+    const makeString = boot.String;
+    const makeRegExp = boot.RegExp;
+    const makeUint8Array = boot.makeUint8Array;
+    const makeMap = boot.Map;
+    const makeWeakMap = boot.makeWeakMap;
+    const makeWeakSet = boot.WeakSet;
+    const freeze = boot.objectFreeze;
+    const defineProperty = boot.objectDefineProperty;
+    const getOwnPropertyDescriptor = boot.getOwnPropertyDescriptor;
+    const getPrototypeOf = boot.objectGetPrototypeOf;
+    const objectCreate = boot.objectCreate;
+    const arrayIsArray = boot.arrayIsArray;
+    const numberIsInteger = boot.isInteger;
+    const numberIsFinite = boot.numberIsFinite;
     const mathFloor = host.mathFloor;
-    const jsonParse = boot ? boot.jsonParse : JSON.parse;
-    const callBind = Function.prototype.call.bind(Function.prototype.bind);
-    const fnCallBind = (fn) => callBind(Function.prototype.call, fn);
-    const hasOwn = boot ? boot.hasOwn : fnCallBind(Object.prototype.hasOwnProperty);
-    const stringIncludes = fnCallBind(String.prototype.includes);
-    const stringReplace = fnCallBind(String.prototype.replace);
-    const stringToLowerCase = boot ? boot.strLower : fnCallBind(String.prototype.toLowerCase);
-    const stringToUpperCase = boot ? boot.strUpper : fnCallBind(String.prototype.toUpperCase);
-    const mapGet = fnCallBind(makeMap.prototype.get);
-    const mapSet = fnCallBind(makeMap.prototype.set);
-    const mapHas = fnCallBind(makeMap.prototype.has);
-    const mapDelete = fnCallBind(makeMap.prototype.delete);
-    const mapClear = fnCallBind(makeMap.prototype.clear);
-    const mapForEach = fnCallBind(makeMap.prototype.forEach);
-    const weakMapGet = boot ? boot.weakMapGet : fnCallBind(makeWeakMap.prototype.get);
-    const weakMapSet = boot ? boot.weakMapSet : fnCallBind(makeWeakMap.prototype.set);
-    const symbolDispose = typeof Symbol.dispose === "symbol"
-        ? Symbol.dispose
-        : Symbol.for("Symbol.dispose");
-    const symbolAsyncDispose = typeof Symbol.asyncDispose === "symbol"
-        ? Symbol.asyncDispose
-        : null;
+    const jsonParse = boot.jsonParse;
+    const hasOwn = boot.hasOwn;
+    const stringIncludes = boot.stringIncludes;
+    const stringReplace = boot.stringReplace;
+    const stringToLowerCase = boot.strLower;
+    const stringToUpperCase = boot.strUpper;
+    const mapGet = boot.mapGet;
+    const mapSet = boot.mapSet;
+    const mapHas = boot.mapHas;
+    const mapDelete = boot.mapDelete;
+    const mapClear = boot.mapClear;
+    const mapForEach = boot.mapForEach;
+    const weakMapGet = boot.weakMapGet;
+    const weakMapSet = boot.weakMapSet;
+    const weakMapDelete = boot.weakMapDelete;
+    const weakSetAdd = boot.weakSetAdd;
+    const weakSetHas = boot.weakSetHas;
+    const toNativeBoolean = boot.toNativeBoolean;
+    const promiseCtor = boot.Promise;
+    const promiseThen = boot.promiseThen;
+    const signalState = typeof host.signalState === "function" ? host.signalState : null;
+    const signalSubscribe = typeof host.signalSubscribe === "function" ? host.signalSubscribe : null;
+    const reflectApply = typeof boot.reflectApply === "function" ? boot.reflectApply : null;
+    const eventTargetAdd =
+        typeof boot.eventTargetAddEventListener === "function" ? boot.eventTargetAddEventListener : null;
+    const eventTargetRemove =
+        typeof boot.eventTargetRemoveEventListener === "function"
+            ? boot.eventTargetRemoveEventListener
+            : null;
+    const isProxyNative = typeof boot.isProxy === "function" ? boot.isProxy : null;
+    const symbolDispose = typeof boot.symbolDispose === "symbol" ? boot.symbolDispose : null;
+    const symbolAsyncDispose = typeof boot.symbolAsyncDispose === "symbol" ? boot.symbolAsyncDispose : null;
 
     const CAMEL_BOUNDARY_RE = makeRegExp("([a-z0-9])([A-Z])", "g");
     const NON_ALNUM_RE = makeRegExp("[^a-zA-Z0-9]+", "g");
     const EDGE_UNDERSCORE_RE = makeRegExp("^_+|_+$", "g");
 
-    const typedArrayProto = getPrototypeOf(makeUint8Array.prototype);
-    const typedArraySet = boot ? boot.uint8Set : fnCallBind(typedArrayProto.set);
-    const typedArrayByteLength = boot
-        ? boot.taByteLength
-        : fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "byteLength").get);
-    const typedArrayToStringTag = boot
-        ? boot.taTag
-        : fnCallBind(getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get);
-    const typedArrayIndexOf = boot ? boot.taIndexOf : fnCallBind(typedArrayProto.indexOf);
+    const typedArraySet = boot.uint8Set;
+    const typedArrayByteLength = boot.taByteLength;
+    const typedArrayToStringTag = boot.taTag;
+    const typedArrayIndexOf = boot.taIndexOf;
+
+    const commandBrand = new makeWeakSet();
+    const runnerBrand = new makeWeakSet();
+    function isCommand(value) {
+        return (typeof value === "object" && value !== null) || typeof value === "function"
+            ? weakSetHas(commandBrand, value) === true
+            : false;
+    }
+    function isRunnerCommand(value) {
+        return (typeof value === "object" && value !== null) || typeof value === "function"
+            ? weakSetHas(runnerBrand, value) === true
+            : false;
+    }
+    function isUint8Array(value) {
+        try {
+            return typedArrayToStringTag(value) === "Uint8Array";
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * Brand-checks `signal` as a genuine `AbortSignal` via the private
+     * bootstrap `signalState` hook when wired (same slot `vael:fetch`
+     * uses); without the hook, falls back to a structural check on the
+     * already-validated object shape.
+     */
+    function assertAbortSignal(signal) {
+        if (signalState) {
+            const state = signalState(signal);
+            if (!state || typeof state !== "object") {
+                throw new makeTypeError("signal must be an AbortSignal");
+            }
+            return;
+        }
+        if (
+            typeof signal !== "object" ||
+            signal === null ||
+            typeof signal.addEventListener !== "function"
+        ) {
+            throw new makeTypeError("signal must be an AbortSignal");
+        }
+    }
+
+    function signalAborted(signal) {
+        if (signalState) {
+            const state = signalState(signal);
+            if (state && typeof state === "object") return state.aborted === true;
+        }
+        return signal !== null && typeof signal === "object" && signal.aborted === true;
+    }
+
+    function isNativeProxy(value) {
+        return isProxyNative !== null &&
+            value !== null &&
+            (typeof value === "object" || typeof value === "function")
+            ? isProxyNative(value) === true
+            : false;
+    }
+
+    /**
+     * Subscribes `listener` to `signal` abort and returns the real
+     * unsubscribe closure. Prefer the bootstrap `signalSubscribe` hook
+     * (its returned closure is the only correct removal path); fall
+     * back to the bootstrap-captured `EventTarget` add/remove pair.
+     * Live mutable `signal.addEventListener`/`removeEventListener`
+     * are never consulted, so guest-shadowed methods cannot suppress
+     * unsubscription of a reused signal.
+     */
+    function addSignalListener(signal, listener) {
+        if (signalSubscribe) {
+            const unsubscribe = signalSubscribe(signal, listener);
+            if (typeof unsubscribe === "function") return unsubscribe;
+        }
+        if (eventTargetAdd && reflectApply) {
+            reflectApply(eventTargetAdd, signal, ["abort", listener, { __proto__: null, once: true }]);
+            return function () {
+                if (eventTargetRemove) {
+                    reflectApply(eventTargetRemove, signal, ["abort", listener]);
+                }
+            };
+        }
+        return function () {};
+    }
 
     const MAX_OUTPUT_BYTES = host.maxOutputBytes;
     const hostValidateSignal = host.validateSignal;
@@ -80,43 +173,120 @@ function createVaelExec(host) {
     const hostChildEndCancel = host.childEndCancel;
     const hostChildCancelOp = host.childCancelOp;
 
+    /**
+     * Returns the own descriptor for `key`, or `undefined` when absent.
+     * Accessor properties are rejected: reading through a getter would
+     * let a stateful getter present one value to validation and a
+     * different value to use (TOCTOU).
+     */
+    function ownDataDescriptor(options, key) {
+        const desc = getOwnPropertyDescriptor(options, key);
+        if (desc === undefined) return undefined;
+        if (!hasOwn(desc, "value")) {
+            throw new makeTypeError("options must use own data properties");
+        }
+        return desc;
+    }
+
     function parseIoOptions(options) {
         let signal;
         let timeoutMs = 0;
-        if (options && typeof options === "object") {
-            if (hasOwn(options, "signal") && options.signal != null) {
-                signal = options.signal;
-                if (typeof signal !== "object" || typeof signal.addEventListener !== "function") {
-                    throw new makeTypeError("signal must be an AbortSignal");
-                }
+        if (options === undefined) {
+            return { signal, timeoutMs };
+        }
+        if (
+            typeof options !== "object" ||
+            options === null ||
+            arrayIsArray(options) ||
+            isNativeProxy(options)
+        ) {
+            throw new makeTypeError("options must be a plain object");
+        }
+        const signalDesc = ownDataDescriptor(options, "signal");
+        if (signalDesc !== undefined) {
+            const signalValue = signalDesc.value;
+            if (signalValue !== undefined && signalValue !== null) {
+                assertAbortSignal(signalValue);
+                signal = signalValue;
             }
-            const rawTimeout = hasOwn(options, "timeoutMs") && options.timeoutMs !== undefined
-                ? options.timeoutMs
-                : options.timeout;
-            if (rawTimeout !== undefined) {
-                if (typeof rawTimeout !== "number" || !numberIsFinite(rawTimeout) || rawTimeout <= 0) {
-                    throw new makeTypeError("timeoutMs must be a positive number");
-                }
-                const clamped = rawTimeout < 1 ? 1 : mathFloor(rawTimeout);
-                timeoutMs = clamped > 0x7fffffff ? 0x7fffffff : clamped;
+        }
+        let rawTimeout;
+        const timeoutMsDesc = ownDataDescriptor(options, "timeoutMs");
+        if (timeoutMsDesc !== undefined && timeoutMsDesc.value !== undefined) {
+            rawTimeout = timeoutMsDesc.value;
+        } else {
+            const timeoutDesc = ownDataDescriptor(options, "timeout");
+            rawTimeout = timeoutDesc !== undefined ? timeoutDesc.value : undefined;
+        }
+        if (rawTimeout !== undefined) {
+            if (typeof rawTimeout !== "number" || !numberIsFinite(rawTimeout) || rawTimeout <= 0) {
+                throw new makeTypeError("timeoutMs must be a positive number");
             }
+            const clamped = rawTimeout < 1 ? 1 : mathFloor(rawTimeout);
+            timeoutMs = clamped > 0x7fffffff ? 0x7fffffff : clamped;
         }
         return { signal, timeoutMs };
     }
 
     function bindAbort(signal, onAbort) {
         if (signal === undefined) return function () {};
-        if (signal.aborted) {
+        if (signalAborted(signal)) {
             onAbort();
             return function () {};
         }
         const listener = () => onAbort();
-        signal.addEventListener("abort", listener, { once: true });
+        const unsubscribe = addSignalListener(signal, listener);
         return function () {
-            if (typeof signal.removeEventListener === "function") {
-                signal.removeEventListener("abort", listener);
+            try {
+                unsubscribe();
+            } catch {
+                // A throwing unsubscribe must not skip slot release.
             }
         };
+    }
+
+    function raceWithAbort(promise, signal, onAbort, fileName) {
+        return new promiseCtor((resolve, reject) => {
+            let settled = false;
+            const listener = () => {
+                if (settled) return;
+                settled = true;
+                try {
+                    onAbort();
+                } catch {
+                    // The abort rejection below is authoritative.
+                }
+                reject(abortedError(fileName));
+            };
+            if (signalAborted(signal)) {
+                listener();
+                return;
+            }
+            const unsubscribe = addSignalListener(signal, listener);
+            promiseThen(
+                promise,
+                (value) => {
+                    if (settled) return;
+                    settled = true;
+                    try {
+                        unsubscribe();
+                    } catch {
+                        // Settlement wins over a throwing unsubscribe.
+                    }
+                    resolve(value);
+                },
+                (err) => {
+                    if (settled) return;
+                    settled = true;
+                    try {
+                        unsubscribe();
+                    } catch {
+                        // Settlement wins over a throwing unsubscribe.
+                    }
+                    reject(err);
+                },
+            );
+        });
     }
 
     const childAbortUnbinds = new makeWeakMap();
@@ -124,8 +294,7 @@ function createVaelExec(host) {
     function clearCommandAbort(child) {
         const unbind = weakMapGet(childAbortUnbinds, child);
         if (typeof unbind === "function") {
-            if (boot && boot.weakMapDelete) boot.weakMapDelete(childAbortUnbinds, child);
-            else makeWeakMap.prototype.delete.call(childAbortUnbinds, child);
+            weakMapDelete(childAbortUnbinds, child);
             unbind();
         }
     }
@@ -145,7 +314,7 @@ function createVaelExec(host) {
             try {
                 unbind();
             } catch {
-                // A throwing removeEventListener must not skip the slot release above.
+                // A throwing unsubscribe must not skip the slot release above.
             }
         }
     }
@@ -388,14 +557,14 @@ function createVaelExec(host) {
             // Keep the native ArrayBuffer. Copying would move the budget hold
             // off `output.stdout.buffer`.
             const stdoutView = raw.stdoutBytes;
-            const stderrView = raw.stderrBytes instanceof makeUint8Array ? raw.stderrBytes : new makeUint8Array(0);
+            const stderrView = isUint8Array(raw.stderrBytes) ? raw.stderrBytes : new makeUint8Array(0);
             this.#stdout = stdoutView;
             this.#stderr = stderrView;
             this.#code = raw.code;
             this.#signal = raw.signal;
-            this.#success = Boolean(raw.success);
-            this.#timedOut = Boolean(raw.timedOut);
-            this.#truncated = Boolean(raw.truncated);
+            this.#success = toNativeBoolean(raw.success);
+            this.#timedOut = toNativeBoolean(raw.timedOut);
+            this.#truncated = toNativeBoolean(raw.truncated);
             if (hasOwn(raw, "budgetHold")) {
                 this.#budgetHold = raw.budgetHold;
             }
@@ -461,7 +630,7 @@ function createVaelExec(host) {
 
             const passed =
                 predicate !== undefined && predicate !== null
-                    ? Boolean(predicate(this.#code))
+                    ? toNativeBoolean(predicate(this.#code))
                     : this.#success;
 
             if (!passed) {
@@ -857,6 +1026,14 @@ function createVaelExec(host) {
             } else if (typeof programOrArgv === "string") {
                 program = assertValidProgram(programOrArgv);
                 if (argsOrOptions === undefined) {
+                    // Single-string form with no explicit args: quote-aware split.
+                    if (typeof hostSplitCommandLine === "function") {
+                        const tokens = splitCommandLineTokens(programOrArgv);
+                        program = assertValidProgram(tokens[0]);
+                        for (let i = 1; i < tokens.length; i++) {
+                            pushOwn(initialArgs, tokens[i]);
+                        }
+                    }
                     rawOptions = maybeOptions;
                 } else if (arrayIsArray(argsOrOptions)) {
                     const parsed = hostParseStringArray(argsOrOptions, "args");
@@ -870,6 +1047,13 @@ function createVaelExec(host) {
                     typeof argsOrOptions === "object" &&
                     argsOrOptions !== null
                 ) {
+                    if (typeof hostSplitCommandLine === "function") {
+                        const tokens = splitCommandLineTokens(programOrArgv);
+                        program = assertValidProgram(tokens[0]);
+                        for (let i = 1; i < tokens.length; i++) {
+                            pushOwn(initialArgs, tokens[i]);
+                        }
+                    }
                     rawOptions = argsOrOptions;
                 } else {
                     throw new makeTypeError("args must be an array of strings");
@@ -894,25 +1078,25 @@ function createVaelExec(host) {
             defineOwn(spec, "killSignal", undefined, true, true);
             defineOwn(spec, "killGraceMs", undefined, true, true);
             this.#spec = spec;
-            if (
-                rawOptions &&
-                typeof rawOptions === "object" &&
-                hasOwn(rawOptions, "signal") &&
-                rawOptions.signal != null
-            ) {
-                if (
-                    typeof rawOptions.signal !== "object" ||
-                    typeof rawOptions.signal.addEventListener !== "function"
-                ) {
-                    throw new makeTypeError("signal must be an AbortSignal");
-                }
-                this.#signal = rawOptions.signal;
-            }
 
             if (rawOptions !== undefined) {
+                // Rust validates the raw options object first; only then is
+                // `signal` read (own-property only) and brand-checked.
                 const parsedOpts = hostParseCommandOptions(rawOptions);
                 if (!parsedOpts.ok) {
                     throwExecFailure(parsedOpts);
+                }
+                if (parsedOpts.shellArgs !== undefined || parsedOpts.inheritStdio !== undefined) {
+                    throw new makeTypeError("unknown command option");
+                }
+                if (
+                    rawOptions &&
+                    typeof rawOptions === "object" &&
+                    hasOwn(rawOptions, "signal") &&
+                    rawOptions.signal != null
+                ) {
+                    assertAbortSignal(rawOptions.signal);
+                    this.#signal = rawOptions.signal;
                 }
                 if (parsedOpts.args !== undefined) {
                     for (let i = 0; i < parsedOpts.args.length; i++) {
@@ -965,6 +1149,7 @@ function createVaelExec(host) {
                     this.#logHandler = parsedOpts.log;
                 }
             }
+            weakSetAdd(commandBrand, this);
         }
 
         #runLogHooks(resolvedFile, mode) {
@@ -1317,13 +1502,13 @@ function createVaelExec(host) {
                 throw new makeTypeError("output takes no arguments");
             }
             if (this.#signal !== undefined) {
-                if (this.#signal.aborted) throw abortedError(this.#spec.program);
+                if (signalAborted(this.#signal)) throw abortedError(this.#spec.program);
                 const child = this.spawn();
                 try {
                     return await child.waitWithOutput({ signal: this.#signal });
                 } finally {
-                    const dispose = child[symbolAsyncDispose];
-                    if (typeof dispose === "function") await dispose.call(child);
+                    const dispose = weakMapGet(childDisposers, child);
+                    if (typeof dispose === "function") await dispose();
                 }
             }
             const spec = await this.#prepareAsync("exec");
@@ -1359,13 +1544,13 @@ function createVaelExec(host) {
                 throw new makeTypeError("status takes no arguments");
             }
             if (this.#signal !== undefined) {
-                if (this.#signal.aborted) throw abortedError(this.#spec.program);
+                if (signalAborted(this.#signal)) throw abortedError(this.#spec.program);
                 const child = this.#spawnPrepared(true);
                 try {
                     return await child.wait({ signal: this.#signal });
                 } finally {
-                    const dispose = child[symbolAsyncDispose];
-                    if (typeof dispose === "function") await dispose.call(child);
+                    const dispose = weakMapGet(childDisposers, child);
+                    if (typeof dispose === "function") await dispose();
                 }
             }
             const spec = await this.#prepareAsync("run");
@@ -1384,7 +1569,7 @@ function createVaelExec(host) {
         }
 
         #spawnPrepared(inheritStdio) {
-            if (this.#signal !== undefined && this.#signal.aborted) {
+            if (this.#signal !== undefined && signalAborted(this.#signal)) {
                 throw abortedError(this.#spec.program);
             }
             let spec = this.#prepareSync("spawn");
@@ -1526,7 +1711,7 @@ function createVaelExec(host) {
             }
             if (this.#disposed) throw disposedChildError(this.#fileName);
             const io = parseIoOptions(options);
-            if (io.signal && io.signal.aborted) throw abortedError(this.#fileName);
+            if (io.signal && signalAborted(io.signal)) throw abortedError(this.#fileName);
             const handle = this.#handle;
             const fileName = this.#fileName;
             await withCancelSlot(handle, io.signal, (opId) => {
@@ -1553,7 +1738,7 @@ function createVaelExec(host) {
             if (this.#disposed) throw disposedChildError(this.#fileName);
             const io = parseIoOptions(typeof maxBytes === "object" && maxBytes !== null ? maxBytes : options);
             const limit = typeof maxBytes === "number" || maxBytes === undefined ? maxBytes : undefined;
-            if (io.signal && io.signal.aborted) throw abortedError(this.#fileName);
+            if (io.signal && signalAborted(io.signal)) throw abortedError(this.#fileName);
             const handle = this.#handle;
             const fileName = this.#fileName;
             return await withCancelSlot(handle, io.signal, (opId) => {
@@ -1572,7 +1757,7 @@ function createVaelExec(host) {
             if (this.#disposed) throw disposedChildError(this.#fileName);
             const io = parseIoOptions(typeof maxBytes === "object" && maxBytes !== null ? maxBytes : options);
             const limit = typeof maxBytes === "number" || maxBytes === undefined ? maxBytes : undefined;
-            if (io.signal && io.signal.aborted) throw abortedError(this.#fileName);
+            if (io.signal && signalAborted(io.signal)) throw abortedError(this.#fileName);
             const handle = this.#handle;
             const fileName = this.#fileName;
             return await withCancelSlot(handle, io.signal, (opId) => {
@@ -1610,7 +1795,7 @@ function createVaelExec(host) {
             }
             if (this.#disposed) throw disposedChildError(this.#fileName);
             const io = parseIoOptions(options);
-            if (io.signal && io.signal.aborted) throw abortedError(this.#fileName);
+            if (io.signal && signalAborted(io.signal)) throw abortedError(this.#fileName);
             const handle = this.#handle;
             const fileName = this.#fileName;
             const status = await withCancelSlot(handle, io.signal, (opId) => {
@@ -1630,15 +1815,16 @@ function createVaelExec(host) {
             }
             if (this.#disposed) throw disposedChildError(this.#fileName);
             const io = parseIoOptions(options);
-            if (io.signal && io.signal.aborted) throw abortedError(this.#fileName);
+            if (io.signal && signalAborted(io.signal)) throw abortedError(this.#fileName);
             const handle = this.#handle;
             const fileName = this.#fileName;
             const output = await withCancelSlot(handle, io.signal, (opId) => {
                 hostChildCancelOp(handle, opId);
             }, async (opId) => {
                 const nativeOpts = objectCreate(null);
-                if (options && hasOwn(options, "maxOutputBytes")) {
-                    nativeOpts.maxOutputBytes = options.maxOutputBytes;
+                if (options) {
+                    const maxDesc = ownDataDescriptor(options, "maxOutputBytes");
+                    if (maxDesc !== undefined) nativeOpts.maxOutputBytes = maxDesc.value;
                 }
                 if (io.timeoutMs > 0) nativeOpts.timeoutMs = io.timeoutMs;
                 try {
@@ -1654,7 +1840,7 @@ function createVaelExec(host) {
                         try {
                             clearCommandAbort(this);
                         } catch {
-                            // A throwing removeEventListener must not mask the original error.
+                            // A throwing unsubscribe must not mask the original error.
                         }
                     }
                     throw err;
@@ -1744,35 +1930,35 @@ function createVaelExec(host) {
     }
 
     async function exec(programOrArgv, argsOrOptions, maybeOptions) {
-        if (arguments.length === 1 && programOrArgv instanceof Command) {
+        if (arguments.length === 1 && isCommand(programOrArgv)) {
             return await programOrArgv.output();
         }
         return await new Command(programOrArgv, argsOrOptions, maybeOptions).output();
     }
 
     function execSync(programOrArgv, argsOrOptions, maybeOptions) {
-        if (arguments.length === 1 && programOrArgv instanceof Command) {
+        if (arguments.length === 1 && isCommand(programOrArgv)) {
             return programOrArgv.outputSync();
         }
         return new Command(programOrArgv, argsOrOptions, maybeOptions).outputSync();
     }
 
     async function run(programOrArgv, argsOrOptions, maybeOptions) {
-        if (arguments.length === 1 && programOrArgv instanceof Command) {
+        if (arguments.length === 1 && isCommand(programOrArgv)) {
             return await programOrArgv.status();
         }
         return await new Command(programOrArgv, argsOrOptions, maybeOptions).status();
     }
 
     function runSync(programOrArgv, argsOrOptions, maybeOptions) {
-        if (arguments.length === 1 && programOrArgv instanceof Command) {
+        if (arguments.length === 1 && isCommand(programOrArgv)) {
             return programOrArgv.statusSync();
         }
         return new Command(programOrArgv, argsOrOptions, maybeOptions).statusSync();
     }
 
     function spawnFn(programOrArgv, argsOrOptions, maybeOptions) {
-        if (arguments.length === 1 && programOrArgv instanceof Command) {
+        if (arguments.length === 1 && isCommand(programOrArgv)) {
             return programOrArgv.spawn();
         }
         return new Command(programOrArgv, argsOrOptions, maybeOptions).spawn();
@@ -1853,28 +2039,951 @@ function createVaelExec(host) {
         return new FileLock(INTERNAL_TOKEN, res.handle, path, res.mode);
     }
 
-    const mod = objectCreate(null);
-    defineOwn(mod, "ChildProcess", ChildProcess, true, false);
-    defineOwn(mod, "Command", Command, true, false);
-    defineOwn(mod, "CommandError", CommandError, true, false);
-    defineOwn(mod, "FileLock", FileLock, true, false);
-    defineOwn(mod, "NotFoundOnPathError", NotFoundOnPathError, true, false);
-    defineOwn(mod, "Output", Output, true, false);
-    defineOwn(mod, "PathFinder", PathFinder, true, false);
-    defineOwn(mod, "addLogger", addLogger, true, false);
-    defineOwn(mod, "clearLoggers", clearLoggers, true, false);
-    defineOwn(mod, "cmd", cmd, true, false);
-    defineOwn(mod, "exec", exec, true, false);
-    defineOwn(mod, "execSync", execSync, true, false);
-    defineOwn(mod, "lockFile", lockFile, true, false);
-    defineOwn(mod, "lockFileSync", lockFileSync, true, false);
-    defineOwn(mod, "pathFinder", pathFinder, true, false);
-    defineOwn(mod, "run", run, true, false);
-    defineOwn(mod, "runSync", runSync, true, false);
-    defineOwn(mod, "spawn", spawnFn, true, false);
-    defineOwn(mod, "which", which, true, false);
-    defineOwn(mod, "whichAll", whichAll, true, false);
-    defineOwn(mod, "whichAllSync", whichAllSync, true, false);
-    defineOwn(mod, "whichSync", whichSync, true, false);
-    return freeze(mod);
+
+    const hostSplitCommandLine = host.splitCommandLine;
+    const hostScriptValidate = host.scriptValidate;
+    const hostScriptOutputSync = host.scriptOutputSync;
+    const hostScriptOutputAsync = host.scriptOutputAsync;
+    const hostScriptBeginCancel = host.scriptBeginCancel;
+    const hostScriptCancel = host.scriptCancel;
+    const hostScriptEndCancel = host.scriptEndCancel;
+    const hostRunnerPreview = host.runnerPreview;
+    const hostRunnerOutputSync = host.runnerOutputSync;
+    const hostRunnerOutputAsync = host.runnerOutputAsync;
+    const hostRunnerStatusSync = host.runnerStatusSync;
+    const hostRunnerStatusAsync = host.runnerStatusAsync;
+    const hostRunnerSpawn = host.runnerSpawn;
+
+    /** Split a single command-line string into argv tokens (zero shell evaluation). */
+    function splitArgs(commandLine) {
+        if (arguments.length !== 1) {
+            throw new makeTypeError("splitArgs takes exactly one argument");
+        }
+        if (typeof hostSplitCommandLine !== "function") {
+            throw new makeTypeError("splitArgs is unavailable on this target");
+        }
+        const res = hostSplitCommandLine(commandLine);
+        if (!res.ok) {
+            throwExecFailure(res);
+        }
+        return copyIndexed(res.value);
+    }
+
+    function splitCommandLineTokens(text) {
+        const res = hostSplitCommandLine(text);
+        if (!res.ok) {
+            throwExecFailure(res);
+        }
+        return res.value;
+    }
+
+    const SCRIPT_TOKEN = objectCreate(null);
+    const RUNNER_TOKEN = objectCreate(null);
+
+    /**
+     * Captured output of a `vael:exec/script` execution.
+     */
+    class ScriptOutput {
+        #stdout;
+        #stderr;
+        #code;
+        #stdoutTruncated;
+        #stderrTruncated;
+        #timedOut;
+        #env;
+
+        constructor(token, raw) {
+            if (token !== SCRIPT_TOKEN) {
+                throw new makeTypeError("ScriptOutput cannot be constructed directly");
+            }
+            this.#stdout = isUint8Array(raw.stdoutBytes) ? raw.stdoutBytes : new makeUint8Array(0);
+            this.#stderr = isUint8Array(raw.stderrBytes) ? raw.stderrBytes : new makeUint8Array(0);
+            this.#code = raw.code;
+            this.#stdoutTruncated = raw.stdoutTruncated === true;
+            this.#stderrTruncated = raw.stderrTruncated === true;
+            this.#timedOut = raw.timedOut === true;
+            const env = objectCreate(null);
+            const pairs = raw.envPairs === undefined ? [] : raw.envPairs;
+            for (let i = 0; i < pairs.length; i += 1) {
+                defineOwn(env, pairs[i][0], pairs[i][1], true, false);
+            }
+            this.#env = freeze(env);
+            freeze(this);
+        }
+
+        get code() {
+            return this.#code;
+        }
+
+        get stdout() {
+            return this.#stdout;
+        }
+
+        get stderr() {
+            return this.#stderr;
+        }
+
+        get stdoutTruncated() {
+            return this.#stdoutTruncated;
+        }
+
+        get stderrTruncated() {
+            return this.#stderrTruncated;
+        }
+
+        get env() {
+            return this.#env;
+        }
+
+        get signal() {
+            return null;
+        }
+
+        get timedOut() {
+            return this.#timedOut;
+        }
+
+        get success() {
+            return this.#code === 0 && this.#timedOut === false;
+        }
+
+        /** Whether the script finished with code `0`. */
+        isOk() {
+            if (arguments.length !== 0) throw new makeTypeError("isOk takes no arguments");
+            return this.#code === 0 && this.#timedOut === false;
+        }
+
+        text() {
+            if (arguments.length !== 0) throw new makeTypeError("text takes no arguments");
+            return hostDecodeUtf8Lossy(this.#stdout);
+        }
+
+        lines() {
+            if (arguments.length !== 0) throw new makeTypeError("lines takes no arguments");
+            return hostLinesLossy(this.#stdout);
+        }
+
+        json() {
+            if (arguments.length !== 0) throw new makeTypeError("json takes no arguments");
+            return jsonParse(this.text());
+        }
+
+        errorText() {
+            if (arguments.length !== 0) throw new makeTypeError("errorText takes no arguments");
+            return hostDecodeUtf8Lossy(this.#stderr);
+        }
+
+        errorLines() {
+            if (arguments.length !== 0) throw new makeTypeError("errorLines takes no arguments");
+            return hostLinesLossy(this.#stderr);
+        }
+
+        errorJson() {
+            if (arguments.length !== 0) throw new makeTypeError("errorJson takes no arguments");
+            return jsonParse(this.errorText());
+        }
+
+        /**
+         * Validate the outcome, throwing `CommandError` on failure.
+         */
+        validate(predicate, failOnStderr) {
+            if (arguments.length > 2) throw new makeTypeError("validate takes at most two arguments");
+            if (predicate !== undefined && predicate !== null && typeof predicate !== "function") {
+                throw new makeTypeError("validate predicate must be a function");
+            }
+            if (failOnStderr !== undefined && typeof failOnStderr !== "boolean") {
+                throw new makeTypeError("validate failOnStderr must be a boolean");
+            }
+            const ok =
+                predicate !== undefined && predicate !== null
+                    ? toNativeBoolean(predicate(this.#code))
+                    : this.#code === 0 && this.#timedOut === false;
+            if (!ok) {
+                const code = this.#timedOut ? "VAEL_EXEC_TIMEOUT" : "VAEL_EXEC_NON_ZERO";
+                const msg = this.#timedOut
+                    ? `script timed out (exit code ${this.#code})`
+                    : `script failed with exit code ${this.#code}`;
+                throw new CommandError(code, msg, {
+                    __proto__: null,
+                    exitCode: this.#code,
+                    signal: null,
+                    timedOut: this.#timedOut,
+                    output: this,
+                });
+            }
+            if (failOnStderr === true && typedArrayByteLength(this.#stderr) > 0) {
+                throw new CommandError("VAEL_EXEC_STDERR", "script produced non-empty stderr", {
+                    __proto__: null,
+                    exitCode: this.#code,
+                    signal: null,
+                    timedOut: this.#timedOut,
+                    output: this,
+                });
+            }
+            return this;
+        }
+    }
+    freeze(ScriptOutput.prototype);
+    freeze(ScriptOutput);
+
+    function parseCommonOptions(options) {
+        let parsed = objectCreate(null);
+        let log;
+        if (options !== undefined) {
+            parsed = hostParseCommandOptions(options);
+            if (!parsed.ok) {
+                throwExecFailure(parsed);
+            }
+            if (parsed.log !== undefined) {
+                log = parsed.log;
+            }
+        }
+        let signal;
+        if (
+            options !== undefined &&
+            options !== null &&
+            typeof options === "object" &&
+            hasOwn(options, "signal") &&
+            options.signal !== undefined &&
+            options.signal !== null
+        ) {
+            assertAbortSignal(options.signal);
+            signal = options.signal;
+        }
+        return { parsed, signal, log };
+    }
+
+    function envOpsFromParsed(parsed) {
+        const ops = [];
+        if (parsed.env !== undefined) {
+            for (let i = 0; i < parsed.env.length; i += 1) {
+                const pair = parsed.env[i];
+                if (pair[1] === null) pushOwn(ops, ["remove", pair[0]]);
+                else pushOwn(ops, ["set", pair[0], pair[1]]);
+            }
+        }
+        if (parsed.envRemove !== undefined) {
+            for (let i = 0; i < parsed.envRemove.length; i += 1) {
+                pushOwn(ops, ["remove", parsed.envRemove[i]]);
+            }
+        }
+        return ops;
+    }
+
+    function normalizeParts(argsOrOptions, maybeOptions, argc) {
+        if (argc <= 1 || argsOrOptions === undefined) {
+            return { args: [], options: maybeOptions };
+        }
+        if (arrayIsArray(argsOrOptions)) {
+            const parsed = hostParseStringArray(argsOrOptions, "args");
+            if (!parsed.ok) throwExecFailure(parsed);
+            return { args: parsed.items, options: maybeOptions };
+        }
+        if (argc === 2) {
+            return { args: [], options: argsOrOptions };
+        }
+        throw new makeTypeError("args must be an array of strings");
+    }
+
+    function scriptDescriptor(kind, value, argsOrOptions, maybeOptions, argc, defaultInherit) {
+        if (typeof value !== "string") {
+            throw new makeTypeError(
+                kind === "file" ? "script file path must be a string" : "script source must be a string",
+            );
+        }
+        const parts = normalizeParts(argsOrOptions, maybeOptions, argc);
+        const { parsed, signal, log } = parseCommonOptions(parts.options);
+        // Script options are a strict subset: stdio/kill/shellArgs are rejected
+        // outright instead of being silently dropped.
+        if (
+            parsed.stdin !== undefined ||
+            parsed.stdout !== undefined ||
+            parsed.stderr !== undefined ||
+            parsed.killSignal !== undefined ||
+            parsed.killGraceMs !== undefined ||
+            parsed.shellArgs !== undefined
+        ) {
+            throw new makeTypeError(
+                "vael:exec/script does not support stdin, stdout, stderr, killSignal, killGrace, or shellArgs options",
+            );
+        }
+        const args = copyIndexed(parts.args);
+        if (parsed.args !== undefined) {
+            for (let i = 0; i < parsed.args.length; i += 1) pushOwn(args, parsed.args[i]);
+        }
+        const descriptor = objectCreate(null);
+        defineOwn(descriptor, kind, value, true, true);
+        defineOwn(descriptor, "cwd", parsed.cwd, true, true);
+        defineOwn(descriptor, "clearEnv", parsed.clearEnv === true, true, true);
+        defineOwn(descriptor, "envOps", envOpsFromParsed(parsed), true, true);
+        defineOwn(descriptor, "args", args, true, true);
+        defineOwn(descriptor, "timeoutMs", parsed.timeoutMs, true, true);
+        defineOwn(descriptor, "maxOutputBytes", parsed.maxOutputBytes, true, true);
+        defineOwn(
+            descriptor,
+            "inheritStdio",
+            parsed.inheritStdio !== undefined ? parsed.inheritStdio : defaultInherit === true,
+            true,
+            true,
+        );
+        return { descriptor, signal, log };
+    }
+
+    function runScriptLogHooks(descriptor, log, mode) {
+        const handlers = [];
+        appendActiveHandlers(globalLoggers, handlers);
+        if (typeof log === "function") {
+            pushOwn(handlers, log);
+        }
+        if (handlers.length === 0) return;
+        const file = hasOwn(descriptor, "file") ? descriptor.file : "vael:exec/script";
+        const loggedArgs = freeze(copyIndexed(descriptor.args));
+        const event = objectCreate(null);
+        defineOwn(event, "file", file, true, false);
+        defineOwn(event, "args", loggedArgs, true, false);
+        defineOwn(event, "mode", mode, true, false);
+        freeze(event);
+        for (let i = 0; i < handlers.length; i++) {
+            handlers[i](file, loggedArgs, event);
+        }
+    }
+
+    async function scriptCall(kind, value, argsOrOptions, maybeOptions, argc, inherit) {
+        const { descriptor, signal, log } = scriptDescriptor(kind, value, argsOrOptions, maybeOptions, argc, inherit);
+        if (signal !== undefined && signalAborted(signal)) throw abortedError("vael:exec/script");
+        runScriptLogHooks(descriptor, log, inherit === true ? "run" : "exec");
+        let cancelId = 0;
+        if (typeof hostScriptBeginCancel === "function") {
+            const begun = hostScriptBeginCancel();
+            cancelId = begun && begun.ok && typeof begun.id === "number" ? begun.id : 0;
+        }
+        try {
+            const running = hostScriptOutputAsync(descriptor, cancelId);
+            const res =
+                signal === undefined
+                    ? await running
+                    : await raceWithAbort(
+                          running,
+                          signal,
+                          () => {
+                              if (cancelId !== 0 && typeof hostScriptCancel === "function") {
+                                  hostScriptCancel(cancelId);
+                              }
+                          },
+                          "vael:exec/script",
+                      );
+            if (!res.ok) throwExecFailure(res);
+            return new ScriptOutput(SCRIPT_TOKEN, res);
+        } finally {
+            if (cancelId !== 0 && typeof hostScriptEndCancel === "function") {
+                try {
+                    hostScriptEndCancel(cancelId);
+                } catch {
+                    // Slot release must never mask the execution outcome.
+                }
+            }
+        }
+    }
+
+    function scriptCallSync(kind, value, argsOrOptions, maybeOptions, argc, inherit) {
+        const { descriptor, signal, log } = scriptDescriptor(kind, value, argsOrOptions, maybeOptions, argc, inherit);
+        if (signal !== undefined && signalAborted(signal)) throw abortedError("vael:exec/script");
+        runScriptLogHooks(descriptor, log, inherit === true ? "runSync" : "execSync");
+        const res = hostScriptOutputSync(descriptor);
+        if (!res.ok) throwExecFailure(res);
+        return new ScriptOutput(SCRIPT_TOKEN, res);
+    }
+
+    async function scriptExec(source, options, maybeOptions) {
+        return await scriptCall("source", source, options, maybeOptions, arguments.length, false);
+    }
+
+    function scriptExecSync(source, options, maybeOptions) {
+        return scriptCallSync("source", source, options, maybeOptions, arguments.length, false);
+    }
+
+    async function scriptRun(source, options, maybeOptions) {
+        return await scriptCall("source", source, options, maybeOptions, arguments.length, true);
+    }
+
+    function scriptRunSync(source, options, maybeOptions) {
+        return scriptCallSync("source", source, options, maybeOptions, arguments.length, true);
+    }
+
+    async function scriptExecFile(path, options, maybeOptions) {
+        return await scriptCall("file", path, options, maybeOptions, arguments.length, false);
+    }
+
+    function scriptExecFileSync(path, options, maybeOptions) {
+        return scriptCallSync("file", path, options, maybeOptions, arguments.length, false);
+    }
+
+    async function scriptRunFile(path, options, maybeOptions) {
+        return await scriptCall("file", path, options, maybeOptions, arguments.length, true);
+    }
+
+    function scriptRunFileSync(path, options, maybeOptions) {
+        return scriptCallSync("file", path, options, maybeOptions, arguments.length, true);
+    }
+
+    function scriptValidate(source) {
+        if (arguments.length !== 1) throw new makeTypeError("validate takes exactly one argument");
+        if (typeof source !== "string") throw new makeTypeError("script source must be a string");
+        const res = hostScriptValidate(source);
+        if (!res.ok) throwExecFailure(res);
+        return true;
+    }
+
+    const scriptMod = objectCreate(null);
+    defineOwn(scriptMod, "CommandError", CommandError, true, false);
+    defineOwn(scriptMod, "ScriptOutput", ScriptOutput, true, false);
+    defineOwn(scriptMod, "exec", scriptExec, true, false);
+    defineOwn(scriptMod, "execFile", scriptExecFile, true, false);
+    defineOwn(scriptMod, "execFileSync", scriptExecFileSync, true, false);
+    defineOwn(scriptMod, "execSync", scriptExecSync, true, false);
+    defineOwn(scriptMod, "parse", scriptValidate, true, false);
+    defineOwn(scriptMod, "run", scriptRun, true, false);
+    defineOwn(scriptMod, "runFile", scriptRunFile, true, false);
+    defineOwn(scriptMod, "runFileSync", scriptRunFileSync, true, false);
+    defineOwn(scriptMod, "runSync", scriptRunSync, true, false);
+    defineOwn(scriptMod, "validate", scriptValidate, true, false);
+    freeze(scriptMod);
+
+    const RUNNER_ALLOW_SHELL = {
+        __proto__: null,
+        sh: true,
+        bash: true,
+        pwsh: true,
+        powershell: true,
+        cmd: true,
+        deno: true,
+    };
+
+    /**
+     * Lazy runner command: materializes temp scripts only at execution time.
+     */
+    class RunnerCommand {
+        #spec;
+        #runner;
+        #kind;
+        #input;
+        #shellArgs;
+        #logHandler = null;
+        #loggers = new makeMap();
+        #signal;
+
+        constructor(token, runner, kind, input, rawArgs, shellArgs, parsed, signal) {
+            if (token !== RUNNER_TOKEN) {
+                throw new makeTypeError("RunnerCommand cannot be constructed directly");
+            }
+            this.#runner = runner;
+            this.#kind = kind;
+            this.#input = input;
+            this.#shellArgs = shellArgs;
+            this.#signal = signal;
+            const spec = objectCreate(null);
+            defineOwn(spec, "program", runner, true, true);
+            const initialArgs = copyIndexed(rawArgs);
+            if (parsed.args !== undefined) {
+                for (let i = 0; i < parsed.args.length; i++) pushOwn(initialArgs, parsed.args[i]);
+            }
+            defineOwn(spec, "args", initialArgs, true, true);
+            defineOwn(spec, "cwd", undefined, true, true);
+            defineOwn(spec, "clearEnv", false, true, true);
+            defineOwn(spec, "envOps", [], true, true);
+            defineOwn(spec, "stdin", undefined, true, true);
+            defineOwn(spec, "stdout", undefined, true, true);
+            defineOwn(spec, "stderr", undefined, true, true);
+            defineOwn(spec, "timeoutMs", undefined, true, true);
+            defineOwn(spec, "maxOutputBytes", undefined, true, true);
+            defineOwn(spec, "killSignal", undefined, true, true);
+            defineOwn(spec, "killGraceMs", undefined, true, true);
+            this.#spec = spec;
+            if (parsed.cwd !== undefined) spec.cwd = parsed.cwd;
+            if (parsed.clearEnv === true) {
+                this.envClear();
+            }
+            const ops = envOpsFromParsed(parsed);
+            for (let i = 0; i < ops.length; i++) pushOwn(spec.envOps, ops[i]);
+            if (parsed.stdin !== undefined) spec.stdin = parsed.stdin;
+            if (parsed.stdout !== undefined) spec.stdout = parsed.stdout;
+            if (parsed.stderr !== undefined) spec.stderr = parsed.stderr;
+            if (parsed.timeoutMs !== undefined) spec.timeoutMs = parsed.timeoutMs;
+            if (parsed.maxOutputBytes !== undefined) spec.maxOutputBytes = parsed.maxOutputBytes;
+            if (parsed.killSignal !== undefined) spec.killSignal = parsed.killSignal;
+            if (parsed.killGraceMs !== undefined) spec.killGraceMs = parsed.killGraceMs;
+            if (parsed.log !== undefined) this.#logHandler = parsed.log;
+            weakSetAdd(runnerBrand, this);
+        }
+
+        #runLogHooks(mode) {
+            const handlers = [];
+            appendActiveHandlers(globalLoggers, handlers);
+            if (this.#logHandler !== null) {
+                pushOwn(handlers, this.#logHandler);
+            }
+            appendActiveHandlers(this.#loggers, handlers);
+            if (handlers.length === 0) return;
+            let loggedArgs;
+            let resolvedFile = this.#runner;
+            try {
+                const previewRes = hostRunnerPreview(this.#descriptor());
+                if (previewRes.ok) {
+                    loggedArgs = freeze(copyIndexed(previewRes.value));
+                    if (previewRes.value.length > 0) resolvedFile = previewRes.value[0];
+                } else {
+                    loggedArgs = freeze(copyIndexed(this.#spec.args));
+                }
+            } catch {
+                loggedArgs = freeze(copyIndexed(this.#spec.args));
+            }
+            const event = objectCreate(null);
+            defineOwn(event, "file", resolvedFile, true, false);
+            defineOwn(event, "args", loggedArgs, true, false);
+            defineOwn(event, "mode", mode, true, false);
+            if (this.#spec.cwd !== undefined) {
+                defineOwn(event, "cwd", this.#spec.cwd, true, false);
+            }
+            freeze(event);
+            for (let i = 0; i < handlers.length; i++) {
+                handlers[i](resolvedFile, loggedArgs, event);
+            }
+        }
+
+        #descriptor() {
+            const desc = objectCreate(null);
+            defineOwn(desc, "runner", this.#runner, true, true);
+            defineOwn(desc, "kind", this.#kind, true, true);
+            defineOwn(desc, "input", this.#input, true, true);
+            defineOwn(desc, "args", copyIndexed(this.#spec.args), true, true);
+            defineOwn(desc, "shellArgs", this.#shellArgs === undefined ? null : copyIndexed(this.#shellArgs), true, true);
+            return desc;
+        }
+
+        log(handler) {
+            if (arguments.length !== 1) throw new makeTypeError("log takes exactly one argument");
+            if (handler !== null && typeof handler !== "function") {
+                throw new makeTypeError("log handler must be a function or null");
+            }
+            this.#logHandler = handler;
+            return this;
+        }
+
+        addLogger(handler) {
+            if (arguments.length !== 1) throw new makeTypeError("addLogger takes exactly one argument");
+            return createLogSubscription(this.#loggers, handler);
+        }
+
+        clearLoggers() {
+            if (arguments.length !== 0) throw new makeTypeError("clearLoggers takes no arguments");
+            this.#logHandler = null;
+            clearLogRegistry(this.#loggers);
+            return this;
+        }
+
+        arg(v) {
+            pushOwn(this.#spec.args, assertValidArg(v));
+            return this;
+        }
+
+        args(vs) {
+            if (!arrayIsArray(vs)) throw new makeTypeError("args must be an array of strings");
+            const parsed = hostParseStringArray(vs, "args");
+            if (!parsed.ok) throwExecFailure(parsed);
+            for (let i = 0; i < parsed.items.length; i++) pushOwn(this.#spec.args, parsed.items[i]);
+            return this;
+        }
+
+        cwd(dir) {
+            if (typeof dir !== "string") throw new makeTypeError("cwd must be a string");
+            if (dir.length === 0 || stringIncludes(dir, "\0")) {
+                throw new CommandError("VAEL_EXEC_INVALID_ARGUMENT", "working directory must not be empty or contain NUL");
+            }
+            this.#spec.cwd = dir;
+            return this;
+        }
+
+        env(k, v) {
+            assertValidEnvKey(k);
+            if (typeof v !== "string") throw new makeTypeError("environment variable value must be a string");
+            if (stringIncludes(v, "\0")) {
+                throw new CommandError("VAEL_EXEC_INVALID_ARGUMENT", "environment variable value must not contain a NUL byte");
+            }
+            pushOwn(this.#spec.envOps, ["set", k, v]);
+            return this;
+        }
+
+        envs(obj) {
+            const parsed = hostParseEnvObject(obj);
+            if (!parsed.ok) throwExecFailure(parsed);
+            for (let i = 0; i < parsed.pairs.length; i++) {
+                const pair = parsed.pairs[i];
+                if (pair[1] === null) pushOwn(this.#spec.envOps, ["remove", pair[0]]);
+                else pushOwn(this.#spec.envOps, ["set", pair[0], pair[1]]);
+            }
+            return this;
+        }
+
+        envRemove(k) {
+            assertValidEnvKey(k);
+            pushOwn(this.#spec.envOps, ["remove", k]);
+            return this;
+        }
+
+        envClear() {
+            this.#spec.clearEnv = true;
+            this.#spec.envOps = [];
+            return this;
+        }
+
+        stdin(modeOrData) {
+            const spec = this.#spec;
+            const entry = objectCreate(null);
+            if (modeOrData === "inherit" || modeOrData === "piped" || modeOrData === "null") {
+                defineOwn(entry, "kind", modeOrData, true, true);
+            } else if (modeOrData !== null && typeof modeOrData === "object" && hasOwn(modeOrData, "data")) {
+                const dataDesc = getOwnPropertyDescriptor(modeOrData, "data");
+                if (!dataDesc || dataDesc.get || dataDesc.set || !hasOwn(dataDesc, "value")) {
+                    throw new makeTypeError("stdin data must be an own data property");
+                }
+                const data = dataDesc.value;
+                if (typeof data === "string") {
+                    defineOwn(entry, "kind", "text", true, true);
+                    defineOwn(entry, "data", data, true, true);
+                } else {
+                    defineOwn(entry, "kind", "bytes", true, true);
+                    defineOwn(entry, "data", copyBytes(data), true, true);
+                }
+            } else if (typeof modeOrData === "string") {
+                throw new CommandError("VAEL_EXEC_INVALID_ARGUMENT", "stdin must be 'inherit', 'piped', 'null', a Uint8Array, or { data }");
+            } else {
+                defineOwn(entry, "kind", "bytes", true, true);
+                defineOwn(entry, "data", copyBytes(modeOrData), true, true);
+            }
+            spec.stdin = entry;
+            return this;
+        }
+
+        stdout(mode) {
+            this.#spec.stdout = validateOutputMode(mode, "stdout");
+            return this;
+        }
+
+        stderr(mode) {
+            this.#spec.stderr = validateOutputMode(mode, "stderr");
+            return this;
+        }
+
+        timeout(ms) {
+            this.#spec.timeoutMs = validateTimeoutOrThrow(ms);
+            return this;
+        }
+
+        maxOutputBytes(n) {
+            if (typeof n !== "number") throw new makeTypeError("maxOutputBytes must be a number");
+            if (!numberIsInteger(n) || n < 0 || n > MAX_OUTPUT_BYTES) {
+                throw new CommandError("VAEL_EXEC_INVALID_ARGUMENT", "maxOutputBytes exceeds hard limit of 64 MiB");
+            }
+            this.#spec.maxOutputBytes = n;
+            return this;
+        }
+
+        killSignal(sig) {
+            this.#spec.killSignal = validateSignalOrThrow(sig);
+            return this;
+        }
+
+        killGrace(ms) {
+            if (typeof ms !== "number") throw new makeTypeError("killGrace must be a number");
+            if (!numberIsFinite(ms) || ms < 0) {
+                throw new CommandError("VAEL_EXEC_INVALID_ARGUMENT", "killGrace must be a non-negative finite number");
+            }
+            this.#spec.killGraceMs = ms;
+            return this;
+        }
+
+        toArgs() {
+            const res = hostRunnerPreview(this.#descriptor());
+            if (!res.ok) throwExecFailure(res, this.#runner);
+            return copyIndexed(res.value);
+        }
+
+        outputSync() {
+            if (this.#signal !== undefined && signalAborted(this.#signal)) throw abortedError(this.#runner);
+            this.#runLogHooks("execSync");
+            const res = hostRunnerOutputSync(this.#descriptor(), this.#spec);
+            if (!res.ok) throwExecFailure(res, this.#spec.program);
+            return new Output(INTERNAL_TOKEN, res);
+        }
+
+        execSync() {
+            return this.outputSync();
+        }
+
+        statusSync() {
+            if (this.#signal !== undefined && signalAborted(this.#signal)) throw abortedError(this.#runner);
+            this.#runLogHooks("runSync");
+            const res = hostRunnerStatusSync(this.#descriptor(), this.#spec);
+            if (!res.ok) throwExecFailure(res, this.#spec.program);
+            return freezeStatus(res);
+        }
+
+        runSync() {
+            return this.statusSync();
+        }
+
+        async output() {
+            if (arguments.length !== 0) throw new makeTypeError("output takes no arguments");
+            if (this.#signal !== undefined) {
+                if (signalAborted(this.#signal)) throw abortedError(this.#runner);
+                const child = this.spawn();
+                try {
+                    return await child.waitWithOutput({ signal: this.#signal });
+                } finally {
+                    const dispose = weakMapGet(childDisposers, child);
+                    if (typeof dispose === "function") await dispose();
+                }
+            }
+            this.#runLogHooks("exec");
+            const res = await hostRunnerOutputAsync(this.#descriptor(), this.#spec);
+            if (!res.ok) throwExecFailure(res, this.#spec.program);
+            return new Output(INTERNAL_TOKEN, res);
+        }
+
+        async exec() {
+            if (arguments.length !== 0) throw new makeTypeError("exec takes no arguments");
+            return await this.output();
+        }
+
+        async status() {
+            if (arguments.length !== 0) throw new makeTypeError("status takes no arguments");
+            if (this.#signal !== undefined) {
+                if (signalAborted(this.#signal)) throw abortedError(this.#runner);
+                const child = this.#spawnPrepared(true);
+                try {
+                    return await child.wait({ signal: this.#signal });
+                } finally {
+                    const dispose = weakMapGet(childDisposers, child);
+                    if (typeof dispose === "function") await dispose();
+                }
+            }
+            this.#runLogHooks("run");
+            const res = await hostRunnerStatusAsync(this.#descriptor(), this.#spec);
+            if (!res.ok) throwExecFailure(res, this.#spec.program);
+            return freezeStatus(res);
+        }
+
+        async run() {
+            if (arguments.length !== 0) throw new makeTypeError("run takes no arguments");
+            return await this.status();
+        }
+
+        #spawnPrepared(inheritStdio) {
+            if (this.#signal !== undefined && signalAborted(this.#signal)) throw abortedError(this.#runner);
+            this.#runLogHooks("spawn");
+            let spec = this.#spec;
+            if (inheritStdio === true) {
+                const copy = objectCreate(null);
+                defineOwn(copy, "program", spec.program, true, true);
+                defineOwn(copy, "args", spec.args, true, true);
+                defineOwn(copy, "cwd", spec.cwd, true, true);
+                defineOwn(copy, "clearEnv", spec.clearEnv, true, true);
+                defineOwn(copy, "envOps", spec.envOps, true, true);
+                let stdin = spec.stdin;
+                if (stdin === undefined) {
+                    stdin = objectCreate(null);
+                    defineOwn(stdin, "kind", "inherit", true, true);
+                }
+                defineOwn(copy, "stdin", stdin, true, true);
+                defineOwn(copy, "stdout", spec.stdout === undefined ? "inherit" : spec.stdout, true, true);
+                defineOwn(copy, "stderr", spec.stderr === undefined ? "inherit" : spec.stderr, true, true);
+                defineOwn(copy, "timeoutMs", spec.timeoutMs, true, true);
+                defineOwn(copy, "maxOutputBytes", spec.maxOutputBytes, true, true);
+                defineOwn(copy, "killSignal", spec.killSignal, true, true);
+                defineOwn(copy, "killGraceMs", spec.killGraceMs, true, true);
+                spec = copy;
+            }
+            const res = hostRunnerSpawn(this.#descriptor(), spec);
+            if (!res.ok) throwExecFailure(res, spec.program);
+            const child = new ChildProcess(INTERNAL_TOKEN, res.handle, res.pid, this.#runner);
+            if (this.#signal !== undefined) {
+                const handle = res.handle;
+                const unbind = bindAbort(this.#signal, () => {
+                    hostChildCancel(handle);
+                    hostChildKill(handle, "SIGKILL");
+                });
+                weakMapSet(childAbortUnbinds, child, unbind);
+            }
+            return child;
+        }
+
+        spawn() {
+            if (arguments.length !== 0) throw new makeTypeError("spawn takes no arguments");
+            return this.#spawnPrepared(false);
+        }
+
+        async text() {
+            if (arguments.length !== 0) throw new makeTypeError("text takes no arguments");
+            return (await this.output()).validate().text();
+        }
+
+        async lines() {
+            if (arguments.length !== 0) throw new makeTypeError("lines takes no arguments");
+            return (await this.output()).validate().lines();
+        }
+
+        async json() {
+            if (arguments.length !== 0) throw new makeTypeError("json takes no arguments");
+            return (await this.output()).validate().json();
+        }
+    }
+    freeze(RunnerCommand.prototype);
+    freeze(RunnerCommand);
+
+    function buildRunnerCommand(runnerName, kind, input, rawArgs, options) {
+        const { parsed, signal } = parseCommonOptions(options);
+        let shellArgs;
+        if (parsed.shellArgs !== undefined) {
+            if (RUNNER_ALLOW_SHELL[runnerName] !== true) {
+                throw new CommandError("VAEL_EXEC_INVALID_ARGUMENT", "shellArgs are not supported for this runner", {
+                    __proto__: null,
+                    fileName: runnerName,
+                });
+            }
+            shellArgs = parsed.shellArgs;
+        }
+        return new RunnerCommand(RUNNER_TOKEN, runnerName, kind, input, rawArgs, shellArgs, parsed, signal);
+    }
+
+    function makeRunnerModule(runnerName) {
+        function build(kind, input, argsOrOptions, maybeOptions, argc) {
+            if (typeof input !== "string") throw new makeTypeError("runner input must be a string");
+            const parts = normalizeParts(argsOrOptions, maybeOptions, argc);
+            return buildRunnerCommand(runnerName, kind, input, parts.args, parts.options);
+        }
+
+        function runnerCmd(argsOrOptions, maybeOptions) {
+            let rawArgs = [];
+            let options;
+            if (arguments.length === 0 || argsOrOptions === undefined) {
+                options = maybeOptions;
+            } else if (typeof argsOrOptions === "string") {
+                const parsed = hostParseStringArray([argsOrOptions], "args");
+                if (!parsed.ok) throwExecFailure(parsed);
+                rawArgs = parsed.items;
+                options = maybeOptions;
+            } else if (arrayIsArray(argsOrOptions)) {
+                const parsed = hostParseStringArray(argsOrOptions, "args");
+                if (!parsed.ok) throwExecFailure(parsed);
+                rawArgs = parsed.items;
+                options = maybeOptions;
+            } else if (arguments.length === 1 && typeof argsOrOptions === "object" && argsOrOptions !== null) {
+                options = argsOrOptions;
+            } else {
+                throw new makeTypeError("args must be an array of strings");
+            }
+            return buildRunnerCommand(runnerName, "bare", "", rawArgs, options);
+        }
+
+        function runnerFile(path, argsOrOptions, maybeOptions) {
+            return build("file", path, argsOrOptions, maybeOptions, arguments.length);
+        }
+
+        function runnerInline(source, argsOrOptions, maybeOptions) {
+            return build("inline", source, argsOrOptions, maybeOptions, arguments.length);
+        }
+
+        function runnerScript(input, argsOrOptions, maybeOptions) {
+            return build("auto", input, argsOrOptions, maybeOptions, arguments.length);
+        }
+
+        function target(input, argsOrOptions, maybeOptions, argc) {
+            if (isRunnerCommand(input)) {
+                if (argc > 1) throw new makeTypeError("command takes no extra arguments");
+                return input;
+            }
+            return build("auto", input, argsOrOptions, maybeOptions, argc);
+        }
+
+        async function runnerExec(input, argsOrOptions, maybeOptions) {
+            return await target(input, argsOrOptions, maybeOptions, arguments.length).output();
+        }
+
+        function runnerExecSync(input, argsOrOptions, maybeOptions) {
+            return target(input, argsOrOptions, maybeOptions, arguments.length).outputSync();
+        }
+
+        async function runnerRun(input, argsOrOptions, maybeOptions) {
+            return await target(input, argsOrOptions, maybeOptions, arguments.length).status();
+        }
+
+        function runnerRunSync(input, argsOrOptions, maybeOptions) {
+            return target(input, argsOrOptions, maybeOptions, arguments.length).statusSync();
+        }
+
+        function runnerSpawn(input, argsOrOptions, maybeOptions) {
+            return target(input, argsOrOptions, maybeOptions, arguments.length).spawn();
+        }
+
+        const mod = objectCreate(null);
+        defineOwn(mod, "cmd", runnerCmd, true, false);
+        defineOwn(mod, "exec", runnerExec, true, false);
+        defineOwn(mod, "execSync", runnerExecSync, true, false);
+        defineOwn(mod, "file", runnerFile, true, false);
+        defineOwn(mod, "inline", runnerInline, true, false);
+        defineOwn(mod, "run", runnerRun, true, false);
+        defineOwn(mod, "runSync", runnerRunSync, true, false);
+        defineOwn(mod, "script", runnerScript, true, false);
+        defineOwn(mod, "spawn", runnerSpawn, true, false);
+        return freeze(mod);
+    }
+
+
+    const execMod = objectCreate(null);
+    defineOwn(execMod, "ChildProcess", ChildProcess, true, false);
+    defineOwn(execMod, "Command", Command, true, false);
+    defineOwn(execMod, "CommandError", CommandError, true, false);
+    defineOwn(execMod, "FileLock", FileLock, true, false);
+    defineOwn(execMod, "NotFoundOnPathError", NotFoundOnPathError, true, false);
+    defineOwn(execMod, "Output", Output, true, false);
+    defineOwn(execMod, "PathFinder", PathFinder, true, false);
+    defineOwn(execMod, "addLogger", addLogger, true, false);
+    defineOwn(execMod, "clearLoggers", clearLoggers, true, false);
+    defineOwn(execMod, "cmd", cmd, true, false);
+    defineOwn(execMod, "exec", exec, true, false);
+    defineOwn(execMod, "execSync", execSync, true, false);
+    defineOwn(execMod, "lockFile", lockFile, true, false);
+    defineOwn(execMod, "lockFileSync", lockFileSync, true, false);
+    defineOwn(execMod, "pathFinder", pathFinder, true, false);
+    defineOwn(execMod, "run", run, true, false);
+    defineOwn(execMod, "runSync", runSync, true, false);
+    defineOwn(execMod, "spawn", spawnFn, true, false);
+    defineOwn(execMod, "which", which, true, false);
+    defineOwn(execMod, "whichAll", whichAll, true, false);
+    defineOwn(execMod, "whichAllSync", whichAllSync, true, false);
+    defineOwn(execMod, "whichSync", whichSync, true, false);
+    defineOwn(execMod, "splitArgs", splitArgs, true, false);
+    freeze(execMod);
+
+    const runnerMods = objectCreate(null);
+    defineOwn(runnerMods, "sh", makeRunnerModule("sh"), true, false);
+    defineOwn(runnerMods, "bash", makeRunnerModule("bash"), true, false);
+    defineOwn(runnerMods, "pwsh", makeRunnerModule("pwsh"), true, false);
+    defineOwn(runnerMods, "powershell", makeRunnerModule("powershell"), true, false);
+    defineOwn(runnerMods, "cmd", makeRunnerModule("cmd"), true, false);
+    defineOwn(runnerMods, "python", makeRunnerModule("python"), true, false);
+    defineOwn(runnerMods, "uv", makeRunnerModule("uv"), true, false);
+    defineOwn(runnerMods, "node", makeRunnerModule("node"), true, false);
+    defineOwn(runnerMods, "deno", makeRunnerModule("deno"), true, false);
+    defineOwn(runnerMods, "bun", makeRunnerModule("bun"), true, false);
+    defineOwn(runnerMods, "go", makeRunnerModule("go"), true, false);
+    defineOwn(runnerMods, "dotnet", makeRunnerModule("dotnet"), true, false);
+    defineOwn(runnerMods, "ruby", makeRunnerModule("ruby"), true, false);
+    freeze(runnerMods);
+
+    const group = objectCreate(null);
+    defineOwn(group, "exec", execMod, true, false);
+    defineOwn(group, "script", scriptMod, true, false);
+    defineOwn(group, "runners", runnerMods, true, false);
+    return freeze(group);
 }

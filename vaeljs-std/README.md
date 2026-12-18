@@ -164,7 +164,7 @@ All module features are opt-in (`default = []`):
 | `dotenv` | No | `vaeljs_std::dotenv` | `vael:dotenv` (pure zero-I/O dotenv parser, source-preserving `DotenvDocument`, expansion; Wasm-compatible) |
 | `config` | No | `vaeljs_std::config` | `vael:config` core (structured-node wire protocol, layered merge/provenance/secret marking over `neotales-config`; provider sub-features `config-env`, `config-dotenv`, `config-json`, `config-jsonc`, `config-toml`, `config-yaml`, and native-only `config-keepass` forwarded by the engines) |
 | `env` | No | `vaeljs_std::env` | `vael:os/env` (env store, `PATH`, Bash/Win32 expansion, `EnvDiff`; Wasm-compatible store without `$(cmd)`) |
-| `exec` | No | `vaeljs_std::exec` | `vael:exec` (argv-only process execution, `which`, advisory `FileLock`) |
+| `exec` | No | `vaeljs_std::exec` | `vael:exec` (argv-only process execution, quote-aware `split_command_line`, `vael:exec/script` via `neotales-exec-script`, 13 `vael:exec/<runner>` builders via `vaeljs_std::exec::runners`, `which`, advisory `FileLock`) |
 | `fetch` | No | `vaeljs_std::fetch` | `vael:fetch` (SSRF-guarded synchronous HTTP fetch via `ureq` and atomic streaming download) |
 | `s3` | No | `vaeljs_std::s3` | `vael:s3` (sync SigV4 S3 core over `ureq`: smart addressing, bounded XML, checksums, multipart with abort cleanup, presign, live streaming reads) |
 | `otel` | No | `vaeljs_std::otel` | `vael:otel` (native-only OTLP/HTTP exporter core: strict config/env policy, protobuf/JSON codecs, gzip, guarded transport/retries, bounded worker; zero engine deps) |
