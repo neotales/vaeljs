@@ -1448,6 +1448,9 @@
         if (processMod.noDeprecation && wName === "DeprecationWarning") {
             return;
         }
+        if (processMod.throwDeprecation && wName === "DeprecationWarning") {
+            throw warnErr;
+        }
         scheduleMicrotask(() => {
             if (processEmitter.listenerCount("warning") > 0) {
                 processEmitter.emit("warning", warnErr);

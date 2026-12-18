@@ -172,33 +172,10 @@ if (cbResult.stdout !== "cb-ok" || cbResult.stderr !== "") {
 #[test]
 #[cfg(feature = "node-compat")]
 fn v8_runtime_options_no_node_compat_refuses_all_node_specifiers() {
-    for spec in [
-        "node:assert",
-        "node:assert/strict",
-        "node:buffer",
-        "node:child_process",
-        "node:crypto",
-        "node:events",
-        "node:fs",
-        "node:fs/promises",
-        "node:os",
-        "node:path",
-        "node:path/posix",
-        "node:path/win32",
-        "node:process",
-        "node:querystring",
-        "node:stream",
-        "node:stream/consumers",
-        "node:stream/promises",
-        "node:stream/web",
-        "node:string_decoder",
-        "node:timers",
-        "node:timers/promises",
-        "node:url",
-        "node:util",
-        "node:util/types",
-        "node:zlib",
-    ] {
+    // Iterate the canonical registry instead of a hand-written list so
+    // specifiers like `node:sys` and `node:console` cannot silently drop
+    // out of coverage again (NSYS-09).
+    for spec in vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES {
         let err = run_with_options(
             &format!("import \"{spec}\";\n"),
             RuntimeOptions::new().with_node_compat(false),
@@ -223,6 +200,37 @@ if (Vael.getBuiltInModule("node:fs") !== undefined) throw new Error("node:fs lea
         RuntimeOptions::new().with_node_compat(false),
     )
     .expect("runtime still boots with node_compat disabled");
+}
+
+#[test]
+#[cfg(feature = "node-compat")]
+fn v8_blocked_builtins_node_sys_alias_blocks_util_everywhere() {
+    // Blocking any spelling of the alias blocks both modules on the ESM
+    // import path and through process.getBuiltinModule (NSYS-01).
+    for blocked in [["node:sys"], ["sys"], ["node:util"], ["util"]] {
+        let escaped = blocked[0].replace('"', "");
+        run_with_options(
+            r#"
+try {
+    await import("node:sys");
+    throw new Error("node:sys import was not blocked");
+} catch (error) {
+    if (!String(error).includes("built-in module is disabled")) throw error;
+}
+try {
+    await import("node:util");
+    throw new Error("node:util import was not blocked");
+} catch (error) {
+    if (!String(error).includes("built-in module is disabled")) throw error;
+}
+const process = (await import("node:process")).default;
+if (process.getBuiltinModule("node:sys") !== undefined) throw new Error("getBuiltinModule node:sys leaked");
+if (process.getBuiltinModule("node:util") !== undefined) throw new Error("getBuiltinModule node:util leaked");
+"#,
+            RuntimeOptions::new().with_blocked_builtins(vec![escaped.to_owned()]),
+        )
+        .unwrap_or_else(|err| panic!("blocked={blocked:?} must deny sys/util: {err}"));
+    }
 }
 
 #[test]

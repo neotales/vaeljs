@@ -271,6 +271,28 @@
     const bootNumberIsNaN = Number.isNaN;
     const bootNumberIsSafeInteger = Number.isSafeInteger;
     const bootNumberParseInt = Number.parseInt;
+    const bootNumberParseFloat = typeof Number.parseFloat === "function" ? Number.parseFloat : null;
+    const bootAbortSignalCtor = typeof AbortSignal === "function" ? AbortSignal : null;
+    const bootAbortControllerCtor = typeof AbortController === "function" ? AbortController : null;
+    // One-shot `node:sys` deprecation (DEP0025, NSYS-07). `processMod` is
+    // resolved at call time; this helper only runs after the factory has
+    // finished constructing every module, so the TDZ is never observed.
+    let sysDeprecationWarned = false;
+    function warnNodeSysDeprecated() {
+        if (sysDeprecationWarned) return;
+        sysDeprecationWarned = true;
+        try {
+            if (typeof processMod !== "undefined" && processMod !== null
+                && typeof processMod.emitWarning === "function") {
+                processMod.emitWarning("sys is deprecated. Use `node:util` instead.", {
+                    type: "DeprecationWarning",
+                    code: "DEP0025",
+                });
+            }
+        } catch {
+            // Deprecation delivery must never break module resolution.
+        }
+    }
     const bootErrorCaptureStackTrace = typeof Error.captureStackTrace === "function"
         ? Error.captureStackTrace.bind(Error)
         : null;
@@ -326,6 +348,8 @@
             arrayFilterIntrinsic: fnCallBind(arrayPrototype.filter),
             arrayPushIntrinsic: fnCallBind(arrayPrototype.push),
             stringSplitIntrinsic: fnCallBind(String.prototype.split),
+            stringRepeatIntrinsic: fnCallBind(String.prototype.repeat),
+            stringConcatIntrinsic: fnCallBind(String.prototype.concat),
             stringFromCodePointIntrinsic: typeof String.fromCodePoint === "function" ? String.fromCodePoint : null,
             arrayIndexOfIntrinsic: fnCallBind(arrayPrototype.indexOf),
             arrayFindIndex: fnCallBind(arrayPrototype.findIndex),
@@ -362,6 +386,7 @@
             dateNow: fnCallBind(NativeDateCtor.now),
             objectToString: fnCallBind(Object.prototype.toString),
             numberValueOfIntrinsic: fnCallBind(Number.prototype.valueOf),
+            numberToFixedIntrinsic: fnCallBind(Number.prototype.toFixed),
             stringValueOfIntrinsic: fnCallBind(String.prototype.valueOf),
             booleanValueOfIntrinsic: fnCallBind(Boolean.prototype.valueOf),
             bigintValueOfIntrinsic: fnCallBind(BigInt.prototype.valueOf),

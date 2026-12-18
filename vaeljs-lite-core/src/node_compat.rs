@@ -2,7 +2,7 @@
 //!
 //! All pure logic lives in [`vaeljs_node_core`]; this module wires synchronous
 //! and `HostReactor`-backed asynchronous QuickJS host functions into
-//! [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], stores the resulting
+//! [`vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE`], stores the resulting
 //! module objects in context-local [`NodeCompatState`] userdata, and serves the
 //! Lite-supported `node:*` modules via `Module::declare_def`. Networking
 //! groups are available on native targets only;
@@ -427,6 +427,26 @@ const UTIL_EXPORTS: &[&str] = &[
     "debuglog",
     "debug",
     "types",
+    "_errnoException",
+    "_exceptionWithHostPort",
+    "_extend",
+    "MIMEParams",
+    "MIMEType",
+    "convertProcessSignalToExitCode",
+    "debounce",
+    "diff",
+    "getCallSites",
+    "getSystemErrorMap",
+    "getSystemErrorMessage",
+    "getSystemErrorName",
+    "isArray",
+    "isPartialDeepStrictEqual",
+    "markPromiseAsHandled",
+    "setTraceSigInt",
+    "throttle",
+    "toUSVString",
+    "transferableAbortController",
+    "transferableAbortSignal",
 ];
 const UTIL_TYPES_EXPORTS: &[&str] = &[
     "isAnyArrayBuffer",
@@ -435,11 +455,15 @@ const UTIL_TYPES_EXPORTS: &[&str] = &[
     "isArrayBufferView",
     "isAsyncFunction",
     "isBigInt64Array",
+    "isBigIntObject",
     "isBigUint64Array",
     "isBooleanObject",
     "isBoxedPrimitive",
+    "isCryptoKey",
     "isDataView",
     "isDate",
+    "isExternal",
+    "isFloat16Array",
     "isFloat32Array",
     "isFloat64Array",
     "isGeneratorFunction",
@@ -447,6 +471,7 @@ const UTIL_TYPES_EXPORTS: &[&str] = &[
     "isInt8Array",
     "isInt16Array",
     "isInt32Array",
+    "isKeyObject",
     "isMap",
     "isMapIterator",
     "isModuleNamespaceObject",
@@ -1051,20 +1076,26 @@ const CONSOLE_EXPORTS: &[&str] = &[
     "Console",
     "assert",
     "clear",
+    "context",
     "count",
     "countReset",
+    "createTask",
     "debug",
     "dir",
+    "dirxml",
     "error",
     "group",
     "groupCollapsed",
     "groupEnd",
     "info",
     "log",
+    "profile",
+    "profileEnd",
     "table",
     "time",
     "timeEnd",
     "timeLog",
+    "timeStamp",
     "trace",
     "warn",
 ];
@@ -1154,6 +1185,10 @@ pub(super) struct NodeCompatState {
     pub(super) process_env: RefCell<Option<HashMap<String, String>>>,
     /// True when this runtime runs inside a `node:worker_threads` worker.
     pub(super) is_worker: bool,
+    /// Shared `util.setTraceSigInt` subscription state (R4): the same
+    /// `Arc` the host closures capture, kept here so `Drop` can clear
+    /// the OS subscription when the context goes away.
+    trace_sigint: Option<Arc<LiteTraceSigIntState>>,
     pub(super) fd_table: Arc<Mutex<FdTable>>,
     pub(super) digest_table: RefCell<DigestTable>,
     pub(super) cipher_table: RefCell<CipherTable>,
@@ -1178,6 +1213,11 @@ unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
 
 impl Drop for NodeCompatState {
     fn drop(&mut self) {
+        // Clear any live `util.setTraceSigInt` OS subscription (R4),
+        // matching the V8 runtime's `OpState` drop of its trace state.
+        if let Some(trace) = &self.trace_sigint {
+            trace.clear_subscription();
+        }
         #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
         if let Some(runtime) = self.ffi_runtime.take() {
             // Drop QuickJS `Persistent` callback roots before the context and
@@ -1190,9 +1230,9 @@ impl Drop for NodeCompatState {
 /// Resolves an exact canonical `node:*` specifier supported by QuickJS
 /// (lowercase `node:` prefix only).
 pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
-    if specifier == "node:sys" {
-        return Some("node:util");
-    }
+    // `node:sys` resolves to itself (its own listed canonical specifier
+    // and ESM module definition, NSYS-06); the JS module table still
+    // maps it to the shared `utilMod` object so CJS identity matches Node.
     #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
     if matches!(specifier, "node:timers" | "node:timers/promises") {
         return None;
@@ -3695,12 +3735,172 @@ fn bind_class_brand<'js>(
     Ok(())
 }
 
+fn bind_class_brands<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    name: &str,
+    class_ids: &[u32],
+) -> Result<()> {
+    let ids: Vec<u32> = class_ids.to_vec();
+    host.set(
+        name,
+        Function::new(ctx.clone(), move |value: Value<'_>| {
+            ids.contains(&quickjs_class_id(&value))
+        })?,
+    )?;
+    Ok(())
+}
+
 /// Install side-effect-free `util.types` brand checks next to `utilIsProxy`.
-fn install_util_brand_checks<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<()> {
+/// Returns the shared trace-SIGINT state so the caller can store the same
+/// `Arc` on [`NodeCompatState`] for `Drop` cleanup (R4).
+fn install_util_brand_checks<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+) -> Result<Arc<LiteTraceSigIntState>> {
     host.set(
         "utilIsPromise",
         Function::new(ctx.clone(), |value: Value<'_>| value.is_promise())?,
     )?;
+    // Native handled-mark (R3): QuickJS `JS_PromiseMarkAsHandled`
+    // bypasses `constructor`/`then`/`Symbol.species`, works on frozen
+    // promises, and never mutates the promise object.
+    host.set(
+        "utilMarkPromiseAsHandled",
+        Function::new(ctx.clone(), |ctx: Ctx<'_>, value: Value<'_>| {
+            if unsafe { !qjs::JS_IsPromise(value.as_raw()) } {
+                return false;
+            }
+            // SAFETY: `ctx` and `value` are live for this call and the
+            // promise was just brand-checked above.
+            unsafe {
+                qjs::JS_PromiseMarkAsHandled(ctx.as_raw().as_ptr(), value.as_raw());
+            }
+            true
+        })?,
+    )?;
+    // Species-free promise reaction attach (R4): QuickJS
+    // `JS_PromiseThen` creates an intrinsic (%Promise%) capability and
+    // calls `perform_promise_then` directly - it never consults
+    // `Promise.prototype.then`, the promise's `constructor`, or
+    // `Symbol.species`, and it works on frozen Promise-subclass
+    // instances. The derived promise is marked handled and freed (see
+    // `crate::promise::observe_promise`) so callback errors cannot
+    // create a spurious unhandled rejection. Non-promises and
+    // non-function handlers return `false` so JS can fall back.
+    host.set(
+        "utilAttachPromiseReaction",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             value: Value<'js>,
+             on_fulfilled: Value<'js>,
+             on_rejected: Value<'js>|
+             -> bool {
+                if !value.is_promise() {
+                    return false;
+                }
+                let Some(on_fulfilled) = on_fulfilled.into_function() else {
+                    return false;
+                };
+                let Some(on_rejected) = on_rejected.into_function() else {
+                    return false;
+                };
+                let raw_ctx = ctx.as_raw().as_ptr();
+                // SAFETY: `raw_ctx` is live for this call and `value`,
+                // `on_fulfilled`, and `on_rejected` are rooted handles
+                // for this call; the promise was brand-checked above.
+                let derived = unsafe {
+                    qjs::JS_PromiseThen(
+                        raw_ctx,
+                        value.as_raw(),
+                        on_fulfilled.as_raw(),
+                        on_rejected.as_raw(),
+                    )
+                };
+                if unsafe { qjs::JS_IsException(derived) } {
+                    let _ = ctx.catch();
+                    return false;
+                }
+                // SAFETY: `derived` is a live promise returned by
+                // `JS_PromiseThen`; mark handled, then free our handle.
+                unsafe {
+                    qjs::JS_PromiseMarkAsHandled(raw_ctx, derived);
+                    qjs::JS_FreeValue(raw_ctx, derived);
+                }
+                true
+            },
+        )?,
+    )?;
+    let trace_state = LiteTraceSigIntState::new_arc();
+    {
+        let trace_set = Arc::clone(&trace_state);
+        host.set(
+            "utilSetTraceSigInt",
+            Function::new(ctx.clone(), move |ctx: Ctx<'_>, enabled: bool| {
+                // Confinement (R4): workers and virtual-fs contexts must
+                // never install a process-wide OS signal subscription.
+                let confined = ctx
+                    .userdata::<crate::vael::VaelState>()
+                    .is_some_and(|state| state.in_virtual_fs)
+                    || ctx
+                        .userdata::<NodeCompatState>()
+                        .is_some_and(|state| state.is_worker);
+                if confined {
+                    return false;
+                }
+                #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+                {
+                    if enabled {
+                        let mut guard = trace_set
+                            .subscription
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            let pending = Arc::clone(&trace_set.pending);
+                            match vaeljs_std::os::subscribe_signal(
+                                vaeljs_std::os::Signal::SigInt,
+                                Arc::new(move |_sig| {
+                                    pending.fetch_add(1, std::sync::atomic::Ordering::Release);
+                                }),
+                            ) {
+                                Ok(subscription) => *guard = Some(subscription),
+                                Err(_) => return false,
+                            }
+                        }
+                        true
+                    } else {
+                        let mut guard = trace_set
+                            .subscription
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *guard = None;
+                        trace_set
+                            .pending
+                            .store(0, std::sync::atomic::Ordering::Release);
+                        true
+                    }
+                }
+                #[cfg(not(all(feature = "vael-os", not(target_arch = "wasm32"))))]
+                {
+                    let _ = &trace_set;
+                    let _ = enabled;
+                    false
+                }
+            })?,
+        )?;
+    }
+    {
+        let trace_pending = Arc::clone(&trace_state);
+        host.set(
+            "utilTraceSigIntPending",
+            Function::new(ctx.clone(), move || {
+                trace_pending
+                    .pending
+                    .swap(0, std::sync::atomic::Ordering::AcqRel) as u32
+            })?,
+        )?;
+    }
     let map_iter: Value<'_> = ctx.eval("(new Map())[Symbol.iterator]()")?;
     let set_iter: Value<'_> = ctx.eval("(new Set())[Symbol.iterator]()")?;
     bind_class_brand(ctx, host, "utilIsMapIterator", quickjs_class_id(&map_iter))?;
@@ -3711,7 +3911,157 @@ fn install_util_brand_checks<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<
         "utilIsModuleNamespaceObject",
         module_namespace_class_id(ctx)?,
     )?;
-    Ok(())
+    // Function/generator brands by QuickJS class id (NUTIL-03): prototype
+    // rewiring and `Symbol.toStringTag` forgery cannot satisfy them. Node
+    // counts async generator functions as both async and generator, and
+    // async generator objects as generator objects.
+    let async_fn: Value<'_> = ctx.eval("(async function(){})")?;
+    let async_gen_fn: Value<'_> = ctx.eval("(async function*(){})")?;
+    let gen_fn: Value<'_> = ctx.eval("(function*(){})")?;
+    let gen_obj: Value<'_> = ctx.eval("(function*(){})()")?;
+    let async_gen_obj: Value<'_> = ctx.eval("(async function*(){})()")?;
+    bind_class_brands(
+        ctx,
+        host,
+        "utilIsAsyncFunction",
+        &[quickjs_class_id(&async_fn), quickjs_class_id(&async_gen_fn)],
+    )?;
+    bind_class_brands(
+        ctx,
+        host,
+        "utilIsGeneratorFunction",
+        &[quickjs_class_id(&gen_fn), quickjs_class_id(&async_gen_fn)],
+    )?;
+    bind_class_brands(
+        ctx,
+        host,
+        "utilIsGeneratorObject",
+        &[quickjs_class_id(&gen_obj), quickjs_class_id(&async_gen_obj)],
+    )?;
+    // Arguments-object brand by QuickJS class id (Audit M-1): sloppy
+    // `arguments` and strict (unmapped) `arguments` carry distinct
+    // classes; a forged `Symbol.toStringTag` lookalike matches neither.
+    let sloppy_args: Value<'_> = ctx.eval("(function(){return arguments})()")?;
+    let strict_args: Value<'_> = ctx.eval("'use strict';(function(){return arguments})()")?;
+    bind_class_brands(
+        ctx,
+        host,
+        "utilIsArgumentsObject",
+        &[
+            quickjs_class_id(&sloppy_args),
+            quickjs_class_id(&strict_args),
+        ],
+    )?;
+    host.set(
+        "utilIsNativeError",
+        Function::new(ctx.clone(), |value: Value<'_>| {
+            !value.is_proxy() && value.is_error()
+        })?,
+    )?;
+    Ok(trace_state)
+}
+
+fn host_util_proxy_target<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<Value<'js>> {
+    if !value.is_proxy() {
+        return Ok(Value::new_undefined(ctx));
+    }
+    // SAFETY: `JS_GetProxyTarget` reads the proxy's internal target slot
+    // without invoking traps. Revoked proxies yield `undefined`.
+    let raw = unsafe { qjs::JS_GetProxyTarget(ctx.as_raw().as_ptr(), value.as_raw()) };
+    if unsafe { qjs::JS_IsException(raw) } {
+        let _ = ctx.catch();
+        return Ok(Value::new_undefined(ctx));
+    }
+    Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
+}
+
+fn host_util_proxy_handler<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<Value<'js>> {
+    if !value.is_proxy() {
+        return Ok(Value::new_undefined(ctx));
+    }
+    // SAFETY: `JS_GetProxyHandler` reads the internal handler slot without
+    // invoking traps. Revoked proxies yield `undefined`.
+    let raw = unsafe { qjs::JS_GetProxyHandler(ctx.as_raw().as_ptr(), value.as_raw()) };
+    if unsafe { qjs::JS_IsException(raw) } {
+        let _ = ctx.catch();
+        return Ok(Value::new_undefined(ctx));
+    }
+    Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
+}
+
+fn host_util_promise_state(ctx: Ctx<'_>, value: Value<'_>) -> String {
+    // SAFETY: `JS_PromiseState` reads the promise's internal state slot;
+    // it never reads `.then` or attaches reactions.
+    let state = unsafe { qjs::JS_PromiseState(ctx.as_raw().as_ptr(), value.as_raw()) };
+    if state == qjs::JSPromiseStateEnum_JS_PROMISE_FULFILLED {
+        "fulfilled".to_owned()
+    } else if state == qjs::JSPromiseStateEnum_JS_PROMISE_REJECTED {
+        "rejected".to_owned()
+    } else {
+        "pending".to_owned()
+    }
+}
+
+/// Per-context OS `SIGINT` subscription state for
+/// `util.setTraceSigInt` (R3/R4). The same `Arc` is held by the host
+/// function closures installed for this context and by
+/// [`NodeCompatState`], whose `Drop` clears the subscription (matching
+/// the V8 runtime's `OpState` drop). The dispatcher-thread callback
+/// only bumps a counter.
+///
+/// The real subscription slot exists only with `vael-os` on non-wasm
+/// targets; otherwise (solo `node-compat`, `wasm32`) this is a stub
+/// whose pending counter never moves, so `utilSetTraceSigInt` returns
+/// `false` and `utilTraceSigIntPending` returns `0`.
+#[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+struct LiteTraceSigIntState {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    subscription: Mutex<Option<vaeljs_std::os::Subscription>>,
+}
+
+#[cfg(not(all(feature = "vael-os", not(target_arch = "wasm32"))))]
+struct LiteTraceSigIntState {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl LiteTraceSigIntState {
+    fn new_arc() -> Arc<Self> {
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        {
+            Arc::new(Self {
+                pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                subscription: Mutex::new(None),
+            })
+        }
+        #[cfg(not(all(feature = "vael-os", not(target_arch = "wasm32"))))]
+        {
+            Arc::new(Self {
+                pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })
+        }
+    }
+
+    fn clear_subscription(&self) {
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        {
+            let mut guard = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        #[cfg(not(all(feature = "vael-os", not(target_arch = "wasm32"))))]
+        {
+            // Stub build: no subscription was ever installed.
+        }
+    }
+}
+
+fn host_util_promise_result<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<Value<'js>> {
+    if !value.is_promise() {
+        return Ok(Value::new_undefined(ctx));
+    }
+    // SAFETY: `JS_PromiseResult` returns the internal result slot without
+    // marking the promise handled (unlike the fork's throwing helper).
+    let raw = unsafe { qjs::JS_PromiseResult(ctx.as_raw().as_ptr(), value.as_raw()) };
+    Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
 }
 
 fn host_tty_isatty(
@@ -7742,7 +8092,7 @@ fn host_web_fetch_cancel<'js>(
     Ok(())
 }
 
-/// Evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`] with QuickJS host
+/// Evaluates [`vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE`] with QuickJS host
 /// bindings and stores the resulting module objects in context userdata.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
@@ -8405,7 +8755,23 @@ pub(super) fn install<'js>(
         "utilIsProxy",
         Function::new(ctx.clone(), host_util_is_proxy)?,
     )?;
-    install_util_brand_checks(ctx, &host)?;
+    host.set(
+        "utilProxyTarget",
+        Function::new(ctx.clone(), host_util_proxy_target)?,
+    )?;
+    host.set(
+        "utilProxyHandler",
+        Function::new(ctx.clone(), host_util_proxy_handler)?,
+    )?;
+    host.set(
+        "utilPromiseState",
+        Function::new(ctx.clone(), host_util_promise_state)?,
+    )?;
+    host.set(
+        "utilPromiseResult",
+        Function::new(ctx.clone(), host_util_promise_result)?,
+    )?;
+    let trace_sigint_state = install_util_brand_checks(ctx, &host)?;
     host.set(
         "ttyIsatty",
         Function::new(ctx.clone(), move |fd| {
@@ -9100,6 +9466,7 @@ pub(super) fn install<'js>(
         },
         process_env: RefCell::new(None),
         is_worker,
+        trace_sigint: Some(trace_sigint_state),
         fd_table: Arc::new(Mutex::new(FdTable::new())),
         digest_table: RefCell::new(DigestTable::default()),
         cipher_table: RefCell::new(CipherTable::new(CipherLimits::default(), cipher_budget)),
@@ -9401,6 +9768,28 @@ node_module_def!(NodeUrlModule, URL_EXPORTS, url);
 node_module_def!(NodeCryptoModule, CRYPTO_EXPORTS, crypto);
 node_module_def!(NodeEventsModule, EVENTS_EXPORTS, events);
 node_module_def!(NodeUtilModule, UTIL_EXPORTS, util);
+pub(super) struct NodeSysModule;
+
+impl ModuleDef for NodeSysModule {
+    fn declare(declarations: &Declarations<'_>) -> Result<()> {
+        for name in UTIL_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        declarations.declare("default")?;
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        // Route through the JS builtin lookup so the one-shot DEP0025
+        // deprecation warning fires exactly as on the other engines
+        // (NSYS-07); the shared util object itself comes from state.
+        if let Ok(get_builtin) = process_get_builtin(ctx) {
+            let _: Value<'_> = get_builtin.call(("node:sys",))?;
+        }
+        let obj = resolve_module(ctx, "", |s| &s.util)?;
+        export_module_obj(exports, UTIL_EXPORTS, obj)
+    }
+}
 node_module_def!(NodeUtilTypesModule, UTIL_TYPES_EXPORTS, util_types);
 lazy_node_module_def!(NodeAssertModule, "node:assert", ASSERT_EXPORTS, assert);
 lazy_node_module_def!(
@@ -9577,6 +9966,7 @@ pub(super) fn declare_module<'js>(
         "node:crypto" => Module::declare_def::<NodeCryptoModule, _>(ctx.clone(), canonical),
         "node:events" => Module::declare_def::<NodeEventsModule, _>(ctx.clone(), canonical),
         "node:util" => Module::declare_def::<NodeUtilModule, _>(ctx.clone(), canonical),
+        "node:sys" => Module::declare_def::<NodeSysModule, _>(ctx.clone(), canonical),
         "node:util/types" => Module::declare_def::<NodeUtilTypesModule, _>(ctx.clone(), canonical),
         "node:assert" => Module::declare_def::<NodeAssertModule, _>(ctx.clone(), canonical),
         "node:assert/strict" => {

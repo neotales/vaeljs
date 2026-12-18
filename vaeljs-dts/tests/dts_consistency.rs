@@ -2131,3 +2131,41 @@ fn assert_export_lists_match_across_runtimes_and_dts() {
         .collect();
     assert_eq!(dts_exports, expected, "dts strict assert exports drifted");
 }
+
+#[test]
+fn node_sys_reexports_every_util_type() {
+    // NSYS-05: `node:sys` used to omit every type-only export, breaking
+    // `import type { InspectOptions } from "node:sys"`. The declared
+    // exports parser deliberately ignores type exports, so parity is
+    // asserted textually here.
+    let util_file = files(Profile::V8)
+        .iter()
+        .find(|f| f.path.ends_with("node/util.d.ts"))
+        .expect("node/util.d.ts present");
+    let sys_file = files(Profile::V8)
+        .iter()
+        .find(|f| f.path.ends_with("node/sys.d.ts"))
+        .expect("node/sys.d.ts present");
+    let mut checked = 0usize;
+    for line in util_file.content.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("export interface ")
+            .or_else(|| trimmed.strip_prefix("export type "));
+        if let Some(rest) = rest {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.is_empty() {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                sys_file.content.contains(&name),
+                "node:sys does not re-export util type {name}"
+            );
+        }
+    }
+    assert!(checked >= 14, "expected util type exports, found {checked}");
+}

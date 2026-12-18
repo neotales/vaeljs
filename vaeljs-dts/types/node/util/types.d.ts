@@ -556,6 +556,76 @@ declare module "node:util/types" {
    * @since 0.0.0-alpha.2
    */
   export function isWeakSet(value: unknown): value is WeakSet<object>;
+  /**
+   * Return `true` if `value` is a boxed `BigInt` object.
+   *
+   * @param value Value to inspect.
+   * @returns `true` if `value` is a boxed `BigInt`.
+   * @example
+   * ```ts
+   * import { isBigIntObject } from "node:util/types";
+   *
+   * console.log(isBigIntObject(Object(1n))); // true
+   * ```
+   * @since Unreleased
+   */
+  export function isBigIntObject(value: unknown): boolean;
+  /**
+   * Return `true` if `value` is a WebCrypto `CryptoKey`.
+   *
+   * @param value Value to inspect.
+   * @returns `true` if `value` is a `CryptoKey`.
+   * @example
+   * ```ts
+   * import { isCryptoKey } from "node:util/types";
+   *
+   * console.log(isCryptoKey({})); // false
+   * ```
+   * @since Unreleased
+   */
+  export function isCryptoKey(value: unknown): boolean;
+  /**
+   * Return `true` if `value` is an external (native) object.
+   *
+   * @param value Value to inspect.
+   * @returns `true` if `value` is external.
+   * @example
+   * ```ts
+   * import { isExternal } from "node:util/types";
+   *
+   * console.log(isExternal({})); // false
+   * ```
+   * @since Unreleased
+   */
+  export function isExternal(value: unknown): boolean;
+  /**
+   * Return `true` if `value` is a `Float16Array`.
+   *
+   * @param value Value to inspect.
+   * @returns `true` if `value` is a `Float16Array`.
+   * @example
+   * ```ts
+   * import { isFloat16Array } from "node:util/types";
+   *
+   * console.log(isFloat16Array(new Float32Array(1))); // false
+   * ```
+   * @since Unreleased
+   */
+  export function isFloat16Array(value: unknown): boolean;
+  /**
+   * Return `true` if `value` is a `node:crypto` `KeyObject`.
+   *
+   * @param value Value to inspect.
+   * @returns `true` if `value` is a `KeyObject`.
+   * @example
+   * ```ts
+   * import { isKeyObject } from "node:util/types";
+   *
+   * console.log(isKeyObject({})); // false
+   * ```
+   * @since Unreleased
+   */
+  export function isKeyObject(value: unknown): boolean;
 
   /**
    * Default export mirroring `node:util/types` named predicates.
@@ -639,6 +709,16 @@ declare module "node:util/types" {
     isWeakMap: typeof isWeakMap;
     /** Check for WeakSet. @since 0.0.0-alpha.2 */
     isWeakSet: typeof isWeakSet;
+    /** Check for boxed BigInt object. @since Unreleased */
+    isBigIntObject: typeof isBigIntObject;
+    /** Check for CryptoKey. @since Unreleased */
+    isCryptoKey: typeof isCryptoKey;
+    /** Check for external object. @since Unreleased */
+    isExternal: typeof isExternal;
+    /** Check for Float16Array. @since Unreleased */
+    isFloat16Array: typeof isFloat16Array;
+    /** Check for KeyObject. @since Unreleased */
+    isKeyObject: typeof isKeyObject;
   };
   /**
    * Default export object providing all `node:util/types` predicates.

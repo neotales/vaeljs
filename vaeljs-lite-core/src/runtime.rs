@@ -2547,7 +2547,7 @@ impl Runtime {
             not(all(feature = "node-compat", not(target_arch = "wasm32"))),
             allow(unused_mut)
         )]
-        let mut loader = FileLoader::new(
+        let loader = FileLoader::new(
             #[cfg(feature = "remote")]
             remote.as_ref().map(Rc::clone),
             #[cfg(feature = "npm")]
@@ -2558,6 +2558,11 @@ impl Runtime {
             max_ts_file_bytes,
             host_table.clone(),
         );
+        #[cfg_attr(
+            not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+            allow(unused_mut)
+        )]
+        let mut loader = loader.with_blocked_builtins(blocked_builtins.clone());
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         loader.set_cjs_runtime_referrer(cjs_runtime_referrer);
 

@@ -7,7 +7,10 @@ import * as util from "node:util";
 import punycode from "node:punycode";
 import v8 from "node:v8";
 
-assert.equal(sys, util);
+// Node v26: ESM namespaces for `node:sys` and `node:util` are distinct
+// module records, while their default (CJS) exports are the same object.
+assert.ok(sys !== util);
+assert.equal(sys.default, util.default);
 assert.equal(sys.default, process.getBuiltinModule("node:sys"));
 assert.equal(sys.default, process.getBuiltinModule("sys"));
 assert.equal(sys.format, util.format);

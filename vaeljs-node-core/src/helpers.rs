@@ -198,7 +198,9 @@ macro_rules! build_node_compat_factory {
             const key = prefixed ? specifier : "node:" + specifier;
             if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
             if (isBlockedNodeBuiltin(key)) return undefined;
+            if (isBuiltinBlocked(key)) return undefined;
             if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
+            if (key === "node:sys") warnNodeSysDeprecated();
             return result[key];
         };
     }
@@ -335,6 +337,7 @@ macro_rules! build_node_compat_factory {
 /// - `host.http2StreamRelease(sessionId: number, streamId: number) -> Promise<void>`: Drops consume/finished bookkeeping for a terminal stream.
 /// - `host.http2ServerInformational(sessionId: number, streamId: number, status: number, headers: [string, string][]) -> Promise<void>`: Sends a 1xx informational response (100/102/103, never 101).
 /// - `host.http2ServerListen(host: string, port: number, settings: object, tls: object | null, allowHTTP1: boolean) -> Promise<object>` / `http2ServerNext` / `http2ServerClose` / `http2ServerGoaway` / `http2ServerWindow` / `http2ServerRespond` / `http2ServerTrailers`: Server lifecycle, compatibility responses, trailers, and bounded settings. `allowHTTP1` hands negotiated HTTP/1.1 TLS sockets back to `node:http`.
+#[allow(long_running_const_eval)]
 pub const NODE_COMPAT_FACTORY_SOURCE: &str = build_node_compat_factory!(concat!(
     include_str!("js/net.js"),
     "\n",
@@ -410,6 +413,7 @@ macro_rules! lazy_group_factory {
 /// Non-core modules (`fs`, `child_process`, `stream`, `http`, `http2`, `net`,
 /// `tls`, `dns`, `zlib`, `readline`, `worker_threads`, etc.) are constructed on
 /// first access through the host-supplied `loadGroup(group)` callback.
+#[allow(long_running_const_eval)]
 pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     "(host, loadGroup, web) => {\n",
     include_str!("node_compat.js"),
@@ -749,13 +753,16 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         if (isBuiltinBlocked(key)) return undefined;
         if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [coreModules, key])) {
+            if (key === "node:sys") warnNodeSysDeprecated();
             return coreModules[key];
         }
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [loadedModules, key])) {
+            if (key === "node:sys") warnNodeSysDeprecated();
             return loadedModules[key];
         }
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [lazySpecToGroup, key])) {
             ensureGroup(lazySpecToGroup[key]);
+            if (key === "node:sys") warnNodeSysDeprecated();
             return loadedModules[key];
         }
         return undefined;

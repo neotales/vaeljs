@@ -152,12 +152,60 @@
                 const stream = !!options?.stream;
                 let bytes = input === undefined ? new makeUint8Array(0) : readViewSlice(input);
                 if (bytes === null) {
-                    if (!isRealArrayBuffer(input)) throw new makeTypeError("input must be an ArrayBuffer or ArrayBufferView");
-                    bytes = new makeUint8Array(input);
+                    if (!isRealArrayBuffer(input)) {
+                        throw encodingError(makeTypeError, "ERR_INVALID_ARG_TYPE",
+                            "The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.");
+                    }
+                    // Pin the view to the SAB's current byte length so a
+                    // growable SAB resized after this snapshot cannot
+                    // change the decoded range (R3 bonus hardening).
+                    let sabLength;
+                    try {
+                        sabLength = (sabByteLengthOf !== null && sabByteLengthOf !== undefined)
+                            ? sabByteLengthOf(input)
+                            : undefined;
+                    } catch {
+                        sabLength = undefined;
+                    }
+                    bytes = sabLength === undefined
+                        ? new makeUint8Array(input)
+                        : new makeUint8Array(input, 0, sabLength);
                 }
+                // Host decode ops borrow non-shared memory and reject
+                // SharedArrayBuffer-backed views; copy those bytes into a
+                // fresh ArrayBuffer-backed view first (NUTIL-29). Node
+                // accepts SAB-backed inputs here.
+                // Brand check and snapshot copy are SEPARATE: copy errors
+                // (growable SAB resized mid-snapshot, OOM) propagate
+                // cleanly and never fall through to live SAB decoding,
+                // and the byte-limit check runs BEFORE copying so an
+                // oversized SAB rejects without a giant allocation
+                // (Audit M-2).
                 let length = taByteLengthOf(bytes);
-                if (stream && length === 0) return "";
                 const pendingLength = taByteLengthOf(this.#pending);
+                let sharedBacked = false;
+                if (sabByteLengthOf !== null && sabByteLengthOf !== undefined) {
+                    try {
+                        sabByteLengthOf(taBufferOf(bytes));
+                        sharedBacked = true;
+                    } catch {
+                        sharedBacked = false;
+                    }
+                }
+                if (sharedBacked) {
+                    if (length + pendingLength > maxDecodeBytes) {
+                        if (!stream) this.#reset();
+                        throw new makeRangeError("BufferSource exceeds the byte limit");
+                    }
+                    try {
+                        bytes = copyBytes(bytes);
+                    } catch (copyErr) {
+                        if (!stream) this.#reset();
+                        throw copyErr;
+                    }
+                    length = taByteLengthOf(bytes);
+                }
+                if (stream && length === 0) return "";
                 try {
                     if (length + pendingLength > maxDecodeBytes) {
                         throw new makeRangeError("BufferSource exceeds the byte limit");

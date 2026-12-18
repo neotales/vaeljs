@@ -860,6 +860,15 @@ impl FileModuleLoader {
                     if self.node_compat
                         && let Some(canonical) = crate::node_compat::resolve_specifier(&node)
                     {
+                        if self.is_blocked_builtin(canonical) {
+                            return Some(Err(JsErrorBox::generic(with_referrer(
+                                format!(
+                                    "cannot resolve `{}`: built-in module is disabled",
+                                    display_specifier(&node)
+                                ),
+                                referrer,
+                            ))));
+                        }
                         return Some(builtin_url(canonical));
                     }
                     let reason = self
@@ -1948,6 +1957,15 @@ impl FileModuleLoader {
                 if self.node_compat
                     && let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec)
                 {
+                    if self.is_blocked_builtin(canonical) {
+                        return Err(JsErrorBox::generic(with_referrer(
+                            format!(
+                                "cannot resolve `{}`: built-in module is disabled",
+                                display_specifier(&node_spec)
+                            ),
+                            referrer,
+                        )));
+                    }
                     return builtin_url(canonical);
                 }
                 Err(JsErrorBox::generic(with_referrer(

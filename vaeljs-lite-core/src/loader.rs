@@ -2095,6 +2095,7 @@ pub(super) struct FileLoader {
     virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     pub(super) node_compat: bool,
+    blocked_builtins: HashSet<String>,
     #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
     max_ts_file_bytes: Option<usize>,
     host_modules: HostModuleTable,
@@ -2121,11 +2122,21 @@ impl FileLoader {
             #[cfg(feature = "virtual-fs")]
             virtual_fs,
             node_compat,
+            blocked_builtins: HashSet::new(),
             max_ts_file_bytes,
             host_modules,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             cjs_runtime_referrer: Rc::new(RefCell::new(None)),
         }
+    }
+
+    #[cfg_attr(
+        not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(super) fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
+        self.blocked_builtins = blocked.into_iter().collect();
+        self
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -2432,6 +2443,18 @@ impl Loader for FileLoader {
         if self.node_compat
             && let Some(canonical) = crate::node_compat::resolve_specifier(name)
         {
+            // Defense in depth (Audit L-4): re-check the embedder block
+            // list at load time, matching the V8 loader, in case a
+            // specifier reached `load()` without going through resolve.
+            if vaeljs_module_policy::is_builtin_blocked(
+                canonical,
+                self.blocked_builtins.iter().map(String::as_str),
+            ) {
+                return Err(Error::new_loading_message(
+                    display_specifier(name),
+                    "built-in module is disabled",
+                ));
+            }
             return crate::node_compat::declare_module(ctx, canonical);
         }
         #[cfg(feature = "virtual-fs")]

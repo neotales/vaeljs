@@ -332,6 +332,25 @@ fn unsupported_builtin(id: &str) -> CjsHostError {
     }
 }
 
+/// Shipped-but-blocked built-ins report `ERR_ACCESS_DENIED` (matching
+/// Lite), not "not implemented" (NSYS-03). `builtin_allowed` canonicalises
+/// through the shared module policy, so the `node:sys`/`node:util` alias
+/// is blocked/evaluated consistently on both engines.
+fn builtin_denied(id: &str) -> CjsHostError {
+    CjsHostError {
+        code: "ERR_ACCESS_DENIED",
+        message: format!("cannot require() `{id}`: built-in module is disabled"),
+    }
+}
+
+fn builtin_error(policy: &NpmCjsPolicy, id: &str) -> CjsHostError {
+    if shipped_builtin(id) && !policy.builtin_allowed(id) {
+        builtin_denied(id)
+    } else {
+        unsupported_builtin(id)
+    }
+}
+
 fn resolve_host(
     policy: &NpmCjsPolicy,
     parent: &str,
@@ -387,7 +406,7 @@ fn resolve_host(
                             parent_id: None,
                         })
                     } else {
-                        Err(unsupported_builtin(&id))
+                        Err(builtin_error(policy, &id))
                     }
                 }
                 NpmCjsTarget::File(file) => {
@@ -424,7 +443,7 @@ fn resolve_host(
                     parent_id: None,
                 })
             } else {
-                Err(unsupported_builtin(&id))
+                Err(builtin_error(policy, &id))
             }
         }
         vaeljs_node_core::cjs_local::LocalCjsTarget::File { id, dirname, kind } => {

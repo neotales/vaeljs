@@ -254,8 +254,7 @@ for (const specifier of list) {
     if (Vael.getBuiltInModule(specifier) === undefined) {
         throw new Error(`registry is missing ${specifier}`);
     }
-    const canonical = specifier === "node:sys" ? "node:util" : specifier;
-    if (import.meta.resolve(specifier) !== canonical) {
+    if (import.meta.resolve(specifier) !== specifier) {
         throw new Error(`${specifier} did not resolve to itself`);
     }
     const namespace = await import(specifier);

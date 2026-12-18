@@ -91,11 +91,48 @@ declare module "node:console" {
     ignoreErrors?: boolean;
     /** ANSI color mode (`true`, `false`, or `"auto"`). @since 0.0.0-alpha.2 */
     colorMode?: boolean | "auto";
-    /** Default inspection options applied to object arguments. @since 0.0.0-alpha.2 */
-    inspectOptions?: ConsoleInspectOptions;
+    /** Default inspection options applied to object arguments, or a per-stream map. @since 0.0.0-alpha.2 */
+    inspectOptions?: ConsoleInspectOptions | Map<ConsoleWritableStream, ConsoleInspectOptions>;
     /** Number of spaces per `group()` indentation level (default `2`). @since 0.0.0-alpha.2 */
     groupIndentation?: number;
   }
+
+  /**
+   * Task object returned by {@link createTask}.
+   *
+   * @since Unreleased
+   */
+  export interface ConsoleTask {
+    /**
+     * Run `callback` with `args`, returning its result.
+     *
+     * @example
+     * ```ts
+     * import { createTask } from "node:console";
+     *
+     * const task = createTask("work");
+     * console.log(task.run(() => 42)); // 42
+     * ```
+     * @since Unreleased
+     */
+    run<TArgs extends any[], TResult>(callback: (...args: TArgs) => TResult, ...args: TArgs): TResult;
+  }
+
+  /**
+   * Contextual console returned by {@link context}.
+   *
+   * @since Unreleased
+   */
+  export type ConsoleContext = Console & {
+    /** Alias of `dirxml` exposed on contextual consoles. @since Unreleased */
+    dirXml: Console["dirxml"];
+    /** Start a CPU profile (no-op without an inspector). @since Unreleased */
+    profile: (label?: string) => void;
+    /** Stop a CPU profile (no-op without an inspector). @since Unreleased */
+    profileEnd: (label?: string) => void;
+    /** Stamp a timing mark (no-op without an inspector). @since Unreleased */
+    timeStamp: (label?: string) => void;
+  };
 
   /**
    * Configurable `Console` logger writing formatted output to `stdout` and `stderr` streams.
@@ -157,7 +194,7 @@ declare module "node:console" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    assert(value: unknown, message?: string, ...optionalParams: unknown[]): void;
+    assert(value: unknown, message?: unknown, ...optionalParams: unknown[]): void;
     /**
      * Clear console output when supported by the target stream.
      *
@@ -229,6 +266,20 @@ declare module "node:console" {
      * @since 0.0.0-alpha.2
      */
     dir(item?: unknown, options?: ConsoleInspectOptions): void;
+    /**
+     * Alias of `log()`, writing formatted arguments to `stdout`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.dirxml("value", { a: 1 });
+     * ```
+     * @since Unreleased
+     */
+    dirxml(message?: unknown, ...optionalParams: unknown[]): void;
     /**
      * Format and write error arguments to `stderr`.
      *
@@ -419,7 +470,7 @@ declare module "node:console" {
    * ```
    * @since 0.0.0-alpha.2
    */
-  export function assert(value: unknown, message?: string, ...optionalParams: unknown[]): void;
+  export function assert(value: unknown, message?: unknown, ...optionalParams: unknown[]): void;
   /**
    * Clear console output when connected to a TTY.
    *
@@ -637,6 +688,93 @@ declare module "node:console" {
   export function warn(message?: unknown, ...optionalParams: unknown[]): void;
 
   /**
+   * Create a contextual console sharing the global console's streams.
+   *
+   * @param label Optional context label.
+   * @returns Contextual console object.
+   * @example
+   * ```ts
+   * import { context } from "node:console";
+   *
+   * const ctx = context("request");
+   * ctx.log("handled");
+   * ```
+   * @since Unreleased
+   */
+  export function context(label?: string): ConsoleContext;
+
+  /**
+   * Create a task whose `run` invokes a callback synchronously.
+   *
+   * @param name Task name.
+   * @returns Task object with a `run(callback)` method.
+   * @example
+   * ```ts
+   * import { createTask } from "node:console";
+   *
+   * const task = createTask("work");
+   * console.log(task.run(() => 42)); // 42
+   * ```
+   * @since Unreleased
+   */
+  export function createTask(name?: string): ConsoleTask;
+
+  /**
+   * Alias of `log()`, writing formatted arguments to `stdout`.
+   *
+   * @example
+   * ```ts
+   * import { dirxml } from "node:console";
+   *
+   * dirxml("value", { a: 1 });
+   * ```
+   * @since Unreleased
+   */
+  export function dirxml(message?: unknown, ...optionalParams: unknown[]): void;
+
+  /**
+   * Start a CPU profile (no-op without an inspector attached).
+   *
+   * @param label Profile label.
+   * @example
+   * ```ts
+   * import { profile } from "node:console";
+   *
+   * profile("main");
+   * ```
+   * @since Unreleased
+   */
+  export function profile(label?: string): void;
+
+  /**
+   * Stop a CPU profile (no-op without an inspector attached).
+   *
+   * @param label Profile label.
+   * @example
+   * ```ts
+   * import { profileEnd } from "node:console";
+   *
+   * profileEnd("main");
+   * ```
+   * @since Unreleased
+   */
+  export function profileEnd(label?: string): void;
+
+  /**
+   * Record a timestamp mark (no-op without an inspector attached).
+   *
+   * @param label Timestamp label.
+   * @example
+   * ```ts
+   * import { timeStamp } from "node:console";
+   *
+   * timeStamp("checkpoint");
+   * ```
+   * @since Unreleased
+   */
+  export function timeStamp(label?: string): void;
+
+  /**
    * Default export mirroring `node:console` named exports.
    *
    * @since 0.0.0-alpha.2
@@ -680,6 +818,18 @@ declare module "node:console" {
     trace: typeof trace;
     /** Write warning output. @since 0.0.0-alpha.2 */
     warn: typeof warn;
+    /** Create a contextual console. @since Unreleased */
+    context: typeof context;
+    /** Create a task object. @since Unreleased */
+    createTask: typeof createTask;
+    /** Alias of `log()`. @since Unreleased */
+    dirxml: typeof dirxml;
+    /** Start a CPU profile. @since Unreleased */
+    profile: typeof profile;
+    /** Stop a CPU profile. @since Unreleased */
+    profileEnd: typeof profileEnd;
+    /** Record a timestamp mark. @since Unreleased */
+    timeStamp: typeof timeStamp;
   };
   /**
    * Default export object providing the `node:console` API.

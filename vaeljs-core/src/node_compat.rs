@@ -2,7 +2,7 @@
 //!
 //! All pure logic resides in [`vaeljs_node_core`]; this module provides the
 //! `deno_core` ops (synchronous and Tokio `spawn_blocking` / `time::sleep` async
-//! ops), evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], and eagerly
+//! ops), evaluates [`vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE`], and eagerly
 //! registers the canonical `node:*` ESM facades in the V8 module map.
 
 use std::borrow::Cow;
@@ -5687,6 +5687,124 @@ fn op_node_util_is_promise(value: v8::Local<'_, v8::Value>) -> bool {
     value.is_promise()
 }
 
+/// Native handled-mark for `util.markPromiseAsHandled` (R3): calls V8's
+/// internal `Promise::mark_as_handled`, which reads no `constructor`,
+/// `then`, or `Symbol.species`, works on frozen promises, and never
+/// mutates the promise object. Returns `false` for non-promises.
+#[op2(fast)]
+fn op_node_util_mark_promise_as_handled(value: v8::Local<'_, v8::Value>) -> bool {
+    if !value.is_promise() {
+        return false;
+    }
+    value.cast::<v8::Promise>().mark_as_handled();
+    true
+}
+
+/// Species-free promise reaction attach for `util.callbackify` /
+/// `debounce` / `throttle` adoption (R4). V8's
+/// `Promise::then2` (`v8::Promise::Then(context, on_fulfilled,
+/// on_rejected)`) goes straight to the internal `PerformPromiseThen`,
+/// creating a base-%Promise% capability without reading the promise's
+/// `constructor` or `Promise[Symbol.species]` - so a frozen
+/// Promise-subclass instance under a throwing species getter is adopted
+/// without being mutated. Only genuine promises (V8 internal slot) are
+/// attached; anything else returns `false` so JS can fall back. The
+/// derived promise is marked handled so a throwing callback cannot
+/// surface as a spurious unhandled rejection.
+#[op2(fast)]
+fn op_node_util_attach_promise_reaction<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+    on_fulfilled: v8::Local<'s, v8::Value>,
+    on_rejected: v8::Local<'s, v8::Value>,
+) -> bool {
+    let Ok(promise) = v8::Local::<v8::Promise>::try_from(value) else {
+        return false;
+    };
+    let Ok(on_fulfilled) = v8::Local::<v8::Function>::try_from(on_fulfilled) else {
+        return false;
+    };
+    let Ok(on_rejected) = v8::Local::<v8::Function>::try_from(on_rejected) else {
+        return false;
+    };
+    let Some(derived) = promise.then2(scope, on_fulfilled, on_rejected) else {
+        return false;
+    };
+    derived.mark_as_handled();
+    true
+}
+
+/// Per-isolate OS `SIGINT` subscription state for
+/// `util.setTraceSigInt` (R3/R4). The subscription callback (dispatcher
+/// thread) only bumps an atomic counter; JS polls and drains it.
+///
+/// `vaeljs-core` has no `vael-os` feature (its `vaeljs-std` dependency
+/// always enables the `os` module), so the subscription slot is gated
+/// only by target: on `wasm32` there is no OS signal source and
+/// `op_node_util_set_trace_sigint(true)` returns `false` (and
+/// `op_node_util_trace_sigint_pending()` stays `0`).
+struct UtilTraceSigIntState {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    subscription: Option<vaeljs_std::os::Subscription>,
+}
+
+impl Default for UtilTraceSigIntState {
+    fn default() -> Self {
+        Self {
+            pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(not(target_arch = "wasm32"))]
+            subscription: None,
+        }
+    }
+}
+
+#[op2(fast)]
+fn op_node_util_set_trace_sigint(state: &mut OpState, enabled: bool) -> bool {
+    // Workers must never install a process-wide OS signal subscription
+    // (R4; Node throws `ERR_WORKER_UNSUPPORTED_OPERATION` in workers).
+    if crate::runtime::is_worker() {
+        return false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = &*state;
+        let _ = enabled;
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let trace = state.borrow_mut::<UtilTraceSigIntState>();
+        if enabled {
+            if trace.subscription.is_none() {
+                let pending = Arc::clone(&trace.pending);
+                match vaeljs_std::os::subscribe_signal(
+                    vaeljs_std::os::Signal::SigInt,
+                    Arc::new(move |_sig| {
+                        pending.fetch_add(1, Ordering::Release);
+                    }),
+                ) {
+                    Ok(subscription) => trace.subscription = Some(subscription),
+                    Err(_) => return false,
+                }
+            }
+            true
+        } else {
+            trace.subscription = None;
+            trace.pending.store(0, Ordering::Release);
+            true
+        }
+    }
+}
+
+#[op2(fast)]
+fn op_node_util_trace_sigint_pending(state: &OpState) -> u32 {
+    state
+        .borrow::<UtilTraceSigIntState>()
+        .pending
+        .swap(0, Ordering::AcqRel) as u32
+}
+
 /// Side-effect-free Map iterator brand check. Structural lookalikes are rejected.
 #[op2(fast)]
 fn op_node_util_is_map_iterator(value: v8::Local<'_, v8::Value>) -> bool {
@@ -5704,6 +5822,99 @@ fn op_node_util_is_set_iterator(value: v8::Local<'_, v8::Value>) -> bool {
 #[op2(fast)]
 fn op_node_util_is_module_namespace_object(value: v8::Local<'_, v8::Value>) -> bool {
     value.is_module_namespace_object()
+}
+
+/// Side-effect-free async-function brand check (V8 internal slot). Prototype
+/// rewiring and `Symbol.toStringTag` forgery cannot satisfy it (NUTIL-03).
+#[op2(fast)]
+fn op_node_util_is_async_function(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_async_function()
+}
+
+/// Side-effect-free generator-function brand check (V8 internal slot).
+#[op2(fast)]
+fn op_node_util_is_generator_function(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_generator_function()
+}
+
+/// Side-effect-free generator-object brand check (V8 internal slot).
+#[op2(fast)]
+fn op_node_util_is_generator_object(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_generator_object()
+}
+
+/// Side-effect-free arguments-object brand check (V8 internal slot).
+#[op2(fast)]
+fn op_node_util_is_arguments_object(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_arguments_object()
+}
+
+/// Side-effect-free native-error brand check (V8 internal slot).
+#[op2(fast)]
+fn op_node_util_is_native_error(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_native_error()
+}
+
+/// Reads a Proxy's internal target without firing any trap. Revoked
+/// proxies (and non-proxies) yield `None`, which JS renders as
+/// `<Revoked Proxy>`; neither trap is ever invoked by this op.
+#[op2]
+fn op_node_util_proxy_target<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let Ok(proxy) = v8::Local::<v8::Proxy>::try_from(value) else {
+        return None;
+    };
+    if proxy.is_revoked() {
+        return None;
+    }
+    Some(proxy.get_target(scope))
+}
+
+/// Reads a Proxy's internal handler without firing any trap.
+#[op2]
+fn op_node_util_proxy_handler<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let Ok(proxy) = v8::Local::<v8::Proxy>::try_from(value) else {
+        return None;
+    };
+    if proxy.is_revoked() {
+        return None;
+    }
+    Some(proxy.get_handler(scope))
+}
+
+/// Reads a genuine Promise's settled state without touching `.then`.
+#[op2]
+#[string]
+fn op_node_util_promise_state(value: v8::Local<'_, v8::Value>) -> String {
+    let Ok(promise) = v8::Local::<v8::Promise>::try_from(value) else {
+        return "pending".to_owned();
+    };
+    match promise.state() {
+        v8::PromiseState::Pending => "pending".to_owned(),
+        v8::PromiseState::Fulfilled => "fulfilled".to_owned(),
+        v8::PromiseState::Rejected => "rejected".to_owned(),
+    }
+}
+
+/// Reads a genuine Promise's internal result (value or reason) without
+/// attaching reactions, marking it handled, or reading `.then`.
+#[op2]
+fn op_node_util_promise_result<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let Ok(promise) = v8::Local::<v8::Promise>::try_from(value) else {
+        return None;
+    };
+    if promise.state() == v8::PromiseState::Pending {
+        return None;
+    }
+    Some(promise.result(scope))
 }
 
 // ---------------------------------------------------------------------------
@@ -6635,9 +6846,22 @@ deno_core::extension!(
         op_node_timer_cancel,
         op_node_util_is_proxy,
         op_node_util_is_promise,
+        op_node_util_mark_promise_as_handled,
+        op_node_util_attach_promise_reaction,
+        op_node_util_set_trace_sigint,
+        op_node_util_trace_sigint_pending,
         op_node_util_is_map_iterator,
         op_node_util_is_set_iterator,
         op_node_util_is_module_namespace_object,
+        op_node_util_is_async_function,
+        op_node_util_is_generator_function,
+        op_node_util_is_generator_object,
+        op_node_util_is_arguments_object,
+        op_node_util_is_native_error,
+        op_node_util_proxy_target,
+        op_node_util_proxy_handler,
+        op_node_util_promise_state,
+        op_node_util_promise_result,
         op_node_web_fetch_start,
         op_node_web_fetch_read,
         op_node_web_fetch_cancel,
@@ -6707,6 +6931,7 @@ deno_core::extension!(
         state.put(NodeCipherTable::default());
         state.put(AsymmetricBudget::default());
         state.put(NodeTimerTable::default());
+        state.put(UtilTraceSigIntState::default());
         state.put(WebFetchTable::default());
         state.put(NodeWatcherTable::default());
         state.put(NodeNetState::default());
@@ -7052,6 +7277,26 @@ const UTIL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("debuglog"),
     ascii_str!("debug"),
     ascii_str!("types"),
+    ascii_str!("_errnoException"),
+    ascii_str!("_exceptionWithHostPort"),
+    ascii_str!("_extend"),
+    ascii_str!("MIMEParams"),
+    ascii_str!("MIMEType"),
+    ascii_str!("convertProcessSignalToExitCode"),
+    ascii_str!("debounce"),
+    ascii_str!("diff"),
+    ascii_str!("getCallSites"),
+    ascii_str!("getSystemErrorMap"),
+    ascii_str!("getSystemErrorMessage"),
+    ascii_str!("getSystemErrorName"),
+    ascii_str!("isArray"),
+    ascii_str!("isPartialDeepStrictEqual"),
+    ascii_str!("markPromiseAsHandled"),
+    ascii_str!("setTraceSigInt"),
+    ascii_str!("throttle"),
+    ascii_str!("toUSVString"),
+    ascii_str!("transferableAbortController"),
+    ascii_str!("transferableAbortSignal"),
 ];
 
 const UTIL_TYPES_EXPORTS: &[FastStaticString] = &[
@@ -7061,11 +7306,15 @@ const UTIL_TYPES_EXPORTS: &[FastStaticString] = &[
     ascii_str!("isArrayBufferView"),
     ascii_str!("isAsyncFunction"),
     ascii_str!("isBigInt64Array"),
+    ascii_str!("isBigIntObject"),
     ascii_str!("isBigUint64Array"),
     ascii_str!("isBooleanObject"),
     ascii_str!("isBoxedPrimitive"),
+    ascii_str!("isCryptoKey"),
     ascii_str!("isDataView"),
     ascii_str!("isDate"),
+    ascii_str!("isExternal"),
+    ascii_str!("isFloat16Array"),
     ascii_str!("isFloat32Array"),
     ascii_str!("isFloat64Array"),
     ascii_str!("isGeneratorFunction"),
@@ -7073,6 +7322,7 @@ const UTIL_TYPES_EXPORTS: &[FastStaticString] = &[
     ascii_str!("isInt8Array"),
     ascii_str!("isInt16Array"),
     ascii_str!("isInt32Array"),
+    ascii_str!("isKeyObject"),
     ascii_str!("isMap"),
     ascii_str!("isMapIterator"),
     ascii_str!("isModuleNamespaceObject"),
@@ -7260,20 +7510,26 @@ const CONSOLE_EXPORTS: &[FastStaticString] = &[
     ascii_str!("Console"),
     ascii_str!("assert"),
     ascii_str!("clear"),
+    ascii_str!("context"),
     ascii_str!("count"),
     ascii_str!("countReset"),
+    ascii_str!("createTask"),
     ascii_str!("debug"),
     ascii_str!("dir"),
+    ascii_str!("dirxml"),
     ascii_str!("error"),
     ascii_str!("group"),
     ascii_str!("groupCollapsed"),
     ascii_str!("groupEnd"),
     ascii_str!("info"),
     ascii_str!("log"),
+    ascii_str!("profile"),
+    ascii_str!("profileEnd"),
     ascii_str!("table"),
     ascii_str!("time"),
     ascii_str!("timeEnd"),
     ascii_str!("timeLog"),
+    ascii_str!("timeStamp"),
     ascii_str!("trace"),
     ascii_str!("warn"),
 ];
@@ -7742,6 +7998,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:crypto", CRYPTO_EXPORTS),
     ("node:events", EVENTS_EXPORTS),
     ("node:util", UTIL_EXPORTS),
+    ("node:sys", UTIL_EXPORTS),
     ("node:util/types", UTIL_TYPES_EXPORTS),
     ("node:assert", ASSERT_EXPORTS),
     ("node:assert/strict", ASSERT_EXPORTS),
@@ -8358,6 +8615,19 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         timerUnref,
         utilIsProxy: ops.op_node_util_is_proxy,
         utilIsPromise: ops.op_node_util_is_promise,
+        utilMarkPromiseAsHandled: ops.op_node_util_mark_promise_as_handled,
+        utilAttachPromiseReaction: ops.op_node_util_attach_promise_reaction,
+        utilSetTraceSigInt: ops.op_node_util_set_trace_sigint,
+        utilTraceSigIntPending: ops.op_node_util_trace_sigint_pending,
+        utilIsAsyncFunction: ops.op_node_util_is_async_function,
+        utilIsGeneratorFunction: ops.op_node_util_is_generator_function,
+        utilIsGeneratorObject: ops.op_node_util_is_generator_object,
+        utilIsArgumentsObject: ops.op_node_util_is_arguments_object,
+        utilIsNativeError: ops.op_node_util_is_native_error,
+        utilProxyTarget: ops.op_node_util_proxy_target,
+        utilProxyHandler: ops.op_node_util_proxy_handler,
+        utilPromiseState: ops.op_node_util_promise_state,
+        utilPromiseResult: ops.op_node_util_promise_result,
         utilIsMapIterator: ops.op_node_util_is_map_iterator,
         utilIsSetIterator: ops.op_node_util_is_set_iterator,
         utilIsModuleNamespaceObject: ops.op_node_util_is_module_namespace_object,
@@ -8965,9 +9235,9 @@ pub(crate) fn web_fetch_shared(js: &mut JsRuntime) -> Option<Arc<WebFetchShared>
 
 /// Resolves an exact canonical `node:*` specifier (lowercase `node:` prefix only).
 pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
-    if specifier == "node:sys" {
-        return Some("node:util");
-    }
+    // `node:sys` resolves to itself (it is a listed canonical specifier
+    // with its own ESM facade, NSYS-06); the JS module table still maps
+    // it to the shared `utilMod` object so CJS identity matches Node.
     #[cfg(not(feature = "node-sqlite"))]
     if specifier == "node:sqlite" {
         return None;

@@ -95,6 +95,24 @@ declare module "node:util" {
      * @since 0.0.0-alpha.2
      */
     readonly custom: symbol;
+    /**
+     * ANSI style pairs used by `inspect` when `colors` is enabled.
+     *
+     * @since Unreleased
+     */
+    readonly colors: Readonly<Record<string, readonly [number, number]>>;
+    /**
+     * Mapping from inspection style names to color names.
+     *
+     * @since Unreleased
+     */
+    readonly styles: Readonly<Record<string, string>>;
+    /**
+     * Default options applied by `inspect` (mutable, as in Node.js).
+     *
+     * @since Unreleased
+     */
+    defaultOptions: Required<InspectOptions>;
   }
 
   /**
@@ -230,10 +248,10 @@ declare module "node:util" {
         rawName: string;
         /** Zero-based index in `args`. @since 0.0.0-alpha.2 */
         index: number;
-        /** Parsed string value when `type === "string"`. @since 0.0.0-alpha.2 */
-        value: string | undefined;
+        /** Parsed value (`string` options, or inline values in non-strict mode). @since 0.0.0-alpha.2 */
+        value?: string | boolean | undefined;
         /** Raw inline value indicator (`true` for `--foo=bar`). @since 0.0.0-alpha.2 */
-        inlineValue: boolean | undefined;
+        inlineValue?: boolean | undefined;
       }
     | {
         /** Token kind (`"positional"`). @since 0.0.0-alpha.2 */
@@ -270,6 +288,17 @@ declare module "node:util" {
    * @since 0.0.0-alpha.2
    */
   export type StyleTextFormat =
+    | "none"
+    | "framed"
+    | "overlined"
+    | "faint"
+    | "crossedout"
+    | "strikeThrough"
+    | "crossedOut"
+    | "conceal"
+    | "swapColors"
+    | "swapcolors"
+    | "doubleUnderline"
     | "reset"
     | "bold"
     | "dim"
@@ -822,6 +851,66 @@ declare module "node:util" {
      * @since 0.0.0-alpha.2
      */
     isWeakSet(value: unknown): value is WeakSet<object>;
+    /**
+     * Return `true` if `value` is a boxed `BigInt` object.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isBigIntObject(Object(1n))); // true
+     * ```
+     * @since Unreleased
+     */
+    isBigIntObject(value: unknown): boolean;
+    /**
+     * Return `true` if `value` is a WebCrypto `CryptoKey`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isCryptoKey({})); // false
+     * ```
+     * @since Unreleased
+     */
+    isCryptoKey(value: unknown): boolean;
+    /**
+     * Return `true` if `value` is an external (native) object.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isExternal({})); // false
+     * ```
+     * @since Unreleased
+     */
+    isExternal(value: unknown): boolean;
+    /**
+     * Return `true` if `value` is a `Float16Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isFloat16Array(new Float32Array(1))); // false
+     * ```
+     * @since Unreleased
+     */
+    isFloat16Array(value: unknown): boolean;
+    /**
+     * Return `true` if `value` is a `node:crypto` `KeyObject`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isKeyObject({})); // false
+     * ```
+     * @since Unreleased
+     */
+    isKeyObject(value: unknown): boolean;
   }
 
   /**
@@ -1142,6 +1231,8 @@ declare module "node:util" {
    *
    * @param val1 First value to compare.
    * @param val2 Second value to compare.
+   * @param options Optional comparison options. `skipPrototype` skips
+   *   prototype identity checks for objects compared deeply.
    * @returns `true` if deeply strictly equal, otherwise `false`.
    * @example
    * ```ts
@@ -1149,10 +1240,15 @@ declare module "node:util" {
    *
    * console.log(isDeepStrictEqual({ a: [1, 2] }, { a: [1, 2] })); // true
    * console.log(isDeepStrictEqual({ a: 1 }, { a: "1" })); // false
+   * console.log(isDeepStrictEqual(Object.create(null), {}, { skipPrototype: true })); // true
    * ```
    * @since 0.0.0-alpha.2
    */
-  export function isDeepStrictEqual(val1: unknown, val2: unknown): boolean;
+  export function isDeepStrictEqual(
+    val1: unknown,
+    val2: unknown,
+    options?: { skipPrototype?: boolean },
+  ): boolean;
 
   /**
    * Minimal abort-signal contract accepted by {@link aborted}.
@@ -1290,6 +1386,735 @@ declare module "node:util" {
   export function debug(section: string, callback?: (logger: DebugLogger) => void): DebugLogger;
 
   /**
+   * Options accepted by {@link debounce}.
+   *
+   * @since Unreleased
+   */
+  export interface DebounceOptions {
+    /** Invoke on the leading edge of the wait period. @since Unreleased */
+    leading?: boolean;
+    /** Reject pending promises when the debounced function is cancelled. @since Unreleased */
+    rejectOnCancel?: boolean;
+    /** AbortSignal that cancels pending invocations. @since Unreleased */
+    signal?: AbortSignal;
+  }
+
+  /**
+   * Function returned by {@link debounce}.
+   *
+   * @since Unreleased
+   */
+  export interface DebouncedFunction<TArgs extends any[] = any[], TResult = any> {
+    /**
+     * Schedule `fn` after the debounce quiet period.
+     *
+     * @example
+     * ```ts
+     * import { debounce } from "node:util";
+     *
+     * const fn = debounce((n: number) => n * 2, 10);
+     * console.log(await fn(21)); // 42
+     * ```
+     * @since Unreleased
+     */
+    (...args: TArgs): Promise<TResult>;
+    /** Cancel any pending invocation. @since Unreleased */
+    /**
+     * @example
+     * ```ts
+     * import { debounce, throttle } from "node:util";
+     *
+     * const fn = debounce(() => 1, 1);
+     * fn.cancel();
+     * ```
+     * @since Unreleased
+     */
+        cancel(): void;
+    /** Flush a pending invocation immediately. @since Unreleased */
+    /**
+     * @example
+     * ```ts
+     * import { debounce, throttle } from "node:util";
+     *
+     * const fn = debounce(() => 1, 1);
+     * fn.flush();
+     * ```
+     * @since Unreleased
+     */
+        flush(): void;
+    /** Keep the underlying timer referenced. @since Unreleased */
+    /**
+     * @example
+     * ```ts
+     * import { debounce } from "node:util";
+     *
+     * const fn = debounce(() => 1, 1);
+     * fn.ref();
+     * ```
+     * @since Unreleased
+     */
+    ref(): DebouncedFunction<TArgs, TResult>;
+    /** Allow the underlying timer to not keep the process alive. @since Unreleased */
+    /**
+     * @example
+     * ```ts
+     * import { debounce } from "node:util";
+     *
+     * const fn = debounce(() => 1, 1);
+     * fn.unref();
+     * ```
+     * @since Unreleased
+     */
+    unref(): DebouncedFunction<TArgs, TResult>;
+    /** Promise of the pending invocation, or `null` when none is pending. @since Unreleased */
+    readonly pending: Promise<TResult> | null;
+    /** Number of coalesced pending calls. @since Unreleased */
+    readonly pendingCount: number;
+  }
+
+  /**
+   * Options accepted by {@link throttle}.
+   *
+   * @since Unreleased
+   */
+  export interface ThrottleOptions {
+    /** Maximum concurrent executions (also bounded by `limit`). @since Unreleased */
+    concurrency?: number;
+    /** Maximum queued invocations before rejection. @since Unreleased */
+    maxPending?: number;
+    /** Behaviour when the queue is full: `queue` (default) or `drop`. @since Unreleased */
+    overflow?: "queue" | "drop";
+    /** AbortSignal that rejects queued invocations. @since Unreleased */
+    signal?: AbortSignal;
+    /** Reject rather than queue when capacity is unavailable. @since Unreleased */
+    strict?: boolean;
+  }
+
+  /**
+   * Function returned by {@link throttle}.
+   *
+   * @since Unreleased
+   */
+  export interface ThrottledFunction<TArgs extends any[] = any[], TResult = any> {
+    /**
+     * Invoke `fn` subject to the throttle limit and interval.
+     *
+     * @example
+     * ```ts
+     * import { throttle } from "node:util";
+     *
+     * const fn = throttle(async (n: number) => n * 2, 1, 10);
+     * console.log(await fn(21)); // 42
+     * ```
+     * @since Unreleased
+     */
+    (...args: TArgs): Promise<TResult>;
+    /** Cancel queued invocations. @since Unreleased */
+    /**
+     * @example
+     * ```ts
+     * import { throttle } from "node:util";
+     *
+     * const fn = throttle(() => 1, 1, 1);
+     * fn.cancel();
+     * ```
+     * @since Unreleased
+     */
+        cancel(): void;
+    /** Whether a call would execute immediately. @since Unreleased */
+    /**
+     * @example
+     * ```ts
+     * import { throttle } from "node:util";
+     *
+     * const fn = throttle(() => 1, 1, 1);
+     * console.log(fn.hasImmediateCapacity());
+     * ```
+     * @since Unreleased
+     */
+    hasImmediateCapacity(): boolean;
+    /** Keep the underlying timer referenced. @since Unreleased */
+    /**
+     * @example
+     * ```ts
+     * import { throttle } from "node:util";
+     *
+     * const fn = throttle(() => 1, 1, 1);
+     * fn.ref();
+     * ```
+     * @since Unreleased
+     */
+    ref(): ThrottledFunction<TArgs, TResult>;
+    /** Allow the underlying timer to not keep the process alive. @since Unreleased */
+    /**
+     * @example
+     * ```ts
+     * import { throttle } from "node:util";
+     *
+     * const fn = throttle(() => 1, 1, 1);
+     * fn.unref();
+     * ```
+     * @since Unreleased
+     */
+    unref(): ThrottledFunction<TArgs, TResult>;
+    /** Promise of the last queued invocation, or `null` when none is queued. @since Unreleased */
+    readonly pending: Promise<TResult> | null;
+    /** Number of queued invocations. @since Unreleased */
+    readonly pendingCount: number;
+    /** Number of currently executing invocations. @since Unreleased */
+    readonly activeCount: number;
+  }
+
+  /**
+   * One captured stack frame returned by {@link getCallSites}.
+   *
+   * @since Unreleased
+   */
+  export interface CallSite {
+    /** Name of the calling function (empty for top-level frames). @since Unreleased */
+    functionName: string;
+    /** Engine script identifier for the frame. @since Unreleased */
+    scriptId: string;
+    /** Script name or URL for the frame. @since Unreleased */
+    scriptName: string;
+    /** One-based line number of the call site. @since Unreleased */
+    lineNumber: number;
+    /** One-based column number of the call site. @since Unreleased */
+    columnNumber: number;
+    /** Alias of `columnNumber`. @since Unreleased */
+    column: number;
+  }
+
+  /**
+   * Mutable MIME parameter collection returned by `MIMEType.params`.
+   *
+   * @since Unreleased
+   */
+  export class MIMEParams {
+    /**
+     * Create an empty parameter collection, optionally seeded from pairs.
+     *
+     * @param entries Optional `[name, value]` pairs or another `MIMEParams`.
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * const params = new MIMEParams([["charset", "utf-8"]]);
+     * console.log(params.get("charset")); // "utf-8"
+     * ```
+     * @since Unreleased
+     */
+    constructor(entries?: Iterable<readonly [string, string]> | MIMEParams);
+    /**
+     * Return the value for `name` (case-insensitive), or `null` when absent.
+     *
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * const params = new MIMEParams([["a", "1"]]);
+     * console.log(params.get("a")); // "1"
+     * ```
+     * @since Unreleased
+     */
+    get(name: string): string | null;
+    /**
+     * Return `true` when `name` is present (case-insensitive).
+     *
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * const params = new MIMEParams([["a", "1"]]);
+     * console.log(params.has("a")); // true
+     * ```
+     * @since Unreleased
+     */
+    has(name: string): boolean;
+    /**
+     * Set `name` to `value`, returning this collection.
+     *
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * const params = new MIMEParams();
+     * params.set("a", "1");
+     * console.log(params.get("a")); // "1"
+     * ```
+     * @since Unreleased
+     */
+    set(name: string, value: string): this;
+    /**
+     * Remove `name`, returning whether it was present.
+     *
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * const params = new MIMEParams([["a", "1"]]);
+     * console.log(params.delete("a")); // true
+     * ```
+     * @since Unreleased
+     */
+    delete(name: string): boolean;
+    /**
+     * Iterate `[name, value]` pairs.
+     *
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * const params = new MIMEParams([["a", "1"]]);
+     * console.log([...params.entries()]); // [["a", "1"]]
+     * ```
+     * @since Unreleased
+     */
+    entries(): IterableIterator<[string, string]>;
+    /**
+     * Iterate parameter names.
+     *
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * const params = new MIMEParams([["a", "1"]]);
+     * console.log([...params.keys()]); // ["a"]
+     * ```
+     * @since Unreleased
+     */
+    keys(): IterableIterator<string>;
+    /**
+     * Iterate parameter values.
+     *
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * const params = new MIMEParams([["a", "1"]]);
+     * console.log([...params.values()]); // ["1"]
+     * ```
+     * @since Unreleased
+     */
+    values(): IterableIterator<string>;
+    /**
+     * Default `[Symbol.iterator]` yielding `[name, value]` pairs.
+     *
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * for (const [k, v] of new MIMEParams([["a", "1"]])) {
+     *   console.log(k, v);
+     * }
+     * ```
+     * @since Unreleased
+     */
+    [Symbol.iterator](): IterableIterator<[string, string]>;
+    /**
+     * Serialize parameters as `name=value` pairs joined by `;`.
+     *
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * const params = new MIMEParams([["a", "1"]]);
+     * console.log(params.toString()); // "a=1"
+     * ```
+     * @since Unreleased
+     */
+    toString(): string;
+    /**
+     * Serialize parameters for `JSON.stringify`.
+     *
+     * @example
+     * ```ts
+     * import { MIMEParams } from "node:util";
+     *
+     * const params = new MIMEParams([["a", "1"]]);
+     * console.log(JSON.stringify(params.toJSON())); // "\"a=1\""
+     * ```
+     * @since Unreleased
+     */
+    toJSON(): string;
+  }
+
+  /**
+   * Parsed MIME type with mutable parameters.
+   *
+   * @since Unreleased
+   */
+  export class MIMEType {
+    /**
+     * Parse a MIME type string such as `"text/html; charset=utf-8"`.
+     *
+     * @param input MIME type string to parse.
+     * @throws {TypeError} `ERR_INVALID_MIME_SYNTAX` for invalid syntax.
+     * @example
+     * ```ts
+     * import { MIMEType } from "node:util";
+     *
+     * const mime = new MIMEType("text/html; charset=utf-8");
+     * console.log(mime.essence); // "text/html"
+     * ```
+     * @since Unreleased
+     */
+    constructor(input: string);
+    /**
+     * Parse a MIME type string, returning `null` for invalid input
+     * instead of throwing.
+     *
+     * @param input MIME type string to parse.
+     * @returns The parsed MIME type, or `null` on invalid input.
+     * @example
+     * ```ts
+     * import { MIMEType } from "node:util";
+     *
+     * console.log(MIMEType.parse("text/plain")?.essence); // "text/plain"
+     * console.log(MIMEType.parse("bogus")); // null
+     * ```
+     * @since Unreleased
+     */
+    static parse(input: string): MIMEType | null;
+    /** Top-level type (for example `"text"`). @since Unreleased */
+    type: string;
+    /** Subtype (for example `"html"`). @since Unreleased */
+    subtype: string;
+    /** Normalized `type/subtype` essence. @since Unreleased */
+    readonly essence: string;
+    /** Mutable MIME parameters. @since Unreleased */
+    readonly params: MIMEParams;
+    /**
+     * Serialize back to a MIME type string.
+     *
+     * @example
+     * ```ts
+     * import { MIMEType } from "node:util";
+     *
+     * const mime = new MIMEType("text/html; charset=utf-8");
+     * console.log(mime.toString()); // "text/html;charset=utf-8"
+     * ```
+     * @since Unreleased
+     */
+    toString(): string;
+    /**
+     * Serialize via {@link MIMEType.toString}.
+     *
+     * @example
+     * ```ts
+     * import { MIMEType } from "node:util";
+     *
+     * const mime = new MIMEType("text/html");
+     * console.log(mime.toJSON()); // "text/html"
+     * ```
+     * @since Unreleased
+     */
+    toJSON(): string;
+  }
+
+  /**
+   * Build a system error from a negative errno value.
+   *
+   * @param err Negative errno (for example `-2` for `ENOENT`).
+   * @param syscall Optional syscall name included in the message.
+   * @param path Optional path included in the message.
+   * @param dest Optional existing error object to decorate.
+   * @returns Error carrying `code`, `errno`, and `syscall` properties.
+   * @example
+   * ```ts
+   * import { _errnoException } from "node:util";
+   *
+   * const err = _errnoException(-2, "open", "/tmp/x");
+   * console.log(err.code); // "ENOENT"
+   * ```
+   * @since Unreleased
+   */
+  export function _errnoException(err: number, syscall?: string, path?: string, dest?: object): Error;
+
+  /**
+   * Build a system error for a failed connection attempt.
+   *
+   * @param err Negative errno (for example `-111` for `ECONNREFUSED`).
+   * @param syscall Optional syscall name included in the message.
+   * @param address Optional remote address included in the message.
+   * @param port Optional remote port included in the message.
+   * @returns Error carrying `code`, `errno`, `syscall`, `address`, and `port`.
+   * @example
+   * ```ts
+   * import { _exceptionWithHostPort } from "node:util";
+   *
+   * const err = _exceptionWithHostPort(-111, "connect", "127.0.0.1", 80);
+   * console.log(err.code); // "ECONNREFUSED"
+   * ```
+   * @since Unreleased
+   */
+  export function _exceptionWithHostPort(err: number, syscall?: string, address?: string, port?: number): Error;
+
+  /**
+   * Copy own enumerable properties from `source` onto `target`.
+   *
+   * @deprecated Use `Object.assign()` instead.
+   * @param target Object receiving the copied properties.
+   * @param source Object providing the copied properties.
+   * @returns The mutated `target`.
+   * @example
+   * ```ts
+   * import { _extend } from "node:util";
+   *
+   * console.log(_extend({ a: 1 }, { b: 2 })); // { a: 1, b: 2 }
+   * ```
+   * @since Unreleased
+   */
+  export function _extend<T extends object, U extends object>(target: T, source: U): T & U;
+
+  /**
+   * Map a signal name to the process exit code for that signal.
+   *
+   * @param signalCode Signal name such as `"SIGINT"`.
+   * @returns Exit code (`128 + signal number`).
+   * @example
+   * ```ts
+   * import { convertProcessSignalToExitCode } from "node:util";
+   *
+   * console.log(convertProcessSignalToExitCode("SIGINT")); // 130
+   * ```
+   * @since Unreleased
+   */
+  export function convertProcessSignalToExitCode(signalCode: string): number;
+
+  /**
+   * Create a debounced version of `fn` whose returned promise resolves
+   * with `fn`'s result after `wait` milliseconds of quiet.
+   *
+   * @param fn Function to debounce.
+   * @param wait Quiet period in milliseconds.
+   * @param options Debounce options (`leading`, `rejectOnCancel`, `signal`).
+   * @returns Debounced function with `cancel`/`flush` controls.
+   * @example
+   * ```ts
+   * import { debounce } from "node:util";
+   *
+   * const fn = debounce((n: number) => n * 2, 10);
+   * console.log(await fn(21)); // 42
+   * ```
+   * @since Unreleased
+   */
+  export function debounce<TArgs extends any[], TResult>(
+    fn: (...args: TArgs) => TResult | Promise<TResult>,
+    wait: number,
+    options?: DebounceOptions,
+  ): DebouncedFunction<TArgs, TResult>;
+
+  /**
+   * Compute a line-oriented diff of two strings or string arrays.
+   *
+   * @param actual Original items.
+   * @param expected Revised items.
+   * @returns `[tag, value]` pairs (`0` common, `1` removed, `-1` added).
+   * @example
+   * ```ts
+   * import { diff } from "node:util";
+   *
+   * console.log(diff("abc", "adc")); // [[0, "a"], [1, "b"], [-1, "d"], [0, "c"]]
+   * ```
+   * @since Unreleased
+   */
+  export function diff(actual: string | string[], expected: string | string[]): Array<[number, string]>;
+
+  /**
+   * Capture structured call-site frames for the current stack.
+   *
+   * @param frameCount Maximum frames to capture (`1`..`200`, default `10`),
+   *   or an options object carrying `frameCount`.
+   * @returns Null-prototype frame objects, innermost first.
+   * @example
+   * ```ts
+   * import { getCallSites } from "node:util";
+   *
+   * console.log(getCallSites(1).length); // 1
+   * ```
+   * @since Unreleased
+   */
+  export function getCallSites(frameCount?: number | { frameCount?: number }): CallSite[];
+
+  /**
+   * Return the system error map from negative errno to `[name, message]`.
+   *
+   * @returns A new `Map` of errno values to name/message pairs.
+   * @example
+   * ```ts
+   * import { getSystemErrorMap } from "node:util";
+   *
+   * console.log(getSystemErrorMap().get(-22)); // ["EINVAL", "invalid argument"]
+   * ```
+   * @since Unreleased
+   */
+  export function getSystemErrorMap(): Map<number, [string, string]>;
+
+  /**
+   * Return the system error message for a negative errno value.
+   *
+   * @param err Negative errno (for example `-22` for `EINVAL`).
+   * @returns Human-readable system error message.
+   * @example
+   * ```ts
+   * import { getSystemErrorMessage } from "node:util";
+   *
+   * console.log(getSystemErrorMessage(-22)); // "invalid argument"
+   * ```
+   * @since Unreleased
+   */
+  export function getSystemErrorMessage(err: number): string;
+
+  /**
+   * Return the system error name for a negative errno value.
+   *
+   * @param err Negative errno (for example `-22` for `EINVAL`).
+   * @returns System error name such as `"EINVAL"`.
+   * @example
+   * ```ts
+   * import { getSystemErrorName } from "node:util";
+   *
+   * console.log(getSystemErrorName(-22)); // "EINVAL"
+   * ```
+   * @since Unreleased
+   */
+  export function getSystemErrorName(err: number): string;
+
+  /**
+   * Return `true` when `value` is an array.
+   *
+   * @deprecated Use `Array.isArray()` instead.
+   * @param value Value to check.
+   * @returns `true` when `value` is an array.
+   * @example
+   * ```ts
+   * import { isArray } from "node:util";
+   *
+   * console.log(isArray([])); // true
+   * ```
+   * @since Unreleased
+   */
+  export function isArray(value: unknown): value is any[];
+
+  /**
+   * Return `true` when `val2` matches a subset of `val1` deeply.
+   *
+   * @param val1 Full value.
+   * @param val2 Partial (expected subset) value.
+   * @returns `true` when every part of `val2` matches `val1`.
+   * @example
+   * ```ts
+   * import { isPartialDeepStrictEqual } from "node:util";
+   *
+   * console.log(isPartialDeepStrictEqual({ a: 1, b: 2 }, { a: 1 })); // true
+   * ```
+   * @since Unreleased
+   */
+  export function isPartialDeepStrictEqual(val1: unknown, val2: unknown): boolean;
+
+  /**
+   * Mark a promise as handled without attaching a visible reaction.
+   *
+   * @param promise Promise to mark as handled.
+   * @example
+   * ```ts
+   * import { markPromiseAsHandled } from "node:util";
+   *
+   * markPromiseAsHandled(Promise.resolve(1));
+   * console.log("marked");
+   * ```
+   * @since Unreleased
+   */
+  export function markPromiseAsHandled(promise: Promise<unknown>): void;
+
+  /**
+   * Enable or disable SIGINT stack tracing.
+   *
+   * @param enabled Whether SIGINT should print a stack trace.
+   * @example
+   * ```ts
+   * import { setTraceSigInt } from "node:util";
+   *
+   * setTraceSigInt(true);
+   * console.log("enabled");
+   * ```
+   * @since Unreleased
+   */
+  export function setTraceSigInt(enabled: boolean): void;
+
+  /**
+   * Create a throttled version of `fn` bounded by a concurrency `limit`
+   * and a minimum `interval` between executions.
+   *
+   * @param fn Function to throttle.
+   * @param limit Maximum concurrent executions.
+   * @param interval Minimum milliseconds between executions.
+   * @param options Throttle options (`concurrency`, `maxPending`, `overflow`, `signal`).
+   * @returns Throttled function returning promises for each call.
+   * @example
+   * ```ts
+   * import { throttle } from "node:util";
+   *
+   * const fn = throttle(async (n: number) => n * 2, 1, 10);
+   * console.log(await fn(21)); // 42
+   * ```
+   * @since Unreleased
+   */
+  export function throttle<TArgs extends any[], TResult>(
+    fn: (...args: TArgs) => TResult | Promise<TResult>,
+    limit: number,
+    interval: number,
+    options?: ThrottleOptions,
+  ): ThrottledFunction<TArgs, TResult>;
+
+  /**
+   * Convert `input` to a well-formed Unicode scalar string (lone
+   * surrogates become U+FFFD).
+   *
+   * @param input Value to convert via `String(input)`.
+   * @returns Well-formed Unicode scalar string.
+   * @example
+   * ```ts
+   * import { toUSVString } from "node:util";
+   *
+   * console.log(toUSVString("ok")); // "ok"
+   * ```
+   * @since Unreleased
+   */
+  export function toUSVString(input: string): string;
+
+  /**
+   * Return a fresh transferable `AbortController`.
+   *
+   * @returns A new transferable controller.
+   * @example
+   * ```ts
+   * import { transferableAbortController } from "node:util";
+   *
+   * console.log(typeof transferableAbortController()); // "object"
+   * ```
+   * @since Unreleased
+   */
+  export function transferableAbortController(): AbortController;
+
+  /**
+   * Return a transferable `AbortSignal` for the given signal.
+   *
+   * @param signal Signal to validate and return.
+   * @returns The same signal, validated as a genuine `AbortSignal`.
+   * @example
+   * ```ts
+   * import { transferableAbortSignal } from "node:util";
+   *
+   * const controller = new AbortController();
+   * console.log(transferableAbortSignal(controller.signal) === controller.signal); // true
+   * ```
+   * @since Unreleased
+   */
+  export function transferableAbortSignal(signal: AbortSignal): AbortSignal;
+
+  /**
    * Runtime type-checking predicates (`node:util/types`).
    *
    * @since 0.0.0-alpha.2
@@ -1338,6 +2163,46 @@ declare module "node:util" {
     debug: typeof debug;
     /** Runtime type-checking predicates (`node:util/types`). @since 0.0.0-alpha.2 */
     readonly types: UtilTypes;
+    /** Build a system error from a negative errno. @since Unreleased */
+    _errnoException: typeof _errnoException;
+    /** Build a connection system error with address and port. @since Unreleased */
+    _exceptionWithHostPort: typeof _exceptionWithHostPort;
+    /** Copy own enumerable properties onto a target. @since Unreleased */
+    _extend: typeof _extend;
+    /** Mutable MIME parameter collection. @since Unreleased */
+    MIMEParams: typeof MIMEParams;
+    /** Parsed MIME type. @since Unreleased */
+    MIMEType: typeof MIMEType;
+    /** Map a signal name to its exit code. @since Unreleased */
+    convertProcessSignalToExitCode: typeof convertProcessSignalToExitCode;
+    /** Create a debounced function. @since Unreleased */
+    debounce: typeof debounce;
+    /** Diff two strings or string arrays. @since Unreleased */
+    diff: typeof diff;
+    /** Capture structured call-site frames. @since Unreleased */
+    getCallSites: typeof getCallSites;
+    /** System error map by errno. @since Unreleased */
+    getSystemErrorMap: typeof getSystemErrorMap;
+    /** System error message by errno. @since Unreleased */
+    getSystemErrorMessage: typeof getSystemErrorMessage;
+    /** System error name by errno. @since Unreleased */
+    getSystemErrorName: typeof getSystemErrorName;
+    /** Array predicate (deprecated). @since Unreleased */
+    isArray: typeof isArray;
+    /** Partial deep strict equality check. @since Unreleased */
+    isPartialDeepStrictEqual: typeof isPartialDeepStrictEqual;
+    /** Mark a promise as handled. @since Unreleased */
+    markPromiseAsHandled: typeof markPromiseAsHandled;
+    /** Enable or disable SIGINT stack tracing. @since Unreleased */
+    setTraceSigInt: typeof setTraceSigInt;
+    /** Create a throttled function. @since Unreleased */
+    throttle: typeof throttle;
+    /** Convert to a well-formed Unicode scalar string. @since Unreleased */
+    toUSVString: typeof toUSVString;
+    /** Create a transferable abort controller. @since Unreleased */
+    transferableAbortController: typeof transferableAbortController;
+    /** Validate and return a transferable abort signal. @since Unreleased */
+    transferableAbortSignal: typeof transferableAbortSignal;
   };
   /**
    * Default export object providing all `node:util` helpers and classes.
