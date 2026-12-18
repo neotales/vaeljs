@@ -53,7 +53,38 @@
             isSymbolicLink: false,
             mode: meta.size === null ? 0o40555 : 0o100444,
         });
-        const canonical = (meta) => `/__vael_npm__/${meta.path}`;
+        // `meta.path` is the canonical slash-separated tail below the
+        // virtual root. Resolve it as a plain path (never re-parse it as
+        // a URL, so `#`/`?`/`%`/spaces in segments stay literal): POSIX
+        // yields `/__vael_npm__/<path>`, and on Windows the rooted path
+        // gains the current drive, matching `npm_url_to_virtual_path`
+        // (`std::path::absolute` through the current drive, NURL-20) and
+        // therefore `fileURLToPath` of the originating `npm://` URL.
+        // Capture the separator at factory initialization (before user
+        // code runs): `pathMod` is user-mutable, and `pathMod.resolve`
+        // consults mutable `process.cwd()`, so neither may be consulted
+        // here. On Windows the OS cwd is read via the host boundary
+        // (`host.processCwd()`), never `process.cwd()`.
+        const virtualPathSep = pathMod.sep;
+        const isWinVirtualPath = virtualPathSep === "\\";
+        const canonical = (meta) => {
+            if (!isWinVirtualPath) return `/__vael_npm__/${meta.path}`;
+            let drive = "";
+            try {
+                const hostCwd = host.processCwd();
+                if (typeof hostCwd === "string" && hostCwd.length >= 2
+                    && bootProtos.stringCharCodeAt(hostCwd, 1) === 58) {
+                    const first = bootProtos.stringCharCodeAt(hostCwd, 0);
+                    if ((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) {
+                        drive = stringSlice(hostCwd, 0, 2);
+                    }
+                }
+            } catch {
+                drive = "";
+            }
+            const tail = stringReplaceAll(meta.path, "/", "\\");
+            return drive === "" ? `\\__vael_npm__\\${tail}` : `${drive}\\__vael_npm__\\${tail}`;
+        };
         function list(path, recursive) {
             const base = canonical(host.fsNpmStat(path));
             const entries = host.fsNpmReaddir(path, recursive);
@@ -64,7 +95,7 @@
                     __proto__: null,
                     name: stringSlice(relative, slash + 1),
                     relativePath: relative,
-                    parentPath: slash < 0 ? base : `${base}/${stringSlice(relative, 0, slash)}`,
+                    parentPath: slash < 0 ? base : `${base}${virtualPathSep}${isWinVirtualPath ? stringReplaceAll(stringSlice(relative, 0, slash), "/", "\\") : stringSlice(relative, 0, slash)}`,
                     isFile: !directory,
                     isDirectory: directory,
                     isSymbolicLink: false,

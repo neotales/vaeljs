@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
 import * as promises from "node:fs/promises";
-import { dirname, join } from "node:path";
+import pathMod, { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import processMod, { platform } from "node:process";
 
 const root = import.meta.dirname ?? dirname(fileURLToPath(import.meta.url));
 const asset = join(root, "data", "nested", "message.txt");
@@ -61,7 +62,42 @@ check(entries.map(e => e.name).join(",") === "check.cjs,data,nested,message.txt,
 check(entries[2].isDirectory() && entries[3].isFile() && entries[3].parentPath.replaceAll("\\", "/").endsWith("/data/nested"), "recursive dirents");
 check((await promises.readdir(`${slashRoot}/data`, { recursive: true })).join(",").replaceAll("\\", "/") === "nested,nested/message.txt", "recursive relative names");
 const canonical = fileURLToPath(new URL("./data/nested/message.txt", import.meta.url));
-check((await callback(fs.realpath, `${slashRoot}/./data/nested/message.txt`)).replaceAll("\\", "/") === canonical.replaceAll("\\", "/"), "canonical realpath");
+const realpath = await callback(fs.realpath, `${slashRoot}/./data/nested/message.txt`);
+check(realpath.replaceAll("\\", "/") === canonical.replaceAll("\\", "/"), "canonical realpath");
+if (platform === "win32") {
+    check(/^[A-Za-z]:\\__vael_npm__\\/.test(realpath), "windows canonical realpath is drive-qualified");
+    check(/^[A-Za-z]:\\__vael_npm__\\/.test(entries[3].parentPath), "windows parentPath is drive-qualified");
+} else {
+    check(realpath.startsWith("/__vael_npm__/"), "posix canonical realpath");
+}
+// Hijack resistance: mutating the exported `node:path` object or
+// `process.cwd` must not change virtual canonicalization or readdir
+// `parentPath` (the fs factory captured the separator/host cwd at
+// initialization, before user code ran).
+{
+    const savedResolve = pathMod.resolve;
+    const savedSep = pathMod.sep;
+    const savedCwd = processMod.cwd;
+    try {
+        pathMod.resolve = () => "hijacked";
+        pathMod.sep = "X";
+        processMod.cwd = () => "Z:\\evil";
+        const mutatedRealpath = fs.realpathSync(asset);
+        check(mutatedRealpath.replaceAll("\\", "/") === canonical.replaceAll("\\", "/"), "realpath ignores mutated path.resolve/process.cwd");
+        const mutatedEntries = fs.readdirSync(root, { recursive: true, withFileTypes: true });
+        const mutatedEntry = mutatedEntries.find((e) => e.name === "message.txt");
+        check(mutatedEntry.parentPath.replaceAll("\\", "/").endsWith("/data/nested"), "readdir parentPath ignores mutated path.sep");
+        if (platform === "win32") {
+            check(/^[A-Za-z]:\\__vael_npm__\\/.test(mutatedRealpath), "windows mutated realpath keeps host drive");
+            check(/^[A-Za-z]:\\__vael_npm__\\/.test(mutatedEntry.parentPath), "windows mutated parentPath keeps host drive");
+            check(!mutatedRealpath.startsWith("Z:\\evil") && !mutatedEntry.parentPath.startsWith("Z:\\evil"), "windows mutated cwd is not consulted");
+        }
+    } finally {
+        pathMod.resolve = savedResolve;
+        pathMod.sep = savedSep;
+        processMod.cwd = savedCwd;
+    }
+}
 const bytes = new Uint8Array(3);
 const fd = fs.openSync(asset, "r");
 try {

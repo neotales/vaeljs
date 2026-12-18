@@ -5355,7 +5355,7 @@ if ({node_compat}) {{
             if (typeof load("node:path").join !== "function") throw new Error("allowed builtin");
             for (const call of [() => load("node:fs"), () => load.resolve("node:fs")]) {
                 let denied = false;
-                try { call(); } catch (err) { denied = err.code === "ERR_UNSUPPORTED"; }
+                try { call(); } catch (err) { denied = err.code === "ERR_ACCESS_DENIED"; }
                 if (!denied) throw new Error("blocked builtin was not rejected");
             }
         "#,

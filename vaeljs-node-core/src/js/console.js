@@ -984,8 +984,7 @@
                         throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE",
                             `The argument 'colorMode' must be one of: 'auto', true, false. Received ${consoleReceivedText(cm)}`);
                     }
-                    const ioIsMap = io !== undefined && io !== null && typeof io === "object" && isConsoleMapValue(io);
-                    if (!ioIsMap && io !== undefined && io !== null && typeof io === "object" && hasOwn(io, "colors")) {
+                    if (io !== undefined && !isConsoleMapValue(io) && hasOwn(io, "colors")) {
                         throw makeNodeError(makeTypeError, "ERR_INCOMPATIBLE_OPTION_PAIR",
                             'Option "options.inspectOptions.color" cannot be used in combination with option "colorMode"');
                     }

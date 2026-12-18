@@ -783,6 +783,21 @@ test("NUTIL-18: deprecate emits through process.emitWarning once and preserves s
     }
 });
 
+test("NUTIL-18b: deprecate validates code as string at creation and dedupes warnings per code across wrappers", async () => {
+    assertThrowsCode(() => deprecate(() => {}, "m", 123), "ERR_INVALID_ARG_TYPE");
+    assertThrowsCode(() => deprecate(() => {}, "m", null), "ERR_INVALID_ARG_TYPE");
+
+    const warnings = captureWarnings();
+    try {
+        deprecate(() => 1, "shared-code", "DEP_SAME")();
+        deprecate(() => 2, "shared-code", "DEP_SAME")();
+        await tick(20);
+    } finally {
+        warnings.stop();
+    }
+    assert.strictEqual(warnings.seen.filter((w) => w.code === "DEP_SAME").length, 1);
+});
+
 test("NUTIL-19: styleText validates formats/streams, honors TTY, and supports none", () => {
     assert.strictEqual(styleText("none", "x"), "x");
     assert.strictEqual(styleText(["none", "bold"], "x"), "x");

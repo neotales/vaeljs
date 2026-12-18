@@ -526,6 +526,51 @@ mod linux_impl {
         i32::try_from(rc).map_err(|_| LinuxError::InvalidFormat("invalid keyring serial"))
     }
 
+    /// Reads the key ids linked directly into `keyring_id` with
+    /// `KEYCTL_READ`, retrying when the keyring grows between the size
+    /// probe and the read (another thread may add a key concurrently;
+    /// truncating to the first probe's capacity would silently drop
+    /// the newly added id). Bounded like the payload read in
+    /// [`get_secret`]: at most 4 attempts, `MAX_KEYRING_KEYS` ids.
+    fn read_keyring_ids(keyring_id: i32) -> Result<Vec<i32>, LinuxError> {
+        let max_bytes = MAX_KEYRING_KEYS * std::mem::size_of::<i32>();
+        let size_long = keyctl(KEYCTL_READ, keyring_id as c_long as c_ulong, 0, 0, 0)
+            .map_err(map_syscall_err)?;
+        let size = usize::try_from(size_long)
+            .map_err(|_| LinuxError::InvalidFormat("negative keyring size"))?;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        if size > max_bytes {
+            return Err(LinuxError::LimitExceeded("keyring exceeds max key count"));
+        }
+        let mut cap = size;
+        for _ in 0..4 {
+            let mut ids = vec![0i32; cap.div_ceil(std::mem::size_of::<i32>())];
+            let read_long = keyctl(
+                KEYCTL_READ,
+                keyring_id as c_long as c_ulong,
+                ids.as_mut_ptr() as usize as c_ulong,
+                (ids.len() * std::mem::size_of::<i32>()) as c_ulong,
+                0,
+            )
+            .map_err(map_syscall_err)?;
+            let actual_bytes = usize::try_from(read_long)
+                .map_err(|_| LinuxError::InvalidFormat("negative keyring read length"))?;
+            if actual_bytes > max_bytes {
+                return Err(LinuxError::LimitExceeded("keyring exceeds max key count"));
+            }
+            if actual_bytes <= ids.len() * std::mem::size_of::<i32>() {
+                ids.truncate(actual_bytes / std::mem::size_of::<i32>());
+                return Ok(ids);
+            }
+            cap = actual_bytes;
+        }
+        Err(LinuxError::LimitExceeded(
+            "keyring resized repeatedly during read",
+        ))
+    }
+
     /// Searches ONLY the direct children of `keyring_id` for an exact
     /// description match (bounded like [`list_keys`]): enumerates the
     /// keyring's own key ids and compares each child's `KEYCTL_DESCRIBE`
@@ -534,32 +579,9 @@ mod linux_impl {
     /// into the process keyring can never be read, timed out, or
     /// removed through the process scope.
     fn search_direct_child(keyring_id: i32, desc: &[u8]) -> Result<Option<i32>, LinuxError> {
-        let size_long = keyctl(KEYCTL_READ, keyring_id as c_long as c_ulong, 0, 0, 0)
-            .map_err(map_syscall_err)?;
-        let size = usize::try_from(size_long)
-            .map_err(|_| LinuxError::InvalidFormat("negative keyring size"))?;
-        if size == 0 {
-            return Ok(None);
-        }
-        let max_bytes = MAX_KEYRING_KEYS * std::mem::size_of::<i32>();
-        if size > max_bytes {
-            return Err(LinuxError::LimitExceeded("keyring exceeds max key count"));
-        }
-        let count = size.div_ceil(std::mem::size_of::<i32>());
-        let mut ids = vec![0i32; count];
-        let read_long = keyctl(
-            KEYCTL_READ,
-            keyring_id as c_long as c_ulong,
-            ids.as_mut_ptr() as usize as c_ulong,
-            (ids.len() * std::mem::size_of::<i32>()) as c_ulong,
-            0,
-        )
-        .map_err(map_syscall_err)?;
-        let actual_bytes = usize::try_from(read_long)
-            .map_err(|_| LinuxError::InvalidFormat("negative keyring read length"))?;
-        let actual_count = (actual_bytes / std::mem::size_of::<i32>()).min(ids.len());
+        let ids = read_keyring_ids(keyring_id)?;
         let mut desc_buf = vec![0u8; MAX_DESCRIBE_BYTES];
-        for &id in &ids[..actual_count] {
+        for &id in &ids {
             let Ok(desc_len_long) = keyctl(
                 KEYCTL_DESCRIBE,
                 id as c_long as c_ulong,
@@ -1002,35 +1024,11 @@ mod linux_impl {
             Err(LinuxError::NotFound) => return Ok(Vec::new()),
             Err(err) => return Err(err),
         };
-        let size_long = keyctl(KEYCTL_READ, keyring_id as c_long as c_ulong, 0, 0, 0)
-            .map_err(map_syscall_err)?;
-        let size = usize::try_from(size_long)
-            .map_err(|_| LinuxError::InvalidFormat("negative keyring size"))?;
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let max_bytes = MAX_KEYRING_KEYS * std::mem::size_of::<i32>();
-        if size > max_bytes {
-            return Err(LinuxError::LimitExceeded("keyring exceeds max key count"));
-        }
+        let ids = read_keyring_ids(keyring_id)?;
 
-        let count = size.div_ceil(std::mem::size_of::<i32>());
-        let mut ids = vec![0i32; count];
-        let read_long = keyctl(
-            KEYCTL_READ,
-            keyring_id as c_long as c_ulong,
-            ids.as_mut_ptr() as usize as c_ulong,
-            (ids.len() * std::mem::size_of::<i32>()) as c_ulong,
-            0,
-        )
-        .map_err(map_syscall_err)?;
-        let actual_bytes = usize::try_from(read_long)
-            .map_err(|_| LinuxError::InvalidFormat("negative keyring read length"))?;
-        let actual_count = (actual_bytes / std::mem::size_of::<i32>()).min(ids.len());
-
-        let mut entries = Vec::with_capacity(actual_count);
+        let mut entries = Vec::with_capacity(ids.len());
         let mut desc_buf = vec![0u8; MAX_DESCRIBE_BYTES];
-        for &id in &ids[..actual_count] {
+        for &id in &ids {
             let desc_len_res = keyctl(
                 KEYCTL_DESCRIBE,
                 id as c_long as c_ulong,

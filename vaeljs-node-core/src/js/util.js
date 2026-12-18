@@ -2918,8 +2918,7 @@
             return "Proxy(" + formatValue(target, opts, seen, depth + 1, budget) + ")";
         }
 
-        let skipCustom = false;
-        if (opts.customInspect !== false && !skipCustom) {
+        if (opts.customInspect !== false) {
             const customDesc = findDataDescriptor(val, inspectCustomSymbol);
             if (customDesc !== undefined && hasOwn(customDesc, "value") && typeof customDesc.value === "function") {
                 let customResult;
@@ -2945,7 +2944,8 @@
                     return specialInspectColor("<Inspection threw (" + thrownMessage + ")>", opts);
                 }
                 if (customResult === val) {
-                    skipCustom = true;
+                    // Returning `val` itself opts out of the custom
+                    // renderer; fall through to normal inspection.
                 } else if (typeof customResult === "string") {
                     return customResult;
                 } else {
@@ -2953,7 +2953,6 @@
                 }
             }
         }
-        void skipCustom;
 
         {
             // Plain-prototype shortcut (see inspectChildValues): renders
@@ -3886,21 +3885,45 @@
         return callbackified;
     }
 
+    // Node deduplicates `util.deprecate` warnings per `code` across every
+    // wrapper sharing that code (not just per wrapper). This null-prototype
+    // table is bounded so unbounded distinct codes cannot OOM the process;
+    // past the cap a new code is not recorded, so it still warns once per
+    // wrapper (the `warned` flag below) instead of suppressing forever.
+    const codesWarned = objectCreate(null);
+    let codesWarnedCount = 0;
+    const MAX_CODES_WARNED = 4096;
+
     function deprecateFn(fn, msg, code) {
+        if (code !== undefined && typeof code !== "string") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE",
+                'The "code" argument must be of type string.' + formatArgTypeReceived(code));
+        }
         let warned = false;
         function deprecated(...args) {
             if (!warned) {
                 warned = true;
-                const proc = typeof processMod !== "undefined" ? processMod : null;
-                if (proc !== null && typeof proc.emitWarning === "function") {
-                    if (code !== undefined) {
-                        proc.emitWarning(msg, { type: "DeprecationWarning", code: code });
-                    } else {
-                        proc.emitWarning(msg, "DeprecationWarning");
+                let alreadyWarnedForCode = false;
+                if (code !== undefined) {
+                    if (hasOwn(codesWarned, code)) {
+                        alreadyWarnedForCode = true;
+                    } else if (codesWarnedCount < MAX_CODES_WARNED) {
+                        codesWarned[code] = true;
+                        codesWarnedCount++;
                     }
-                } else if (proc !== null && proc.stderr) {
-                    const prefix = code ? `[${code}] ` : "";
-                    proc.stderr.write(`DeprecationWarning: ${prefix}${msg}\n`);
+                }
+                if (!alreadyWarnedForCode) {
+                    const proc = typeof processMod !== "undefined" ? processMod : null;
+                    if (proc !== null && typeof proc.emitWarning === "function") {
+                        if (code !== undefined) {
+                            proc.emitWarning(msg, { type: "DeprecationWarning", code: code });
+                        } else {
+                            proc.emitWarning(msg, "DeprecationWarning");
+                        }
+                    } else if (proc !== null && proc.stderr) {
+                        const prefix = code ? `[${code}] ` : "";
+                        proc.stderr.write(`DeprecationWarning: ${prefix}${msg}\n`);
+                    }
                 }
             }
             return reflectApplyIntrinsic(fn, this, args);
