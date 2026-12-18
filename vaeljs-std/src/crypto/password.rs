@@ -28,10 +28,10 @@ use zeroize::Zeroizing;
 use crate::crypto::hash::HashAlgorithm;
 
 /// Largest PBKDF2 iteration count accepted in one call.
-pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
+pub const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
 
 /// Largest PBKDF2 output length, in bytes.
-pub const MAX_PBKDF2_OUTPUT_BYTES: usize = 1024;
+pub const MAX_PBKDF2_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Largest PBKDF2 password or salt length, in bytes.
 pub const MAX_PBKDF2_INPUT_BYTES: usize = 1024 * 1024;
@@ -508,7 +508,7 @@ mod tests {
             assert_eq!(&*zeroized, &output, "{label} zeroizing");
         }
 
-        // RFC 6070 Case 4 uses 16,777,216 iterations, above MAX_PBKDF2_ITERATIONS (1,000,000).
+        // RFC 6070 Case 4 uses 16,777,216 iterations, above MAX_PBKDF2_ITERATIONS (10,000,000).
         assert_eq!(
             pbkdf2(HashAlgorithm::Sha256, b"password", b"salt", 16_777_216, 32)
                 .unwrap_err()

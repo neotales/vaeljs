@@ -657,27 +657,27 @@ const ivGcm = crypto.randomBytes(12);
 const aad = Buffer.from("header");
 const cipher = crypto.createCipheriv("aes-256-gcm", key, ivGcm);
 cipher.setAAD(aad);
-cipher.update(Buffer.from("secret "));
-cipher.update(Buffer.from("msg"));
-const ct = cipher.final();
+const gcmPart1 = cipher.update(Buffer.from("secret "));
+const gcmPart2 = cipher.update(Buffer.from("msg"));
+const ct = Buffer.concat([gcmPart1, gcmPart2, cipher.final()]);
 const tag = cipher.getAuthTag();
 assert.strictEqual(tag.length, 16);
 
 const decipher = crypto.createDecipheriv("aes-256-gcm", key, ivGcm);
 decipher.setAAD(aad);
 decipher.setAuthTag(tag);
-decipher.update(ct);
-assert.strictEqual(decipher.final("utf8"), "secret msg");
+const ptParts = decipher.update(ct);
+assert.strictEqual(Buffer.concat([ptParts, decipher.final()]).toString("utf8"), "secret msg");
 
 // AES-256-CBC with setAutoPadding
 const ivCbc = crypto.randomBytes(16);
 const cbcEnc = crypto.createCipheriv("aes-256-cbc", key, ivCbc);
 cbcEnc.setAutoPadding(true);
-cbcEnc.update("cbc-data");
-const cbcCt = cbcEnc.final();
+const cbcPart = cbcEnc.update("cbc-data");
+const cbcCt = Buffer.concat([cbcPart, cbcEnc.final()]);
 const cbcDec = crypto.createDecipheriv("aes-256-cbc", key, ivCbc);
-cbcDec.update(cbcCt);
-assert.strictEqual(cbcDec.final("utf8"), "cbc-data");
+const cbcPtPart = cbcDec.update(cbcCt);
+assert.strictEqual(Buffer.concat([cbcPtPart, cbcDec.final()]).toString("utf8"), "cbc-data");
 
 // scryptSync & hkdfSync & hash & randomInt & randomFillSync
 const scryptKey = crypto.scryptSync("password", "NaCl", 64, {{ N: 1024, r: 8, p: 16 }});
@@ -727,7 +727,7 @@ try {{
 }}
 assert.strictEqual(openedCiphers, 1024);
 assert.ok(cipherCapErr instanceof Error);
-assert.strictEqual(cipherCapErr.code, "VAEL_CRYPTO_TOO_MANY_OBJECTS");
+assert.strictEqual(cipherCapErr.code, "ERR_CRYPTO_TOO_MANY_OBJECTS");
 "#
     );
 
@@ -762,8 +762,8 @@ assert.strictEqual(isUtf8(spoofedU8), true);
 assert.strictEqual(isAscii(spoofedU8), true);
 assert.throws(() => crypto.scryptSync(spoofedU8, "salt", 16), TypeError);
 assert.throws(() => crypto.hkdfSync("sha256", spoofedU8, "salt", "info", 16), TypeError);
-assert.throws(() => zlib.gzipSync(spoofedU8), TypeError);
-assert.throws(() => zlib.crc32(spoofedU8), TypeError);
+assert.ok(zlib.gzipSync(spoofedU8).length > 0);
+assert.strictEqual(zlib.crc32(spoofedU8), zlib.crc32(new Uint8Array(32)));
 
 const root = {root};
 const tmpFd = fs.openSync(path.join(root, "sab.bin"), "w+");

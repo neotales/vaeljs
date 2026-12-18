@@ -700,7 +700,13 @@
             if (name === "AES-GCM") {
                 const aad = ownOpt(algorithm, "additionalData");
                 result.aad = aad === undefined ? undefined : webBufferSource(aad);
-                result.tagLength = ownOpt(algorithm, "tagLength") ?? 128;
+                const tagLength = ownOpt(algorithm, "tagLength") ?? 128;
+                if (!numberIsInteger(tagLength)
+                    || (tagLength !== 32 && tagLength !== 64 && tagLength !== 96 && tagLength !== 104
+                        && tagLength !== 112 && tagLength !== 120 && tagLength !== 128)) {
+                    throw webCryptoError("OperationError", "Invalid AES-GCM tagLength");
+                }
+                result.tagLength = tagLength;
             }
             return result;
         }
@@ -729,11 +735,38 @@
                 tag = new makeUint8Array(buffer, offset + size - tagBytes, tagBytes);
             }
             const result = webCryptoOperation(() => {
-                const handle = extended.cipherCreate(encrypt, aesCipherName(gcm ? "gcm" : "cbc", rawKey), rawKey, params.iv, true);
-                if (gcm && params.aad !== undefined) extended.cipherSetAad(handle, params.aad);
-                if (tag !== undefined) extended.cipherSetTag(handle, tag);
-                extended.cipherUpdate(handle, data);
-                return extended.cipherFinal(handle);
+                const tagBytes = gcm ? params.tagLength / 8 : 16;
+                let handle;
+                let updated;
+                try {
+                    handle = extended.cipherCreate(encrypt, aesCipherName(gcm ? "gcm" : "cbc", rawKey), rawKey, params.iv, true, tagBytes);
+                    if (gcm && params.aad !== undefined) extended.cipherSetAad(handle, params.aad);
+                    if (tag !== undefined) extended.cipherSetTag(handle, tag);
+                    updated = extended.cipherUpdate(handle, data);
+                    const finished = extended.cipherFinal(handle);
+                    const finishedData = ownOpt(finished, "data") ?? finished;
+                    const updatedBytes = updated && updated.length > 0 ? updated : null;
+                    if (updatedBytes !== null && finishedData && finishedData.length > 0) {
+                        const combined = new makeUint8Array(updatedBytes.length + finishedData.length);
+                        typedArraySet(combined, updatedBytes, 0);
+                        typedArraySet(combined, finishedData, updatedBytes.length);
+                        return { __proto__: null, data: combined, authTag: ownOpt(finished, "authTag") };
+                    }
+                    if (updatedBytes !== null && (!finishedData || finishedData.length === 0)) {
+                        return { __proto__: null, data: updatedBytes, authTag: ownOpt(finished, "authTag") };
+                    }
+                    return finished;
+                } catch (err) {
+                    // Wipe any unauthenticated plaintext emitted by update
+                    // before rethrowing so it never escapes on failure.
+                    if (updated !== undefined && updated !== null) {
+                        try { typedArrayFill(updated, 0); } catch {}
+                    }
+                    if (handle !== undefined) {
+                        try { extended.cipherFinal(handle); } catch {}
+                    }
+                    throw err;
+                }
             });
             const output = ownOpt(result, "data") ?? result;
             const authTag = gcm && encrypt ? ownOpt(result, "authTag") : undefined;

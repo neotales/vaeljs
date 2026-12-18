@@ -303,7 +303,7 @@ test("legacy zlib constructors support call, new, and _processChunk", async () =
     );
 });
 
-test("legacy zlib streams release handles and honour the 16 MiB output bound", async () => {
+test("legacy zlib streams release handles and honour maxOutputLength", async () => {
     // Each constructor allocates a native handle; destroy must release it.
     for (let i = 0; i < 300; i++) {
         const stream = new zlib.Gzip();
@@ -324,32 +324,21 @@ test("legacy zlib streams release handles and honour the 16 MiB output bound", a
         small._processChunk(deflateSync("0123456789"), zlibConstants.Z_FINISH);
     } catch (err) {
         threw = true;
-        assert.strictEquals(err.code, "ERR_OUT_OF_RANGE");
+        assert.strictEquals(err.code, "ERR_BUFFER_TOO_LARGE");
     }
     assert.strictEquals(threw, true);
     small.destroy();
 
-    // A declared limit larger than the ceiling fails at construction.
-    threw = false;
-    try {
-        new zlib.Inflate({ maxOutputLength: 16 * 1024 * 1024 + 1 });
-    } catch (err) {
-        threw = true;
-        assert.strictEquals(err.code, "ERR_OUT_OF_RANGE");
-    }
-    assert.strictEquals(threw, true);
+    // The former fixed 16 MiB legacy ceiling is gone (audit batch 5B-1):
+    // larger declared limits are accepted up to the 4 GiB - 1 hard cap.
+    const largeLimit = new zlib.Inflate({ maxOutputLength: 16 * 1024 * 1024 + 1 });
+    largeLimit.destroy();
 
-    // Decompression defaults to the 16 MiB ceiling even without a limit.
+    // Decompression without a limit uses the shared 1 GiB default ceiling.
     const bomb = deflateSync(new Uint8Array(16 * 1024 * 1024 + 1));
     const direct = new zlib.Inflate();
-    threw = false;
-    try {
-        direct._processChunk(bomb, zlibConstants.Z_FINISH);
-    } catch (err) {
-        threw = true;
-        assert.strictEquals(err.code, "ERR_OUT_OF_RANGE");
-    }
-    assert.strictEquals(threw, true);
+    const restored = direct._processChunk(bomb, zlibConstants.Z_FINISH);
+    assert.strictEquals(restored.length, 16 * 1024 * 1024 + 1);
     direct.destroy();
 
     // The synchronous handle path reports the bound as an error event and
@@ -371,7 +360,7 @@ test("legacy zlib streams release handles and honour the 16 MiB output bound", a
     );
     assert.strictEquals(handleResult[0], 0);
     assert.ok(handleErr);
-    assert.strictEquals(handleErr.code, "ERR_OUT_OF_RANGE");
+    assert.strictEquals(handleErr.code, "ERR_BUFFER_TOO_LARGE");
     handleLimited._handle.close();
 
     // The asynchronous path delivers the same bound through the callback once.
@@ -391,7 +380,7 @@ test("legacy zlib streams release handles and honour the 16 MiB output bound", a
     });
     assert.strictEquals(asyncCalls, 1);
     assert.ok(asyncErr);
-    assert.strictEquals(asyncErr.code, "ERR_OUT_OF_RANGE");
+    assert.strictEquals(asyncErr.code, "ERR_BUFFER_TOO_LARGE");
     asyncLimited.destroy();
 });
 

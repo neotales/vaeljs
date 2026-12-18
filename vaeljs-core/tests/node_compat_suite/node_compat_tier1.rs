@@ -480,14 +480,13 @@ while (true) {
 }
 assert.strictEqual(webOut, "WEB-STREAM");
 
-// SharedArrayBuffer rejection on zlib
+// SharedArrayBuffer inputs are snapshotted and accepted on zlib
+// (audit NZLIB-04: Node accepts SAB-backed views).
 const sabView = new Uint8Array(new SharedArrayBuffer(8));
-assert.throws(() => zlib.gzipSync(sabView), TypeError);
-assert.throws(() => zlib.crc32(sabView), TypeError);
-await assert.rejects(
-    () => new Promise((res, rej) => zlib.gzip(sabView, (e, out) => (e ? rej(e) : res(out)))),
-    TypeError,
-);
+assert.ok(zlib.gzipSync(sabView).length > 0);
+assert.strictEqual(zlib.crc32(sabView), zlib.crc32(new Uint8Array(8)));
+const sabGz = await new Promise((res, rej) => zlib.gzip(sabView, (e, out) => (e ? rej(e) : res(out))));
+assert.ok(sabGz.length > 0);
 "#)
     .expect("stream and zlib sync/async/stream work");
 }
@@ -773,7 +772,8 @@ import zlib, { codes as zlibCodes } from "node:zlib";
 // 1. Spoofed `.buffer` on SharedArrayBuffer-backed TypedArray: node:buffer
 // reads the real internal slots (Node.js parity, audit NBUF-26), so the
 // spoofed own property is ignored and SAB bytes decode normally. Crypto
-// and zlib host ops still reject shared backing stores.
+// host ops still reject shared backing stores; zlib snapshots them
+// (audit NZLIB-04).
 const sab = new SharedArrayBuffer(32);
 const spoofedU8 = new Uint8Array(sab);
 Object.defineProperty(spoofedU8, "buffer", { value: new ArrayBuffer(0), configurable: true });
@@ -782,8 +782,8 @@ assert.strictEqual(isUtf8(spoofedU8), true);
 assert.strictEqual(isAscii(spoofedU8), true);
 assert.throws(() => crypto.scryptSync(spoofedU8, "salt", 16), TypeError);
 assert.throws(() => crypto.hkdfSync("sha256", spoofedU8, "salt", "info", 16), TypeError);
-assert.throws(() => zlib.gzipSync(spoofedU8), TypeError);
-assert.throws(() => zlib.crc32(spoofedU8), TypeError);
+assert.ok(zlib.gzipSync(spoofedU8).length > 0);
+assert.strictEqual(zlib.crc32(spoofedU8), zlib.crc32(new Uint8Array(32)));
 
 const spoofedDv = new DataView(sab);
 Object.defineProperty(spoofedDv, "buffer", { value: new ArrayBuffer(0), configurable: true });

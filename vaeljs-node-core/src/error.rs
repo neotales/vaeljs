@@ -46,6 +46,14 @@ pub enum NodeCoreErrorCode {
     Unavailable,
     /// Underlying [`FsError`] forwarded from `vaeljs-std (fs)`.
     Fs,
+    /// Decompressed output exceeded the caller's `maxOutputLength` bound.
+    OutputTooLarge,
+    /// Compressed stream data is corrupt (Node `Z_DATA_ERROR`).
+    ZlibDataError,
+    /// Compressed stream ended unexpectedly (Node `Z_BUF_ERROR`).
+    ZlibBufError,
+    /// Inflating a stream that requires a preset dictionary (Node `Z_NEED_DICT`).
+    ZlibNeedDict,
 }
 
 impl NodeCoreErrorCode {
@@ -68,6 +76,10 @@ impl NodeCoreErrorCode {
             Self::InvalidUtf8 => "VAEL_NODE_INVALID_UTF8",
             Self::Unavailable => "VAEL_NODE_UNAVAILABLE",
             Self::Fs => "VAEL_NODE_FS",
+            Self::OutputTooLarge => "VAEL_NODE_OUTPUT_TOO_LARGE",
+            Self::ZlibDataError => "Z_DATA_ERROR",
+            Self::ZlibBufError => "Z_BUF_ERROR",
+            Self::ZlibNeedDict => "Z_NEED_DICT",
         }
     }
 }
@@ -184,6 +196,29 @@ pub enum NodeCoreError {
     /// Error forwarded from `vaeljs-std (fs)`.
     #[error(transparent)]
     Fs(#[from] FsError),
+    /// Decompressed output exceeded the `maxOutputLength` bound.
+    #[error("Cannot create a Buffer larger than {limit} bytes")]
+    OutputTooLarge {
+        /// Maximum allowed output byte length.
+        limit: usize,
+        /// Observed byte length when known.
+        actual: Option<usize>,
+    },
+    /// Compressed stream data is corrupt.
+    #[error("{reason}")]
+    ZlibDataError {
+        /// Human-readable reason the stream is corrupt.
+        reason: &'static str,
+    },
+    /// Compressed stream ended unexpectedly.
+    #[error("{reason}")]
+    ZlibBufError {
+        /// Human-readable reason the stream ended early.
+        reason: &'static str,
+    },
+    /// Inflating a preset-dictionary stream without the dictionary.
+    #[error("Missing dictionary")]
+    ZlibNeedDict,
 }
 
 impl NodeCoreError {
@@ -205,6 +240,10 @@ impl NodeCoreError {
             Self::ProcessError { .. } => NodeCoreErrorCode::ProcessError,
             Self::InvalidUtf8 { .. } => NodeCoreErrorCode::InvalidUtf8,
             Self::Unavailable { .. } => NodeCoreErrorCode::Unavailable,
+            Self::OutputTooLarge { .. } => NodeCoreErrorCode::OutputTooLarge,
+            Self::ZlibDataError { .. } => NodeCoreErrorCode::ZlibDataError,
+            Self::ZlibBufError { .. } => NodeCoreErrorCode::ZlibBufError,
+            Self::ZlibNeedDict => NodeCoreErrorCode::ZlibNeedDict,
             Self::Fs(err) => match err.code() {
                 FsErrorCode::NotFound => NodeCoreErrorCode::NotFound,
                 FsErrorCode::PermissionDenied => NodeCoreErrorCode::PermissionDenied,

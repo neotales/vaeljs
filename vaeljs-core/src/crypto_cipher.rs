@@ -162,18 +162,79 @@ impl From<CoreCipherError> for CipherError {
     }
 }
 
-/// A cipher object held in the resource table.
+/// Per-handle cap on retained emitted output for buffered adapters.
+const MAX_BUFFERED_EMITTED_BYTES: usize = 8 * 1024 * 1024;
+
+/// A cipher object held in the resource table. Retained output lives in a
+/// zeroizing buffer charged against the shared cipher budget; it is
+/// released and wiped on finalize (success or error), release, and drop.
 struct CipherResource {
     state: RefCell<Option<CipherState>>,
+    emitted: RefCell<zeroize::Zeroizing<Vec<u8>>>,
+    budget: Arc<CipherBudget>,
     _open: OpenReservation,
 }
 
 impl CipherResource {
     fn new(state: CipherState, open: OpenReservation) -> Self {
+        let budget = state.budget();
         Self {
             state: RefCell::new(Some(state)),
+            emitted: RefCell::new(zeroize::Zeroizing::new(Vec::new())),
+            budget,
             _open: open,
         }
+    }
+
+    fn discard_emitted(&self) {
+        let mut emitted = self.emitted.borrow_mut();
+        let len = emitted.len();
+        if len > 0 {
+            for byte in emitted.iter_mut() {
+                zeroize::Zeroize::zeroize(byte);
+            }
+            emitted.clear();
+            self.budget.release(len);
+        }
+    }
+
+    /// Permanently invalidate this handle: drop the cipher state and
+    /// wipe/release any buffered emitted bytes. Subsequent update/final
+    /// (and sibling ops) fail closed with `Closed`.
+    fn invalidate(&self) {
+        *self.state.borrow_mut() = None;
+        self.discard_emitted();
+    }
+
+    /// Advance the cipher by `bytes`, retaining emitted output charged
+    /// against the budget. On a state-update or budget-charge failure
+    /// the cipher has already advanced (CTR/GHASH etc.), so the handle
+    /// is permanently invalidated and buffered output wiped/released —
+    /// a later `final()` can never yield silently truncated output
+    /// whose tag still verifies (matching
+    /// `vaeljs_std::crypto::cipher::{Encryptor,Decryptor}::update`).
+    fn update_buffered(&self, bytes: &[u8]) -> Result<(), CipherError> {
+        let outcome = (|| {
+            let mut guard = self.state.borrow_mut();
+            let cipher = guard
+                .as_mut()
+                .ok_or_else(|| CipherError::new(CipherErrorCode::Closed))?;
+            let emitted = zeroize::Zeroizing::new(cipher.update(bytes)?);
+            self.budget.charge(emitted.len())?;
+            self.emitted.borrow_mut().extend_from_slice(&emitted);
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            self.invalidate();
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CipherResource {
+    fn drop(&mut self) {
+        self.discard_emitted();
     }
 }
 
@@ -562,7 +623,14 @@ fn op_vael_crypto_cipher_update<'s, 'i>(
             .ok_or_else(|| CipherError::new(CipherErrorCode::Closed))?;
         let limit = cipher.remaining_input();
         let bytes = input_bytes(scope, data, encoding, limit)?;
-        Ok(cipher.update(&bytes)?)
+        if resource.emitted.borrow().len() + bytes.len() + 16 > MAX_BUFFERED_EMITTED_BYTES {
+            return Err(CipherError::new(CipherErrorCode::Limit));
+        }
+        let _ = cipher;
+        drop(guard);
+        // On update/charge failure `update_buffered` invalidates the
+        // handle and wipes buffered output (see its docs).
+        resource.update_buffered(&bytes)
     })();
     outcome_unit(scope, result)
 }
@@ -582,7 +650,19 @@ fn op_vael_crypto_cipher_final<'s, 'i>(
         let cipher = guard
             .as_mut()
             .ok_or_else(|| CipherError::new(CipherErrorCode::Closed))?;
-        Ok(cipher.finalize()?)
+        match cipher.finalize() {
+            Ok(tail) => {
+                let retained = resource.emitted.borrow().len();
+                let mut all = std::mem::take(&mut **resource.emitted.borrow_mut());
+                resource.budget.release(retained);
+                all.extend(tail);
+                Ok(all)
+            }
+            Err(error) => {
+                resource.discard_emitted();
+                Err(error.into())
+            }
+        }
     })();
     outcome_bytes(scope, result)
 }
@@ -773,5 +853,44 @@ mod tests {
             assert!(!message.is_empty());
             assert!(!message.contains('\u{0}'));
         }
+    }
+
+    // A budget failure on update must release buffered bytes and
+    // permanently poison the handle (state dropped), so subsequent
+    // update/final fail closed instead of yielding truncated output
+    // whose GCM tag still verifies.
+    #[test]
+    fn update_budget_failure_releases_and_poisons_handle() {
+        let budget = Arc::new(CipherBudget::with_limits(4, 8));
+        let open = budget.reserve_open().unwrap();
+        let state = CipherState::new(
+            Direction::Encrypt,
+            Algorithm::Aes256Gcm,
+            &[7u8; KEY_LEN],
+            &[3u8; 12],
+            false,
+            CipherLimits::default(),
+            Arc::clone(&budget),
+        )
+        .unwrap();
+        let resource = CipherResource::new(state, open);
+        resource.update_buffered(b"abcd").unwrap();
+        assert_eq!(resource.emitted.borrow().len(), 4);
+        // 4 retained + 5 new > 8-byte budget: Busy, despite the cipher
+        // having advanced on this call.
+        assert_eq!(
+            resource.update_buffered(b"hello").unwrap_err().code(),
+            CipherErrorCode::Busy
+        );
+        assert!(resource.emitted.borrow().is_empty());
+        assert!(resource.state.borrow().is_none());
+        // Previously charged bytes were released on poison.
+        budget.charge(8).unwrap();
+        budget.release(8);
+        // Subsequent update/final fail closed (state is None).
+        assert_eq!(
+            resource.update_buffered(b"again").unwrap_err().code(),
+            CipherErrorCode::Closed
+        );
     }
 }

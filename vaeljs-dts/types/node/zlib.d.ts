@@ -30,25 +30,77 @@ declare module "node:zlib" {
    * @since 0.0.0-alpha.2
    */
   export interface ZlibOptions {
-    /** Flush mode constant (`Z_NO_FLUSH`, `Z_SYNC_FLUSH`, etc.). @since 0.0.0-alpha.2 */
+    /**
+     * Flush mode constant (`Z_NO_FLUSH`, `Z_PARTIAL_FLUSH`, `Z_SYNC_FLUSH`,
+     * `Z_FULL_FLUSH`, `Z_BLOCK`) used as the default for stream `flush()`.
+     * `Z_FINISH` is rejected on live streams with `Z_STREAM_ERROR`.
+     *
+     * @since 0.0.0-alpha.2
+     */
     flush?: number;
-    /** Final flush mode constant (`Z_FINISH`). @since 0.0.0-alpha.2 */
+    /**
+     * Flush mode applied when a stream ends (before finalization).
+     * `Z_FINISH` (the default behavior) finalizes directly.
+     *
+     * @since 0.0.0-alpha.2
+     */
     finishFlush?: number;
-    /** Internal stream chunk size in bytes. @since 0.0.0-alpha.2 */
+    /**
+     * Internal stream chunk size in bytes (must be `>= 64`).
+     *
+     * @since 0.0.0-alpha.2
+     */
     chunkSize?: number;
-    /** Base-2 logarithm of the LZ77 history buffer size (`8..=15` or negative for raw). @since 0.0.0-alpha.2 */
+    /**
+     * Base-2 logarithm of the LZ77 history buffer size (`8..=15`). On
+     * compression it is written into the zlib CMF header (the deflate coding
+     * itself uses the full history buffer with the miniz backend); on
+     * decompression any stream history up to 32 KiB is accepted.
+     *
+     * @since 0.0.0-alpha.2
+     */
     windowBits?: number;
     /** Compression level (`-1` or `0..=9`). @since 0.0.0-alpha.2 */
     level?: number;
-    /** Memory usage level (`1..=9`). @since 0.0.0-alpha.2 */
+    /**
+     * Memory usage level (`1..=9`). Validated for Node parity; the miniz
+     * backend exposes no memLevel knob, so it does not affect output.
+     *
+     * @since 0.0.0-alpha.2
+     */
     memLevel?: number;
-    /** Compression strategy constant. @since 0.0.0-alpha.2 */
+    /**
+     * Compression strategy constant. Only `Z_DEFAULT_STRATEGY` (`0`) is
+     * supported; other values throw `ERR_UNSUPPORTED`.
+     *
+     * @since 0.0.0-alpha.2
+     */
     strategy?: number;
-    /** Preset compression dictionary bytes. @since 0.0.0-alpha.2 */
+    /**
+     * Preset compression dictionary (deflate/inflate family). Streams
+     * produced with a dictionary carry the `FDICT` header and need the
+     * same dictionary to inflate (`Z_NEED_DICT` otherwise).
+     *
+     * @since 0.0.0-alpha.2
+     */
     dictionary?: ArrayBufferView | ArrayBuffer;
-    /** Return `{ buffer, engine }` metadata when `true` on sync calls. @since 0.0.0-alpha.2 */
+    /**
+     * Return `{ buffer, engine }` metadata when `true` on sync calls;
+     * `engine.bytesWritten` is the input byte count.
+     *
+     * @since 0.0.0-alpha.2
+     */
     info?: boolean;
-    /** Maximum decompressed output bytes allowed (protects against zip bombs). @since 0.0.0-alpha.2 */
+    /**
+     * Maximum output bytes allowed. Decompression defaults to 1 GiB when
+     * absent (with a 1000x expansion-ratio guard above 64 MiB of output);
+     * explicit values up to 4 GiB - 1 are accepted and disable the ratio
+     * guard. On one-shot compressor calls it caps the compressed output;
+     * on compressor streams it is ignored (Node semantics). Excess output
+     * fails with `ERR_BUFFER_TOO_LARGE`.
+     *
+     * @since 0.0.0-alpha.2
+     */
     maxOutputLength?: number;
     /** Codec parameter map keyed by `constants.ZSTD_*` or Brotli parameter ids. */
     params?: Record<number, number>;
@@ -65,9 +117,12 @@ declare module "node:zlib" {
    * Incremental transform returned by `createGzip`, `createGunzip`, `createBrotliCompress`, and siblings.
    *
    * Each `write()` feeds the live Rust codec and may emit `'data'` before `end()`.
-   * Cumulative input and output default to 64 MiB (hard output max 128 MiB). Output
-   * that expands more than 1000x after 1 MiB fails closed. At most 256 streams may
-   * be open per isolate. Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * Cumulative input is capped at 1 GiB. Decompression output defaults to
+   * 1 GiB (explicit `maxOutputLength` up to 4 GiB - 1; ratio guard applies
+   * only when none is supplied). At most 4096 streams may be open per
+   * isolate and aggregate emitted output across open streams is capped at
+   * 1 GiB. Available on `vjs` and native `vjs-lite`. On `wasm32` the
+   * fallback buffers input until `end()` before emitting output.
    *
    * @since 0.0.0-alpha.2
    */
@@ -186,11 +241,12 @@ declare module "node:zlib" {
      *
      * `kind` defaults to `constants.Z_SYNC_FLUSH` for zlib streams and
      * `constants.BROTLI_OPERATION_FLUSH` for Brotli streams when omitted or when
-     * the first argument is `callback`. Accepted kinds are `Z_NO_FLUSH`,
-     * `Z_PARTIAL_FLUSH`, `Z_SYNC_FLUSH`, `Z_FULL_FLUSH`, `Z_FINISH`, `Z_BLOCK`,
-     * and the Brotli operation constants. Every accepted kind performs the same
-     * sync flush of bytes already buffered in the codec; distinct zlib flush
-     * modes are not implemented.
+     * the first argument is `callback` (or the stream's `flush` option).
+     * Deflate-family streams honor `Z_NO_FLUSH`, `Z_PARTIAL_FLUSH`,
+     * `Z_SYNC_FLUSH`, `Z_FULL_FLUSH`, and `Z_BLOCK` (mapped to a partial
+     * flush) distinctly; Brotli/Zstd streams map flush kinds onto their
+     * native flush operation. `Z_FINISH` (and `BROTLI_OPERATION_FINISH` on
+     * Brotli streams) is rejected with `Z_STREAM_ERROR` before `end()`.
      *
      * Flushed bytes are pushed as `'data'` before `callback` runs. `callback` is
      * invoked asynchronously with no arguments on success, and is not re-invoked
@@ -643,12 +699,78 @@ declare module "node:zlib" {
     readonly BROTLI_DEFAULT_WINDOW: number;
     /** Brotli size-hint parameter id (`5`). @since 0.0.0-alpha.12 */
     readonly BROTLI_PARAM_SIZE_HINT: number;
+    readonly BROTLI_DECODE: number;
+    readonly BROTLI_DECODER_ERROR_ALLOC_BLOCK_TYPE_TREES: number;
+    readonly BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MAP: number;
+    readonly BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES: number;
+    readonly BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_1: number;
+    readonly BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_2: number;
+    readonly BROTLI_DECODER_ERROR_ALLOC_TREE_GROUPS: number;
+    readonly BROTLI_DECODER_ERROR_COMPOUND_DICTIONARY: number;
+    readonly BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_1: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_2: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_CL_SPACE: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_CONTEXT_MAP_REPEAT: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_DICTIONARY: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_DISTANCE: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_META_NIBBLE: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_HUFFMAN_SPACE: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_PADDING_1: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_PADDING_2: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_RESERVED: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_ALPHABET: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_SAME: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_TRANSFORM: number;
+    readonly BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS: number;
+    readonly BROTLI_DECODER_ERROR_INVALID_ARGUMENTS: number;
+    readonly BROTLI_DECODER_ERROR_UNREACHABLE: number;
+    readonly BROTLI_DECODER_NEEDS_MORE_INPUT: number;
+    readonly BROTLI_DECODER_NEEDS_MORE_OUTPUT: number;
+    readonly BROTLI_DECODER_NO_ERROR: number;
+    readonly BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION: number;
+    readonly BROTLI_DECODER_PARAM_LARGE_WINDOW: number;
+    readonly BROTLI_DECODER_RESULT_ERROR: number;
+    readonly BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT: number;
+    readonly BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT: number;
+    readonly BROTLI_DECODER_RESULT_SUCCESS: number;
+    readonly BROTLI_DECODER_SUCCESS: number;
+    readonly BROTLI_DEFAULT_MODE: number;
+    readonly BROTLI_ENCODE: number;
+    readonly BROTLI_LARGE_MAX_WINDOW_BITS: number;
+    readonly BROTLI_MAX_INPUT_BLOCK_BITS: number;
+    readonly BROTLI_MIN_INPUT_BLOCK_BITS: number;
+    readonly BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: number;
+    readonly BROTLI_PARAM_LARGE_WINDOW: number;
+    readonly BROTLI_PARAM_LGBLOCK: number;
+    readonly BROTLI_PARAM_NDIRECT: number;
+    readonly BROTLI_PARAM_NPOSTFIX: number;
+    readonly DEFLATE: number;
+    readonly DEFLATERAW: number;
+    readonly GUNZIP: number;
+    readonly GZIP: number;
+    readonly INFLATE: number;
+    readonly INFLATERAW: number;
+    readonly UNZIP: number;
+    readonly ZLIB_VERNUM: number;
+    readonly ZSTD_COMPRESS: number;
+    readonly ZSTD_DECOMPRESS: number;
+    readonly ZSTD_e_continue: number;
+    readonly ZSTD_e_end: number;
+    readonly ZSTD_e_flush: number;
+    readonly ZSTD_error_dstBuffer_null: number;
+    readonly ZSTD_error_literals_headerWrong: number;
+    readonly ZSTD_error_parameter_combination_unsupported: number;
+    readonly ZSTD_error_stabilityCondition_notRespected: number;
   }
 
   /**
    * Options for Brotli compress and decompress helpers.
    *
-   * `params` is read with own-property checks. Only `BROTLI_PARAM_QUALITY` (`0..=11`)
+   * Options (including `params` entries) are read through the prototype
+   * chain, as in Node. Only `BROTLI_PARAM_QUALITY` (`0..=11`)
    * and `BROTLI_PARAM_LGWIN` (`10..=24`) are applied. Other Brotli parameters are ignored.
    *
    * @since 0.0.0-alpha.12
@@ -661,12 +783,17 @@ declare module "node:zlib" {
     params?: Record<number, number>;
     /** Return `{ buffer, engine }` metadata when `true` on sync calls. @since 0.0.0-alpha.12 */
     info?: boolean;
-    /** Maximum decompressed output bytes (default 64 MiB, hard max 128 MiB). @since 0.0.0-alpha.12 */
+    /** Maximum decompressed output bytes (default 1 GiB, hard max 4 GiB - 1). @since 0.0.0-alpha.12 */
     maxOutputLength?: number;
   }
 
   /**
    * Synchronously compress `buf` with gzip.
+   *
+   * Compressed bytes are produced by the pure-Rust miniz backend and are
+   * not byte-identical to Node's zlib output (the gzip OS header byte is
+   * `3` on Unix, matching Node, but deflate block choices differ), so
+   * content hashes of compressed output differ between engines.
    *
    * @param buf Input data.
    * @param options Optional compression parameters.
@@ -1052,12 +1179,12 @@ declare module "node:zlib" {
    * Create an incremental gzip compression transform.
    *
    * Writes emit compressed bytes before `end()`, including the gzip header on the first chunk.
-   * Cumulative input is capped at 64 MiB. At most 256 streams may be open per isolate.
+   * Cumulative input is capped at 1 GiB. At most 4096 streams may be open per isolate.
    *
    * @param options Optional compression options (`level`, `maxOutputLength`).
    * @returns Incremental gzip `ZlibStream`.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `level` is outside `-1` or `0..=9`.
-   * @throws {Error} with `code` `"EINVAL"` when 256 streams are already open.
+   * @throws {Error} with `code` `"EINVAL"` when 4096 streams are already open.
    * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
@@ -1074,12 +1201,12 @@ declare module "node:zlib" {
    * Create an incremental gzip decompression transform.
    *
    * Compressed chunks emit plaintext before `end()`. Gzip headers are rejected above 64 KiB.
-   * Output defaults to 64 MiB and fails closed above a 1000x expansion after 1 MiB.
+   * Output defaults to 1 GiB and fails closed above a 1000x expansion after 64 MiB of output (only when no `maxOutputLength` is given).
    *
    * @param options Optional decompression options (`maxOutputLength`).
    * @returns Incremental gunzip `ZlibStream`.
-   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
-   * @throws {Error} with `code` `"EINVAL"` for a corrupt gzip stream or when 256 streams are open.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a positive integer.
+   * @throws {Error} with `code` `"EINVAL"` for a corrupt gzip stream or when 4096 streams are open.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when output or the compression ratio exceeds the cap.
    * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
@@ -1096,13 +1223,13 @@ declare module "node:zlib" {
   /**
    * Create a streaming zlib deflate compression transform stream.
    *
-   * Writes emit compressed bytes before `end()`. Cumulative input is capped at 64 MiB.
-   * At most 256 streams may be open per isolate.
+   * Writes emit compressed bytes before `end()`. Cumulative input is capped at 1 GiB.
+   * At most 4096 streams may be open per isolate.
    *
    * @param options Optional compression options (`level`, `maxOutputLength`).
    * @returns Incremental deflate `ZlibStream`.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `level` is outside `-1` or `0..=9`.
-   * @throws {Error} with `code` `"EINVAL"` when 256 streams are already open.
+   * @throws {Error} with `code` `"EINVAL"` when 4096 streams are already open.
    * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
@@ -1118,13 +1245,13 @@ declare module "node:zlib" {
   /**
    * Create a streaming zlib inflate decompression transform stream.
    *
-   * Compressed chunks emit plaintext before `end()`. Output defaults to 64 MiB and
-   * fails closed above a 1000x expansion after 1 MiB.
+   * Compressed chunks emit plaintext before `end()`. Output defaults to 1 GiB and
+   * fails closed above a 1000x expansion after 64 MiB of output (only when no `maxOutputLength` is given).
    *
    * @param options Optional decompression options (`maxOutputLength`).
    * @returns Incremental inflate `ZlibStream`.
-   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
-   * @throws {Error} with `code` `"EINVAL"` for a corrupt deflate stream or when 256 streams are open.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a positive integer.
+   * @throws {Error} with `code` `"EINVAL"` for a corrupt deflate stream or when 4096 streams are open.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when output or the compression ratio exceeds the cap.
    * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
@@ -1141,13 +1268,13 @@ declare module "node:zlib" {
   /**
    * Create a streaming raw deflate compression transform stream.
    *
-   * Writes emit compressed bytes before `end()`. Cumulative input is capped at 64 MiB.
-   * At most 256 streams may be open per isolate.
+   * Writes emit compressed bytes before `end()`. Cumulative input is capped at 1 GiB.
+   * At most 4096 streams may be open per isolate.
    *
    * @param options Optional compression options (`level`, `maxOutputLength`).
    * @returns Incremental raw deflate `ZlibStream`.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `level` is outside `-1` or `0..=9`.
-   * @throws {Error} with `code` `"EINVAL"` when 256 streams are already open.
+   * @throws {Error} with `code` `"EINVAL"` when 4096 streams are already open.
    * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
@@ -1163,13 +1290,13 @@ declare module "node:zlib" {
   /**
    * Create a streaming raw inflate decompression transform stream.
    *
-   * Compressed chunks emit plaintext before `end()`. Output defaults to 64 MiB and
-   * fails closed above a 1000x expansion after 1 MiB.
+   * Compressed chunks emit plaintext before `end()`. Output defaults to 1 GiB and
+   * fails closed above a 1000x expansion after 64 MiB of output (only when no `maxOutputLength` is given).
    *
    * @param options Optional decompression options (`maxOutputLength`).
    * @returns Incremental raw inflate `ZlibStream`.
-   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
-   * @throws {Error} with `code` `"EINVAL"` for a corrupt raw deflate stream or when 256 streams are open.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a positive integer.
+   * @throws {Error} with `code` `"EINVAL"` for a corrupt raw deflate stream or when 4096 streams are open.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when output or the compression ratio exceeds the cap.
    * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
@@ -1187,12 +1314,12 @@ declare module "node:zlib" {
    * Create a streaming auto-detecting gzip/deflate decompression transform stream.
    *
    * Gzip and zlib headers may arrive split across chunks, including a 1-byte first
-   * chunk. Output defaults to 64 MiB and fails closed above a 1000x expansion after 1 MiB.
+   * chunk. Output defaults to 1 GiB and fails closed above a 1000x expansion after 64 MiB of output (only when no `maxOutputLength` is given).
    *
    * @param options Optional decompression options (`maxOutputLength`).
    * @returns Incremental unzip `ZlibStream`.
-   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
-   * @throws {Error} with `code` `"EINVAL"` for a corrupt gzip or deflate stream, or when 256 streams are open.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a positive integer.
+   * @throws {Error} with `code` `"EINVAL"` for a corrupt gzip or deflate stream, or when 4096 streams are open.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when output or the compression ratio exceeds the cap.
    * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
@@ -1217,7 +1344,7 @@ declare module "node:zlib" {
    * @returns Brotli-compressed `Buffer` (`Uint8Array` subclass).
    * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `options` or `params` is not an object.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when quality is outside `0..=11` or lgwin is outside `10..=24`.
-   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `buf` exceeds 64 MiB.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `buf` exceeds 1 GiB.
    * Available on `vjs` and `vjs-lite`, including `wasm32`. Callback and streaming APIs are native-only (not available on `wasm32`).
    * @example
    * ```ts
@@ -1234,13 +1361,13 @@ declare module "node:zlib" {
   /**
    * Synchronously decompress Brotli data in `buf`.
    *
-   * Output defaults to 64 MiB, hard-capped at 128 MiB, and fails closed above a 1000x expansion after 1 MiB.
+   * Output defaults to 1 GiB (hard max 4 GiB - 1) and fails closed above a 1000x expansion after 64 MiB of output (only when no `maxOutputLength` is given).
    *
    * @param buf Brotli-compressed input.
    * @param options Optional `maxOutputLength`.
    * @returns Decompressed `Buffer` (`Uint8Array` subclass).
    * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `options` is not an object.
-   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a positive integer.
    * @throws {Error} with `code` `"EINVAL"` when `buf` is truncated or not Brotli.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when input, output, or the expansion ratio exceeds the cap.
    * Available on `vjs` and `vjs-lite`, including `wasm32`. Callback and streaming APIs are native-only (not available on `wasm32`).
@@ -1326,7 +1453,7 @@ declare module "node:zlib" {
    * @param callback Callback receiving `(err, result)`.
    * @returns Nothing. The result is delivered to `callback`.
    * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
-   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a positive integer.
    * @throws {Error} asynchronously via `callback` with `code` `"ERR_OUT_OF_RANGE"` when output exceeds the cap.
    * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
@@ -1343,12 +1470,12 @@ declare module "node:zlib" {
   /**
    * Create an incremental Brotli compression transform.
    *
-   * Large writes emit compressed bytes before `end()`. At most 256 streams may be open per isolate.
+   * Large writes emit compressed bytes before `end()`. At most 4096 streams may be open per isolate.
    *
    * @param options Optional Brotli parameters.
    * @returns Incremental Brotli compress `ZlibStream`.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when quality or lgwin is out of range.
-   * @throws {Error} with `code` `"EINVAL"` when 256 streams are already open.
+   * @throws {Error} with `code` `"EINVAL"` when 4096 streams are already open.
    * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
@@ -1364,11 +1491,11 @@ declare module "node:zlib" {
   /**
    * Create an incremental Brotli decompression transform.
    *
-   * Compressed chunks emit plaintext before `end()`. Output defaults to 64 MiB with a 1000x ratio guard.
+   * Compressed chunks emit plaintext before `end()`. Output defaults to 1 GiB with a 1000x ratio guard above 64 MiB of output (only when no `maxOutputLength` is given).
    *
    * @param options Optional `maxOutputLength`.
    * @returns Incremental Brotli decompress `ZlibStream`.
-   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a positive integer.
    * @throws {Error} with `code` `"EINVAL"` for a corrupt Brotli stream.
    * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when output or the expansion ratio exceeds the cap.
    * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.

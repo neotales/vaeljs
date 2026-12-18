@@ -90,11 +90,15 @@ use vaeljs_node_core::url::{
     file_url_to_path_with_windows, path_to_file_url_with_windows,
 };
 use vaeljs_node_core::zlib::{
-    ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
-    brotli_decompress as zlib_brotli_decompress, crc32 as zlib_crc32, deflate as zlib_deflate,
-    deflate_raw as zlib_deflate_raw, gunzip as zlib_gunzip, gzip as zlib_gzip,
-    inflate as zlib_inflate, inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
-    zstd_compress as zlib_zstd_compress, zstd_decompress as zlib_zstd_decompress,
+    CompressOptions, InflateOptions, ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable,
+    brotli_compress_with as zlib_brotli_compress_with,
+    brotli_decompress_with_consumed as zlib_brotli_decompress_with_consumed, crc32 as zlib_crc32,
+    deflate_raw_with as zlib_deflate_raw_with, deflate_with as zlib_deflate_with,
+    gunzip_with_consumed as zlib_gunzip_with_consumed, gzip_with as zlib_gzip_with,
+    inflate_raw_with_consumed as zlib_inflate_raw_with_consumed,
+    inflate_with_consumed as zlib_inflate_with_consumed,
+    unzip_with_consumed as zlib_unzip_with_consumed, zstd_compress_with as zlib_zstd_compress_with,
+    zstd_decompress_with_consumed as zlib_zstd_decompress_with_consumed,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
@@ -392,6 +396,42 @@ const CRYPTO_EXPORTS: &[&str] = &[
     "verify",
     "publicEncrypt",
     "privateDecrypt",
+    "subtle",
+    "getRandomValues",
+    "randomUUIDv7",
+    "Hash",
+    "Hmac",
+    "Sign",
+    "Verify",
+    "Cipheriv",
+    "Decipheriv",
+    "X509Certificate",
+    "Certificate",
+    "ECDH",
+    "createECDH",
+    "DiffieHellman",
+    "createDiffieHellman",
+    "DiffieHellmanGroup",
+    "createDiffieHellmanGroup",
+    "getDiffieHellman",
+    "checkPrime",
+    "checkPrimeSync",
+    "generatePrime",
+    "generatePrimeSync",
+    "generateKey",
+    "generateKeySync",
+    "getCiphers",
+    "getCurves",
+    "getCipherInfo",
+    "getFips",
+    "setFips",
+    "secureHeapUsed",
+    "privateEncrypt",
+    "publicDecrypt",
+    "argon2",
+    "argon2Sync",
+    "encapsulate",
+    "decapsulate",
 ];
 const EVENTS_EXPORTS: &[&str] = &[
     "defaultMaxListeners",
@@ -1312,7 +1352,7 @@ pub(super) fn throw_with_code<'js>(
 
 fn throw_core_error(ctx: &Ctx<'_>, err: NodeCoreError) -> rquickjs::Error {
     let kind = match err.code() {
-        NodeCoreErrorCode::InputTooLarge => Some("RangeError"),
+        NodeCoreErrorCode::InputTooLarge | NodeCoreErrorCode::OutputTooLarge => Some("RangeError"),
         NodeCoreErrorCode::InvalidEncoding
         | NodeCoreErrorCode::InvalidUrl
         | NodeCoreErrorCode::InvalidUrlScheme
@@ -3016,13 +3056,33 @@ fn host_child_spawn_sync<'js>(
 }
 
 fn throw_cipher_error(ctx: &Ctx<'_>, err: CipherError) -> rquickjs::Error {
-    let kind = match err.code() {
-        CipherErrorCode::Limit | CipherErrorCode::TooManyObjects | CipherErrorCode::Busy => {
-            Some("RangeError")
+    // Node-surface cipher failures use Node's `ERR_*` codes (the
+    // `VAEL_CRYPTO_*` spellings remain on the `vael:crypto` surface).
+    let (kind, code): (Option<&str>, Option<&str>) = match err.code() {
+        CipherErrorCode::Algorithm => (None, Some("ERR_CRYPTO_UNKNOWN_CIPHER")),
+        CipherErrorCode::Key => (None, Some("ERR_CRYPTO_INVALID_KEYLEN")),
+        CipherErrorCode::Iv => (None, Some("ERR_CRYPTO_INVALID_IV")),
+        CipherErrorCode::Tag | CipherErrorCode::MissingTag => {
+            (None, Some("ERR_CRYPTO_INVALID_AUTH_TAG"))
         }
-        _ => None,
+        CipherErrorCode::Authentication => (None, None),
+        CipherErrorCode::Padding => (None, Some("ERR_OSSL_BAD_DECRYPT")),
+        CipherErrorCode::State | CipherErrorCode::Closed | CipherErrorCode::Unsupported => {
+            (None, Some("ERR_CRYPTO_INVALID_STATE"))
+        }
+        CipherErrorCode::Limit => (Some("RangeError"), Some("ERR_OUT_OF_RANGE")),
+        CipherErrorCode::TooManyObjects => {
+            (Some("RangeError"), Some("ERR_CRYPTO_TOO_MANY_OBJECTS"))
+        }
+        CipherErrorCode::Busy => (Some("RangeError"), Some("ERR_CRYPTO_BUSY")),
+        _ => (None, Some(err.code().as_str())),
     };
-    throw_with_code(ctx, kind, Some(err.code().as_str()), err.message())
+    let message = if err.code() == CipherErrorCode::Authentication {
+        "Unsupported state or unable to authenticate data"
+    } else {
+        err.message()
+    };
+    throw_with_code(ctx, kind, code, message)
 }
 
 fn throw_scrypt_error(ctx: &Ctx<'_>, err: ScryptError) -> rquickjs::Error {
@@ -3030,7 +3090,11 @@ fn throw_scrypt_error(ctx: &Ctx<'_>, err: ScryptError) -> rquickjs::Error {
         ScryptErrorCode::Limit | ScryptErrorCode::Range => Some("RangeError"),
         _ => None,
     };
-    throw_with_code(ctx, kind, err.code().as_str(), err.message())
+    let code = match err.code() {
+        ScryptErrorCode::Range => Some("ERR_OUT_OF_RANGE"),
+        _ => err.code().as_str(),
+    };
+    throw_with_code(ctx, kind, code, err.message())
 }
 
 fn throw_hkdf_error(ctx: &Ctx<'_>, err: HkdfError) -> rquickjs::Error {
@@ -3038,7 +3102,11 @@ fn throw_hkdf_error(ctx: &Ctx<'_>, err: HkdfError) -> rquickjs::Error {
         HkdfErrorCode::Limit | HkdfErrorCode::Range => Some("RangeError"),
         _ => None,
     };
-    throw_with_code(ctx, kind, err.code().as_str(), err.message())
+    let code = match err.code() {
+        HkdfErrorCode::Range => Some("ERR_OUT_OF_RANGE"),
+        _ => err.code().as_str(),
+    };
+    throw_with_code(ctx, kind, code, err.message())
 }
 
 fn host_crypto_random_bytes<'js>(ctx: Ctx<'js>, size: usize) -> Result<TypedArray<'js, u8>> {
@@ -3123,6 +3191,18 @@ fn host_crypto_random_int(ctx: Ctx<'_>, min: f64, max: f64) -> Result<f64> {
     Ok(val as f64)
 }
 
+fn throw_digest_error(
+    ctx: &Ctx<'_>,
+    err: vaeljs_node_core::crypto::hash::HashError,
+) -> rquickjs::Error {
+    let (kind, code) = match err.code() {
+        HashErrorCode::TooManyObjects => (Some("RangeError"), Some("ERR_CRYPTO_TOO_MANY_OBJECTS")),
+        HashErrorCode::Limit => (Some("RangeError"), Some(err.code().as_str())),
+        _ => (None, Some(err.code().as_str())),
+    };
+    throw_with_code(ctx, kind, code, err.message())
+}
+
 fn host_crypto_hash_create(ctx: Ctx<'_>, algorithm: String) -> Result<u32> {
     let alg = HashAlgorithm::parse(&algorithm).ok_or_else(|| {
         throw_with_code(
@@ -3138,7 +3218,7 @@ fn host_crypto_hash_create(ctx: Ctx<'_>, algorithm: String) -> Result<u32> {
     let mut table = state.digest_table.borrow_mut();
     table
         .create_hash(alg)
-        .map_err(|e| throw_with_code(&ctx, None, Some(e.code().as_str()), e.message()))
+        .map_err(|e| throw_digest_error(&ctx, e))
 }
 
 fn host_crypto_hmac_create<'js>(ctx: Ctx<'js>, algorithm: String, key: Value<'js>) -> Result<u32> {
@@ -3155,14 +3235,9 @@ fn host_crypto_hmac_create<'js>(ctx: Ctx<'js>, algorithm: String, key: Value<'js
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
     let mut table = state.digest_table.borrow_mut();
-    table.create_hmac(alg, &key_bytes).map_err(|e| {
-        let kind = if e.code() == HashErrorCode::Limit {
-            Some("RangeError")
-        } else {
-            None
-        };
-        throw_with_code(&ctx, kind, Some(e.code().as_str()), e.message())
-    })
+    table
+        .create_hmac(alg, &key_bytes)
+        .map_err(|e| throw_digest_error(&ctx, e))
 }
 
 fn host_crypto_hash_update<'js>(ctx: Ctx<'js>, handle: u32, data: Value<'js>) -> Result<()> {
@@ -3187,6 +3262,25 @@ fn host_crypto_hash_digest<'js>(ctx: Ctx<'js>, handle: u32) -> Result<TypedArray
             .map_err(|e| throw_with_code(&ctx, None, Some(e.code().as_str()), e.message()))?
     };
     TypedArray::<u8>::new(ctx, bytes)
+}
+
+fn host_crypto_hash_close(ctx: Ctx<'_>, handle: u32) -> Result<()> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state.digest_table.borrow_mut().close(handle);
+    Ok(())
+}
+
+fn host_crypto_hash_clone<'js>(ctx: Ctx<'js>, handle: u32) -> Result<u32> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state
+        .digest_table
+        .borrow_mut()
+        .clone_handle(handle)
+        .map_err(|e| throw_digest_error(&ctx, e))
 }
 
 fn host_crypto_pbkdf2_sync<'js>(
@@ -3216,11 +3310,13 @@ fn host_crypto_pbkdf2_sync<'js>(
     }
     let out = Zeroizing::new(
         core_pbkdf2_zeroizing(alg, &pw_bytes, &salt_bytes, iterations, keylen).map_err(|e| {
-            let kind = match e.code() {
-                vaeljs_node_core::crypto::password::PasswordErrorCode::Range => Some("RangeError"),
-                _ => None,
+            let (kind, code) = match e.code() {
+                vaeljs_node_core::crypto::password::PasswordErrorCode::Range => {
+                    (Some("RangeError"), Some("ERR_OUT_OF_RANGE"))
+                }
+                _ => (None, e.code().as_str()),
             };
-            throw_with_code(&ctx, kind, e.code().as_str(), e.message())
+            throw_with_code(&ctx, kind, code, e.message())
         })?,
     );
     TypedArray::<u8>::new_copy(ctx, &out)
@@ -3319,6 +3415,33 @@ fn host_crypto_timing_safe_equal<'js>(ctx: Ctx<'js>, a: Value<'js>, b: Value<'js
     })
 }
 
+fn parse_ccm_plaintext_length<'js>(ctx: &Ctx<'js>, value: &Opt<Value<'js>>) -> Result<Option<u64>> {
+    match &value.0 {
+        None => Ok(None),
+        Some(v) if v.is_undefined() || v.is_null() => Ok(None),
+        Some(v) => {
+            let num = v.as_number().ok_or_else(|| {
+                throw_with_code(
+                    ctx,
+                    Some("TypeError"),
+                    Some("ERR_INVALID_ARG_VALUE"),
+                    "The property 'options.plaintextLength' is invalid",
+                )
+            })?;
+            if !num.is_finite() || num.fract() != 0.0 || num < 0.0 || num >= 18446744073709551616.0
+            {
+                return Err(throw_with_code(
+                    ctx,
+                    Some("TypeError"),
+                    Some("ERR_INVALID_ARG_VALUE"),
+                    "The property 'options.plaintextLength' is invalid",
+                ));
+            }
+            Ok(Some(num as u64))
+        }
+    }
+}
+
 fn host_crypto_cipher_create<'js>(
     ctx: Ctx<'js>,
     is_encrypt: bool,
@@ -3326,6 +3449,7 @@ fn host_crypto_cipher_create<'js>(
     key: Value<'js>,
     iv: Value<'js>,
     padding: bool,
+    auth_tag_length: u32,
 ) -> Result<u32> {
     let alg = SymmetricAlgorithm::parse(&algorithm)
         .ok_or_else(|| throw_cipher_error(&ctx, CipherError::new(CipherErrorCode::Algorithm)))?;
@@ -3341,7 +3465,14 @@ fn host_crypto_cipher_create<'js>(
         .ok_or(rquickjs::Error::Unknown)?;
     let mut table = state.cipher_table.borrow_mut();
     table
-        .create_symmetric(direction, alg, &key_bytes, &iv_bytes, padding)
+        .create_symmetric_with_tag_len(
+            direction,
+            alg,
+            &key_bytes,
+            &iv_bytes,
+            padding,
+            auth_tag_length as usize,
+        )
         .map_err(|e| throw_cipher_error(&ctx, e))
 }
 
@@ -3351,7 +3482,7 @@ fn host_crypto_cipher_update<'js>(
     data: Value<'js>,
 ) -> Result<TypedArray<'js, u8>> {
     let bytes = Zeroizing::new(read_bytes(&ctx, &data, "data must be a Uint8Array")?);
-    {
+    let emitted = {
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -3360,9 +3491,9 @@ fn host_crypto_cipher_update<'js>(
             .get_mut(handle)
             .map_err(|e| throw_cipher_error(&ctx, e))?
             .update(&bytes)
-            .map_err(|e| throw_cipher_error(&ctx, e))?;
-    }
-    TypedArray::<u8>::new(ctx, Vec::new())
+            .map_err(|e| throw_cipher_error(&ctx, e))?
+    };
+    TypedArray::<u8>::new(ctx, emitted)
 }
 
 fn host_crypto_cipher_final<'js>(ctx: Ctx<'js>, handle: u32) -> Result<Object<'js>> {
@@ -3370,7 +3501,7 @@ fn host_crypto_cipher_final<'js>(ctx: Ctx<'js>, handle: u32) -> Result<Object<'j
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
     let mut table = state.cipher_table.borrow_mut();
-    type CipherFinalPair = (Zeroizing<Vec<u8>>, Option<Zeroizing<[u8; 16]>>);
+    type CipherFinalPair = (Zeroizing<Vec<u8>>, Option<Zeroizing<Vec<u8>>>);
     let res: Result<CipherFinalPair> = (|| {
         let cipher = table
             .get_mut(handle)
@@ -3420,6 +3551,30 @@ fn host_crypto_cipher_set_aad<'js>(ctx: Ctx<'js>, handle: u32, aad: Value<'js>) 
         .map_err(|e| throw_cipher_error(&ctx, e))
 }
 
+fn host_crypto_cipher_set_plaintext_length<'js>(
+    ctx: Ctx<'js>,
+    handle: u32,
+    plaintext_length: Opt<Value<'js>>,
+) -> Result<()> {
+    let plen = parse_ccm_plaintext_length(&ctx, &plaintext_length)?.ok_or_else(|| {
+        throw_with_code(
+            &ctx,
+            Some("TypeError"),
+            Some("ERR_INVALID_ARG_VALUE"),
+            "The property 'options.plaintextLength' is invalid",
+        )
+    })?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.cipher_table.borrow_mut();
+    table
+        .get_mut(handle)
+        .map_err(|e| throw_cipher_error(&ctx, e))?
+        .set_ccm_plaintext_length(plen)
+        .map_err(|e| throw_cipher_error(&ctx, e))
+}
+
 fn host_crypto_cipher_set_tag<'js>(ctx: Ctx<'js>, handle: u32, tag: Value<'js>) -> Result<()> {
     let tag_bytes = read_bytes(&ctx, &tag, "tag must be a Uint8Array")?;
     let state = ctx
@@ -3448,6 +3603,14 @@ fn host_crypto_cipher_auth_tag<'js>(ctx: Ctx<'js>, handle: u32) -> Result<TypedA
     TypedArray::<u8>::new_copy(ctx, &tag)
 }
 
+fn host_crypto_cipher_close(ctx: Ctx<'_>, handle: u32) -> Result<()> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state.cipher_table.borrow_mut().close(handle);
+    Ok(())
+}
+
 fn parse_zlib_level<'js>(ctx: &Ctx<'js>, arg: Opt<Value<'js>>) -> Result<Option<u32>> {
     match arg.0 {
         None => Ok(None),
@@ -3458,6 +3621,31 @@ fn parse_zlib_level<'js>(ctx: &Ctx<'js>, arg: Opt<Value<'js>>) -> Result<Option<
                 .ok_or_else(|| Exception::throw_type(ctx, "level must be a number"))?;
             let raw = parse_non_neg_u64(ctx, num, "level")?;
             Ok(Some(u32::try_from(raw).unwrap_or(u32::MAX)))
+        }
+    }
+}
+
+fn parse_zlib_level_signed<'js>(ctx: &Ctx<'js>, arg: Opt<Value<'js>>) -> Result<Option<i32>> {
+    match arg.0 {
+        None => Ok(None),
+        Some(v) if v.is_undefined() || v.is_null() => Ok(None),
+        Some(v) => {
+            let num = v
+                .as_number()
+                .ok_or_else(|| Exception::throw_type(ctx, "level must be a number"))?;
+            if !num.is_finite()
+                || num.fract() != 0.0
+                || num < f64::from(i32::MIN)
+                || num > f64::from(i32::MAX)
+            {
+                return Err(throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "level must be a signed 32-bit integer",
+                ));
+            }
+            Ok(Some(num as i32))
         }
     }
 }
@@ -3476,18 +3664,49 @@ fn parse_zlib_max_output<'js>(ctx: &Ctx<'js>, arg: Opt<Value<'js>>) -> Result<Op
     }
 }
 
-type ZlibCompressFn = fn(&[u8], Option<u32>) -> std::result::Result<Vec<u8>, NodeCoreError>;
-type ZlibDecompressFn = fn(&[u8], Option<usize>) -> std::result::Result<Vec<u8>, NodeCoreError>;
+fn parse_zlib_dictionary<'js>(ctx: &Ctx<'js>, arg: Opt<Value<'js>>) -> Result<Option<Vec<u8>>> {
+    match arg.0 {
+        None => Ok(None),
+        Some(v) if v.is_undefined() || v.is_null() => Ok(None),
+        Some(v) => {
+            let bytes = read_bytes(ctx, &v, "dictionary must be a Uint8Array")?;
+            let vec = bytes.to_vec();
+            Ok(Some(vec))
+        }
+    }
+}
+
+type ZlibCompressFn = fn(&[u8], CompressOptions) -> std::result::Result<Vec<u8>, NodeCoreError>;
+type ZlibDecompressFn =
+    fn(&[u8], InflateOptions) -> std::result::Result<(Vec<u8>, usize), NodeCoreError>;
+
+/// Null-prototype `{ data, bytesWritten }` envelope for decompression
+/// results (consumed-input count for `info: true`).
+fn zlib_decompress_envelope<'js>(ctx: &Ctx<'js>, out: (Vec<u8>, usize)) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set_prototype(None)?;
+    obj.set("data", TypedArray::<u8>::new(ctx.clone(), out.0)?)?;
+    obj.set("bytesWritten", out.1 as f64)?;
+    Ok(obj)
+}
 
 fn zlib_compress<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
-    arg: Opt<Value<'js>>,
+    level: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
+    dictionary: Opt<Value<'js>>,
     op: ZlibCompressFn,
 ) -> Result<TypedArray<'js, u8>> {
-    let level = parse_zlib_level(&ctx, arg)?;
+    let opts = CompressOptions {
+        level: parse_zlib_level(&ctx, level)?,
+        window_bits: parse_zlib_opt_u32(&ctx, window_bits, "windowBits")?,
+        dictionary: parse_zlib_dictionary(&ctx, dictionary)?,
+        max_output: parse_zlib_max_output(&ctx, max_output)?,
+    };
     let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
-        op(slice, level).map_err(|e| throw_core_error(&ctx, e))
+        op(slice, opts).map_err(|e| throw_core_error(&ctx, e))
     })?;
     TypedArray::<u8>::new(ctx, out)
 }
@@ -3495,70 +3714,139 @@ fn zlib_compress<'js>(
 fn zlib_decompress<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
-    arg: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
+    dictionary: Opt<Value<'js>>,
     op: ZlibDecompressFn,
-) -> Result<TypedArray<'js, u8>> {
-    let max_output = parse_zlib_max_output(&ctx, arg)?;
+) -> Result<Object<'js>> {
+    let opts = InflateOptions {
+        max_output: parse_zlib_max_output(&ctx, max_output)?,
+        window_bits: parse_zlib_opt_u32(&ctx, window_bits, "windowBits")?,
+        dictionary: parse_zlib_dictionary(&ctx, dictionary)?,
+    };
     let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
-        op(slice, max_output).map_err(|e| throw_core_error(&ctx, e))
+        op(slice, opts).map_err(|e| throw_core_error(&ctx, e))
     })?;
-    TypedArray::<u8>::new(ctx, out)
+    zlib_decompress_envelope(&ctx, out)
 }
 
 fn host_zlib_gzip_sync<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
-    arg: Opt<Value<'js>>,
+    level: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
 ) -> Result<TypedArray<'js, u8>> {
-    zlib_compress(ctx, data, arg, zlib_gzip)
+    zlib_compress(
+        ctx,
+        data,
+        level,
+        max_output,
+        window_bits,
+        Opt(None),
+        zlib_gzip_with,
+    )
 }
 
 fn host_zlib_gunzip_sync<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
     arg: Opt<Value<'js>>,
-) -> Result<TypedArray<'js, u8>> {
-    zlib_decompress(ctx, data, arg, zlib_gunzip)
+) -> Result<Object<'js>> {
+    let max_output = parse_zlib_max_output(&ctx, arg)?;
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        zlib_gunzip_with_consumed(slice, max_output).map_err(|e| throw_core_error(&ctx, e))
+    })?;
+    zlib_decompress_envelope(&ctx, out)
 }
 
 fn host_zlib_deflate_sync<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
-    arg: Opt<Value<'js>>,
+    level: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
+    dictionary: Opt<Value<'js>>,
 ) -> Result<TypedArray<'js, u8>> {
-    zlib_compress(ctx, data, arg, zlib_deflate)
+    zlib_compress(
+        ctx,
+        data,
+        level,
+        max_output,
+        window_bits,
+        dictionary,
+        zlib_deflate_with,
+    )
 }
 
 fn host_zlib_inflate_sync<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
-    arg: Opt<Value<'js>>,
-) -> Result<TypedArray<'js, u8>> {
-    zlib_decompress(ctx, data, arg, zlib_inflate)
+    max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
+    dictionary: Opt<Value<'js>>,
+) -> Result<Object<'js>> {
+    zlib_decompress(
+        ctx,
+        data,
+        max_output,
+        window_bits,
+        dictionary,
+        zlib_inflate_with_consumed,
+    )
 }
 
 fn host_zlib_deflate_raw_sync<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
-    arg: Opt<Value<'js>>,
+    level: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
+    dictionary: Opt<Value<'js>>,
 ) -> Result<TypedArray<'js, u8>> {
-    zlib_compress(ctx, data, arg, zlib_deflate_raw)
+    zlib_compress(
+        ctx,
+        data,
+        level,
+        max_output,
+        window_bits,
+        dictionary,
+        zlib_deflate_raw_with,
+    )
 }
 
 fn host_zlib_inflate_raw_sync<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
-    arg: Opt<Value<'js>>,
-) -> Result<TypedArray<'js, u8>> {
-    zlib_decompress(ctx, data, arg, zlib_inflate_raw)
+    max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
+    dictionary: Opt<Value<'js>>,
+) -> Result<Object<'js>> {
+    zlib_decompress(
+        ctx,
+        data,
+        max_output,
+        window_bits,
+        dictionary,
+        zlib_inflate_raw_with_consumed,
+    )
 }
 
 fn host_zlib_unzip_sync<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
-    arg: Opt<Value<'js>>,
-) -> Result<TypedArray<'js, u8>> {
-    zlib_decompress(ctx, data, arg, zlib_unzip)
+    max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
+    dictionary: Opt<Value<'js>>,
+) -> Result<Object<'js>> {
+    zlib_decompress(
+        ctx,
+        data,
+        max_output,
+        window_bits,
+        dictionary,
+        zlib_unzip_with_consumed,
+    )
 }
 
 fn host_zlib_crc32<'js>(ctx: Ctx<'js>, data: Value<'js>, init: Opt<Value<'js>>) -> Result<f64> {
@@ -3605,12 +3893,16 @@ fn zlib_stream_opts_from_js<'js>(
     quality: Opt<Value<'js>>,
     lgwin: Opt<Value<'js>>,
     max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
+    dictionary: Opt<Value<'js>>,
 ) -> Result<ZlibStreamOptions> {
     Ok(ZlibStreamOptions {
-        level: parse_zlib_opt_u32(ctx, level, "level")?,
+        level: parse_zlib_level_signed(ctx, level)?,
         quality: parse_zlib_opt_u32(ctx, quality, "quality")?,
         lgwin: parse_zlib_opt_u32(ctx, lgwin, "lgwin")?,
         max_output: parse_zlib_max_output(ctx, max_output)?,
+        window_bits: parse_zlib_opt_u32(ctx, window_bits, "windowBits")?,
+        dictionary: parse_zlib_dictionary(ctx, dictionary)?,
     })
 }
 
@@ -3630,11 +3922,14 @@ fn host_zlib_brotli_compress_sync<'js>(
     data: Value<'js>,
     quality: Opt<Value<'js>>,
     lgwin: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
 ) -> Result<TypedArray<'js, u8>> {
     let quality = parse_zlib_opt_u32(&ctx, quality, "quality")?;
     let lgwin = parse_zlib_opt_u32(&ctx, lgwin, "lgwin")?;
+    let max_output = parse_zlib_max_output(&ctx, max_output)?;
     let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
-        zlib_brotli_compress(slice, quality, lgwin).map_err(|err| throw_core_error(&ctx, err))
+        zlib_brotli_compress_with(slice, quality, lgwin, max_output)
+            .map_err(|err| throw_core_error(&ctx, err))
     })?;
     TypedArray::<u8>::new(ctx, out)
 }
@@ -3643,22 +3938,25 @@ fn host_zlib_brotli_decompress_sync<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
     arg: Opt<Value<'js>>,
-) -> Result<TypedArray<'js, u8>> {
+) -> Result<Object<'js>> {
     let max_output = parse_zlib_max_output(&ctx, arg)?;
     let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
-        zlib_brotli_decompress(slice, max_output).map_err(|err| throw_core_error(&ctx, err))
+        zlib_brotli_decompress_with_consumed(slice, max_output)
+            .map_err(|err| throw_core_error(&ctx, err))
     })?;
-    TypedArray::<u8>::new(ctx, out)
+    zlib_decompress_envelope(&ctx, out)
 }
 
 fn host_zlib_zstd_compress_sync<'js>(
     ctx: Ctx<'js>,
     data: Value<'js>,
     level: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
 ) -> Result<TypedArray<'js, u8>> {
-    let level = parse_zlib_opt_u32(&ctx, level, "level")?;
+    let level = parse_zlib_level_signed(&ctx, level)?;
+    let max_output = parse_zlib_max_output(&ctx, max_output)?;
     let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
-        zlib_zstd_compress(slice, level).map_err(|err| throw_core_error(&ctx, err))
+        zlib_zstd_compress_with(slice, level, max_output).map_err(|err| throw_core_error(&ctx, err))
     })?;
     TypedArray::<u8>::new(ctx, out)
 }
@@ -3668,27 +3966,33 @@ fn host_zlib_zstd_decompress_sync<'js>(
     data: Value<'js>,
     max_output: Opt<Value<'js>>,
     window_log_max: Opt<Value<'js>>,
-) -> Result<TypedArray<'js, u8>> {
+) -> Result<Object<'js>> {
     let max_output = parse_zlib_max_output(&ctx, max_output)?;
     let window_log_max = parse_zlib_opt_u32(&ctx, window_log_max, "windowLogMax")?;
     let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
-        zlib_zstd_decompress(slice, max_output, window_log_max)
+        zlib_zstd_decompress_with_consumed(slice, max_output, window_log_max)
             .map_err(|err| throw_core_error(&ctx, err))
     })?;
-    TypedArray::<u8>::new(ctx, out)
+    zlib_decompress_envelope(&ctx, out)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn host_zlib_stream_create<'js>(
     ctx: Ctx<'js>,
     kind: String,
-    level: Opt<Value<'js>>,
-    quality: Opt<Value<'js>>,
-    lgwin: Opt<Value<'js>>,
-    max_output: Opt<Value<'js>>,
+    args: Rest<Value<'js>>,
 ) -> Result<u32> {
+    let opt_at = |index: usize| Opt(args.0.get(index).cloned());
     let parsed = ZlibStreamKind::parse(&kind).map_err(|err| throw_core_error(&ctx, err))?;
-    let opts = zlib_stream_opts_from_js(&ctx, level, quality, lgwin, max_output)?;
+    let opts = zlib_stream_opts_from_js(
+        &ctx,
+        opt_at(0),
+        opt_at(1),
+        opt_at(2),
+        opt_at(3),
+        opt_at(4),
+        opt_at(5),
+    )?;
     with_zlib_table(&ctx, |table| table.create(parsed, opts))
 }
 
@@ -3710,8 +4014,8 @@ fn host_zlib_stream_finish<'js>(ctx: Ctx<'js>, id: u32) -> Result<TypedArray<'js
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn host_zlib_stream_flush<'js>(ctx: Ctx<'js>, id: u32) -> Result<TypedArray<'js, u8>> {
-    let out = with_zlib_table(&ctx, |table| table.flush(id))?;
+fn host_zlib_stream_flush<'js>(ctx: Ctx<'js>, id: u32, kind: i32) -> Result<TypedArray<'js, u8>> {
+    let out = with_zlib_table(&ctx, |table| table.flush_kind(id, kind))?;
     TypedArray::<u8>::new(ctx, out)
 }
 
@@ -4175,7 +4479,12 @@ const MAX_WATCH_ENTRIES: usize = 10_000;
 struct NodeCryptoBudgetState {
     pending_jobs: usize,
     pending_bytes: usize,
+    kdf_jobs: usize,
+    kdf_bytes: usize,
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PENDING_KDF_JOBS: usize = 64;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -4191,7 +4500,7 @@ impl NodeCryptoAsyncBudget {
             return None;
         }
         let next_bytes = guard.pending_bytes.checked_add(bytes)?;
-        if next_bytes > MAX_PENDING_NODE_CRYPTO_BYTES {
+        if next_bytes > MAX_PENDING_NODE_CRYPTO_BYTES && guard.pending_jobs > 0 {
             return None;
         }
         guard.pending_jobs += 1;
@@ -4199,6 +4508,29 @@ impl NodeCryptoAsyncBudget {
         Some(NodeCryptoReservation {
             budget: Arc::clone(self),
             bytes,
+            kdf: false,
+        })
+    }
+
+    /// Reserve from the heavy-KDF pool (pbkdf2/scrypt), bounded separately
+    /// from fast operations (randomBytes/hkdf) so one large derivation can
+    /// never starve them.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reserve_kdf(self: &Arc<Self>, bytes: usize) -> Option<NodeCryptoReservation> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.kdf_jobs >= MAX_PENDING_KDF_JOBS {
+            return None;
+        }
+        let next_bytes = guard.kdf_bytes.checked_add(bytes)?;
+        if next_bytes > MAX_PENDING_NODE_CRYPTO_BYTES && guard.kdf_jobs > 0 {
+            return None;
+        }
+        guard.kdf_jobs += 1;
+        guard.kdf_bytes = next_bytes;
+        Some(NodeCryptoReservation {
+            budget: Arc::clone(self),
+            bytes,
+            kdf: true,
         })
     }
 }
@@ -4207,14 +4539,20 @@ impl NodeCryptoAsyncBudget {
 struct NodeCryptoReservation {
     budget: Arc<NodeCryptoAsyncBudget>,
     bytes: usize,
+    kdf: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for NodeCryptoReservation {
     fn drop(&mut self) {
         let mut guard = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending_jobs = guard.pending_jobs.saturating_sub(1);
-        guard.pending_bytes = guard.pending_bytes.saturating_sub(self.bytes);
+        if self.kdf {
+            guard.kdf_jobs = guard.kdf_jobs.saturating_sub(1);
+            guard.kdf_bytes = guard.kdf_bytes.saturating_sub(self.bytes);
+        } else {
+            guard.pending_jobs = guard.pending_jobs.saturating_sub(1);
+            guard.pending_bytes = guard.pending_bytes.saturating_sub(self.bytes);
+        }
     }
 }
 
@@ -6015,23 +6353,17 @@ fn host_crypto_pbkdf2_async<'js>(
             let _ = resolve.call::<_, Value<'js>>((empty,))?;
             return Ok(promise.into_value());
         }
-        let pending_bytes = pw_bytes
+        let charge = pw_bytes
             .len()
-            .checked_add(salt_bytes.len())
-            .ok_or_else(|| {
-                throw_with_code(
-                    ctx,
-                    Some("RangeError"),
-                    Some("ERR_CRYPTO_BUSY"),
-                    "too much asynchronous crypto work is pending",
-                )
-            })?;
+            .saturating_add(salt_bytes.len())
+            .saturating_add(keylen);
+        let pending_bytes = (iterations as usize).saturating_mul(32).max(charge);
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let reservation = state
             .crypto_async_budget
-            .reserve(pending_bytes)
+            .reserve_kdf(pending_bytes)
             .ok_or_else(|| {
                 throw_with_code(
                     ctx,
@@ -6053,13 +6385,13 @@ fn host_crypto_pbkdf2_async<'js>(
                     TypedArray::<u8>::new_copy(ctx.clone(), &out)?.into_value(),
                 )),
                 Err(e) => {
-                    let kind = match e.code() {
+                    let (kind, code) = match e.code() {
                         vaeljs_node_core::crypto::password::PasswordErrorCode::Range => {
-                            Some("RangeError")
+                            (Some("RangeError"), Some("ERR_OUT_OF_RANGE"))
                         }
-                        _ => None,
+                        _ => (None, e.code().as_str()),
                     };
-                    let val = make_error_value(ctx, kind, e.code().as_str(), e.message())?;
+                    let val = make_error_value(ctx, kind, code, e.message())?;
                     Ok(crate::reactor::JsOutcome::Reject(val))
                 }
             },
@@ -6107,23 +6439,28 @@ fn host_crypto_scrypt_async<'js>(
             None => None,
         };
         let log_n_u8 = u8::try_from(log_n).unwrap_or(u8::MAX);
-        let pending_bytes = pw_bytes
-            .len()
-            .checked_add(salt_bytes.len())
-            .ok_or_else(|| {
-                throw_with_code(
-                    ctx,
-                    Some("RangeError"),
-                    Some("ERR_CRYPTO_BUSY"),
-                    "too much asynchronous crypto work is pending",
-                )
-            })?;
+        // Validate parameters before reserving budget so invalid input
+        // always surfaces its parameter error, never ERR_CRYPTO_BUSY.
+        let scratch =
+            vaeljs_node_core::crypto::scrypt::scrypt_scratch_bytes(log_n_u8, r, p, maxmem_opt)
+                .map_err(|e| {
+                    let (kind, code) = match e.code() {
+                        ScryptErrorCode::Range => (Some("RangeError"), Some("ERR_OUT_OF_RANGE")),
+                        ScryptErrorCode::Limit => (Some("RangeError"), e.code().as_str()),
+                        _ => (None, e.code().as_str()),
+                    };
+                    throw_with_code(ctx, kind, code, e.message())
+                })?;
+        let pending_bytes = scratch
+            .saturating_add(pw_bytes.len())
+            .saturating_add(salt_bytes.len())
+            .saturating_add(keylen_usize);
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let reservation = state
             .crypto_async_budget
-            .reserve(pending_bytes)
+            .reserve_kdf(pending_bytes)
             .ok_or_else(|| {
                 throw_with_code(
                     ctx,
@@ -6153,11 +6490,12 @@ fn host_crypto_scrypt_async<'js>(
                     TypedArray::<u8>::new_copy(ctx.clone(), &out)?.into_value(),
                 )),
                 Err(e) => {
-                    let kind = match e.code() {
-                        ScryptErrorCode::Limit | ScryptErrorCode::Range => Some("RangeError"),
-                        _ => None,
+                    let (kind, code) = match e.code() {
+                        ScryptErrorCode::Range => (Some("RangeError"), Some("ERR_OUT_OF_RANGE")),
+                        ScryptErrorCode::Limit => (Some("RangeError"), e.code().as_str()),
+                        _ => (None, e.code().as_str()),
                     };
-                    let val = make_error_value(ctx, kind, e.code().as_str(), e.message())?;
+                    let val = make_error_value(ctx, kind, code, e.message())?;
                     Ok(crate::reactor::JsOutcome::Reject(val))
                 }
             },
@@ -6228,11 +6566,12 @@ fn host_crypto_hkdf_async<'js>(
                     TypedArray::<u8>::new_copy(ctx.clone(), &out)?.into_value(),
                 )),
                 Err(e) => {
-                    let kind = match e.code() {
-                        HkdfErrorCode::Limit | HkdfErrorCode::Range => Some("RangeError"),
-                        _ => None,
+                    let (kind, code) = match e.code() {
+                        HkdfErrorCode::Range => (Some("RangeError"), Some("ERR_OUT_OF_RANGE")),
+                        HkdfErrorCode::Limit => (Some("RangeError"), e.code().as_str()),
+                        _ => (None, e.code().as_str()),
                     };
-                    let val = make_error_value(ctx, kind, e.code().as_str(), e.message())?;
+                    let val = make_error_value(ctx, kind, code, e.message())?;
                     Ok(crate::reactor::JsOutcome::Reject(val))
                 }
             },
@@ -6288,20 +6627,29 @@ fn host_crypto_random_bytes_async<'js>(
 // ---------------------------------------------------------------------------
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn zlib_compress_async<'js>(
     ctx: Ctx<'js>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     data: Value<'js>,
-    arg: Opt<Value<'js>>,
+    level: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
+    dictionary: Opt<Value<'js>>,
     op: ZlibCompressFn,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
-        let level = parse_zlib_level(ctx, arg)?;
+        let opts = CompressOptions {
+            level: parse_zlib_level(ctx, level)?,
+            window_bits: parse_zlib_opt_u32(ctx, window_bits, "windowBits")?,
+            dictionary: parse_zlib_dictionary(ctx, dictionary)?,
+            max_output: parse_zlib_max_output(ctx, max_output)?,
+        };
         let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
         spawn_node_async(
             ctx,
             reactor,
-            move || op(&bytes, level),
+            move || op(&bytes, opts),
             |ctx, res| match res {
                 Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
                     TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
@@ -6317,19 +6665,25 @@ fn zlib_decompress_async<'js>(
     ctx: Ctx<'js>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     data: Value<'js>,
-    arg: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+    window_bits: Opt<Value<'js>>,
+    dictionary: Opt<Value<'js>>,
     op: ZlibDecompressFn,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
-        let max_output = parse_zlib_max_output(ctx, arg)?;
+        let opts = InflateOptions {
+            max_output: parse_zlib_max_output(ctx, max_output)?,
+            window_bits: parse_zlib_opt_u32(ctx, window_bits, "windowBits")?,
+            dictionary: parse_zlib_dictionary(ctx, dictionary)?,
+        };
         let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
         spawn_node_async(
             ctx,
             reactor,
-            move || op(&bytes, max_output),
+            move || op(&bytes, opts),
             |ctx, res| match res {
                 Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
-                    TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
+                    zlib_decompress_envelope(ctx, out)?.into_value(),
                 )),
                 Err(err) => core_error_outcome(ctx, err),
             },
@@ -8766,6 +9120,14 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_crypto_hash_digest)?,
     )?;
     host.set(
+        "cryptoHashClose",
+        Function::new(ctx.clone(), host_crypto_hash_close)?,
+    )?;
+    host.set(
+        "cryptoHashClone",
+        Function::new(ctx.clone(), host_crypto_hash_clone)?,
+    )?;
+    host.set(
         "cryptoPbkdf2Sync",
         Function::new(ctx.clone(), host_crypto_pbkdf2_sync)?,
     )?;
@@ -8802,12 +9164,20 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_crypto_cipher_set_aad)?,
     )?;
     host.set(
+        "cryptoCipherSetPlaintextLength",
+        Function::new(ctx.clone(), host_crypto_cipher_set_plaintext_length)?,
+    )?;
+    host.set(
         "cryptoCipherSetTag",
         Function::new(ctx.clone(), host_crypto_cipher_set_tag)?,
     )?;
     host.set(
         "cryptoCipherAuthTag",
         Function::new(ctx.clone(), host_crypto_cipher_auth_tag)?,
+    )?;
+    host.set(
+        "cryptoCipherClose",
+        Function::new(ctx.clone(), host_crypto_cipher_close)?,
     )?;
 
     host.set(
@@ -9180,57 +9550,160 @@ pub(super) fn install<'js>(
 
         bind_reactor!(
             "zlibGzipAsync",
-            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
-                zlib_compress_async(ctx, r, data, arg, zlib_gzip)
+            |ctx,
+             r,
+             data: Value<'js>,
+             level: Opt<Value<'js>>,
+             max_output: Opt<Value<'js>>,
+             window_bits: Opt<Value<'js>>| {
+                zlib_compress_async(
+                    ctx,
+                    r,
+                    data,
+                    level,
+                    max_output,
+                    window_bits,
+                    Opt(None),
+                    zlib_gzip_with,
+                )
             }
         );
         bind_reactor!(
             "zlibGunzipAsync",
             |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
-                zlib_decompress_async(ctx, r, data, arg, zlib_gunzip)
-            }
-        );
-        bind_reactor!(
-            "zlibDeflateAsync",
-            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
-                zlib_compress_async(ctx, r, data, arg, zlib_deflate)
-            }
-        );
-        bind_reactor!(
-            "zlibInflateAsync",
-            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
-                zlib_decompress_async(ctx, r, data, arg, zlib_inflate)
-            }
-        );
-        bind_reactor!(
-            "zlibDeflateRawAsync",
-            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
-                zlib_compress_async(ctx, r, data, arg, zlib_deflate_raw)
-            }
-        );
-        bind_reactor!(
-            "zlibInflateRawAsync",
-            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
-                zlib_decompress_async(ctx, r, data, arg, zlib_inflate_raw)
-            }
-        );
-        bind_reactor!(
-            "zlibUnzipAsync",
-            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
-                zlib_decompress_async(ctx, r, data, arg, zlib_unzip)
-            }
-        );
-        bind_reactor!(
-            "zlibBrotliCompressAsync",
-            |ctx, r, data: Value<'js>, quality: Opt<Value<'js>>, lgwin: Opt<Value<'js>>| {
                 catch_to_rejected_promise(&ctx, |ctx| {
-                    let quality = parse_zlib_opt_u32(ctx, quality, "quality")?;
-                    let lgwin = parse_zlib_opt_u32(ctx, lgwin, "lgwin")?;
+                    let max_output = parse_zlib_max_output(ctx, arg)?;
                     let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
                     spawn_node_async(
                         ctx,
                         r,
-                        move || zlib_brotli_compress(&bytes, quality, lgwin),
+                        move || zlib_gunzip_with_consumed(&bytes, max_output),
+                        |ctx, res| match res {
+                            Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                                zlib_decompress_envelope(ctx, out)?.into_value(),
+                            )),
+                            Err(err) => core_error_outcome(ctx, err),
+                        },
+                    )
+                })
+            }
+        );
+        bind_reactor!(
+            "zlibDeflateAsync",
+            |ctx,
+             r,
+             data: Value<'js>,
+             level: Opt<Value<'js>>,
+             max_output: Opt<Value<'js>>,
+             window_bits: Opt<Value<'js>>,
+             dictionary: Opt<Value<'js>>| {
+                zlib_compress_async(
+                    ctx,
+                    r,
+                    data,
+                    level,
+                    max_output,
+                    window_bits,
+                    dictionary,
+                    zlib_deflate_with,
+                )
+            }
+        );
+        bind_reactor!(
+            "zlibInflateAsync",
+            |ctx,
+             r,
+             data: Value<'js>,
+             max_output: Opt<Value<'js>>,
+             window_bits: Opt<Value<'js>>,
+             dictionary: Opt<Value<'js>>| {
+                zlib_decompress_async(
+                    ctx,
+                    r,
+                    data,
+                    max_output,
+                    window_bits,
+                    dictionary,
+                    zlib_inflate_with_consumed,
+                )
+            }
+        );
+        bind_reactor!(
+            "zlibDeflateRawAsync",
+            |ctx,
+             r,
+             data: Value<'js>,
+             level: Opt<Value<'js>>,
+             max_output: Opt<Value<'js>>,
+             window_bits: Opt<Value<'js>>,
+             dictionary: Opt<Value<'js>>| {
+                zlib_compress_async(
+                    ctx,
+                    r,
+                    data,
+                    level,
+                    max_output,
+                    window_bits,
+                    dictionary,
+                    zlib_deflate_raw_with,
+                )
+            }
+        );
+        bind_reactor!(
+            "zlibInflateRawAsync",
+            |ctx,
+             r,
+             data: Value<'js>,
+             max_output: Opt<Value<'js>>,
+             window_bits: Opt<Value<'js>>,
+             dictionary: Opt<Value<'js>>| {
+                zlib_decompress_async(
+                    ctx,
+                    r,
+                    data,
+                    max_output,
+                    window_bits,
+                    dictionary,
+                    zlib_inflate_raw_with_consumed,
+                )
+            }
+        );
+        bind_reactor!(
+            "zlibUnzipAsync",
+            |ctx,
+             r,
+             data: Value<'js>,
+             max_output: Opt<Value<'js>>,
+             window_bits: Opt<Value<'js>>,
+             dictionary: Opt<Value<'js>>| {
+                zlib_decompress_async(
+                    ctx,
+                    r,
+                    data,
+                    max_output,
+                    window_bits,
+                    dictionary,
+                    zlib_unzip_with_consumed,
+                )
+            }
+        );
+        bind_reactor!(
+            "zlibBrotliCompressAsync",
+            |ctx,
+             r,
+             data: Value<'js>,
+             quality: Opt<Value<'js>>,
+             lgwin: Opt<Value<'js>>,
+             max_output: Opt<Value<'js>>| {
+                catch_to_rejected_promise(&ctx, |ctx| {
+                    let quality = parse_zlib_opt_u32(ctx, quality, "quality")?;
+                    let lgwin = parse_zlib_opt_u32(ctx, lgwin, "lgwin")?;
+                    let max_output = parse_zlib_max_output(ctx, max_output)?;
+                    let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
+                    spawn_node_async(
+                        ctx,
+                        r,
+                        move || zlib_brotli_compress_with(&bytes, quality, lgwin, max_output),
                         |ctx, res| match res {
                             Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
                                 TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
@@ -9244,19 +9717,34 @@ pub(super) fn install<'js>(
         bind_reactor!(
             "zlibBrotliDecompressAsync",
             |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
-                zlib_decompress_async(ctx, r, data, arg, zlib_brotli_decompress)
-            }
-        );
-        bind_reactor!(
-            "zlibZstdCompressAsync",
-            |ctx, r, data: Value<'js>, level: Opt<Value<'js>>| {
                 catch_to_rejected_promise(&ctx, |ctx| {
-                    let level = parse_zlib_opt_u32(ctx, level, "level")?;
+                    let max_output = parse_zlib_max_output(ctx, arg)?;
                     let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
                     spawn_node_async(
                         ctx,
                         r,
-                        move || zlib_zstd_compress(&bytes, level),
+                        move || zlib_brotli_decompress_with_consumed(&bytes, max_output),
+                        |ctx, res| match res {
+                            Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                                zlib_decompress_envelope(ctx, out)?.into_value(),
+                            )),
+                            Err(err) => core_error_outcome(ctx, err),
+                        },
+                    )
+                })
+            }
+        );
+        bind_reactor!(
+            "zlibZstdCompressAsync",
+            |ctx, r, data: Value<'js>, level: Opt<Value<'js>>, max_output: Opt<Value<'js>>| {
+                catch_to_rejected_promise(&ctx, |ctx| {
+                    let level = parse_zlib_level_signed(ctx, level)?;
+                    let max_output = parse_zlib_max_output(ctx, max_output)?;
+                    let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
+                    spawn_node_async(
+                        ctx,
+                        r,
+                        move || zlib_zstd_compress_with(&bytes, level, max_output),
                         |ctx, res| match res {
                             Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
                                 TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
@@ -9281,10 +9769,10 @@ pub(super) fn install<'js>(
                 spawn_node_async(
                     ctx,
                     r,
-                    move || zlib_zstd_decompress(&bytes, max_output, window_log_max),
+                    move || zlib_zstd_decompress_with_consumed(&bytes, max_output, window_log_max),
                     |ctx, res| match res {
                         Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
-                            TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
+                            zlib_decompress_envelope(ctx, out)?.into_value(),
                         )),
                         Err(err) => core_error_outcome(ctx, err),
                     },

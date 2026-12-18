@@ -205,7 +205,9 @@ test("generateEnvelopeKey, randomBytes, encrypt, and decrypt roundtrip and rejec
     assert.throws(() => randomBytes(-1), RangeError);
     assert.throws(() => randomBytes(1.5), RangeError);
     assert.throws(() => randomBytes(Number.NaN), RangeError);
-    assert.throws(() => randomBytes(8 * 1024 * 1024 + 1), RangeError);
+    // The documented randomBytes ceiling is 64 MiB (audit batch 5B-1 raised
+    // it from 8 MiB for Node parity).
+    assert.throws(() => randomBytes(64 * 1024 * 1024 + 1), RangeError);
     assert.throws(() => encrypt(key), TypeError);
     assert.throws(() => encrypt(key, "not-u8"), TypeError);
     assert.throws(() => decrypt(key, env, "not-u8"), TypeError);
@@ -414,9 +416,11 @@ test("pbkdf2, bcryptHash, and bcryptVerify match vectors and validate bounds", (
 
     expectCryptoError(() => pbkdf2("sha1", "p", "s", 1, 16), "VAEL_CRYPTO_ALGORITHM");
     assert.throws(() => pbkdf2("sha256", "p", "s", 0, 16), RangeError);
-    assert.throws(() => pbkdf2("sha256", "p", "s", 1000001, 16), RangeError);
+    // Documented PBKDF2 ceilings (audit batch 5B-1): 10,000,000 iterations
+    // and 1 MiB of output.
+    assert.throws(() => pbkdf2("sha256", "p", "s", 10000001, 16), RangeError);
     assert.throws(() => pbkdf2("sha256", "p", "s", 1, 0), RangeError);
-    assert.throws(() => pbkdf2("sha256", "p", "s", 1, 1025), RangeError);
+    assert.throws(() => pbkdf2("sha256", "p", "s", 1, 1024 * 1024 + 1), RangeError);
 
     const hash = bcryptHash("pässwörd\0", 4);
     assert.ok(hash.startsWith("$2b$04$") && hash.length === 60);

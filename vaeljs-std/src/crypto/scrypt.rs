@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 pub const DEFAULT_SCRYPT_MAXMEM: usize = 32 * 1024 * 1024;
 
 /// Hard scrypt memory ceiling (`128 MiB`) for direct library callers.
-pub const HARD_MAX_SCRYPT_MAXMEM: usize = 128 * 1024 * 1024;
+pub const HARD_MAX_SCRYPT_MAXMEM: usize = 1024 * 1024 * 1024;
 
 /// `vael:crypto` `maxmem` ceiling (`64 MiB`).
 ///

@@ -20,19 +20,19 @@ use rsa::{
     BoxedUint, Oaep, Pkcs1v15Encrypt, Pkcs1v15Sign, PrivateKey as RsaPrivateKey, Pss,
     PublicKey as RsaPublicKey,
     pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey, EncodeRsaPrivateKey, EncodeRsaPublicKey},
-    traits::PublicKeyParts,
+    traits::{PrivateKeyParts, PublicKeyParts},
 };
 use serde_json::{Value, json};
 use sha2::Digest;
 use signature::hazmat::{PrehashSigner, PrehashVerifier};
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum encoded key size, in bytes.
 pub const MAX_KEY: usize = 16 * 1024;
 /// Maximum operation input size, in bytes.
 pub const MAX_DATA: usize = 64 * 1024 * 1024;
-const MAX_RSA_BYTES: usize = 512;
+const MAX_RSA_BYTES: usize = 1024;
 const X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
 const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
@@ -131,7 +131,7 @@ macro_rules! key_types {
             fn generate(options: &Value) -> Result<Self> {
                 Ok(match text(options, "kind")? {
                     "rsa" | "rsa-pss" => {
-                        let bits = options["bits"].as_u64().filter(|n| (2048..=(MAX_RSA_BYTES * 8) as u64).contains(n)).ok_or(Limit)? as usize;
+                        let bits = options["bits"].as_u64().filter(|n| (1024..=(MAX_RSA_BYTES * 8) as u64).contains(n)).ok_or(Limit)? as usize;
                         let e = options["exponent"].as_u64().filter(|n| matches!(n, 3 | 65537)).ok_or(Unsupported)?;
                         let policy = if options["kind"] == "rsa-pss" { PssPolicy::generate(options)? } else { PssPolicy::Rsa };
                         if !policy.fits_modulus(bits) { return Err(Operation); }
@@ -355,7 +355,7 @@ macro_rules! key_types {
                 Ok(match self {
                     Self::Rsa(Part::Private(k), policy) => rsa_sign(k, *policy, options, input)?,
                     $(Self::$variant(Part::Private(k)) => {
-                        let hash = Hash::from_options(options)?.digest(input);
+                        let hash = if prehashed(options) { bytes(input) } else { Hash::from_options(options)?.digest(input) };
                         let signer = key_ok($curve::ecdsa::SigningKey::from_slice(Zeroizing::new(k.to_bytes()).as_slice()))?;
                         let sig: $curve::ecdsa::Signature = op_ok(signer.sign_prehash(&hash))?;
                         if options["der"] == true { bytes(sig.to_der().as_bytes()) } else { bytes(&sig.to_bytes()) }
@@ -369,7 +369,7 @@ macro_rules! key_types {
                 Ok(match self {
                     Self::Rsa(Part::Public(k), policy) => rsa_verify(k, *policy, options, input, sig)?,
                     $(Self::$variant(Part::Public(k)) => {
-                        let hash = Hash::from_options(options)?.digest(input);
+                        let hash = if prehashed(options) { bytes(input) } else { Hash::from_options(options)?.digest(input) };
                         let verifier = key_ok($curve::ecdsa::VerifyingKey::from_sec1_bytes(k.to_sec1_point(false).as_bytes()))?;
                         let sig = if options["der"] == true { $curve::ecdsa::Signature::from_der(sig) } else { $curve::ecdsa::Signature::from_slice(sig) };
                         sig.is_ok_and(|sig| verifier.verify_prehash(&hash, &sig).is_ok())
@@ -889,6 +889,12 @@ fn pss_salt(
     Ok(salt)
 }
 
+/// Whether `options` marks `input` as an already-computed digest
+/// (incremental `Sign`/`Verify` streams in the JS layer).
+fn prehashed(options: &Value) -> bool {
+    options["prehash"].as_bool().unwrap_or(false)
+}
+
 fn rsa_sign(
     key: &RsaPrivateKey,
     policy: PssPolicy,
@@ -896,7 +902,11 @@ fn rsa_sign(
     input: &[u8],
 ) -> Result<Bytes> {
     let hash = Hash::from_options(options)?;
-    let digest = hash.digest(input);
+    let digest = if prehashed(options) {
+        bytes(input)
+    } else {
+        hash.digest(input)
+    };
     let output = match text(options, "padding")? {
         "pkcs1" if matches!(policy, PssPolicy::Rsa) => {
             macro_rules! sign {
@@ -931,7 +941,11 @@ fn rsa_verify(
     if sig.len() != key.size() {
         return Ok(false);
     }
-    let digest = hash.digest(input);
+    let digest = if prehashed(options) {
+        bytes(input)
+    } else {
+        hash.digest(input)
+    };
     Ok(match text(options, "padding")? {
         "pkcs1" if matches!(policy, PssPolicy::Rsa) => {
             macro_rules! verify {
@@ -978,6 +992,21 @@ fn rsa_crypt(
     } else {
         None
     };
+    if !encrypt
+        && hash.is_none()
+        && padding == "pkcs1"
+        && label.is_empty()
+        && let Key::Rsa(Part::Private(k), PssPolicy::Rsa) = key
+    {
+        if input.len() != k.size() {
+            return Err(Operation);
+        }
+        // Raw blinded CRT private exponentiation produces the encoded
+        // block; a full constant-time scan extracts the message, so no
+        // secret-dependent early exit can leak padding validity.
+        let em = rsa_private_em(k, input)?;
+        return pkcs1v15_ct_extract(&em);
+    }
     let output = match (key, encrypt, hash) {
         (Key::Rsa(Part::Public(k), PssPolicy::Rsa), true, Some(hash)) => {
             macro_rules! encrypt {
@@ -1003,17 +1032,636 @@ fn rsa_crypt(
         {
             k.encrypt(&mut SysRng, Pkcs1v15Encrypt, input)
         }
-        (Key::Rsa(Part::Private(k), PssPolicy::Rsa), false, None)
-            if padding == "pkcs1" && label.is_empty() =>
-        {
-            if input.len() != k.size() {
-                return Err(Operation);
-            }
-            k.pkcs1v15_decrypt(input)
-        }
         _ => return Err(Unsupported),
     };
     Ok(Zeroizing::new(op_ok(output)?))
+}
+
+/// Raw RSA public operation (m^e mod n) for `publicDecrypt`, whose
+/// PKCS#1 v1.5 block the caller then parses explicitly. The public
+/// exponent is only ever 3 or 65537 for validated keys, so the
+/// square-and-multiply loop is short.
+fn rsa_public_raw(key: &RsaPublicKey, input: &[u8]) -> Result<Vec<u8>> {
+    let size = key.size();
+    if input.len() != size {
+        return Err(Operation);
+    }
+    let nonzero_n = key.n();
+    let ciphertext = BoxedUint::from_be_slice_vartime(input);
+    if ciphertext >= **nonzero_n {
+        return Err(Operation);
+    }
+    let mut exponent = exponent(key.e());
+    if exponent == 0 {
+        return Err(Operation);
+    }
+    let precision = nonzero_n.bits_precision();
+    let mut result = BoxedUint::from_be_slice(&[1], precision).map_err(|_| Operation)?;
+    let mut base = ciphertext.rem_vartime(nonzero_n);
+    while exponent > 0 {
+        if exponent & 1 == 1 {
+            result = result.mul_mod(&base, nonzero_n);
+        }
+        exponent >>= 1;
+        if exponent > 0 {
+            base = base.mul_mod(&base.clone(), nonzero_n);
+        }
+    }
+    let trimmed = result.to_be_bytes_trimmed_vartime();
+    if trimmed.len() > size {
+        return Err(Operation);
+    }
+    let mut em = vec![0u8; size];
+    em[size - trimmed.len()..].copy_from_slice(&trimmed);
+    Ok(em)
+}
+
+/// Montgomery-backed modular operations on boxed integers. The
+/// `crypto-bigint` types are reached through the `elliptic-curve`
+/// re-export (`p256::elliptic_curve::bigint`, the same `crypto-bigint`
+/// version the `rsa` crate uses) so no new direct dependency edge is
+/// introduced.
+mod monty_boxed {
+    use p256::elliptic_curve::bigint::modular::{BoxedMontyForm, BoxedMontyParams};
+    use p256::elliptic_curve::bigint::{BoxedUint, NonZero, Odd};
+
+    /// `(base ^ exponent) mod modulus` for odd `modulus`, via
+    /// `BoxedMontyForm::pow_bounded_exp` at the exponent's full storage
+    /// precision.
+    pub(super) fn pow_mod(
+        base: &BoxedUint,
+        exponent: &BoxedUint,
+        modulus: &BoxedUint,
+    ) -> Option<BoxedUint> {
+        let odd = Odd::new(modulus.clone());
+        if !bool::from(odd.is_some()) {
+            return None;
+        }
+        let params = BoxedMontyParams::new(odd.unwrap());
+        Some(
+            BoxedMontyForm::new(base.clone(), &params)
+                .pow_bounded_exp(exponent, exponent.bits_precision())
+                .retrieve(),
+        )
+    }
+
+    /// Multiplicative inverse modulo `modulus` (constant-time inverter).
+    pub(super) fn invert_mod(value: &BoxedUint, modulus: &BoxedUint) -> Option<BoxedUint> {
+        let nz_ct = NonZero::new(modulus.clone());
+        if !bool::from(nz_ct.is_some()) {
+            return None;
+        }
+        let nz = nz_ct.unwrap();
+        let inverse = value.invert_mod(&nz);
+        bool::from(inverse.is_some()).then(|| inverse.unwrap())
+    }
+
+    /// `value mod modulus` for a nonzero modulus. Constant-time: callers
+    /// reduce secret CRT components (`p`, `q`) through this helper, so the
+    /// variable-time `rem_vartime` must never be used here.
+    pub(super) fn rem(value: &BoxedUint, modulus: &BoxedUint) -> Option<BoxedUint> {
+        let nz_ct = NonZero::new(modulus.clone());
+        if !bool::from(nz_ct.is_some()) {
+            return None;
+        }
+        let nz = nz_ct.unwrap();
+        // The constant-time divider assumes the dividend is at least as
+        // wide as the divisor; widen a narrower dividend to the modulus
+        // precision first (value-preserving) instead of falling back to
+        // the variable-time remainder.
+        let wide = if value.bits_precision() < modulus.bits_precision() {
+            BoxedUint::from_be_slice(&value.to_be_bytes(), modulus.bits_precision())
+                .unwrap_or_else(|_| value.clone())
+        } else {
+            value.clone()
+        };
+        Some(wide.rem(&nz))
+    }
+
+    /// `(a * b) mod modulus`.
+    pub(super) fn mul_mod(a: &BoxedUint, b: &BoxedUint, modulus: &BoxedUint) -> Option<BoxedUint> {
+        let nz_ct = NonZero::new(modulus.clone());
+        if !bool::from(nz_ct.is_some()) {
+            return None;
+        }
+        let nz = nz_ct.unwrap();
+        Some(a.mul_mod(b, &nz))
+    }
+
+    /// `(a - b) mod modulus`.
+    pub(super) fn sub_mod(a: &BoxedUint, b: &BoxedUint, modulus: &BoxedUint) -> Option<BoxedUint> {
+        let nz_ct = NonZero::new(modulus.clone());
+        if !bool::from(nz_ct.is_some()) {
+            return None;
+        }
+        let nz = nz_ct.unwrap();
+        Some(a.sub_mod(b, &nz))
+    }
+
+    /// `(a + b) mod modulus`.
+    pub(super) fn add_mod(a: &BoxedUint, b: &BoxedUint, modulus: &BoxedUint) -> Option<BoxedUint> {
+        let nz_ct = NonZero::new(modulus.clone());
+        if !bool::from(nz_ct.is_some()) {
+            return None;
+        }
+        let nz = nz_ct.unwrap();
+        Some(a.add_mod(b, &nz))
+    }
+}
+
+/// Resizes a boxed integer to `precision` bits via its fixed-width
+/// big-endian encoding.
+fn boxed_resize(value: &BoxedUint, precision: u32) -> Result<BoxedUint> {
+    let bytes = Zeroizing::new(value.to_be_bytes());
+    BoxedUint::from_be_slice(&bytes, precision).map_err(|_| Operation)
+}
+
+/// Serializes `value` as exactly `size` big-endian bytes (constant width,
+/// never a trimmed variable-time encoding).
+fn boxed_fixed_be(value: &BoxedUint, size: usize) -> Result<Bytes> {
+    let full = Zeroizing::new(value.to_be_bytes());
+    if full.len() > size {
+        if full[..full.len() - size].iter().any(|&byte| byte != 0) {
+            return Err(Operation);
+        }
+        return Ok(Zeroizing::new(full[full.len() - size..].to_vec()));
+    }
+    if full.len() == size {
+        return Ok(Zeroizing::new(full.to_vec()));
+    }
+    let mut out = Zeroizing::new(vec![0u8; size]);
+    out[size - full.len()..].copy_from_slice(&full);
+    Ok(out)
+}
+
+/// Masks the unused leading bits of a fixed-width big-endian buffer so the
+/// encoded value is below `2^bit_width`. For byte-aligned widths this is a
+/// no-op; for non-byte-aligned moduli (e.g. 1025- or 2049-bit) it keeps the
+/// blinding factor in range without rejecting most samples.
+fn mask_to_bit_width(bytes: &mut [u8], bit_width: u32) {
+    let total_bits = u32::try_from(bytes.len().saturating_mul(8)).unwrap_or(u32::MAX);
+    if bytes.is_empty() || bit_width >= total_bits {
+        return;
+    }
+    let excess_bits = total_bits - bit_width;
+    if excess_bits >= 8 {
+        bytes[0] = 0;
+    } else {
+        bytes[0] &= 0xffu8 >> excess_bits;
+    }
+}
+
+/// Raw RSA private operation (`c^d mod n`) with per-operation blinding and
+/// CRT (Garner) exponentiation through `crypto-bigint` Montgomery modular
+/// exponentiation (`BoxedUint::pow_mod`), falling back to blinded
+/// `c^d mod n` only when CRT components are unavailable. The blinding
+/// factor `r` is fresh CSPRNG output coprime to `n`; `c` is blinded as
+/// `c * r^e mod n`, exponentiated at full storage precision (never
+/// `d.bit_width()`), and unblinded by `r^-1`. The encoded block is
+/// serialized at the fixed modulus width.
+fn rsa_private_em(key: &RsaPrivateKey, input: &[u8]) -> Result<Bytes> {
+    let size = key.size();
+    if input.len() != size {
+        return Err(Operation);
+    }
+    let public_exp = exponent(key.e());
+    if public_exp == 0 {
+        return Err(Operation);
+    }
+    let n_val = (**key.n()).clone();
+    let n_prec = n_val.bits_precision();
+    let ciphertext = BoxedUint::from_be_slice_vartime(input);
+    if ciphertext >= n_val {
+        return Err(Operation);
+    }
+    // Fresh blinding factor coprime to n. Mask the unused leading bits
+    // to the modulus width so non-byte-aligned moduli (1025/2049-bit)
+    // decode reliably at fixed precision instead of usually exceeding n.
+    let mut blinding: Option<(Zeroizing<BoxedUint>, Zeroizing<BoxedUint>)> = None;
+    for _ in 0..32 {
+        let mut r_bytes = Zeroizing::new(vec![0u8; size]);
+        getrandom::fill(&mut r_bytes).map_err(|_| Operation)?;
+        mask_to_bit_width(&mut r_bytes, n_val.bit_width());
+        if size > 0 {
+            r_bytes[size - 1] |= 1;
+        }
+        let Ok(r) = BoxedUint::from_be_slice(&r_bytes, n_prec) else {
+            continue;
+        };
+        let r = Zeroizing::new(r);
+        let two = BoxedUint::from_be_slice_vartime(&[2]);
+        if *r < two || *r >= n_val {
+            continue;
+        }
+        if let Some(inverse) = monty_boxed::invert_mod(&r, &n_val) {
+            blinding = Some((r, Zeroizing::new(inverse)));
+            break;
+        }
+    }
+    let (r_val, r_inv) = blinding.ok_or(Operation)?;
+    let e_boxed = boxed_resize(
+        &BoxedUint::from_be_slice_vartime(&public_exp.to_be_bytes()),
+        n_prec,
+    )?;
+    let r_e =
+        monty_boxed::pow_mod(&boxed_resize(&r_val, n_prec)?, &e_boxed, &n_val).ok_or(Operation)?;
+    let blinded =
+        monty_boxed::mul_mod(&boxed_resize(&ciphertext, n_prec)?, &r_e, &n_val).ok_or(Operation)?;
+    // CRT exponentiation of the blinded ciphertext when the key carries
+    // its prime components; otherwise blinded c^d mod n.
+    let blinded_plain = Zeroizing::new(match (key.p(), key.q(), key.dp(), key.dq(), key.qinv()) {
+        (Some(p_params), Some(q_params), Some(dp), Some(dq), Some(qinv_form)) => {
+            let p_val = Zeroizing::new((**p_params.modulus()).clone());
+            let q_val = Zeroizing::new((**q_params.modulus()).clone());
+            let p_prec = p_val.bits_precision();
+            let q_prec = q_val.bits_precision();
+            // Reductions and exponentiations run in constant time at full
+            // prime storage precision; CRT intermediates are secret and
+            // stay in `Zeroizing` wrappers until they drop.
+            let c_p = monty_boxed::rem(&blinded, &p_val).ok_or(Operation)?;
+            let c_q = monty_boxed::rem(&blinded, &q_val).ok_or(Operation)?;
+            let m1 = Zeroizing::new(
+                monty_boxed::pow_mod(&boxed_resize(&c_p, p_prec)?, dp, &p_val).ok_or(Operation)?,
+            );
+            let m2 = Zeroizing::new(
+                monty_boxed::pow_mod(&boxed_resize(&c_q, q_prec)?, dq, &q_val).ok_or(Operation)?,
+            );
+            let qinv_val = Zeroizing::new(qinv_form.retrieve());
+            let m2_mod_p = Zeroizing::new(boxed_resize(
+                &monty_boxed::rem(&m2, &p_val).ok_or(Operation)?,
+                p_prec,
+            )?);
+            let diff = Zeroizing::new(
+                monty_boxed::sub_mod(&boxed_resize(&m1, p_prec)?, &m2_mod_p, &p_val)
+                    .ok_or(Operation)?,
+            );
+            let h = Zeroizing::new(
+                monty_boxed::mul_mod(&boxed_resize(&qinv_val, p_prec)?, &diff, &p_val)
+                    .ok_or(Operation)?,
+            );
+            let h_n = Zeroizing::new(boxed_resize(&h, n_prec)?);
+            let q_n = Zeroizing::new(boxed_resize(&q_val, n_prec)?);
+            let m2_n = Zeroizing::new(boxed_resize(&m2, n_prec)?);
+            let hq = Zeroizing::new(monty_boxed::mul_mod(&h_n, &q_n, &n_val).ok_or(Operation)?);
+            monty_boxed::add_mod(&hq, &m2_n, &n_val).ok_or(Operation)?
+        }
+        _ => monty_boxed::pow_mod(&boxed_resize(&blinded, n_prec)?, key.d(), &n_val)
+            .ok_or(Operation)?,
+    });
+    let plain = Zeroizing::new(
+        monty_boxed::mul_mod(&boxed_resize(&blinded_plain, n_prec)?, &r_inv, &n_val)
+            .ok_or(Operation)?,
+    );
+    boxed_fixed_be(&plain, size)
+}
+
+/// Maximum bit width accepted by the native prime/DH operations.
+const MAX_PRIME_BITS: usize = 8192;
+
+/// Miller-Rabin primality test over `crypto-bigint` Montgomery arithmetic:
+/// small-prime trial division, deterministic Sinclair bases below 2^64,
+/// and fixed prime bases plus random bases above it. Deterministic for
+/// the sizes `checkPrime` accepts in practice (error < 4^-32 beyond
+/// 2^64).
+fn miller_rabin(n: &BoxedUint) -> bool {
+    const SMALL_PRIMES: [u64; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+    let prec = n.bits_precision();
+    let bytes = Zeroizing::new(n.to_be_bytes());
+    let trimmed: &[u8] = {
+        let mut start = 0;
+        while start < bytes.len() && bytes[start] == 0 {
+            start += 1;
+        }
+        &bytes[start..]
+    };
+    if trimmed.is_empty() || (trimmed.len() == 1 && trimmed[0] < 2) {
+        return false;
+    }
+    for &prime in &SMALL_PRIMES {
+        if trimmed.len() == 1 && u64::from(trimmed[0]) == prime {
+            return true;
+        }
+        let mut rem: u64 = 0;
+        for &byte in trimmed {
+            rem = (rem * 256 + u64::from(byte)) % prime;
+        }
+        if rem == 0 {
+            return false;
+        }
+    }
+    if trimmed.len() <= 8 {
+        // Deterministic for every n < 2^64 (Sinclair's bases).
+        let n_u64 = trimmed
+            .iter()
+            .fold(0u64, |acc, &byte| (acc << 8) | u64::from(byte));
+        let _ = n_u64;
+        return miller_rabin_bases(n, prec, &[2, 325, 9375, 28178, 450775, 9780504, 1795265022]);
+    }
+    let mut bases: Vec<BoxedUint> = SMALL_PRIMES
+        .iter()
+        .map(|&prime| BoxedUint::from_be_slice_vartime(&prime.to_be_bytes()))
+        .collect();
+    for _ in 0..20 {
+        let mut random = Zeroizing::new(vec![0u8; trimmed.len()]);
+        if getrandom::fill(&mut random).is_err() {
+            return false;
+        }
+        let candidate = BoxedUint::from_be_slice_vartime(&random);
+        let Some(reduced) = monty_boxed::rem(&candidate, n) else {
+            return false;
+        };
+        let two = BoxedUint::from_be_slice_vartime(&[2]);
+        bases.push(reduced + two);
+    }
+    bases.iter().all(|base| miller_rabin_round(n, prec, base))
+}
+
+fn miller_rabin_bases(n: &BoxedUint, prec: u32, u64_bases: &[u64]) -> bool {
+    u64_bases.iter().all(|&base| {
+        miller_rabin_round(
+            n,
+            prec,
+            &BoxedUint::from_be_slice_vartime(&base.to_be_bytes()),
+        )
+    })
+}
+
+fn miller_rabin_round(n: &BoxedUint, prec: u32, base: &BoxedUint) -> bool {
+    let Ok(one) = boxed_resize(&BoxedUint::from_be_slice_vartime(&[1]), prec) else {
+        return false;
+    };
+    let Some(base_reduced) = monty_boxed::rem(base, n) else {
+        return false;
+    };
+    if base_reduced == BoxedUint::zero_with_precision(prec) {
+        return true;
+    }
+    let n_minus_one = n.clone() - one.clone();
+    // d = (n - 1) >> r with r = trailing zeros of (n - 1).
+    let mut r: u32 = 0;
+    while r < prec && !bool::from(n_minus_one.bit(r)) {
+        r += 1;
+    }
+    let d = n_minus_one.clone() >> r;
+    let Ok(base_resized) = boxed_resize(&base_reduced, prec) else {
+        return false;
+    };
+    let Ok(d_resized) = boxed_resize(&d, prec) else {
+        return false;
+    };
+    let Some(mut x) = monty_boxed::pow_mod(&base_resized, &d_resized, n) else {
+        return false;
+    };
+    if x == one || x == n_minus_one {
+        return true;
+    }
+    for _ in 1..r {
+        let Some(next) = monty_boxed::mul_mod(&x, &x, n) else {
+            return false;
+        };
+        x = next;
+        if x == n_minus_one {
+            return true;
+        }
+    }
+    false
+}
+
+/// `primeCheck` op: candidate bytes in `key`; returns `[1]` or `[0]`.
+/// Input bit width is capped at 8192 bits before any work.
+fn prime_check(candidate: &[u8]) -> Result<Bytes> {
+    let trimmed_len = candidate.iter().skip_while(|&&byte| byte == 0).count();
+    if trimmed_len * 8 > MAX_PRIME_BITS {
+        return Err(Limit);
+    }
+    let n = BoxedUint::from_be_slice_vartime(candidate);
+    Ok(bytes(&[u8::from(miller_rabin(&n))]))
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Bytes> {
+    if hex.len() > 4096 {
+        return Err(Operation);
+    }
+    // Odd-length hex strings are left-padded with a zero nibble.
+    let padded;
+    let hex: &str = if hex.len() % 2 == 1 {
+        padded = format!("0{hex}");
+        &padded
+    } else {
+        hex
+    };
+    let mut out = Zeroizing::new(Vec::with_capacity(hex.len() / 2));
+    let raw = hex.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        let hi = (raw[i] as char).to_digit(16).ok_or(Operation)?;
+        let lo = (raw[i + 1] as char).to_digit(16).ok_or(Operation)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Ok(out)
+}
+
+/// `primeGenerate` op: options `{ size, safe, add, rem }` (add/rem as hex
+/// strings or null). Samples odd candidates of exactly `size` bits,
+/// adjusts them constructively to the requested congruence
+/// `candidate % add == rem`, and Miller-Rabin tests each candidate (and
+/// `(candidate - 1) / 2` for safe primes) within a bounded attempt
+/// budget. Unsatisfiable combinations are rejected by the JS layer up
+/// front; exhaustion here surfaces as `Limit`.
+fn prime_generate(options: &Value) -> Result<Bytes> {
+    let size = options["size"].as_u64().ok_or(Operation)?;
+    if !(2..=8192).contains(&size) {
+        return Err(Limit);
+    }
+    let size = size as usize;
+    let safe = options["safe"].as_bool().unwrap_or(false);
+    let add_bytes = match &options["add"] {
+        Value::String(hex) => Some(decode_hex_bytes(hex)?),
+        _ => None,
+    };
+    let rem_bytes = match &options["rem"] {
+        Value::String(hex) => Some(decode_hex_bytes(hex)?),
+        _ => None,
+    };
+    let add_val = add_bytes
+        .as_ref()
+        .map(|bytes| BoxedUint::from_be_slice_vartime(bytes));
+    let rem_val = rem_bytes
+        .as_ref()
+        .map(|bytes| BoxedUint::from_be_slice_vartime(bytes));
+    // Reject impossible constraints up front, then work at a precision
+    // that covers the candidate, `add`, and `rem` plus 64 bits of
+    // headroom. `add`/`rem` wider than the candidate (e.g. a 65-bit add
+    // for a 64-bit prime) must never reach a panicking `+=` at the
+    // candidate's narrower precision.
+    if let Some(add) = &add_val
+        && bool::from(add.is_zero())
+    {
+        return Err(Operation);
+    }
+    if let (Some(add), Some(rem)) = (&add_val, &rem_val)
+        && *rem >= *add
+    {
+        return Err(Operation);
+    }
+    let byte_length = size.div_ceil(8);
+    let excess_bits = u32::try_from(byte_length * 8 - size).map_err(|_| Operation)?;
+    let mut work_prec = u32::try_from(byte_length * 8).map_err(|_| Operation)?;
+    if let Some(add) = &add_val {
+        work_prec = work_prec.max(add.bits_precision());
+    }
+    if let Some(rem) = &rem_val {
+        work_prec = work_prec.max(rem.bits_precision());
+    }
+    work_prec = work_prec.saturating_add(64);
+    let add_val = match &add_val {
+        Some(add) => Some(boxed_resize(add, work_prec)?),
+        None => None,
+    };
+    let rem_val = match &rem_val {
+        Some(rem) => Some(boxed_resize(rem, work_prec)?),
+        None => None,
+    };
+    for _ in 0..100_000 {
+        let mut candidate_bytes = Zeroizing::new(vec![0u8; byte_length]);
+        getrandom::fill(&mut candidate_bytes).map_err(|_| Operation)?;
+        candidate_bytes[0] &= 0xffu8 >> excess_bits;
+        candidate_bytes[0] |= 0x80u8 >> excess_bits;
+        candidate_bytes[byte_length - 1] |= 1;
+        let mut candidate =
+            BoxedUint::from_be_slice(&candidate_bytes, work_prec).map_err(|_| Operation)?;
+        if let (Some(add), Some(rem)) = (&add_val, &rem_val) {
+            let Some(current) = monty_boxed::rem(&candidate, add) else {
+                return Err(Operation);
+            };
+            // delta = (rem - current) mod add, at the widened precision.
+            let delta = if *rem >= current {
+                rem.clone() - current.clone()
+            } else {
+                (add.clone() - current.clone()) + rem.clone()
+            };
+            // Non-panicking adds: an overflow (or a wider-than-size
+            // result) simply rejects this candidate and retries.
+            if bool::from(candidate.overflowing_add_assign(&delta)) {
+                continue;
+            }
+            if !bool::from(candidate.bit(0)) && bool::from(candidate.overflowing_add_assign(add)) {
+                continue;
+            }
+            if candidate.bit_width() as usize != size {
+                continue;
+            }
+        }
+        if !miller_rabin(&candidate) {
+            continue;
+        }
+        if safe {
+            let half = (candidate.clone() - 1u32) >> 1;
+            if !miller_rabin(&half) {
+                continue;
+            }
+        }
+        let encoded = Zeroizing::new(candidate.to_be_bytes());
+        let trimmed: &[u8] = {
+            let mut start = 0;
+            while start < encoded.len() && encoded[start] == 0 {
+                start += 1;
+            }
+            &encoded[start..]
+        };
+        return Ok(bytes(trimmed));
+    }
+    Err(Limit)
+}
+
+/// `dhModPow` op: `key` = base, `data` = exponent, `extra` = modulus
+/// (big-endian byte strings). Constant-time Montgomery exponentiation at
+/// full modulus storage precision; the (public) base is reduced first,
+/// the (secret) exponent is never exposed to variable-time loops.
+fn dh_mod_pow(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Result<Bytes> {
+    if base.is_empty() || exponent.is_empty() || modulus.is_empty() || modulus.len() > 1024 {
+        return Err(Limit);
+    }
+    if modulus[modulus.len() - 1] & 1 == 0 {
+        return Err(Operation);
+    }
+    let modulus_val = BoxedUint::from_be_slice_vartime(modulus);
+    let prec = modulus_val.bits_precision();
+    let base_val = BoxedUint::from_be_slice_vartime(base);
+    let exp_val = Zeroizing::new(BoxedUint::from_be_slice_vartime(exponent));
+    let Some(base_reduced) = monty_boxed::rem(&base_val, &modulus_val) else {
+        return Err(Operation);
+    };
+    let base_resized = boxed_resize(&base_reduced, prec)?;
+    let exp_resized = Zeroizing::new(boxed_resize(&exp_val, prec)?);
+    let result = Zeroizing::new(
+        monty_boxed::pow_mod(&base_resized, &exp_resized, &modulus_val).ok_or(Operation)?,
+    );
+    boxed_fixed_be(&result, modulus.len())
+}
+
+/// Constant-time PKCS#1 v1.5 block-type-2 extraction: scans every byte of
+/// the encoded block with `subtle` comparisons, accumulating validity
+/// (`0x00 0x02`, no zero padding byte in `em[2..10]`, a separator zero in
+/// `em[10..]`) without secret-dependent branches or early exits, then
+/// copies out the message only when the whole block validated.
+fn pkcs1v15_ct_extract(em: &[u8]) -> Result<Bytes> {
+    if em.len() < 11 {
+        return Err(Operation);
+    }
+    let mut valid: Choice = em[0].ct_eq(&0u8) & em[1].ct_eq(&2u8);
+    let mut sep_found: u8 = 0;
+    let mut sep_idx: usize = 0;
+    for (i, &byte) in em.iter().enumerate().skip(2) {
+        let is_zero = byte.ct_eq(&0u8).unwrap_u8();
+        if i < 10 {
+            valid &= Choice::from(1u8.wrapping_sub(is_zero));
+        }
+        let take = is_zero & (1 - sep_found);
+        sep_idx = sep_idx * (1 - usize::from(take)) + i * usize::from(take);
+        sep_found |= is_zero;
+    }
+    valid &= Choice::from(sep_found);
+    if !bool::from(valid) {
+        return Err(Operation);
+    }
+    Ok(Zeroizing::new(em[sep_idx + 1..].to_vec()))
+}
+
+/// Parses a PKCS#1 v1.5 block (`0x00 type PS(>=8 nonzero) 0x00 M`),
+/// returning the message slice when the framing is valid. Type `0x01` is
+/// the signature/private-encrypt block; type `0x02` is the encryption block.
+fn pkcs1v15_block_message(em: &[u8], block_type: u8) -> Option<&[u8]> {
+    if em.len() < 11 || em[0] != 0 || em[1] != block_type {
+        return None;
+    }
+    let separator = em[2..]
+        .iter()
+        .position(|&byte| byte == 0)
+        .map(|pos| pos + 2)?;
+    if separator < 10 {
+        return None;
+    }
+    Some(&em[separator + 1..])
+}
+
+fn rsa_crypt_raw(key: &Key, input: &[u8], encrypt: bool) -> Result<Bytes> {
+    match (key, encrypt) {
+        (Key::Rsa(Part::Private(k), PssPolicy::Rsa), true) => {
+            if input.len() > k.size().saturating_sub(11) {
+                return Err(Operation);
+            }
+            let output = k.sign_with_rng(&mut SysRng, Pkcs1v15Sign::new_unprefixed(), input);
+            Ok(Zeroizing::new(op_ok(output)?))
+        }
+        (Key::Rsa(Part::Public(k), PssPolicy::Rsa), false) => {
+            let em = rsa_public_raw(k, input)?;
+            let message = pkcs1v15_block_message(&em, 1).ok_or(Operation)?;
+            Ok(Zeroizing::new(message.to_vec()))
+        }
+        _ => Err(Unsupported),
+    }
 }
 
 fn pem_label(format: &str, private: bool) -> Result<&'static str> {
@@ -1114,6 +1762,11 @@ pub fn validate_input_sizes(
             (MAX_KEY, 0)
         }
         "sign" => (MAX_DATA, 0),
+        "dhModPow" => (1024, 1024),
+        "primeCheck" => (0, 0),
+        "primeGenerate" => (0, 0),
+        "privateEncrypt" => (MAX_RSA_BYTES, 0),
+        "publicDecrypt" => (MAX_RSA_BYTES, 0),
         _ => (0, 0),
     };
     if options_len > 2048
@@ -1164,6 +1817,15 @@ pub fn run(operation: &str, options: &str, key: &[u8], data: &[u8], extra: &[u8]
         };
         return canonical(&imported);
     }
+    if operation == "primeCheck" {
+        return prime_check(key);
+    }
+    if operation == "primeGenerate" {
+        return prime_generate(&options);
+    }
+    if operation == "dhModPow" {
+        return dh_mod_pow(key, data, extra);
+    }
     let key = decode_canonical(key)?;
     match operation {
         "public" => canonical(&key.public()),
@@ -1182,6 +1844,8 @@ pub fn run(operation: &str, options: &str, key: &[u8], data: &[u8], extra: &[u8]
         "sign" => key.sign(&options, data),
         "verify" => Ok(bytes(&[u8::from(key.verify(&options, data, extra)?)])),
         "encrypt" | "decrypt" => rsa_crypt(&key, &options, data, extra, operation == "encrypt"),
+        "privateEncrypt" => rsa_crypt_raw(&key, data, true),
+        "publicDecrypt" => rsa_crypt_raw(&key, data, false),
         "derive" => key.derive(&Key::from_der("spki", extra, "")?),
         _ => Err(Unsupported),
     }
@@ -1191,8 +1855,12 @@ pub fn run(operation: &str, options: &str, key: &[u8], data: &[u8], extra: &[u8]
 mod tests {
     use super::*;
 
+    #[track_caller]
     fn invoke(op: &str, options: Value, key: &[u8], data: &[u8], extra: &[u8]) -> Bytes {
-        run(op, &options.to_string(), key, data, extra).unwrap()
+        match run(op, &options.to_string(), key, data, extra) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("{op}: {error}"),
+        }
     }
 
     // Exercise exact encoding and tamper rejection at the native boundary,
@@ -1247,6 +1915,183 @@ mod tests {
                 invoke("verify", options, &public, b"tampered", &signature)[0],
                 0
             );
+        }
+    }
+
+    #[test]
+    fn native_prime_and_dh_ops_match_known_values() {
+        let check = |bytes: &[u8]| invoke("primeCheck", json!({}), bytes, &[], &[])[0];
+        assert_eq!(check(&[97]), 1);
+        assert_eq!(check(&4611686018427388039u64.to_be_bytes()), 1);
+        assert_eq!(check(&[91]), 0);
+        assert_eq!(check(&[2]), 1);
+        assert_eq!(check(&[1]), 0);
+        assert_eq!(check(&[0]), 0);
+        // 2^61 - 1 is prime; its even neighbor is not.
+        let mersenne = BoxedUint::from_be_slice_vartime(&((1u64 << 61) - 1).to_be_bytes());
+        let mersenne_bytes = Zeroizing::new(mersenne.to_be_bytes());
+        assert_eq!(check(&mersenne_bytes), 1);
+        // primeGenerate with add/rem congruence and safe-prime shape.
+        let generated = invoke(
+            "primeGenerate",
+            json!({"size": 64, "safe": true, "add": "04b1", "rem": "03"}),
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(check(&generated), 1);
+        let value = BoxedUint::from_be_slice_vartime(&generated);
+        let add = BoxedUint::from_be_slice_vartime(&[0x04, 0xb1]);
+        let rem = monty_boxed::rem(&value, &add).unwrap();
+        assert_eq!(rem, BoxedUint::from_be_slice_vartime(&[3]));
+        let half: BoxedUint = (value.clone() - 1u32) >> 1;
+        let half_bytes = Zeroizing::new(half.to_be_bytes());
+        assert_eq!(check(&half_bytes), 1);
+        assert_eq!(value.bit_width(), 64);
+        // dhModPow: 5^6 mod 23 == 8.
+        let secret = invoke("dhModPow", json!({}), &[5], &[6], &[23]);
+        assert_eq!(secret.as_slice(), &[8]);
+
+        // H-1 regression: `add` at the edge of the 64-bit candidate
+        // space must not panic in `BoxedUint::add_assign`. (2^63 + 1,
+        // rem 1) admits no odd 64-bit prime (the only in-range residue
+        // candidate is 2^63 + 2, even), so generation must exhaust
+        // cleanly with `Limit` rather than panic on overflow.
+        let wide_add = run(
+            "primeGenerate",
+            r#"{"size":64,"safe":false,"add":"8000000000000001","rem":"01"}"#,
+            &[],
+            &[],
+            &[],
+        );
+        assert!(matches!(wide_add, Err(Limit)));
+
+        // H-1 regression: (2^64 + 1, 2^63 + 1) admits no 64-bit prime
+        // (the only in-range residue candidate is the composite
+        // 2^63 + 1 itself); generation must exhaust cleanly with an
+        // error, never panic.
+        let impossible = run(
+            "primeGenerate",
+            r#"{"size":64,"safe":false,"add":"10000000000000001","rem":"8000000000000001"}"#,
+            &[],
+            &[],
+            &[],
+        );
+        assert!(matches!(impossible, Err(Limit)));
+
+        // H-1 regression: the small-add congruence path.
+        let small_add = invoke(
+            "primeGenerate",
+            json!({"size": 64, "safe": false, "add": "04b1", "rem": "03"}),
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(check(&small_add), 1);
+        let small_value = BoxedUint::from_be_slice_vartime(&small_add);
+        let small_modulus = BoxedUint::from_be_slice_vartime(&[0x04, 0xb1]);
+        assert_eq!(
+            monty_boxed::rem(&small_value, &small_modulus).unwrap(),
+            BoxedUint::from_be_slice_vartime(&[3])
+        );
+    }
+
+    #[test]
+    fn blinding_mask_covers_non_byte_aligned_moduli() {
+        // 1025-bit modulus in 129 bytes: only the low bit of the first
+        // byte may survive.
+        let mut bytes = [0xffu8; 129];
+        mask_to_bit_width(&mut bytes, 1025);
+        assert_eq!(bytes[0], 0x01);
+        assert!(bytes[1..].iter().all(|&byte| byte == 0xff));
+        // 2049-bit modulus in 257 bytes.
+        let mut bytes = [0xffu8; 257];
+        mask_to_bit_width(&mut bytes, 2049);
+        assert_eq!(bytes[0], 0x01);
+        // Byte-aligned widths are untouched.
+        let mut bytes = [0xffu8; 256];
+        mask_to_bit_width(&mut bytes, 2048);
+        assert_eq!(bytes[0], 0xff);
+        // A width more than a byte inside the buffer clears the
+        // leading byte entirely (RSA moduli never need this: their
+        // width is always within the final byte).
+        let mut bytes = [0xffu8; 2];
+        mask_to_bit_width(&mut bytes, 4);
+        assert_eq!(bytes[0], 0x00);
+    }
+
+    #[test]
+    fn rsa_pkcs1_private_decrypt_blinded_round_trip() {
+        let private = invoke(
+            "generate",
+            json!({"kind": "rsa", "bits": 2048, "exponent": 65537}),
+            &[],
+            &[],
+            &[],
+        );
+        let public = invoke("public", json!({}), &private, &[], &[]);
+        let message = b"blinded crt secret";
+        let ciphertext = invoke(
+            "encrypt",
+            json!({"padding": "pkcs1"}),
+            &public,
+            message,
+            &[],
+        );
+        let decrypted = invoke(
+            "decrypt",
+            json!({"padding": "pkcs1"}),
+            &private,
+            &ciphertext,
+            &[],
+        );
+        assert_eq!(decrypted.as_slice(), message);
+        let mut tampered = ciphertext.to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(
+            run(
+                "decrypt",
+                r#"{"padding":"pkcs1"}"#,
+                &private,
+                &tampered,
+                &[]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rsa_pkcs1_decrypt_succeeds_on_non_byte_aligned_modulus() {
+        // 1025-bit modulus (129 bytes): without masking the blinding
+        // factor's unused leading bits, most samples decode >= n and
+        // decryption spuriously fails.
+        let private = invoke(
+            "generate",
+            json!({"kind": "rsa", "bits": 1025, "exponent": 65537}),
+            &[],
+            &[],
+            &[],
+        );
+        let public = invoke("public", json!({}), &private, &[], &[]);
+        let message = b"odd width modulus";
+        let ciphertext = invoke(
+            "encrypt",
+            json!({"padding": "pkcs1"}),
+            &public,
+            message,
+            &[],
+        );
+        assert_eq!(ciphertext.len(), 129);
+        for _ in 0..3 {
+            let decrypted = invoke(
+                "decrypt",
+                json!({"padding": "pkcs1"}),
+                &private,
+                &ciphertext,
+                &[],
+            );
+            assert_eq!(decrypted.as_slice(), message);
         }
     }
 
@@ -1347,5 +2192,84 @@ mod tests {
         ));
         assert!(validate_input_sizes("aesKwWrap", 2, 16, MAX_KEY - 8, 0).is_ok());
         assert!(validate_input_sizes("aesKwUnwrap", 2, 16, MAX_KEY, 0).is_ok());
+    }
+
+    #[test]
+    fn pkcs1_private_decrypt_rejects_invalid_padding_and_raw_crypt_round_trips() {
+        let private = invoke(
+            "generate",
+            json!({"kind": "rsa", "bits": 2048, "exponent": 65537}),
+            &[],
+            &[],
+            &[],
+        );
+        let public = invoke("public", json!(null), &private, &[], &[]);
+
+        // Valid PKCS#1 v1.5 encrypt/decrypt round-trip.
+        let options = json!({"padding": "pkcs1"});
+        let ciphertext = invoke("encrypt", options.clone(), &public, b"hello padding", &[]);
+        assert_eq!(
+            &*invoke("decrypt", options.clone(), &private, &ciphertext, &[]),
+            b"hello padding"
+        );
+
+        // Tampered ciphertext: implicit rejection must surface as an
+        // operation failure, never as synthetic plaintext.
+        let mut tampered = ciphertext.to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(matches!(
+            run("decrypt", &options.to_string(), &private, &tampered, &[]),
+            Err(Operation)
+        ));
+        let garbage = vec![0x42u8; ciphertext.len()];
+        assert!(matches!(
+            run("decrypt", &options.to_string(), &private, &garbage, &[]),
+            Err(Operation)
+        ));
+
+        // Raw privateEncrypt/publicDecrypt round-trip.
+        let encrypted = invoke("privateEncrypt", json!(null), &private, b"raw block", &[]);
+        assert_eq!(encrypted.len(), ciphertext.len());
+        assert_eq!(
+            &*invoke("publicDecrypt", json!(null), &public, &encrypted, &[]),
+            b"raw block"
+        );
+        let mut bad = encrypted.to_vec();
+        bad[3] ^= 0x01;
+        assert!(matches!(
+            run("publicDecrypt", "null", &public, &bad, &[]),
+            Err(Operation)
+        ));
+    }
+
+    #[test]
+    fn prehashed_sign_and_verify_match_message_signatures() {
+        let private = invoke(
+            "generate",
+            json!({"kind": "rsa", "bits": 1024, "exponent": 65537}),
+            &[],
+            &[],
+            &[],
+        );
+        let public = invoke("public", json!(null), &private, &[], &[]);
+        let options = json!({"hash": "sha256", "padding": "pkcs1", "saltLength": -2, "der": true});
+        let direct = invoke("sign", options.clone(), &private, b"digest me", &[]);
+        let digest = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(b"digest me").to_vec()
+        };
+        let mut prehash_options = options.clone();
+        prehash_options["prehash"] = json!(true);
+        let prehashed = invoke("sign", prehash_options.clone(), &private, &digest, &[]);
+        assert_eq!(&*prehashed, &*direct);
+        assert_eq!(
+            invoke("verify", prehash_options, &public, &digest, &direct)[0],
+            1
+        );
+        assert_eq!(
+            invoke("verify", options, &public, b"digest me", &direct)[0],
+            1
+        );
     }
 }

@@ -26,6 +26,7 @@
     const objectCreate = Object.create;
     const objectKeys = Object.keys;
     const objectFreeze = Object.freeze;
+    const objectSetPrototypeOf = Object.setPrototypeOf;
     const jsonParse = JSON.parse;
     const jsonStringify = JSON.stringify;
     const objectDefineProperty = Object.defineProperty;
@@ -61,6 +62,7 @@
     // Captured before user code. Lazy `node:console` must not look up `.bind`.
     const bootFnBind = Function.prototype.call.bind(Function.prototype.bind);
     const bootPromiseThen = fnCallBind(Promise.prototype.then);
+    const bigIntToString = fnCallBind(BigInt.prototype.toString);
     const bootArraySort = fnCallBind(Array.prototype.sort);
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
@@ -129,6 +131,20 @@
         return hasOwn(obj, key) ? obj[key] : undefined;
     }
 
+    // Node reads options by ordinary property access, so values inherited
+    // from a prototype (e.g. `Object.create({ maxOutputLength })`) apply.
+    // Walk the chain explicitly, stopping before `Object.prototype` so a
+    // polluted `Object.prototype` cannot inject options.
+    const objectPrototypeForInherit = getPrototypeOf({});
+    function inheritedOpt(obj, key) {
+        let current = obj;
+        while (current !== null && current !== undefined && current !== objectPrototypeForInherit) {
+            if (hasOwn(current, key)) return current[key];
+            current = getPrototypeOf(current);
+        }
+        return undefined;
+    }
+
     const taBufferOf = fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "buffer").get);
     const taByteOffsetOf = fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "byteOffset").get);
     const taByteLengthOf = fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "byteLength").get);
@@ -191,6 +207,17 @@
     const dvBufferOf = fnCallBind(getOwnPropertyDescriptor(dataViewProto, "buffer").get);
     const dvByteOffsetOf = fnCallBind(getOwnPropertyDescriptor(dataViewProto, "byteOffset").get);
     const dvByteLengthOf = fnCallBind(getOwnPropertyDescriptor(dataViewProto, "byteLength").get);
+    const dvSetUint32 = fnCallBind(dataViewProto.setUint32);
+    const dvGetInt32 = fnCallBind(dataViewProto.getInt32);
+    const dvSetInt32 = fnCallBind(dataViewProto.setInt32);
+    const bootArraySlice = fnCallBind(arrayPrototype.slice);
+    const makeInt32Array = Int32Array;
+    const dateGetUTCDate = fnCallBind(Date.prototype.getUTCDate);
+    const dateGetUTCMonth = fnCallBind(Date.prototype.getUTCMonth);
+    const dateGetUTCHours = fnCallBind(Date.prototype.getUTCHours);
+    const dateGetUTCMinutes = fnCallBind(Date.prototype.getUTCMinutes);
+    const dateGetUTCSeconds = fnCallBind(Date.prototype.getUTCSeconds);
+    const dateGetUTCFullYear = fnCallBind(Date.prototype.getUTCFullYear);
 
     const abByteLengthOf = fnCallBind(getOwnPropertyDescriptor(arrayBufferProto, "byteLength").get);
     const sabByteLengthOf = typeof SharedArrayBuffer === "function"
@@ -210,6 +237,10 @@
     const stringToUpperCase = fnCallBind(String.prototype.toUpperCase);
     const stringToLowerCase = fnCallBind(String.prototype.toLowerCase);
     const stringReplace = fnCallBind(String.prototype.replace);
+    const arrayJoin = fnCallBind(Array.prototype.join);
+    const numberToString = fnCallBind(Number.prototype.toString);
+    const makeDate = Date;
+    const dateUTC = Date.UTC;
     const stringFromCharCode = String.fromCharCode;
     const stringFromCodePoint = typeof String.fromCodePoint === "function" ? String.fromCodePoint : null;
     const stringCoerce = String;
@@ -508,7 +539,7 @@
         if (typeof queueMicrotask === "function") {
             queueMicrotask(wrapped);
         } else {
-            Promise.resolve().then(wrapped);
+            bootPromiseThen(bootPromiseResolve(), wrapped);
         }
     }
 
@@ -1045,6 +1076,10 @@
     }
 
     const MAX_TO_BYTES = 64 * 1024 * 1024;
+    // node:zlib accepts much larger inputs than the generic `toBytes` cap
+    // (compression and crc32 have no Node input limit); 1 GiB is the
+    // documented ceiling shared with the Rust zlib core.
+    const MAX_ZLIB_INPUT_BYTES = 1024 * 1024 * 1024;
     // Stream-consumer collection bound (node:stream/consumers blob()):
     // collecting an unbounded stream into memory stays capped at 64 MiB
     // as a hardening policy, independent of Blob constructor sizes.
@@ -1319,6 +1354,44 @@
                 "ERR_OUT_OF_RANGE",
                 "data exceeds maximum length of 67108864 bytes",
             );
+        }
+        return bytes;
+    }
+
+    function toZlibBytes(input, encoding) {
+        let bytes;
+        if (typeof input === "string") {
+            bytes = encodeStringToBytes(input, normalizeEncoding(encoding, "utf8"));
+        } else {
+            const view = readViewSlice(input);
+            if (view !== null) {
+                bytes = view;
+            } else if (isRealArrayBuffer(input)) {
+                bytes = new makeUint8Array(input);
+            } else if (sabByteLengthOf !== null && isSharedArrayBuffer(input)) {
+                bytes = new makeUint8Array(input);
+            } else {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "data must be a string, TypedArray, DataView, or ArrayBuffer",
+                );
+            }
+        }
+        if (taByteLengthOf(bytes) > MAX_ZLIB_INPUT_BYTES) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                "data exceeds maximum length of 1073741824 bytes",
+            );
+        }
+        // Snapshot SharedArrayBuffer-backed views into a fresh buffer: the
+        // host ops reject shared backing stores, and Node copies the bytes
+        // at the boundary in any case.
+        if (isSharedArrayBuffer(taBufferOf(bytes))) {
+            const copy = new makeUint8Array(taByteLengthOf(bytes));
+            typedArraySet(copy, bytes);
+            return copy;
         }
         return bytes;
     }
@@ -2022,6 +2095,13 @@
 
         toJSON() {
             return { type: "Buffer", data: Array.from(this) };
+        }
+
+        dispose() {
+            const stored = weakMapGet(keyObjectMaterial, this);
+            if (stored) typedArrayFill(stored, 0);
+            weakMapDelete(keyObjectMaterial, this);
+            weakMapDelete(keyObjectMeta, this);
         }
 
         equals(other) {
@@ -3867,58 +3947,418 @@
     // -------------------------------------------------------------------------
     // node:crypto
     // -------------------------------------------------------------------------
+    const HASH_BRAND = Symbol("vaelHash");
+    const cryptoHandleRegistry = NativeFinalizationRegistry
+        ? new NativeFinalizationRegistry((held) => {
+            try {
+                if (held.kind === "hash") {
+                    if (typeof host.cryptoHashClose === "function") host.cryptoHashClose(held.handle);
+                } else if (typeof host.cryptoCipherClose === "function") {
+                    host.cryptoCipherClose(held.handle);
+                }
+            } catch {
+                // The handle may already be released by digest/final.
+            }
+        })
+        : null;
+    function registerCryptoHandle(target, kind, handle) {
+        if (cryptoHandleRegistry !== null) {
+            finalizationRegister(cryptoHandleRegistry, target, { kind, handle }, target);
+        }
+    }
+    function unregisterCryptoHandle(target) {
+        if (cryptoHandleRegistry !== null) {
+            finalizationUnregister(cryptoHandleRegistry, target);
+        }
+    }
+
+    // Minimal Duplex shim over the incremental crypto ops: Node's Hash,
+    // Cipheriv, Sign and Verify are `stream.Transform` subclasses, but the
+    // stream classes are defined later in this bundle, so these classes
+    // expose the write/end/read/pipe/on surface directly over update/final.
+    function concatCryptoBytes(chunks) {
+        let total = 0;
+        for (let i = 0; i < chunks.length; i++) total += TA_LEN(chunks[i]);
+        const out = new makeUint8Array(total);
+        let offset = 0;
+        for (let i = 0; i < chunks.length; i++) {
+            typedArraySet(out, chunks[i], offset);
+            offset += TA_LEN(chunks[i]);
+        }
+        return out;
+    }
+    function TA_LEN(view) { return taByteLengthOf(view); }
+
+    function initCryptoStreamShim(self) {
+        self._streamOutput = null;
+        self._streamEnded = false;
+        self._streamHandlers = objectCreate(null);
+        self._pipeDest = null;
+        self._destroyed = false;
+    }
+    function cryptoStreamFail(self, callback, err) {
+        if (typeof callback === "function") {
+            scheduleMicrotask(() => callback(err));
+        } else if (self._streamHandlers.error) {
+            const handler = self._streamHandlers.error;
+            scheduleMicrotask(() => handler(err));
+        } else {
+            throw err;
+        }
+    }
+    function cryptoStreamWrite(self, chunk, encoding, callback) {
+        let cb = callback;
+        let enc = encoding;
+        if (typeof enc === "function") {
+            cb = enc;
+            enc = undefined;
+        }
+        if (cb !== undefined && typeof cb !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+        }
+        if (self._destroyed || self._streamEnded) {
+            cryptoStreamFail(self, cb, makeNodeError(makeError, "ERR_STREAM_DESTROYED", "stream is destroyed"));
+            return false;
+        }
+        try {
+            const result = self.update(chunk, enc);
+            // Cipher updates return their output bytes (Hash/Sign return
+            // `this`); deliver them like a Transform's readable side.
+            if (result && result !== self && typeof result.length === "number" && result.length > 0) {
+                if (self._streamHandlers.data) {
+                    self._streamHandlers.data(result);
+                } else if (self._pipeDest) {
+                    self._pipeDest.write(result);
+                } else {
+                    self._streamOutput = self._streamOutput
+                        ? concatCryptoBytes([self._streamOutput, result])
+                        : result;
+                }
+            }
+        } catch (err) {
+            cryptoStreamFail(self, cb, err);
+            return false;
+        }
+        if (typeof cb === "function") scheduleMicrotask(() => cb(null));
+        return true;
+    }
+    function cryptoStreamEnd(self, chunk, encoding, callback, finalizeFn) {
+        let cb = callback;
+        let enc = encoding;
+        let data = chunk;
+        if (typeof data === "function") {
+            cb = data;
+            data = null;
+        } else if (typeof enc === "function") {
+            cb = enc;
+            enc = undefined;
+        }
+        if (cb !== undefined && typeof cb !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+        }
+        if (self._streamEnded) {
+            if (typeof cb === "function") {
+                scheduleMicrotask(() => cb(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "stream is destroyed")));
+            }
+            return self;
+        }
+        try {
+            if (data !== null && data !== undefined) self.update(data, enc);
+            self._streamEnded = true;
+            let out = finalizeFn();
+            if (out !== null && out !== undefined && self._streamOutput) {
+                out = concatCryptoBytes([self._streamOutput, out]);
+            }
+            self._streamOutput = out;
+            if (out !== null && out !== undefined) {
+                if (self._streamHandlers.data) {
+                    const dataHandler = self._streamHandlers.data;
+                    self._streamOutput = null;
+                    dataHandler(out);
+                }
+                if (self._pipeDest) {
+                    const dest = self._pipeDest;
+                    self._streamOutput = null;
+                    dest.write(out);
+                    if (typeof dest.end === "function") dest.end();
+                }
+            }
+            if (self._streamHandlers.finish) self._streamHandlers.finish();
+            if (self._streamHandlers.end) self._streamHandlers.end();
+        } catch (err) {
+            cryptoStreamFail(self, cb, err);
+            return self;
+        }
+        if (typeof cb === "function") scheduleMicrotask(() => cb());
+        return self;
+    }
+    function cryptoStreamRead(self) {
+        const out = self._streamOutput;
+        self._streamOutput = null;
+        return out === undefined ? null : out;
+    }
+    function cryptoStreamPipe(self, dest) {
+        self._pipeDest = dest;
+        if (self._streamOutput !== null && self._streamOutput !== undefined) {
+            const out = self._streamOutput;
+            self._streamOutput = null;
+            dest.write(out);
+            if (typeof dest.end === "function") dest.end();
+        }
+        return dest;
+    }
+    function cryptoStreamOn(self, event, callback) {
+        if (typeof callback !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+        }
+        self._streamHandlers[event] = callback;
+        return self;
+    }
+
     class Hash {
-        constructor(handle) {
-            this._handle = handle;
+        constructor(algorithmOrBrand, handle) {
+            if (algorithmOrBrand === HASH_BRAND) {
+                this._handle = handle;
+            } else {
+                this._handle = host.cryptoHashCreate(assertString(algorithmOrBrand, "algorithm"));
+            }
             this._digested = false;
+            initCryptoStreamShim(this);
+            registerCryptoHandle(this, "hash", this._handle);
         }
         update(data, inputEncoding) {
             if (this._digested) {
                 throw new makeError("Digest already called");
             }
-            host.cryptoHashUpdate(this._handle, toBytes(data, inputEncoding));
+            if (this._destroyed) {
+                throw makeNodeError(makeError, "ERR_STREAM_DESTROYED", "stream is destroyed");
+            }
+            const bytes = toBytes(data, inputEncoding);
+            host.cryptoHashUpdate(this._handle, bytes);
+            if (typeof data === "string") typedArrayFill(bytes, 0);
             return this;
         }
         digest(encoding) {
             if (this._digested) {
                 throw new makeError("Digest already called");
             }
+            const normalized = encoding === undefined || encoding === null || encoding === "buffer"
+                ? null
+                : normalizeEncoding(encoding);
             this._digested = true;
-            const bytes = host.cryptoHashDigest(this._handle);
-            if (encoding === undefined || encoding === null || encoding === "buffer") {
+            let bytes;
+            try {
+                bytes = host.cryptoHashDigest(this._handle);
+            } finally {
+                unregisterCryptoHandle(this);
+            }
+            if (normalized === null) {
                 return toBuffer(bytes);
             }
-            return host.bufferEncode(bytes, normalizeEncoding(encoding));
+            return host.bufferEncode(bytes, normalized);
         }
+        copy() {
+            if (this._digested || this._destroyed) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "Digest already called");
+            }
+            return new Hash(HASH_BRAND, host.cryptoHashClone(this._handle));
+        }
+        write(chunk, encoding, callback) {
+            return cryptoStreamWrite(this, chunk, encoding, callback);
+        }
+        end(chunk, encoding, callback) {
+            return cryptoStreamEnd(this, chunk, encoding, callback, () => this.digest());
+        }
+        read() {
+            return cryptoStreamRead(this);
+        }
+        pipe(dest) {
+            return cryptoStreamPipe(this, dest);
+        }
+        on(event, callback) {
+            return cryptoStreamOn(this, event, callback);
+        }
+        destroy(err, callback) {
+            if (!this._destroyed) {
+                this._destroyed = true;
+                unregisterCryptoHandle(this);
+                if (!this._digested && typeof host.cryptoHashClose === "function") {
+                    try { host.cryptoHashClose(this._handle); } catch {}
+                }
+            }
+            if (typeof callback === "function") scheduleMicrotask(() => callback(err || null));
+            return this;
+        }
+        close() {
+            return this.destroy();
+        }
+    }
+
+    function hmacKeyMaterial(key) {
+        if (key instanceof KeyObject) {
+            if (key.type !== "secret") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "createHmac key must be a secret KeyObject");
+            }
+            return keyMaterialBytes(key);
+        }
+        const slot = webCrypto?.getCryptoKeySlot?.(key);
+        if (slot) {
+            const tempKey = KeyObject.from(key);
+            try {
+                return copyKeyBytes(keyMaterialBytes(tempKey));
+            } finally {
+                tempKey.dispose();
+            }
+        }
+        return toBytes(key, "utf8");
+    }
+
+    class Hmac extends Hash {
+        constructor(algorithmOrBrand, keyOrHandle) {
+            if (algorithmOrBrand === HASH_BRAND) {
+                super(algorithmOrBrand, keyOrHandle);
+                return;
+            }
+            const material = hmacKeyMaterial(keyOrHandle);
+            // `hmacKeyMaterial` returns the stored bytes themselves for a
+            // KeyObject (never wipe those), a fresh copy for a CryptoKey
+            // or a string conversion (always wipe our copy).
+            const wipeMaterial = typeof keyOrHandle === "string"
+                || (!(keyOrHandle instanceof KeyObject) && !!webCrypto?.getCryptoKeySlot?.(keyOrHandle));
+            try {
+                super(HASH_BRAND, host.cryptoHmacCreate(assertString(algorithmOrBrand, "algorithm"), material));
+            } finally {
+                if (wipeMaterial) typedArrayFill(material, 0);
+            }
+        }
+    }
+
+    function cipherModeOf(algorithm) {
+        const lower = stringToLowerCase(algorithm);
+        if (lower === "chacha20-poly1305") return "chacha20-poly1305";
+        const dash = stringLastIndexOf(lower, "-");
+        return dash >= 0 ? stringSlice(lower, dash + 1) : lower;
+    }
+
+    function validateCcmPlaintextLength(value, ivLength) {
+        if (!numberIsInteger(value) || value < 0) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", `The property 'options.plaintextLength' is invalid. Received ${formatArgTypeReceived(value)}`);
+        }
+        if (ivLength >= 7 && ivLength <= 13) {
+            const ell = 15 - ivLength;
+            if (ell < 8 && value >= 2 ** (8 * ell)) {
+                throw makeNodeError(makeRangeError, "ERR_CRYPTO_INVALID_MESSAGELEN", "Invalid message length");
+            }
+        }
+        return value;
     }
 
     class CipherBase {
         constructor(isEncrypt, algorithm, key, iv, options) {
             const alg = assertString(algorithm, "algorithm");
-            const keyBytes = toBytes(key, "utf8");
-            const ivBytes = iv === null ? new makeUint8Array(0) : toBytes(iv, "utf8");
+            const mode = cipherModeOf(alg);
+            let authTagLength = 16;
+            let authTagLengthRequested = false;
+            let encoding = "utf8";
+            let plaintextLength;
             if (options !== undefined && options !== null) {
                 if (typeof options !== "object") {
                     throw new makeTypeError("options must be an object");
                 }
-                const authTagLength = ownOpt(options, "authTagLength");
-                if (authTagLength !== undefined && authTagLength !== 16) {
-                    throw makeNodeError(makeRangeError, "ERR_CRYPTO_INVALID_AUTH_TAG", "Invalid authentication tag length");
+                const requestedTagLength = ownOpt(options, "authTagLength");
+                if (requestedTagLength !== undefined) {
+                    authTagLengthRequested = true;
+                    // Per-mode tag policy: GCM {4, 8, 12..16} (SP 800-38D),
+                    // CCM even lengths {4, 6, .., 16}, ChaCha20-Poly1305
+                    // exactly 16 (RFC 8439 section 2.8).
+                    const tagValid = mode === "gcm"
+                        ? requestedTagLength === 4 || requestedTagLength === 8
+                            || (requestedTagLength >= 12 && requestedTagLength <= 16)
+                        : mode === "ccm"
+                            ? requestedTagLength >= 4 && requestedTagLength <= 16 && requestedTagLength % 2 === 0
+                            : mode === "chacha20-poly1305"
+                                ? requestedTagLength === 16
+                                : requestedTagLength >= 4 && requestedTagLength <= 16;
+                    if (!numberIsInteger(requestedTagLength) || !tagValid) {
+                        throw makeNodeError(makeTypeError, "ERR_CRYPTO_INVALID_AUTH_TAG", "Invalid authentication tag length");
+                    }
+                    authTagLength = requestedTagLength;
                 }
+                const requestedEncoding = ownOpt(options, "encoding");
+                if (requestedEncoding !== undefined && requestedEncoding !== null) {
+                    encoding = normalizeEncoding(requestedEncoding);
+                }
+                plaintextLength = ownOpt(options, "plaintextLength");
+            }
+            if (mode === "ccm" && !authTagLengthRequested) {
+                throw makeNodeError(makeTypeError, "ERR_CRYPTO_INVALID_AUTH_TAG", `authTagLength required for ${stringToLowerCase(alg)}`);
             }
             this._isEncrypt = isEncrypt;
+            this._algorithm = alg;
+            this._authTagLength = authTagLength;
+            this._ccmPlaintextLength = plaintextLength;
             this._finalized = false;
             this._authTag = null;
-            this._handle = host.cryptoCipherCreate(isEncrypt, alg, keyBytes, ivBytes, true);
+            this._inputLength = 0;
+            let keyObject = key;
+            let tempKeyObject = null;
+            if (!(keyObject instanceof KeyObject) && webCrypto?.getCryptoKeySlot?.(keyObject)) {
+                tempKeyObject = KeyObject.from(keyObject);
+                keyObject = tempKeyObject;
+            }
+            const keyBytes = keyObject instanceof KeyObject
+                ? keyMaterialBytes(keyObject)
+                : toBytes(keyObject, encoding);
+            const ivBytes = iv === null || iv === undefined
+                ? new makeUint8Array(0)
+                : iv instanceof KeyObject
+                    ? keyMaterialBytes(iv)
+                    : toBytes(iv, encoding);
+            this._ccmIvLength = taByteLengthOf(ivBytes);
+            if (mode === "ccm" && plaintextLength !== undefined) {
+                validateCcmPlaintextLength(plaintextLength, this._ccmIvLength);
+            }
+            try {
+                this._handle = host.cryptoCipherCreate(isEncrypt, alg, keyBytes, ivBytes, true, authTagLength);
+                if (mode === "ccm" && plaintextLength !== undefined) {
+                    try {
+                        host.cryptoCipherSetPlaintextLength(this._handle, plaintextLength);
+                    } catch (err) {
+                        try { host.cryptoCipherClose(this._handle); } catch {}
+                        throw err;
+                    }
+                }
+            } finally {
+                if (typeof key === "string") typedArrayFill(keyBytes, 0);
+                if (typeof iv === "string") typedArrayFill(ivBytes, 0);
+                if (tempKeyObject !== null) tempKeyObject.dispose();
+            }
+            initCryptoStreamShim(this);
+            registerCryptoHandle(this, "cipher", this._handle);
         }
         update(data, inputEncoding, outputEncoding) {
             if (this._finalized) {
                 throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "Cipher already finalized");
             }
-            const out = host.cryptoCipherUpdate(this._handle, toBytes(data, inputEncoding));
+            if (this._destroyed) {
+                throw makeNodeError(makeError, "ERR_STREAM_DESTROYED", "stream is destroyed");
+            }
+            // Validate the output encoding before consuming any input, so a
+            // failed call never advances cipher state.
+            const outEncoding = outputEncoding !== undefined && outputEncoding !== null && outputEncoding !== "buffer"
+                ? normalizeEncoding(outputEncoding)
+                : null;
+            const inputBytes = toBytes(data, inputEncoding);
+            this._inputLength += taByteLengthOf(inputBytes);
+            let out;
+            try {
+                out = host.cryptoCipherUpdate(this._handle, inputBytes);
+            } finally {
+                if (typeof data === "string") typedArrayFill(inputBytes, 0);
+            }
             const bytes = out ? out : new makeUint8Array(0);
-            if (outputEncoding !== undefined && outputEncoding !== null && outputEncoding !== "buffer") {
-                return host.bufferEncode(bytes, normalizeEncoding(outputEncoding));
+            if (outEncoding !== null) {
+                return host.bufferEncode(bytes, outEncoding);
             }
             return toBuffer(bytes);
         }
@@ -3926,30 +4366,106 @@
             if (this._finalized) {
                 throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "Cipher already finalized");
             }
+            const outEncoding = outputEncoding !== undefined && outputEncoding !== null && outputEncoding !== "buffer"
+                ? normalizeEncoding(outputEncoding)
+                : null;
+            if (cipherModeOf(this._algorithm) === "ccm"
+                && this._ccmPlaintextLength !== undefined
+                && this._ccmPlaintextLength !== this._inputLength) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "Invalid plaintextLength for CCM");
+            }
             let res;
             try {
                 res = host.cryptoCipherFinal(this._handle);
             } finally {
                 this._finalized = true;
+                unregisterCryptoHandle(this);
             }
-            const bytes = res && res.data !== undefined ? res.data : res;
-            this._authTag = res && res.authTag ? res.authTag : null;
-            if (outputEncoding !== undefined && outputEncoding !== null && outputEncoding !== "buffer") {
-                return host.bufferEncode(bytes, normalizeEncoding(outputEncoding));
+            const bytes = res && ownOpt(res, "data") !== undefined ? ownOpt(res, "data") : res;
+            const resAuthTag = res ? ownOpt(res, "authTag") : undefined;
+            this._authTag = resAuthTag ? resAuthTag : null;
+            if (outEncoding !== null) {
+                return host.bufferEncode(bytes, outEncoding);
             }
             return toBuffer(bytes);
         }
         setAutoPadding(autoPadding = true) {
-            host.cryptoCipherSetPadding(this._handle, !!autoPadding);
+            const mode = cipherModeOf(this._algorithm);
+            if (mode === "cbc" || mode === "ecb") {
+                host.cryptoCipherSetPadding(this._handle, !!autoPadding);
+            }
             return this;
         }
-        setAAD(buffer) {
-            host.cryptoCipherSetAad(this._handle, toBytes(buffer, "utf8"));
+        setAAD(buffer, options) {
+            let encoding = "utf8";
+            let requestedPlaintextLength;
+            if (options !== undefined && options !== null) {
+                if (typeof options !== "object") {
+                    throw new makeTypeError("options must be an object");
+                }
+                const requestedEncoding = ownOpt(options, "encoding");
+                if (requestedEncoding !== undefined && requestedEncoding !== null) {
+                    encoding = normalizeEncoding(requestedEncoding);
+                }
+                requestedPlaintextLength = ownOpt(options, "plaintextLength");
+            }
+            const isCcm = cipherModeOf(this._algorithm) === "ccm";
+            // Stage the new length first; `this._ccmPlaintextLength` is
+            // only updated after both host calls succeed, so a failed
+            // setAAD never leaves JS state claiming a length the host
+            // never accepted.
+            let pendingPlaintextLength = this._ccmPlaintextLength;
+            if (isCcm) {
+                if (requestedPlaintextLength === undefined || requestedPlaintextLength === null) {
+                    throw makeNodeError(makeTypeError, "ERR_MISSING_ARGS", "options.plaintextLength required for CCM mode with AAD");
+                }
+                pendingPlaintextLength = validateCcmPlaintextLength(requestedPlaintextLength, this._ccmIvLength);
+            } else if (requestedPlaintextLength !== undefined) {
+                pendingPlaintextLength = requestedPlaintextLength;
+            }
+            const bytes = toBytes(buffer, encoding);
+            try {
+                if (isCcm) host.cryptoCipherSetPlaintextLength(this._handle, pendingPlaintextLength);
+                host.cryptoCipherSetAad(this._handle, bytes);
+                this._ccmPlaintextLength = pendingPlaintextLength;
+            } finally {
+                if (typeof buffer === "string") typedArrayFill(bytes, 0);
+            }
             return this;
+        }
+        write(chunk, encoding, callback) {
+            const result = cryptoStreamWrite(this, chunk, encoding, callback);
+            return result;
+        }
+        end(chunk, encoding, callback) {
+            return cryptoStreamEnd(this, chunk, encoding, callback, () => this.final());
+        }
+        read() {
+            return cryptoStreamRead(this);
+        }
+        pipe(dest) {
+            return cryptoStreamPipe(this, dest);
+        }
+        on(event, callback) {
+            return cryptoStreamOn(this, event, callback);
+        }
+        destroy(err, callback) {
+            if (!this._destroyed) {
+                this._destroyed = true;
+                unregisterCryptoHandle(this);
+                if (!this._finalized && typeof host.cryptoCipherClose === "function") {
+                    try { host.cryptoCipherClose(this._handle); } catch {}
+                }
+            }
+            if (typeof callback === "function") scheduleMicrotask(() => callback(err || null));
+            return this;
+        }
+        close() {
+            return this.destroy();
         }
     }
 
-    class Cipher extends CipherBase {
+    class Cipheriv extends CipherBase {
         constructor(algorithm, key, iv, options) {
             super(true, algorithm, key, iv, options);
         }
@@ -3957,16 +4473,21 @@
             if (!this._finalized || this._authTag === null) {
                 throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "Unable to get auth tag");
             }
-            return toBuffer(this._authTag.slice());
+            return toBuffer(uint8ViewSlice(this._authTag, 0, taByteLengthOf(this._authTag)));
         }
     }
 
-    class Decipher extends CipherBase {
+    class Decipheriv extends CipherBase {
         constructor(algorithm, key, iv, options) {
             super(false, algorithm, key, iv, options);
         }
         setAuthTag(buffer) {
-            host.cryptoCipherSetTag(this._handle, toBytes(buffer, "utf8"));
+            const bytes = toBytes(buffer, "utf8");
+            try {
+                host.cryptoCipherSetTag(this._handle, bytes);
+            } finally {
+                if (typeof buffer === "string") typedArrayFill(bytes, 0);
+            }
             return this;
         }
     }
@@ -3993,10 +4514,21 @@
                 maxmem = optMaxmem;
             }
         }
-        if (!numberIsInteger(nVal) || nVal <= 1 || (nVal & (nVal - 1)) !== 0) {
+        // Exact power-of-two test without 32-bit truncation: halve until
+        // odd; logN<31 is Node's bound (2^31 would overflow scrypt's N).
+        let logN = 0;
+        let nProbe = nVal;
+        let pow2 = numberIsInteger(nVal) && nVal > 1;
+        if (pow2) {
+            while (nProbe % 2 === 0) {
+                nProbe /= 2;
+                logN += 1;
+            }
+            pow2 = nProbe === 1 && logN < 31;
+        }
+        if (!pow2) {
             throw makeNodeError(makeRangeError, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", "N must be a power of 2 greater than 1");
         }
-        const logN = Math.round(Math.log2(nVal));
         if (!numberIsInteger(rVal) || rVal <= 0 || !numberIsInteger(pVal) || pVal <= 0) {
             throw makeNodeError(makeRangeError, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", "r and p must be positive integers");
         }
@@ -4043,10 +4575,10 @@
             min = minOrMax;
             max = maybeMax;
         }
-        if (typeof min !== "number" || !Number.isSafeInteger(min)) {
+        if (typeof min !== "number" || !bootNumberIsSafeInteger(min)) {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "min must be a safe integer");
         }
-        if (typeof max !== "number" || !Number.isSafeInteger(max)) {
+        if (typeof max !== "number" || !bootNumberIsSafeInteger(max)) {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "max must be a safe integer");
         }
         if (max <= min) {
@@ -4058,7 +4590,7 @@
         return { min, max };
     }
 
-    const cryptoConstants = Object.freeze({
+    const cryptoConstants = objectFreeze({
         OPENSSL_VERSION_NUMBER: 0x30000000,
         SSL_OP_ALL: 0x80000bff,
         SSL_OP_NO_SSLv2: 0x00000000,
@@ -4079,11 +4611,14 @@
         defaultCipherList: "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256",
     });
 
-    const SUPPORTED_HASHES = Object.freeze(["sha256", "sha384", "sha512"]);
+    const SUPPORTED_HASHES = objectFreeze(["sha1", "sha256", "sha384", "sha512"]);
 
     function randomBytesFn(size, callback) {
         if (!numberIsInteger(size) || size < 0) {
-            throw new makeRangeError("The value of \"size\" is out of range");
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "The value of \"size\" is out of range");
+        }
+        if (callback !== undefined && typeof callback !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
         }
         const buf = toBuffer(host.cryptoRandomBytes(size));
         if (typeof callback === "function") {
@@ -4093,14 +4628,52 @@
         return buf;
     }
 
-    function randomUUIDFn() {
+    function randomUUIDFn(options) {
+        if (options !== undefined && options !== null && typeof options !== "object") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
+        }
         return host.cryptoRandomUUID();
     }
 
-    function createHashFn(algorithm) {
-        return new Hash(host.cryptoHashCreate(assertString(algorithm, "algorithm")));
+    function randomUUIDv7Fn() {
+        const bytes = host.cryptoRandomBytes(16);
+        const time = dateNow();
+        bytes[0] = mathFloor(time / 281474976710656) & 0xff;
+        bytes[1] = mathFloor(time / 1099511627776) & 0xff;
+        bytes[2] = mathFloor(time / 4294967296) & 0xff;
+        bytes[3] = mathFloor(time / 16777216) & 0xff;
+        bytes[4] = mathFloor(time / 65536) & 0xff;
+        bytes[5] = mathFloor(time / 256) & 0xff;
+        bytes[6] = (bytes[6] & 0x0f) | 0x70;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const hex = host.bufferEncode(bytes, "hex");
+        return stringSlice(hex, 0, 8) + "-" + stringSlice(hex, 8, 12) + "-" + stringSlice(hex, 12, 16)
+            + "-" + stringSlice(hex, 16, 20) + "-" + stringSlice(hex, 20, 32);
     }
 
+    function getRandomValuesFn(array) {
+        const view = readViewSlice(array);
+        if (view === null) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"array\" argument must be a TypedArray");
+        }
+        const length = taByteLengthOf(view);
+        if (length > 65536) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "The \"array\" argument must not be longer than 65536 bytes");
+        }
+        if (length > 0) {
+            typedArraySet(view, host.cryptoRandomBytes(length));
+        }
+        return array;
+    }
+
+    function createHashFn(algorithm, options) {
+        if (options !== undefined && options !== null && typeof options !== "object") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
+        }
+        return new Hash(assertString(algorithm, "algorithm"));
+    }
+
+    const weakMapDelete = fnCallBind(WeakMap.prototype.delete);
     const KEY_OBJECT_BRAND = Symbol("keyObject");
     const keyObjectMaterial = new makeWeakMap();
     const keyObjectMeta = new makeWeakMap();
@@ -4220,7 +4793,7 @@
             const info = weakMapGet(keyObjectMeta, this)?.info;
             if (!info) return undefined;
             const result = { ...info.details };
-            if (hasOwn(result, "publicExponent")) result.publicExponent = BigInt(result.publicExponent);
+            if (hasOwn(result, "publicExponent")) result.publicExponent = BigIntCtor(result.publicExponent);
             return result;
         }
 
@@ -4238,10 +4811,9 @@
             if (meta.type === "secret") {
                 if (format === "jwk") return { kty: "oct", k: host.bufferEncode(stored, "base64url") };
                 if (format !== undefined && format !== "buffer") throw invalidKeyObject();
-                if (encoding === undefined || encoding === null || encoding === "buffer") {
-                    return toBuffer(copyKeyBytes(stored));
-                }
-                return host.bufferEncode(stored, normalizeEncoding(encoding));
+                // Secret exports always return the raw buffer; `encoding`
+                // is not a secret-key export concept in Node.
+                return toBuffer(copyKeyBytes(stored));
             }
             if (ownOpt(options, "cipher") !== undefined || ownOpt(options, "passphrase") !== undefined) {
                 throw makeNodeError(makeError, "ERR_CRYPTO_UNSUPPORTED_OPERATION", "encrypted PEM and DER are not supported");
@@ -4286,6 +4858,13 @@
             return webCrypto.makeAsymmetricCryptoKey(bytes, meta.info, name, !!extractable, keyUsages, target);
         }
 
+        dispose() {
+            const stored = weakMapGet(keyObjectMaterial, this);
+            if (stored) typedArrayFill(stored, 0);
+            weakMapDelete(keyObjectMaterial, this);
+            weakMapDelete(keyObjectMeta, this);
+        }
+
         equals(other) {
             if (!(other instanceof KeyObject)) {
                 throw makeNodeError(
@@ -4302,13 +4881,22 @@
         }
     }
 
+    if (typeof Symbol.dispose === "symbol") {
+        objectDefineProperty(KeyObject.prototype, Symbol.dispose, {
+            value: function dispose() { this.dispose(); },
+            configurable: true,
+        });
+    }
+
     function keyMaterialBytes(key, encoding) {
         if (key instanceof KeyObject) {
             const stored = weakMapGet(keyObjectMaterial, key);
             if (!stored) {
                 throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_KEY_OBJECT", "Invalid key object");
             }
-            return copyKeyBytes(stored);
+            // Host ops copy key bytes synchronously during the call, so
+            // passing the stored view avoids a second un-wiped copy.
+            return stored;
         }
         if (typeof key === "string") {
             return toBytes(key, encoding === undefined ? "utf8" : encoding);
@@ -4323,42 +4911,60 @@
             }
             return key;
         }
-        if (typeof key === "string" && (encoding === undefined || encoding === null)) {
-            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "encoding is required when the key is a string");
-        }
-        const bytes = typeof key === "string" ? toBytes(key, encoding) : toBytes(key, "utf8");
-        if (bytes.length === 0) {
-            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "secret key must not be empty");
-        }
-        return new KeyObject(KEY_OBJECT_BRAND, "secret", bytes);
+        const bytes = typeof key === "string" ? toBytes(key, encoding ?? "utf8") : toBytes(key, "utf8");
+        const keyObject = new KeyObject(KEY_OBJECT_BRAND, "secret", bytes);
+        if (typeof key === "string") typedArrayFill(bytes, 0);
+        return keyObject;
     }
 
     function createAsymmetricKey(key, expectedType, rejectPublicHandle = false) {
         const options = keyOptions(key);
         let material = ownOpt(options, "key");
-        if (webCrypto?.getCryptoKeySlot(material)) material = KeyObject.from(material);
+        // A temporary KeyObject converted from a CryptoKey is disposed
+        // on every path that does not return it to the caller.
+        let tempKeyObject = null;
+        const disposeTempKeyObject = () => {
+            if (tempKeyObject !== null) {
+                tempKeyObject.dispose();
+                tempKeyObject = null;
+            }
+        };
+        if (webCrypto?.getCryptoKeySlot(material)) {
+            tempKeyObject = KeyObject.from(material);
+            material = tempKeyObject;
+        }
         let meta = weakMapGet(keyObjectMeta, material);
         if (rejectPublicHandle && meta?.type === "public") {
+            disposeTempKeyObject();
             throw makeNodeError(makeTypeError, "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", "Expected a private KeyObject");
         }
         if (!meta) {
             const format = ownOpt(options, "format") ?? "pem";
             const type = ownOpt(options, "type");
             if (ownOpt(options, "passphrase") !== undefined) {
+                disposeTempKeyObject();
                 throw makeNodeError(makeError, "ERR_CRYPTO_UNSUPPORTED_OPERATION", "encrypted PEM and DER are not supported");
             }
-            if (format !== "pem" && format !== "jwk" && format !== "der") throw invalidKeyObject();
+            if (format !== "pem" && format !== "jwk" && format !== "der") {
+                disposeTempKeyObject();
+                throw invalidKeyObject();
+            }
             if (format === "der" && type !== "pkcs8" && type !== "spki" && type !== "pkcs1" && type !== "sec1") {
+                disposeTempKeyObject();
                 throw invalidKeyObject();
             }
             const input = format === "jwk" ? encodedJwk(material) : keyInputBytes(material);
+            disposeTempKeyObject();
             material = asymmetricKeyObject(asymmetricOp("import", { format: format === "der" ? type : format }, input));
             meta = weakMapGet(keyObjectMeta, material);
         }
         if (meta.type === expectedType) return material;
         if (meta.type === "private" && expectedType === "public") {
-            return asymmetricKeyObject(asymmetricOp("public", null, weakMapGet(keyObjectMaterial, material)));
+            const derived = asymmetricKeyObject(asymmetricOp("public", null, weakMapGet(keyObjectMaterial, material)));
+            disposeTempKeyObject();
+            return derived;
         }
+        disposeTempKeyObject();
         throw invalidKeyObject();
     }
 
@@ -4381,7 +4987,7 @@
         throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_DIGEST", "Invalid asymmetric digest");
     }
 
-    function nodeSignature(algorithm, data, inputKey, signature, verify, asynchronous = false) {
+    function nodeSignature(algorithm, data, inputKey, signature, verify, asynchronous = false, prehashed = false) {
         const source = keyOptions(inputKey);
         const key = createAsymmetricKey(source, verify ? "public" : "private");
         const meta = weakMapGet(keyObjectMeta, key);
@@ -4393,7 +4999,7 @@
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "invalid signature options");
         }
         const hash = algorithm == null && meta.asymmetricKeyType === "ed25519" ? null : nodeAsymmetricHash(algorithm);
-        const params = { hash, padding: padding === 6 ? "pss" : "pkcs1", saltLength, der: encoding === "der" };
+        const params = { hash, padding: padding === 6 ? "pss" : "pkcs1", saltLength, der: encoding === "der", prehash: !!prehashed };
         const bytes = weakMapGet(keyObjectMaterial, key);
         const op = verify ? "verify" : "sign";
         const convert = (result) => verify ? result[0] === 1 : toBuffer(result);
@@ -4434,48 +5040,125 @@
             (cb, valid) => cb(null, valid));
     }
 
-    function signatureBuilder(algorithm, verify) {
-        nodeAsymmetricHash(algorithm);
-        const chunks = [];
-        let length = 0;
-        let count = 0;
-        let finalized = false;
-        function assertOpen() {
-            if (finalized) throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "signature already finalized");
+    const MAX_SIGN_INPUT_BYTES = 1024 * 1024 * 1024;
+
+    function initSigner(self, algorithm, verify) {
+        self._verify = verify;
+        self._algorithm = algorithm;
+        self._hashName = nodeAsymmetricHash(algorithm);
+        self._hash = new Hash(HASH_BRAND, host.cryptoHashCreate(self._hashName));
+        self._inputLength = 0;
+        self._finalized = false;
+        initCryptoStreamShim(self);
+    }
+
+    function signerUpdate(self, data, encoding) {
+        if (self._finalized) {
+            throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "signature already finalized");
         }
-        function finish() {
-            assertOpen();
-            finalized = true;
-            const data = new makeUint8Array(length);
-            let position = 0;
-            for (let i = 0; i < count; i++) {
-                typedArraySet(data, chunks[i], position);
-                position += taByteLengthOf(chunks[i]);
+        if (self._destroyed) {
+            throw makeNodeError(makeError, "ERR_STREAM_DESTROYED", "stream is destroyed");
+        }
+        const input = toBytes(data, encoding ?? "utf8");
+        const size = taByteLengthOf(input);
+        if (self._inputLength + size > MAX_SIGN_INPUT_BYTES) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "signer input exceeds its buffer limit");
+        }
+        self._inputLength += size;
+        self._hash.update(input);
+        if (typeof data === "string") typedArrayFill(input, 0);
+        return self;
+    }
+
+    function signerFinish(self) {
+        if (self._finalized) {
+            throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "signature already finalized");
+        }
+        self._finalized = true;
+        return self._hash.digest();
+    }
+
+    class Sign {
+        constructor(algorithm) {
+            initSigner(this, algorithm, false);
+        }
+        update(data, encoding) {
+            return signerUpdate(this, data, encoding);
+        }
+        sign(key, encoding) {
+            const digest = signerFinish(this);
+            const sig = nodeSignature(this._algorithm, digest, key, undefined, false, false, true);
+            return encoding === undefined || encoding === null || encoding === "buffer" ? sig : host.bufferEncode(sig, normalizeEncoding(encoding));
+        }
+        write(chunk, encoding, callback) {
+            return cryptoStreamWrite(this, chunk, encoding, callback);
+        }
+        end(chunk, encoding, callback) {
+            return cryptoStreamEnd(this, chunk, encoding, callback, () => null);
+        }
+        read() {
+            return cryptoStreamRead(this);
+        }
+        pipe(dest) {
+            return cryptoStreamPipe(this, dest);
+        }
+        on(event, callback) {
+            return cryptoStreamOn(this, event, callback);
+        }
+        destroy(err, callback) {
+            if (!this._destroyed) {
+                this._destroyed = true;
+                if (this._hash && typeof this._hash.destroy === "function" && !this._finalized) {
+                    try { this._hash.destroy(); } catch {}
+                }
             }
-            chunks.length = 0;
-            return data;
+            if (typeof callback === "function") scheduleMicrotask(() => callback(err || null));
+            return this;
         }
-        const result = {
-            update(data, encoding) {
-                assertOpen();
-                const input = toBytes(data, encoding ?? "utf8");
-                const size = taByteLengthOf(input);
-                if (length + size > MAX_TO_BYTES || count >= 65536) {
-                    throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "signer input exceeds its buffer limit");
+        close() {
+            return this.destroy();
+        }
+    }
+
+    class Verify {
+        constructor(algorithm) {
+            initSigner(this, algorithm, true);
+        }
+        update(data, encoding) {
+            return signerUpdate(this, data, encoding);
+        }
+        verify(key, sig, encoding) {
+            const digest = signerFinish(this);
+            return nodeSignature(this._algorithm, digest, key, toBytes(sig, encoding ?? "utf8"), true, false, true);
+        }
+        write(chunk, encoding, callback) {
+            return cryptoStreamWrite(this, chunk, encoding, callback);
+        }
+        end(chunk, encoding, callback) {
+            return cryptoStreamEnd(this, chunk, encoding, callback, () => null);
+        }
+        read() {
+            return cryptoStreamRead(this);
+        }
+        pipe(dest) {
+            return cryptoStreamPipe(this, dest);
+        }
+        on(event, callback) {
+            return cryptoStreamOn(this, event, callback);
+        }
+        destroy(err, callback) {
+            if (!this._destroyed) {
+                this._destroyed = true;
+                if (this._hash && typeof this._hash.destroy === "function" && !this._finalized) {
+                    try { this._hash.destroy(); } catch {}
                 }
-                if (size !== 0) {
-                    defineDataProp(chunks, count++, copyKeyBytes(input));
-                    length += size;
-                }
-                return this;
-            },
-        };
-        if (verify) result.verify = (key, sig, encoding) => nodeSignature(algorithm, finish(), key, toBytes(sig, encoding ?? "utf8"), true);
-        else result.sign = (key, encoding) => {
-            const sig = nodeSignature(algorithm, finish(), key, undefined, false);
-            return encoding === undefined || encoding === "buffer" ? sig : host.bufferEncode(sig, normalizeEncoding(encoding));
-        };
-        return result;
+            }
+            if (typeof callback === "function") scheduleMicrotask(() => callback(err || null));
+            return this;
+        }
+        close() {
+            return this.destroy();
+        }
     }
 
     function nodeRsaCrypt(inputKey, input, encrypt) {
@@ -4548,20 +5231,19 @@
         return toBuffer(asymmetricOp("derive", null, privateKey, emptyCryptoBytes, publicKey));
     }
 
-    function createHmacFn(algorithm, key) {
-        const material = key instanceof KeyObject ? keyMaterialBytes(key) : toBytes(key, "utf8");
-        if (key instanceof KeyObject && key.type !== "secret") {
-            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "createHmac key must be a secret KeyObject");
+    function createHmacFn(algorithm, key, options) {
+        if (options !== undefined && options !== null && typeof options !== "object") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
         }
-        return new Hash(host.cryptoHmacCreate(assertString(algorithm, "algorithm"), material));
+        return new Hmac(algorithm, key);
     }
 
     function pbkdf2SyncFn(password, salt, iterations, keylen, digest) {
         if (!numberIsInteger(iterations) || iterations <= 0 || iterations > 0xffffffff) {
-            throw new makeRangeError("iterations must be a positive 32-bit integer");
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "iterations must be a positive 32-bit integer");
         }
         if (!numberIsInteger(keylen) || keylen < 0) {
-            throw new makeRangeError("keylen must be a non-negative integer");
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "keylen must be a non-negative integer");
         }
         const pwBytes = toBytes(password, "utf8");
         const saltBytes = toBytes(salt, "utf8");
@@ -4575,11 +5257,9 @@
         if (va === null || vb === null) {
             throw new makeTypeError("The \"buf1\" and \"buf2\" arguments must be TypedArray or DataView instances");
         }
-        const sa = new makeUint8Array(taByteLengthOf(va));
-        typedArraySet(sa, va);
-        const sb = new makeUint8Array(taByteLengthOf(vb));
-        typedArraySet(sb, vb);
-        return host.cryptoTimingSafeEqual(sa, sb);
+        const aBytes = isSharedArrayBuffer(taBufferOf(va)) ? copyUint8ArrayExact(va) : va;
+        const bBytes = isSharedArrayBuffer(taBufferOf(vb)) ? copyUint8ArrayExact(vb) : vb;
+        return host.cryptoTimingSafeEqual(aBytes, bBytes);
     }
 
     function scryptSyncFn(password, salt, keylen, options) {
@@ -4607,9 +5287,23 @@
         return outputEncoding === "buffer" ? h.digest() : h.digest(outputEncoding);
     }
 
-    function randomIntFn(minOrMax, maybeMax) {
-        const { min, max } = parseRandomIntRange(minOrMax, maybeMax);
-        return host.cryptoRandomInt(min, max);
+    function randomIntFn(minOrMax, maybeMax, maybeCallback) {
+        let callback = maybeCallback;
+        let maxArg = maybeMax;
+        if (typeof maybeMax === "function") {
+            callback = maybeMax;
+            maxArg = undefined;
+        }
+        if (callback !== undefined && typeof callback !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+        }
+        const { min, max } = parseRandomIntRange(minOrMax, maxArg);
+        const value = host.cryptoRandomInt(min, max);
+        if (typeof callback === "function") {
+            scheduleMicrotask(() => callback(null, value));
+            return undefined;
+        }
+        return value;
     }
 
     function randomFillSyncFn(buffer, offset, size) {
@@ -4637,6 +5331,1261 @@
         asymmetricOp, asymmetricOpAsync, asymmetricJson, encodedJwk, inspectAsymmetric,
     });
 
+    // -------------------------------------------------------------------------
+    // node:crypto additions: X509Certificate, ECDH, Diffie-Hellman, primes
+    // -------------------------------------------------------------------------
+
+    function invalidCertificate() {
+        return makeNodeError(makeTypeError, "ERR_CRYPTO_INVALID_KEY_OBJECT", "Invalid certificate");
+    }
+
+    function derReadLength(bytes, offset) {
+        if (offset >= bytes.length) throw invalidCertificate();
+        let length = bytes[offset];
+        let pos = offset + 1;
+        if (length < 0x80) return [length, pos];
+        const count = length & 0x7f;
+        if (count === 0 || count > 4 || pos + count > bytes.length) throw invalidCertificate();
+        // Canonical DER: long form must be minimal (no leading zero length
+        // octets, and lengths < 128 must use the short form).
+        if (bytes[pos] === 0) throw invalidCertificate();
+        length = 0;
+        for (let i = 0; i < count; i++) {
+            length = length * 256 + bytes[pos];
+            pos++;
+        }
+        if (length < 128) throw invalidCertificate();
+        return [length, pos];
+    }
+
+    function derReadTlv(bytes, offset, end) {
+        if (offset >= end || offset >= bytes.length) throw invalidCertificate();
+        const tag = bytes[offset];
+        const parsed = derReadLength(bytes, offset + 1);
+        const contentStart = parsed[1];
+        const contentEnd = contentStart + parsed[0];
+        if (contentEnd > end || contentEnd > bytes.length) throw invalidCertificate();
+        return { tag, contentStart, contentEnd, totalStart: offset, totalEnd: contentEnd };
+    }
+
+    function derChildren(bytes, tlv) {
+        const out = [];
+        let pos = tlv.contentStart;
+        while (pos < tlv.contentEnd) {
+            const child = derReadTlv(bytes, pos, tlv.contentEnd);
+            defineDataProp(out, out.length, child);
+            pos = child.totalEnd;
+        }
+        return out;
+    }
+
+    function derOidString(bytes, tlv) {
+        if (tlv.contentEnd <= tlv.contentStart) throw invalidCertificate();
+        // First subidentifier is a base-128 varint like the rest; a
+        // truncated final byte (continuation bit set at content end) or
+        // an overflowing arc is malformed DER.
+        let parts;
+        let value = 0;
+        let i = tlv.contentStart;
+        let firstDone = false;
+        while (i < tlv.contentEnd) {
+            if (value > 9007199254740991 / 128) throw invalidCertificate();
+            value = value * 128 + (bytes[i] & 0x7f);
+            i++;
+            if ((bytes[i - 1] & 0x80) === 0) {
+                if (!firstDone) {
+                    if (value < 80) {
+                        parts = [mathFloor(value / 40), value % 40];
+                    } else {
+                        parts = [2, value - 80];
+                    }
+                    firstDone = true;
+                } else {
+                    defineDataProp(parts, parts.length, value);
+                }
+                value = 0;
+            }
+        }
+        if (!firstDone || (bytes[tlv.contentEnd - 1] & 0x80) !== 0) throw invalidCertificate();
+        return arrayJoin(parts, ".");
+    }
+
+    const HEX_UPPER = "0123456789ABCDEF";
+    function bytesToUpperHex(bytes, start, end) {
+        let stripped = start;
+        while (stripped < end - 1 && bytes[stripped] === 0) stripped++;
+        let out = "";
+        for (let i = stripped; i < end; i++) {
+            out += stringSlice(HEX_UPPER, bytes[i] >> 4, (bytes[i] >> 4) + 1)
+                + stringSlice(HEX_UPPER, bytes[i] & 0x0f, (bytes[i] & 0x0f) + 1);
+        }
+        return out;
+    }
+
+    function derTimeToDate(bytes, tlv) {
+        const text = host.bufferEncode(uint8ViewSlice(bytes, tlv.contentStart, tlv.contentEnd), "utf8");
+        let year;
+        let pos;
+        if (tlv.tag === 0x17) {
+            const shortYear = bootNumberParseInt(stringSlice(text, 0, 2), 10);
+            year = shortYear < 50 ? 2000 + shortYear : 1900 + shortYear;
+            pos = 2;
+        } else {
+            year = bootNumberParseInt(stringSlice(text, 0, 4), 10);
+            pos = 4;
+        }
+        const month = bootNumberParseInt(stringSlice(text, pos, pos + 2), 10);
+        const day = bootNumberParseInt(stringSlice(text, pos + 2, pos + 4), 10);
+        const hour = bootNumberParseInt(stringSlice(text, pos + 4, pos + 6), 10);
+        const minute = bootNumberParseInt(stringSlice(text, pos + 6, pos + 8), 10);
+        const second = bootNumberParseInt(stringSlice(text, pos + 8, pos + 10), 10);
+        return new makeDate(dateUTC(year, month - 1, day, hour, minute, second));
+    }
+
+    const NODE_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    function pad2(value) {
+        return value < 10 ? "0" + value : "" + value;
+    }
+    function formatNodeDate(date) {
+        const day = dateGetUTCDate(date);
+        return NODE_MONTHS[dateGetUTCMonth(date)] + " " + (day < 10 ? " " : "") + day
+            + " " + pad2(dateGetUTCHours(date)) + ":" + pad2(dateGetUTCMinutes(date)) + ":" + pad2(dateGetUTCSeconds(date))
+            + " " + dateGetUTCFullYear(date) + " GMT";
+    }
+
+    const X509_NAME_TYPES = objectCreate(null);
+    X509_NAME_TYPES["2.5.4.3"] = "CN";
+    X509_NAME_TYPES["2.5.4.4"] = "SN";
+    X509_NAME_TYPES["2.5.4.5"] = "serialNumber";
+    X509_NAME_TYPES["2.5.4.6"] = "C";
+    X509_NAME_TYPES["2.5.4.7"] = "L";
+    X509_NAME_TYPES["2.5.4.8"] = "ST";
+    X509_NAME_TYPES["2.5.4.9"] = "street";
+    X509_NAME_TYPES["2.5.4.10"] = "O";
+    X509_NAME_TYPES["2.5.4.11"] = "OU";
+    X509_NAME_TYPES["2.5.4.41"] = "name";
+    X509_NAME_TYPES["2.5.4.42"] = "GN";
+    X509_NAME_TYPES["2.5.4.43"] = "initials";
+    X509_NAME_TYPES["2.5.4.46"] = "dnQualifier";
+    X509_NAME_TYPES["2.5.4.65"] = "pseudonym";
+    X509_NAME_TYPES["2.5.4.97"] = "organizationIdentifier";
+    X509_NAME_TYPES["1.2.840.113549.1.9.1"] = "emailAddress";
+    X509_NAME_TYPES["0.9.2342.19200300.100.1.25"] = "DC";
+    X509_NAME_TYPES["0.9.2342.19200300.100.1.1"] = "UID";
+
+    function derNameValueString(bytes, tlv) {
+        const slice = uint8ViewSlice(bytes, tlv.contentStart, tlv.contentEnd);
+        if (tlv.tag === 0x1e) {
+            // BMPString: UTF-16BE code units.
+            let out = "";
+            for (let i = 0; i + 1 < slice.length; i += 2) {
+                out += stringFromCharCode((slice[i] << 8) | slice[i + 1]);
+            }
+            return out;
+        }
+        if (tlv.tag === 0x14) {
+            return host.bufferEncode(slice, "latin1");
+        }
+        return host.bufferEncode(slice, "utf8");
+    }
+
+    function derEscapeDnValue(value) {
+        let out = "";
+        for (let i = 0; i < value.length; i++) {
+            const ch = stringSlice(value, i, i + 1);
+            const code = bootStringCharCodeAt(value, i);
+            if (code === 10) out += "\\n";
+            else if (code === 13) out += "\\r";
+            else if (code === 9) out += "\\t";
+            else if (code < 0x20 || code === 0x7f) {
+                out += "\\" + stringSlice(HEX_UPPER, code >> 4, (code >> 4) + 1) + stringSlice(HEX_UPPER, code & 0x0f, (code & 0x0f) + 1);
+            } else if (ch === "\\" || ch === "," || ch === "+" || ch === "\"" || ch === "<" || ch === ">" || ch === ";" || ch === "=") {
+                out += "\\" + ch;
+            } else if (i === 0 && ch === "#") {
+                out += "\\#";
+            } else if (i === 0 && ch === " ") {
+                out += "\\ ";
+            } else if (i === value.length - 1 && ch === " ") {
+                out += "\\ ";
+            } else {
+                out += ch;
+            }
+        }
+        return out;
+    }
+
+    // Structured DN: array of RDNs, each an array of { type, value } with
+    // raw (unescaped) values. String forms escape on render; the legacy
+    // object is built from these parts directly (no string splitting).
+    function derNameParts(bytes, tlv) {
+        const rdns = derChildren(bytes, tlv);
+        const out = [];
+        for (let i = 0; i < rdns.length; i++) {
+            const attributes = derChildren(bytes, rdns[i]);
+            const rdn = [];
+            for (let j = 0; j < attributes.length; j++) {
+                const pair = derChildren(bytes, attributes[j]);
+                if (pair.length !== 2) throw invalidCertificate();
+                const oid = derOidString(bytes, pair[0]);
+                const type = X509_NAME_TYPES[oid] !== undefined ? X509_NAME_TYPES[oid] : oid;
+                defineDataProp(rdn, rdn.length, { type, value: derNameValueString(bytes, pair[1]) });
+            }
+            defineDataProp(out, out.length, rdn);
+        }
+        return out;
+    }
+
+    function derNameToString(bytes, tlv) {
+        return derNamePartsToString(derNameParts(bytes, tlv));
+    }
+
+    function derNamePartsToString(rdns) {
+        const lines = [];
+        for (let i = 0; i < rdns.length; i++) {
+            const parts = [];
+            for (let j = 0; j < rdns[i].length; j++) {
+                defineDataProp(parts, parts.length, rdns[i][j].type + "=" + derEscapeDnValue(rdns[i][j].value));
+            }
+            defineDataProp(lines, lines.length, arrayJoin(parts, "+"));
+        }
+        return arrayJoin(lines, "\n");
+    }
+
+    // Pure-JS SHA-1 used only for X509 fingerprints. Inputs are capped at
+    // 1 MiB by the certificate size bound, so this stays bounded; the
+    // native digest surface deliberately excludes unkeyed SHA-1.
+    function sha1Pure(input) {
+        const bytes = input;
+        const bitLen = bytes.length * 8;
+        const paddedLen = (((bytes.length + 8) >> 6) + 1) << 6;
+        const msg = new makeUint8Array(paddedLen);
+        typedArraySet(msg, bytes);
+        msg[bytes.length] = 0x80;
+        const view = new NativeDataView(taBufferOf(msg), taByteOffsetOf(msg), paddedLen);
+        dvSetUint32(view, paddedLen - 4, bitLen >>> 0, false);
+        dvSetUint32(view, paddedLen - 8, mathFloor(bitLen / 4294967296) >>> 0, false);
+        let h0 = 0x67452301 | 0;
+        let h1 = 0xefcdab89 | 0;
+        let h2 = 0x98badcfe | 0;
+        let h3 = 0x10325476 | 0;
+        let h4 = 0xc3d2e1f0 | 0;
+        const w = new makeInt32Array(80);
+        for (let block = 0; block < paddedLen; block += 64) {
+            for (let i = 0; i < 16; i++) {
+                w[i] = dvGetInt32(view, block + i * 4, false);
+            }
+            for (let i = 16; i < 80; i++) {
+                const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+                w[i] = (x << 1) | (x >>> 31);
+            }
+            let a = h0;
+            let b = h1;
+            let c = h2;
+            let d = h3;
+            let e = h4;
+            for (let i = 0; i < 80; i++) {
+                let f;
+                let k;
+                if (i < 20) {
+                    f = (b & c) | (~b & d);
+                    k = 0x5a827999 | 0;
+                } else if (i < 40) {
+                    f = b ^ c ^ d;
+                    k = 0x6ed9eba1 | 0;
+                } else if (i < 60) {
+                    f = (b & c) | (b & d) | (c & d);
+                    k = 0x8f1bbcdc | 0;
+                } else {
+                    f = b ^ c ^ d;
+                    k = 0xca62c1d6 | 0;
+                }
+                const temp = (((a << 5) | (a >>> 27)) + f + e + k + w[i]) | 0;
+                e = d;
+                d = c;
+                c = (b << 30) | (b >>> 2);
+                b = a;
+                a = temp;
+            }
+            h0 = (h0 + a) | 0;
+            h1 = (h1 + b) | 0;
+            h2 = (h2 + c) | 0;
+            h3 = (h3 + d) | 0;
+            h4 = (h4 + e) | 0;
+        }
+        const out = new makeUint8Array(20);
+        const outView = new NativeDataView(taBufferOf(out), taByteOffsetOf(out), 20);
+        dvSetInt32(outView, 0, h0, false);
+        dvSetInt32(outView, 4, h1, false);
+        dvSetInt32(outView, 8, h2, false);
+        dvSetInt32(outView, 12, h3, false);
+        dvSetInt32(outView, 16, h4, false);
+        return out;
+    }
+
+    function fingerprintColonHex(digestBytes) {
+        const parts = [];
+        for (let i = 0; i < digestBytes.length; i++) {
+            defineDataProp(parts, parts.length,
+                stringSlice(HEX_UPPER, digestBytes[i] >> 4, (digestBytes[i] >> 4) + 1)
+                + stringSlice(HEX_UPPER, digestBytes[i] & 0x0f, (digestBytes[i] & 0x0f) + 1));
+        }
+        return arrayJoin(parts, ":");
+    }
+
+    const X509_SIG_ALGORITHMS = objectCreate(null);
+    X509_SIG_ALGORITHMS["1.2.840.113549.1.1.4"] = { name: "md5WithRSAEncryption", hash: null };
+    X509_SIG_ALGORITHMS["1.2.840.113549.1.1.5"] = { name: "sha1WithRSAEncryption", hash: "sha1" };
+    X509_SIG_ALGORITHMS["1.2.840.113549.1.1.11"] = { name: "sha256WithRSAEncryption", hash: "sha256" };
+    X509_SIG_ALGORITHMS["1.2.840.113549.1.1.12"] = { name: "sha384WithRSAEncryption", hash: "sha384" };
+    X509_SIG_ALGORITHMS["1.2.840.113549.1.1.13"] = { name: "sha512WithRSAEncryption", hash: "sha512" };
+    X509_SIG_ALGORITHMS["1.2.840.10045.4.1"] = { name: "ecdsa-with-SHA1", hash: "sha1" };
+    X509_SIG_ALGORITHMS["1.2.840.10045.4.3.1"] = { name: "ecdsa-with-SHA224", hash: null };
+    X509_SIG_ALGORITHMS["1.2.840.10045.4.3.2"] = { name: "ecdsa-with-SHA256", hash: "sha256" };
+    X509_SIG_ALGORITHMS["1.2.840.10045.4.3.3"] = { name: "ecdsa-with-SHA384", hash: "sha384" };
+    X509_SIG_ALGORITHMS["1.2.840.10045.4.3.4"] = { name: "ecdsa-with-SHA512", hash: "sha512" };
+    X509_SIG_ALGORITHMS["1.3.101.112"] = { name: "Ed25519", hash: null, ed25519: true };
+    X509_SIG_ALGORITHMS["1.3.101.113"] = { name: "Ed448", hash: null };
+
+    class X509Certificate {
+        constructor(input) {
+            let der;
+            if (typeof input === "string") {
+                if (input.length > 2 * 1024 * 1024) throw invalidCertificate();
+                const begin = stringIndexOf(input, "-----BEGIN CERTIFICATE-----");
+                const end = stringIndexOf(input, "-----END CERTIFICATE-----");
+                if (begin < 0 || end < 0) throw invalidCertificate();
+                const body = stringReplace(stringSlice(input, begin + 27, end), /\s+/g, "");
+                der = host.bufferDecode(body, "base64");
+            } else {
+                der = toZlibBytes(input, "utf8");
+            }
+            // Bound work before parsing/hashing: certificates over 1 MiB
+            // are rejected outright.
+            if (der.length > 1024 * 1024) throw invalidCertificate();
+            const bytes = copyKeyBytes(der);
+            const top = derReadTlv(bytes, 0, bytes.length);
+            if (top.tag !== 0x30 || top.totalEnd !== bytes.length) throw invalidCertificate();
+            const topChildren = derChildren(bytes, top);
+            if (topChildren.length !== 3) throw invalidCertificate();
+            const tbs = topChildren[0];
+            const sigAlg = topChildren[1];
+            const sigBits = topChildren[2];
+            if (tbs.tag !== 0x30 || sigAlg.tag !== 0x30 || sigBits.tag !== 0x03) throw invalidCertificate();
+            if (sigBits.contentEnd - sigBits.contentStart < 1 || bytes[sigBits.contentStart] !== 0) {
+                throw invalidCertificate();
+            }
+            const tbsChildren = derChildren(bytes, tbs);
+            let index = 0;
+            this.version = 1;
+            if (tbsChildren[0] !== undefined && tbsChildren[0].tag === 0xa0) {
+                const versionChildren = derChildren(bytes, tbsChildren[0]);
+                if (versionChildren.length !== 1 || versionChildren[0].tag !== 0x02
+                    || versionChildren[0].contentEnd - versionChildren[0].contentStart < 1) {
+                    throw invalidCertificate();
+                }
+                this.version = bytes[versionChildren[0].contentStart] + 1;
+                index = 1;
+            }
+            const serialTlv = tbsChildren[index++];
+            const tbsSigAlg = tbsChildren[index++];
+            const issuerTlv = tbsChildren[index++];
+            const validityTlv = tbsChildren[index++];
+            const subjectTlv = tbsChildren[index++];
+            const spkiTlv = tbsChildren[index++];
+            if (!serialTlv || !tbsSigAlg || !issuerTlv || !validityTlv || !subjectTlv || !spkiTlv) {
+                throw invalidCertificate();
+            }
+            const validityChildren = derChildren(bytes, validityTlv);
+            if (validityChildren.length !== 2) throw invalidCertificate();
+            const notBeforeDate = derTimeToDate(bytes, validityChildren[0]);
+            const notAfterDate = derTimeToDate(bytes, validityChildren[1]);
+            const sigAlgChildren = derChildren(bytes, sigAlg);
+            if (sigAlgChildren.length < 1 || sigAlgChildren[0].tag !== 0x06) throw invalidCertificate();
+            const signatureAlgorithmOid = derOidString(bytes, sigAlgChildren[0]);
+            const sigInfo = X509_SIG_ALGORITHMS[signatureAlgorithmOid];
+            let subjectAltName = "";
+            let ca = false;
+            const extensions = [];
+            for (let i = index; i < tbsChildren.length; i++) {
+                const child = tbsChildren[i];
+                if (child.tag !== 0xa3) continue;
+                const extSeqWrappers = derChildren(bytes, child);
+                if (extSeqWrappers.length !== 1 || extSeqWrappers[0].tag !== 0x30) continue;
+                const extList = derChildren(bytes, extSeqWrappers[0]);
+                for (let j = 0; j < extList.length; j++) {
+                    const extParts = derChildren(bytes, extList[j]);
+                    if (extParts.length < 2) continue;
+                    const extOid = derOidString(bytes, extParts[0]);
+                    let valueTlv = extParts[extParts.length - 1];
+                    if (valueTlv.tag !== 0x04) continue;
+                    let critical = false;
+                    if (extParts.length === 3) {
+                        if (extParts[1].tag !== 0x01 || extParts[1].contentEnd - extParts[1].contentStart < 1) continue;
+                        critical = bytes[extParts[1].contentStart] !== 0;
+                    }
+                    const extValue = copyKeyBytes(uint8ViewSlice(bytes, valueTlv.contentStart, valueTlv.contentEnd));
+                    defineDataProp(extensions, extensions.length, {
+                        oid: extOid,
+                        critical,
+                        value: toBuffer(extValue),
+                    });
+                    if (extOid === "2.5.29.17") {
+                        const sanSeq = derChildren(extValue, derReadTlv(extValue, 0, extValue.length));
+                        const names = [];
+                        for (let k = 0; k < sanSeq.length; k++) {
+                            const entry = sanSeq[k];
+                            const slice = uint8ViewSlice(extValue, entry.contentStart, entry.contentEnd);
+                            if (entry.tag === 0x82) {
+                                defineDataProp(names, names.length, "DNS:" + host.bufferEncode(slice, "utf8"));
+                            } else if (entry.tag === 0x81) {
+                                defineDataProp(names, names.length, host.bufferEncode(slice, "utf8"));
+                            } else if (entry.tag === 0x86) {
+                                defineDataProp(names, names.length, "URI:" + host.bufferEncode(slice, "utf8"));
+                            } else if (entry.tag === 0x87) {
+                                if (slice.length === 4) {
+                                    defineDataProp(names, names.length, "IP Address:" + slice[0] + "." + slice[1] + "." + slice[2] + "." + slice[3]);
+                                } else if (slice.length === 16) {
+                                    const groups = [];
+                                    for (let g = 0; g < 8; g++) {
+                                        defineDataProp(groups, groups.length, numberToString((slice[g * 2] << 8) | slice[g * 2 + 1], 16));
+                                    }
+                                    defineDataProp(names, names.length, "IP Address:" + arrayJoin(groups, ":"));
+                                }
+                            }
+                        }
+                        subjectAltName = arrayJoin(names, ", ");
+                    } else if (extOid === "2.5.29.19") {
+                        const bcSeq = derChildren(extValue, derReadTlv(extValue, 0, extValue.length));
+                        if (bcSeq.length > 0 && bcSeq[0].tag === 0x01
+                            && bcSeq[0].contentEnd - bcSeq[0].contentStart >= 1) {
+                            ca = extValue[bcSeq[0].contentStart] !== 0;
+                        }
+                    }
+                }
+            }
+            this._der = bytes;
+            this._tbsBytes = copyKeyBytes(uint8ViewSlice(bytes, tbs.totalStart, tbs.totalEnd));
+            this._signatureBytes = copyKeyBytes(uint8ViewSlice(bytes, sigBits.contentStart + 1, sigBits.contentEnd));
+            this._issuerDer = copyKeyBytes(uint8ViewSlice(bytes, issuerTlv.totalStart, issuerTlv.totalEnd));
+            this._subjectDer = copyKeyBytes(uint8ViewSlice(bytes, subjectTlv.totalStart, subjectTlv.totalEnd));
+            this._spkiBytes = copyKeyBytes(uint8ViewSlice(bytes, spkiTlv.totalStart, spkiTlv.totalEnd));
+            this._sigAlgDer = copyKeyBytes(uint8ViewSlice(bytes, sigAlg.totalStart, sigAlg.totalEnd));
+            this._tbsSigAlgDer = copyKeyBytes(uint8ViewSlice(bytes, tbsSigAlg.totalStart, tbsSigAlg.totalEnd));
+            this._subjectParts = derNameParts(bytes, subjectTlv);
+            this._issuerParts = derNameParts(bytes, issuerTlv);
+            this._sigInfo = sigInfo === undefined ? null : sigInfo;
+            this._publicKey = null;
+            this.subject = derNamePartsToString(this._subjectParts);
+            this.issuer = derNamePartsToString(this._issuerParts);
+            this.subjectAltName = subjectAltName;
+            this.serialNumber = bytesToUpperHex(bytes, serialTlv.contentStart, serialTlv.contentEnd);
+            this.validFrom = formatNodeDate(notBeforeDate);
+            this.validTo = formatNodeDate(notAfterDate);
+            this.validFromDate = notBeforeDate;
+            this.validToDate = notAfterDate;
+            this.notBefore = this.validFrom;
+            this.notAfter = this.validTo;
+            this.fingerprint = fingerprintColonHex(sha1Pure(bytes));
+            this.fingerprint256 = fingerprintColonHex(createHashFn("sha256").update(bytes).digest());
+            this.fingerprint512 = fingerprintColonHex(createHashFn("sha512").update(bytes).digest());
+            this.signatureAlgorithmOid = signatureAlgorithmOid;
+            this.signatureAlgorithm = sigInfo === undefined ? signatureAlgorithmOid : sigInfo.name;
+            this.extensions = extensions;
+            this.ca = ca;
+            this.raw = toBuffer(copyKeyBytes(bytes));
+            this.tbs = toBuffer(copyKeyBytes(this._tbsBytes));
+            this.signature = toBuffer(copyKeyBytes(this._signatureBytes));
+        }
+        get publicKey() {
+            if (this._publicKey === null) {
+                this._publicKey = createPublicKeyFn({ key: this._spkiBytes, format: "der", type: "spki" });
+            }
+            return this._publicKey;
+        }
+        checkIssuedBy(other) {
+            if (!(other instanceof X509Certificate)) return false;
+            if (this._issuerDer.length !== other._subjectDer.length) return false;
+            for (let i = 0; i < this._issuerDer.length; i++) {
+                if (this._issuerDer[i] !== other._subjectDer[i]) return false;
+            }
+            return this.verify(other.publicKey);
+        }
+        checkIssued(other) {
+            return this.checkIssuedBy(other);
+        }
+        checkPrivateKey(privateKey) {
+            const priv = createPrivateKeyFn(privateKey);
+            const derived = asymmetricOp("public", null, weakMapGet(keyObjectMaterial, priv));
+            if (derived.length !== this._spkiBytes.length) return false;
+            for (let i = 0; i < derived.length; i++) {
+                if (derived[i] !== this._spkiBytes[i]) return false;
+            }
+            return true;
+        }
+        verify(publicKey) {
+            // RFC 5280 section 4.1.1.2: tbsCertificate.signature must equal
+            // the outer Certificate.signatureAlgorithm DER.
+            if (this._tbsSigAlgDer.length !== this._sigAlgDer.length) return false;
+            for (let i = 0; i < this._sigAlgDer.length; i++) {
+                if (this._tbsSigAlgDer[i] !== this._sigAlgDer[i]) return false;
+            }
+            const info = this._sigInfo;
+            if (info === null || info.hash === null && !info.ed25519) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_UNSUPPORTED_OPERATION", "unsupported certificate signature algorithm");
+            }
+            if (info.ed25519) {
+                return nodeSignature(null, this._tbsBytes, publicKey, this._signatureBytes, true);
+            }
+            return nodeSignature(info.hash, this._tbsBytes, publicKey, this._signatureBytes, true);
+        }
+        toString() {
+            const b64 = host.bufferEncode(this._der, "base64");
+            let out = "-----BEGIN CERTIFICATE-----\n";
+            for (let i = 0; i < b64.length; i += 64) {
+                out += stringSlice(b64, i, i + 64) + "\n";
+            }
+            return out + "-----END CERTIFICATE-----\n";
+        }
+        toLegacyObject() {
+            const nameObject = (rdns) => {
+                const obj = {};
+                for (let i = 0; i < rdns.length; i++) {
+                    for (let j = 0; j < rdns[i].length; j++) {
+                        defineDataProp(obj, rdns[i][j].type, rdns[i][j].value);
+                    }
+                }
+                return obj;
+            };
+            const legacy = {};
+            defineDataProp(legacy, "subject", nameObject(this._subjectParts));
+            defineDataProp(legacy, "issuer", nameObject(this._issuerParts));
+            defineDataProp(legacy, "subjectaltname", this.subjectAltName);
+            defineDataProp(legacy, "notBefore", this.validFrom);
+            defineDataProp(legacy, "notAfter", this.validTo);
+            defineDataProp(legacy, "serialNumber", this.serialNumber);
+            return legacy;
+        }
+        toJSON() {
+            return this.toLegacyObject();
+        }
+    }
+
+    class Certificate extends X509Certificate {}
+
+    function normalizeEcCurveName(name) {
+        const lower = stringToLowerCase(name);
+        if (lower === "prime256v1" || lower === "secp256r1" || lower === "p-256") return "P-256";
+        if (lower === "secp384r1" || lower === "p-384") return "P-384";
+        if (lower === "secp521r1" || lower === "p-521") return "P-521";
+        throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_CURVE", "Invalid EC curve name");
+    }
+
+    const EC_CURVE_SIZES = objectCreate(null);
+    EC_CURVE_SIZES["P-256"] = 32;
+    EC_CURVE_SIZES["P-384"] = 48;
+    EC_CURVE_SIZES["P-521"] = 66;
+
+    const EC_SPKI_PREFIXES = objectCreate(null);
+    EC_SPKI_PREFIXES["P-256"] = "3059301306072a8648ce3d020106082a8648ce3d030107034200";
+    EC_SPKI_PREFIXES["P-384"] = "3076301006072a8648ce3d020106052b81040022036200";
+    EC_SPKI_PREFIXES["P-521"] = "30819b301006072a8648ce3d020106052b8104002303818600";
+
+    function ecPointFromJwk(jwk) {
+        const size = EC_CURVE_SIZES[jwk.crv];
+        const pad = (hex) => {
+            const bytes = host.bufferDecode(hex, "base64url");
+            if (bytes.length === size) return bytes;
+            const out = new makeUint8Array(size);
+            typedArraySet(out, bytes, size - bytes.length);
+            return out;
+        };
+        const point = new makeUint8Array(1 + size * 2);
+        point[0] = 4;
+        typedArraySet(point, pad(jwk.x), 1);
+        typedArraySet(point, pad(jwk.y), size + 1);
+        return point;
+    }
+
+    function ecSpkiFromPoint(curve, point) {
+        const prefix = host.bufferDecode(EC_SPKI_PREFIXES[curve], "hex");
+        const out = new makeUint8Array(prefix.length + point.length);
+        typedArraySet(out, prefix, 0);
+        typedArraySet(out, point, prefix.length);
+        return out;
+    }
+
+    function ecPublicKeyObjectFromPoint(curve, point) {
+        return createPublicKeyFn({ key: ecSpkiFromPoint(curve, point), format: "der", type: "spki" });
+    }
+
+    function bigintFromBytes(bytes) {
+        let value = 0n;
+        for (let i = 0; i < bytes.length; i++) {
+            value = (value << 8n) | BigIntCtor(bytes[i]);
+        }
+        return value;
+    }
+
+    function bigintToBytes(value) {
+        if (value === 0n) return new makeUint8Array(0);
+        let hex = bigIntToString(value, 16);
+        if (hex.length % 2 !== 0) hex = "0" + hex;
+        return host.bufferDecode(hex, "hex");
+    }
+
+    function bigintBitLength(value) {
+        return value === 0n ? 0 : bigIntToString(value, 2).length;
+    }
+
+    function modPowBigInt(base, exponent, modulus) {
+        let result = 1n;
+        let b = base % modulus;
+        let e = exponent;
+        while (e > 0n) {
+            if ((e & 1n) !== 0n) result = (result * b) % modulus;
+            e >>= 1n;
+            if (e > 0n) b = (b * b) % modulus;
+        }
+        return result;
+    }
+
+    function compressEcPoint(curve, point) {
+        const size = EC_CURVE_SIZES[curve];
+        if (point.length !== 1 + size * 2 || point[0] !== 4) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "point must be an uncompressed EC point");
+        }
+        const yLast = point[point.length - 1];
+        const out = new makeUint8Array(1 + size);
+        out[0] = (yLast & 1) !== 0 ? 3 : 2;
+        typedArraySet(out, uint8ViewSlice(point, 1, 1 + size), 1);
+        return out;
+    }
+
+    class ECDH {
+        constructor(curveName) {
+            this._curve = normalizeEcCurveName(assertString(curveName, "curveName"));
+            this._privateKey = null;
+            this._publicPoint = null;
+        }
+        generateKeys(encoding, compressed) {
+            const pair = generateKeyPairSyncFn("ec", { namedCurve: this._curve });
+            this._privateKey = pair.privateKey;
+            this._publicPoint = ecPointFromJwk(pair.publicKey.export({ format: "jwk" }));
+            return this.getPublicKey(encoding, compressed);
+        }
+        getPublicKey(encoding, compressed) {
+            if (this._publicPoint === null) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "ECDH keys not generated");
+            }
+            const size = EC_CURVE_SIZES[this._curve];
+            const isCompressed = this._publicPoint.length === 1 + size;
+            let point = this._publicPoint;
+            if (compressed && !isCompressed) {
+                point = compressEcPoint(this._curve, point);
+            } else if (!compressed && isCompressed) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_UNSUPPORTED_OPERATION", "decompressing ECDH points is not supported");
+            }
+            if (encoding === undefined || encoding === null || encoding === "buffer") return toBuffer(point);
+            return host.bufferEncode(point, normalizeEncoding(encoding));
+        }
+        getPrivateKey(encoding) {
+            if (this._privateKey === null) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "ECDH keys not generated");
+            }
+            const jwk = this._privateKey.export({ format: "jwk" });
+            const scalar = host.bufferDecode(jwk.d, "base64url");
+            if (encoding === undefined || encoding === null || encoding === "buffer") return toBuffer(scalar);
+            return host.bufferEncode(scalar, normalizeEncoding(encoding));
+        }
+        setPublicKey(key, encoding) {
+            // Accept raw points (string/bytes) and KeyObject/key-descriptor
+            // public keys. Raw compressed points are validated by import.
+            let rawPoint;
+            if (key instanceof KeyObject || (key !== null && typeof key === "object" && !bootArrayBufferIsView(key) && !(key instanceof makeArrayBuffer))) {
+                rawPoint = ecPointFromJwk(createPublicKeyFn(key).export({ format: "jwk" }));
+            } else {
+                rawPoint = toBytes(key, encoding ?? "utf8");
+            }
+            ecPublicKeyObjectFromPoint(this._curve, rawPoint);
+            this._publicPoint = rawPoint;
+            return this;
+        }
+        setPrivateKey(key) {
+            this._privateKey = createPrivateKeyFn(key);
+            this._publicPoint = ecPointFromJwk(
+                createPublicKeyFn(this._privateKey).export({ format: "jwk" }),
+            );
+            return this;
+        }
+        computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
+            if (this._privateKey === null) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "ECDH keys not generated");
+            }
+            let spki;
+            if (otherPublicKey instanceof KeyObject) {
+                spki = weakMapGet(keyObjectMaterial, createPublicKeyFn(otherPublicKey));
+            } else if (typeof otherPublicKey === "string") {
+                const point = toBytes(otherPublicKey, inputEncoding ?? "utf8");
+                spki = ecSpkiFromPoint(this._curve, point);
+            } else {
+                const point = toBytes(otherPublicKey, inputEncoding ?? "utf8");
+                spki = ecSpkiFromPoint(this._curve, point);
+            }
+            const secret = asymmetricOp("derive", null, weakMapGet(keyObjectMaterial, this._privateKey), emptyCryptoBytes, spki);
+            if (outputEncoding === undefined || outputEncoding === null || outputEncoding === "buffer") {
+                return toBuffer(secret);
+            }
+            return host.bufferEncode(secret, normalizeEncoding(outputEncoding));
+        }
+    }
+
+    function createECDHFn(curveName) {
+        return new ECDH(curveName);
+    }
+
+    // Constant-time native modular exponentiation (Montgomery) for DH:
+    // exponent bits never drive JS BigInt variable-time loops.
+    function dhModPowNative(base, exponent, modulus) {
+        const result = asymmetricOp("dhModPow", null, bigintToBytes(base), bigintToBytes(exponent), bigintToBytes(modulus));
+        return bigintFromBytes(result);
+    }
+
+    function nativePrimeCheck(value) {
+        if (value < 2n) return false;
+        return asymmetricOp("primeCheck", null, bigintToBytes(value))[0] === 1;
+    }
+
+    function gcdBigInt(a, b) {
+        let x = a < 0n ? -a : a;
+        let y = b < 0n ? -b : b;
+        while (y !== 0n) {
+            const t = x % y;
+            x = y;
+            y = t;
+        }
+        return x;
+    }
+
+    function dhToBigInt(value, name) {
+        if (typeof value === "bigint") return value;
+        if (typeof value === "number") {
+            if (!numberIsInteger(value) || value < 0) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must be a valid integer`);
+            }
+            return BigIntCtor(value);
+        }
+        if (typeof value === "string") {
+            return bigintFromBytes(toBytes(value, "latin1"));
+        }
+        if (value instanceof KeyObject) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must not be a KeyObject`);
+        }
+        return bigintFromBytes(toBytes(value, "utf8"));
+    }
+
+    function dhEncode(value, encoding) {
+        const bytes = bigintToBytes(value);
+        if (encoding === undefined || encoding === null || encoding === "buffer") return toBuffer(bytes);
+        return host.bufferEncode(bytes, normalizeEncoding(encoding));
+    }
+
+    // OpenSSL DH_check-style bitmask: DH_CHECK_P_NOT_PRIME=1,
+    // DH_CHECK_P_NOT_SAFE_PRIME=2, DH_UNABLE_TO_CHECK_GENERATOR=4,
+    // DH_NOT_SUITABLE_GENERATOR=8. Built-in MODP groups report 0.
+    function dhVerifyError(p, g, dh) {
+        let flags = 0;
+        const pPrime = nativePrimeCheck(p);
+        if (!pPrime) {
+            dh._safePrime = false;
+            flags |= 1;
+            flags |= 4;
+            return flags;
+        }
+        const q = (p - 1n) / 2n;
+        const safePrime = nativePrimeCheck(q);
+        dh._safePrime = safePrime;
+        if (!safePrime) {
+            flags |= 2;
+        } else if (g >= p - 1n || dhModPowNative(g, q, p) !== 1n) {
+            flags |= 8;
+        }
+        if (g < 2n || g >= p) flags |= 8;
+        return flags;
+    }
+
+    class DiffieHellman {
+        constructor(prime, generator, fromGroup = false) {
+            const p = dhToBigInt(prime, "prime");
+            const g = generator === undefined ? 2n : dhToBigInt(generator, "generator");
+            if (p < 2n || g < 2n || g >= p || bigintBitLength(p) < 32) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "Invalid DH parameters");
+            }
+            if (bigintBitLength(p) > 8192) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "DH prime exceeds 8192 bits");
+            }
+            this._prime = p;
+            this._generator = g;
+            this._privateKey = null;
+            this._publicKey = null;
+            this._safePrime = fromGroup ? true : null;
+            this.verifyError = fromGroup ? 0 : dhVerifyError(p, g, this);
+        }
+        generateKeys(encoding) {
+            const byteLength = mathFloor((bigintBitLength(this._prime) + 7) / 8);
+            let priv = 0n;
+            while (priv < 2n || priv >= this._prime - 1n) {
+                priv = bigintFromBytes(host.cryptoRandomBytes(byteLength));
+            }
+            this._privateKey = priv;
+            this._publicKey = dhModPowNative(this._generator, priv, this._prime);
+            return dhEncode(this._publicKey, encoding);
+        }
+        computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
+            if (this._privateKey === null) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "DiffieHellman keys not generated");
+            }
+            const peer = typeof otherPublicKey === "string"
+                ? bigintFromBytes(toBytes(otherPublicKey, inputEncoding ?? "utf8"))
+                : dhToBigInt(otherPublicKey, "otherPublicKey");
+            if (peer < 2n || peer >= this._prime - 1n) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "Invalid other public key");
+            }
+            if (this._safePrime === null) {
+                this._safePrime = nativePrimeCheck((this._prime - 1n) / 2n);
+            }
+            if (this._safePrime && dhModPowNative(peer, (this._prime - 1n) / 2n, this._prime) !== 1n) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "Invalid other public key");
+            }
+            const secret = dhModPowNative(peer, this._privateKey, this._prime);
+            return dhEncode(secret, outputEncoding);
+        }
+        getPublicKey(encoding) {
+            if (this._publicKey === null) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "DiffieHellman keys not generated");
+            }
+            return dhEncode(this._publicKey, encoding);
+        }
+        getPrivateKey(encoding) {
+            if (this._privateKey === null) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "DiffieHellman keys not generated");
+            }
+            return dhEncode(this._privateKey, encoding);
+        }
+        setPublicKey(key, encoding) {
+            this._publicKey = typeof key === "string"
+                ? bigintFromBytes(toBytes(key, encoding ?? "utf8"))
+                : dhToBigInt(key, "publicKey");
+            return this;
+        }
+        setPrivateKey(key, encoding) {
+            const priv = typeof key === "string"
+                ? bigintFromBytes(toBytes(key, encoding ?? "utf8"))
+                : dhToBigInt(key, "privateKey");
+            if (priv <= 1n || priv >= this._prime - 1n) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Invalid private key");
+            }
+            this._privateKey = priv;
+            this._publicKey = dhModPowNative(this._generator, priv, this._prime);
+            return this;
+        }
+        getPrimeKey(encoding) {
+            return dhEncode(this._prime, encoding);
+        }
+        getPrime(encoding) {
+            return dhEncode(this._prime, encoding);
+        }
+        getGenerator(encoding) {
+            return dhEncode(this._generator, encoding);
+        }
+    }
+
+    const MODP_GROUPS = objectCreate(null);
+    const MODP14_HEX =
+        "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74" +
+        "020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f1437" +
+        "4fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7ed" +
+        "ee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf05" +
+        "98da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb" +
+        "9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3b" +
+        "e39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf695581718" +
+        "3995497cea956ae515d2261898fa051015728e5a8aacaa68ffffffffffffffff";
+    MODP_GROUPS.modp14 = { prime: BigIntCtor("0x" + MODP14_HEX), generator: 2n };
+    const MODP15_HEX =
+        "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74" +
+        "020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f1437" +
+        "4fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7ed" +
+        "ee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf05" +
+        "98da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb" +
+        "9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3b" +
+        "e39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf695581718" +
+        "3995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33" +
+        "a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7" +
+        "abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864" +
+        "d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e2" +
+        "08e24fa074e5ab3143db5bfce0fd108e4b82d120a93ad2caffffffffffffffff";
+    MODP_GROUPS.modp15 = { prime: BigIntCtor("0x" + MODP15_HEX), generator: 2n };
+    const MODP16_HEX =
+        "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74" +
+        "020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f1437" +
+        "4fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7ed" +
+        "ee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf05" +
+        "98da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb" +
+        "9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3b" +
+        "e39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf695581718" +
+        "3995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33" +
+        "a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7" +
+        "abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864" +
+        "d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e2" +
+        "08e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d7" +
+        "88719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8" +
+        "dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2" +
+        "233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa9" +
+        "93b4ea988d8fddc186ffb7dc90a6c08f4df435c934063199ffffffffffffffff";
+    MODP_GROUPS.modp16 = { prime: BigIntCtor("0x" + MODP16_HEX), generator: 2n };
+    const MODP17_HEX =
+        "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74" +
+        "020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f1437" +
+        "4fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7ed" +
+        "ee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf05" +
+        "98da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb" +
+        "9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3b" +
+        "e39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf695581718" +
+        "3995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33" +
+        "a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7" +
+        "abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864" +
+        "d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e2" +
+        "08e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d7" +
+        "88719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8" +
+        "dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2" +
+        "233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa9" +
+        "93b4ea988d8fddc186ffb7dc90a6c08f4df435c93402849236c3fab4d27c7026" +
+        "c1d4dcb2602646dec9751e763dba37bdf8ff9406ad9e530ee5db382f413001ae" +
+        "b06a53ed9027d831179727b0865a8918da3edbebcf9b14ed44ce6cbaced4bb1b" +
+        "db7f1447e6cc254b332051512bd7af426fb8f401378cd2bf5983ca01c64b92ec" +
+        "f032ea15d1721d03f482d7ce6e74fef6d55e702f46980c82b5a84031900b1c9e" +
+        "59e7c97fbec7e8f323a97a7e36cc88be0f1d45b7ff585ac54bd407b22b4154aa" +
+        "cc8f6d7ebf48e1d814cc5ed20f8037e0a79715eef29be32806a1d58bb7c5da76" +
+        "f550aa3d8a1fbff0eb19ccb1a313d55cda56c9ec2ef29632387fe8d76e3c0468" +
+        "043e8f663f4860ee12bf2d5b0b7474d6e694f91e6dcc4024ffffffffffffffff";
+    MODP_GROUPS.modp17 = { prime: BigIntCtor("0x" + MODP17_HEX), generator: 2n };
+    const MODP18_HEX =
+        "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74" +
+        "020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f1437" +
+        "4fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7ed" +
+        "ee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf05" +
+        "98da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb" +
+        "9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3b" +
+        "e39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf695581718" +
+        "3995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33" +
+        "a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7" +
+        "abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864" +
+        "d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e2" +
+        "08e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d7" +
+        "88719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8" +
+        "dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2" +
+        "233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa9" +
+        "93b4ea988d8fddc186ffb7dc90a6c08f4df435c93402849236c3fab4d27c7026" +
+        "c1d4dcb2602646dec9751e763dba37bdf8ff9406ad9e530ee5db382f413001ae" +
+        "b06a53ed9027d831179727b0865a8918da3edbebcf9b14ed44ce6cbaced4bb1b" +
+        "db7f1447e6cc254b332051512bd7af426fb8f401378cd2bf5983ca01c64b92ec" +
+        "f032ea15d1721d03f482d7ce6e74fef6d55e702f46980c82b5a84031900b1c9e" +
+        "59e7c97fbec7e8f323a97a7e36cc88be0f1d45b7ff585ac54bd407b22b4154aa" +
+        "cc8f6d7ebf48e1d814cc5ed20f8037e0a79715eef29be32806a1d58bb7c5da76" +
+        "f550aa3d8a1fbff0eb19ccb1a313d55cda56c9ec2ef29632387fe8d76e3c0468" +
+        "043e8f663f4860ee12bf2d5b0b7474d6e694f91e6dbe115974a3926f12fee5e4" +
+        "38777cb6a932df8cd8bec4d073b931ba3bc832b68d9dd300741fa7bf8afc47ed" +
+        "2576f6936ba424663aab639c5ae4f5683423b4742bf1c978238f16cbe39d652d" +
+        "e3fdb8befc848ad922222e04a4037c0713eb57a81a23f0c73473fc646cea306b" +
+        "4bcbc8862f8385ddfa9d4b7fa2c087e879683303ed5bdd3a062b3cf5b3a278a6" +
+        "6d2a13f83f44f82ddf310ee074ab6a364597e899a0255dc164f31cc50846851d" +
+        "f9ab48195ded7ea1b1d510bd7ee74d73faf36bc31ecfa268359046f4eb879f92" +
+        "4009438b481c6cd7889a002ed5ee382bc9190da6fc026e479558e4475677e9aa" +
+        "9e3050e2765694dfc81f56e880b96e7160c980dd98edd3dfffffffffffffffff";
+    MODP_GROUPS.modp18 = { prime: BigIntCtor("0x" + MODP18_HEX), generator: 2n };
+
+    class DiffieHellmanGroup {
+        constructor(name) {
+            if (typeof name !== "string") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Group name must be a string");
+            }
+            const group = MODP_GROUPS[name];
+            if (group === undefined) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_UNKNOWN_DH_GROUP", "Unknown DH group");
+            }
+            this._dh = new DiffieHellman(group.prime, group.generator, true);
+            this.verifyError = 0;
+        }
+        generateKeys(encoding) {
+            return this._dh.generateKeys(encoding);
+        }
+        computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
+            return this._dh.computeSecret(otherPublicKey, inputEncoding, outputEncoding);
+        }
+        getPrime(encoding) {
+            return this._dh.getPrime(encoding);
+        }
+        getGenerator(encoding) {
+            return this._dh.getGenerator(encoding);
+        }
+        getPublicKey(encoding) {
+            return this._dh.getPublicKey(encoding);
+        }
+        getPrivateKey(encoding) {
+            return this._dh.getPrivateKey(encoding);
+        }
+    }
+
+    function createDiffieHellmanFn(prime, generator) {
+        return new DiffieHellman(prime, generator);
+    }
+
+    function createDiffieHellmanGroupFn(name) {
+        return new DiffieHellmanGroup(name);
+    }
+
+    function getDiffieHellmanFn(name) {
+        return new DiffieHellmanGroup(name);
+    }
+
+    const SMALL_PRIMES = [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n];
+
+    function isPrimeBigInt(n) {
+        if (n < 2n) return false;
+        for (let i = 0; i < SMALL_PRIMES.length; i++) {
+            const p = SMALL_PRIMES[i];
+            if (n === p) return true;
+            if (n % p === 0n) return false;
+        }
+        let d = n - 1n;
+        let r = 0n;
+        while ((d & 1n) === 0n) {
+            d >>= 1n;
+            r += 1n;
+        }
+        const bases = n < (1n << 64n)
+            ? SMALL_PRIMES
+            : null;
+        const runBase = (a) => {
+            let x = modPowBigInt(a, d, n);
+            if (x === 1n || x === n - 1n) return true;
+            for (let i = 1n; i < r; i++) {
+                x = (x * x) % n;
+                if (x === n - 1n) return true;
+            }
+            return false;
+        };
+        if (bases !== null) {
+            for (let i = 0; i < bases.length; i++) {
+                if (bases[i] < n && !runBase(bases[i])) return false;
+            }
+            return true;
+        }
+        const byteLength = mathFloor((bigintBitLength(n) + 7) / 8);
+        for (let i = 0; i < 16; i++) {
+            const a = 2n + (bigintFromBytes(host.cryptoRandomBytes(byteLength)) % (n - 3n));
+            if (!runBase(a)) return false;
+        }
+        return true;
+    }
+
+    function checkPrimeSyncFn(value) {
+        const n = dhToBigInt(value, "value");
+        if (bigintBitLength(n) > 8192) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "checkPrime input exceeds 8192 bits");
+        }
+        return nativePrimeCheck(n);
+    }
+
+    function checkPrimeFn(value, callback) {
+        if (typeof callback !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+        }
+        const result = checkPrimeSyncFn(value);
+        scheduleMicrotask(() => callback(null, result));
+        return undefined;
+    }
+
+    function generatePrimeSyncFn(size, options) {
+        if (!numberIsInteger(size) || size < 2) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "size must be a positive integer");
+        }
+        if (size > 8192) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "prime size too large");
+        }
+        const opts = options ?? {};
+        if (typeof opts !== "object") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
+        }
+        const safe = ownOpt(opts, "safe") === true;
+        const addValue = ownOpt(opts, "add");
+        const remValue = ownOpt(opts, "rem");
+        const hasAdd = addValue !== undefined;
+        const add = hasAdd ? dhToBigInt(addValue, "add") : 0n;
+        const rem = remValue === undefined ? 1n : dhToBigInt(remValue, "rem");
+        if (hasAdd && add <= 0n) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "add must be a positive integer");
+        }
+        if (rem < 0n) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "rem must be a non-negative integer");
+        }
+        if (safe && size < 3) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "size too small for a safe prime");
+        }
+        if (hasAdd) {
+            if (rem >= add) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "rem must be less than add");
+            }
+            if (add % 2n === 0n && rem % 2n === 0n) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "add and rem admit no odd candidate");
+            }
+            if (gcdBigInt(add, rem) > 1n) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "add and rem are not coprime");
+            }
+            const lo = 1n << BigIntCtor(size - 1);
+            const hi = 1n << BigIntCtor(size);
+            let first = lo + (((rem - (lo % add)) % add) + add) % add;
+            if (first < lo) first += add;
+            if (first >= hi) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "size too small for add/rem");
+            }
+            if (safe && rem === 1n && add > 2n) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "add/rem are incompatible with a safe prime");
+            }
+            if (safe && add % 4n === 0n && rem % 4n !== 3n) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "add/rem are incompatible with a safe prime");
+            }
+        }
+        const generated = asymmetricOp("primeGenerate", {
+            size,
+            safe,
+            add: hasAdd ? host.bufferEncode(bigintToBytes(add), "hex") : null,
+            rem: hasAdd ? host.bufferEncode(bigintToBytes(rem), "hex") : null,
+        });
+        return toArrayBufferCopy(bigintToBytes(bigintFromBytes(generated)));
+    }
+
+    function generatePrimeFn(size, options, callback) {
+        let opts = options;
+        let cb = callback;
+        if (typeof opts === "function") {
+            cb = opts;
+            opts = undefined;
+        }
+        if (typeof cb !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+        }
+        const result = generatePrimeSyncFn(size, opts);
+        scheduleMicrotask(() => cb(null, result));
+        return undefined;
+    }
+
+    function generateSecretKeyOfType(type, options) {
+        const opts = options ?? {};
+        if (typeof opts !== "object") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
+        }
+        if (type === "hmac") {
+            const bits = ownOpt(opts, "length") ?? 128;
+            if (!numberIsInteger(bits) || bits <= 0 || bits % 8 !== 0) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "length must be a positive multiple of 8");
+            }
+            return createSecretKeyFn(host.cryptoRandomBytes(bits / 8));
+        }
+        if (type === "aes") {
+            const bits = ownOpt(opts, "length") ?? 128;
+            if (bits !== 128 && bits !== 192 && bits !== 256) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "length must be one of 128, 192, 256");
+            }
+            return createSecretKeyFn(host.cryptoRandomBytes(bits / 8));
+        }
+        throw makeNodeError(makeError, "ERR_CRYPTO_UNSUPPORTED_OPERATION", "generateKey type is not supported");
+    }
+
+    function generateKeySyncFn(type, options) {
+        return generateSecretKeyOfType(assertString(type, "type"), options);
+    }
+
+    function generateKeyFn(type, options, callback) {
+        let opts = options;
+        let cb = callback;
+        if (typeof opts === "function") {
+            cb = opts;
+            opts = undefined;
+        }
+        if (typeof cb !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+        }
+        const key = generateSecretKeyOfType(assertString(type, "type"), opts);
+        scheduleMicrotask(() => cb(null, key));
+        return undefined;
+    }
+
+    function nodeRsaRawCrypt(inputKey, input, encrypt) {
+        const options = keyOptions(inputKey);
+        const key = createAsymmetricKey(options, encrypt ? "private" : "public");
+        const padding = ownOpt(options, "padding") ?? 1;
+        if (padding !== 1) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "invalid RSA padding for privateEncrypt/publicDecrypt");
+        }
+        return toBuffer(asymmetricOp(
+            encrypt ? "privateEncrypt" : "publicDecrypt",
+            null,
+            weakMapGet(keyObjectMaterial, key),
+            toBytes(input, "utf8"),
+            emptyCryptoBytes,
+        ));
+    }
+
+    function unsupportedCryptoFn(name) {
+        return function unsupported() {
+            throw makeNodeError(makeError, "ERR_CRYPTO_UNSUPPORTED_OPERATION", `${name} is not supported in this build`);
+        };
+    }
+
+    const SUPPORTED_CIPHERS = objectFreeze([
+        "aes-128-cbc", "aes-192-cbc", "aes-256-cbc",
+        "aes-128-ccm", "aes-192-ccm", "aes-256-ccm",
+        "aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
+        "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+        "aes-128-ecb", "aes-192-ecb", "aes-256-ecb",
+        "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+        "chacha20-poly1305",
+    ]);
+    const SUPPORTED_CURVES = objectFreeze(["prime256v1", "secp384r1", "secp521r1", "X25519", "Ed25519"]);
+
+    function getCipherInfoFn(name) {
+        const requested = stringToLowerCase(assertString(name, "name"));
+        let found = null;
+        for (let i = 0; i < SUPPORTED_CIPHERS.length; i++) {
+            if (SUPPORTED_CIPHERS[i] === requested) {
+                found = SUPPORTED_CIPHERS[i];
+                break;
+            }
+        }
+        if (found === null) return undefined;
+        const isChaCha = found === "chacha20-poly1305";
+        const mode = isChaCha ? "stream" : stringSlice(found, stringLastIndexOf(found, "-") + 1);
+        const keyLength = isChaCha ? 32 : bootNumberParseInt(stringSlice(found, 4, 7), 10) / 8;
+        const info = {
+            mode,
+            name: mode === "gcm" || mode === "ccm" ? "id-" + found : found,
+            nid: 0,
+            keyLength,
+        };
+        if (mode === "cbc" || mode === "ecb") {
+            info.blockSize = 16;
+        } else if (!isChaCha) {
+            info.blockSize = 1;
+        }
+        if (mode === "cbc" || mode === "ctr" || mode === "cfb" || mode === "ofb") {
+            info.ivLength = 16;
+        } else if (mode === "gcm" || mode === "ccm" || isChaCha) {
+            info.ivLength = 12;
+        }
+        return info;
+    }
+
+
     const cryptoFields = {
         randomBytes: randomBytesFn,
         randomUUID: randomUUIDFn,
@@ -4645,10 +6594,10 @@
         pbkdf2Sync: pbkdf2SyncFn,
         timingSafeEqual: timingSafeEqualFn,
         createCipheriv(algorithm, key, iv, options) {
-            return new Cipher(algorithm, key, iv, options);
+            return new Cipheriv(algorithm, key, iv, options);
         },
         createDecipheriv(algorithm, key, iv, options) {
-            return new Decipher(algorithm, key, iv, options);
+            return new Decipheriv(algorithm, key, iv, options);
         },
         scryptSync: scryptSyncFn,
         hkdfSync: hkdfSyncFn,
@@ -4656,16 +6605,59 @@
         randomInt: randomIntFn,
         randomFillSync: randomFillSyncFn,
         getHashes() {
-            return SUPPORTED_HASHES.slice();
+            return bootArraySlice(SUPPORTED_HASHES);
         },
         webcrypto: webCrypto?.webcryptoMod,
+        subtle: webCrypto?.webcryptoMod?.subtle,
+        getRandomValues: getRandomValuesFn,
+        randomUUIDv7: randomUUIDv7Fn,
+        Hash,
+        Hmac,
+        Sign,
+        Verify,
+        Cipheriv,
+        Decipheriv,
+        X509Certificate,
+        Certificate,
+        ECDH,
+        createECDH: createECDHFn,
+        DiffieHellman,
+        createDiffieHellman: createDiffieHellmanFn,
+        DiffieHellmanGroup,
+        createDiffieHellmanGroup: createDiffieHellmanGroupFn,
+        getDiffieHellman: getDiffieHellmanFn,
+        checkPrime: checkPrimeFn,
+        checkPrimeSync: checkPrimeSyncFn,
+        generatePrime: generatePrimeFn,
+        generatePrimeSync: generatePrimeSyncFn,
+        generateKey: generateKeyFn,
+        generateKeySync: generateKeySyncFn,
+        getCiphers() {
+            return bootArraySlice(SUPPORTED_CIPHERS);
+        },
+        getCurves() {
+            return bootArraySlice(SUPPORTED_CURVES);
+        },
+        getCipherInfo: getCipherInfoFn,
+        getFips() {
+            return 0;
+        },
+        setFips(mode) {
+            if (!numberIsInteger(mode) || (mode !== 0 && mode !== 1)) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "mode must be 0 or 1");
+            }
+            return 0;
+        },
+        secureHeapUsed() {
+            return { total: 0, used: 0, utilization: null, min: 2 };
+        },
         constants: cryptoConstants,
         KeyObject,
         createSecretKey: createSecretKeyFn,
         createPrivateKey: createPrivateKeyFn,
         createPublicKey: createPublicKeyFn,
-        createSign: (algorithm) => signatureBuilder(algorithm, false),
-        createVerify: (algorithm) => signatureBuilder(algorithm, true),
+        createSign: (algorithm) => new Sign(algorithm),
+        createVerify: (algorithm) => new Verify(algorithm),
         sign: nodeSignFn,
         verify: nodeVerifyFn,
         generateKeyPairSync: generateKeyPairSyncFn,
@@ -4677,6 +6669,16 @@
         privateDecrypt(key, buffer) {
             return nodeRsaCrypt(key, buffer, false);
         },
+        privateEncrypt(key, buffer) {
+            return nodeRsaRawCrypt(key, buffer, true);
+        },
+        publicDecrypt(key, buffer) {
+            return nodeRsaRawCrypt(key, buffer, false);
+        },
+        argon2: unsupportedCryptoFn("argon2"),
+        argon2Sync: unsupportedCryptoFn("argon2Sync"),
+        encapsulate: unsupportedCryptoFn("encapsulate"),
+        decapsulate: unsupportedCryptoFn("decapsulate"),
     };
 
     if (hasAsyncCrypto) {
@@ -4693,9 +6695,9 @@
             const p = parseScryptParams(password, salt, keylen, options);
             const promise = typeof host.cryptoScryptAsync === "function"
                 ? host.cryptoScryptAsync(p.pwBytes, p.saltBytes, p.keylen, p.logN, p.r, p.p, p.maxmem)
-                : Promise.resolve().then(() => host.cryptoScryptSync(p.pwBytes, p.saltBytes, p.keylen, p.logN, p.r, p.p, p.maxmem));
-            promise.then(
-                (bytes) => callback(null, toBuffer(bytes)),
+                : bootPromiseThen(bootPromiseResolve(), () => host.cryptoScryptSync(p.pwBytes, p.saltBytes, p.keylen, p.logN, p.r, p.p, p.maxmem));
+            bootPromiseThen(promise,
+                (bytes) => callback(null, toBuffer(bootArrayBufferIsView(bytes) ? bytes : new makeUint8Array(bytes))),
                 (err) => callback(err),
             );
         };
@@ -4712,9 +6714,9 @@
             const infoBytes = toBytes(info, "utf8");
             const promise = typeof host.cryptoHkdfAsync === "function"
                 ? host.cryptoHkdfAsync(alg, ikmBytes, saltBytes, infoBytes, keylen)
-                : Promise.resolve().then(() => host.cryptoHkdfSync(alg, ikmBytes, saltBytes, infoBytes, keylen));
-            promise.then(
-                (bytes) => callback(null, toArrayBufferCopy(bytes)),
+                : bootPromiseThen(bootPromiseResolve(), () => host.cryptoHkdfSync(alg, ikmBytes, saltBytes, infoBytes, keylen));
+            bootPromiseThen(promise,
+                (bytes) => callback(null, toArrayBufferCopy(bootArrayBufferIsView(bytes) ? bytes : new makeUint8Array(bytes))),
                 (err) => callback(err),
             );
         };
@@ -4733,9 +6735,9 @@
             const alg = assertString(digest, "digest");
             const promise = typeof host.cryptoPbkdf2Async === "function"
                 ? host.cryptoPbkdf2Async(pwBytes, saltBytes, iterations, keylen, alg)
-                : Promise.resolve().then(() => host.cryptoPbkdf2Sync(pwBytes, saltBytes, iterations, keylen, alg));
-            promise.then(
-                (bytes) => callback(null, toBuffer(bytes)),
+                : bootPromiseThen(bootPromiseResolve(), () => host.cryptoPbkdf2Sync(pwBytes, saltBytes, iterations, keylen, alg));
+            bootPromiseThen(promise,
+                (bytes) => callback(null, toBuffer(bootArrayBufferIsView(bytes) ? bytes : new makeUint8Array(bytes))),
                 (err) => callback(err),
             );
         };
@@ -4756,13 +6758,18 @@
             }
             const { slice, byteLength } = parseRandomFillRange(buffer, offset, size);
             const promise = byteLength === 0
-                ? Promise.resolve(new makeUint8Array(0))
+                ? bootPromiseResolve(new makeUint8Array(0))
                 : (typeof host.cryptoRandomBytesAsync === "function"
                     ? host.cryptoRandomBytesAsync(byteLength)
-                    : Promise.resolve().then(() => host.cryptoRandomBytes(byteLength)));
-            promise.then(
+                    : bootPromiseThen(bootPromiseResolve(), () => host.cryptoRandomBytes(byteLength)));
+            bootPromiseThen(promise,
                 (bytes) => {
-                    if (byteLength > 0) typedArraySet(slice, bytes);
+                    try {
+                        if (byteLength > 0) typedArraySet(slice, bytes);
+                    } catch (err) {
+                        callback(err);
+                        return;
+                    }
                     callback(null, buffer);
                 },
                 (err) => callback(err),
@@ -4770,4 +6777,4 @@
         };
     }
 
-    const cryptoMod = Object.freeze(cryptoFields);
+    const cryptoMod = objectFreeze(cryptoFields);

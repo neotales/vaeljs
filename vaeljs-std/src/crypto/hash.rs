@@ -24,8 +24,11 @@ use sha2::Sha512;
 use thiserror::Error;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-/// Largest input accepted by one hash or HMAC object or one-shot call.
-pub const MAX_HASH_INPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Largest cumulative input accepted by one hash or HMAC object or one-shot
+/// call (effectively unbounded: `usize::MAX / 2`). Digest state is O(1)
+/// memory, so this is a sanity bound against counter overflow rather than
+/// a memory limit (and stays representable on 32-bit targets).
+pub const MAX_HASH_INPUT_BYTES: usize = usize::MAX / 2;
 
 /// Largest HMAC key accepted, in bytes.
 pub const MAX_HMAC_KEY_BYTES: usize = 1024 * 1024;
@@ -263,6 +266,7 @@ impl HashError {
     }
 }
 
+#[derive(Clone)]
 enum HashInner {
     Sha256(Sha256),
     Sha384(Sha384),
@@ -285,6 +289,7 @@ enum HashInner {
 /// );
 /// # Ok::<(), vaeljs_std::crypto::hash::HashError>(())
 /// ```
+#[derive(Clone)]
 pub struct Hasher {
     total: usize,
     inner: HashInner,
@@ -358,6 +363,7 @@ impl fmt::Debug for Hasher {
     }
 }
 
+#[derive(Clone)]
 enum HmacInner {
     Sha1(Hmac<Sha1>),
     Sha256(Hmac<Sha256>),
@@ -380,6 +386,7 @@ enum HmacInner {
 /// );
 /// # Ok::<(), vaeljs_std::crypto::hash::HashError>(())
 /// ```
+#[derive(Clone)]
 pub struct HmacHasher {
     total: usize,
     inner: HmacInner,
@@ -487,6 +494,7 @@ impl fmt::Debug for HmacHasher {
 }
 
 /// Unified incremental hash or HMAC state.
+#[derive(Clone)]
 pub enum DigestState {
     /// Incremental SHA-2 hash.
     Hash(Hasher),
@@ -653,6 +661,20 @@ impl DigestTable {
     /// Close and release handle `id` without producing a digest.
     pub fn close(&mut self, id: u32) {
         self.entries.remove(&id);
+    }
+
+    /// Clone handle `id`'s in-progress state into a new handle.
+    pub fn clone_handle(&mut self, id: u32) -> Result<u32, HashError> {
+        let state = self
+            .entries
+            .get(&id)
+            .ok_or_else(|| HashError::new(HashErrorCode::Digested))?
+            .as_ref()
+            .ok_or_else(|| HashError::new(HashErrorCode::Digested))?
+            .clone();
+        let new_id = self.allocate_id()?;
+        self.entries.insert(new_id, Some(state));
+        Ok(new_id)
     }
 }
 
@@ -1108,7 +1130,8 @@ mod tests {
     #[test]
     fn aggregate_input_bound_is_enforced() {
         let mut state = Hasher::new(HashAlgorithm::Sha256);
-        state.update(&vec![0u8; MAX_HASH_INPUT_BYTES]).unwrap();
+        state.total = MAX_HASH_INPUT_BYTES - 8;
+        state.update(&[0u8; 8]).unwrap();
         assert_eq!(state.remaining(), 0);
         assert_eq!(
             state.update(&[0u8]).unwrap_err().code(),

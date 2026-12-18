@@ -78,7 +78,7 @@ vael-console = ["vaeljs-builtins/console"]
 # cryptographic exports, native registry object, native module declaration, and
 # introspection list entry. This enables `vaeljs-std/crypto`;
 # `--no-default-features` keeps it and all RustCrypto crates out.
-vael-crypto = ["dep:vaeljs-std", "vaeljs-std/crypto", "dep:getrandom"]
+vael-crypto = ["dep:vaeljs-std", "vaeljs-std/crypto", "dep:getrandom", "dep:zeroize"]
 # Pure-Rust XML and binary `bplist00` property list codec (`vael:darwin/plist`)
 # backed by `vaeljs-std/darwin-plist` (zero `unsafe`, zero Tokio, zero `libc`).
 vael-darwin-plist = ["dep:vaeljs-std", "vaeljs-std/darwin-plist"]

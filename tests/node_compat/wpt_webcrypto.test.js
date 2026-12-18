@@ -106,72 +106,19 @@ function reportFailures(kind, failures) {
 const DIGEST_ALGORITHMS = ["sha-256", "sha-384", "sha-512"];
 
 /**
- * AES-GCM `tagLength < 128` vectors that currently emit a full 128-bit tag
- * (or a policy rejection) instead of the expected truncated tag. Every entry
- * must still diverge: emitting the spec-correct truncated tag marks it stale
- * and fails the suite.
+ * AES-GCM `tagLength < 128` vectors. Previously recorded as divergences
+ * (full 128-bit tags emitted instead of truncated tags); all entries now
+ * pass after the audit batch 5B-1 GCM tag-length implementation, so the
+ * set stays empty and any future regression surfaces as a failure.
  */
-const GCM_SHORT_TAG_DIVERGENCES = new Set([
-    "AES-GCM 128-bit key, 32-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, no additional data, 32-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, 64-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, no additional data, 64-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, 96-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, no additional data, 96-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, 104-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, no additional data, 104-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, 112-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, no additional data, 112-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, 120-bit tag, 96-bit iv",
-    "AES-GCM 128-bit key, no additional data, 120-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, 32-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, no additional data, 32-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, 64-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, no additional data, 64-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, 96-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, no additional data, 96-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, 104-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, no additional data, 104-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, 112-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, no additional data, 112-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, 120-bit tag, 96-bit iv",
-    "AES-GCM 192-bit key, no additional data, 120-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, 32-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, no additional data, 32-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, 64-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, no additional data, 64-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, 96-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, no additional data, 96-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, 104-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, no additional data, 104-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, 112-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, no additional data, 112-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, 120-bit tag, 96-bit iv",
-    "AES-GCM 256-bit key, no additional data, 120-bit tag, 96-bit iv",
-]);
+const GCM_SHORT_TAG_DIVERGENCES = new Set([]); // cleared: truncated tags now emit spec-correct results (audit batch 5B-1)
 
 /**
- * AES-GCM vectors with an illegal `tagLength` that currently resolve to
- * ciphertext plus a full tag (or a policy rejection) instead of rejecting with
- * `OperationError`. A spec-correct `OperationError` marks the entry stale.
+ * AES-GCM vectors with an illegal `tagLength`. Previously recorded as
+ * divergences (resolved instead of rejecting with `OperationError`); all
+ * entries now pass after audit batch 5B-1, so the set stays empty.
  */
-const GCM_INVALID_TAG_LENGTH_DIVERGENCES = new Set([
-    "AES-GCM 128-bit key, 96-bit iv, illegal tag length 24-bits",
-    "AES-GCM 128-bit key, 96-bit iv, illegal tag length 48-bits",
-    "AES-GCM 128-bit key, 96-bit iv, illegal tag length 72-bits",
-    "AES-GCM 128-bit key, 96-bit iv, illegal tag length 95-bits",
-    "AES-GCM 128-bit key, 96-bit iv, illegal tag length 129-bits",
-    "AES-GCM 192-bit key, 96-bit iv, illegal tag length 24-bits",
-    "AES-GCM 192-bit key, 96-bit iv, illegal tag length 48-bits",
-    "AES-GCM 192-bit key, 96-bit iv, illegal tag length 72-bits",
-    "AES-GCM 192-bit key, 96-bit iv, illegal tag length 95-bits",
-    "AES-GCM 192-bit key, 96-bit iv, illegal tag length 129-bits",
-    "AES-GCM 256-bit key, 96-bit iv, illegal tag length 24-bits",
-    "AES-GCM 256-bit key, 96-bit iv, illegal tag length 48-bits",
-    "AES-GCM 256-bit key, 96-bit iv, illegal tag length 72-bits",
-    "AES-GCM 256-bit key, 96-bit iv, illegal tag length 95-bits",
-    "AES-GCM 256-bit key, 96-bit iv, illegal tag length 129-bits",
-]);
+const GCM_INVALID_TAG_LENGTH_DIVERGENCES = new Set([]); // cleared: illegal tagLengths now reject with OperationError (audit batch 5B-1)
 
 test("WPT WebCryptoAPI digest vectors (SHA-2)", async () => {
     const vectors = evaluateVectors(

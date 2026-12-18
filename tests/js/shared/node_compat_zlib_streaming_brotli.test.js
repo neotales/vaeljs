@@ -6,9 +6,17 @@ import { promisify } from "node:util";
 import zlib, { constants } from "node:zlib";
 
 function bytesOf(length) {
+    // Deterministic incompressible payload (xorshift32): highly
+    // compressible data now legitimately produces no encoder output until
+    // the codec's internal buffer fills or the stream finishes-flushes,
+    // because the periodic sync flush was removed (audit NZLIB-06).
     const out = new Uint8Array(length);
+    let state = 0x12345678;
     for (let i = 0; i < length; i++) {
-        out[i] = (i * 17) ^ (i >> 3);
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        out[i] = (state >>> 24) & 0xff;
     }
     return out;
 }
@@ -53,7 +61,7 @@ function writeChunked(stream, payload, chunkSize) {
 }
 
 test("incremental zlib and brotli streams emit data before end", async () => {
-    const payload = bytesOf(128 * 1024);
+    const payload = bytesOf(512 * 1024);
     const pairs = [
         [zlib.createGzip, zlib.createGunzip],
         [zlib.createDeflate, zlib.createInflate],
@@ -117,7 +125,7 @@ test("brotli sync, callback, promisify, quality, and caps", async () => {
         zlib.brotliDecompressSync(bomb, { maxOutputLength: 128 });
     } catch (err) {
         threw = true;
-        assert.ok(err.code === "VAEL_NODE_INPUT_TOO_LARGE" || err.code === "ERR_OUT_OF_RANGE");
+        assert.ok(err.code === "ERR_BUFFER_TOO_LARGE" || err.code === "ERR_OUT_OF_RANGE");
     }
     assert.strictEquals(threw, true);
 
@@ -126,7 +134,7 @@ test("brotli sync, callback, promisify, quality, and caps", async () => {
         zlib.brotliDecompressSync(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
     } catch (err) {
         threw = true;
-        assert.strictEquals(err.code, "EINVAL");
+        assert.strictEquals(err.code, "Z_DATA_ERROR");
     }
     assert.strictEquals(threw, true);
 

@@ -5,8 +5,9 @@
  * `--no-node-compat` is passed.
  *
  * Supported digest algorithms are `"sha256"`, `"sha384"`, and `"sha512"`
- * (case-insensitive). Legacy algorithms such as MD5 and SHA-1 are intentionally
- * rejected with `ERR_CRYPTO_HASH_UNKNOWN` / `ERR_CRYPTO_INVALID_DIGEST`.
+ * (case-insensitive). Legacy algorithms such as MD5 are intentionally
+ * rejected with `ERR_CRYPTO_HASH_UNKNOWN` / `ERR_CRYPTO_INVALID_DIGEST`;
+ * SHA-1 is accepted only for HMAC (`getHashes()` lists it as HMAC-only).
  *
  * @example
  * ```ts
@@ -50,13 +51,13 @@ declare module "node:crypto" {
     /**
      * Update hash content with `data`.
      *
-     * May be called repeatedly before `digest()` up to 16 MiB total input per
-     * digest object. Fails after `digest()` has been called.
+     * May be called repeatedly before `digest()`. Digest state is O(1)
+     * memory (1 TiB cumulative sanity bound). Fails after `digest()`.
      *
      * @param data Input bytes or string to feed into the hash state.
      * @param inputEncoding Encoding used when `data` is a string (default `"utf8"`).
      * @returns `this` for method chaining.
-     * @throws {Error} if `digest()` was already called, or with `code = "VAEL_CRYPTO_LIMIT"` if cumulative input exceeds 16 MiB.
+     * @throws {Error} if `digest()` was already called.
      * @throws {TypeError} when `data` has an invalid type or `inputEncoding` is unknown (`ERR_UNKNOWN_ENCODING`).
      * @example
      * ```ts
@@ -116,13 +117,13 @@ declare module "node:crypto" {
     /**
      * Update HMAC content with `data`.
      *
-     * May be called repeatedly before `digest()` up to 16 MiB total input per
-     * HMAC object. Fails after `digest()` has been called.
+     * May be called repeatedly before `digest()`. HMAC state is O(1)
+     * memory (1 TiB cumulative sanity bound). Fails after `digest()`.
      *
      * @param data Input bytes or string to authenticate.
      * @param inputEncoding Encoding used when `data` is a string (default `"utf8"`).
      * @returns `this` for method chaining.
-     * @throws {Error} if `digest()` was already called, or with `code = "VAEL_CRYPTO_LIMIT"` if cumulative input exceeds 16 MiB.
+     * @throws {Error} if `digest()` was already called.
      * @throws {TypeError} when `data` has an invalid type or `inputEncoding` is unknown (`ERR_UNKNOWN_ENCODING`).
      * @example
      * ```ts
@@ -178,8 +179,29 @@ declare module "node:crypto" {
    * @since 0.0.0-alpha.2
    */
   export interface CipherOptions {
-    /** Authentication tag byte length for AEAD ciphers (for example `16` for GCM). @since 0.0.0-alpha.2 */
+    /**
+     * Authentication tag byte length for AEAD ciphers. AES-GCM accepts
+     * `{4, 8, 12, 13, 14, 15, 16}`, AES-CCM accepts even lengths
+     * `{4, 6, 8, 10, 12, 14, 16}`, and ChaCha20-Poly1305 accepts only `16`.
+     * Defaults to `16` (CCM requires an explicit value).
+     *
+     * @since 0.0.0-alpha.2
+     */
     authTagLength?: number;
+    /**
+     * Encoding used when `key` or `iv` is a string (default `"utf8"`).
+     *
+     * @since 0.0.0-alpha.28
+     */
+    encoding?: string;
+    /**
+     * Total plaintext (or ciphertext, for decipher) length in bytes.
+     * Required in `setAAD` options for CCM mode with associated data;
+     * validated against the RFC 3610 length limit for the nonce.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    plaintextLength?: number;
   }
 
   /**
@@ -270,7 +292,10 @@ declare module "node:crypto" {
      * ```
      * @since 0.0.0-alpha.2
      */
-    setAAD?(buffer: ArrayBufferView, options?: { plaintextLength?: number }): this;
+    setAAD?(
+      buffer: ArrayBufferView,
+      options?: { encoding?: string; plaintextLength?: number },
+    ): this;
     /**
      * Return the AEAD authentication tag after `final()`.
      *
@@ -426,6 +451,12 @@ declare module "node:crypto" {
     /** Alias for `p`. @since 0.0.0-alpha.2 */
     parallelization?: number;
     /** Upper memory limit in bytes (default `32 * 1024 * 1024`). @since 0.0.0-alpha.2 */
+    /**
+     * Maximum memory (bytes) for the derivation. Default 32 MiB; values
+     * above the 1 GiB hard cap are rejected with `ERR_OUT_OF_RANGE`.
+     * Asynchronous derivations are additionally bounded by the shared
+     * pending-work budget (`ERR_CRYPTO_BUSY`).
+     */
     maxmem?: number;
   }
 
@@ -734,7 +765,7 @@ declare module "node:crypto" {
    *
    * @param size Number of random bytes to generate (`0` to `8_388_608`).
    * @returns Newly allocated `Buffer` (`Uint8Array` subclass) filled with random bytes.
-   * @throws {RangeError} when `size` is negative, not an integer, or exceeds 8 MiB (`VAEL_CRYPTO_LIMIT`).
+   * @throws {RangeError} when `size` is negative, not an integer, or exceeds 64 MiB (`ERR_OUT_OF_RANGE`).
    * @throws {Error} if the operating system CSPRNG fails.
    * @example
    * ```ts
@@ -747,6 +778,26 @@ declare module "node:crypto" {
    * @since 0.0.0-alpha.0
    */
   export function randomBytes(size: number): Uint8Array;
+  /**
+   * Asynchronously generate cryptographically strong random bytes.
+   *
+   * Sizes above 64 MiB are rejected with `ERR_OUT_OF_RANGE`.
+   *
+   * @example
+   * ```ts
+   * import { randomBytes } from "node:crypto";
+   *
+   * randomBytes(16, (err, buf) => {
+   *   console.log(err, buf.length);
+   * });
+   * ```
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export function randomBytes(
+    size: number,
+    callback: (err: Error | null, buf: Uint8Array) => void,
+  ): void;
   /**
    * Generate a random RFC 4122/9562 version 4 UUID string.
    *
@@ -804,7 +855,11 @@ declare module "node:crypto" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function createHmac(algorithm: HmacAlgorithm, key: BinaryLike | KeyObject): Hmac;
+  export function createHmac(
+    algorithm: HmacAlgorithm,
+    key: BinaryLike | KeyObject | CryptoKey,
+    options?: object,
+  ): Hmac;
   /**
    * Synchronously derive a key using PBKDF2-HMAC.
    *
@@ -818,7 +873,7 @@ declare module "node:crypto" {
    * @param digest Hash algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
    * @returns Derived key bytes as a `Buffer` (`Uint8Array` subclass).
    * @throws {TypeError} with `code = "ERR_CRYPTO_INVALID_DIGEST"` when `digest` is unsupported, or on invalid argument types.
-   * @throws {RangeError} when `iterations`, `keylen`, `password`, or `salt` is out of bounds.
+   * @throws {RangeError} when `iterations` (max 10,000,000), `keylen` (max 1 MiB), `password`, or `salt` is out of bounds.
    * @example
    * ```ts
    * import { Buffer } from "node:buffer";
@@ -859,10 +914,10 @@ declare module "node:crypto" {
   /**
    * Create a symmetric `Cipher` object using `algorithm`, `key`, and `iv`.
    *
-   * @param algorithm Cipher algorithm name (for example `"aes-256-gcm"` or `"aes-256-cbc"`).
-   * @param key Raw key bytes or UTF-8 string.
-   * @param iv Initialization vector (or `null` for ECB modes).
-   * @param options Optional cipher configuration (`authTagLength`).
+   * @param algorithm Cipher algorithm name (`aes-{128,192,256}-{gcm,cbc,ccm,ctr,cfb,ofb,ecb}` or `"chacha20-poly1305"`).
+   * @param key Raw key bytes, decoded string (see `options.encoding`), secret `KeyObject`, or extractable WebCrypto `CryptoKey`.
+   * @param iv Initialization vector or nonce (GCM accepts variable lengths; `null` for ECB modes).
+   * @param options Optional cipher configuration (`authTagLength` per-mode tag policy: GCM {4, 8, 12..16}, CCM even 4..16, ChaCha20-Poly1305 16; `encoding` for string key/IV).
    * @returns Symmetric `Cipher` instance.
    * @example
    * ```ts
@@ -883,10 +938,10 @@ declare module "node:crypto" {
   /**
    * Create a symmetric `Decipher` object using `algorithm`, `key`, and `iv`.
    *
-   * @param algorithm Cipher algorithm name (for example `"aes-256-gcm"` or `"aes-256-cbc"`).
-   * @param key Raw key bytes or UTF-8 string.
-   * @param iv Initialization vector (or `null` for ECB modes).
-   * @param options Optional cipher configuration (`authTagLength`).
+   * @param algorithm Cipher algorithm name (`aes-{128,192,256}-{gcm,cbc,ccm,ctr,cfb,ofb,ecb}` or `"chacha20-poly1305"`).
+   * @param key Raw key bytes, decoded string (see `options.encoding`), secret `KeyObject`, or extractable WebCrypto `CryptoKey`.
+   * @param iv Initialization vector or nonce (GCM accepts variable lengths; `null` for ECB modes).
+   * @param options Optional cipher configuration (`authTagLength` per-mode tag policy: GCM {4, 8, 12..16}, CCM even 4..16, ChaCha20-Poly1305 16; `encoding` for string key/IV).
    * @returns Symmetric `Decipher` instance.
    * @example
    * ```ts
@@ -1137,6 +1192,19 @@ declare module "node:crypto" {
    */
   export function randomInt(min: number, max: number): number;
   /**
+   * Asynchronously generate a uniformly distributed random integer in
+   * `[min, max)` (or `[0, max)` for the single-argument form).
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export function randomInt(max: number, callback: (err: Error | null, value: number) => void): void;
+  /** Asynchronously generate a uniformly distributed random integer in `[min, max)`. @since 0.0.0-alpha.28 */
+  export function randomInt(
+    min: number,
+    max: number,
+    callback: (err: Error | null, value: number) => void,
+  ): void;
+  /**
    * Synchronously fill `buffer` (or sub-range `[offset, offset + size)`) with random bytes.
    *
    * @param buffer Destination `ArrayBufferView`.
@@ -1325,8 +1393,8 @@ declare module "node:crypto" {
   /**
    * Create a secret `KeyObject`.
    *
-   * @param key Raw key bytes, or a string when `encoding` is set.
-   * @param encoding Encoding used when `key` is a string.
+   * @param key Raw key bytes, or a string (zero-length keys are allowed).
+   * @param encoding Encoding used when `key` is a string (default `"utf8"`).
    * @returns Secret key.
    * @example
    * ```ts
@@ -1600,6 +1668,908 @@ declare module "node:crypto" {
   export function diffieHellman(options: { privateKey: KeyObject; publicKey: KeyObject }): Uint8Array;
 
   /**
+   * Hash constructor (Node parity with `createHash`).
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export interface HashConstructor {
+    /**
+     * @example
+     * ```ts
+     * const h = new Hash("sha256");
+     * ```
+     */
+    new (algorithm: string): Hash;
+  }
+  export const Hash: HashConstructor;
+
+  /**
+   * HMAC constructor (Node parity with `createHmac`).
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export interface HmacConstructor {
+    /**
+     * @example
+     * ```ts
+     * const h = new Hmac("sha256", "secret");
+     * ```
+     */
+    new (algorithm: string, key: BinaryLike | KeyObject | CryptoKey, options?: object): Hmac;
+  }
+  export const Hmac: HmacConstructor;
+
+  /**
+   * Streaming signer returned by `createSign`. Digests incrementally, so
+   * arbitrarily many chunks are supported.
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export class Sign {
+    /**
+     * @example
+     * ```ts
+     * const signer = new Sign("sha256");
+     * ```
+     */
+    constructor(algorithm: string);
+    /**
+     * @example
+     * ```ts
+     * const signer = new Sign("sha256");
+     * signer.update("data");
+     * ```
+     */
+    update(data: BinaryLike, inputEncoding?: string): this;
+    /**
+     * @example
+     * ```ts
+     * const signer = new Sign("sha256");
+     * signer.sign(key);
+     * ```
+     */
+    sign(key: KeyObject | object | CryptoKey, encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const signer = new Sign("sha256");
+     * signer.write("chunk");
+     * ```
+     */
+    write(chunk: BinaryLike, encoding?: string, callback?: (err: Error | null) => void): boolean;
+    /**
+     * @example
+     * ```ts
+     * const signer = new Sign("sha256");
+     * signer.end();
+     * ```
+     */
+    end(chunk?: BinaryLike, encoding?: string, callback?: (err?: Error) => void): this;
+    /**
+     * @example
+     * ```ts
+     * const signer = new Sign("sha256");
+     * signer.read();
+     * ```
+     */
+    read(): Uint8Array | null;
+    /**
+     * @example
+     * ```ts
+     * const signer = new Sign("sha256");
+     * signer.pipe(dest);
+     * ```
+     */
+    pipe(dest: { write(chunk: Uint8Array): unknown; end?: () => unknown }): unknown;
+    /**
+     * @example
+     * ```ts
+     * const signer = new Sign("sha256");
+     * signer.on("data", handler);
+     * ```
+     */
+    on(event: string, callback: (...args: any[]) => void): this;
+    /**
+     * @example
+     * ```ts
+     * const signer = new Sign("sha256");
+     * signer.destroy();
+     * ```
+     */
+    destroy(err?: Error, callback?: (err?: Error) => void): this;
+    /**
+     * @example
+     * ```ts
+     * const signer = new Sign("sha256");
+     * signer.close();
+     * ```
+     */
+    close(): this;
+  }
+
+  /**
+   * Streaming verifier returned by `createVerify`.
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export class Verify {
+    /**
+     * @example
+     * ```ts
+     * const verifier = new Verify("sha256");
+     * ```
+     */
+    constructor(algorithm: string);
+    /**
+     * @example
+     * ```ts
+     * const verifier = new Verify("sha256");
+     * verifier.update("data");
+     * ```
+     */
+    update(data: BinaryLike, inputEncoding?: string): this;
+    /**
+     * @example
+     * ```ts
+     * const verifier = new Verify("sha256");
+     * verifier.verify(publicKey);
+     * ```
+     */
+    verify(key: KeyObject | object | CryptoKey, signature: BinaryLike, encoding?: string): boolean;
+    /**
+     * @example
+     * ```ts
+     * const verifier = new Verify("sha256");
+     * verifier.write("chunk");
+     * ```
+     */
+    write(chunk: BinaryLike, encoding?: string, callback?: (err: Error | null) => void): boolean;
+    /**
+     * @example
+     * ```ts
+     * const verifier = new Verify("sha256");
+     * verifier.end();
+     * ```
+     */
+    end(chunk?: BinaryLike, encoding?: string, callback?: (err?: Error) => void): this;
+    /**
+     * @example
+     * ```ts
+     * const verifier = new Verify("sha256");
+     * verifier.read();
+     * ```
+     */
+    read(): Uint8Array | null;
+    /**
+     * @example
+     * ```ts
+     * const verifier = new Verify("sha256");
+     * verifier.pipe(dest);
+     * ```
+     */
+    pipe(dest: { write(chunk: Uint8Array): unknown; end?: () => unknown }): unknown;
+    /**
+     * @example
+     * ```ts
+     * const verifier = new Verify("sha256");
+     * verifier.on("data", handler);
+     * ```
+     */
+    on(event: string, callback: (...args: any[]) => void): this;
+    /**
+     * @example
+     * ```ts
+     * const verifier = new Verify("sha256");
+     * verifier.destroy();
+     * ```
+     */
+    destroy(err?: Error, callback?: (err?: Error) => void): this;
+    /**
+     * @example
+     * ```ts
+     * const verifier = new Verify("sha256");
+     * verifier.close();
+     * ```
+     */
+    close(): this;
+  }
+
+  /**
+   * Cipher constructor (Node parity with `createCipheriv`).
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export interface CipherivConstructor {
+    /**
+     * @example
+     * ```ts
+     * const c = new Cipheriv("aes-256-cbc", key, iv);
+     * ```
+     */
+    new (
+      algorithm: string,
+      key: BinaryLike | Uint8Array | KeyObject | CryptoKey,
+      iv: BinaryLike | Uint8Array | null,
+      options?: CipherOptions,
+    ): Cipher;
+  }
+  export const Cipheriv: CipherivConstructor;
+
+  /**
+   * Decipher constructor (Node parity with `createDecipheriv`).
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export interface DecipherivConstructor {
+    /**
+     * @example
+     * ```ts
+     * const c = new Decipheriv("aes-256-cbc", key, iv);
+     * ```
+     */
+    new (
+      algorithm: string,
+      key: BinaryLike | Uint8Array | KeyObject | CryptoKey,
+      iv: BinaryLike | Uint8Array | null,
+      options?: CipherOptions,
+    ): Decipher;
+  }
+  export const Decipheriv: DecipherivConstructor;
+
+  /**
+   * Parsed X.509 certificate (PEM or DER input).
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export class X509Certificate {
+    /**
+     * @example
+     * ```ts
+     * const cert = new X509Certificate(pem);
+     * ```
+     */
+    constructor(cert: string | Uint8Array | ArrayBufferView | ArrayBuffer);
+    readonly subject: string;
+    readonly issuer: string;
+    readonly subjectAltName: string;
+    readonly serialNumber: string;
+    readonly validFrom: string;
+    readonly validTo: string;
+    readonly validFromDate: Date;
+    readonly validToDate: Date;
+    readonly notBefore: string;
+    readonly notAfter: string;
+    readonly fingerprint: string;
+    readonly fingerprint256: string;
+    readonly fingerprint512: string;
+    readonly signatureAlgorithm: string;
+    readonly signatureAlgorithmOid: string;
+    readonly version: number;
+    readonly ca: boolean;
+    readonly raw: Uint8Array;
+    readonly tbs: Uint8Array;
+    readonly signature: Uint8Array;
+    readonly extensions: Array<{ oid: string; critical: boolean; value: Uint8Array }>;
+    readonly publicKey: KeyObject;
+    /**
+     * @example
+     * ```ts
+     * const cert = new X509Certificate(pem);
+     *     * cert.checkIssuedBy(other);
+     * ```
+     */
+    checkIssuedBy(other: X509Certificate): boolean;
+    /**
+     * @example
+     * ```ts
+     * const cert = new X509Certificate(pem);
+     * cert.checkIssued(other);
+     * ```
+     */
+    checkIssued(other: X509Certificate): boolean;
+    /**
+     * @example
+     * ```ts
+     * const cert = new X509Certificate(pem);
+     * cert.checkPrivateKey(privateKey);
+     * ```
+     */
+    checkPrivateKey(privateKey: KeyObject | object | CryptoKey): boolean;
+    /**
+     * @example
+     * ```ts
+     * const cert = new X509Certificate(pem);
+     * cert.verify(publicKey);
+     * ```
+     */
+    verify(publicKey: KeyObject | object | CryptoKey): boolean;
+    /**
+     * @example
+     * ```ts
+     * const cert = new X509Certificate(pem);
+     * cert.toString();
+     * ```
+     */
+    toString(): string;
+    /**
+     * @example
+     * ```ts
+     * const cert = new X509Certificate(pem);
+     * cert.toLegacyObject();
+     * ```
+     */
+    toLegacyObject(): Record<string, unknown>;
+    /**
+     * @example
+     * ```ts
+     * const cert = new X509Certificate(pem);
+     * cert.toJSON();
+     * ```
+     */
+    toJSON(): Record<string, unknown>;
+  }
+
+  /**
+   * Legacy alias of `X509Certificate`.
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export class Certificate extends X509Certificate {}
+
+  /**
+   * Elliptic-curve Diffie-Hellman key exchange (P-256, P-384, P-521).
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export class ECDH {
+    /**
+     * @example
+     * ```ts
+     * const dh = new ECDH("prime256v1");
+     * ```
+     */
+    constructor(curveName: string);
+    /**
+     * @example
+     * ```ts
+     * const dh = new ECDH("prime256v1");
+     * dh.generateKeys();
+     * ```
+     */
+    generateKeys(encoding?: string, compressed?: boolean): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const dh = new ECDH("prime256v1");
+     * dh.getPublicKey();
+     * ```
+     */
+    getPublicKey(encoding?: string, compressed?: boolean): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const dh = new ECDH("prime256v1");
+     * dh.getPrivateKey();
+     * ```
+     */
+    getPrivateKey(encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const dh = new ECDH("prime256v1");
+     * dh.setPublicKey(key);
+     * ```
+     */
+    setPublicKey(key: BinaryLike | KeyObject | object, encoding?: string): this;
+    /**
+     * @example
+     * ```ts
+     * const dh = new ECDH("prime256v1");
+     * dh.setPrivateKey(key);
+     * ```
+     */
+    setPrivateKey(key: KeyObject | object): this;
+    /**
+     * @example
+     * ```ts
+     * const dh = new ECDH("prime256v1");
+     * dh.computeSecret(otherPublicKey);
+     * ```
+     */
+    computeSecret(
+      otherPublicKey: BinaryLike | KeyObject | object,
+      inputEncoding?: string,
+      outputEncoding?: string,
+    ): Uint8Array | string;
+  }
+
+  /**
+   * Create an `ECDH` instance for `curveName`
+   * (`"prime256v1"`, `"secp256r1"`, `"secp256r1"`, `"secp384r1"`,
+   * `"secp521r1"`, `"P-256"`, `"P-384"`, or `"P-521"`).
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * const dh = createECDH("prime256v1");
+   * ```
+   */
+  export function createECDH(curveName: string): ECDH;
+
+  /**
+   * Classic finite-field Diffie-Hellman (MODP) instance.
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export class DiffieHellman {
+    /**
+     * @example
+     * ```ts
+     * const dh = new DiffieHellman(prime, 2);
+     * ```
+     */
+    constructor(prime: BinaryLike | bigint | number, generator?: BinaryLike | bigint | number);
+    verifyError: number;
+    /**
+     * @example
+     * ```ts
+     * const dh = new DiffieHellman(prime, 2);
+     *     * dh.generateKeys();
+     * ```
+     */
+    generateKeys(encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const dh = new DiffieHellman(prime, 2);
+     * dh.computeSecret(otherPublicKey);
+     * ```
+     */
+    computeSecret(
+      otherPublicKey: BinaryLike | bigint | number,
+      inputEncoding?: string,
+      outputEncoding?: string,
+    ): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const dh = new DiffieHellman(prime, 2);
+     * dh.getPublicKey();
+     * ```
+     */
+    getPublicKey(encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const dh = new DiffieHellman(prime, 2);
+     * dh.getPrivateKey();
+     * ```
+     */
+    getPrivateKey(encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const dh = new DiffieHellman(prime, 2);
+     * dh.setPublicKey(key);
+     * ```
+     */
+    setPublicKey(key: BinaryLike | bigint | number, encoding?: string): this;
+    /**
+     * @example
+     * ```ts
+     * const dh = new DiffieHellman(prime, 2);
+     *     * dh.setPrivateKey(key);
+     * ```
+     */
+    setPrivateKey(key: BinaryLike | bigint | number, encoding?: string): this;
+    /**
+     * @example
+     * ```ts
+     * const dh = new DiffieHellman(prime, 2);
+     * dh.getPrimeKey();
+     * ```
+     */
+    getPrimeKey(encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const dh = new DiffieHellman(prime, 2);
+     * dh.getPrime();
+     * ```
+     */
+    getPrime(encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const dh = new DiffieHellman(prime, 2);
+     * dh.getGenerator();
+     * ```
+     */
+    getGenerator(encoding?: string): Uint8Array | string;
+  }
+
+  /**
+   * Named MODP Diffie-Hellman group (`"modp14"`..`"modp18"`).
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export class DiffieHellmanGroup {
+    /**
+     * @example
+     * ```ts
+     * const group = new DiffieHellmanGroup("modp14");
+     * ```
+     */
+    constructor(name: string);
+    verifyError: number;
+    /**
+     * @example
+     * ```ts
+     * const group = new DiffieHellmanGroup("modp14");
+     * group.generateKeys();
+     * ```
+     */
+    generateKeys(encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const group = new DiffieHellmanGroup("modp14");
+     * group.computeSecret(otherPublicKey);
+     * ```
+     */
+    computeSecret(
+      otherPublicKey: BinaryLike | bigint | number,
+      inputEncoding?: string,
+      outputEncoding?: string,
+    ): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const group = new DiffieHellmanGroup("modp14");
+     * group.getPrime();
+     * ```
+     */
+    getPrime(encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const group = new DiffieHellmanGroup("modp14");
+     * group.getGenerator();
+     * ```
+     */
+    getGenerator(encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const group = new DiffieHellmanGroup("modp14");
+     *     * group.getPublicKey();
+     * ```
+     */
+    getPublicKey(encoding?: string): Uint8Array | string;
+    /**
+     * @example
+     * ```ts
+     * const group = new DiffieHellmanGroup("modp14");
+     * group.getPrivateKey();
+     * ```
+     */
+    getPrivateKey(encoding?: string): Uint8Array | string;
+  }
+
+  /**
+   * Create a classic Diffie-Hellman instance from `prime` and `generator`.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * const dh = createDiffieHellman(prime, 2);
+   * ```
+   */
+  export function createDiffieHellman(
+    prime: BinaryLike | bigint | number,
+    generator?: BinaryLike | bigint | number,
+  ): DiffieHellman;
+
+  /**
+   * Create a named MODP Diffie-Hellman group (`"modp14"`..`"modp18"`).
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * const group = createDiffieHellmanGroup("modp14");
+   * ```
+   */
+  export function createDiffieHellmanGroup(name: string): DiffieHellmanGroup;
+
+  /**
+   * Get a named MODP Diffie-Hellman group (`"modp14"`..`"modp18"`).
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * const group = getDiffieHellman("modp14");
+   * ```
+   */
+  export function getDiffieHellman(name: string): DiffieHellmanGroup;
+
+  /**
+   * Asynchronously test whether `value` is prime.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * checkPrime(17n, (err, isPrime) => console.log(isPrime));
+   * ```
+   */
+  export function checkPrime(
+    value: bigint | number | BinaryLike,
+    callback: (err: Error | null, isPrime: boolean) => void,
+  ): void;
+
+  /**
+   * Synchronously test whether `value` is prime.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * checkPrimeSync(17n);
+   * ```
+   */
+  export function checkPrimeSync(value: bigint | number | BinaryLike): boolean;
+
+  /**
+   * Asynchronously generate a prime of `size` bits.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * generatePrime(64, (err, prime) => console.log(prime));
+   * ```
+   */
+  export function generatePrime(
+    size: number,
+    options?: { add?: bigint | number; safe?: boolean },
+    callback?: (err: Error | null, prime: ArrayBuffer) => void,
+  ): void;
+
+  /**
+   * Synchronously generate a prime of `size` bits. Sizes above 8192 bits
+   * are rejected with `ERR_OUT_OF_RANGE`.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * generatePrimeSync(64);
+   * ```
+   */
+  export function generatePrimeSync(
+    size: number,
+    options?: { add?: bigint | number; safe?: boolean },
+  ): ArrayBuffer;
+
+  /**
+   * Asynchronously generate a symmetric key (`"aes"` or `"hmac"`).
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * generateKey("hmac", (err, key) => console.log(key));
+   * ```
+   */
+  export function generateKey(
+    type: string,
+    options?: { length?: number } | ((err: Error | null, key: KeyObject) => void),
+    callback?: (err: Error | null, key: KeyObject) => void,
+  ): void;
+
+  /**
+   * Synchronously generate a symmetric key (`"aes"` or `"hmac"`).
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * generateKeySync("hmac");
+   * ```
+   */
+  export function generateKeySync(type: string, options?: { length?: number }): KeyObject;
+
+  /**
+   * Encrypt raw data with an RSA private key (PKCS#1 v1.5 block type 1).
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * privateEncrypt(privateKey, data);
+   * ```
+   */
+  export function privateEncrypt(
+    key: KeyObject | object,
+    buffer: BinaryLike,
+  ): Uint8Array;
+
+  /**
+   * Decrypt raw data with an RSA public key (inverse of `privateEncrypt`).
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * publicDecrypt(publicKey, data);
+   * ```
+   */
+  export function publicDecrypt(
+    key: KeyObject | object,
+    buffer: BinaryLike,
+  ): Uint8Array;
+
+  /**
+   * List supported cipher names.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * getCiphers();
+   * ```
+   */
+  export function getCiphers(): string[];
+
+  /**
+   * List supported curve names.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * getCurves();
+   * ```
+   */
+  export function getCurves(): string[];
+
+  /**
+   * Information about a supported cipher, or `undefined` when unknown.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * getCipherInfo("aes-256-gcm");
+   * ```
+   */
+  export function getCipherInfo(name: string):
+    | {
+        mode: string;
+        name: string;
+        nid: number;
+        keyLength: number;
+        blockSize: number;
+        ivLength?: number;
+      }
+    | undefined;
+
+  /**
+   * Whether FIPS mode is enabled (always `0` in this build).
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * getFips();
+   * ```
+   */
+  export function getFips(): number;
+
+  /**
+   * Request FIPS mode (`0` or `1`); a no-op returning `0` in this build.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * setFips(0);
+   * ```
+   */
+  export function setFips(mode: number): number;
+
+  /**
+   * Secure-heap usage information (zeroed in this build).
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * secureHeapUsed();
+   * ```
+   */
+  export function secureHeapUsed(): {
+    total: number;
+    used: number;
+    utilization: number | null;
+    min: number;
+  };
+
+  /**
+   * Fill a TypedArray with cryptographically strong random bytes
+   * (at most 65536 bytes) and return it.
+   *
+   * @example
+   * ```ts
+   * getRandomValues(new Uint8Array(16));
+   * ```
+   * @since 0.0.0-alpha.28
+   */
+  export function getRandomValues<T extends ArrayBufferView>(array: T): T;
+
+  /**
+   * Generate a version-7 (Unix epoch millisecond) UUID string.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * randomUUIDv7();
+   * ```
+   */
+  export function randomUUIDv7(): string;
+
+  /**
+   * WebCrypto `SubtleCrypto` interface (same object as `webcrypto.subtle`).
+   *
+   * @since 0.0.0-alpha.28
+   */
+  export const subtle: SubtleCrypto;
+
+  /**
+   * Argon2 key derivation. Not supported in this build; throws
+   * `ERR_CRYPTO_UNSUPPORTED_OPERATION`.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * argon2("argon2id", input, salt, 32, {}, (err, key) => {});
+   * ```
+   */
+  export function argon2(
+    algorithm: string,
+    input: BinaryLike,
+    salt: BinaryLike,
+    keylen: number,
+    options?: object,
+    callback?: (err: Error | null, derivedKey: Uint8Array) => void,
+  ): void;
+
+  /**
+   * Synchronous Argon2 key derivation. Not supported in this build.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * argon2Sync("argon2id", input, salt, 32, {});
+   * ```
+   */
+  export function argon2Sync(
+    algorithm: string,
+    input: BinaryLike,
+    salt: BinaryLike,
+    keylen: number,
+    options?: object,
+  ): Uint8Array;
+
+  /**
+   * ML-KEM encapsulation. Not supported in this build.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * encapsulate(publicKey);
+   * ```
+   */
+  export function encapsulate(key: KeyObject | object): { sharedSecret: Uint8Array; encapKey: Uint8Array };
+
+  /**
+   * ML-KEM decapsulation. Not supported in this build.
+   *
+   * @since 0.0.0-alpha.28
+   * @example
+   * ```ts
+   * decapsulate(privateKey, encapKey);
+   * ```
+   */
+  export function decapsulate(key: KeyObject | object, encapKey: Uint8Array): Uint8Array;
+
+  /**
    * Default export mirroring `node:crypto` named exports.
    *
    * @since 0.0.0-alpha.0
@@ -1609,6 +2579,8 @@ declare module "node:crypto" {
     randomBytes: typeof randomBytes;
     /** Generate an RFC 4122/9562 v4 UUID string. @since 0.0.0-alpha.0 */
     randomUUID: typeof randomUUID;
+    /** Generate a version-7 UUID string. @since 0.0.0-alpha.28 */
+    randomUUIDv7: typeof randomUUIDv7;
     /** Create an incremental hash object. @since 0.0.0-alpha.0 */
     createHash: typeof createHash;
     /** Create an incremental HMAC object. @since 0.0.0-alpha.0 */
@@ -1658,6 +2630,42 @@ declare module "node:crypto" {
     diffieHellman: typeof diffieHellman;
     publicEncrypt: typeof publicEncrypt;
     privateDecrypt: typeof privateDecrypt;
+    privateEncrypt: typeof privateEncrypt;
+    publicDecrypt: typeof publicDecrypt;
+    Hash: typeof Hash;
+    Hmac: typeof Hmac;
+    Sign: typeof Sign;
+    Verify: typeof Verify;
+    Cipheriv: typeof Cipheriv;
+    Decipheriv: typeof Decipheriv;
+    X509Certificate: typeof X509Certificate;
+    Certificate: typeof Certificate;
+    ECDH: typeof ECDH;
+    createECDH: typeof createECDH;
+    DiffieHellman: typeof DiffieHellman;
+    createDiffieHellman: typeof createDiffieHellman;
+    DiffieHellmanGroup: typeof DiffieHellmanGroup;
+    createDiffieHellmanGroup: typeof createDiffieHellmanGroup;
+    getDiffieHellman: typeof getDiffieHellman;
+    checkPrime: typeof checkPrime;
+    checkPrimeSync: typeof checkPrimeSync;
+    generatePrime: typeof generatePrime;
+    generatePrimeSync: typeof generatePrimeSync;
+    generateKey: typeof generateKey;
+    generateKeySync: typeof generateKeySync;
+    getCiphers: typeof getCiphers;
+    getCurves: typeof getCurves;
+    getCipherInfo: typeof getCipherInfo;
+    getFips: typeof getFips;
+    setFips: typeof setFips;
+    secureHeapUsed: typeof secureHeapUsed;
+    getRandomValues: typeof getRandomValues;
+    randomUUIDv7: typeof randomUUIDv7;
+    subtle: typeof subtle;
+    argon2: typeof argon2;
+    argon2Sync: typeof argon2Sync;
+    encapsulate: typeof encapsulate;
+    decapsulate: typeof decapsulate;
   };
   /**
    * Default export object providing all `node:crypto` functions.

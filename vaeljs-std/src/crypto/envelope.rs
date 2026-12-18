@@ -45,7 +45,7 @@ pub const MAX_ASSOCIATED_DATA_BYTES: usize = 8 * 1024 * 1024;
 /// Largest complete envelope accepted by the public module.
 pub const MAX_ENVELOPE_BYTES: usize = MAX_PLAINTEXT_BYTES + OVERHEAD;
 /// Largest byte count accepted by one [`random_bytes`] call.
-pub const MAX_RANDOM_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_RANDOM_BYTES: usize = 64 * 1024 * 1024;
 /// Largest range (`max - min`) accepted by [`random_int`] (`2^48 - 1`).
 pub const MAX_RANDOM_INT_RANGE: u64 = (1u64 << 48) - 1;
 

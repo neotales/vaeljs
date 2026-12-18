@@ -102,11 +102,15 @@ use vaeljs_node_core::url::{
     file_url_to_path_with_windows, path_to_file_url_with_windows,
 };
 use vaeljs_node_core::zlib::{
-    ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
-    brotli_decompress as zlib_brotli_decompress, crc32 as zlib_crc32, deflate as zlib_deflate,
-    deflate_raw as zlib_deflate_raw, gunzip as zlib_gunzip, gzip as zlib_gzip,
-    inflate as zlib_inflate, inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
-    zstd_compress as zlib_zstd_compress, zstd_decompress as zlib_zstd_decompress,
+    CompressOptions, InflateOptions, ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable,
+    brotli_compress_with as zlib_brotli_compress_with,
+    brotli_decompress_with_consumed as zlib_brotli_decompress_with_consumed, crc32 as zlib_crc32,
+    deflate_raw_with as zlib_deflate_raw_with, deflate_with as zlib_deflate_with,
+    gunzip_with_consumed as zlib_gunzip_with_consumed, gzip_with as zlib_gzip_with,
+    inflate_raw_with_consumed as zlib_inflate_raw_with_consumed,
+    inflate_with_consumed as zlib_inflate_with_consumed,
+    unzip_with_consumed as zlib_unzip_with_consumed, zstd_compress_with as zlib_zstd_compress_with,
+    zstd_decompress_with_consumed as zlib_zstd_decompress_with_consumed,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
@@ -214,7 +218,7 @@ impl NodeOpError {
     fn from_core(err: NodeCoreError) -> Self {
         let code = node_error_code_str(&err);
         let class = match err.code() {
-            NodeCoreErrorCode::InputTooLarge => "RangeError",
+            NodeCoreErrorCode::InputTooLarge | NodeCoreErrorCode::OutputTooLarge => "RangeError",
             NodeCoreErrorCode::InvalidEncoding
             | NodeCoreErrorCode::InvalidUrl
             | NodeCoreErrorCode::InvalidUrlScheme
@@ -231,13 +235,31 @@ impl NodeOpError {
     }
 
     fn from_cipher(err: CipherError) -> Self {
-        let class = match err.code() {
-            CipherErrorCode::TooManyObjects | CipherErrorCode::Limit | CipherErrorCode::Busy => {
-                "RangeError"
+        // Node-surface cipher failures use Node's `ERR_*` codes (the
+        // `VAEL_CRYPTO_*` spellings remain on the `vael:crypto` surface).
+        let (class, code): (&'static str, Option<&'static str>) = match err.code() {
+            CipherErrorCode::Algorithm => ("Error", Some("ERR_CRYPTO_UNKNOWN_CIPHER")),
+            CipherErrorCode::Key => ("Error", Some("ERR_CRYPTO_INVALID_KEYLEN")),
+            CipherErrorCode::Iv => ("Error", Some("ERR_CRYPTO_INVALID_IV")),
+            CipherErrorCode::Tag | CipherErrorCode::MissingTag => {
+                ("Error", Some("ERR_CRYPTO_INVALID_AUTH_TAG"))
             }
-            _ => "Error",
+            CipherErrorCode::Authentication => ("Error", None),
+            CipherErrorCode::Padding => ("Error", Some("ERR_OSSL_BAD_DECRYPT")),
+            CipherErrorCode::State | CipherErrorCode::Closed | CipherErrorCode::Unsupported => {
+                ("Error", Some("ERR_CRYPTO_INVALID_STATE"))
+            }
+            CipherErrorCode::Limit => ("RangeError", Some("ERR_OUT_OF_RANGE")),
+            CipherErrorCode::TooManyObjects => ("RangeError", Some("ERR_CRYPTO_TOO_MANY_OBJECTS")),
+            CipherErrorCode::Busy => ("RangeError", Some("ERR_CRYPTO_BUSY")),
+            _ => ("Error", Some(err.code().as_str())),
         };
-        Self::new(class, Some(err.code().as_str()), err.message())
+        let message = if err.code() == CipherErrorCode::Authentication {
+            "Unsupported state or unable to authenticate data"
+        } else {
+            err.message()
+        };
+        Self::new(class, code, message)
     }
 
     fn from_scrypt(err: ScryptError) -> Self {
@@ -1032,6 +1054,40 @@ fn parse_nonneg_u32(val: f64, name: &str) -> Result<u32, NodeOpError> {
         ));
     }
     Ok(val as u32)
+}
+
+fn read_opt_dictionary<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<Option<Vec<u8>>, NodeOpError> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(read_v8_bytes(
+        scope,
+        pristine_view_validators(state),
+        value,
+        "dictionary must be a TypedArray or DataView",
+    )?))
+}
+
+fn parse_opt_signed_i32(val: Option<f64>, name: &str) -> Result<Option<i32>, NodeOpError> {
+    match val {
+        None => Ok(None),
+        Some(value)
+            if value.is_finite()
+                && value.fract() == 0.0
+                && value >= f64::from(i32::MIN)
+                && value <= f64::from(i32::MAX) =>
+        {
+            Ok(Some(value as i32))
+        }
+        Some(_) => Err(NodeOpError::range_err(
+            Some("ERR_OUT_OF_RANGE"),
+            format!("{name} must be a signed 32-bit integer"),
+        )),
+    }
 }
 
 fn parse_opt_nonneg_u32(val: Option<f64>, name: &str) -> Result<Option<u32>, NodeOpError> {
@@ -4605,6 +4661,140 @@ impl Default for AsymmetricBudget {
     }
 }
 
+/// Bounded concurrency + byte budget for asynchronous KDF/randomness work,
+/// mirroring the Lite engine budget (jobs and charged bytes; a single
+/// oversize job may run alone so one legitimate large scrypt is not
+/// rejected merely for exceeding the aggregate byte window).
+struct CryptoAsyncBudget {
+    state: std::sync::Mutex<CryptoBudgetState>,
+}
+
+#[derive(Default)]
+struct CryptoBudgetState {
+    pending_jobs: usize,
+    pending_bytes: usize,
+    kdf_jobs: usize,
+    kdf_bytes: usize,
+}
+
+const MAX_PENDING_CRYPTO_JOBS: usize = 64;
+const MAX_PENDING_CRYPTO_BYTES: usize = 64 * 1024 * 1024;
+/// Heavy KDFs (pbkdf2/scrypt) get their own bounded pool so one large
+/// derivation can never starve fast ops (randomBytes/hkdf) in the main pool.
+const MAX_PENDING_KDF_JOBS: usize = 64;
+const MAX_PENDING_KDF_BYTES: usize = 64 * 1024 * 1024;
+
+struct CryptoReservation {
+    budget: Arc<CryptoAsyncBudget>,
+    bytes: usize,
+    kdf: bool,
+}
+
+impl Drop for CryptoReservation {
+    fn drop(&mut self) {
+        let mut guard = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.kdf {
+            guard.kdf_jobs = guard.kdf_jobs.saturating_sub(1);
+            guard.kdf_bytes = guard.kdf_bytes.saturating_sub(self.bytes);
+        } else {
+            guard.pending_jobs = guard.pending_jobs.saturating_sub(1);
+            guard.pending_bytes = guard.pending_bytes.saturating_sub(self.bytes);
+        }
+    }
+}
+
+impl Default for CryptoAsyncBudget {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(CryptoBudgetState::default()),
+        }
+    }
+}
+
+fn crypto_reserve(
+    state: &Rc<RefCell<OpState>>,
+    bytes: usize,
+) -> Result<CryptoReservation, NodeOpError> {
+    let busy = || {
+        NodeOpError::new(
+            "RangeError",
+            Some("ERR_CRYPTO_BUSY"),
+            "too much asynchronous crypto work is pending",
+        )
+    };
+    let budget = {
+        let borrowed = state.borrow();
+        Arc::clone(borrowed.borrow::<Arc<CryptoAsyncBudget>>())
+    };
+    {
+        let mut guard = budget
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.pending_jobs >= MAX_PENDING_CRYPTO_JOBS {
+            return Err(busy());
+        }
+        let next_bytes = guard.pending_bytes.saturating_add(bytes);
+        if next_bytes > MAX_PENDING_CRYPTO_BYTES && guard.pending_jobs > 0 {
+            return Err(busy());
+        }
+        guard.pending_jobs += 1;
+        guard.pending_bytes = next_bytes;
+    }
+    Ok(CryptoReservation {
+        budget,
+        bytes,
+        kdf: false,
+    })
+}
+
+/// Reserve from the heavy-KDF pool (pbkdf2/scrypt), bounded separately
+/// from fast operations.
+fn crypto_reserve_kdf(
+    state: &Rc<RefCell<OpState>>,
+    bytes: usize,
+) -> Result<CryptoReservation, NodeOpError> {
+    let busy = || {
+        NodeOpError::new(
+            "RangeError",
+            Some("ERR_CRYPTO_BUSY"),
+            "too much asynchronous crypto work is pending",
+        )
+    };
+    let budget = {
+        let borrowed = state.borrow();
+        Arc::clone(borrowed.borrow::<Arc<CryptoAsyncBudget>>())
+    };
+    {
+        let mut guard = budget
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.kdf_jobs >= MAX_PENDING_KDF_JOBS {
+            return Err(busy());
+        }
+        let next_bytes = guard.kdf_bytes.saturating_add(bytes);
+        if next_bytes > MAX_PENDING_KDF_BYTES && guard.kdf_jobs > 0 {
+            return Err(busy());
+        }
+        guard.kdf_jobs += 1;
+        guard.kdf_bytes = next_bytes;
+    }
+    Ok(CryptoReservation {
+        budget,
+        bytes,
+        kdf: true,
+    })
+}
+
+/// O(1) open-digest counter (avoids scanning the whole resource table on
+/// every hash creation).
+struct DigestHandleCount(usize);
+
 struct AsymmetricOutput(Zeroizing<Vec<u8>>);
 
 impl<'s> deno_core::ToV8<'s> for AsymmetricOutput {
@@ -4686,9 +4876,18 @@ async fn op_node_crypto_asymmetric_async(
 
 #[op2]
 #[buffer]
-async fn op_node_crypto_random_bytes_async(size: f64) -> Result<Vec<u8>, NodeOpError> {
+#[scoped]
+async fn op_node_crypto_random_bytes_async(
+    state: Rc<RefCell<OpState>>,
+    size: f64,
+) -> Result<Vec<u8>, NodeOpError> {
     let size = parse_nonneg_usize(size, "size")?;
-    run_blocking(move || random_bytes(size).map_err(map_random_bytes_err)).await
+    let reservation = crypto_reserve(&state, size)?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        random_bytes(size).map_err(map_random_bytes_err)
+    })
+    .await
 }
 
 #[op2]
@@ -4706,12 +4905,7 @@ fn op_node_crypto_random_int(min: f64, max: f64) -> Result<f64, NodeOpError> {
 }
 
 fn ensure_digest_capacity(state: &OpState) -> Result<(), NodeOpError> {
-    let open = state
-        .resource_table
-        .names()
-        .filter(|(_, name)| *name == "NodeDigestResource")
-        .count();
-    if open >= MAX_OPEN_DIGESTS {
+    if state.borrow::<DigestHandleCount>().0 >= MAX_OPEN_DIGESTS {
         return Err(NodeOpError::new(
             "RangeError",
             Some("ERR_CRYPTO_TOO_MANY_OBJECTS"),
@@ -4719,6 +4913,45 @@ fn ensure_digest_capacity(state: &OpState) -> Result<(), NodeOpError> {
         ));
     }
     Ok(())
+}
+
+#[op2(fast)]
+fn op_node_crypto_hash_close(state: &mut OpState, #[smi] id: ResourceId) {
+    if state.resource_table.take::<NodeDigestResource>(id).is_ok() {
+        let count = &mut state.borrow_mut::<DigestHandleCount>().0;
+        *count = count.saturating_sub(1);
+    }
+}
+
+#[op2(nofast)]
+#[smi]
+fn op_node_crypto_hash_clone(
+    state: &mut OpState,
+    #[smi] id: ResourceId,
+) -> Result<ResourceId, NodeOpError> {
+    ensure_digest_capacity(state)?;
+    let resource = state
+        .resource_table
+        .get::<NodeDigestResource>(id)
+        .map_err(|_| {
+            NodeOpError::new(
+                "Error",
+                Some("ERR_CRYPTO_INVALID_STATE"),
+                "Digest already called",
+            )
+        })?;
+    let cloned = resource.0.borrow().as_ref().cloned().ok_or_else(|| {
+        NodeOpError::new(
+            "Error",
+            Some("ERR_CRYPTO_INVALID_STATE"),
+            "Digest already called",
+        )
+    })?;
+    let new_id = state
+        .resource_table
+        .add(NodeDigestResource(RefCell::new(Some(cloned))));
+    state.borrow_mut::<DigestHandleCount>().0 += 1;
+    Ok(new_id)
 }
 
 fn unsupported_digest() -> NodeOpError {
@@ -4748,7 +4981,9 @@ fn op_node_crypto_hash_create(
     ensure_digest_capacity(state)?;
     let alg = HashAlgorithm::parse(&algorithm).ok_or_else(unsupported_digest)?;
     let res = NodeDigestResource(RefCell::new(Some(DigestState::hash(alg))));
-    Ok(state.resource_table.add(res))
+    let id = state.resource_table.add(res);
+    state.borrow_mut::<DigestHandleCount>().0 += 1;
+    Ok(id)
 }
 
 #[op2(nofast)]
@@ -4776,7 +5011,9 @@ fn op_node_crypto_hmac_create<'s, 'i>(
         NodeOpError::new(class, Some(err.code().as_str()), err.to_string())
     })?;
     let res = NodeDigestResource(RefCell::new(Some(digest)));
-    Ok(state.resource_table.add(res))
+    let id = state.resource_table.add(res);
+    state.borrow_mut::<DigestHandleCount>().0 += 1;
+    Ok(id)
 }
 
 #[op2(nofast)]
@@ -4838,6 +5075,8 @@ fn op_node_crypto_hash_digest(
             "Digest already called",
         )
     })?;
+    let count = &mut state.borrow_mut::<DigestHandleCount>().0;
+    *count = count.saturating_sub(1);
     Ok(digest.finalize())
 }
 
@@ -4853,11 +5092,13 @@ fn pbkdf2_impl(
     }
     let derived =
         core_pbkdf2_zeroizing(alg, password, salt, iterations, keylen).map_err(|err| {
-            let class = match err.code() {
-                vaeljs_node_core::crypto::password::PasswordErrorCode::Range => "RangeError",
-                _ => "Error",
+            let (class, code) = match err.code() {
+                vaeljs_node_core::crypto::password::PasswordErrorCode::Range => {
+                    ("RangeError", Some("ERR_OUT_OF_RANGE"))
+                }
+                _ => ("Error", err.code().as_str()),
             };
-            NodeOpError::new(class, err.code().as_str(), err.to_string())
+            NodeOpError::new(class, code, err.to_string())
         })?;
     Ok(derived.to_vec())
 }
@@ -4893,19 +5134,31 @@ fn op_node_crypto_pbkdf2_sync<'s, 'i>(
 
 #[op2]
 #[buffer]
+#[scoped]
 async fn op_node_crypto_pbkdf2_async(
-    #[buffer(copy)] password: Vec<u8>,
-    #[buffer(copy)] salt: Vec<u8>,
+    state: Rc<RefCell<OpState>>,
+    #[string] digest: String,
+    #[buffer] password: JsBuffer,
+    #[buffer] salt: JsBuffer,
     iterations: f64,
     keylen: f64,
-    #[string] digest: String,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let password = Zeroizing::new(password);
-    let salt = Zeroizing::new(salt);
+    let password = Zeroizing::new(password.to_vec());
+    let salt = Zeroizing::new(salt.to_vec());
     let iterations = parse_nonneg_u32(iterations, "iterations")?;
     let keylen = parse_nonneg_usize(keylen, "keylen")?;
     let alg = parse_hash_alg_for_kdf(&digest)?;
-    run_blocking(move || pbkdf2_impl(alg, &password, &salt, iterations, keylen)).await
+    let charge = password
+        .len()
+        .saturating_add(salt.len())
+        .saturating_add(keylen);
+    let reservation =
+        crypto_reserve_kdf(&state, (iterations as usize).saturating_mul(32).max(charge))?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        pbkdf2_impl(alg, &password, &salt, iterations, keylen)
+    })
+    .await
 }
 
 #[op2(nofast)]
@@ -4971,17 +5224,19 @@ fn op_node_crypto_scrypt_sync<'s, 'i>(
 
 #[op2]
 #[buffer]
+#[scoped]
 async fn op_node_crypto_scrypt_async(
-    #[buffer(copy)] password: Vec<u8>,
-    #[buffer(copy)] salt: Vec<u8>,
+    state: Rc<RefCell<OpState>>,
+    #[buffer] password: JsBuffer,
+    #[buffer] salt: JsBuffer,
     keylen: f64,
     log_n: f64,
     r: f64,
     p: f64,
     maxmem: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let password = Zeroizing::new(password);
-    let salt = Zeroizing::new(salt);
+    let password = Zeroizing::new(password.to_vec());
+    let salt = Zeroizing::new(salt.to_vec());
     let keylen = parse_nonneg_usize(keylen, "keylen")?;
     let log_n_u32 = parse_nonneg_u32(log_n, "logN")?;
     let log_n = u8::try_from(log_n_u32)
@@ -4989,7 +5244,19 @@ async fn op_node_crypto_scrypt_async(
     let r = parse_nonneg_u32(r, "r")?;
     let p = parse_nonneg_u32(p, "p")?;
     let maxmem = parse_opt_nonneg_usize(maxmem, "maxmem")?;
+    // Validate parameters (log_n < 31, r/p > 0, effective memory within
+    // maxmem and the hard cap) BEFORE reserving budget so invalid input
+    // always surfaces its parameter error, never ERR_CRYPTO_BUSY. The
+    // validated scratch size also becomes the budget charge.
+    let scratch = vaeljs_node_core::crypto::scrypt::scrypt_scratch_bytes(log_n, r, p, maxmem)
+        .map_err(NodeOpError::from_scrypt)?;
+    let charge = scratch
+        .saturating_add(password.len())
+        .saturating_add(salt.len())
+        .saturating_add(keylen);
+    let reservation = crypto_reserve_kdf(&state, charge)?;
     run_blocking(move || {
+        let _reservation = reservation;
         core_scrypt_derive(&password, &salt, keylen, log_n, r, p, maxmem)
             .map_err(NodeOpError::from_scrypt)
     })
@@ -5032,20 +5299,31 @@ fn op_node_crypto_hkdf_sync<'s, 'i>(
 
 #[op2]
 #[buffer]
+#[scoped]
 async fn op_node_crypto_hkdf_async(
+    state: Rc<RefCell<OpState>>,
     #[string] digest: String,
-    #[buffer(copy)] ikm: Vec<u8>,
-    #[buffer(copy)] salt: Vec<u8>,
-    #[buffer(copy)] info: Vec<u8>,
+    #[buffer] ikm: JsBuffer,
+    #[buffer] salt: JsBuffer,
+    #[buffer] info: JsBuffer,
     keylen: f64,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let ikm = Zeroizing::new(ikm);
-    let salt = Zeroizing::new(salt);
-    let info = Zeroizing::new(info);
+    let ikm = Zeroizing::new(ikm.to_vec());
+    let salt = Zeroizing::new(salt.to_vec());
+    let info = Zeroizing::new(info.to_vec());
     let alg = parse_hash_alg_for_kdf(&digest)?;
     let keylen = parse_nonneg_usize(keylen, "keylen")?;
-    run_blocking(move || core_hkdf(alg, &ikm, &salt, &info, keylen).map_err(NodeOpError::from_hkdf))
-        .await
+    let charge = ikm
+        .len()
+        .saturating_add(salt.len())
+        .saturating_add(info.len())
+        .saturating_add(keylen);
+    let reservation = crypto_reserve(&state, charge)?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        core_hkdf(alg, &ikm, &salt, &info, keylen).map_err(NodeOpError::from_hkdf)
+    })
+    .await
 }
 
 #[op2(nofast)]
@@ -5057,13 +5335,11 @@ fn op_node_crypto_cipher_create<'s, 'i>(
     key: v8::Local<'s, v8::Value>,
     iv: v8::Local<'s, v8::Value>,
     padding: bool,
+    auth_tag_length: f64,
 ) -> Result<u32, NodeOpError> {
+    let tag_len = parse_nonneg_usize(auth_tag_length, "authTagLength")?;
     let alg = SymmetricAlgorithm::parse(&algorithm).ok_or_else(|| {
-        NodeOpError::new(
-            "Error",
-            Some(CipherErrorCode::Algorithm.as_str()),
-            "unsupported cipher algorithm",
-        )
+        NodeOpError::new("Error", Some("ERR_CRYPTO_UNKNOWN_CIPHER"), "Unknown cipher")
     })?;
     let dir = if is_encrypt {
         CipherDirection::Encrypt
@@ -5085,8 +5361,21 @@ fn op_node_crypto_cipher_create<'s, 'i>(
     state
         .borrow_mut::<NodeCipherTable>()
         .0
-        .create_symmetric(dir, alg, &key_bytes, &iv_bytes, padding)
+        .create_symmetric_with_tag_len(dir, alg, &key_bytes, &iv_bytes, padding, tag_len)
         .map_err(NodeOpError::from_cipher)
+}
+
+/// Validates a JS `plaintextLength` number for CCM declaration.
+fn parse_ccm_plaintext_length(value: f64) -> Result<u64, NodeOpError> {
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value >= 18446744073709551616.0
+    {
+        return Err(NodeOpError::new(
+            "TypeError",
+            Some("ERR_INVALID_ARG_VALUE"),
+            "The property 'options.plaintextLength' is invalid",
+        ));
+    }
+    Ok(value as u64)
 }
 
 #[op2]
@@ -5110,8 +5399,7 @@ fn op_node_crypto_cipher_update<'s, 'i>(
         .get_mut(id)
         .map_err(NodeOpError::from_cipher)?
         .update(&bytes)
-        .map_err(NodeOpError::from_cipher)?;
-    Ok(Vec::new())
+        .map_err(NodeOpError::from_cipher)
 }
 
 #[derive(Serialize)]
@@ -5184,6 +5472,23 @@ fn op_node_crypto_cipher_set_aad<'s, 'i>(
         .map_err(NodeOpError::from_cipher)
 }
 
+#[op2(fast)]
+fn op_node_crypto_cipher_set_plaintext_length(
+    state: &mut OpState,
+    handle: f64,
+    plaintext_length: f64,
+) -> Result<(), NodeOpError> {
+    let id = parse_nonneg_u32(handle, "handle")?;
+    let len = parse_ccm_plaintext_length(plaintext_length)?;
+    state
+        .borrow_mut::<NodeCipherTable>()
+        .0
+        .get_mut(id)
+        .map_err(NodeOpError::from_cipher)?
+        .set_ccm_plaintext_length(len)
+        .map_err(NodeOpError::from_cipher)
+}
+
 #[op2(nofast)]
 fn op_node_crypto_cipher_set_tag<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -5207,6 +5512,13 @@ fn op_node_crypto_cipher_set_tag<'s, 'i>(
         .map_err(NodeOpError::from_cipher)
 }
 
+#[op2(fast)]
+fn op_node_crypto_cipher_close(state: &mut OpState, handle: f64) -> Result<(), NodeOpError> {
+    let id = parse_nonneg_u32(handle, "handle")?;
+    state.borrow_mut::<NodeCipherTable>().0.close(id);
+    Ok(())
+}
+
 #[op2]
 #[buffer]
 fn op_node_crypto_cipher_auth_tag(
@@ -5227,6 +5539,98 @@ fn op_node_crypto_cipher_auth_tag(
 // zlib ops (sync + async)
 // ---------------------------------------------------------------------------
 
+/// Decompression result carrying the decoder's consumed-input count for
+/// `info: true` (`engine.bytesWritten`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ZlibDecompressDto {
+    data: deno_core::ToJsBuffer,
+    bytes_written: usize,
+}
+
+impl ZlibDecompressDto {
+    fn new(data: Vec<u8>, consumed: usize) -> Self {
+        Self {
+            data: deno_core::ToJsBuffer::from(data),
+            bytes_written: consumed,
+        }
+    }
+}
+
+/// Per-isolate budget for asynchronous zlib work: at most 32 concurrent
+/// jobs and 256 MiB of aggregate pending input/output charge.
+struct ZlibAsyncBudget {
+    state: std::sync::Mutex<(usize, usize)>,
+}
+
+const MAX_PENDING_ZLIB_JOBS: usize = 32;
+const MAX_PENDING_ZLIB_BYTES: usize = 256 * 1024 * 1024;
+
+struct ZlibReservation {
+    budget: Arc<ZlibAsyncBudget>,
+    bytes: usize,
+}
+
+impl Drop for ZlibReservation {
+    fn drop(&mut self) {
+        let mut guard = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.0 = guard.0.saturating_sub(1);
+        guard.1 = guard.1.saturating_sub(self.bytes);
+    }
+}
+
+impl Default for ZlibAsyncBudget {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new((0, 0)),
+        }
+    }
+}
+
+fn zlib_reserve(
+    state: &Rc<RefCell<OpState>>,
+    bytes: usize,
+) -> Result<ZlibReservation, NodeOpError> {
+    let budget = {
+        let borrowed = state.borrow();
+        Arc::clone(borrowed.borrow::<Arc<ZlibAsyncBudget>>())
+    };
+    {
+        let mut guard = budget
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.0 >= MAX_PENDING_ZLIB_JOBS {
+            return Err(NodeOpError::new(
+                "RangeError",
+                Some("ERR_BUFFER_TOO_LARGE"),
+                "too much asynchronous zlib work is pending",
+            ));
+        }
+        let next = guard.1.saturating_add(bytes);
+        if next > MAX_PENDING_ZLIB_BYTES && guard.0 > 0 {
+            return Err(NodeOpError::new(
+                "RangeError",
+                Some("ERR_BUFFER_TOO_LARGE"),
+                "too much asynchronous zlib work is pending",
+            ));
+        }
+        guard.0 += 1;
+        guard.1 = next;
+    }
+    Ok(ZlibReservation { budget, bytes })
+}
+
+fn zlib_async_charge(input_len: usize, max_output: Option<usize>, dictionary_len: usize) -> usize {
+    input_len
+        .saturating_add(max_output.unwrap_or(input_len))
+        .saturating_add(dictionary_len)
+}
+
 #[op2]
 #[buffer]
 fn op_node_zlib_gzip_sync<'s, 'i>(
@@ -5234,6 +5638,8 @@ fn op_node_zlib_gzip_sync<'s, 'i>(
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     level: Option<f64>,
+    max_output: Option<f64>,
+    window_bits: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
@@ -5241,18 +5647,23 @@ fn op_node_zlib_gzip_sync<'s, 'i>(
         data,
         "data must be a TypedArray or DataView",
     )?;
-    let level = parse_opt_nonneg_u32(level, "level")?;
-    zlib_gzip(&bytes, level).map_err(NodeOpError::from_core)
+    let opts = CompressOptions {
+        level: parse_opt_nonneg_u32(level, "level")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary: None,
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+    };
+    zlib_gzip_with(&bytes, opts).map_err(NodeOpError::from_core)
 }
 
 #[op2]
-#[buffer]
+#[serde]
 fn op_node_zlib_gunzip_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
+) -> Result<ZlibDecompressDto, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
         pristine_view_validators(state),
@@ -5260,7 +5671,9 @@ fn op_node_zlib_gunzip_sync<'s, 'i>(
         "data must be a TypedArray or DataView",
     )?;
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    zlib_gunzip(&bytes, max_output).map_err(NodeOpError::from_core)
+    let (data, consumed) =
+        zlib_gunzip_with_consumed(&bytes, max_output).map_err(NodeOpError::from_core)?;
+    Ok(ZlibDecompressDto::new(data, consumed))
 }
 
 #[op2]
@@ -5270,6 +5683,9 @@ fn op_node_zlib_deflate_sync<'s, 'i>(
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     level: Option<f64>,
+    max_output: Option<f64>,
+    window_bits: Option<f64>,
+    dictionary: v8::Local<'s, v8::Value>,
 ) -> Result<Vec<u8>, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
@@ -5277,26 +5693,41 @@ fn op_node_zlib_deflate_sync<'s, 'i>(
         data,
         "data must be a TypedArray or DataView",
     )?;
-    let level = parse_opt_nonneg_u32(level, "level")?;
-    zlib_deflate(&bytes, level).map_err(NodeOpError::from_core)
+    let dictionary = read_opt_dictionary(scope, state, dictionary)?;
+    let opts = CompressOptions {
+        level: parse_opt_nonneg_u32(level, "level")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary,
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+    };
+    zlib_deflate_with(&bytes, opts).map_err(NodeOpError::from_core)
 }
 
 #[op2]
-#[buffer]
+#[serde]
 fn op_node_zlib_inflate_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
+    window_bits: Option<f64>,
+    dictionary: v8::Local<'s, v8::Value>,
+) -> Result<ZlibDecompressDto, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
         pristine_view_validators(state),
         data,
         "data must be a TypedArray or DataView",
     )?;
-    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    zlib_inflate(&bytes, max_output).map_err(NodeOpError::from_core)
+    let dictionary = read_opt_dictionary(scope, state, dictionary)?;
+    let opts = InflateOptions {
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary,
+    };
+    let (data, consumed) =
+        zlib_inflate_with_consumed(&bytes, opts).map_err(NodeOpError::from_core)?;
+    Ok(ZlibDecompressDto::new(data, consumed))
 }
 
 #[op2]
@@ -5306,6 +5737,9 @@ fn op_node_zlib_deflate_raw_sync<'s, 'i>(
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     level: Option<f64>,
+    max_output: Option<f64>,
+    window_bits: Option<f64>,
+    dictionary: v8::Local<'s, v8::Value>,
 ) -> Result<Vec<u8>, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
@@ -5313,44 +5747,68 @@ fn op_node_zlib_deflate_raw_sync<'s, 'i>(
         data,
         "data must be a TypedArray or DataView",
     )?;
-    let level = parse_opt_nonneg_u32(level, "level")?;
-    zlib_deflate_raw(&bytes, level).map_err(NodeOpError::from_core)
+    let dictionary = read_opt_dictionary(scope, state, dictionary)?;
+    let opts = CompressOptions {
+        level: parse_opt_nonneg_u32(level, "level")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary,
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+    };
+    zlib_deflate_raw_with(&bytes, opts).map_err(NodeOpError::from_core)
 }
 
 #[op2]
-#[buffer]
+#[serde]
 fn op_node_zlib_inflate_raw_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
+    window_bits: Option<f64>,
+    dictionary: v8::Local<'s, v8::Value>,
+) -> Result<ZlibDecompressDto, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
         pristine_view_validators(state),
         data,
         "data must be a TypedArray or DataView",
     )?;
-    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    zlib_inflate_raw(&bytes, max_output).map_err(NodeOpError::from_core)
+    let dictionary = read_opt_dictionary(scope, state, dictionary)?;
+    let opts = InflateOptions {
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary,
+    };
+    let (data, consumed) =
+        zlib_inflate_raw_with_consumed(&bytes, opts).map_err(NodeOpError::from_core)?;
+    Ok(ZlibDecompressDto::new(data, consumed))
 }
 
 #[op2]
-#[buffer]
+#[serde]
 fn op_node_zlib_unzip_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
+    window_bits: Option<f64>,
+    dictionary: v8::Local<'s, v8::Value>,
+) -> Result<ZlibDecompressDto, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
         pristine_view_validators(state),
         data,
         "data must be a TypedArray or DataView",
     )?;
-    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    zlib_unzip(&bytes, max_output).map_err(NodeOpError::from_core)
+    let dictionary = read_opt_dictionary(scope, state, dictionary)?;
+    let opts = InflateOptions {
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary,
+    };
+    let (data, consumed) =
+        zlib_unzip_with_consumed(&bytes, opts).map_err(NodeOpError::from_core)?;
+    Ok(ZlibDecompressDto::new(data, consumed))
 }
 
 #[op2]
@@ -5373,71 +5831,204 @@ fn op_node_zlib_crc32<'s, 'i>(
 #[op2]
 #[buffer]
 async fn op_node_zlib_gzip_async(
+    state: Rc<RefCell<OpState>>,
     #[buffer(copy)] bytes: Vec<u8>,
     level: Option<f64>,
+    max_output: Option<f64>,
+    window_bits: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let level = parse_opt_nonneg_u32(level, "level")?;
-    run_blocking(move || zlib_gzip(&bytes, level).map_err(NodeOpError::from_core)).await
+    let opts = CompressOptions {
+        level: parse_opt_nonneg_u32(level, "level")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary: None,
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+    };
+    let reservation = zlib_reserve(
+        &state,
+        zlib_async_charge(
+            bytes.len(),
+            opts.max_output,
+            opts.dictionary.as_ref().map_or(0, Vec::len),
+        ),
+    )?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        zlib_gzip_with(&bytes, opts).map_err(NodeOpError::from_core)
+    })
+    .await
 }
 
 #[op2]
-#[buffer]
+#[serde]
 async fn op_node_zlib_gunzip_async(
+    state: Rc<RefCell<OpState>>,
     #[buffer(copy)] bytes: Vec<u8>,
     max_output: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
+) -> Result<ZlibDecompressDto, NodeOpError> {
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    run_blocking(move || zlib_gunzip(&bytes, max_output).map_err(NodeOpError::from_core)).await
+    let reservation = zlib_reserve(&state, zlib_async_charge(bytes.len(), max_output, 0))?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        let (data, consumed) =
+            zlib_gunzip_with_consumed(&bytes, max_output).map_err(NodeOpError::from_core)?;
+        Ok(ZlibDecompressDto::new(data, consumed))
+    })
+    .await
 }
 
 #[op2]
 #[buffer]
 async fn op_node_zlib_deflate_async(
+    state: Rc<RefCell<OpState>>,
     #[buffer(copy)] bytes: Vec<u8>,
     level: Option<f64>,
+    max_output: Option<f64>,
+    window_bits: Option<f64>,
+    #[buffer(copy)] dictionary: Vec<u8>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let level = parse_opt_nonneg_u32(level, "level")?;
-    run_blocking(move || zlib_deflate(&bytes, level).map_err(NodeOpError::from_core)).await
+    let opts = CompressOptions {
+        level: parse_opt_nonneg_u32(level, "level")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary: (!dictionary.is_empty()).then_some(dictionary),
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+    };
+    let reservation = zlib_reserve(
+        &state,
+        zlib_async_charge(
+            bytes.len(),
+            opts.max_output,
+            opts.dictionary.as_ref().map_or(0, Vec::len),
+        ),
+    )?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        zlib_deflate_with(&bytes, opts).map_err(NodeOpError::from_core)
+    })
+    .await
 }
 
 #[op2]
-#[buffer]
+#[serde]
 async fn op_node_zlib_inflate_async(
+    state: Rc<RefCell<OpState>>,
     #[buffer(copy)] bytes: Vec<u8>,
     max_output: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
-    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    run_blocking(move || zlib_inflate(&bytes, max_output).map_err(NodeOpError::from_core)).await
+    window_bits: Option<f64>,
+    #[buffer(copy)] dictionary: Vec<u8>,
+) -> Result<ZlibDecompressDto, NodeOpError> {
+    let opts = InflateOptions {
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary: (!dictionary.is_empty()).then_some(dictionary),
+    };
+    let reservation = zlib_reserve(
+        &state,
+        zlib_async_charge(
+            bytes.len(),
+            opts.max_output,
+            opts.dictionary.as_ref().map_or(0, Vec::len),
+        ),
+    )?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        let (data, consumed) =
+            zlib_inflate_with_consumed(&bytes, opts).map_err(NodeOpError::from_core)?;
+        Ok(ZlibDecompressDto::new(data, consumed))
+    })
+    .await
 }
 
 #[op2]
 #[buffer]
 async fn op_node_zlib_deflate_raw_async(
+    state: Rc<RefCell<OpState>>,
     #[buffer(copy)] bytes: Vec<u8>,
     level: Option<f64>,
+    max_output: Option<f64>,
+    window_bits: Option<f64>,
+    #[buffer(copy)] dictionary: Vec<u8>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    let level = parse_opt_nonneg_u32(level, "level")?;
-    run_blocking(move || zlib_deflate_raw(&bytes, level).map_err(NodeOpError::from_core)).await
+    let opts = CompressOptions {
+        level: parse_opt_nonneg_u32(level, "level")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary: (!dictionary.is_empty()).then_some(dictionary),
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+    };
+    let reservation = zlib_reserve(
+        &state,
+        zlib_async_charge(
+            bytes.len(),
+            opts.max_output,
+            opts.dictionary.as_ref().map_or(0, Vec::len),
+        ),
+    )?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        zlib_deflate_raw_with(&bytes, opts).map_err(NodeOpError::from_core)
+    })
+    .await
 }
 
 #[op2]
-#[buffer]
+#[serde]
 async fn op_node_zlib_inflate_raw_async(
+    state: Rc<RefCell<OpState>>,
     #[buffer(copy)] bytes: Vec<u8>,
     max_output: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
-    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    run_blocking(move || zlib_inflate_raw(&bytes, max_output).map_err(NodeOpError::from_core)).await
+    window_bits: Option<f64>,
+    #[buffer(copy)] dictionary: Vec<u8>,
+) -> Result<ZlibDecompressDto, NodeOpError> {
+    let opts = InflateOptions {
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary: (!dictionary.is_empty()).then_some(dictionary),
+    };
+    let reservation = zlib_reserve(
+        &state,
+        zlib_async_charge(
+            bytes.len(),
+            opts.max_output,
+            opts.dictionary.as_ref().map_or(0, Vec::len),
+        ),
+    )?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        let (data, consumed) =
+            zlib_inflate_raw_with_consumed(&bytes, opts).map_err(NodeOpError::from_core)?;
+        Ok(ZlibDecompressDto::new(data, consumed))
+    })
+    .await
 }
 
 #[op2]
-#[buffer]
+#[serde]
 async fn op_node_zlib_unzip_async(
+    state: Rc<RefCell<OpState>>,
     #[buffer(copy)] bytes: Vec<u8>,
     max_output: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
-    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    run_blocking(move || zlib_unzip(&bytes, max_output).map_err(NodeOpError::from_core)).await
+    window_bits: Option<f64>,
+    #[buffer(copy)] dictionary: Vec<u8>,
+) -> Result<ZlibDecompressDto, NodeOpError> {
+    let opts = InflateOptions {
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary: (!dictionary.is_empty()).then_some(dictionary),
+    };
+    let reservation = zlib_reserve(
+        &state,
+        zlib_async_charge(
+            bytes.len(),
+            opts.max_output,
+            opts.dictionary.as_ref().map_or(0, Vec::len),
+        ),
+    )?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        let (data, consumed) =
+            zlib_unzip_with_consumed(&bytes, opts).map_err(NodeOpError::from_core)?;
+        Ok(ZlibDecompressDto::new(data, consumed))
+    })
+    .await
 }
 
 fn zlib_stream_opts(
@@ -5445,12 +6036,16 @@ fn zlib_stream_opts(
     quality: Option<f64>,
     lgwin: Option<f64>,
     max_output: Option<f64>,
+    window_bits: Option<f64>,
+    dictionary: Option<Vec<u8>>,
 ) -> Result<ZlibStreamOptions, NodeOpError> {
     Ok(ZlibStreamOptions {
-        level: parse_opt_nonneg_u32(level, "level")?,
+        level: parse_opt_signed_i32(level, "level")?,
         quality: parse_opt_nonneg_u32(quality, "quality")?,
         lgwin: parse_opt_nonneg_u32(lgwin, "lgwin")?,
         max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+        window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
+        dictionary,
     })
 }
 
@@ -5462,6 +6057,7 @@ fn op_node_zlib_brotli_compress_sync<'s, 'i>(
     data: v8::Local<'s, v8::Value>,
     quality: Option<f64>,
     lgwin: Option<f64>,
+    max_output: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
@@ -5471,17 +6067,18 @@ fn op_node_zlib_brotli_compress_sync<'s, 'i>(
     )?;
     let quality = parse_opt_nonneg_u32(quality, "quality")?;
     let lgwin = parse_opt_nonneg_u32(lgwin, "lgwin")?;
-    zlib_brotli_compress(&bytes, quality, lgwin).map_err(NodeOpError::from_core)
+    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
+    zlib_brotli_compress_with(&bytes, quality, lgwin, max_output).map_err(NodeOpError::from_core)
 }
 
 #[op2]
-#[buffer]
+#[serde]
 fn op_node_zlib_brotli_decompress_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
+) -> Result<ZlibDecompressDto, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
         pristine_view_validators(state),
@@ -5489,33 +6086,48 @@ fn op_node_zlib_brotli_decompress_sync<'s, 'i>(
         "data must be a TypedArray or DataView",
     )?;
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    zlib_brotli_decompress(&bytes, max_output).map_err(NodeOpError::from_core)
+    let (data, consumed) =
+        zlib_brotli_decompress_with_consumed(&bytes, max_output).map_err(NodeOpError::from_core)?;
+    Ok(ZlibDecompressDto::new(data, consumed))
 }
 
 #[op2]
 #[buffer]
 async fn op_node_zlib_brotli_compress_async(
+    state: Rc<RefCell<OpState>>,
     #[buffer(copy)] bytes: Vec<u8>,
     quality: Option<f64>,
     lgwin: Option<f64>,
+    max_output: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
     let quality = parse_opt_nonneg_u32(quality, "quality")?;
     let lgwin = parse_opt_nonneg_u32(lgwin, "lgwin")?;
+    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
+    let reservation = zlib_reserve(&state, zlib_async_charge(bytes.len(), max_output, 0))?;
     run_blocking(move || {
-        zlib_brotli_compress(&bytes, quality, lgwin).map_err(NodeOpError::from_core)
+        let _reservation = reservation;
+        zlib_brotli_compress_with(&bytes, quality, lgwin, max_output)
+            .map_err(NodeOpError::from_core)
     })
     .await
 }
 
 #[op2]
-#[buffer]
+#[serde]
 async fn op_node_zlib_brotli_decompress_async(
+    state: Rc<RefCell<OpState>>,
     #[buffer(copy)] bytes: Vec<u8>,
     max_output: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
+) -> Result<ZlibDecompressDto, NodeOpError> {
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    run_blocking(move || zlib_brotli_decompress(&bytes, max_output).map_err(NodeOpError::from_core))
-        .await
+    let reservation = zlib_reserve(&state, zlib_async_charge(bytes.len(), max_output, 0))?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        let (data, consumed) = zlib_brotli_decompress_with_consumed(&bytes, max_output)
+            .map_err(NodeOpError::from_core)?;
+        Ok(ZlibDecompressDto::new(data, consumed))
+    })
+    .await
 }
 
 #[op2]
@@ -5525,6 +6137,7 @@ fn op_node_zlib_zstd_compress_sync<'s, 'i>(
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     level: Option<f64>,
+    max_output: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
@@ -5532,19 +6145,20 @@ fn op_node_zlib_zstd_compress_sync<'s, 'i>(
         data,
         "data must be a TypedArray or DataView",
     )?;
-    let level = parse_opt_nonneg_u32(level, "level")?;
-    zlib_zstd_compress(&bytes, level).map_err(NodeOpError::from_core)
+    let level = parse_opt_signed_i32(level, "level")?;
+    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
+    zlib_zstd_compress_with(&bytes, level, max_output).map_err(NodeOpError::from_core)
 }
 
 #[op2]
-#[buffer]
+#[serde]
 fn op_node_zlib_zstd_decompress_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
     max_output: Option<f64>,
     window_log_max: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
+) -> Result<ZlibDecompressDto, NodeOpError> {
     let bytes = read_v8_bytes(
         scope,
         pristine_view_validators(state),
@@ -5553,45 +6167,65 @@ fn op_node_zlib_zstd_decompress_sync<'s, 'i>(
     )?;
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
     let window_log_max = parse_opt_nonneg_u32(window_log_max, "windowLogMax")?;
-    zlib_zstd_decompress(&bytes, max_output, window_log_max).map_err(NodeOpError::from_core)
+    let (data, consumed) = zlib_zstd_decompress_with_consumed(&bytes, max_output, window_log_max)
+        .map_err(NodeOpError::from_core)?;
+    Ok(ZlibDecompressDto::new(data, consumed))
 }
 
 #[op2]
 #[buffer]
 async fn op_node_zlib_zstd_compress_async(
+    state: Rc<RefCell<OpState>>,
     #[buffer(copy)] bytes: Vec<u8>,
     level: Option<f64>,
-) -> Result<Vec<u8>, NodeOpError> {
-    let level = parse_opt_nonneg_u32(level, "level")?;
-    run_blocking(move || zlib_zstd_compress(&bytes, level).map_err(NodeOpError::from_core)).await
-}
-
-#[op2]
-#[buffer]
-async fn op_node_zlib_zstd_decompress_async(
-    #[buffer(copy)] bytes: Vec<u8>,
     max_output: Option<f64>,
-    window_log_max: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
+    let level = parse_opt_signed_i32(level, "level")?;
     let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
-    let window_log_max = parse_opt_nonneg_u32(window_log_max, "windowLogMax")?;
+    let reservation = zlib_reserve(&state, zlib_async_charge(bytes.len(), max_output, 0))?;
     run_blocking(move || {
-        zlib_zstd_decompress(&bytes, max_output, window_log_max).map_err(NodeOpError::from_core)
+        let _reservation = reservation;
+        zlib_zstd_compress_with(&bytes, level, max_output).map_err(NodeOpError::from_core)
     })
     .await
 }
 
 #[op2]
-fn op_node_zlib_stream_create(
+#[serde]
+async fn op_node_zlib_zstd_decompress_async(
+    state: Rc<RefCell<OpState>>,
+    #[buffer(copy)] bytes: Vec<u8>,
+    max_output: Option<f64>,
+    window_log_max: Option<f64>,
+) -> Result<ZlibDecompressDto, NodeOpError> {
+    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
+    let window_log_max = parse_opt_nonneg_u32(window_log_max, "windowLogMax")?;
+    let reservation = zlib_reserve(&state, zlib_async_charge(bytes.len(), max_output, 0))?;
+    run_blocking(move || {
+        let _reservation = reservation;
+        let (data, consumed) =
+            zlib_zstd_decompress_with_consumed(&bytes, max_output, window_log_max)
+                .map_err(NodeOpError::from_core)?;
+        Ok(ZlibDecompressDto::new(data, consumed))
+    })
+    .await
+}
+
+#[op2]
+fn op_node_zlib_stream_create<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
     #[string] kind: String,
     level: Option<f64>,
     quality: Option<f64>,
     lgwin: Option<f64>,
     max_output: Option<f64>,
+    window_bits: Option<f64>,
+    dictionary: v8::Local<'s, v8::Value>,
 ) -> Result<u32, NodeOpError> {
     let kind = ZlibStreamKind::parse(&kind).map_err(NodeOpError::from_core)?;
-    let opts = zlib_stream_opts(level, quality, lgwin, max_output)?;
+    let dictionary = read_opt_dictionary(scope, state, dictionary)?;
+    let opts = zlib_stream_opts(level, quality, lgwin, max_output, window_bits, dictionary)?;
     state
         .borrow_mut::<ZlibStreamTable>()
         .create(kind, opts)
@@ -5631,11 +6265,21 @@ fn op_node_zlib_stream_finish(state: &mut OpState, handle: f64) -> Result<Vec<u8
 
 #[op2]
 #[buffer]
-fn op_node_zlib_stream_flush(state: &mut OpState, handle: f64) -> Result<Vec<u8>, NodeOpError> {
+fn op_node_zlib_stream_flush(
+    state: &mut OpState,
+    handle: f64,
+    kind: f64,
+) -> Result<Vec<u8>, NodeOpError> {
     let id = parse_nonneg_u32(handle, "handle")?;
+    if !kind.is_finite() || kind.fract() != 0.0 || !(0.0..=5.0).contains(&kind) {
+        return Err(NodeOpError::range_err(
+            Some("ERR_OUT_OF_RANGE"),
+            "flush kind must be an integer in 0..=5",
+        ));
+    }
     state
         .borrow_mut::<ZlibStreamTable>()
-        .flush(id)
+        .flush_kind(id, kind as i32)
         .map_err(NodeOpError::from_core)
 }
 
@@ -6848,6 +7492,8 @@ deno_core::extension!(
         op_node_crypto_hmac_create,
         op_node_crypto_hash_update,
         op_node_crypto_hash_digest,
+        op_node_crypto_hash_close,
+        op_node_crypto_hash_clone,
         op_node_crypto_pbkdf2_sync,
         op_node_crypto_pbkdf2_async,
         op_node_crypto_timing_safe_equal,
@@ -6860,8 +7506,10 @@ deno_core::extension!(
         op_node_crypto_cipher_final,
         op_node_crypto_cipher_set_padding,
         op_node_crypto_cipher_set_aad,
+        op_node_crypto_cipher_set_plaintext_length,
         op_node_crypto_cipher_set_tag,
         op_node_crypto_cipher_auth_tag,
+        op_node_crypto_cipher_close,
         op_node_zlib_gzip_sync,
         op_node_zlib_gunzip_sync,
         op_node_zlib_deflate_sync,
@@ -6980,6 +7628,9 @@ deno_core::extension!(
         state.put(PendingFsOpens::default());
         state.put(NodeCipherTable::default());
         state.put(AsymmetricBudget::default());
+        state.put(Arc::new(CryptoAsyncBudget::default()));
+        state.put(Arc::new(ZlibAsyncBudget::default()));
+        state.put(DigestHandleCount(0));
         state.put(NodeTimerTable::default());
         state.put(UtilTraceSigIntState::default());
         state.put(WebFetchTable::default());
@@ -7290,6 +7941,42 @@ const CRYPTO_EXPORTS: &[FastStaticString] = &[
     ascii_str!("verify"),
     ascii_str!("publicEncrypt"),
     ascii_str!("privateDecrypt"),
+    ascii_str!("subtle"),
+    ascii_str!("getRandomValues"),
+    ascii_str!("randomUUIDv7"),
+    ascii_str!("Hash"),
+    ascii_str!("Hmac"),
+    ascii_str!("Sign"),
+    ascii_str!("Verify"),
+    ascii_str!("Cipheriv"),
+    ascii_str!("Decipheriv"),
+    ascii_str!("X509Certificate"),
+    ascii_str!("Certificate"),
+    ascii_str!("ECDH"),
+    ascii_str!("createECDH"),
+    ascii_str!("DiffieHellman"),
+    ascii_str!("createDiffieHellman"),
+    ascii_str!("DiffieHellmanGroup"),
+    ascii_str!("createDiffieHellmanGroup"),
+    ascii_str!("getDiffieHellman"),
+    ascii_str!("checkPrime"),
+    ascii_str!("checkPrimeSync"),
+    ascii_str!("generatePrime"),
+    ascii_str!("generatePrimeSync"),
+    ascii_str!("generateKey"),
+    ascii_str!("generateKeySync"),
+    ascii_str!("getCiphers"),
+    ascii_str!("getCurves"),
+    ascii_str!("getCipherInfo"),
+    ascii_str!("getFips"),
+    ascii_str!("setFips"),
+    ascii_str!("secureHeapUsed"),
+    ascii_str!("privateEncrypt"),
+    ascii_str!("publicDecrypt"),
+    ascii_str!("argon2"),
+    ascii_str!("argon2Sync"),
+    ascii_str!("encapsulate"),
+    ascii_str!("decapsulate"),
 ];
 
 const EVENTS_EXPORTS: &[FastStaticString] = &[
@@ -8634,9 +9321,11 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         cryptoHmacCreate: ops.op_node_crypto_hmac_create,
         cryptoHashUpdate: ops.op_node_crypto_hash_update,
         cryptoHashDigest: ops.op_node_crypto_hash_digest,
+        cryptoHashClose: ops.op_node_crypto_hash_close,
+        cryptoHashClone: ops.op_node_crypto_hash_clone,
         cryptoPbkdf2Sync: ops.op_node_crypto_pbkdf2_sync,
         cryptoPbkdf2Async: (pw, salt, iter, keylen, dig) =>
-            ops.op_node_crypto_pbkdf2_async(rejectSab(pw), rejectSab(salt), iter, keylen, dig),
+            ops.op_node_crypto_pbkdf2_async(dig, rejectSab(pw), rejectSab(salt), iter, keylen),
         cryptoTimingSafeEqual: ops.op_node_crypto_timing_safe_equal,
         cryptoScryptSync: ops.op_node_crypto_scrypt_sync,
         cryptoScryptAsync: (pw, salt, keylen, logN, r, p, maxmem) =>
@@ -8649,8 +9338,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         cryptoCipherFinal: ops.op_node_crypto_cipher_final,
         cryptoCipherSetPadding: ops.op_node_crypto_cipher_set_padding,
         cryptoCipherSetAad: ops.op_node_crypto_cipher_set_aad,
+        cryptoCipherSetPlaintextLength: ops.op_node_crypto_cipher_set_plaintext_length,
         cryptoCipherSetTag: ops.op_node_crypto_cipher_set_tag,
         cryptoCipherAuthTag: ops.op_node_crypto_cipher_auth_tag,
+        cryptoCipherClose: ops.op_node_crypto_cipher_close,
         zlibGzipSync: ops.op_node_zlib_gzip_sync,
         zlibGunzipSync: ops.op_node_zlib_gunzip_sync,
         zlibDeflateSync: ops.op_node_zlib_deflate_sync,
@@ -8659,25 +9350,25 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         zlibInflateRawSync: ops.op_node_zlib_inflate_raw_sync,
         zlibUnzipSync: ops.op_node_zlib_unzip_sync,
         zlibCrc32: ops.op_node_zlib_crc32,
-        zlibGzipAsync: (b, arg) => ops.op_node_zlib_gzip_async(rejectSab(b), arg),
+        zlibGzipAsync: (b, arg, maxOut, winBits) => ops.op_node_zlib_gzip_async(rejectSab(b), arg, maxOut, winBits),
         zlibGunzipAsync: (b, arg) => ops.op_node_zlib_gunzip_async(rejectSab(b), arg),
-        zlibDeflateAsync: (b, arg) => ops.op_node_zlib_deflate_async(rejectSab(b), arg),
-        zlibInflateAsync: (b, arg) => ops.op_node_zlib_inflate_async(rejectSab(b), arg),
-        zlibDeflateRawAsync: (b, arg) => ops.op_node_zlib_deflate_raw_async(rejectSab(b), arg),
-        zlibInflateRawAsync: (b, arg) => ops.op_node_zlib_inflate_raw_async(rejectSab(b), arg),
-        zlibUnzipAsync: (b, arg) => ops.op_node_zlib_unzip_async(rejectSab(b), arg),
-        zlibBrotliCompressSync: (b, quality, lgwin) => ops.op_node_zlib_brotli_compress_sync(b, quality, lgwin),
+        zlibDeflateAsync: (b, arg, maxOut, winBits, dict) => ops.op_node_zlib_deflate_async(rejectSab(b), arg, maxOut, winBits, rejectSab(dict)),
+        zlibInflateAsync: (b, arg, winBits, dict) => ops.op_node_zlib_inflate_async(rejectSab(b), arg, winBits, rejectSab(dict)),
+        zlibDeflateRawAsync: (b, arg, maxOut, winBits, dict) => ops.op_node_zlib_deflate_raw_async(rejectSab(b), arg, maxOut, winBits, rejectSab(dict)),
+        zlibInflateRawAsync: (b, arg, winBits, dict) => ops.op_node_zlib_inflate_raw_async(rejectSab(b), arg, winBits, rejectSab(dict)),
+        zlibUnzipAsync: (b, arg, winBits, dict) => ops.op_node_zlib_unzip_async(rejectSab(b), arg, winBits, rejectSab(dict)),
+        zlibBrotliCompressSync: (b, quality, lgwin, maxOut) => ops.op_node_zlib_brotli_compress_sync(b, quality, lgwin, maxOut),
         zlibBrotliDecompressSync: (b, maxOut) => ops.op_node_zlib_brotli_decompress_sync(b, maxOut),
-        zlibBrotliCompressAsync: (b, quality, lgwin) => ops.op_node_zlib_brotli_compress_async(rejectSab(b), quality, lgwin),
+        zlibBrotliCompressAsync: (b, quality, lgwin, maxOut) => ops.op_node_zlib_brotli_compress_async(rejectSab(b), quality, lgwin, maxOut),
         zlibBrotliDecompressAsync: (b, maxOut) => ops.op_node_zlib_brotli_decompress_async(rejectSab(b), maxOut),
-        zlibZstdCompressSync: (b, level) => ops.op_node_zlib_zstd_compress_sync(b, level),
+        zlibZstdCompressSync: (b, level, maxOut) => ops.op_node_zlib_zstd_compress_sync(b, level, maxOut),
         zlibZstdDecompressSync: (b, maxOut, windowLogMax) => ops.op_node_zlib_zstd_decompress_sync(b, maxOut, windowLogMax),
-        zlibZstdCompressAsync: (b, level) => ops.op_node_zlib_zstd_compress_async(rejectSab(b), level),
+        zlibZstdCompressAsync: (b, level, maxOut) => ops.op_node_zlib_zstd_compress_async(rejectSab(b), level, maxOut),
         zlibZstdDecompressAsync: (b, maxOut, windowLogMax) => ops.op_node_zlib_zstd_decompress_async(rejectSab(b), maxOut, windowLogMax),
-        zlibStreamCreate: (kind, level, quality, lgwin, maxOut) => ops.op_node_zlib_stream_create(kind, level, quality, lgwin, maxOut),
+        zlibStreamCreate: (kind, level, quality, lgwin, maxOut, winBits, dict) => ops.op_node_zlib_stream_create(kind, level, quality, lgwin, maxOut, winBits, dict),
         zlibStreamWrite: (id, chunk) => ops.op_node_zlib_stream_write(id, chunk),
         zlibStreamFinish: (id) => ops.op_node_zlib_stream_finish(id),
-        zlibStreamFlush: (id) => ops.op_node_zlib_stream_flush(id),
+        zlibStreamFlush: (id, kind) => ops.op_node_zlib_stream_flush(id, kind),
         zlibStreamDestroy: (id) => ops.op_node_zlib_stream_destroy(id),
         timerSchedule: (delayMs, isRepeat, cb) => startTimer(delayMs, Boolean(isRepeat), false, cb),
         timerImmediate: (cb) => startTimer(0, false, true, cb),

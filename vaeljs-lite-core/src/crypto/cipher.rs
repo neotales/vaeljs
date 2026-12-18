@@ -10,7 +10,8 @@ use rquickjs::{
 };
 use vaeljs_std::crypto::Zeroizing;
 use vaeljs_std::crypto::cipher::{
-    CipherAlgorithm, CipherDirection, CipherError, CipherErrorCode, MAX_CIPHER_AAD_BYTES,
+    CipherAlgorithm, CipherDirection, CipherError, CipherErrorCode, CipherTable,
+    MAX_CIPHER_AAD_BYTES,
 };
 use vaeljs_std::crypto::envelope::{KEY_LEN, TAG_LEN};
 
@@ -29,7 +30,80 @@ struct CipherHandle {
     closed: bool,
 }
 
-struct CipherBrand(Cell<CipherHandle>);
+/// Per-handle cap on retained emitted output for buffered adapters.
+const MAX_BUFFERED_EMITTED_BYTES: usize = 8 * 1024 * 1024;
+
+struct CipherBrand {
+    handle: Cell<CipherHandle>,
+    emitted: std::cell::RefCell<Zeroizing<Vec<u8>>>,
+    budget: std::sync::Arc<vaeljs_std::crypto::cipher::CipherBudget>,
+}
+
+impl CipherBrand {
+    fn discard_emitted(&self) {
+        let mut emitted = self.emitted.borrow_mut();
+        let len = emitted.len();
+        if len > 0 {
+            zeroize::Zeroize::zeroize(&mut *emitted);
+            emitted.clear();
+            self.budget.release(len);
+        }
+    }
+
+    /// Permanently poison this handle: mark it closed/finalized (every
+    /// subsequent update/final fails closed via `assert_buffering` /
+    /// `assert_open`) and wipe/release any buffered emitted bytes.
+    fn poison(&self) {
+        let mut cur = self.handle.get();
+        cur.closed = true;
+        cur.finalized = true;
+        self.handle.set(cur);
+        self.discard_emitted();
+    }
+}
+
+/// Advance table handle `id` by `bytes`, retaining emitted output on
+/// `brand` charged against the budget. On a state-update or
+/// budget-charge failure the cipher has already advanced
+/// (CTR/GHASH etc.), so the brand is poisoned, the table entry is
+/// closed, and buffered output is wiped/released — a later `final()`
+/// can never yield silently truncated output whose tag still verifies
+/// (matching `vaeljs_std::crypto::cipher::{Encryptor,Decryptor}`).
+fn buffered_update(
+    table: &mut CipherTable,
+    brand: &CipherBrand,
+    id: u32,
+    bytes: &[u8],
+) -> std::result::Result<(), CipherError> {
+    let emitted = match table.get_mut(id) {
+        Ok(state) => match state.update(bytes) {
+            Ok(emitted) => emitted,
+            Err(error) => {
+                brand.poison();
+                table.close(id);
+                return Err(error);
+            }
+        },
+        Err(error) => {
+            brand.poison();
+            return Err(error);
+        }
+    };
+    let emitted = Zeroizing::new(emitted);
+    if let Err(error) = brand.budget.charge(emitted.len()) {
+        brand.poison();
+        table.close(id);
+        return Err(error);
+    }
+    brand.emitted.borrow_mut().extend_from_slice(&emitted);
+    Ok(())
+}
+
+impl Drop for CipherBrand {
+    fn drop(&mut self) {
+        self.discard_emitted();
+    }
+}
 
 impl<'js> Trace<'js> for CipherBrand {
     fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
@@ -251,13 +325,22 @@ fn build_cipher_object<'js>(
             .restore(ctx)?
     };
     let cls = Class::instance_proto(
-        CipherBrand(Cell::new(CipherHandle {
-            id,
-            is_encrypt,
-            is_gcm,
-            finalized: false,
-            closed: false,
-        })),
+        CipherBrand {
+            handle: Cell::new(CipherHandle {
+                id,
+                is_encrypt,
+                is_gcm,
+                finalized: false,
+                closed: false,
+            }),
+            emitted: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            budget: {
+                let state = ctx
+                    .userdata::<crate::vael::VaelState>()
+                    .ok_or(rquickjs::Error::Unknown)?;
+                state.cipher_table.borrow().budget()
+            },
+        },
         proto,
     )?;
 
@@ -265,7 +348,7 @@ fn build_cipher_object<'js>(
         ctx.clone(),
         |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             let cls = check_receiver(&ctx, &this.0)?;
-            let h = &cls.borrow().0;
+            let h = &cls.borrow().handle;
             if args.0.is_empty() || args.0.len() > 2 {
                 return Err(Exception::throw_type(
                     &ctx,
@@ -317,10 +400,19 @@ fn build_cipher_object<'js>(
                     .userdata::<crate::vael::VaelState>()
                     .ok_or(rquickjs::Error::Unknown)?;
                 let mut table = state.cipher_table.borrow_mut();
-                table
-                    .get_mut(cid)
-                    .map_err(|e| throw_cipher_error(&ctx, e))?
-                    .update(&bytes)
+                if cls.borrow().emitted.borrow().len() + bytes.len() + 16
+                    > MAX_BUFFERED_EMITTED_BYTES
+                {
+                    return Err(throw_crypto_error(
+                        &ctx,
+                        "VAEL_CRYPTO_LIMIT",
+                        "input exceeds the cipher size limit",
+                    ));
+                }
+                // On update/charge failure `buffered_update` poisons
+                // the brand, closes the table entry, and wipes
+                // buffered output (see its docs).
+                buffered_update(&mut table, &cls.borrow(), cid, &bytes)
                     .map_err(|e| throw_cipher_error(&ctx, e))?;
             }
             Ok(this.0)
@@ -334,7 +426,7 @@ fn build_cipher_object<'js>(
          args: Rest<Value<'js>>|
          -> Result<TypedArray<'js, u8>> {
             let cls = check_receiver(&ctx, &this.0)?;
-            let h = &cls.borrow().0;
+            let h = &cls.borrow().handle;
             if !args.0.is_empty() {
                 return Err(Exception::throw_type(&ctx, "final takes no arguments"));
             }
@@ -347,13 +439,22 @@ fn build_cipher_object<'js>(
                     .userdata::<crate::vael::VaelState>()
                     .ok_or(rquickjs::Error::Unknown)?;
                 let mut table = state.cipher_table.borrow_mut();
-                Zeroizing::new(
-                    table
-                        .get_mut(cur.id)
-                        .map_err(|e| throw_cipher_error(&ctx, e))?
-                        .finalize()
-                        .map_err(|e| throw_cipher_error(&ctx, e))?,
-                )
+                let tail = match table
+                    .get_mut(cur.id)
+                    .map_err(|e| throw_cipher_error(&ctx, e))?
+                    .finalize()
+                {
+                    Ok(tail) => tail,
+                    Err(e) => {
+                        cls.borrow().discard_emitted();
+                        return Err(throw_cipher_error(&ctx, e));
+                    }
+                };
+                let retained = cls.borrow().emitted.borrow().len();
+                let mut all = std::mem::take(&mut **cls.borrow().emitted.borrow_mut());
+                cls.borrow().budget.release(retained);
+                all.extend(tail);
+                Zeroizing::new(all)
             };
             bytes_to_uint8_array(&ctx, &output)
         },
@@ -363,7 +464,7 @@ fn build_cipher_object<'js>(
         ctx.clone(),
         |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             let cls = check_receiver(&ctx, &this.0)?;
-            let h = &cls.borrow().0;
+            let h = &cls.borrow().handle;
             if args.0.len() != 1 {
                 return Err(Exception::throw_type(
                     &ctx,
@@ -406,7 +507,7 @@ fn build_cipher_object<'js>(
         ctx.clone(),
         |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             let cls = check_receiver(&ctx, &this.0)?;
-            let h = &cls.borrow().0;
+            let h = &cls.borrow().handle;
             if args.0.len() != 1 {
                 return Err(Exception::throw_type(
                     &ctx,
@@ -452,7 +553,7 @@ fn build_cipher_object<'js>(
          args: Rest<Value<'js>>|
          -> Result<TypedArray<'js, u8>> {
             let cls = check_receiver(&ctx, &this.0)?;
-            let h = &cls.borrow().0;
+            let h = &cls.borrow().handle;
             if !args.0.is_empty() {
                 return Err(Exception::throw_type(&ctx, "getAuthTag takes no arguments"));
             }
@@ -491,7 +592,7 @@ fn build_cipher_object<'js>(
         ctx.clone(),
         |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             let cls = check_receiver(&ctx, &this.0)?;
-            let h = &cls.borrow().0;
+            let h = &cls.borrow().handle;
             if args.0.len() != 1 {
                 return Err(Exception::throw_type(
                     &ctx,
@@ -535,7 +636,8 @@ fn build_cipher_object<'js>(
             if !args.0.is_empty() {
                 return Err(Exception::throw_type(&ctx, "close takes no arguments"));
             }
-            close_cipher_handle(&ctx, &cls.borrow().0)
+            cls.borrow().discard_emitted();
+            close_cipher_handle(&ctx, &cls.borrow().handle)
         },
     )?;
 
@@ -546,7 +648,8 @@ fn build_cipher_object<'js>(
             if !args.0.is_empty() {
                 return Err(Exception::throw_type(&ctx, "dispose takes no arguments"));
             }
-            close_cipher_handle(&ctx, &cls.borrow().0)
+            cls.borrow().discard_emitted();
+            close_cipher_handle(&ctx, &cls.borrow().handle)
         },
     )?;
 
@@ -582,4 +685,65 @@ fn close_cipher_handle(ctx: &Ctx<'_>, handle: &Cell<CipherHandle>) -> Result<()>
     drop(state);
     super::unregister_slot_gc(ctx, super::GcSlotKind::Cipher, cur.id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use vaeljs_std::crypto::cipher::{CipherBudget, CipherLimits};
+
+    use super::*;
+
+    // A budget failure on update must release buffered bytes, close
+    // the table entry, and permanently poison the brand so subsequent
+    // update/final fail closed instead of yielding truncated output
+    // whose GCM tag still verifies.
+    #[test]
+    fn buffered_update_budget_failure_releases_and_poisons() {
+        let budget = std::sync::Arc::new(CipherBudget::with_limits(4, 8));
+        let mut table = CipherTable::new(CipherLimits::default(), std::sync::Arc::clone(&budget));
+        let id = table
+            .create(
+                CipherDirection::Encrypt,
+                CipherAlgorithm::Aes256Gcm,
+                &[7u8; KEY_LEN],
+                &[3u8; 12],
+                false,
+            )
+            .unwrap();
+        let brand = CipherBrand {
+            handle: Cell::new(CipherHandle {
+                id,
+                is_encrypt: true,
+                is_gcm: true,
+                finalized: false,
+                closed: false,
+            }),
+            emitted: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            budget: std::sync::Arc::clone(&budget),
+        };
+        buffered_update(&mut table, &brand, id, b"abcd").unwrap();
+        assert_eq!(brand.emitted.borrow().len(), 4);
+        // 4 retained + 5 new > 8-byte budget: Busy, despite the cipher
+        // having advanced on this call.
+        assert_eq!(
+            buffered_update(&mut table, &brand, id, b"hello")
+                .unwrap_err()
+                .code(),
+            CipherErrorCode::Busy
+        );
+        assert!(brand.emitted.borrow().is_empty());
+        assert!(brand.handle.get().closed);
+        assert!(brand.handle.get().finalized);
+        assert!(table.is_empty());
+        // Previously charged bytes were released on poison.
+        budget.charge(8).unwrap();
+        budget.release(8);
+        // Subsequent update fails closed (brand poisoned, entry closed).
+        assert_eq!(
+            buffered_update(&mut table, &brand, id, b"again")
+                .unwrap_err()
+                .code(),
+            CipherErrorCode::Closed
+        );
+    }
 }

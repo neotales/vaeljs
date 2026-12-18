@@ -164,7 +164,7 @@ test("node:zlib zstd round-trips and exposes ZSTD_d_windowLogMax", async () => {
     });
     assert.ok(streamErr, "streaming zstd decompress accepted an expanding payload");
     assert.ok(
-        streamErr.code === "ERR_OUT_OF_RANGE" || streamErr.code === "EINVAL",
+        streamErr.code === "ERR_BUFFER_TOO_LARGE" || streamErr.code === "ERR_OUT_OF_RANGE" || streamErr.code === "EINVAL",
         `unexpected stream error code ${streamErr.code}`,
     );
 });
