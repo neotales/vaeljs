@@ -9,18 +9,180 @@ use std::rc::Rc;
 
 use deno_core::{OpState, op2, v8};
 use vaeljs_std::linux::keyring::{self, KeyEntry, KeyringScope};
-use vaeljs_std::linux::libsecret::{self, SecretEntry, SecretOptions};
+use vaeljs_std::linux::libsecret::{self, LookupOptions, SecretEntry, SecretOptions};
 use vaeljs_std::linux::mounts::{self, MountInfo};
-use vaeljs_std::linux::systemd::{self, Scope, UnitStatus, UnitSummary};
+use vaeljs_std::linux::systemd::{self, Scope, SystemctlOptions, UnitStatus, UnitSummary};
 use vaeljs_std::linux::{LinuxError, LinuxErrorCode};
 use zeroize::Zeroizing;
 
 use super::{
-    BindingError, JsInput, JsOutcome, MAX_STRING_ARG_BYTES, OptStrArg, ParseV8Input,
-    PlatformOsState, SecretBytesArg, StrArg, ToV8Payload, freeze_str_array, freeze_str_map,
-    freeze_val, null_obj, parse_options_v8, read_int_range, read_str, run_blocking, set_i64_num,
-    set_opt_str, set_opt_u64_num, set_prop, set_str, set_u64_num,
+    BindingError, JsInput, JsOutcome, MAX_SECRET_ARG_BYTES, MAX_STRING_ARG_BYTES, ParseV8Input,
+    PlatformOsState, ToV8Payload, freeze_str_array, freeze_str_map, freeze_val, null_obj,
+    parse_options_v8, read_int_range, read_str_with_code, read_uint8_array_with_code,
+    run_blocking_gated, set_i64_num, set_opt_str, set_opt_u64_num, set_prop, set_str, set_u64_num,
+    shield_then,
 };
+
+/// Reads a string with `VAEL_LINUX_*` codes so unpaired surrogates and
+/// oversized inputs surface as `VAEL_LINUX_INVALID_INPUT` /
+/// `VAEL_LINUX_LIMIT_EXCEEDED`, matching Lite.
+fn read_linux_str_v8<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    val: v8::Local<'s, v8::Value>,
+    type_msg: &'static str,
+    max_bytes: usize,
+) -> Result<String, BindingError> {
+    read_str_with_code(
+        scope,
+        val,
+        type_msg,
+        max_bytes,
+        LinuxErrorCode::LimitExceeded.as_str(),
+        LinuxErrorCode::InvalidInput.as_str(),
+    )
+}
+
+/// Admission deadline computed at JS call time (BEFORE enqueue):
+/// `None` uses `default_ms`, `Some(0)` applies the bounded 24-hour
+/// ceiling, and explicit values are capped at the same ceiling so
+/// `Instant` arithmetic can never overflow. Queueing counts
+/// against this deadline.
+fn call_deadline(timeout_ms: Option<u64>, default_ms: u64) -> std::time::Instant {
+    const CEILING_MS: u64 = 86_400_000;
+    let ms = match timeout_ms {
+        None => default_ms.min(CEILING_MS),
+        Some(0) => CEILING_MS,
+        Some(ms) => ms.min(CEILING_MS),
+    };
+    std::time::Instant::now() + std::time::Duration::from_millis(ms)
+}
+
+/// Whole milliseconds remaining until `deadline` (rounded UP so a
+/// sub-millisecond remainder never becomes an accidental `0`
+/// "unbounded" downstream).
+fn remaining_ms(deadline: std::time::Instant) -> u64 {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let ms = remaining.as_micros().div_ceil(1000);
+    u64::try_from(ms).unwrap_or(u64::MAX)
+}
+
+/// Rewrites a caller timeout to the REMAINING budget at execution
+/// start, so admission queueing counts against the caller's
+/// timeout in the std layer too. `Some(0)` (unbounded in std) is
+/// passed through unchanged. An EXPIRED budget is an error, never
+/// rewritten to `0` (which backends treat as "infinite timeout").
+///
+/// # Errors
+///
+/// Returns [`LinuxError::Timeout`] when the deadline has already
+/// passed at execution start.
+fn apply_remaining_timeout(
+    timeout_ms: &mut Option<u64>,
+    deadline: std::time::Instant,
+) -> Result<(), LinuxError> {
+    if matches!(*timeout_ms, Some(0)) {
+        return Ok(());
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(LinuxError::Timeout(
+            "timed out waiting for a Linux command slot",
+        ));
+    }
+    let remaining = remaining_ms(deadline);
+    if remaining == 0 {
+        return Err(LinuxError::Timeout(
+            "timed out waiting for a Linux command slot",
+        ));
+    }
+    *timeout_ms = Some(remaining);
+    Ok(())
+}
+
+/// Bounded Linux async runner (4 in-flight / 64 queued, deadline
+/// across admission AND execution) — see `run_blocking_gated`.
+async fn run_linux_gated<F, T, E>(
+    state: Rc<RefCell<OpState>>,
+    deadline: std::time::Instant,
+    work: F,
+) -> JsOutcome<T>
+where
+    F: FnOnce(std::time::Instant) -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    E: Into<BindingError> + Send + 'static,
+{
+    run_blocking_gated(
+        state,
+        LinuxErrorCode::System.as_str(),
+        LinuxErrorCode::Timeout.as_str(),
+        LinuxErrorCode::LimitExceeded.as_str(),
+        deadline,
+        work,
+    )
+    .await
+}
+
+struct StrArg(String);
+impl ParseV8Input for StrArg {
+    fn parse_v8<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        val: v8::Local<'s, v8::Value>,
+    ) -> Result<Self, BindingError> {
+        read_linux_str_v8(
+            scope,
+            val,
+            "argument must be a string",
+            MAX_STRING_ARG_BYTES,
+        )
+        .map(Self)
+    }
+}
+
+struct OptStrArg(Option<String>);
+impl ParseV8Input for OptStrArg {
+    fn parse_v8<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        val: v8::Local<'s, v8::Value>,
+    ) -> Result<Self, BindingError> {
+        if val.is_undefined() || val.is_null() {
+            Ok(Self(None))
+        } else {
+            read_linux_str_v8(
+                scope,
+                val,
+                "argument must be a string",
+                MAX_STRING_ARG_BYTES,
+            )
+            .map(Some)
+            .map(Self)
+        }
+    }
+}
+
+struct SecretBytesArg(Zeroizing<Vec<u8>>);
+impl ParseV8Input for SecretBytesArg {
+    fn parse_v8<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        val: v8::Local<'s, v8::Value>,
+    ) -> Result<Self, BindingError> {
+        if val.is_string() {
+            let s = read_linux_str_v8(
+                scope,
+                val,
+                "secret must be a string or Uint8Array",
+                MAX_SECRET_ARG_BYTES,
+            )?;
+            return Ok(Self(Zeroizing::new(s.into_bytes())));
+        }
+        read_uint8_array_with_code(
+            scope,
+            val,
+            "secret must be a string or Uint8Array",
+            MAX_SECRET_ARG_BYTES,
+            LinuxErrorCode::LimitExceeded.as_str(),
+        )
+        .map(|b| Self(Zeroizing::new(b)))
+    }
+}
 
 struct LibsecretOptsArg(SecretOptions);
 impl ParseV8Input for LibsecretOptsArg {
@@ -34,13 +196,14 @@ impl ParseV8Input for LibsecretOptsArg {
             val,
             true,
             "options must be a plain object",
+            &["label", "collection", "timeoutMs"],
             |scope, k, v| {
                 if v.is_undefined() {
                     return Ok(());
                 }
                 match k {
                     "label" => {
-                        opts.label = Some(read_str(
+                        opts.label = Some(read_linux_str_v8(
                             scope,
                             v,
                             "label must be a string",
@@ -48,12 +211,23 @@ impl ParseV8Input for LibsecretOptsArg {
                         )?);
                     }
                     "collection" => {
-                        opts.collection = Some(read_str(
+                        opts.collection = Some(read_linux_str_v8(
                             scope,
                             v,
                             "collection must be a string",
                             MAX_STRING_ARG_BYTES,
                         )?);
+                    }
+                    "timeoutMs" => {
+                        let n = read_int_range(
+                            scope,
+                            v,
+                            0,
+                            9_007_199_254_740_991,
+                            "timeoutMs must be a number",
+                            "timeoutMs must be a non-negative integer",
+                        )?;
+                        opts.timeout_ms = Some(u64::try_from(n).unwrap_or(0));
                     }
                     _ => return Err(BindingError::Type("unknown property in LibsecretOptions")),
                 }
@@ -64,13 +238,119 @@ impl ParseV8Input for LibsecretOptsArg {
     }
 }
 
+struct LookupOptsArg(LookupOptions);
+impl ParseV8Input for LookupOptsArg {
+    fn parse_v8<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        val: v8::Local<'s, v8::Value>,
+    ) -> Result<Self, BindingError> {
+        let mut opts = LookupOptions::default();
+        parse_options_v8(
+            scope,
+            val,
+            true,
+            "options must be a plain object",
+            &["collection", "timeoutMs"],
+            |scope, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
+                }
+                match k {
+                    "collection" => {
+                        opts.collection = Some(read_linux_str_v8(
+                            scope,
+                            v,
+                            "collection must be a string",
+                            MAX_STRING_ARG_BYTES,
+                        )?);
+                    }
+                    "timeoutMs" => {
+                        let n = read_int_range(
+                            scope,
+                            v,
+                            0,
+                            9_007_199_254_740_991,
+                            "timeoutMs must be a number",
+                            "timeoutMs must be a non-negative integer",
+                        )?;
+                        opts.timeout_ms = Some(u64::try_from(n).unwrap_or(0));
+                    }
+                    _ => {
+                        return Err(BindingError::Type(
+                            "unknown property in LibsecretLookupOptions",
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Self(opts))
+    }
+}
+
+struct SystemdOptsArg(SystemctlOptions);
+impl ParseV8Input for SystemdOptsArg {
+    fn parse_v8<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        val: v8::Local<'s, v8::Value>,
+    ) -> Result<Self, BindingError> {
+        let mut opts = SystemctlOptions::default();
+        parse_options_v8(
+            scope,
+            val,
+            true,
+            "options must be a plain object",
+            &["timeoutMs"],
+            |scope, k, v| {
+                if v.is_undefined() {
+                    return Ok(());
+                }
+                match k {
+                    "timeoutMs" => {
+                        let n = read_int_range(
+                            scope,
+                            v,
+                            0,
+                            9_007_199_254_740_991,
+                            "timeoutMs must be a number",
+                            "timeoutMs must be a non-negative integer",
+                        )?;
+                        opts.timeout_ms = Some(u64::try_from(n).unwrap_or(0));
+                    }
+                    _ => return Err(BindingError::Type("unknown property in SystemctlOptions")),
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Self(opts))
+    }
+}
+
+struct MountinfoArg(String);
+impl ParseV8Input for MountinfoArg {
+    fn parse_v8<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        val: v8::Local<'s, v8::Value>,
+    ) -> Result<Self, BindingError> {
+        read_str_with_code(
+            scope,
+            val,
+            "mountinfo text must be a string",
+            mounts::MAX_MOUNTINFO_BYTES,
+            LinuxErrorCode::LimitExceeded.as_str(),
+            LinuxErrorCode::InvalidInput.as_str(),
+        )
+        .map(Self)
+    }
+}
+
 struct KeyringScopeArg(Result<KeyringScope, LinuxError>);
 impl ParseV8Input for KeyringScopeArg {
     fn parse_v8<'s>(
         scope: &mut v8::PinScope<'s, '_>,
         val: v8::Local<'s, v8::Value>,
     ) -> Result<Self, BindingError> {
-        let s = read_str(scope, val, "scope must be a string", 32)?;
+        let s = read_linux_str_v8(scope, val, "scope must be a string", 32)?;
         let parsed = match s.as_str() {
             "session" => Ok(KeyringScope::Session),
             "user" => Ok(KeyringScope::User),
@@ -89,7 +369,7 @@ impl ParseV8Input for SystemdScopeArg {
         scope: &mut v8::PinScope<'s, '_>,
         val: v8::Local<'s, v8::Value>,
     ) -> Result<Self, BindingError> {
-        let s = read_str(scope, val, "scope must be a string", 32)?;
+        let s = read_linux_str_v8(scope, val, "scope must be a string", 32)?;
         let parsed = match s.as_str() {
             "system" => Ok(Scope::System),
             "user" => Ok(Scope::User),
@@ -137,6 +417,7 @@ impl ToV8Payload for Vec<SecretEntry> {
             })
             .collect();
         let arr = v8::Array::new_with_elements(scope, &elems);
+        shield_then(scope, arr.into());
         let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
         Ok(arr.into())
     }
@@ -163,6 +444,7 @@ impl ToV8Payload for Vec<KeyEntry> {
             })
             .collect();
         let arr = v8::Array::new_with_elements(scope, &elems);
+        shield_then(scope, arr.into());
         let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
         Ok(arr.into())
     }
@@ -197,6 +479,7 @@ impl ToV8Payload for Vec<MountInfo> {
     ) -> Result<v8::Local<'a, v8::Value>, BindingError> {
         let elems: Vec<_> = self.iter().map(|m| mount_info_to_v8(scope, m)).collect();
         let arr = v8::Array::new_with_elements(scope, &elems);
+        shield_then(scope, arr.into());
         let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
         Ok(arr.into())
     }
@@ -232,6 +515,7 @@ impl ToV8Payload for Vec<UnitSummary> {
             })
             .collect();
         let arr = v8::Array::new_with_elements(scope, &elems);
+        shield_then(scope, arr.into());
         let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
         Ok(arr.into())
     }
@@ -264,10 +548,26 @@ fn op_vael_linux_libsecret_is_available() -> bool {
     libsecret::is_available()
 }
 
+#[op2(fast)]
+fn op_vael_linux_libsecret_probe() -> bool {
+    libsecret::probe()
+}
+
+#[op2]
+async fn op_vael_linux_libsecret_probe_async(state: Rc<RefCell<OpState>>) -> JsOutcome<bool> {
+    run_linux_gated(state, call_deadline(Some(10_000), 10_000), |deadline| {
+        // The enqueue-time absolute deadline only (never a fresh 5s
+        // probe timeout after admission consumed part of it).
+        Ok::<bool, LinuxError>(libsecret::probe_with_deadline(deadline))
+    })
+    .await
+}
+
 #[op2]
 fn op_vael_linux_libsecret_get_secret_sync(
     #[scoped] service: JsInput<StrArg>,
     #[scoped] account: JsInput<StrArg>,
+    #[scoped] options: JsInput<LookupOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<Vec<u8>>>> {
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
@@ -277,7 +577,11 @@ fn op_vael_linux_libsecret_get_secret_sync(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    JsOutcome::from_res(libsecret::get_secret(&svc, &acct))
+    let opts = match options.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(LookupOptsArg(o)) => o,
+    };
+    JsOutcome::from_res(libsecret::get_secret_with_options(&svc, &acct, Some(&opts)))
 }
 
 #[op2]
@@ -285,6 +589,7 @@ async fn op_vael_linux_libsecret_get_secret(
     state: Rc<RefCell<OpState>>,
     #[scoped] service: JsInput<StrArg>,
     #[scoped] account: JsInput<StrArg>,
+    #[scoped] options: JsInput<LookupOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<Vec<u8>>>> {
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
@@ -294,8 +599,15 @@ async fn op_vael_linux_libsecret_get_secret(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-        libsecret::get_secret(&svc, &acct)
+    let opts = match options.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(LookupOptsArg(o)) => o,
+    };
+    let linux_deadline = call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+    run_linux_gated(state, linux_deadline, move |deadline| {
+        let mut opts = opts;
+        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+        libsecret::get_secret_with_options(&svc, &acct, Some(&opts))
     })
     .await
 }
@@ -304,6 +616,7 @@ async fn op_vael_linux_libsecret_get_secret(
 fn op_vael_linux_libsecret_get_secret_string_sync(
     #[scoped] service: JsInput<StrArg>,
     #[scoped] account: JsInput<StrArg>,
+    #[scoped] options: JsInput<LookupOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<String>>> {
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
@@ -313,7 +626,15 @@ fn op_vael_linux_libsecret_get_secret_string_sync(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    JsOutcome::from_res(libsecret::get_secret_string(&svc, &acct))
+    let opts = match options.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(LookupOptsArg(o)) => o,
+    };
+    JsOutcome::from_res(libsecret::get_secret_string_with_options(
+        &svc,
+        &acct,
+        Some(&opts),
+    ))
 }
 
 #[op2]
@@ -321,6 +642,7 @@ async fn op_vael_linux_libsecret_get_secret_string(
     state: Rc<RefCell<OpState>>,
     #[scoped] service: JsInput<StrArg>,
     #[scoped] account: JsInput<StrArg>,
+    #[scoped] options: JsInput<LookupOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<String>>> {
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
@@ -330,8 +652,15 @@ async fn op_vael_linux_libsecret_get_secret_string(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-        libsecret::get_secret_string(&svc, &acct)
+    let opts = match options.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(LookupOptsArg(o)) => o,
+    };
+    let linux_deadline = call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+    run_linux_gated(state, linux_deadline, move |deadline| {
+        let mut opts = opts;
+        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+        libsecret::get_secret_string_with_options(&svc, &acct, Some(&opts))
     })
     .await
 }
@@ -386,7 +715,10 @@ async fn op_vael_linux_libsecret_save_secret(
         Err(e) => return JsOutcome(Err(e)),
         Ok(LibsecretOptsArg(o)) => o,
     };
-    run_blocking(state, LinuxErrorCode::System.as_str(), move || {
+    let linux_deadline = call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+    run_linux_gated(state, linux_deadline, move |deadline| {
+        let mut opts = opts;
+        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
         libsecret::save_secret(&svc, &acct, &sec, Some(&opts))
     })
     .await
@@ -396,6 +728,7 @@ async fn op_vael_linux_libsecret_save_secret(
 fn op_vael_linux_libsecret_remove_secret_sync(
     #[scoped] service: JsInput<StrArg>,
     #[scoped] account: JsInput<StrArg>,
+    #[scoped] options: JsInput<LookupOptsArg>,
 ) -> JsOutcome<bool> {
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
@@ -405,7 +738,15 @@ fn op_vael_linux_libsecret_remove_secret_sync(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    JsOutcome::from_res(libsecret::remove_secret(&svc, &acct))
+    let opts = match options.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(LookupOptsArg(o)) => o,
+    };
+    JsOutcome::from_res(libsecret::remove_secret_with_options(
+        &svc,
+        &acct,
+        Some(&opts),
+    ))
 }
 
 #[op2]
@@ -413,6 +754,7 @@ async fn op_vael_linux_libsecret_remove_secret(
     state: Rc<RefCell<OpState>>,
     #[scoped] service: JsInput<StrArg>,
     #[scoped] account: JsInput<StrArg>,
+    #[scoped] options: JsInput<LookupOptsArg>,
 ) -> JsOutcome<bool> {
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
@@ -422,8 +764,15 @@ async fn op_vael_linux_libsecret_remove_secret(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-        libsecret::remove_secret(&svc, &acct)
+    let opts = match options.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(LookupOptsArg(o)) => o,
+    };
+    let linux_deadline = call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+    run_linux_gated(state, linux_deadline, move |deadline| {
+        let mut opts = opts;
+        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+        libsecret::remove_secret_with_options(&svc, &acct, Some(&opts))
     })
     .await
 }
@@ -431,10 +780,18 @@ async fn op_vael_linux_libsecret_remove_secret(
 #[op2]
 fn op_vael_linux_libsecret_list_secrets_sync(
     #[scoped] service: JsInput<OptStrArg>,
+    #[scoped] options: JsInput<LookupOptsArg>,
 ) -> JsOutcome<Vec<SecretEntry>> {
-    match service.into_result() {
+    let svc = match service.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(OptStrArg(s)) => s,
+    };
+    match options.into_result() {
         Err(e) => JsOutcome(Err(e)),
-        Ok(OptStrArg(svc)) => JsOutcome::from_res(libsecret::list_secrets(svc.as_deref())),
+        Ok(LookupOptsArg(opts)) => JsOutcome::from_res(libsecret::list_secrets_with_options(
+            svc.as_deref(),
+            Some(&opts),
+        )),
     }
 }
 
@@ -442,12 +799,20 @@ fn op_vael_linux_libsecret_list_secrets_sync(
 async fn op_vael_linux_libsecret_list_secrets(
     state: Rc<RefCell<OpState>>,
     #[scoped] service: JsInput<OptStrArg>,
+    #[scoped] options: JsInput<LookupOptsArg>,
 ) -> JsOutcome<Vec<SecretEntry>> {
-    match service.into_result() {
+    let svc = match service.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(OptStrArg(s)) => s,
+    };
+    match options.into_result() {
         Err(e) => JsOutcome(Err(e)),
-        Ok(OptStrArg(svc)) => {
-            run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-                libsecret::list_secrets(svc.as_deref())
+        Ok(LookupOptsArg(opts)) => {
+            let linux_deadline = call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+            run_linux_gated(state, linux_deadline, move |deadline| {
+                let mut opts = opts;
+                apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                libsecret::list_secrets_with_options(svc.as_deref(), Some(&opts))
             })
             .await
         }
@@ -457,10 +822,17 @@ async fn op_vael_linux_libsecret_list_secrets(
 #[op2]
 fn op_vael_linux_libsecret_list_accounts_sync(
     #[scoped] service: JsInput<StrArg>,
+    #[scoped] options: JsInput<LookupOptsArg>,
 ) -> JsOutcome<Vec<String>> {
-    match service.into_result() {
+    let svc = match service.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(StrArg(s)) => s,
+    };
+    match options.into_result() {
         Err(e) => JsOutcome(Err(e)),
-        Ok(StrArg(svc)) => JsOutcome::from_res(libsecret::list_accounts(&svc)),
+        Ok(LookupOptsArg(opts)) => {
+            JsOutcome::from_res(libsecret::list_accounts_with_options(&svc, Some(&opts)))
+        }
     }
 }
 
@@ -468,12 +840,20 @@ fn op_vael_linux_libsecret_list_accounts_sync(
 async fn op_vael_linux_libsecret_list_accounts(
     state: Rc<RefCell<OpState>>,
     #[scoped] service: JsInput<StrArg>,
+    #[scoped] options: JsInput<LookupOptsArg>,
 ) -> JsOutcome<Vec<String>> {
-    match service.into_result() {
+    let svc = match service.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(StrArg(s)) => s,
+    };
+    match options.into_result() {
         Err(e) => JsOutcome(Err(e)),
-        Ok(StrArg(svc)) => {
-            run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-                libsecret::list_accounts(&svc)
+        Ok(LookupOptsArg(opts)) => {
+            let linux_deadline = call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+            run_linux_gated(state, linux_deadline, move |deadline| {
+                let mut opts = opts;
+                apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                libsecret::list_accounts_with_options(&svc, Some(&opts))
             })
             .await
         }
@@ -533,7 +913,15 @@ async fn op_vael_linux_keyring_get_secret(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    run_blocking(state, LinuxErrorCode::System.as_str(), move || {
+    // Process-scope keys live on the calling thread's kernel
+    // credentials (lazily materialized per-thread): run them HERE
+    // on the isolate thread, never on a blocking worker, so async
+    // and sync process-scope calls share one process keyring.
+    if sc == KeyringScope::Process {
+        return JsOutcome::from_res(keyring::get_secret(sc, &svc, &acct));
+    }
+    let linux_deadline = call_deadline(None, 30_000);
+    run_linux_gated(state, linux_deadline, move |_deadline| {
         keyring::get_secret(sc, &svc, &acct)
     })
     .await
@@ -585,7 +973,11 @@ async fn op_vael_linux_keyring_get_secret_string(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    run_blocking(state, LinuxErrorCode::System.as_str(), move || {
+    if sc == KeyringScope::Process {
+        return JsOutcome::from_res(keyring::get_secret_string(sc, &svc, &acct));
+    }
+    let linux_deadline = call_deadline(None, 30_000);
+    run_linux_gated(state, linux_deadline, move |_deadline| {
         keyring::get_secret_string(sc, &svc, &acct)
     })
     .await
@@ -647,7 +1039,11 @@ async fn op_vael_linux_keyring_save_secret(
         Err(e) => return JsOutcome(Err(e)),
         Ok(SecretBytesArg(b)) => b,
     };
-    run_blocking(state, LinuxErrorCode::System.as_str(), move || {
+    if sc == KeyringScope::Process {
+        return JsOutcome::from_res(keyring::save_secret(sc, &svc, &acct, &sec));
+    }
+    let linux_deadline = call_deadline(None, 30_000);
+    run_linux_gated(state, linux_deadline, move |_deadline| {
         keyring::save_secret(sc, &svc, &acct, &sec)
     })
     .await
@@ -699,7 +1095,11 @@ async fn op_vael_linux_keyring_remove_secret(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    run_blocking(state, LinuxErrorCode::System.as_str(), move || {
+    if sc == KeyringScope::Process {
+        return JsOutcome::from_res(keyring::remove_secret(sc, &svc, &acct));
+    }
+    let linux_deadline = call_deadline(None, 30_000);
+    run_linux_gated(state, linux_deadline, move |_deadline| {
         keyring::remove_secret(sc, &svc, &acct)
     })
     .await
@@ -727,7 +1127,11 @@ async fn op_vael_linux_keyring_list_keys(
         Err(e) => JsOutcome(Err(e)),
         Ok(KeyringScopeArg(r)) => match r {
             Ok(sc) => {
-                run_blocking(state, LinuxErrorCode::System.as_str(), move || {
+                if sc == KeyringScope::Process {
+                    return JsOutcome::from_res(keyring::list_keys(sc));
+                }
+                let linux_deadline = call_deadline(None, 30_000);
+                run_linux_gated(state, linux_deadline, move |_deadline| {
                     keyring::list_keys(sc)
                 })
                 .await
@@ -793,7 +1197,11 @@ async fn op_vael_linux_keyring_set_timeout(
         Err(e) => return JsOutcome(Err(e)),
         Ok(TimeoutU32Arg(t)) => t,
     };
-    run_blocking(state, LinuxErrorCode::System.as_str(), move || {
+    if sc == KeyringScope::Process {
+        return JsOutcome::from_res(keyring::set_timeout(sc, &svc, &acct, secs));
+    }
+    let linux_deadline = call_deadline(None, 30_000);
+    run_linux_gated(state, linux_deadline, move |_deadline| {
         keyring::set_timeout(sc, &svc, &acct, secs)
     })
     .await
@@ -813,7 +1221,8 @@ fn op_vael_linux_mounts_list_sync() -> JsOutcome<Vec<MountInfo>> {
 
 #[op2]
 async fn op_vael_linux_mounts_list(state: Rc<RefCell<OpState>>) -> JsOutcome<Vec<MountInfo>> {
-    run_blocking(state, LinuxErrorCode::System.as_str(), mounts::list).await
+    let linux_deadline = call_deadline(None, 30_000);
+    run_linux_gated(state, linux_deadline, |_deadline| mounts::list()).await
 }
 
 #[op2]
@@ -835,7 +1244,8 @@ async fn op_vael_linux_mounts_find_mount(
         Err(e) => JsOutcome(Err(e)),
         Ok(StrArg(p)) => {
             let pb = PathBuf::from(p);
-            run_blocking(state, LinuxErrorCode::System.as_str(), move || {
+            let linux_deadline = call_deadline(None, 30_000);
+            run_linux_gated(state, linux_deadline, move |_deadline| {
                 mounts::find_mount(&pb)
             })
             .await
@@ -844,10 +1254,10 @@ async fn op_vael_linux_mounts_find_mount(
 }
 
 #[op2]
-fn op_vael_linux_mounts_parse(#[scoped] text: JsInput<StrArg>) -> JsOutcome<Vec<MountInfo>> {
+fn op_vael_linux_mounts_parse(#[scoped] text: JsInput<MountinfoArg>) -> JsOutcome<Vec<MountInfo>> {
     match text.into_result() {
         Err(e) => JsOutcome(Err(e)),
-        Ok(StrArg(t)) => JsOutcome::from_res(mounts::parse_mountinfo(&t)),
+        Ok(MountinfoArg(t)) => JsOutcome::from_res(mounts::parse_mountinfo(&t)),
     }
 }
 
@@ -874,8 +1284,31 @@ async fn op_vael_linux_systemd_notify(
     match msg.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(StrArg(s)) => {
-            run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-                systemd::notify(&s)
+            let linux_deadline = call_deadline(None, 30_000);
+            run_linux_gated(state, linux_deadline, move |_deadline| systemd::notify(&s)).await
+        }
+    }
+}
+
+#[op2]
+fn op_vael_linux_systemd_notify_raw_sync(#[scoped] msg: JsInput<StrArg>) -> JsOutcome<bool> {
+    match msg.into_result() {
+        Err(e) => JsOutcome(Err(e)),
+        Ok(StrArg(s)) => JsOutcome::from_res(systemd::notify_raw(&s)),
+    }
+}
+
+#[op2]
+async fn op_vael_linux_systemd_notify_raw(
+    state: Rc<RefCell<OpState>>,
+    #[scoped] msg: JsInput<StrArg>,
+) -> JsOutcome<bool> {
+    match msg.into_result() {
+        Err(e) => JsOutcome(Err(e)),
+        Ok(StrArg(s)) => {
+            let linux_deadline = call_deadline(None, 30_000);
+            run_linux_gated(state, linux_deadline, move |_deadline| {
+                systemd::notify_raw(&s)
             })
             .await
         }
@@ -889,7 +1322,8 @@ fn op_vael_linux_systemd_ready_sync() -> JsOutcome<bool> {
 
 #[op2]
 async fn op_vael_linux_systemd_ready(state: Rc<RefCell<OpState>>) -> JsOutcome<bool> {
-    run_blocking(state, LinuxErrorCode::System.as_str(), systemd::ready).await
+    let linux_deadline = call_deadline(None, 30_000);
+    run_linux_gated(state, linux_deadline, |_deadline| systemd::ready()).await
 }
 
 #[op2]
@@ -899,7 +1333,8 @@ fn op_vael_linux_systemd_reloading_sync() -> JsOutcome<bool> {
 
 #[op2]
 async fn op_vael_linux_systemd_reloading(state: Rc<RefCell<OpState>>) -> JsOutcome<bool> {
-    run_blocking(state, LinuxErrorCode::System.as_str(), systemd::reloading).await
+    let linux_deadline = call_deadline(None, 30_000);
+    run_linux_gated(state, linux_deadline, |_deadline| systemd::reloading()).await
 }
 
 #[op2]
@@ -909,7 +1344,8 @@ fn op_vael_linux_systemd_stopping_sync() -> JsOutcome<bool> {
 
 #[op2]
 async fn op_vael_linux_systemd_stopping(state: Rc<RefCell<OpState>>) -> JsOutcome<bool> {
-    run_blocking(state, LinuxErrorCode::System.as_str(), systemd::stopping).await
+    let linux_deadline = call_deadline(None, 30_000);
+    run_linux_gated(state, linux_deadline, |_deadline| systemd::stopping()).await
 }
 
 #[op2]
@@ -928,7 +1364,8 @@ async fn op_vael_linux_systemd_notify_status(
     match msg.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(StrArg(s)) => {
-            run_blocking(state, LinuxErrorCode::System.as_str(), move || {
+            let linux_deadline = call_deadline(None, 30_000);
+            run_linux_gated(state, linux_deadline, move |_deadline| {
                 systemd::notify_status(&s)
             })
             .await
@@ -943,7 +1380,8 @@ fn op_vael_linux_systemd_watchdog_sync() -> JsOutcome<bool> {
 
 #[op2]
 async fn op_vael_linux_systemd_watchdog(state: Rc<RefCell<OpState>>) -> JsOutcome<bool> {
-    run_blocking(state, LinuxErrorCode::System.as_str(), systemd::watchdog).await
+    let linux_deadline = call_deadline(None, 30_000);
+    run_linux_gated(state, linux_deadline, |_deadline| systemd::watchdog()).await
 }
 
 #[op2]
@@ -954,13 +1392,18 @@ fn op_vael_linux_systemd_watchdog_usec() -> JsOutcome<Option<u64>> {
 #[op2]
 fn op_vael_linux_systemd_list_sync(
     #[scoped] scope: JsInput<SystemdScopeArg>,
+    #[scoped] options: JsInput<SystemdOptsArg>,
 ) -> JsOutcome<Vec<UnitSummary>> {
-    match scope.into_result() {
-        Err(e) => JsOutcome(Err(e)),
+    let sc = match scope.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
         Ok(SystemdScopeArg(r)) => match r {
-            Ok(sc) => JsOutcome::from_res(systemd::list(sc)),
-            Err(e) => JsOutcome(Err(e.into())),
+            Ok(v) => v,
+            Err(e) => return JsOutcome(Err(e.into())),
         },
+    };
+    match options.into_result() {
+        Err(e) => JsOutcome(Err(e)),
+        Ok(SystemdOptsArg(opts)) => JsOutcome::from_res(systemd::list_with_options(sc, opts)),
     }
 }
 
@@ -968,18 +1411,27 @@ fn op_vael_linux_systemd_list_sync(
 async fn op_vael_linux_systemd_list(
     state: Rc<RefCell<OpState>>,
     #[scoped] scope: JsInput<SystemdScopeArg>,
+    #[scoped] options: JsInput<SystemdOptsArg>,
 ) -> JsOutcome<Vec<UnitSummary>> {
-    match scope.into_result() {
-        Err(e) => JsOutcome(Err(e)),
+    let sc = match scope.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
         Ok(SystemdScopeArg(r)) => match r {
-            Ok(sc) => {
-                run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-                    systemd::list(sc)
-                })
-                .await
-            }
-            Err(e) => JsOutcome(Err(e.into())),
+            Ok(v) => v,
+            Err(e) => return JsOutcome(Err(e.into())),
         },
+    };
+    match options.into_result() {
+        Err(e) => JsOutcome(Err(e)),
+        Ok(SystemdOptsArg(opts)) => {
+            let linux_deadline =
+                call_deadline(opts.timeout_ms, systemd::DEFAULT_COMMAND_TIMEOUT_MS);
+            run_linux_gated(state, linux_deadline, move |deadline| {
+                let mut opts = opts;
+                apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                systemd::list_with_options(sc, opts)
+            })
+            .await
+        }
     }
 }
 
@@ -987,6 +1439,7 @@ async fn op_vael_linux_systemd_list(
 fn op_vael_linux_systemd_unit_status_sync(
     #[scoped] scope: JsInput<SystemdScopeArg>,
     #[scoped] unit: JsInput<StrArg>,
+    #[scoped] options: JsInput<SystemdOptsArg>,
 ) -> JsOutcome<UnitStatus> {
     let sc = match scope.into_result() {
         Err(e) => return JsOutcome(Err(e)),
@@ -999,7 +1452,11 @@ fn op_vael_linux_systemd_unit_status_sync(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    JsOutcome::from_res(systemd::unit_status(sc, &u))
+    let opts = match options.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(SystemdOptsArg(o)) => o,
+    };
+    JsOutcome::from_res(systemd::status_with_options(sc, &u, opts))
 }
 
 #[op2]
@@ -1007,6 +1464,7 @@ async fn op_vael_linux_systemd_unit_status(
     state: Rc<RefCell<OpState>>,
     #[scoped] scope: JsInput<SystemdScopeArg>,
     #[scoped] unit: JsInput<StrArg>,
+    #[scoped] options: JsInput<SystemdOptsArg>,
 ) -> JsOutcome<UnitStatus> {
     let sc = match scope.into_result() {
         Err(e) => return JsOutcome(Err(e)),
@@ -1019,8 +1477,15 @@ async fn op_vael_linux_systemd_unit_status(
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
     };
-    run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-        systemd::unit_status(sc, &u)
+    let opts = match options.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
+        Ok(SystemdOptsArg(o)) => o,
+    };
+    let linux_deadline = call_deadline(opts.timeout_ms, systemd::DEFAULT_COMMAND_TIMEOUT_MS);
+    run_linux_gated(state, linux_deadline, move |deadline| {
+        let mut opts = opts;
+        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+        systemd::status_with_options(sc, &u, opts)
     })
     .await
 }
@@ -1031,6 +1496,7 @@ macro_rules! systemd_unit_bool_op {
         fn $sync_name(
             #[scoped] scope: JsInput<SystemdScopeArg>,
             #[scoped] unit: JsInput<StrArg>,
+            #[scoped] options: JsInput<SystemdOptsArg>,
         ) -> JsOutcome<bool> {
             let sc = match scope.into_result() {
                 Err(e) => return JsOutcome(Err(e)),
@@ -1043,7 +1509,11 @@ macro_rules! systemd_unit_bool_op {
                 Err(e) => return JsOutcome(Err(e)),
                 Ok(StrArg(s)) => s,
             };
-            JsOutcome::from_res($func(sc, &u))
+            let opts = match options.into_result() {
+                Err(e) => return JsOutcome(Err(e)),
+                Ok(SystemdOptsArg(o)) => o,
+            };
+            JsOutcome::from_res($func(sc, &u, opts))
         }
 
         #[op2]
@@ -1051,6 +1521,7 @@ macro_rules! systemd_unit_bool_op {
             state: Rc<RefCell<OpState>>,
             #[scoped] scope: JsInput<SystemdScopeArg>,
             #[scoped] unit: JsInput<StrArg>,
+            #[scoped] options: JsInput<SystemdOptsArg>,
         ) -> JsOutcome<bool> {
             let sc = match scope.into_result() {
                 Err(e) => return JsOutcome(Err(e)),
@@ -1063,8 +1534,16 @@ macro_rules! systemd_unit_bool_op {
                 Err(e) => return JsOutcome(Err(e)),
                 Ok(StrArg(s)) => s,
             };
-            run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-                $func(sc, &u)
+            let opts = match options.into_result() {
+                Err(e) => return JsOutcome(Err(e)),
+                Ok(SystemdOptsArg(o)) => o,
+            };
+            let linux_deadline =
+                call_deadline(opts.timeout_ms, systemd::DEFAULT_COMMAND_TIMEOUT_MS);
+            run_linux_gated(state, linux_deadline, move |deadline| {
+                let mut opts = opts;
+                apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                $func(sc, &u, opts)
             })
             .await
         }
@@ -1077,6 +1556,7 @@ macro_rules! systemd_unit_void_op {
         fn $sync_name(
             #[scoped] scope: JsInput<SystemdScopeArg>,
             #[scoped] unit: JsInput<StrArg>,
+            #[scoped] options: JsInput<SystemdOptsArg>,
         ) -> JsOutcome<()> {
             let sc = match scope.into_result() {
                 Err(e) => return JsOutcome(Err(e)),
@@ -1089,7 +1569,11 @@ macro_rules! systemd_unit_void_op {
                 Err(e) => return JsOutcome(Err(e)),
                 Ok(StrArg(s)) => s,
             };
-            JsOutcome::from_res($func(sc, &u))
+            let opts = match options.into_result() {
+                Err(e) => return JsOutcome(Err(e)),
+                Ok(SystemdOptsArg(o)) => o,
+            };
+            JsOutcome::from_res($func(sc, &u, opts))
         }
 
         #[op2]
@@ -1097,6 +1581,7 @@ macro_rules! systemd_unit_void_op {
             state: Rc<RefCell<OpState>>,
             #[scoped] scope: JsInput<SystemdScopeArg>,
             #[scoped] unit: JsInput<StrArg>,
+            #[scoped] options: JsInput<SystemdOptsArg>,
         ) -> JsOutcome<()> {
             let sc = match scope.into_result() {
                 Err(e) => return JsOutcome(Err(e)),
@@ -1109,8 +1594,16 @@ macro_rules! systemd_unit_void_op {
                 Err(e) => return JsOutcome(Err(e)),
                 Ok(StrArg(s)) => s,
             };
-            run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-                $func(sc, &u)
+            let opts = match options.into_result() {
+                Err(e) => return JsOutcome(Err(e)),
+                Ok(SystemdOptsArg(o)) => o,
+            };
+            let linux_deadline =
+                call_deadline(opts.timeout_ms, systemd::DEFAULT_COMMAND_TIMEOUT_MS);
+            run_linux_gated(state, linux_deadline, move |deadline| {
+                let mut opts = opts;
+                apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                $func(sc, &u, opts)
             })
             .await
         }
@@ -1120,54 +1613,61 @@ macro_rules! systemd_unit_void_op {
 systemd_unit_bool_op!(
     op_vael_linux_systemd_is_active_sync,
     op_vael_linux_systemd_is_active,
-    systemd::is_active
+    systemd::is_active_with_options
 );
 systemd_unit_bool_op!(
     op_vael_linux_systemd_is_enabled_sync,
     op_vael_linux_systemd_is_enabled,
-    systemd::is_enabled
+    systemd::is_enabled_with_options
 );
 systemd_unit_void_op!(
     op_vael_linux_systemd_start_sync,
     op_vael_linux_systemd_start,
-    systemd::start
+    systemd::start_with_options
 );
 systemd_unit_void_op!(
     op_vael_linux_systemd_stop_sync,
     op_vael_linux_systemd_stop,
-    systemd::stop
+    systemd::stop_with_options
 );
 systemd_unit_void_op!(
     op_vael_linux_systemd_restart_sync,
     op_vael_linux_systemd_restart,
-    systemd::restart
+    systemd::restart_with_options
 );
 systemd_unit_void_op!(
     op_vael_linux_systemd_reload_sync,
     op_vael_linux_systemd_reload,
-    systemd::reload
+    systemd::reload_with_options
 );
 systemd_unit_void_op!(
     op_vael_linux_systemd_enable_sync,
     op_vael_linux_systemd_enable,
-    systemd::enable
+    systemd::enable_with_options
 );
 systemd_unit_void_op!(
     op_vael_linux_systemd_disable_sync,
     op_vael_linux_systemd_disable,
-    systemd::disable
+    systemd::disable_with_options
 );
 
 #[op2]
 fn op_vael_linux_systemd_daemon_reload_sync(
     #[scoped] scope: JsInput<SystemdScopeArg>,
+    #[scoped] options: JsInput<SystemdOptsArg>,
 ) -> JsOutcome<()> {
-    match scope.into_result() {
-        Err(e) => JsOutcome(Err(e)),
+    let sc = match scope.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
         Ok(SystemdScopeArg(r)) => match r {
-            Ok(sc) => JsOutcome::from_res(systemd::daemon_reload(sc)),
-            Err(e) => JsOutcome(Err(e.into())),
+            Ok(v) => v,
+            Err(e) => return JsOutcome(Err(e.into())),
         },
+    };
+    match options.into_result() {
+        Err(e) => JsOutcome(Err(e)),
+        Ok(SystemdOptsArg(opts)) => {
+            JsOutcome::from_res(systemd::daemon_reload_with_options(sc, opts))
+        }
     }
 }
 
@@ -1175,18 +1675,27 @@ fn op_vael_linux_systemd_daemon_reload_sync(
 async fn op_vael_linux_systemd_daemon_reload(
     state: Rc<RefCell<OpState>>,
     #[scoped] scope: JsInput<SystemdScopeArg>,
+    #[scoped] options: JsInput<SystemdOptsArg>,
 ) -> JsOutcome<()> {
-    match scope.into_result() {
-        Err(e) => JsOutcome(Err(e)),
+    let sc = match scope.into_result() {
+        Err(e) => return JsOutcome(Err(e)),
         Ok(SystemdScopeArg(r)) => match r {
-            Ok(sc) => {
-                run_blocking(state, LinuxErrorCode::System.as_str(), move || {
-                    systemd::daemon_reload(sc)
-                })
-                .await
-            }
-            Err(e) => JsOutcome(Err(e.into())),
+            Ok(v) => v,
+            Err(e) => return JsOutcome(Err(e.into())),
         },
+    };
+    match options.into_result() {
+        Err(e) => JsOutcome(Err(e)),
+        Ok(SystemdOptsArg(opts)) => {
+            let linux_deadline =
+                call_deadline(opts.timeout_ms, systemd::DEFAULT_COMMAND_TIMEOUT_MS);
+            run_linux_gated(state, linux_deadline, move |deadline| {
+                let mut opts = opts;
+                apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                systemd::daemon_reload_with_options(sc, opts)
+            })
+            .await
+        }
     }
 }
 
@@ -1212,6 +1721,8 @@ deno_core::extension!(
     vaeljs_linux,
     ops = [
         op_vael_linux_libsecret_is_available,
+        op_vael_linux_libsecret_probe,
+        op_vael_linux_libsecret_probe_async,
         op_vael_linux_libsecret_get_secret_sync,
         op_vael_linux_libsecret_get_secret,
         op_vael_linux_libsecret_get_secret_string_sync,
@@ -1246,6 +1757,8 @@ deno_core::extension!(
         op_vael_linux_systemd_is_available,
         op_vael_linux_systemd_notify_sync,
         op_vael_linux_systemd_notify,
+        op_vael_linux_systemd_notify_raw_sync,
+        op_vael_linux_systemd_notify_raw,
         op_vael_linux_systemd_ready_sync,
         op_vael_linux_systemd_ready,
         op_vael_linux_systemd_reloading_sync,

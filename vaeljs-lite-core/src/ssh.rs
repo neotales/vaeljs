@@ -37,8 +37,7 @@ use vaeljs_std::ssh::{
 
 use crate::native::{
     catch_to_rejected_promise, define_own_method, define_own_prop, freeze_native, make_coded_error,
-    parse_options, resolved_promise, set_null_proto, throw_coded_error,
-    with_uint8_array_bytes_non_shared,
+    parse_options, resolved_promise, set_null_proto, throw_coded_error, with_uint8_array_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::reactor::{CancelHandle, JsOutcome, WorkerPool};
@@ -847,22 +846,44 @@ fn optional_secret_string<'js>(
     })
 }
 
+// SSH byte inputs accept resizable-`ArrayBuffer` views at their live
+// length (detached/out-of-bounds views still throw via the resolver's
+// C-API check) — unlike `with_uint8_array_bytes_non_shared`, whose
+// blanket resizable rejection would break RAB-backed keys/commands.
+// The slice is only copied here; no JS executes while it is alive.
+// Failures are reported as this pure-Rust error from inside the
+// callback so the `&[u8]` borrow ends completely (when
+// `with_uint8_array_bytes` returns) BEFORE any JS error is constructed
+// afterwards — QuickJS allocation while a resizable backing store is
+// borrowed could resize/detach it and invalidate the slice.
+enum CopyBytesError {
+    TooLarge,
+    AllocFailed,
+}
+
 fn copy_bytes<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     type_msg: &str,
     max: usize,
 ) -> Result<Vec<u8>> {
-    with_uint8_array_bytes_non_shared(ctx, value, type_msg, |slice| {
+    let copied = with_uint8_array_bytes(ctx, value, type_msg, |slice| {
         if slice.len() > max {
-            return Err(limit_error(ctx));
+            return Ok(Err(CopyBytesError::TooLarge));
         }
         let mut out = Vec::new();
-        out.try_reserve_exact(slice.len())
-            .map_err(|_| limit_error(ctx))?;
+        if out.try_reserve_exact(slice.len()).is_err() {
+            return Ok(Err(CopyBytesError::AllocFailed));
+        }
         out.extend_from_slice(slice);
-        Ok(out)
-    })
+        Ok(Ok(out))
+    })?;
+    // The byte-slice borrow has ended: `with_uint8_array_bytes` has
+    // returned. Only now is it safe to construct the JS error.
+    match copied {
+        Ok(bytes) => Ok(bytes),
+        Err(CopyBytesError::TooLarge | CopyBytesError::AllocFailed) => Err(limit_error(ctx)),
+    }
 }
 
 fn optional_bytes<'js>(
@@ -892,16 +913,24 @@ fn optional_secret_bytes<'js>(
     if value.is_undefined() {
         return Ok(None);
     }
-    with_uint8_array_bytes_non_shared(ctx, value, type_msg, |slice| {
+    // As in `copy_bytes`: return a pure-Rust error from inside the
+    // callback and construct the JS error only after
+    // `with_uint8_array_bytes` has returned and the borrow has ended.
+    let copied = with_uint8_array_bytes(ctx, value, type_msg, |slice| {
         if slice.len() > max {
-            return Err(limit_error(ctx));
+            return Ok(Err(CopyBytesError::TooLarge));
         }
         let mut out = Zeroizing::new(Vec::new());
-        out.try_reserve_exact(slice.len())
-            .map_err(|_| limit_error(ctx))?;
+        if out.try_reserve_exact(slice.len()).is_err() {
+            return Ok(Err(CopyBytesError::AllocFailed));
+        }
         out.extend_from_slice(slice);
-        Ok(Some(out))
-    })
+        Ok(Ok(Some(out)))
+    })?;
+    match copied {
+        Ok(secret) => Ok(secret),
+        Err(CopyBytesError::TooLarge | CopyBytesError::AllocFailed) => Err(limit_error(ctx)),
+    }
 }
 
 fn optional_bool<'js>(

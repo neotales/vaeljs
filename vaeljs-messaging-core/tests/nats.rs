@@ -260,7 +260,18 @@ async fn spawn_mock_nats(opts: MockNatsOptions) -> std::net::SocketAddr {
                 let stream = rest.split('.').next().unwrap_or("");
                 if let Some(rep) = reply {
                     let mut map = streams.lock().await;
-                    let msgs = map.entry(stream.to_owned()).or_default();
+                    if !map.contains_key(stream) {
+                        deliver_msg(
+                            all_subs,
+                            rep,
+                            None,
+                            Some(b"NATS/1.0 404 No Messages\r\n\r\n"),
+                            b"",
+                        )
+                        .await;
+                        return;
+                    }
+                    let msgs = map.get_mut(stream).unwrap();
                     let batch = serde_json::from_slice::<serde_json::Value>(&payload)
                         .ok()
                         .and_then(|v| v.get("batch").and_then(|b| b.as_u64()))
@@ -274,7 +285,7 @@ async fn spawn_mock_nats(opts: MockNatsOptions) -> std::net::SocketAddr {
                                 all_subs,
                                 rep,
                                 None,
-                                Some(b"NATS/1.0 404 No Messages\r\n\r\n"),
+                                Some(b"NATS/1.0 408 Request Timeout\r\n\r\n"),
                                 b"",
                             )
                             .await;
@@ -335,6 +346,7 @@ async fn nats_pubsub_headers_request_jetstream_and_redaction() {
         tls: false,
         connect_timeout_ms: 5_000,
         request_timeout_ms: 5_000,
+        tls_options: Default::default(),
     };
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("nats-secret-tok"));
@@ -369,7 +381,7 @@ async fn nats_pubsub_headers_request_jetstream_and_redaction() {
     )
     .await
     .unwrap();
-    let msg = sub.next().await.unwrap();
+    let msg = sub.next().await.unwrap().unwrap();
     assert_eq!(msg.subject, "events.user");
     assert_eq!(msg.payload, b"payload-bytes");
     assert_eq!(
@@ -385,7 +397,7 @@ async fn nats_pubsub_headers_request_jetstream_and_redaction() {
     nc.flush().await.unwrap();
     let nc_resp = nc.clone();
     tokio::spawn(async move {
-        if let Some(req) = responder_sub.next().await
+        if let Ok(Some(req)) = responder_sub.next().await
             && let Some(rep) = req.reply
         {
             let _ = nc_resp.publish(&rep, b"84", None, None).await;
@@ -421,7 +433,7 @@ async fn nats_pubsub_headers_request_jetstream_and_redaction() {
     let del = js.delete_stream("ORDERS").await.unwrap();
     assert_eq!(del["success"], true);
 
-    nc.close().await;
+    let _ = nc.close().await;
 }
 
 #[tokio::test]
@@ -464,7 +476,7 @@ async fn nats_request_timeout_cleans_up_inbox_and_flush_still_works() {
     assert_eq!(err.kind(), MessagingErrorKind::Timeout);
     // Client remains healthy after timeout.
     nc.flush().await.unwrap();
-    nc.close().await;
+    let _ = nc.close().await;
 }
 
 #[tokio::test]
@@ -492,9 +504,300 @@ async fn nats_sub_auto_unsubscribes_after_max_msgs() {
     nc.flush().await.unwrap();
     nc.publish("bounded.max", b"one", None, None).await.unwrap();
     nc.publish("bounded.max", b"two", None, None).await.unwrap();
-    let first = sub.next().await.unwrap();
+    let first = sub.next().await.unwrap().unwrap();
     assert_eq!(first.payload, b"one");
     // Mock server respects UNSUB sid max_msgs or subscription closes cleanly.
     sub.unsubscribe().await.unwrap();
-    nc.close().await;
+    let _ = nc.close().await;
+}
+
+#[tokio::test]
+async fn nats_fetch_missing_stream_is_not_found_not_empty() {
+    let addr = spawn_mock_nats(MockNatsOptions {
+        expected_token: None,
+        tls_required: false,
+    })
+    .await;
+    let cfg = NatsConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        ..Default::default()
+    };
+    let nc = NatsClient::connect(cfg).await.unwrap();
+    let err = nc
+        .jetstream()
+        .fetch("NOPE", "c1", 1, 300)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::NotFound);
+    let _ = nc.close().await;
+}
+
+async fn spawn_tiny_nats(
+    max_payload: usize,
+    err_on_pub: bool,
+    received: Arc<Mutex<Vec<String>>>,
+) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let received = received.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = socket.into_split();
+                let mut reader = BufReader::new(r);
+                let info = format!(
+                    "INFO {{\"server_id\":\"TINY\",\"version\":\"2.10.0\",\"proto\":1,\"headers\":true,\"tls_required\":false,\"max_payload\":{max_payload}}}\r\n"
+                );
+                if w.write_all(info.as_bytes()).await.is_err() {
+                    return;
+                }
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let line = line.trim_end_matches(['\r', '\n']).to_owned();
+                    if line == "PING" {
+                        if w.write_all(b"PONG\r\n").await.is_err() {
+                            break;
+                        }
+                    } else if let Some(rest) = line.strip_prefix("PUB ") {
+                        let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
+                        let len: usize = parts.last().and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let mut payload = vec![0u8; len];
+                        if reader.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                        let mut crlf = [0u8; 2];
+                        let _ = reader.read_exact(&mut crlf).await;
+                        received
+                            .lock()
+                            .await
+                            .push(String::from_utf8_lossy(&payload).into_owned());
+                        if err_on_pub
+                            && w.write_all(b"-ERR 'Permissions Violation'\r\n")
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = w.flush().await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn nats_publish_respects_info_max_payload() {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let addr = spawn_tiny_nats(64, false, received).await;
+    let cfg = NatsConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        ..Default::default()
+    };
+    let nc = NatsClient::connect(cfg).await.unwrap();
+    let err = nc
+        .publish("ev", &[b'x'; 100], None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Limit);
+    nc.publish("ev", b"tiny", None, None).await.unwrap();
+    nc.flush().await.unwrap();
+    let _ = nc.close().await;
+}
+
+#[tokio::test]
+async fn nats_async_err_surfaces_on_subscription_and_last_error() {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let addr = spawn_tiny_nats(1 << 20, true, received).await;
+    let cfg = NatsConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        ..Default::default()
+    };
+    let nc = NatsClient::connect(cfg).await.unwrap();
+    let sub = nc.subscribe("ev", NatsSubscribeOptions::default()).unwrap();
+    nc.flush().await.unwrap();
+    nc.publish("ev", b"boom", None, None).await.unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(3), sub.next())
+        .await
+        .expect("subscription must terminate after -ERR")
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Server);
+    let last = nc.last_error().expect("last_error recorded");
+    assert_eq!(last.kind(), MessagingErrorKind::Server);
+    let _ = nc.close().await;
+}
+
+#[tokio::test]
+async fn nats_close_drains_queued_publish_before_teardown() {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let addr = spawn_tiny_nats(1 << 20, false, received.clone()).await;
+    let cfg = NatsConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        ..Default::default()
+    };
+    let nc = NatsClient::connect(cfg).await.unwrap();
+    nc.publish("ev", b"drain-me", None, None).await.unwrap();
+    let _ = nc.close().await;
+    let got = received.lock().await.clone();
+    assert!(
+        got.iter().any(|p| p == "drain-me"),
+        "publish lost on close: {got:?}"
+    );
+}
+
+/// Tiny hostile NATS server for framing/close regressions. Modes:
+/// "stall-pong" (never answers the flush PING), "bad-utf8" (invalid UTF-8
+/// control line after SUB), "many-headers" (300-header HMSG after SUB).
+async fn spawn_evil_nats(mode: &'static str) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (r, mut w) = socket.into_split();
+                let mut reader = BufReader::new(r);
+                let info = "INFO {\"server_id\":\"EVIL\",\"version\":\"2.10.0\",\"proto\":1,\"headers\":true,\"tls_required\":false,\"max_payload\":16777216}\r\n";
+                if w.write_all(info.as_bytes()).await.is_err() {
+                    return;
+                }
+                let mut pings = 0usize;
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+                    if trimmed == "PING" {
+                        pings += 1;
+                        if mode == "stall-pong" && pings > 1 {
+                            continue; // stall: flush PING never answered
+                        }
+                        if w.write_all(b"PONG\r\n").await.is_err() {
+                            break;
+                        }
+                    } else if let Some(rest) = trimmed.strip_prefix("SUB ") {
+                        let sid = rest.split_ascii_whitespace().last().unwrap_or("1");
+                        match mode {
+                            "bad-utf8" => {
+                                let _ = w.write_all(b"\xff\xfe\x80 bad line\r\n").await;
+                            }
+                            "many-headers" => {
+                                let mut hdr = String::from("NATS/1.0\r\n");
+                                for i in 0..300 {
+                                    hdr.push_str(&format!("K{i}: v\r\n"));
+                                }
+                                hdr.push_str("\r\n");
+                                let frame = format!("HMSG ev {sid} {} 0\r\n{hdr}", hdr.len());
+                                let _ = w.write_all(frame.as_bytes()).await;
+                            }
+                            _ => {}
+                        }
+                        let _ = w.flush().await;
+                    }
+                    let _ = w.flush().await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn nats_close_drain_failure_propagates_to_close_wait_closed_and_last_error() {
+    let addr = spawn_evil_nats("stall-pong").await;
+    let cfg = NatsConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        request_timeout_ms: 300,
+        ..Default::default()
+    };
+    let nc = NatsClient::connect(cfg).await.unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(10), nc.close())
+        .await
+        .expect("close must not hang on stalled drain")
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Timeout);
+    let wc = tokio::time::timeout(std::time::Duration::from_secs(3), nc.wait_closed())
+        .await
+        .expect("wait_closed must resolve")
+        .unwrap_err();
+    assert_eq!(wc.kind(), MessagingErrorKind::Timeout);
+    assert!(
+        nc.last_error().is_some(),
+        "last_error must preserve drain failure"
+    );
+}
+
+#[tokio::test]
+async fn nats_malformed_utf8_frame_fails_connection_without_panic() {
+    let addr = spawn_evil_nats("bad-utf8").await;
+    let cfg = NatsConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        ..Default::default()
+    };
+    let nc = NatsClient::connect(cfg).await.unwrap();
+    let sub = nc.subscribe("ev", NatsSubscribeOptions::default()).unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), sub.next())
+        .await
+        .expect("subscription must terminate on malformed UTF-8")
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Protocol);
+    let wc = nc.wait_closed().await.unwrap_err();
+    assert_eq!(wc.kind(), MessagingErrorKind::Protocol);
+    let _ = nc.close().await;
+}
+
+#[tokio::test]
+async fn nats_hmsg_header_count_cap_fails_connection() {
+    let addr = spawn_evil_nats("many-headers").await;
+    let cfg = NatsConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        ..Default::default()
+    };
+    let nc = NatsClient::connect(cfg).await.unwrap();
+    let sub = nc.subscribe("ev", NatsSubscribeOptions::default()).unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), sub.next())
+        .await
+        .expect("subscription must terminate on header cap")
+        .unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Limit);
+    let _ = nc.close().await;
+}
+
+#[tokio::test]
+async fn nats_jetstream_fetch_aggregate_byte_cap() {
+    let addr = spawn_mock_nats(MockNatsOptions {
+        expected_token: None,
+        tls_required: false,
+    })
+    .await;
+    let cfg = NatsConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        ..Default::default()
+    };
+    let nc = NatsClient::connect(cfg).await.unwrap();
+    let js = nc.jetstream();
+    js.create_stream(serde_json::json!({"name": "ORDERS", "subjects": ["orders.new"]}))
+        .await
+        .unwrap();
+    let big = vec![b'x'; 11 * 1024 * 1024];
+    for _ in 0..3 {
+        js.publish("orders.new", &big, None, None).await.unwrap();
+    }
+    let err = js.fetch("ORDERS", "c1", 3, 5000).await.unwrap_err();
+    assert_eq!(err.kind(), MessagingErrorKind::Limit);
+    let _ = nc.close().await;
 }

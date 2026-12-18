@@ -378,22 +378,34 @@ fn parse_system_version_plist_fn<'js>(
         )?;
         os_core::parse_macos_system_version_plist_bytes(text.as_bytes(), false)
     } else {
-        crate::native::with_uint8_array_bytes(
+        // Pure-Rust marker inside the callback; the JS RangeError is
+        // built only after `with_uint8_array_bytes` returns and the
+        // `&[u8]` borrow has ended.
+        enum InputTooLarge {
+            TooLarge,
+        }
+        let copied = crate::native::with_uint8_array_bytes(
             &ctx,
             val,
             "content must be a string or Uint8Array",
             |bytes| {
                 if bytes.len() > MAX_PARSER_INPUT_BYTES {
-                    return Err(Exception::throw_range(
-                        &ctx,
-                        "input exceeds maximum byte length",
-                    ));
+                    return Ok(Err(InputTooLarge::TooLarge));
                 }
-                Ok(os_core::parse_macos_system_version_plist_bytes(
+                Ok(Ok(os_core::parse_macos_system_version_plist_bytes(
                     bytes, false,
-                ))
+                )))
             },
-        )?
+        )?;
+        match copied {
+            Ok(parsed) => parsed,
+            Err(InputTooLarge::TooLarge) => {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "input exceeds maximum byte length",
+                ));
+            }
+        }
     };
     match parsed {
         Ok(rel) => os_release_to_js(&ctx, &rel),

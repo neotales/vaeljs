@@ -6,6 +6,11 @@
  * `isAvailable()` returns `false` and SCM operations reject/throw with
  * `code: "VAEL_UNSUPPORTED_PLATFORM"`. Installs no globals.
  *
+ * Naming note: this module repeats its noun (`deleteService`), unlike
+ * sibling modules (`deleteTask`, `deleteKey`, `removeSecret`,
+ * `env.remove`). The spellings are stable public API; see each
+ * module's declarations for its verb convention.
+ *
  * @example
  * ```ts
  * import { isAvailable, list, status } from "vael:win32/service";
@@ -55,7 +60,10 @@ declare module "vael:win32/service" {
     readonly name: string;
 
     /**
-     * Human-readable display name, or `null` when queried individually.
+     * Human-readable display name (`QueryServiceConfigW`, best
+     * effort), or `null` when unavailable (e.g. in `stop()` results,
+     * whose `pid` is also always `null` because `ControlService`
+     * does not report one).
      *
      * @since 0.0.0-alpha.8
      */

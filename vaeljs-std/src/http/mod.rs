@@ -54,6 +54,7 @@ mod error;
 mod policy;
 mod router;
 mod static_files;
+mod static_openat;
 
 pub use cookies::{
     DEFAULT_MAX_COOKIES, SameSite, SetCookie, format_set_cookie, parse_cookies,
@@ -67,5 +68,7 @@ pub use router::{
     DEFAULT_MAX_PATH_BYTES, DEFAULT_MAX_PATH_SEGMENTS, DEFAULT_MAX_ROUTES, RouteMatch, Router,
 };
 pub use static_files::{
-    StaticFile, mime_type_for_path, resolve_static_file, resolve_static_relative_path,
+    StaticFile, mime_type_for_path, resolve_static_file, resolve_static_file_with_dotfiles,
+    resolve_static_relative_path, resolve_static_relative_path_with_dotfiles,
 };
+pub use static_openat::{OpenedStaticFile, StaticRoot, format_http_date, parse_http_date};

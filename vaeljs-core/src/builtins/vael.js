@@ -98,6 +98,7 @@
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
     const makeWeakSet = WeakSet;
+    const arrayIsArray = Array.isArray;
     const expandLimitErrors = new makeWeakSet();
     function markExpandLimitError(err) {
         weakSetAdd(expandLimitErrors, err);
@@ -3336,7 +3337,6 @@
     const textStarts = Function.prototype.call.bind(String.prototype.startsWith);
     const jsonParse = JSON.parse;
     const objectKeys = Object.keys;
-    const arrayIsArray = Array.isArray;
     const numberIsSafeInteger = Number.isSafeInteger;
     function hydrateOsValue(value) {
         if (value === null || typeof value !== "object") return value;
@@ -4109,6 +4109,52 @@
     // globalThis, so guest code cannot reach or replace the handler.
     const vaelFetchInstrumentationSlot = vaelObjectFacade.create(null);
     vaelFetchInstrumentationSlot.handler = null;
+    // Private slot for the `vael:http` buffered-Response inspector.
+    // The web-globals installer hands the helper (which lives only on
+    // the private `__vaelWebGlobals` bag) to this slot through the
+    // temporary bootstrap sink below; the lazy `vael:http` factory
+    // then receives it as a private closure argument. The sink is
+    // deleted by the runtime assembly before user code runs, and the
+    // slot itself is reachable only through the frozen bootstrap
+    // bags — the legacy global inspect carrier never exists.
+    const vaelHttpInspectSlot = vaelObjectFacade.create(null);
+    vaelHttpInspectSlot.inspectWebResponseBody = null;
+    Object.defineProperty(globalThis, "__vaelHttpInspectSink", {
+        __proto__: null,
+        value: (fn) => {
+            vaelHttpInspectSlot.inspectWebResponseBody =
+                typeof fn === "function" ? fn : null;
+        },
+        writable: true,
+        configurable: true,
+        enumerable: false,
+    });
+    // Private slot for the pristine AbortSignal state/subscribe hooks
+    // used by the lazy `vael:fetch` factory. The web-globals installer
+    // hands them to this slot through the temporary
+    // `__vaelAbortSignalSink` setter below (via the fs host's
+    // `__vaelFsSignalHooks` bridge) during bootstrap, BEFORE any user
+    // code runs; the sink is deleted before user code runs and the
+    // slot itself is reachable only through the frozen bootstrap
+    // bags. The lazy fetch factory therefore never reads mutable
+    // `globalThis.signalState` / `globalThis.subscribe`, which guest
+    // code could replace before the first `vael:fetch` import to
+    // suppress abort cancellation.
+    const vaelAbortSignalSlot = vaelObjectFacade.create(null);
+    vaelAbortSignalSlot.signalState = null;
+    vaelAbortSignalSlot.subscribe = null;
+    Object.defineProperty(globalThis, "__vaelAbortSignalSink", {
+        __proto__: null,
+        value: (stateHook, subscribeHook) => {
+            vaelAbortSignalSlot.signalState =
+                typeof stateHook === "function" ? stateHook : null;
+            vaelAbortSignalSlot.subscribe =
+                typeof subscribeHook === "function" ? subscribeHook : null;
+        },
+        writable: true,
+        configurable: true,
+        enumerable: false,
+    });
 
     const primUncurry = (fn) => Function.prototype.call.bind(fn);
     const primStringCharCodeAt = primUncurry(String.prototype.charCodeAt);
@@ -4144,7 +4190,41 @@
     const primSetHas = primUncurry(Set.prototype.has);
     const primSetAdd = primUncurry(Set.prototype.add);
     const primSetDelete = primUncurry(Set.prototype.delete);
+    const primSetClear = primUncurry(Set.prototype.clear);
     const primSetForEach = primUncurry(Set.prototype.forEach);
+    // RAW (non-uncurried) intrinsics for the messaging facades, captured
+    // eagerly here during bootstrap — before any user code runs — and
+    // handed over only through the frozen vaelEnv bag below. Messaging
+    // wrappers invoke them exclusively via the captured Reflect.apply,
+    // never via live prototype reads or `.call` lookups at import time.
+    const primObjectHasOwnPropertyRaw = Object.prototype.hasOwnProperty;
+    const primPromiseThenRaw = Promise.prototype.then;
+    const primPromiseAllSettledRaw = Promise.allSettled;
+    const primFinalizationUnregisterRaw =
+        typeof FinalizationRegistry === "function"
+            ? FinalizationRegistry.prototype.unregister
+            : undefined;
+    const primFinalizationRegisterRaw =
+        typeof FinalizationRegistry === "function"
+            ? FinalizationRegistry.prototype.register
+            : undefined;
+    const primMapForEachRaw = Map.prototype.forEach;
+    const primMapSetRaw = Map.prototype.set;
+    const primMapGetRaw = Map.prototype.get;
+    const primMapDeleteRaw = Map.prototype.delete;
+    const primMapClearRaw = Map.prototype.clear;
+    const primSetAddRaw = Set.prototype.add;
+    const primSetDeleteRaw = Set.prototype.delete;
+    const primSetForEachRaw = Set.prototype.forEach;
+    const primSetClearRaw = Set.prototype.clear;
+    const primSetHasRaw = Set.prototype.has;
+    const primArrayPushRaw = Array.prototype.push;
+    const primArrayShiftRaw = Array.prototype.shift;
+    const primArrayMapRaw = Array.prototype.map;
+    const primObjectKeysRaw = Object.keys;
+    const primObjectEntriesRaw = Object.entries;
+    const primStringToUpperCaseRaw = String.prototype.toUpperCase;
+    const primGetOwnPropertyDescriptorRaw = Object.getOwnPropertyDescriptor;
     const vaelPrimordials = freeze({
         __proto__: null,
         objectCreate: vaelObjectFacade.create,
@@ -4188,7 +4268,17 @@
         stringCharCodeAt: primStringCharCodeAt,
         stringSlice: primStringSlice,
         stringIndexOf: primStringIndexOf,
+        stringLastIndexOf: primUncurry(String.prototype.lastIndexOf),
         stringToLowerCase: primStringToLowerCase,
+        URL: typeof URL === "function" ? URL : undefined,
+        urlOriginGet: (() => {
+            try {
+                const desc = Object.getOwnPropertyDescriptor(URL.prototype, "origin");
+                return desc && typeof desc.get === "function" ? desc.get : undefined;
+            } catch {
+                return undefined;
+            }
+        })(),
         stringStartsWith: primUncurry(String.prototype.startsWith),
         stringEndsWith: primUncurry(String.prototype.endsWith),
         stringIncludes: primUncurry(String.prototype.includes),
@@ -4229,6 +4319,7 @@
         setHas: primSetHas,
         setAdd: primSetAdd,
         setDelete: primSetDelete,
+        setClear: primSetClear,
         setForEach: primSetForEach,
         Uint8Array: makeUint8Array,
         uint8ArrayProto: makeUint8Array.prototype,
@@ -4295,6 +4386,7 @@
     const primRegexpStickyGet = primRegexpGetter("sticky");
     const primErrorIsError =
         typeof Error.isError === "function" ? Error.isError.bind(Error) : null;
+    const primNativeURIError = URIError;
     const primNativeDate = Date;
     const primNativeMap = Map;
     const primNativeSet = Set;
@@ -4322,11 +4414,82 @@
         Object.getPrototypeOf(new Set().values()).next,
     );
     const primArrayBufferIsView = ArrayBuffer.isView;
+    // `vael:http` bootstrap captures, taken here (before user code runs) so
+    // later replacement of `globalThis.Response`/`setTimeout`/`clearTimeout`
+    // or of `Response`/`Headers`/`ReadableStream` prototype methods cannot
+    // change what the http factory uses at first import. Timers fall back
+    // to the bootstrap-captured core timer when no global timer exists yet.
+    const primHttpGetter = (proto, name) => {
+        if (!proto) return undefined;
+        const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+        return descriptor && typeof descriptor.get === "function"
+            ? primUncurry(descriptor.get)
+            : undefined;
+    };
+    const primHttpMethod = (proto, name) =>
+        proto && typeof proto[name] === "function" ? primUncurry(proto[name]) : undefined;
+    const primHttpResponseCtor = typeof Response === "function" ? Response : null;
+    const primHttpReadableStreamCtor =
+        typeof ReadableStream === "function" ? ReadableStream : null;
+    const primHttpHeadersCtor = typeof Headers === "function" ? Headers : null;
+    const primHttpResponseStatusGet = primHttpGetter(
+        primHttpResponseCtor && primHttpResponseCtor.prototype,
+        "status",
+    );
+    const primHttpResponseHeadersGet = primHttpGetter(
+        primHttpResponseCtor && primHttpResponseCtor.prototype,
+        "headers",
+    );
+    const primHttpResponseBodyGet = primHttpGetter(
+        primHttpResponseCtor && primHttpResponseCtor.prototype,
+        "body",
+    );
+    const primHttpResponseArrayBuffer = primHttpMethod(
+        primHttpResponseCtor && primHttpResponseCtor.prototype,
+        "arrayBuffer",
+    );
+    const primHttpHeadersGet = primHttpMethod(
+        primHttpHeadersCtor && primHttpHeadersCtor.prototype,
+        "get",
+    );
+    const primHttpHeadersForEach = primHttpMethod(
+        primHttpHeadersCtor && primHttpHeadersCtor.prototype,
+        "forEach",
+    );
+    const primHttpReadableStreamGetReader = primHttpMethod(
+        primHttpReadableStreamCtor && primHttpReadableStreamCtor.prototype,
+        "getReader",
+    );
+    const primHttpReadableStreamCancel = primHttpMethod(
+        primHttpReadableStreamCtor && primHttpReadableStreamCtor.prototype,
+        "cancel",
+    );
+    const primHttpReaderProto =
+        typeof ReadableStreamDefaultReader === "function"
+            ? ReadableStreamDefaultReader.prototype
+            : null;
+    const primHttpReaderRead = primHttpMethod(primHttpReaderProto, "read");
+    const primHttpReaderCancel = primHttpMethod(primHttpReaderProto, "cancel");
+    const primHttpReaderReleaseLock = primHttpMethod(primHttpReaderProto, "releaseLock");
+    const primHttpArrayBufferByteLengthGet = primHttpGetter(ArrayBuffer.prototype, "byteLength");
+    const primHttpSetTimeoutFn =
+        typeof setTimeout === "function"
+            ? setTimeout
+            : typeof coreCreateTimer === "function"
+              ? (callback, ms) => coreCreateTimer(callback, ms, undefined, false, true, false)
+              : null;
+    const primHttpClearTimeoutFn =
+        typeof clearTimeout === "function"
+            ? clearTimeout
+            : typeof coreCancelTimer === "function"
+              ? (timer) => coreCancelTimer(timer)
+              : null;
     const vaelIntrinsics = freeze({
         __proto__: null,
         NativeError: makeError,
         NativeTypeError: makeTypeError,
         NativeRangeError: makeRangeError,
+        NativeURIError: primNativeURIError,
         NativeRegExp: RegExp,
         NativeDate: primNativeDate,
         NativeMap: primNativeMap,
@@ -4421,6 +4584,10 @@
         setSizeGet: primSetSizeGet,
         mapEntries: primMapEntries,
         setValues: primSetValues,
+        setHas: primSetHas,
+        setAdd: primSetAdd,
+        setDelete: primSetDelete,
+        setClear: primSetClear,
         mapIteratorNext: primMapIteratorNext,
         setIteratorNext: primSetIteratorNext,
         dateValueOf: primDateValueOf,
@@ -4457,7 +4624,27 @@
         typedArrayPrototype: typedArrayProto,
         typedArrayLengthOf: typedArrayLength,
         typedArrayBufferOf: typedArrayBuffer,
+        typedArrayByteOffsetOf: typedArrayByteOffset,
         typedArrayTagOf: typedArrayToStringTag,
+        typedArraySubarrayOf: primUncurry(typedArrayProto.subarray),
+        httpResponseCtor: primHttpResponseCtor,
+        httpReadableStreamCtor: primHttpReadableStreamCtor,
+        httpResponseStatusGet: primHttpResponseStatusGet,
+        httpResponseHeadersGet: primHttpResponseHeadersGet,
+        httpResponseBodyGet: primHttpResponseBodyGet,
+        httpResponseArrayBuffer: primHttpResponseArrayBuffer,
+        httpHeadersGet: primHttpHeadersGet,
+        httpHeadersForEach: primHttpHeadersForEach,
+        httpReadableStreamGetReader: primHttpReadableStreamGetReader,
+        httpReaderRead: primHttpReaderRead,
+        httpReaderCancel: primHttpReaderCancel,
+        httpReaderReleaseLock: primHttpReaderReleaseLock,
+        httpArrayBufferByteLengthGet: primHttpArrayBufferByteLengthGet,
+        httpSetTimeoutFn: primHttpSetTimeoutFn,
+        httpClearTimeoutFn: primHttpClearTimeoutFn,
+        httpInspectSlot: vaelHttpInspectSlot,
+        abortSignalSlot: vaelAbortSignalSlot,
+        httpReadableStreamCancel: primHttpReadableStreamCancel,
     });
     const testIntrinsics = freeze({
         __proto__: null,
@@ -4483,6 +4670,65 @@
         functionHasInstance: primFunctionHasInstance,
         stringToWellFormed: primStringToWellFormed,
     });
+    // Brand-check primitives for messaging facades: the `aborted` getter
+    // and the EventTarget add/remove methods. The AbortSignal/EventTarget
+    // globals themselves are installed by bootstrap stages that run AFTER
+    // this shim script is evaluated, so Rust invokes the one-shot
+    // `__vaelCaptureMessagingIntrinsics` hook (registered just below,
+    // deleted before it runs) immediately after those Web globals are
+    // installed and STRICTLY BEFORE any user script/module — eagerly
+    // latching the genuine implementations there. The lazy getters remain
+    // as a fallback for realms where the hook never ran; messaging facades
+    // fail closed if a capture is null and never fall back to live reads.
+    let vaelAbortCtorCache;
+    let vaelAbortCtorCaptured = false;
+    const vaelCaptureAbortCtor = () => {
+        if (!vaelAbortCtorCaptured) {
+            vaelAbortCtorCaptured = true;
+            vaelAbortCtorCache = typeof AbortSignal === "function" ? AbortSignal : null;
+        }
+        return vaelAbortCtorCache;
+    };
+    let vaelAbortGetCache;
+    let vaelAbortGetCaptured = false;
+    const vaelCaptureAbortGet = () => {
+        if (!vaelAbortGetCaptured) {
+            vaelAbortGetCaptured = true;
+            try {
+                const d = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted");
+                vaelAbortGetCache = d && typeof d.get === "function" ? d.get : null;
+            } catch {
+                vaelAbortGetCache = null;
+            }
+        }
+        return vaelAbortGetCache;
+    };
+    let vaelEventAddCache;
+    let vaelEventAddCaptured = false;
+    const vaelCaptureEventAdd = () => {
+        if (!vaelEventAddCaptured) {
+            vaelEventAddCaptured = true;
+            vaelEventAddCache =
+                typeof EventTarget === "function" ? EventTarget.prototype.addEventListener : null;
+        }
+        return vaelEventAddCache;
+    };
+    let vaelEventRemoveCache;
+    let vaelEventRemoveCaptured = false;
+    const vaelCaptureEventRemove = () => {
+        if (!vaelEventRemoveCaptured) {
+            vaelEventRemoveCaptured = true;
+            vaelEventRemoveCache =
+                typeof EventTarget === "function" ? EventTarget.prototype.removeEventListener : null;
+        }
+        return vaelEventRemoveCache;
+    };
+    // One-shot private Redis error-envelope symbol, handed over exactly
+    // once at bootstrap (later calls return undefined). Never globalThis.
+    const vaelRedisErrorSymbol =
+        typeof vaelOps.op_vael_redis_take_error_symbol === "function"
+            ? vaelOps.op_vael_redis_take_error_symbol()
+            : undefined;
     const vaelEnv = freeze({
         __proto__: null,
         intrinsics: vaelIntrinsics,
@@ -4501,6 +4747,8 @@
         activeWorkIds: coreActiveWorkIds,
         defineProperty,
         freeze,
+        objectCreate,
+        hasOwn: vaelHasOwn,
         makeError,
         makeRangeError,
         makeTypeError,
@@ -4522,12 +4770,14 @@
         weakSetAdd,
         weakSetHas,
         weakSetDelete,
+        arrayIsArray,
         promiseThen,
         unwrapUnit,
         engine,
         getBuiltIn: getBuiltInModule,
         getVaelChars: () => vaelCharsHost,
         WeakMap: makeWeakMap,
+        WeakSet: makeWeakSet,
         Map,
         Set,
         Promise: makePromise,
@@ -4556,10 +4806,72 @@
         Number,
         String,
         promiseHooks,
+        redisErrorSymbol: vaelRedisErrorSymbol,
+        reflectApply: primReflectApply,
+        promiseCtor: makePromise,
+        setCtor: primNativeSet,
+        weakMapCtor: makeWeakMap,
+        objectDefineProperty: defineProperty,
+        objectGetOwnPropertyDescriptor: primGetOwnPropertyDescriptorRaw,
+        // Bootstrap-captured plain-object checks for the messaging
+        // facades: `Object.getPrototypeOf` reads only the receiver's
+        // [[Prototype]] slot (never a trap on the prototype itself),
+        // and `objectProto` is the captured `Object.prototype`.
+        objectCreate: vaelObjectFacade.create,
+        objectGetPrototypeOf: vaelObjectFacade.getPrototypeOf,
+        objectProto: vaelObjectFacade.prototype,
+        reflectOwnKeys: vaelReflectFacade.ownKeys,
+        promiseThenFn: primPromiseThenRaw,
+        objectHasOwnFn: primObjectHasOwnPropertyRaw,
+        finalizationRegistryUnregisterFn: primFinalizationUnregisterRaw,
+        finalizationRegistryRegisterFn: primFinalizationRegisterRaw,
+        mapForEachFn: primMapForEachRaw,
+        mapSetFn: primMapSetRaw,
+        mapGetFn: primMapGetRaw,
+        mapDeleteFn: primMapDeleteRaw,
+        mapClearFn: primMapClearRaw,
+        setAddFn: primSetAddRaw,
+        setDeleteFn: primSetDeleteRaw,
+        setForEachFn: primSetForEachRaw,
+        setClearFn: primSetClearRaw,
+        setHasFn: primSetHasRaw,
+        arrayPushFn: primArrayPushRaw,
+        arrayShiftFn: primArrayShiftRaw,
+        arrayMapFn: primArrayMapRaw,
+        objectKeysFn: primObjectKeysRaw,
+        objectEntriesFn: primObjectEntriesRaw,
+        stringToUpperCaseFn: primStringToUpperCaseRaw,
+        promiseAllSettledFn: primPromiseAllSettledRaw,
+        getOwnPropertyDescriptorFn: primGetOwnPropertyDescriptorRaw,
+        get abortSignalCtor() { return vaelCaptureAbortCtor(); },
+        get abortSignalAbortedGet() { return vaelCaptureAbortGet(); },
+        get eventTargetAddEventListener() { return vaelCaptureEventAdd(); },
+        get eventTargetRemoveEventListener() { return vaelCaptureEventRemove(); },
         markExpandLimitError,
         isExpandLimitError,
         arrayIsArray: primArrayIsArray,
         numberIsSafeInteger: primNumberIsSafeInteger,
+    });
+
+    // One-shot eager-capture hook for the messaging AbortSignal/EventTarget
+    // brand checks. Rust deletes this global and invokes the function
+    // right after the Web-globals stages install AbortSignal/EventTarget
+    // and before any user code runs, so user mutation of
+    // `globalThis.AbortSignal`, `AbortSignal.prototype.aborted`, or
+    // `EventTarget.prototype.addEventListener` before a later dynamic
+    // `import("vael:redis")` can never be captured by messaging facades.
+    // No public global is left behind.
+    defineProperty(globalThis, "__vaelCaptureMessagingIntrinsics", {
+        __proto__: null,
+        value: () => {
+            vaelCaptureAbortCtor();
+            vaelCaptureAbortGet();
+            vaelCaptureEventAdd();
+            vaelCaptureEventRemove();
+        },
+        writable: false,
+        enumerable: false,
+        configurable: true,
     });
 
     function ensureLazyGroup(group) {

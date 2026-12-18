@@ -8,7 +8,9 @@
 //! [`DarwinError::UnsupportedPlatform`] on non-macOS hosts).
 
 #[cfg(feature = "darwin-plist")]
-#[forbid(unsafe_code)]
+// Not `#[forbid(unsafe_code)]`: the Unix atomic-write helper needs
+// `openat`/`renameat`/`fstatat`. The parsers/serializers stay pure
+// safe Rust regardless.
 pub mod plist;
 
 #[cfg(feature = "darwin-plist")]
@@ -19,7 +21,7 @@ pub use plist::{
 #[cfg(all(feature = "darwin-plist", not(target_arch = "wasm32")))]
 pub use plist::{PlistIoError, read_file, write_binary_file, write_xml_file};
 
-#[cfg(feature = "darwin")]
+#[cfg(any(feature = "darwin", feature = "darwin-plist"))]
 mod error {
     use std::io;
 
@@ -95,12 +97,17 @@ mod error {
         #[error("darwin safety limit exceeded: {0}")]
         LimitExceeded(&'static str),
         /// `launchctl` subprocess failed.
-        #[error("darwin command `{context}` failed (exit code: {exit_code:?})")]
+        #[error(
+            "darwin command `{context}` failed (exit code: {exit_code:?}, stderr: {stderr_excerpt})"
+        )]
         CommandFailed {
             /// Static operation context.
             context: &'static str,
             /// Process exit code when available.
             exit_code: Option<i32>,
+            /// Bounded, sanitized excerpt of the command's stderr
+            /// (empty when the command produced no stderr).
+            stderr_excerpt: String,
         },
         /// Subprocess timed out.
         #[error("darwin operation timed out: {0}")]
@@ -133,7 +140,7 @@ mod error {
     }
 }
 
-#[cfg(feature = "darwin")]
+#[cfg(any(feature = "darwin", feature = "darwin-plist"))]
 pub use error::{DarwinError, DarwinErrorCode};
 
 #[cfg(feature = "darwin")]

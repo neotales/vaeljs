@@ -184,7 +184,41 @@ pub(crate) const HOST_JS: &str = r#"(() => {
         setApi(value) { api = value; },
     };
     define(globalThis, "__vaelFsSignalHooks", { __proto__: null, configurable: true,
-        value(stateHook, subscribeHook) { signalState = stateHook; subscribe = subscribeHook; } });
+        value(stateHook, subscribeHook) {
+            signalState = stateHook; subscribe = subscribeHook;
+            // Stash the sealed signal-state hook for Rust consumers
+            // (`vael:freebsd/*` AbortSignal validation) under a
+            // non-configurable, non-writable hidden global: the
+            // hook reads the WebGlobals WeakMap brand state directly
+            // (`null` for unbranded receivers such as
+            // `Object.create(AbortSignal.prototype)`), and user code
+            // cannot delete or replace it after bootstrap.
+            if (descriptor(globalThis, "__vaelFsSignalStateHook") === undefined) {
+                define(globalThis, "__vaelFsSignalStateHook", { __proto__: null,
+                    value: stateHook, writable: false, configurable: false, enumerable: false });
+            }
+            // Same sealed stash for the subscribe hook (live
+            // AbortSignal subscription for Rust consumers such as
+            // vael:freebsd/rc admission cancellation).
+            if (descriptor(globalThis, "__vaelFsSignalSubscribeHook") === undefined && subscribeHook) {
+                define(globalThis, "__vaelFsSignalSubscribeHook", { __proto__: null,
+                    value: subscribeHook, writable: false, configurable: false, enumerable: false });
+            }
+            // Hand the same pristine hooks to the vael.js bootstrap's
+            // private abort-signal slot (temporary sink, deleted
+            // before user code runs) so the lazy `vael:fetch` factory
+            // captures them from the frozen bootstrap bag instead of
+            // reading replaceable `globalThis.signalState` /
+            // `globalThis.subscribe` at first import. Only this
+            // genuine web-globals installer path notifies: the
+            // private-namespace fallback in `__vaelFsConfigure`
+            // brands a shadow AbortSignal class and must not
+            // displace fetch's event-listener fallback there.
+            try {
+                const sink = globalThis.__vaelAbortSignalSink;
+                if (typeof sink === "function") sink(signalState, subscribe);
+            } catch {}
+        } });
     define(globalThis, "__vaelFsConfigure", { __proto__: null, configurable: true, value(privateWeb) {
         const publicStreams = typeof globalThis.ReadableStream === "function" &&
             typeof globalThis.ReadableStreamDefaultReader === "function" &&
@@ -204,6 +238,17 @@ pub(crate) const HOST_JS: &str = r#"(() => {
         if (!signalState) {
             signalState = fallback.signalState;
             subscribe = fallback.subscribe;
+        }
+        // Private-fallback path: stash the final sealed hook for
+        // Rust consumers exactly as the `__vaelFsSignalHooks` setter
+        // does (first stashed hook wins; see above).
+        if (signalState && descriptor(globalThis, "__vaelFsSignalStateHook") === undefined) {
+            define(globalThis, "__vaelFsSignalStateHook", { __proto__: null,
+                value: signalState, writable: false, configurable: false, enumerable: false });
+        }
+        if (subscribe && descriptor(globalThis, "__vaelFsSignalSubscribeHook") === undefined) {
+            define(globalThis, "__vaelFsSignalSubscribeHook", { __proto__: null,
+                value: subscribe, writable: false, configurable: false, enumerable: false });
         }
         const streams = publicStreams ? globalThis : fallback;
         Readable = streams.ReadableStream;

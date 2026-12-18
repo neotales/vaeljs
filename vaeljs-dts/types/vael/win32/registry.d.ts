@@ -47,7 +47,8 @@ declare module "vael:win32/registry" {
     | "multi-sz"
     | "binary"
     | "dword"
-    | "qword";
+    | "qword"
+    | "raw";
 
   /**
    * Discriminated typed registry value payload.
@@ -60,7 +61,15 @@ declare module "vael:win32/registry" {
     | { readonly type: "multi-sz"; readonly value: readonly string[] }
     | { readonly type: "binary"; readonly value: Uint8Array }
     | { readonly type: "dword"; readonly value: number }
-    | { readonly type: "qword"; readonly value: bigint };
+    | { readonly type: "qword"; readonly value: bigint }
+    // Unrecognized `REG_*` types are preserved verbatim: writing a
+    // `raw` value back restores the original `REG_VALUE_TYPE`
+    // instead of mutating e.g. `REG_LINK` into `REG_BINARY`.
+    | {
+        readonly type: "raw";
+        readonly rawType: number;
+        readonly value: Uint8Array;
+      };
 
   /**
    * Parsed `(root, subkey)` registry path components returned by `parseRegistryPath`.
@@ -106,6 +115,10 @@ declare module "vael:win32/registry" {
 
   /**
    * Options for opening or creating a `RegistryKey` handle.
+   *
+   * Defaults differ per operation: `openKey` defaults to `"read"`,
+   * while `createKey` defaults to `"write"` (a read-only handle
+   * cannot `setValue` or create subkeys, which defeats creating).
    *
    * @since 0.0.0-alpha.8
    */

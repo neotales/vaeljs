@@ -18,7 +18,10 @@ pub mod nats;
 pub mod redis;
 
 pub use error::{MessagingError, MessagingErrorKind};
-pub use tls::{MAX_FRAME_BYTES, MAX_HOST_BYTES};
+pub use tls::{
+    MAX_FRAME_BYTES, MAX_HOST_BYTES, MAX_TLS_BLOB_BYTES, MAX_TLS_CA_CERTS, MAX_TLS_CA_TOTAL_BYTES,
+    TlsClientOptions, pem_or_der_blocks, pem_or_der_blocks_zeroizing,
+};
 pub use zeroize::Zeroizing;
 
 #[cfg(all(doctest, feature = "redis", feature = "nats", feature = "amqp"))]

@@ -10,22 +10,28 @@ use rquickjs::{
     object::Property,
 };
 use vaeljs_std::linux::keyring::{self, KeyEntry, KeyringScope};
-use vaeljs_std::linux::libsecret::{self, SecretEntry, SecretOptions};
+use vaeljs_std::linux::libsecret::{self, LookupOptions, SecretEntry, SecretOptions};
 use vaeljs_std::linux::mounts::{self, MountInfo};
-use vaeljs_std::linux::systemd::{self, Scope, UnitStatus, UnitSummary};
+use vaeljs_std::linux::systemd::{self, Scope, SystemctlOptions, UnitStatus, UnitSummary};
 use vaeljs_std::linux::{LinuxError, LinuxErrorCode};
 use zeroize::Zeroizing;
 
 use super::{
     MAX_STRING_ARG_BYTES, define_method, define_prop, freeze_obj, new_null_obj, read_int_range,
-    read_opt_str, read_secret_bytes, read_strict_str, run_async, set_opt_str, set_opt_u64,
-    str_map_to_frozen_obj, strings_to_frozen_array,
+    read_opt_str_with_invalid_code, read_secret_bytes_with_invalid_code,
+    read_strict_str_with_invalid_code, run_async_gated, set_opt_str, set_opt_u64, shield_then_obj,
+    shield_then_value, str_map_to_frozen_obj, strings_to_frozen_array,
 };
-use crate::native::{catch_to_rejected_promise, freeze_native, parse_options, throw_coded_error};
+use crate::native::{
+    catch_to_rejected_promise, freeze_native, parse_options_with_keys, resolved_promise,
+    throw_coded_error,
+};
 
 pub(crate) const LIBSECRET_SPECIFIER: &str = "vael:linux/libsecret";
 pub(crate) const LIBSECRET_EXPORTS: &[&str] = &[
     "isAvailable",
+    "isAvailableAsync",
+    "probe",
     "getSecret",
     "getSecretSync",
     "getSecretString",
@@ -80,6 +86,8 @@ pub(crate) const SYSTEMD_EXPORTS: &[&str] = &[
     "stoppingSync",
     "notifyStatus",
     "notifyStatusSync",
+    "notifyRaw",
+    "notifyRawSync",
     "watchdog",
     "watchdogSync",
     "watchdogUsec",
@@ -113,45 +121,184 @@ fn throw_linux_err(ctx: &Ctx<'_>, err: &LinuxError) -> rquickjs::Error {
     throw_coded_error(ctx, None, err.code().as_str(), &err.to_string())
 }
 
+/// Enqueue-time deadline computed at JS invocation (BEFORE the
+/// admission gate), mirroring V8 `call_deadline`: `None` uses the
+/// operation default, `Some(0)` and over-ceiling values clamp to
+/// the bounded 24-hour ceiling. Queueing counts against it.
+fn linux_call_deadline(timeout_ms: Option<u64>, default_ms: u64) -> std::time::Instant {
+    const CEILING_MS: u64 = 86_400_000;
+    let ms = match timeout_ms {
+        None => default_ms.min(CEILING_MS),
+        Some(0) => CEILING_MS,
+        Some(ms) => ms.min(CEILING_MS),
+    };
+    std::time::Instant::now() + std::time::Duration::from_millis(ms)
+}
+
+/// Rewrites `timeout_ms` to the REMAINING budget at execution
+/// start. `Some(0)` (unbounded in std) passes through; an expired
+/// budget is a `Timeout` error, never rewritten to `0`.
+///
+/// # Errors
+///
+/// Returns [`LinuxError::Timeout`] when `deadline` has passed.
+fn apply_remaining_timeout(
+    timeout_ms: &mut Option<u64>,
+    deadline: std::time::Instant,
+) -> std::result::Result<(), LinuxError> {
+    if matches!(*timeout_ms, Some(0)) {
+        return Ok(());
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(LinuxError::Timeout(
+            "timed out waiting for a Linux command slot",
+        ));
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let remaining_ms = u64::try_from(remaining.as_micros().div_ceil(1000)).unwrap_or(u64::MAX);
+    if remaining_ms == 0 {
+        return Err(LinuxError::Timeout(
+            "timed out waiting for a Linux command slot",
+        ));
+    }
+    *timeout_ms = Some(remaining_ms);
+    Ok(())
+}
+
 fn read_linux_str<'js>(ctx: &Ctx<'js>, val: &Value<'js>, type_msg: &str) -> Result<String> {
-    read_strict_str(
+    // Unpaired surrogates are `VAEL_LINUX_INVALID_INPUT`, matching V8.
+    read_strict_str_with_invalid_code(
         ctx,
         val,
         type_msg,
         MAX_STRING_ARG_BYTES,
         LinuxErrorCode::LimitExceeded.as_str(),
+        LinuxErrorCode::InvalidInput.as_str(),
     )
 }
 
 fn parse_libsecret_opts<'js>(ctx: &Ctx<'js>, val: Option<&Value<'js>>) -> Result<SecretOptions> {
     let mut opts = SecretOptions::default();
-    parse_options(ctx, val, "options must be a plain object", |ctx, k, v| {
-        if v.is_undefined() {
-            return Ok(());
-        }
-        match k {
-            "label" => opts.label = Some(read_linux_str(ctx, v, "label must be a string")?),
-            "collection" => {
-                opts.collection = Some(read_linux_str(ctx, v, "collection must be a string")?)
+    parse_options_with_keys(
+        ctx,
+        val,
+        "options must be a plain object",
+        &["label", "collection", "timeoutMs"],
+        |ctx, k, v| {
+            if v.is_undefined() {
+                return Ok(());
             }
-            _ => {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "unknown property in LibsecretOptions",
-                ));
+            match k {
+                "label" => opts.label = Some(read_linux_str(ctx, v, "label must be a string")?),
+                "collection" => {
+                    opts.collection = Some(read_linux_str(ctx, v, "collection must be a string")?)
+                }
+                "timeoutMs" => {
+                    let n = read_int_range(
+                        ctx,
+                        v,
+                        0,
+                        9_007_199_254_740_991,
+                        "timeoutMs must be a number",
+                        "timeoutMs must be a non-negative integer",
+                    )?;
+                    opts.timeout_ms = Some(u64::try_from(n).unwrap_or(0));
+                }
+                _ => {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "unknown property in LibsecretOptions",
+                    ));
+                }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
+    Ok(opts)
+}
+
+fn parse_lookup_opts<'js>(ctx: &Ctx<'js>, val: Option<&Value<'js>>) -> Result<LookupOptions> {
+    let mut opts = LookupOptions::default();
+    parse_options_with_keys(
+        ctx,
+        val,
+        "options must be a plain object",
+        &["collection", "timeoutMs"],
+        |ctx, k, v| {
+            if v.is_undefined() {
+                return Ok(());
+            }
+            match k {
+                "collection" => {
+                    opts.collection = Some(read_linux_str(ctx, v, "collection must be a string")?)
+                }
+                "timeoutMs" => {
+                    let n = read_int_range(
+                        ctx,
+                        v,
+                        0,
+                        9_007_199_254_740_991,
+                        "timeoutMs must be a number",
+                        "timeoutMs must be a non-negative integer",
+                    )?;
+                    opts.timeout_ms = Some(u64::try_from(n).unwrap_or(0));
+                }
+                _ => {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "unknown property in LibsecretLookupOptions",
+                    ));
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(opts)
+}
+
+fn parse_systemd_opts<'js>(ctx: &Ctx<'js>, val: Option<&Value<'js>>) -> Result<SystemctlOptions> {
+    let mut opts = SystemctlOptions::default();
+    parse_options_with_keys(
+        ctx,
+        val,
+        "options must be a plain object",
+        &["timeoutMs"],
+        |ctx, k, v| {
+            if v.is_undefined() {
+                return Ok(());
+            }
+            match k {
+                "timeoutMs" => {
+                    let n = read_int_range(
+                        ctx,
+                        v,
+                        0,
+                        9_007_199_254_740_991,
+                        "timeoutMs must be a number",
+                        "timeoutMs must be a non-negative integer",
+                    )?;
+                    opts.timeout_ms = Some(u64::try_from(n).unwrap_or(0));
+                }
+                _ => {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "unknown property in SystemctlOptions",
+                    ));
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(opts)
 }
 
 fn parse_keyring_scope<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<KeyringScope> {
-    let s = read_strict_str(
+    let s = read_strict_str_with_invalid_code(
         ctx,
         val,
         "scope must be a string",
         32,
+        LinuxErrorCode::InvalidInput.as_str(),
         LinuxErrorCode::InvalidInput.as_str(),
     )?;
     match s.as_str() {
@@ -166,11 +313,12 @@ fn parse_keyring_scope<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<KeyringS
 }
 
 fn parse_systemd_scope<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<Scope> {
-    let s = read_strict_str(
+    let s = read_strict_str_with_invalid_code(
         ctx,
         val,
         "scope must be a string",
         32,
+        LinuxErrorCode::InvalidInput.as_str(),
         LinuxErrorCode::InvalidInput.as_str(),
     )?;
     match s.as_str() {
@@ -186,7 +334,11 @@ fn parse_systemd_scope<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<Scope> {
 fn opt_bytes_to_js<'js>(ctx: &Ctx<'js>, opt: Option<Zeroizing<Vec<u8>>>) -> Result<Value<'js>> {
     match opt {
         None => Ok(Value::new_null(ctx.clone())),
-        Some(bytes) => Ok(TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value()),
+        Some(bytes) => {
+            let val = TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value();
+            shield_then_value(ctx, &val)?;
+            Ok(val)
+        }
     }
 }
 
@@ -215,6 +367,7 @@ fn secret_entries_to_js<'js>(ctx: &Ctx<'js>, entries: Vec<SecretEntry>) -> Resul
                 .configurable(),
         )?;
     }
+    shield_then_obj(ctx, arr.as_object())?;
     freeze_native(ctx, arr.as_object())?;
     Ok(arr.into_value())
 }
@@ -240,6 +393,7 @@ fn key_entries_to_js<'js>(ctx: &Ctx<'js>, entries: Vec<KeyEntry>) -> Result<Valu
                 .configurable(),
         )?;
     }
+    shield_then_obj(ctx, arr.as_object())?;
     freeze_native(ctx, arr.as_object())?;
     Ok(arr.into_value())
 }
@@ -272,6 +426,7 @@ fn mounts_to_js<'js>(ctx: &Ctx<'js>, list: Vec<MountInfo>) -> Result<Value<'js>>
             Property::from(val).writable().enumerable().configurable(),
         )?;
     }
+    shield_then_obj(ctx, arr.as_object())?;
     freeze_native(ctx, arr.as_object())?;
     Ok(arr.into_value())
 }
@@ -294,6 +449,7 @@ fn unit_summaries_to_js<'js>(ctx: &Ctx<'js>, list: Vec<UnitSummary>) -> Result<V
                 .configurable(),
         )?;
     }
+    shield_then_obj(ctx, arr.as_object())?;
     freeze_native(ctx, arr.as_object())?;
     Ok(arr.into_value())
 }
@@ -330,19 +486,75 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
     define_method(&obj, "isAvailable", is_avail, 0)?;
 
+    let probe = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<bool> {
+            if !args.0.is_empty() {
+                return Err(Exception::throw_type(&ctx, "probe takes no arguments"));
+            }
+            Ok(libsecret::probe())
+        },
+    )?;
+    define_method(&obj, "probe", probe, 0)?;
+
+    let is_available_async = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
+            catch_to_rejected_promise(&ctx, |ctx| {
+                if !args.0.is_empty() {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "isAvailableAsync takes no arguments",
+                    ));
+                }
+                let deadline = linux_call_deadline(None, libsecret::DEFAULT_TIMEOUT_MS);
+                run_async_gated(
+                    ctx,
+                    LinuxErrorCode::System.as_str(),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |deadline| {
+                        // Thread the ENQUEUE-time absolute deadline
+                        // into the probe: admission queueing already
+                        // consumed part of the budget, so the live
+                        // round-trip gets only what remains of that
+                        // same instant — never a fresh 5-second
+                        // timeout after admission.
+                        Ok::<bool, LinuxError>(libsecret::probe_with_deadline(deadline))
+                    },
+                    |ctx, b| Ok(Value::new_bool(ctx.clone(), b)),
+                )
+            })
+        },
+    )?;
+    define_method(&obj, "isAvailableAsync", is_available_async, 0)?;
+
     let get_secret = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             catch_to_rejected_promise(&ctx, |ctx| {
-                if args.0.len() != 2 {
-                    return Err(Exception::throw_type(ctx, "getSecret takes 2 arguments"));
+                if args.0.len() < 2 || args.0.len() > 3 {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "getSecret takes 2 or 3 arguments",
+                    ));
                 }
                 let svc = read_linux_str(ctx, &args.0[0], "service must be a string")?;
                 let acct = read_linux_str(ctx, &args.0[1], "account must be a string")?;
-                run_async(
+                let opts = parse_lookup_opts(ctx, args.0.get(2))?;
+                let deadline = linux_call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || libsecret::get_secret(&svc, &acct),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |deadline| {
+                        let mut opts = opts;
+                        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                        libsecret::get_secret_with_options(&svc, &acct, Some(&opts))
+                    },
                     opt_bytes_to_js,
                 )
             })
@@ -353,15 +565,17 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let get_secret_sync = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
-            if args.0.len() != 2 {
+            if args.0.len() < 2 || args.0.len() > 3 {
                 return Err(Exception::throw_type(
                     &ctx,
-                    "getSecretSync takes 2 arguments",
+                    "getSecretSync takes 2 or 3 arguments",
                 ));
             }
             let svc = read_linux_str(&ctx, &args.0[0], "service must be a string")?;
             let acct = read_linux_str(&ctx, &args.0[1], "account must be a string")?;
-            let res = libsecret::get_secret(&svc, &acct).map_err(|e| throw_linux_err(&ctx, &e))?;
+            let opts = parse_lookup_opts(&ctx, args.0.get(2))?;
+            let res = libsecret::get_secret_with_options(&svc, &acct, Some(&opts))
+                .map_err(|e| throw_linux_err(&ctx, &e))?;
             opt_bytes_to_js(&ctx, res)
         },
     )?;
@@ -371,18 +585,27 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             catch_to_rejected_promise(&ctx, |ctx| {
-                if args.0.len() != 2 {
+                if args.0.len() < 2 || args.0.len() > 3 {
                     return Err(Exception::throw_type(
                         ctx,
-                        "getSecretString takes 2 arguments",
+                        "getSecretString takes 2 or 3 arguments",
                     ));
                 }
                 let svc = read_linux_str(ctx, &args.0[0], "service must be a string")?;
                 let acct = read_linux_str(ctx, &args.0[1], "account must be a string")?;
-                run_async(
+                let opts = parse_lookup_opts(ctx, args.0.get(2))?;
+                let deadline = linux_call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || libsecret::get_secret_string(&svc, &acct),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |deadline| {
+                        let mut opts = opts;
+                        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                        libsecret::get_secret_string_with_options(&svc, &acct, Some(&opts))
+                    },
                     opt_zstring_to_js,
                 )
             })
@@ -393,16 +616,17 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let get_secret_string_sync = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
-            if args.0.len() != 2 {
+            if args.0.len() < 2 || args.0.len() > 3 {
                 return Err(Exception::throw_type(
                     &ctx,
-                    "getSecretStringSync takes 2 arguments",
+                    "getSecretStringSync takes 2 or 3 arguments",
                 ));
             }
             let svc = read_linux_str(&ctx, &args.0[0], "service must be a string")?;
             let acct = read_linux_str(&ctx, &args.0[1], "account must be a string")?;
-            let res =
-                libsecret::get_secret_string(&svc, &acct).map_err(|e| throw_linux_err(&ctx, &e))?;
+            let opts = parse_lookup_opts(&ctx, args.0.get(2))?;
+            let res = libsecret::get_secret_string_with_options(&svc, &acct, Some(&opts))
+                .map_err(|e| throw_linux_err(&ctx, &e))?;
             opt_zstring_to_js(&ctx, res)
         },
     )?;
@@ -420,13 +644,25 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 }
                 let svc = read_linux_str(ctx, &args.0[0], "service must be a string")?;
                 let acct = read_linux_str(ctx, &args.0[1], "account must be a string")?;
-                let sec =
-                    read_secret_bytes(ctx, &args.0[2], LinuxErrorCode::LimitExceeded.as_str())?;
+                let sec = read_secret_bytes_with_invalid_code(
+                    ctx,
+                    &args.0[2],
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    LinuxErrorCode::InvalidInput.as_str(),
+                )?;
                 let opts = parse_libsecret_opts(ctx, args.0.get(3))?;
-                run_async(
+                let deadline = linux_call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || libsecret::save_secret(&svc, &acct, &sec, Some(&opts)),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |deadline| {
+                        let mut opts = opts;
+                        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                        libsecret::save_secret(&svc, &acct, &sec, Some(&opts))
+                    },
                     |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
                 )
             })
@@ -445,7 +681,12 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             }
             let svc = read_linux_str(&ctx, &args.0[0], "service must be a string")?;
             let acct = read_linux_str(&ctx, &args.0[1], "account must be a string")?;
-            let sec = read_secret_bytes(&ctx, &args.0[2], LinuxErrorCode::LimitExceeded.as_str())?;
+            let sec = read_secret_bytes_with_invalid_code(
+                &ctx,
+                &args.0[2],
+                LinuxErrorCode::LimitExceeded.as_str(),
+                LinuxErrorCode::InvalidInput.as_str(),
+            )?;
             let opts = parse_libsecret_opts(&ctx, args.0.get(3))?;
             libsecret::save_secret(&svc, &acct, &sec, Some(&opts))
                 .map_err(|e| throw_linux_err(&ctx, &e))?;
@@ -458,15 +699,27 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             catch_to_rejected_promise(&ctx, |ctx| {
-                if args.0.len() != 2 {
-                    return Err(Exception::throw_type(ctx, "removeSecret takes 2 arguments"));
+                if args.0.len() < 2 || args.0.len() > 3 {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "removeSecret takes 2 or 3 arguments",
+                    ));
                 }
                 let svc = read_linux_str(ctx, &args.0[0], "service must be a string")?;
                 let acct = read_linux_str(ctx, &args.0[1], "account must be a string")?;
-                run_async(
+                let opts = parse_lookup_opts(ctx, args.0.get(2))?;
+                let deadline = linux_call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || libsecret::remove_secret(&svc, &acct),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |deadline| {
+                        let mut opts = opts;
+                        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                        libsecret::remove_secret_with_options(&svc, &acct, Some(&opts))
+                    },
                     |ctx, b| Ok(Value::new_bool(ctx.clone(), b)),
                 )
             })
@@ -477,15 +730,17 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let remove_secret_sync = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<bool> {
-            if args.0.len() != 2 {
+            if args.0.len() < 2 || args.0.len() > 3 {
                 return Err(Exception::throw_type(
                     &ctx,
-                    "removeSecretSync takes 2 arguments",
+                    "removeSecretSync takes 2 or 3 arguments",
                 ));
             }
             let svc = read_linux_str(&ctx, &args.0[0], "service must be a string")?;
             let acct = read_linux_str(&ctx, &args.0[1], "account must be a string")?;
-            libsecret::remove_secret(&svc, &acct).map_err(|e| throw_linux_err(&ctx, &e))
+            let opts = parse_lookup_opts(&ctx, args.0.get(2))?;
+            libsecret::remove_secret_with_options(&svc, &acct, Some(&opts))
+                .map_err(|e| throw_linux_err(&ctx, &e))
         },
     )?;
     define_method(&obj, "removeSecretSync", remove_secret_sync, 2)?;
@@ -494,23 +749,33 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             catch_to_rejected_promise(&ctx, |ctx| {
-                if args.0.len() > 1 {
+                if args.0.len() > 2 {
                     return Err(Exception::throw_type(
                         ctx,
-                        "listSecrets takes at most 1 argument",
+                        "listSecrets takes at most 2 arguments",
                     ));
                 }
-                let svc = read_opt_str(
+                let svc = read_opt_str_with_invalid_code(
                     ctx,
                     args.0.first(),
                     "service must be a string",
                     MAX_STRING_ARG_BYTES,
                     LinuxErrorCode::LimitExceeded.as_str(),
+                    LinuxErrorCode::InvalidInput.as_str(),
                 )?;
-                run_async(
+                let opts = parse_lookup_opts(ctx, args.0.get(1))?;
+                let deadline = linux_call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || libsecret::list_secrets(svc.as_deref()),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |deadline| {
+                        let mut opts = opts;
+                        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                        libsecret::list_secrets_with_options(svc.as_deref(), Some(&opts))
+                    },
                     secret_entries_to_js,
                 )
             })
@@ -521,21 +786,23 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let list_secrets_sync = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
-            if args.0.len() > 1 {
+            if args.0.len() > 2 {
                 return Err(Exception::throw_type(
                     &ctx,
-                    "listSecretsSync takes at most 1 argument",
+                    "listSecretsSync takes at most 2 arguments",
                 ));
             }
-            let svc = read_opt_str(
+            let svc = read_opt_str_with_invalid_code(
                 &ctx,
                 args.0.first(),
                 "service must be a string",
                 MAX_STRING_ARG_BYTES,
                 LinuxErrorCode::LimitExceeded.as_str(),
+                LinuxErrorCode::InvalidInput.as_str(),
             )?;
-            let entries =
-                libsecret::list_secrets(svc.as_deref()).map_err(|e| throw_linux_err(&ctx, &e))?;
+            let opts = parse_lookup_opts(&ctx, args.0.get(1))?;
+            let entries = libsecret::list_secrets_with_options(svc.as_deref(), Some(&opts))
+                .map_err(|e| throw_linux_err(&ctx, &e))?;
             secret_entries_to_js(&ctx, entries)
         },
     )?;
@@ -545,14 +812,26 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             catch_to_rejected_promise(&ctx, |ctx| {
-                if args.0.len() != 1 {
-                    return Err(Exception::throw_type(ctx, "listAccounts takes 1 argument"));
+                if args.0.is_empty() || args.0.len() > 2 {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "listAccounts takes 1 or 2 arguments",
+                    ));
                 }
                 let svc = read_linux_str(ctx, &args.0[0], "service must be a string")?;
-                run_async(
+                let opts = parse_lookup_opts(ctx, args.0.get(1))?;
+                let deadline = linux_call_deadline(opts.timeout_ms, libsecret::DEFAULT_TIMEOUT_MS);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || libsecret::list_accounts(&svc),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |deadline| {
+                        let mut opts = opts;
+                        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                        libsecret::list_accounts_with_options(&svc, Some(&opts))
+                    },
                     |ctx, items| strings_to_frozen_array(ctx, &items),
                 )
             })
@@ -563,14 +842,16 @@ pub(crate) fn libsecret_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let list_accounts_sync = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
-            if args.0.len() != 1 {
+            if args.0.is_empty() || args.0.len() > 2 {
                 return Err(Exception::throw_type(
                     &ctx,
-                    "listAccountsSync takes 1 argument",
+                    "listAccountsSync takes 1 or 2 arguments",
                 ));
             }
             let svc = read_linux_str(&ctx, &args.0[0], "service must be a string")?;
-            let items = libsecret::list_accounts(&svc).map_err(|e| throw_linux_err(&ctx, &e))?;
+            let opts = parse_lookup_opts(&ctx, args.0.get(1))?;
+            let items = libsecret::list_accounts_with_options(&svc, Some(&opts))
+                .map_err(|e| throw_linux_err(&ctx, &e))?;
             strings_to_frozen_array(&ctx, &items)
         },
     )?;
@@ -607,10 +888,23 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 let sc = parse_keyring_scope(ctx, &args.0[0])?;
                 let svc = read_linux_str(ctx, &args.0[1], "service must be a string")?;
                 let acct = read_linux_str(ctx, &args.0[2], "account must be a string")?;
-                run_async(
+                // Process-scope keys live on THIS thread's kernel
+                // credentials: execute synchronously here (microsecond
+                // syscalls) so async and sync process-scope calls
+                // share the exact same process keyring.
+                if sc == KeyringScope::Process {
+                    let res = keyring::get_secret(sc, &svc, &acct)
+                        .map_err(|e| throw_linux_err(ctx, &e))?;
+                    return resolved_promise(ctx, opt_bytes_to_js(ctx, res)?);
+                }
+                let deadline = linux_call_deadline(None, 30_000);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || keyring::get_secret(sc, &svc, &acct),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |_deadline| keyring::get_secret(sc, &svc, &acct),
                     opt_bytes_to_js,
                 )
             })
@@ -650,10 +944,19 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 let sc = parse_keyring_scope(ctx, &args.0[0])?;
                 let svc = read_linux_str(ctx, &args.0[1], "service must be a string")?;
                 let acct = read_linux_str(ctx, &args.0[2], "account must be a string")?;
-                run_async(
+                if sc == KeyringScope::Process {
+                    let res = keyring::get_secret_string(sc, &svc, &acct)
+                        .map_err(|e| throw_linux_err(ctx, &e))?;
+                    return resolved_promise(ctx, opt_zstring_to_js(ctx, res)?);
+                }
+                let deadline = linux_call_deadline(None, 30_000);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || keyring::get_secret_string(sc, &svc, &acct),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |_deadline| keyring::get_secret_string(sc, &svc, &acct),
                     opt_zstring_to_js,
                 )
             })
@@ -690,12 +993,25 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 let sc = parse_keyring_scope(ctx, &args.0[0])?;
                 let svc = read_linux_str(ctx, &args.0[1], "service must be a string")?;
                 let acct = read_linux_str(ctx, &args.0[2], "account must be a string")?;
-                let sec =
-                    read_secret_bytes(ctx, &args.0[3], LinuxErrorCode::LimitExceeded.as_str())?;
-                run_async(
+                let sec = read_secret_bytes_with_invalid_code(
+                    ctx,
+                    &args.0[3],
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    LinuxErrorCode::InvalidInput.as_str(),
+                )?;
+                if sc == KeyringScope::Process {
+                    keyring::save_secret(sc, &svc, &acct, &sec)
+                        .map_err(|e| throw_linux_err(ctx, &e))?;
+                    return resolved_promise(ctx, Value::new_undefined(ctx.clone()));
+                }
+                let deadline = linux_call_deadline(None, 30_000);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || keyring::save_secret(sc, &svc, &acct, &sec),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |_deadline| keyring::save_secret(sc, &svc, &acct, &sec),
                     |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
                 )
             })
@@ -715,7 +1031,12 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             let sc = parse_keyring_scope(&ctx, &args.0[0])?;
             let svc = read_linux_str(&ctx, &args.0[1], "service must be a string")?;
             let acct = read_linux_str(&ctx, &args.0[2], "account must be a string")?;
-            let sec = read_secret_bytes(&ctx, &args.0[3], LinuxErrorCode::LimitExceeded.as_str())?;
+            let sec = read_secret_bytes_with_invalid_code(
+                &ctx,
+                &args.0[3],
+                LinuxErrorCode::LimitExceeded.as_str(),
+                LinuxErrorCode::InvalidInput.as_str(),
+            )?;
             keyring::save_secret(sc, &svc, &acct, &sec).map_err(|e| throw_linux_err(&ctx, &e))?;
             Ok(Value::new_undefined(ctx))
         },
@@ -732,10 +1053,19 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 let sc = parse_keyring_scope(ctx, &args.0[0])?;
                 let svc = read_linux_str(ctx, &args.0[1], "service must be a string")?;
                 let acct = read_linux_str(ctx, &args.0[2], "account must be a string")?;
-                run_async(
+                if sc == KeyringScope::Process {
+                    let res = keyring::remove_secret(sc, &svc, &acct)
+                        .map_err(|e| throw_linux_err(ctx, &e))?;
+                    return resolved_promise(ctx, Value::new_bool(ctx.clone(), res));
+                }
+                let deadline = linux_call_deadline(None, 30_000);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || keyring::remove_secret(sc, &svc, &acct),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |_deadline| keyring::remove_secret(sc, &svc, &acct),
                     |ctx, b| Ok(Value::new_bool(ctx.clone(), b)),
                 )
             })
@@ -768,10 +1098,18 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     return Err(Exception::throw_type(ctx, "listKeys takes 1 argument"));
                 }
                 let sc = parse_keyring_scope(ctx, &args.0[0])?;
-                run_async(
+                if sc == KeyringScope::Process {
+                    let keys = keyring::list_keys(sc).map_err(|e| throw_linux_err(ctx, &e))?;
+                    return resolved_promise(ctx, key_entries_to_js(ctx, keys)?);
+                }
+                let deadline = linux_call_deadline(None, 30_000);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || keyring::list_keys(sc),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |_deadline| keyring::list_keys(sc),
                     key_entries_to_js,
                 )
             })
@@ -813,10 +1151,19 @@ pub(crate) fn keyring_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     "timeoutSeconds must be a number",
                     "timeoutSeconds must be a non-negative 32-bit integer",
                 )? as u32;
-                run_async(
+                if sc == KeyringScope::Process {
+                    keyring::set_timeout(sc, &svc, &acct, secs)
+                        .map_err(|e| throw_linux_err(ctx, &e))?;
+                    return resolved_promise(ctx, Value::new_undefined(ctx.clone()));
+                }
+                let deadline = linux_call_deadline(None, 30_000);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || keyring::set_timeout(sc, &svc, &acct, secs),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |_deadline| keyring::set_timeout(sc, &svc, &acct, secs),
                     |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
                 )
             })
@@ -878,10 +1225,14 @@ pub(crate) fn mounts_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 if !args.0.is_empty() {
                     return Err(Exception::throw_type(ctx, "list takes no arguments"));
                 }
-                run_async(
+                let deadline = linux_call_deadline(None, 30_000);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    mounts::list,
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |_deadline| mounts::list(),
                     mounts_to_js,
                 )
             })
@@ -910,10 +1261,14 @@ pub(crate) fn mounts_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 }
                 let p = read_linux_str(ctx, &args.0[0], "path must be a string")?;
                 let pb = PathBuf::from(p);
-                run_async(
+                let deadline = linux_call_deadline(None, 30_000);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || mounts::find_mount(&pb),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |_deadline| mounts::find_mount(&pb),
                     |ctx, opt| match opt {
                         Some(m) => mount_info_to_js(ctx, &m),
                         None => Ok(Value::new_null(ctx.clone())),
@@ -953,12 +1308,13 @@ pub(crate) fn mounts_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     "parseMountinfo takes 1 argument",
                 ));
             }
-            let text = read_strict_str(
+            let text = read_strict_str_with_invalid_code(
                 &ctx,
                 &args.0[0],
                 "text must be a string",
                 mounts::MAX_MOUNTINFO_BYTES,
                 LinuxErrorCode::LimitExceeded.as_str(),
+                LinuxErrorCode::InvalidInput.as_str(),
             )?;
             let entries = mounts::parse_mountinfo(&text).map_err(|e| throw_linux_err(&ctx, &e))?;
             mounts_to_js(&ctx, entries)
@@ -999,9 +1355,17 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                                 concat!($async_name, " takes no arguments"),
                             ));
                         }
-                        run_async(ctx, LinuxErrorCode::System.as_str(), $rust_fn, |ctx, b| {
-                            Ok(Value::new_bool(ctx.clone(), b))
-                        })
+                        let deadline =
+                            linux_call_deadline(None, systemd::DEFAULT_COMMAND_TIMEOUT_MS);
+                        run_async_gated(
+                            ctx,
+                            LinuxErrorCode::System.as_str(),
+                            LinuxErrorCode::Timeout.as_str(),
+                            LinuxErrorCode::LimitExceeded.as_str(),
+                            deadline,
+                            move |_deadline| $rust_fn(),
+                            |ctx, b| Ok(Value::new_bool(ctx.clone(), b)),
+                        )
                     })
                 },
             )?;
@@ -1036,10 +1400,15 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                             ));
                         }
                         let msg = read_linux_str(ctx, &args.0[0], "argument must be a string")?;
-                        run_async(
+                        let deadline =
+                            linux_call_deadline(None, systemd::DEFAULT_COMMAND_TIMEOUT_MS);
+                        run_async_gated(
                             ctx,
                             LinuxErrorCode::System.as_str(),
-                            move || $rust_fn(&msg),
+                            LinuxErrorCode::Timeout.as_str(),
+                            LinuxErrorCode::LimitExceeded.as_str(),
+                            deadline,
+                            move |_deadline| $rust_fn(&msg),
                             |ctx, b| Ok(Value::new_bool(ctx.clone(), b)),
                         )
                     })
@@ -1069,6 +1438,7 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     sd0!("reloading", "reloadingSync", systemd::reloading);
     sd0!("stopping", "stoppingSync", systemd::stopping);
     sd1_str_bool!("notifyStatus", "notifyStatusSync", systemd::notify_status);
+    sd1_str_bool!("notifyRaw", "notifyRawSync", systemd::notify_raw);
     sd0!("watchdog", "watchdogSync", systemd::watchdog);
 
     let watchdog_usec = Function::new(
@@ -1093,14 +1463,24 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             catch_to_rejected_promise(&ctx, |ctx| {
-                if args.0.len() != 1 {
-                    return Err(Exception::throw_type(ctx, "list takes 1 argument"));
+                if args.0.is_empty() || args.0.len() > 2 {
+                    return Err(Exception::throw_type(ctx, "list takes 1 or 2 arguments"));
                 }
                 let sc = parse_systemd_scope(ctx, &args.0[0])?;
-                run_async(
+                let opts = parse_systemd_opts(ctx, args.0.get(1))?;
+                let deadline =
+                    linux_call_deadline(opts.timeout_ms, systemd::DEFAULT_COMMAND_TIMEOUT_MS);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || systemd::list(sc),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |deadline| {
+                        let mut opts = opts;
+                        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                        systemd::list_with_options(sc, opts)
+                    },
                     unit_summaries_to_js,
                 )
             })
@@ -1111,11 +1491,16 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let list_sync = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
-            if args.0.len() != 1 {
-                return Err(Exception::throw_type(&ctx, "listSync takes 1 argument"));
+            if args.0.is_empty() || args.0.len() > 2 {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    "listSync takes 1 or 2 arguments",
+                ));
             }
             let sc = parse_systemd_scope(&ctx, &args.0[0])?;
-            let units = systemd::list(sc).map_err(|e| throw_linux_err(&ctx, &e))?;
+            let opts = parse_systemd_opts(&ctx, args.0.get(1))?;
+            let units =
+                systemd::list_with_options(sc, opts).map_err(|e| throw_linux_err(&ctx, &e))?;
             unit_summaries_to_js(&ctx, units)
         },
     )?;
@@ -1125,15 +1510,28 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             catch_to_rejected_promise(&ctx, |ctx| {
-                if args.0.len() != 2 {
-                    return Err(Exception::throw_type(ctx, "unitStatus takes 2 arguments"));
+                if args.0.len() < 2 || args.0.len() > 3 {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "unitStatus takes 2 or 3 arguments",
+                    ));
                 }
                 let sc = parse_systemd_scope(ctx, &args.0[0])?;
                 let unit = read_linux_str(ctx, &args.0[1], "unit must be a string")?;
-                run_async(
+                let opts = parse_systemd_opts(ctx, args.0.get(2))?;
+                let deadline =
+                    linux_call_deadline(opts.timeout_ms, systemd::DEFAULT_COMMAND_TIMEOUT_MS);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || systemd::unit_status(sc, &unit),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |deadline| {
+                        let mut opts = opts;
+                        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                        systemd::status_with_options(sc, &unit, opts)
+                    },
                     unit_status_to_js,
                 )
             })
@@ -1144,15 +1542,17 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let unit_status_sync = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
-            if args.0.len() != 2 {
+            if args.0.len() < 2 || args.0.len() > 3 {
                 return Err(Exception::throw_type(
                     &ctx,
-                    "unitStatusSync takes 2 arguments",
+                    "unitStatusSync takes 2 or 3 arguments",
                 ));
             }
             let sc = parse_systemd_scope(&ctx, &args.0[0])?;
             let unit = read_linux_str(&ctx, &args.0[1], "unit must be a string")?;
-            let st = systemd::unit_status(sc, &unit).map_err(|e| throw_linux_err(&ctx, &e))?;
+            let opts = parse_systemd_opts(&ctx, args.0.get(2))?;
+            let st = systemd::status_with_options(sc, &unit, opts)
+                .map_err(|e| throw_linux_err(&ctx, &e))?;
             unit_status_to_js(&ctx, st)
         },
     )?;
@@ -1164,18 +1564,30 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 ctx.clone(),
                 |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
                     catch_to_rejected_promise(&ctx, |ctx| {
-                        if args.0.len() != 2 {
+                        if args.0.len() < 2 || args.0.len() > 3 {
                             return Err(Exception::throw_type(
                                 ctx,
-                                concat!($async_name, " takes 2 arguments"),
+                                concat!($async_name, " takes 2 or 3 arguments"),
                             ));
                         }
                         let sc = parse_systemd_scope(ctx, &args.0[0])?;
                         let unit = read_linux_str(ctx, &args.0[1], "unit must be a string")?;
-                        run_async(
+                        let opts = parse_systemd_opts(ctx, args.0.get(2))?;
+                        let deadline = linux_call_deadline(
+                            opts.timeout_ms,
+                            systemd::DEFAULT_COMMAND_TIMEOUT_MS,
+                        );
+                        run_async_gated(
                             ctx,
                             LinuxErrorCode::System.as_str(),
-                            move || $rust_fn(sc, &unit),
+                            LinuxErrorCode::Timeout.as_str(),
+                            LinuxErrorCode::LimitExceeded.as_str(),
+                            deadline,
+                            move |deadline| {
+                                let mut opts = opts;
+                                apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                                $rust_fn(sc, &unit, opts)
+                            },
                             |ctx, b| Ok(Value::new_bool(ctx.clone(), b)),
                         )
                     })
@@ -1186,15 +1598,16 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             let fs = Function::new(
                 ctx.clone(),
                 |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<bool> {
-                    if args.0.len() != 2 {
+                    if args.0.len() < 2 || args.0.len() > 3 {
                         return Err(Exception::throw_type(
                             &ctx,
-                            concat!($sync_name, " takes 2 arguments"),
+                            concat!($sync_name, " takes 2 or 3 arguments"),
                         ));
                     }
                     let sc = parse_systemd_scope(&ctx, &args.0[0])?;
                     let unit = read_linux_str(&ctx, &args.0[1], "unit must be a string")?;
-                    $rust_fn(sc, &unit).map_err(|e| throw_linux_err(&ctx, &e))
+                    let opts = parse_systemd_opts(&ctx, args.0.get(2))?;
+                    $rust_fn(sc, &unit, opts).map_err(|e| throw_linux_err(&ctx, &e))
                 },
             )?;
             define_method(&obj, $sync_name, fs, 2)?;
@@ -1207,18 +1620,30 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 ctx.clone(),
                 |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
                     catch_to_rejected_promise(&ctx, |ctx| {
-                        if args.0.len() != 2 {
+                        if args.0.len() < 2 || args.0.len() > 3 {
                             return Err(Exception::throw_type(
                                 ctx,
-                                concat!($async_name, " takes 2 arguments"),
+                                concat!($async_name, " takes 2 or 3 arguments"),
                             ));
                         }
                         let sc = parse_systemd_scope(ctx, &args.0[0])?;
                         let unit = read_linux_str(ctx, &args.0[1], "unit must be a string")?;
-                        run_async(
+                        let opts = parse_systemd_opts(ctx, args.0.get(2))?;
+                        let deadline = linux_call_deadline(
+                            opts.timeout_ms,
+                            systemd::DEFAULT_COMMAND_TIMEOUT_MS,
+                        );
+                        run_async_gated(
                             ctx,
                             LinuxErrorCode::System.as_str(),
-                            move || $rust_fn(sc, &unit),
+                            LinuxErrorCode::Timeout.as_str(),
+                            LinuxErrorCode::LimitExceeded.as_str(),
+                            deadline,
+                            move |deadline| {
+                                let mut opts = opts;
+                                apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                                $rust_fn(sc, &unit, opts)
+                            },
                             |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
                         )
                     })
@@ -1229,15 +1654,16 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             let fs = Function::new(
                 ctx.clone(),
                 |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
-                    if args.0.len() != 2 {
+                    if args.0.len() < 2 || args.0.len() > 3 {
                         return Err(Exception::throw_type(
                             &ctx,
-                            concat!($sync_name, " takes 2 arguments"),
+                            concat!($sync_name, " takes 2 or 3 arguments"),
                         ));
                     }
                     let sc = parse_systemd_scope(&ctx, &args.0[0])?;
                     let unit = read_linux_str(&ctx, &args.0[1], "unit must be a string")?;
-                    $rust_fn(sc, &unit).map_err(|e| throw_linux_err(&ctx, &e))?;
+                    let opts = parse_systemd_opts(&ctx, args.0.get(2))?;
+                    $rust_fn(sc, &unit, opts).map_err(|e| throw_linux_err(&ctx, &e))?;
                     Ok(Value::new_undefined(ctx))
                 },
             )?;
@@ -1245,27 +1671,44 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         }};
     }
 
-    unit_bool_fn!("isActive", "isActiveSync", systemd::is_active);
-    unit_bool_fn!("isEnabled", "isEnabledSync", systemd::is_enabled);
-    unit_void_fn!("start", "startSync", systemd::start);
-    unit_void_fn!("stop", "stopSync", systemd::stop);
-    unit_void_fn!("restart", "restartSync", systemd::restart);
-    unit_void_fn!("reload", "reloadSync", systemd::reload);
-    unit_void_fn!("enable", "enableSync", systemd::enable);
-    unit_void_fn!("disable", "disableSync", systemd::disable);
+    unit_bool_fn!("isActive", "isActiveSync", systemd::is_active_with_options);
+    unit_bool_fn!(
+        "isEnabled",
+        "isEnabledSync",
+        systemd::is_enabled_with_options
+    );
+    unit_void_fn!("start", "startSync", systemd::start_with_options);
+    unit_void_fn!("stop", "stopSync", systemd::stop_with_options);
+    unit_void_fn!("restart", "restartSync", systemd::restart_with_options);
+    unit_void_fn!("reload", "reloadSync", systemd::reload_with_options);
+    unit_void_fn!("enable", "enableSync", systemd::enable_with_options);
+    unit_void_fn!("disable", "disableSync", systemd::disable_with_options);
 
     let daemon_reload = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
             catch_to_rejected_promise(&ctx, |ctx| {
-                if args.0.len() != 1 {
-                    return Err(Exception::throw_type(ctx, "daemonReload takes 1 argument"));
+                if args.0.is_empty() || args.0.len() > 2 {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "daemonReload takes 1 or 2 arguments",
+                    ));
                 }
                 let sc = parse_systemd_scope(ctx, &args.0[0])?;
-                run_async(
+                let opts = parse_systemd_opts(ctx, args.0.get(1))?;
+                let deadline =
+                    linux_call_deadline(opts.timeout_ms, systemd::DEFAULT_COMMAND_TIMEOUT_MS);
+                run_async_gated(
                     ctx,
                     LinuxErrorCode::System.as_str(),
-                    move || systemd::daemon_reload(sc),
+                    LinuxErrorCode::Timeout.as_str(),
+                    LinuxErrorCode::LimitExceeded.as_str(),
+                    deadline,
+                    move |deadline| {
+                        let mut opts = opts;
+                        apply_remaining_timeout(&mut opts.timeout_ms, deadline)?;
+                        systemd::daemon_reload_with_options(sc, opts)
+                    },
                     |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
                 )
             })
@@ -1276,14 +1719,15 @@ pub(crate) fn systemd_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let daemon_reload_sync = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
-            if args.0.len() != 1 {
+            if args.0.is_empty() || args.0.len() > 2 {
                 return Err(Exception::throw_type(
                     &ctx,
-                    "daemonReloadSync takes 1 argument",
+                    "daemonReloadSync takes 1 or 2 arguments",
                 ));
             }
             let sc = parse_systemd_scope(&ctx, &args.0[0])?;
-            systemd::daemon_reload(sc).map_err(|e| throw_linux_err(&ctx, &e))?;
+            let opts = parse_systemd_opts(&ctx, args.0.get(1))?;
+            systemd::daemon_reload_with_options(sc, opts).map_err(|e| throw_linux_err(&ctx, &e))?;
             Ok(Value::new_undefined(ctx))
         },
     )?;

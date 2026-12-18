@@ -173,9 +173,10 @@ declare module "vael:linux/mounts" {
    *
    * @param path Filesystem path to resolve.
    * @returns Promise resolving to the matching `MountInfo`, or `null`.
-   * @throws {TypeError} when `path` is not a string or contains NUL bytes.
+   * @throws {TypeError} when `path` is not a string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_LINUX_INVALID_INPUT"` (empty path), `"VAEL_LINUX_NOT_FOUND"`
+   *   `"VAEL_LINUX_INVALID_INPUT"` (empty path or NUL bytes),
+   *   `"VAEL_LINUX_NOT_FOUND"`
    *   (missing path or mountinfo), `"VAEL_LINUX_PERMISSION_DENIED"`,
    *   `"VAEL_LINUX_LIMIT_EXCEEDED"`, `"VAEL_LINUX_INVALID_FORMAT"`, or
    *   `"VAEL_LINUX_SYSTEM"`.
@@ -198,9 +199,10 @@ declare module "vael:linux/mounts" {
    *
    * @param path Filesystem path to resolve.
    * @returns Matching `MountInfo`, or `null`.
-   * @throws {TypeError} when `path` is not a string or contains NUL bytes.
+   * @throws {TypeError} when `path` is not a string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_LINUX_INVALID_INPUT"` (empty path), `"VAEL_LINUX_NOT_FOUND"`
+   *   `"VAEL_LINUX_INVALID_INPUT"` (empty path or NUL bytes),
+   *   `"VAEL_LINUX_NOT_FOUND"`
    *   (missing path or mountinfo), `"VAEL_LINUX_PERMISSION_DENIED"`,
    *   `"VAEL_LINUX_LIMIT_EXCEEDED"`, `"VAEL_LINUX_INVALID_FORMAT"`, or
    *   `"VAEL_LINUX_SYSTEM"`.

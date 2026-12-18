@@ -652,12 +652,22 @@ fn flag(options: &Object<'_>, key: &str, default: bool) -> JsResult<bool> {
 }
 fn data<'js>(ctx: &Ctx<'js>, request: &Object<'js>) -> JsResult<Vec<u8>> {
     let value = request.get("data")?;
-    crate::native::with_uint8_array_bytes(ctx, &value, "Expected Uint8Array", |bytes| {
-        if bytes.len() > MAX_VFS_FILE_BYTES {
-            return Err(throw(ctx, too_large()));
-        }
-        Ok(bytes.to_vec())
-    })
+    // Pure-Rust marker inside the callback; `throw` builds a JS error,
+    // so it runs only after the `&[u8]` borrow has ended.
+    enum CopyBytesError {
+        TooLarge,
+    }
+    let copied =
+        crate::native::with_uint8_array_bytes(ctx, &value, "Expected Uint8Array", |bytes| {
+            if bytes.len() > MAX_VFS_FILE_BYTES {
+                return Ok(Err(CopyBytesError::TooLarge));
+            }
+            Ok(Ok(bytes.to_vec()))
+        })?;
+    match copied {
+        Ok(bytes) => Ok(bytes),
+        Err(CopyBytesError::TooLarge) => Err(throw(ctx, too_large())),
+    }
 }
 fn metadata<'js>(
     ctx: &Ctx<'js>,

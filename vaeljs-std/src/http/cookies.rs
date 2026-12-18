@@ -39,7 +39,7 @@ impl fmt::Display for SameSite {
 }
 
 /// Builder and representation for an HTTP `Set-Cookie` header value.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SetCookie {
     /// Cookie name (RFC 9110 `token`).
     pub name: String,
@@ -59,14 +59,33 @@ pub struct SetCookie {
     pub same_site: Option<SameSite>,
 }
 
+impl Default for SetCookie {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            value: String::new(),
+            path: None,
+            domain: None,
+            max_age: None,
+            http_only: true,
+            secure: false,
+            same_site: Some(SameSite::Lax),
+        }
+    }
+}
+
 impl SetCookie {
-    /// Creates a new [`SetCookie`] with the given `name` and `value` and all
-    /// optional attributes unset.
+    /// Creates a new [`SetCookie`] with `HttpOnly` and `SameSite=Lax`.
+    ///
+    /// Pass [`Self::http_only`]`(false)` or [`Self::same_site`] to opt out.
+    /// `Secure` stays off so plain-HTTP development still works.
     #[must_use]
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             value: value.into(),
+            http_only: true,
+            same_site: Some(SameSite::Lax),
             ..Self::default()
         }
     }

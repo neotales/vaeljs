@@ -1,13 +1,16 @@
 //! SSRF guard, URL/header/method/token validation, redaction, and digest helpers.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+#[cfg(feature = "otel")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 #[cfg(feature = "otel")]
 use std::sync::mpsc::SyncSender;
-#[cfg(feature = "otel")]
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use url::{Host, Url};
@@ -37,6 +40,8 @@ pub(crate) fn is_cross_origin_stripped_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("proxy-authorization")
         || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("traceparent")
+        || name.eq_ignore_ascii_case("tracestate")
 }
 
 /// Returns `true` if `name` is a transport-reserved HTTP framing header.
@@ -98,7 +103,10 @@ pub(crate) fn validate_header_name(name: &str) -> Result<(), FetchError> {
     Ok(())
 }
 
-/// Validates an HTTP header field value (no `\r`, `\n`, `\0`, or control bytes).
+/// Validates an HTTP header field value.
+///
+/// Values must be visible ASCII plus tab. Bytes `>= 0x80` are rejected here
+/// rather than accepted and then silently omitted by the HTTP stack.
 pub(crate) fn validate_header_value(value: &str) -> Result<(), FetchError> {
     for byte in value.bytes() {
         if byte == b'\r' || byte == b'\n' || byte == 0 {
@@ -109,6 +117,11 @@ pub(crate) fn validate_header_value(value: &str) -> Result<(), FetchError> {
         if (byte < 0x20 && byte != b'\t') || byte == 0x7F {
             return Err(FetchError::InvalidOption {
                 reason: "header value must not contain ASCII control characters",
+            });
+        }
+        if byte >= 0x80 {
+            return Err(FetchError::InvalidOption {
+                reason: "header value must be ASCII; non-ASCII bytes are rejected",
             });
         }
     }
@@ -123,9 +136,15 @@ pub(crate) fn validate_bearer_token(token: &str) -> Result<(), FetchError> {
         });
     }
     for byte in token.bytes() {
-        if byte == b'\r' || byte == b'\n' || byte == 0 || byte < 0x20 || byte == 0x7F {
+        if byte == b'\r'
+            || byte == b'\n'
+            || byte == 0
+            || byte < 0x20
+            || byte == 0x7F
+            || byte >= 0x80
+        {
             return Err(FetchError::InvalidOption {
-                reason: "bearer_token must not contain CR, LF, NUL, or control characters",
+                reason: "bearer_token must not contain CR, LF, NUL, control, or non-ASCII characters",
             });
         }
     }
@@ -248,9 +267,18 @@ pub(crate) fn redact_url(url: &Url) -> String {
 /// Redacts a raw URL string for `Debug` formatting, collapsing unparseable inputs
 /// so credentials or query tokens cannot leak.
 #[must_use]
-pub(crate) fn redact_url_str(raw: &str) -> String {
+pub fn redact_url_str(raw: &str) -> String {
     match Url::parse(raw) {
-        Ok(parsed) => redact_url(&parsed),
+        // Mutate the parsed `Url` in place: routing through
+        // `redact_url(&parsed)` would clone it into a second
+        // simultaneously-live `Url` allocation.
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
         Err(_) => "[REDACTED_INVALID_URL]".to_owned(),
     }
 }
@@ -262,6 +290,11 @@ pub(crate) fn validate_and_prepare_initial_url(
     query: &[(String, String)],
     allow_private_ips: bool,
 ) -> Result<Url, FetchError> {
+    if raw.len() > crate::fetch::MAX_URL_BYTES {
+        return Err(FetchError::InvalidUrl {
+            reason: "URL exceeds maximum length (64 KiB)".to_owned(),
+        });
+    }
     if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
         return Err(FetchError::InvalidUrl {
             reason: "URL must not contain CR, LF, or NUL".to_owned(),
@@ -283,10 +316,13 @@ pub(crate) fn validate_and_prepare_initial_url(
 }
 
 /// Resolves and validates a redirect `Location` target against `current`.
+///
+/// `https:` → `http:` is refused unless `allow_insecure_redirects` is set.
 pub(crate) fn validate_redirect_url(
     current: &Url,
     location: &str,
     allow_private_ips: bool,
+    allow_insecure_redirects: bool,
 ) -> Result<Url, FetchError> {
     if location.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
         return Err(FetchError::InvalidUrl {
@@ -299,6 +335,12 @@ pub(crate) fn validate_redirect_url(
             reason: format!("invalid redirect target: {err}"),
         })?;
     validate_url_structure(&next)?;
+    if !allow_insecure_redirects && current.scheme() == "https" && next.scheme() == "http" {
+        return Err(FetchError::InvalidUrl {
+            reason: "https to http redirect is refused unless allowInsecureRedirects is set"
+                .to_owned(),
+        });
+    }
     next.set_fragment(None);
     check_url_ssrf(&next, allow_private_ips)?;
     Ok(next)
@@ -450,6 +492,72 @@ fn dns_absolute_deadline(
         .map_or(effective_deadline, |cap| cap.min(effective_deadline))
 }
 
+thread_local! {
+    static BOUND_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static BOUND_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Installs `flag` as the cancel token for DNS and transport waits on this thread.
+///
+/// Installing `None` shadows any outer bind with no token (it does NOT
+/// leave the outer token visible), and dropping the bind ALWAYS
+/// restores the previously bound token, so nested binds compose.
+pub(crate) struct CancelBind {
+    prev: Option<Arc<AtomicBool>>,
+}
+
+impl CancelBind {
+    pub(crate) fn install(flag: Option<&Arc<AtomicBool>>) -> Self {
+        let prev = BOUND_CANCEL.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let prev = guard.clone();
+            *guard = flag.map(Arc::clone);
+            prev
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for CancelBind {
+    fn drop(&mut self) {
+        BOUND_CANCEL.with(|slot| *slot.borrow_mut() = self.prev.take());
+    }
+}
+
+pub(crate) fn bound_cancel_flag() -> Option<Arc<AtomicBool>> {
+    BOUND_CANCEL.with(|slot| slot.borrow().clone())
+}
+
+/// Installs the per-request absolute deadline consulted by cached agents.
+pub(crate) struct DeadlineBind {
+    prev: Option<Instant>,
+}
+
+impl DeadlineBind {
+    pub(crate) fn install(deadline: Instant) -> Self {
+        let prev = BOUND_DEADLINE.with(|slot| slot.replace(Some(deadline)));
+        Self { prev }
+    }
+}
+
+impl Drop for DeadlineBind {
+    fn drop(&mut self) {
+        BOUND_DEADLINE.with(|slot| slot.set(self.prev));
+    }
+}
+
+pub(crate) fn bound_deadline() -> Option<Instant> {
+    BOUND_DEADLINE.with(|slot| slot.get())
+}
+
+pub(crate) fn bound_is_cancelled() -> bool {
+    BOUND_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    })
+}
+
 /// Custom `ureq` resolver enforcing bounded DNS lookup (`min(remaining, 10s)`)
 /// and blocking disallowed IP addresses when `allow_private_ips == false`.
 #[derive(Debug)]
@@ -457,6 +565,11 @@ pub(crate) struct SsrfGuardResolver {
     pub(crate) allow_private_ips: bool,
     pub(crate) deadline: Instant,
     pub(crate) max_dns_timeout: Duration,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+    /// When set, positive answers are cached for at most 30 seconds and
+    /// re-filtered on read. Default fetch calls leave this off so every hop
+    /// re-resolves.
+    pub(crate) use_cache: bool,
 }
 
 impl SsrfGuardResolver {
@@ -465,6 +578,8 @@ impl SsrfGuardResolver {
             allow_private_ips,
             deadline,
             max_dns_timeout: MAX_DNS_TIMEOUT,
+            cancel: None,
+            use_cache: false,
         }
     }
 
@@ -522,7 +637,14 @@ impl SsrfGuardResolver {
     where
         F: FnOnce(String) -> io::Result<Vec<SocketAddr>> + Send + 'static,
     {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        // Effective cancellation: an explicit caller token wins, then
+        // this resolver's own token, then the thread-bound token
+        // installed by `CancelBind` for the current request. Proxy DNS
+        // waits that pass no explicit token therefore still unblock
+        // immediately when the proxied fetch is aborted.
+        let bound_flag = bound_cancel_flag();
+        let cancel = cancel.or(self.cancel.as_deref()).or(bound_flag.as_deref());
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) || bound_is_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "fetch cancelled",
@@ -546,8 +668,23 @@ impl SsrfGuardResolver {
                 "DNS resolution timed out",
             ));
         }
-        let slot = DnsSlotGuard::try_acquire().ok_or_else(|| {
+        if self.use_cache
+            && let Some(cached) = dns_cache_lookup(netloc, self.allow_private_ips)
+        {
+            return filter_resolved_addrs(cached, self.allow_private_ips);
+        }
+        // Waiter slots are released when this function returns, including on
+        // timeout. The OS thread holds a separate permit until `getaddrinfo`
+        // returns, so a blackholed resolver cannot pin the waiter pool, and
+        // detached threads cannot grow without bound.
+        let _waiter = DnsSlotGuard::try_acquire().ok_or_else(|| {
             io::Error::new(io::ErrorKind::WouldBlock, "too many concurrent DNS lookups")
+        })?;
+        let thread_permit = DnsThreadPermit::try_acquire().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "too many detached DNS resolver threads",
+            )
         })?;
         before_spawn();
         // Re-check against the pre-spawn absolute deadline: time spent
@@ -567,7 +704,7 @@ impl SsrfGuardResolver {
         std::thread::Builder::new()
             .name("vaeljs-fetch-dns".to_owned())
             .spawn(move || {
-                let _slot = slot;
+                let _permit = thread_permit;
                 let res = worker(host);
                 let _ = tx.send(res);
             })?;
@@ -593,7 +730,13 @@ impl SsrfGuardResolver {
             };
             on_wait_slice(dns_deadline, slice);
             match rx.recv_timeout(slice) {
-                Ok(Ok(addrs)) => return filter_resolved_addrs(addrs, self.allow_private_ips),
+                Ok(Ok(addrs)) => {
+                    let addrs = filter_resolved_addrs(addrs, self.allow_private_ips)?;
+                    if self.use_cache {
+                        dns_cache_insert(netloc, self.allow_private_ips, &addrs);
+                    }
+                    return Ok(addrs);
+                }
                 Ok(Err(err)) => return Err(err),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if cancel.is_none() || Instant::now() >= dns_deadline {
@@ -614,7 +757,71 @@ impl SsrfGuardResolver {
 }
 
 const MAX_INFLIGHT_DNS_LOOKUPS: usize = 64;
+/// Hard cap on OS threads still inside `getaddrinfo` after their waiter returned.
+const MAX_DETACHED_DNS_THREADS: usize = 64;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const DNS_CACHE_MAX_ENTRIES: usize = 256;
+
 static INFLIGHT_DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+static DETACHED_DNS_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct DnsCacheEntry {
+    addrs: Vec<SocketAddr>,
+    inserted: Instant,
+}
+
+fn dns_cache() -> &'static Mutex<HashMap<(String, bool), DnsCacheEntry>> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<(String, bool), DnsCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dns_cache_lookup(netloc: &str, allow_private_ips: bool) -> Option<Vec<SocketAddr>> {
+    let key = (netloc.to_owned(), allow_private_ips);
+    let mut guard = dns_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get(&key)?;
+    if entry.inserted.elapsed() > DNS_CACHE_TTL {
+        guard.remove(&key);
+        return None;
+    }
+    let addrs = entry.addrs.clone();
+    drop(guard);
+    if !allow_private_ips && addrs.iter().any(|addr| is_disallowed_ip(addr.ip())) {
+        dns_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        return None;
+    }
+    Some(addrs)
+}
+
+fn dns_cache_insert(netloc: &str, allow_private_ips: bool, addrs: &[SocketAddr]) {
+    if !allow_private_ips && addrs.iter().any(|addr| is_disallowed_ip(addr.ip())) {
+        return;
+    }
+    let mut guard = dns_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+        let stale: Vec<_> = guard
+            .iter()
+            .filter(|(_, entry)| entry.inserted.elapsed() > DNS_CACHE_TTL)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            guard.remove(&key);
+        }
+        if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+    }
+    guard.insert(
+        (netloc.to_owned(), allow_private_ips),
+        DnsCacheEntry {
+            addrs: addrs.to_vec(),
+            inserted: Instant::now(),
+        },
+    );
+}
 
 struct DnsSlotGuard;
 
@@ -641,6 +848,34 @@ impl DnsSlotGuard {
 impl Drop for DnsSlotGuard {
     fn drop(&mut self) {
         INFLIGHT_DNS_LOOKUPS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct DnsThreadPermit;
+
+impl DnsThreadPermit {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = DETACHED_DNS_THREADS.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_DETACHED_DNS_THREADS {
+                return None;
+            }
+            match DETACHED_DNS_THREADS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for DnsThreadPermit {
+    fn drop(&mut self) {
+        DETACHED_DNS_THREADS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -672,12 +907,15 @@ impl ureq::unversioned::resolver::Resolver for SsrfGuardResolver {
         }
         // Honor ureq's tighter per-phase allowance: pass the earlier of the
         // effective-timeout deadline and this resolver's own deadline.
+        let cap = bound_deadline().unwrap_or(self.deadline);
         let phase_deadline = Instant::now()
             .checked_add(effective_timeout)
-            .unwrap_or(self.deadline)
-            .min(self.deadline);
+            .unwrap_or(cap)
+            .min(cap);
 
-        let addrs = match self.resolve_cancellable(&netloc, None, Some(phase_deadline)) {
+        let bound = self.cancel.clone().or_else(bound_cancel_flag);
+        let addrs = match self.resolve_cancellable(&netloc, bound.as_deref(), Some(phase_deadline))
+        {
             Ok(addrs) => addrs,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 return Err(ureq::Error::Io(err));
@@ -1086,6 +1324,30 @@ mod tests {
     use ureq::unversioned::resolver::Resolver as _;
 
     #[test]
+    fn cancel_bind_none_shadows_outer_and_drop_restores_it() {
+        let outer = Arc::new(AtomicBool::new(true));
+        let outer_bind = CancelBind::install(Some(&outer));
+        assert!(bound_is_cancelled(), "outer cancelled token is visible");
+        {
+            // Installing `None` must shadow the outer token, not leave
+            // it visible to nested waits on this thread.
+            let _inner_bind = CancelBind::install(None);
+            assert!(
+                bound_cancel_flag().is_none(),
+                "inner None bind must shadow the outer token"
+            );
+            assert!(!bound_is_cancelled());
+        }
+        assert!(
+            bound_is_cancelled(),
+            "dropping the inner bind must restore the outer token"
+        );
+        drop(outer_bind);
+        assert!(bound_cancel_flag().is_none());
+        assert!(!bound_is_cancelled());
+    }
+
+    #[test]
     fn ip_blocklist_covers_all_required_ranges() {
         let blocked = [
             "0.0.0.0",
@@ -1139,6 +1401,15 @@ mod tests {
     }
 
     #[test]
+    fn cross_origin_strip_covers_trace_headers() {
+        assert!(is_cross_origin_stripped_header("traceparent"));
+        assert!(is_cross_origin_stripped_header("Traceparent"));
+        assert!(is_cross_origin_stripped_header("tracestate"));
+        assert!(is_cross_origin_stripped_header("TRACESTATE"));
+        assert!(!is_cross_origin_stripped_header("x-trace"));
+    }
+
+    #[test]
     fn mixed_public_and_private_resolved_addrs_are_rejected() {
         let addrs = vec![
             "93.184.216.34:443".parse().unwrap(),
@@ -1155,6 +1426,8 @@ mod tests {
             allow_private_ips: true,
             deadline: Instant::now(),
             max_dns_timeout: Duration::from_secs(10),
+            cancel: None,
+            use_cache: false,
         };
         let err = zero
             .resolve_cancellable("127.0.0.1:80", None, None)

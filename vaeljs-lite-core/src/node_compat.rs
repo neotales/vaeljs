@@ -8751,10 +8751,20 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
         .ok_or(rquickjs::Error::Unknown)?;
     let root = Object::new(ctx.clone())?;
     root.set("__vaelWebGlobals", state.web_globals.clone().restore(ctx)?)?;
-    #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+    #[cfg(any(
+        feature = "vael-fs",
+        feature = "virtual-fs",
+        feature = "node-compat",
+        feature = "vael-fetch"
+    ))]
     {
-        // Existing bindAbort seam gives the adapter intrinsic slot access
-        // without duck typing, public getters, or AbortSignal source duplication.
+        // The sealed signalState brand hook is stored on VaelState
+        // whenever `node-compat` is enabled — INDEPENDENT of
+        // `vael-fs`/`virtual-fs` — so Lite platform bindings (e.g.
+        // FreeBSD rc verbs) can brand-check AbortSignals without
+        // reading any mutable global. Existing bindAbort seam gives
+        // the adapter intrinsic slot access without duck typing,
+        // public getters, or AbortSignal source duplication.
         let bridge: Function = ctx.eval(
             r#"(bag => {
             const apply = Reflect.apply, create = Object.create;
@@ -8763,6 +8773,8 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
             const bind = bag.bindAbort;
             wrapped.bindAbort = (Signal, Controller, add, remove) => {
                 const noop = () => {};
+                const abortedGet = Signal ? Object.getOwnPropertyDescriptor(Signal.prototype, "aborted")?.get : undefined;
+                const reasonGet = Signal ? Object.getOwnPropertyDescriptor(Signal.prototype, "reason")?.get : undefined;
                 hooks.signalBrand = value => {
                     const valid = add(value, noop);
                     if (valid) remove(value, noop);
@@ -8772,6 +8784,19 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
                     add(value, callback);
                     let active = true;
                     return () => { if (active) { active = false; remove(value, callback); } };
+                };
+                // Pristine state probe (bootstrap-captured prototype
+                // getters): shadowed `signal.aborted`/`signal.reason`
+                // must never alter cancellation decisions made
+                // through this hook (mirrors `fs_hooks.js`).
+                hooks.signalState = value => {
+                    if (!abortedGet || !hooks.signalBrand(value)) return null;
+                    try {
+                        return {
+                            aborted: apply(abortedGet, value, []),
+                            reason: reasonGet ? apply(reasonGet, value, []) : undefined,
+                        };
+                    } catch { return null; }
                 };
                 return apply(bind, undefined, [Signal, Controller, add, remove]);
             };

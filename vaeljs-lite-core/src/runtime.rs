@@ -4637,8 +4637,14 @@ impl Runtime {
     fn clear_timer_roots(&self) {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         self.stop_node_network();
-        self.ctx()
-            .with(|_ctx| self.reactor.borrow_mut().clear_roots_between_runs());
+        self.ctx().with(|_ctx| {
+            // Drain live FreeBSD abort subscriptions BEFORE the
+            // reactor roots are cleared: reset must invoke every
+            // parked JS unsubscribe, not just drop the handles.
+            #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+            crate::platform_os::freebsd::drain_freebsd_unsubscribes(&_ctx);
+            self.reactor.borrow_mut().clear_roots_between_runs();
+        });
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -4717,6 +4723,12 @@ impl Drop for Runtime {
         }
         // Clear all Persistent roots and cancel/abort background work while the
         // QuickJS Context and Runtime are still alive.
+        #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+        if let Some(context) = &self.context {
+            context.with(|ctx| {
+                crate::platform_os::freebsd::drain_freebsd_unsubscribes(&ctx);
+            });
+        }
         self.reactor.borrow_mut().shutdown_and_clear();
         #[cfg(feature = "vael-fs")]
         if let Some(context) = &self.context {

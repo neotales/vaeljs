@@ -14,6 +14,7 @@ use vaeljs_std::fetch::{
     MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADERS, RedirectPolicy, Zeroizing, download_sync,
     download_sync_cancellable, fetch_request_sync, fetch_stream_open,
     fetch_stream_open_with_budget, fetch_stream_open_with_deadline, fetch_sync,
+    fetch_sync_cancellable,
 };
 
 #[derive(Clone, Debug)]
@@ -22,6 +23,7 @@ struct CapturedRequest {
     target: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    raw: String,
 }
 
 struct ScriptedReply {
@@ -149,10 +151,12 @@ fn read_http_request(stream: &mut TcpStream) -> CapturedRequest {
     let target = parts.next().unwrap_or("").to_owned();
 
     let mut headers = HashMap::new();
+    let mut raw = request_line.clone();
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
         let bytes = reader.read_line(&mut line).unwrap_or(0);
+        raw.push_str(&line);
         if bytes == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -176,6 +180,7 @@ fn read_http_request(stream: &mut TcpStream) -> CapturedRequest {
         target,
         headers,
         body,
+        raw,
     }
 }
 
@@ -699,6 +704,37 @@ fn download_sync_cleans_up_temp_on_sha256_mismatch_max_bytes_and_http_error() {
 }
 
 #[test]
+fn download_with_expiring_deadline_creates_no_staging_leftovers() {
+    // Regression (#6): staging creation re-tests liveness
+    // (`check_live`) immediately before every creation syscall
+    // (Linux `O_TMPFILE`, Unix `mkdirat`/`O_CREAT`, Windows
+    // `create_new`), so a download whose deadline expires around
+    // staging must fail cleanly and leave the destination
+    // directory completely untouched — no dest file, no staging
+    // dir/file remnants.
+    let server = TestServer::spawn(1, |_, _| {
+        let mut reply = ScriptedReply::ok(vec![b'y'; 4096]);
+        reply.delay = Duration::from_millis(500);
+        reply
+    });
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("expired.bin");
+    let opts = DownloadOptions {
+        allow_private_ips: true,
+        timeout: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let err = download_sync(&server.url("/slow"), &dest, &opts, None).unwrap_err();
+    assert_eq!(err.code(), FetchErrorCode::Timeout);
+    assert!(!dest.exists());
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "expired download must leave zero staging entries"
+    );
+}
+
+#[test]
 fn download_sync_respects_overwrite_flag_and_validates_sha256_upfront() {
     let dir = tempdir().unwrap();
     let dest = dir.path().join("existing.txt");
@@ -848,6 +884,45 @@ fn user_agent_none_omits_header_and_zero_byte_download_emits_progress() {
 }
 
 #[test]
+fn pooled_agent_cache_key_separates_default_and_none_user_agent() {
+    // Regression: the pooled-agent cache key must include the
+    // User-Agent policy. A `user_agent: None` request (JS
+    // `userAgent: null`) must never reuse an agent configured with
+    // the default `vaeljs/...` fallback header, and vice versa.
+    let server = TestServer::spawn(4, |_, _| ScriptedReply::ok(b"ua-policy"));
+    let default_opts = FetchOptions {
+        allow_private_ips: true,
+        keep_alive: true,
+        ..Default::default()
+    };
+    let none_opts = FetchOptions {
+        user_agent: None,
+        ..default_opts.clone()
+    };
+    for opts in [&default_opts, &none_opts, &default_opts, &none_opts] {
+        let resp = fetch_sync(&server.url("/ua-policy"), opts).unwrap();
+        assert_eq!(resp.status, 200);
+    }
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 4);
+    for (idx, req) in reqs.iter().enumerate() {
+        let ua = req.headers.get("user-agent").map(String::as_str);
+        if idx % 2 == 0 {
+            assert_eq!(
+                ua,
+                Some(DEFAULT_USER_AGENT),
+                "request {idx}: default policy must send the default agent"
+            );
+        } else {
+            assert!(
+                ua.is_none_or(str::is_empty),
+                "request {idx}: null policy must not inherit the pooled default agent, got {ua:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn download_sync_cancellable_aborts_before_commit_on_callback_error_or_cancel_flag() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -878,7 +953,7 @@ fn download_sync_cancellable_aborts_before_commit_on_callback_error_or_cancel_fl
 
     // 2. Cancel flag flipped inside progress callback prevents commit.
     let dest2 = dir.path().join("cancelled.bin");
-    let cancel = AtomicBool::new(false);
+    let cancel = Arc::new(AtomicBool::new(false));
     let mut cancel_cb = |_p: DownloadProgress| -> Result<(), FetchError> {
         cancel.store(true, Ordering::Release);
         Ok(())
@@ -1169,6 +1244,7 @@ fn framing_headers_and_request_limits_are_enforced_and_debug_is_redacted() {
             ("Content-Type".to_owned(), "text/plain".to_owned()),
         ],
         body: b"private-response-payload".to_vec(),
+        body_hold: None,
     };
     let resp_dbg = format!("{resp:?}");
     assert!(!resp_dbg.contains("leak-me"), "{resp_dbg}");
@@ -2263,6 +2339,60 @@ fn loopback_fetch_options() -> FetchOptions {
 }
 
 #[test]
+fn oversized_status_line_give_up_never_rescans_body_bytes() {
+    // The status line exceeds the observer's 8 KiB scan bound, so the
+    // scan gives up with the slot still `None`. Body bytes that look
+    // like a fresh status line must NOT be rescanned (that was the
+    // bug: a `None` slot was misread as "new hop started"), so the
+    // canonical reason is used instead of the body's fake phrase.
+    let long_reason = "x".repeat(9_000);
+    let body: &[u8] = b"HTTP/1.1 200 BodyFake\r\nContent-Length: 0\r\n\r\n";
+    let response_bytes = raw_reply(&format!("HTTP/1.1 200 {long_reason}"), &[], body);
+    let server = RawTestServer::spawn(vec![response_bytes]);
+    let response = fetch_sync(&server.url("/"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, body);
+    assert_ne!(
+        response.status_text, "BodyFake",
+        "body bytes must never be rescanned as a status line after give-up"
+    );
+    assert_eq!(
+        response.status_text, "OK",
+        "canonical reason is the fallback"
+    );
+}
+
+#[test]
+fn fetch_joins_cookie_and_preserves_repeated_headers() {
+    let server = RawTestServer::spawn(vec![raw_reply("HTTP/1.1 200 OK", &[], b"ok")]);
+    let mut opts = loopback_fetch_options();
+    opts.headers = vec![
+        ("Cookie".to_owned(), "a=1".to_owned()),
+        ("cookie".to_owned(), "b=2".to_owned()),
+        ("X-Trace".to_owned(), "one".to_owned()),
+        ("x-trace".to_owned(), "two".to_owned()),
+        ("Accept".to_owned(), "text/plain".to_owned()),
+        ("ACCEPT".to_owned(), "application/json".to_owned()),
+    ];
+    let response = fetch_sync(&server.url("/"), &opts).expect("fetch");
+    assert_eq!(response.status, 200);
+    let req = server.requests().pop().expect("captured request");
+    let raw = req.raw.to_lowercase();
+    assert!(
+        raw.contains("cookie: a=1; b=2"),
+        "cookie join missing: {raw}"
+    );
+    assert!(
+        raw.matches("x-trace:").count() >= 2,
+        "x-trace not repeated: {raw}"
+    );
+    assert!(
+        raw.matches("accept:").count() >= 2,
+        "accept not repeated: {raw}"
+    );
+}
+
+#[test]
 fn fetch_preserves_non_ascii_utf8_response_header() {
     let server = RawTestServer::spawn(vec![raw_reply(
         "HTTP/1.1 200 OK",
@@ -2380,4 +2510,486 @@ fn fetch_status_text_skips_large_interim_100_continue_headers() {
     assert_eq!(response.status, 200);
     assert_eq!(response.status_text, "Custom");
     assert_eq!(response.body, b"ok");
+}
+
+#[test]
+fn pooled_keepalive_connection_uses_current_request_deadline_cancel_and_wire_status() {
+    // One accepted connection serves three sequential keep-alive
+    // requests. The pooled transport must consult the CURRENT request's
+    // bound deadline/cancel token/wire slot on every I/O call: request 2
+    // runs after request 1's deadline has passed AND its cancel flag has
+    // been set, yet must succeed and observe its own reason phrase;
+    // request 3 (delayed reply, short deadline) must time out on its own
+    // deadline rather than inheriting request 2's generous one.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept pooled conn");
+        accepts_bg.fetch_add(1, Ordering::SeqCst);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let replies: [(&str, &str, Duration); 3] = [
+            ("FirstCustom", "one", Duration::ZERO),
+            ("SecondCustom", "two", Duration::ZERO),
+            ("ThirdCustom", "three", Duration::from_millis(800)),
+        ];
+        for (reason, body, delay) in replies {
+            let _req = read_http_request(&mut stream);
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            let head = format!(
+                "HTTP/1.1 200 {reason}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            if stream.write_all(head.as_bytes()).is_err() {
+                break;
+            }
+            if stream.write_all(body.as_bytes()).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+            // No `Connection: close`: HTTP/1.1 keep-alive pooling.
+        }
+    });
+    let url = format!("http://{addr}/pooled");
+    let mut opts = loopback_fetch_options();
+    opts.keep_alive = true;
+    opts.timeout = Duration::from_millis(500);
+    let first_cancel = Arc::new(AtomicBool::new(false));
+    let first =
+        fetch_sync_cancellable(&url, &opts, Some(&first_cancel), None).expect("first pooled fetch");
+    assert_eq!(first.status_text, "FirstCustom");
+    assert_eq!(first.body, b"one");
+
+    first_cancel.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(650));
+
+    let second_cancel = Arc::new(AtomicBool::new(false));
+    opts.timeout = Duration::from_secs(5);
+    let second = fetch_sync_cancellable(&url, &opts, Some(&second_cancel), None)
+        .expect("second pooled fetch must not inherit first deadline/cancel");
+    assert_eq!(second.status, 200);
+    assert_eq!(
+        second.status_text, "SecondCustom",
+        "reused connection must record the second request's wire reason"
+    );
+    assert_eq!(second.body, b"two");
+
+    opts.timeout = Duration::from_millis(150);
+    let started = Instant::now();
+    let third = fetch_sync(&url, &opts);
+    assert!(
+        matches!(third, Err(FetchError::Timeout { .. })),
+        "third pooled fetch must time out on its own deadline, got {third:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "third pooled fetch settled too late: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "all three requests must reuse the single pooled connection"
+    );
+    let _ = server.join();
+}
+
+#[test]
+fn download_gzip_bomb_drains_in_bounded_chunks_and_enforces_max_bytes() {
+    // One small wire chunk expands to 512 KiB; the download loop must drain
+    // decoded output in fixed chunks (progress per chunk) and stop exactly
+    // at max_bytes instead of buffering the whole expansion.
+    let plain = vec![0u8; 512 * 1024];
+    let compressed = encode_gzip(&plain);
+    assert!(
+        compressed.len() < 4096,
+        "fixture must be a high-ratio bomb: {} bytes",
+        compressed.len()
+    );
+
+    let compressed_err = compressed.clone();
+    let server_err = TestServer::spawn(1, move |_, _| {
+        let mut reply = ScriptedReply::ok(compressed_err.clone());
+        reply.headers = vec![("Content-Encoding".to_owned(), "gzip".to_owned())];
+        reply.omit_content_length = true;
+        reply
+    });
+    let dir = tempdir().unwrap();
+    let dest_err = dir.path().join("bomb.bin");
+    let opts_err = DownloadOptions {
+        allow_private_ips: true,
+        max_bytes: 256 * 1024,
+        ..Default::default()
+    };
+    let mut progress_err: Vec<DownloadProgress> = Vec::new();
+    let mut cb_err = |prog: DownloadProgress| progress_err.push(prog);
+    let err = download_sync(
+        &server_err.url("/bomb"),
+        &dest_err,
+        &opts_err,
+        Some(&mut cb_err),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), FetchErrorCode::BodyTooLarge);
+    assert!(
+        !dest_err.exists(),
+        "bomb download must not commit a destination"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "temp file must be cleaned up"
+    );
+    assert!(
+        progress_err
+            .iter()
+            .all(|prog| prog.bytes_written <= 256 * 1024),
+        "progress must never exceed max_bytes: {progress_err:?}"
+    );
+    assert!(
+        progress_err.len() >= 2,
+        "expected bounded drain progress chunks: {progress_err:?}"
+    );
+
+    let compressed_ok = compressed.clone();
+    let server_ok = TestServer::spawn(1, move |_, _| {
+        let mut reply = ScriptedReply::ok(compressed_ok.clone());
+        reply.headers = vec![("Content-Encoding".to_owned(), "gzip".to_owned())];
+        reply.omit_content_length = true;
+        reply
+    });
+    let dest_ok = dir.path().join("bomb-ok.bin");
+    let opts_ok = DownloadOptions {
+        allow_private_ips: true,
+        max_bytes: 512 * 1024,
+        ..Default::default()
+    };
+    let mut progress_ok: Vec<DownloadProgress> = Vec::new();
+    let mut cb_ok = |prog: DownloadProgress| progress_ok.push(prog);
+    let result = download_sync(
+        &server_ok.url("/bomb"),
+        &dest_ok,
+        &opts_ok,
+        Some(&mut cb_ok),
+    )
+    .unwrap();
+    assert_eq!(result.bytes_written, 512 * 1024);
+    assert_eq!(std::fs::read(&dest_ok).unwrap(), plain);
+    assert!(
+        progress_ok.len() >= 4,
+        "expected many 64 KiB drain chunks incl. EOF drain: {progress_ok:?}"
+    );
+    assert_eq!(progress_ok.last().unwrap().bytes_written, 512 * 1024);
+}
+
+#[test]
+fn download_no_content_commits_empty_file() {
+    let server = TestServer::spawn(1, |_, _| ScriptedReply {
+        status: 204,
+        reason: "No Content",
+        headers: Vec::new(),
+        body: b"must-not-be-written".to_vec(),
+        delay: Duration::ZERO,
+        omit_content_length: false,
+    });
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("empty.bin");
+    let opts = DownloadOptions {
+        allow_private_ips: true,
+        ..Default::default()
+    };
+    let result = download_sync(&server.url("/empty"), &dest, &opts, None).unwrap();
+    assert_eq!(result.status, 204);
+    assert_eq!(result.bytes_written, 0);
+    assert_eq!(std::fs::read(&dest).unwrap(), Vec::<u8>::new());
+    assert_eq!(
+        result.sha256,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}
+
+#[test]
+fn cross_origin_redirect_strips_traceparent_and_tracestate() {
+    let target_server = TestServer::spawn(1, |_, req| {
+        assert!(
+            !req.headers.contains_key("traceparent"),
+            "traceparent leaked cross-origin: {:?}",
+            req.headers
+        );
+        assert!(
+            !req.headers.contains_key("tracestate"),
+            "tracestate leaked cross-origin: {:?}",
+            req.headers
+        );
+        assert_eq!(
+            req.headers.get("x-keep").map(String::as_str),
+            Some("still-here")
+        );
+        ScriptedReply::ok(b"final")
+    });
+    let target_url = target_server.url("/final");
+    let origin_server = TestServer::spawn(1, move |_, _req| {
+        ScriptedReply::redirect(302, target_url.clone())
+    });
+
+    let opts = FetchOptions {
+        allow_private_ips: true,
+        headers: vec![
+            (
+                "traceparent".to_owned(),
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned(),
+            ),
+            ("Tracestate".to_owned(), "vendor=value".to_owned()),
+            ("X-Keep".to_owned(), "still-here".to_owned()),
+        ],
+        ..Default::default()
+    };
+    let resp = fetch_sync(&origin_server.url("/start"), &opts).unwrap();
+    assert!(resp.redirected);
+    assert_eq!(resp.text().unwrap(), "final");
+}
+
+#[test]
+fn loopback_proxy_connect_works_with_allow_private_and_blocks_without() {
+    // Minimal CONNECT proxy: record the CONNECT authority, tunnel, then
+    // serve the tunneled origin-form request.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel::<(String, String)>();
+    let proxy_thread = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut reader = BufReader::new(stream);
+        let mut connect_line = String::new();
+        reader.read_line(&mut connect_line).unwrap();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let mut tunneled_line = String::new();
+        // CONNECT headers are already consumed; write the tunnel handshake
+        // through the buffered reader's underlying stream.
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .unwrap();
+        reader.read_line(&mut tunneled_line).unwrap();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let target = connect_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("")
+            .to_owned();
+        let tunneled_target = tunneled_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("")
+            .to_owned();
+        tx.send((target, tunneled_target)).unwrap();
+        reader
+            .get_mut()
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nvia-proxy",
+            )
+            .unwrap();
+        let _ = reader.get_mut().shutdown(Shutdown::Both);
+    });
+    let proxy_url = format!("http://{proxy_addr}");
+    let opts = FetchOptions {
+        allow_private_ips: true,
+        proxy: Some(proxy_url.clone()),
+        ..Default::default()
+    };
+    let resp = fetch_sync("http://127.0.0.1:9/thing", &opts).unwrap();
+    assert_eq!(resp.text().unwrap(), "via-proxy");
+    let (connect_target, tunneled_target) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(connect_target, "127.0.0.1:9");
+    assert_eq!(tunneled_target, "/thing");
+    proxy_thread.join().unwrap();
+
+    // With SSRF protection on, a loopback proxy/destination is refused
+    // before any dial, on the initial hop.
+    let blocked_opts = FetchOptions {
+        allow_private_ips: false,
+        proxy: Some(proxy_url),
+        ..Default::default()
+    };
+    let err = fetch_sync("http://127.0.0.1:9/thing", &blocked_opts).unwrap_err();
+    assert_eq!(err.code(), FetchErrorCode::SsrfBlocked, "{err:?}");
+}
+
+#[test]
+fn cancelled_proxy_dns_maps_to_cancelled_not_network() {
+    // A pre-cancelled request whose proxy would need DNS resolution:
+    // the connector's cancelled-proxy-DNS `ConnectionAborted` error
+    // must surface as `Cancelled`, never a generic network error.
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let opts = FetchOptions {
+        allow_private_ips: true,
+        proxy: Some("http://nonexistent.invalid:8080".to_owned()),
+        ..Default::default()
+    };
+    let err =
+        fetch_sync_cancellable("http://127.0.0.1:9/thing", &opts, Some(&cancel), None).unwrap_err();
+    assert_eq!(err.code(), FetchErrorCode::Cancelled, "{err:?}");
+}
+
+#[test]
+fn bound_plain_http_proxy_connects_to_validated_ip() {
+    // Bound mode (`allow_private_ips == false`) with a hostname HTTP target
+    // must CONNECT through the proxy to the policy-validated destination
+    // IP — never the hostname — and then send the origin-form request with
+    // the original `Host:` over that tunnel. Exercising this needs the
+    // proxy itself on a public IP (a loopback proxy is SSRF-blocked in
+    // bound mode), so the test binds 93.184.216.34 (example.com's public
+    // address) when the host provides that loopback alias and skips
+    // cleanly where it does not.
+    let listener = match TcpListener::bind("93.184.216.34:0") {
+        Ok(listener) => listener,
+        Err(_) => return,
+    };
+    let proxy_addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let (tx, rx) = mpsc::channel::<(String, String, String)>();
+    let proxy_thread = thread::spawn(move || {
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop_thread.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_nonblocking(false);
+        let mut reader = BufReader::new(stream);
+        let mut connect_line = String::new();
+        if reader.read_line(&mut connect_line).is_err() {
+            return;
+        }
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) if line == "\r\n" || line == "\n" => break,
+                Ok(_) => {}
+            }
+        }
+        if reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .is_err()
+        {
+            return;
+        }
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).is_err() {
+            return;
+        }
+        let mut host_header = String::new();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if line == "\r\n" || line == "\n" => break,
+                Ok(_) => {
+                    if line.to_ascii_lowercase().starts_with("host:") {
+                        host_header = line.trim().to_owned();
+                    }
+                }
+            }
+        }
+        let target = connect_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("")
+            .to_owned();
+        let tunneled = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("")
+            .to_owned();
+        let _ = tx.send((target, tunneled, host_header));
+        let _ = reader.get_mut().write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nvia-ip-connect",
+        );
+        let _ = reader.get_mut().shutdown(Shutdown::Both);
+    });
+    let opts = FetchOptions {
+        allow_private_ips: false,
+        proxy: Some(format!("http://{proxy_addr}")),
+        timeout: Duration::from_secs(15),
+        ..Default::default()
+    };
+    let result = fetch_sync("http://example.com:8080/thing", &opts);
+    let observed = rx.recv_timeout(Duration::from_secs(2)).ok();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = proxy_thread.join();
+    let Some((connect_target, tunneled_target, host_header)) = observed else {
+        // No CONNECT was ever received (e.g. DNS unavailable in this
+        // sandbox): nothing to assert about the tunnel.
+        return;
+    };
+    let resp = result.expect("bound plain-HTTP proxy fetch");
+    assert_eq!(resp.text().unwrap(), "via-ip-connect");
+    assert_ne!(connect_target, "example.com:8080");
+    assert!(
+        !connect_target.to_ascii_lowercase().contains("example.com"),
+        "CONNECT must target the validated IP, got {connect_target}"
+    );
+    let authority_ip = connect_target
+        .rsplit_once(':')
+        .map(|(ip, _port)| ip.trim_matches(['[', ']']))
+        .unwrap_or("");
+    assert!(
+        authority_ip.parse::<std::net::IpAddr>().is_ok(),
+        "CONNECT authority must be an IP literal, got {connect_target}"
+    );
+    assert_eq!(tunneled_target, "/thing");
+    assert_eq!(host_header.to_ascii_lowercase(), "host: example.com:8080");
+}
+
+#[test]
+fn download_rejects_symlinked_parent_directory() {
+    let server = TestServer::spawn(1, |_, _| ScriptedReply::ok(b"data"));
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(not(unix))]
+    {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let dest = link.join("file.bin");
+        let opts = DownloadOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        };
+        let err = download_sync(&server.url("/file"), &dest, &opts, None).unwrap_err();
+        assert_eq!(err.code(), FetchErrorCode::InvalidOption, "{err:?}");
+        assert!(!real.join("file.bin").exists());
+    }
 }

@@ -250,7 +250,7 @@ pub(super) fn get_prototype<'js>(ctx: &Ctx<'js>, val: qjs::JSValue) -> Result<Va
     feature = "node-compat"
 ))]
 #[cfg_attr(
-    not(any(feature = "vael-crypto", feature = "vael-exec", feature = "vael-fetch")),
+    not(any(feature = "vael-crypto", feature = "vael-exec")),
     allow(dead_code)
 )]
 pub(super) fn own_data_property<'js>(
@@ -351,6 +351,53 @@ fn own_data_property_by_atom<'js>(
         return Err(Exception::throw_type(ctx, accessor_msg));
     }
     Ok(Some(value))
+}
+
+/// Returns `true` iff `object` has an own `then` property of the
+/// EXACT anti-thenable shield shape written by `shield_then_obj`:
+/// a non-enumerable, non-accessor data property whose value is
+/// `undefined`. Decoded plist arrays carry this shield, so the
+/// plist array validator must allow it (and reject every other
+/// `then`: enumerable, accessor, or non-`undefined`). Reading the
+/// descriptor via `JS_GetOwnProperty` never invokes a getter.
+/// Returns `false` when no own `then` exists.
+#[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+pub(super) fn is_own_non_enumerable_then_undefined<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+) -> Result<bool> {
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: `raw` is the live context for `ctx`; `object` is a
+    // QuickJS object in it (never a Proxy for callers here — the
+    // array Proxy check runs first). The atom is created and
+    // freed exactly once on every path.
+    let atom = unsafe { qjs::JS_NewAtom(raw, c"then".as_ptr()) };
+    if atom == qjs::JS_ATOM_NULL {
+        return Err(rquickjs::Error::Unknown);
+    }
+    let mut desc = MaybeUninit::<qjs::JSPropertyDescriptor>::uninit();
+    let found = unsafe { qjs::JS_GetOwnProperty(raw, desc.as_mut_ptr(), object.as_raw(), atom) };
+    unsafe { qjs::JS_FreeAtom(raw, atom) };
+    if found < 0 {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        return Err(Exception::throw_type(
+            ctx,
+            "plist array must not contain extra properties",
+        ));
+    }
+    if found == 0 {
+        return Ok(false);
+    }
+    let desc = unsafe { desc.assume_init() };
+    // Own the descriptor JSValues so they are freed on every path.
+    let value = unsafe { Value::from_raw(ctx.clone(), desc.value) };
+    let _getter = unsafe { Value::from_raw(ctx.clone(), desc.getter) };
+    let _setter = unsafe { Value::from_raw(ctx.clone(), desc.setter) };
+    Ok((desc.flags as u32 & qjs::JS_PROP_GETSET) == 0
+        && (desc.flags as u32 & qjs::JS_PROP_ENUMERABLE) == 0
+        && value.is_undefined())
 }
 
 /// Reads an own getter function from `object` without invoking user traps.
@@ -496,6 +543,7 @@ pub(super) fn throw_coded_type_error(ctx: &Ctx<'_>, code: &str, message: &str) -
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
+    feature = "vael-ssh",
     feature = "virtual-fs",
     all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
@@ -537,6 +585,12 @@ pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
             "SharedArrayBuffer-backed inputs are not supported",
         ));
     }
+    if resolved.is_resizable {
+        return Err(Exception::throw_type(
+            ctx,
+            "ResizableArrayBuffer-backed Uint8Array is not supported",
+        ));
+    }
     // SAFETY: the resolved view keeps its backing buffer alive, its range is
     // in bounds, and no JavaScript executes while the slice is alive.
     let slice = unsafe {
@@ -552,11 +606,12 @@ struct ResolvedUint8Buffer<'js> {
     offset: usize,
     end: usize,
     is_shared: bool,
+    is_resizable: bool,
 }
 
 /// Construct a pristine intrinsic view without consulting caller properties or
 /// species. The backing-store root remains live through the native constructor.
-#[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+#[cfg(any(feature = "vael-fs", feature = "virtual-fs", feature = "vael-fetch"))]
 pub(super) fn fs_uint8_alias<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
@@ -607,13 +662,20 @@ fn resolve_uint8_array_buffer<'js>(
         return Err(Exception::throw_type(ctx, type_msg));
     };
     let raw_ctx = ctx.as_raw().as_ptr();
+    // PURE C API ONLY: `JS_GetTypedArrayBuffer` returns the backing
+    // buffer, the byte offset AND the live byte length through
+    // out-params, and throws (in C, with zero JS execution) when the
+    // view is detached or out of bounds. No JS property lookup of
+    // any kind happens here, so no caller-installed getter on
+    // `ArrayBuffer.prototype` / `TypedArray.prototype` can run.
     let mut byte_offset: qjs::size_t = 0;
+    let mut byte_length: qjs::size_t = 0;
     let buf_raw = unsafe {
         qjs::JS_GetTypedArrayBuffer(
             raw_ctx,
             ta.as_value().as_raw(),
             &mut byte_offset,
-            std::ptr::null_mut(),
+            &mut byte_length,
             std::ptr::null_mut(),
         )
     };
@@ -625,6 +687,7 @@ fn resolve_uint8_array_buffer<'js>(
     }
     let buf = unsafe { Value::from_raw(ctx.clone(), buf_raw) };
 
+    // Shared check via the pure C `JS_GetClassID` query.
     let is_shared = {
         let state = ctx
             .userdata::<super::vael::VaelState>()
@@ -634,29 +697,74 @@ fn resolve_uint8_array_buffer<'js>(
             .is_some_and(|sab_id| unsafe { qjs::JS_GetClassID(buf.as_raw()) } == sab_id)
     };
 
-    let byte_length_getter = {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
+    // Resizable check BEFORE the raw backing pointer is captured.
+    // QuickJS exports no `JS_IsResizableArrayBuffer` /
+    // `JS_GetArrayBufferMaxByteLength` C function, so this uses the
+    // bootstrap-captured pristine intrinsic getters (C functions
+    // reading the internal `max_byte_length` slot, captured before
+    // user code could replace the prototype accessors). Calling
+    // them cannot run caller-installed getters, cannot be spoofed,
+    // and cannot detach/resize the buffer. The max-vs-current
+    // comparison uses the BUFFER's current length (pristine
+    // `byteLength` getter), never the view length: a zero-length
+    // view over a normal buffer must not be flagged resizable.
+    // The classification is frozen in `ResolvedUint8Buffer` and
+    // shared by `with_uint8_array_bytes_non_shared` and
+    // `wipe_uint8_array_secret` alike.
+    let is_resizable = if is_shared {
+        false
+    } else {
+        // 0 = resizable, 1 = maxByteLength, 2 = byteLength (buffer).
+        let pristine_getter = |which: u8| -> std::result::Result<Function<'js>, rquickjs::Error> {
+            let state = ctx
+                .userdata::<super::vael::VaelState>()
+                .ok_or(rquickjs::Error::Unknown)?;
+            let persistent = match which {
+                0 => state.array_buffer_resizable.as_ref(),
+                1 => state.array_buffer_max_byte_length.as_ref(),
+                _ => state.array_buffer_byte_length.as_ref(),
+            }
             .ok_or(rquickjs::Error::Unknown)?;
-        state
-            .typed_array_byte_length
-            .as_ref()
-            .ok_or(rquickjs::Error::Unknown)?
-            .clone()
-            .restore(ctx)?
+            persistent.clone().restore(ctx)
+        };
+        let getter = pristine_getter(0)?;
+        let flag_val: Value<'js> = match getter.call((rquickjs::function::This(buf.clone()),)) {
+            Ok(v) => v,
+            Err(_) => {
+                if ctx.has_exception() {
+                    let _ = ctx.catch();
+                }
+                return Err(on_detached_or_oob(ctx));
+            }
+        };
+        if flag_val.as_bool() == Some(true) {
+            true
+        } else {
+            let pristine_number = |which: u8| -> std::result::Result<Option<f64>, rquickjs::Error> {
+                let getter = pristine_getter(which)?;
+                let val: Value<'js> = match getter.call((rquickjs::function::This(buf.clone()),)) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        if ctx.has_exception() {
+                            let _ = ctx.catch();
+                        }
+                        return Err(on_detached_or_oob(ctx));
+                    }
+                };
+                Ok(val.as_number())
+            };
+            let max = pristine_number(1)?;
+            let buffer_len = pristine_number(2)?;
+            max.is_some_and(|max| buffer_len.is_some_and(|len| max > len))
+        }
     };
-    let live_len_val: Value<'js> =
-        byte_length_getter.call((rquickjs::function::This(ta.clone()),))?;
-    let live_len = live_len_val
-        .as_number()
-        .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
-        .map(|n| n as usize)
-        .ok_or_else(|| on_detached_or_oob(ctx))?;
 
     let offset = byte_offset as usize;
     let end = offset
-        .checked_add(live_len)
+        .checked_add(byte_length as usize)
         .ok_or_else(|| on_detached_or_oob(ctx))?;
+    // Capture the raw pointer LAST: from here until the caller has
+    // finished reading/wiping the slice, no JS executes at all.
     let mut buf_size: qjs::size_t = 0;
     let buf_ptr = unsafe { qjs::JS_GetArrayBuffer(raw_ctx, &mut buf_size, buf.as_raw()) };
     if buf_ptr.is_null() {
@@ -676,6 +784,7 @@ fn resolve_uint8_array_buffer<'js>(
         offset,
         end,
         is_shared,
+        is_resizable,
     })
 }
 
@@ -690,6 +799,7 @@ fn resolve_uint8_array_buffer<'js>(
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
+    feature = "vael-ssh",
     feature = "virtual-fs",
     all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
@@ -757,6 +867,12 @@ pub(crate) fn wipe_uint8_array_secret<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -
             "SharedArrayBuffer-backed Uint8Array is not supported",
         ));
     }
+    if resolved.is_resizable {
+        return Err(Exception::throw_type(
+            ctx,
+            "ResizableArrayBuffer-backed Uint8Array is not supported",
+        ));
+    }
     // SAFETY: the resolved view keeps its non-shared backing buffer alive, the
     // range is in bounds, and no JavaScript executes while the slice is alive.
     let slice = unsafe {
@@ -798,10 +914,98 @@ pub(crate) fn wipe_uint8_array_secret<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -
     )),
     allow(dead_code)
 )]
+#[allow(dead_code)] // unused in `vael-darwin-plist`-only builds (plist uses the key-limit variant)
 pub(super) fn parse_options<'js>(
     ctx: &Ctx<'js>,
     value: Option<&Value<'js>>,
     type_msg: &str,
+    on_field: impl FnMut(&Ctx<'js>, &str, &Value<'js>) -> Result<()>,
+) -> Result<()> {
+    parse_options_inner(
+        ctx,
+        value,
+        type_msg,
+        || 2 * 1024 * 1024,
+        None,
+        256,
+        None,
+        on_field,
+    )
+}
+
+/// Like [`parse_options`], but each key's UTF-16 length
+/// (`js_string_utf16_len`, no copy) is checked against the LIVE
+/// remaining budget from `remaining_key_bytes`, evaluated on EVERY
+/// iteration — callers close over their cumulative budget cell, so
+/// a key copied after earlier keys consumed the budget is checked
+/// against what is actually left, never a snapshot taken at object
+/// entry. The check runs BEFORE the key is converted to a Rust
+/// `String`. Over-budget keys fail with `limit_code` without
+/// allocating.
+#[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+pub(super) fn parse_options_with_key_limit<'js>(
+    ctx: &Ctx<'js>,
+    value: Option<&Value<'js>>,
+    type_msg: &str,
+    remaining_key_bytes: impl FnMut() -> usize,
+    limit_code: &'static str,
+    on_field: impl FnMut(&Ctx<'js>, &str, &Value<'js>) -> Result<()>,
+) -> Result<()> {
+    parse_options_inner(
+        ctx,
+        value,
+        type_msg,
+        remaining_key_bytes,
+        Some(limit_code),
+        // Mirrors `MAX_PLIST_OBJECTS` in vaeljs-std (65,536).
+        65_536,
+        None,
+        on_field,
+    )
+}
+
+/// Like [`parse_options`], but keys outside `allowed_keys` are
+/// rejected EVEN IF their value is `undefined` (field closures
+/// traditionally skip undefined values for known keys).
+#[cfg_attr(
+    not(any(
+        feature = "vael-darwin",
+        feature = "vael-freebsd",
+        feature = "vael-linux",
+        feature = "vael-os-facades",
+        feature = "vael-win32",
+        feature = "vael-win32-pe"
+    )),
+    allow(dead_code)
+)]
+pub(super) fn parse_options_with_keys<'js>(
+    ctx: &Ctx<'js>,
+    value: Option<&Value<'js>>,
+    type_msg: &str,
+    allowed_keys: &[&str],
+    on_field: impl FnMut(&Ctx<'js>, &str, &Value<'js>) -> Result<()>,
+) -> Result<()> {
+    parse_options_inner(
+        ctx,
+        value,
+        type_msg,
+        || 2 * 1024 * 1024,
+        None,
+        256,
+        Some(allowed_keys),
+        on_field,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_options_inner<'js>(
+    ctx: &Ctx<'js>,
+    value: Option<&Value<'js>>,
+    type_msg: &str,
+    mut remaining_key_bytes: impl FnMut() -> usize,
+    limit_code: Option<&'static str>,
+    max_properties: usize,
+    allowed_keys: Option<&[&str]>,
     mut on_field: impl FnMut(&Ctx<'js>, &str, &Value<'js>) -> Result<()>,
 ) -> Result<()> {
     let Some(value) = value else {
@@ -842,15 +1046,44 @@ pub(super) fn parse_options<'js>(
     let rc = unsafe { qjs::JS_GetOwnPropertyNames(raw, &mut tab, &mut len, value.as_raw(), flags) };
     let _guard = PropertyEnumGuard { raw, tab, len };
     if rc < 0 {
+        // Preserve any pending QuickJS exception exactly (Batch 3B):
+        // never clear it and mask it behind a generic TypeError.
         if ctx.has_exception() {
-            let _ = ctx.catch();
+            return Err(rquickjs::Error::Exception);
         }
         return Err(Exception::throw_type(ctx, type_msg));
     }
 
+    // Own-property COUNT cap, checked from the enumerated length
+    // BEFORE any key is scanned/converted.
+    let limit_error = |ctx: &Ctx<'js>, msg: &'static str| -> rquickjs::Error {
+        match limit_code {
+            Some(code) => throw_coded_error(ctx, None, code, msg),
+            None => Exception::throw_range(ctx, msg),
+        }
+    };
+    if len as usize > max_properties {
+        return Err(limit_error(ctx, "options exceed maximum property count"));
+    }
+    let key_budget_at_entry = remaining_key_bytes();
+    let mut cumulative_key_bytes: usize = 0;
+
     for i in 0..len {
         let atom = unsafe { (*tab.add(i as usize)).atom };
-        let atom_val = unsafe { Value::from_raw(ctx.clone(), qjs::JS_AtomToValue(raw, atom)) };
+        let raw_atom = unsafe { qjs::JS_AtomToValue(raw, atom) };
+        // A failed atom conversion leaves a pending QuickJS exception:
+        // surface it immediately instead of letting the descriptor
+        // lookup or conversion mask it behind a later generic error
+        // (Batch 3B, as in `parse_options_raw_keys`).
+        if unsafe { qjs::JS_IsException(raw_atom) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        // Wrap the owned atom value BEFORE the `has_exception` check so
+        // an early return frees it via Drop — never leak `raw_atom`.
+        let atom_val = unsafe { Value::from_raw(ctx.clone(), raw_atom) };
+        if ctx.has_exception() {
+            return Err(rquickjs::Error::Exception);
+        }
         if atom_val.is_symbol() {
             return Err(Exception::throw_type(
                 ctx,
@@ -861,8 +1094,10 @@ pub(super) fn parse_options<'js>(
         let mut desc = MaybeUninit::<qjs::JSPropertyDescriptor>::uninit();
         let found = unsafe { qjs::JS_GetOwnProperty(raw, desc.as_mut_ptr(), value.as_raw(), atom) };
         if found <= 0 {
+            // Preserve any pending QuickJS exception exactly (Batch
+            // 3B) instead of clearing it behind a generic TypeError.
             if ctx.has_exception() {
-                let _ = ctx.catch();
+                return Err(rquickjs::Error::Exception);
             }
             return Err(Exception::throw_type(ctx, type_msg));
         }
@@ -884,10 +1119,201 @@ pub(super) fn parse_options<'js>(
                 "options must not contain accessor properties",
             ));
         }
-        let key = JsString::from_value(atom_val)
-            .and_then(|s| s.to_string())
-            .map_err(|_| Exception::throw_type(ctx, type_msg))?;
+        // Pre-check the key's length BEFORE converting it to a Rust
+        // string: `js_string_utf16_len` reads the JS string's cached
+        // length with no copy, and UTF-8 byte length is at least the
+        // UTF-16 unit count, so exceeding the budget here proves the
+        // converted key would exceed it too.
+        // Batch 3B exception preservation: if a pending QuickJS
+        // exception exists, propagate it exactly instead of masking
+        // it behind a generic TypeError.
+        let key_utf16_len = match js_string_utf16_len(ctx, &atom_val) {
+            Some(len) => len,
+            None => {
+                if ctx.has_exception() {
+                    return Err(rquickjs::Error::Exception);
+                }
+                return Err(Exception::throw_type(ctx, type_msg));
+            }
+        };
+        cumulative_key_bytes = cumulative_key_bytes.saturating_add(key_utf16_len);
+        if key_utf16_len > remaining_key_bytes() || cumulative_key_bytes > key_budget_at_entry {
+            return Err(limit_error(ctx, "options key exceeds maximum length"));
+        }
+        let key = match JsString::from_value(atom_val).and_then(|s| s.to_string()) {
+            Ok(key) => key,
+            Err(_) => {
+                // Preserve a pending QuickJS exception (e.g. a
+                // throwing getter/toString): propagate the exact
+                // error instead of masking it behind a generic
+                // TypeError (Batch 3B).
+                if ctx.has_exception() {
+                    return Err(rquickjs::Error::Exception);
+                }
+                return Err(Exception::throw_type(ctx, type_msg));
+            }
+        };
+        // EXACT UTF-8 byte budget check (matching V8): the UTF-16
+        // pre-check is only a lower bound, so multibyte keys are
+        // re-checked against the live budget with their true byte
+        // length before the field handler runs.
+        if key.len() > remaining_key_bytes() {
+            return Err(limit_error(ctx, "options key exceeds maximum length"));
+        }
+        if let Some(allowed) = allowed_keys
+            && !allowed.contains(&key.as_str())
+        {
+            return Err(Exception::throw_type(ctx, "unknown property in options"));
+        }
         on_field(ctx, &key, &field_val)?;
+    }
+    Ok(())
+}
+
+/// Like [`parse_options`], but hands each property key to the callback as
+/// the still-in-QuickJS atom `Value` together with its pre-copy UTF-16
+/// length (`None` when the key is not a string), WITHOUT converting the
+/// key to a Rust `String` first. Budgeted callers (header/query record
+/// parsing) can therefore reject an oversized key and reserve the
+/// transcode peak BEFORE any copy allocates; the atom value is freed
+/// cleanly when the callback returns. The descriptor validation
+/// (plain object, no symbols/non-enumerable/accessors) is identical to
+/// [`parse_options`].
+#[cfg_attr(
+    not(any(
+        feature = "vael-archive",
+        feature = "vael-keepass",
+        feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
+        feature = "vael-exec",
+        feature = "vael-fetch",
+        feature = "vael-fs",
+        feature = "vael-html",
+        feature = "vael-ssh",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
+        feature = "virtual-fs",
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades",
+                feature = "vael-unix"
+            )
+        )
+    )),
+    allow(dead_code)
+)]
+#[cfg_attr(not(feature = "vael-fetch"), allow(dead_code))]
+pub(super) fn parse_options_raw_keys<'js>(
+    ctx: &Ctx<'js>,
+    value: Option<&Value<'js>>,
+    type_msg: &str,
+    mut on_field: impl FnMut(&Ctx<'js>, &Value<'js>, Option<usize>, &Value<'js>) -> Result<()>,
+) -> Result<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if value.is_undefined() {
+        return Ok(());
+    }
+    let raw = ctx.as_raw().as_ptr();
+    if !value.is_object()
+        || value.is_proxy()
+        || unsafe { qjs::JS_IsArray(value.as_raw()) }
+        || unsafe { qjs::JS_IsFunction(raw, value.as_raw()) }
+    {
+        return Err(Exception::throw_type(ctx, type_msg));
+    }
+    // Class identity, not the prototype chain. Mutating an exotic object's
+    // prototype to `Object.prototype` or `null` must not make it a plain
+    // options object. A genuine object (including one with a null prototype)
+    // still has the intrinsic object class id.
+    let plain_for_class = Object::new(ctx.clone())?;
+    let expected_class = unsafe { qjs::JS_GetClassID(plain_for_class.as_raw()) };
+    let actual_class = unsafe { qjs::JS_GetClassID(value.as_raw()) };
+    if actual_class != expected_class {
+        return Err(Exception::throw_type(ctx, type_msg));
+    }
+
+    let proto = get_prototype(ctx, value.as_raw())?;
+    let plain = Object::new(ctx.clone())?;
+    let plain_proto = get_prototype(ctx, plain.as_raw())?;
+    if !proto.is_null() && proto != plain_proto {
+        return Err(Exception::throw_type(ctx, type_msg));
+    }
+
+    let mut tab: *mut qjs::JSPropertyEnum = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK) as std::ffi::c_int;
+    let rc = unsafe { qjs::JS_GetOwnPropertyNames(raw, &mut tab, &mut len, value.as_raw(), flags) };
+    let _guard = PropertyEnumGuard { raw, tab, len };
+    if rc < 0 {
+        // Preserve any pending QuickJS exception exactly; never clear it
+        // and mask it behind a generic TypeError.
+        if ctx.has_exception() {
+            return Err(rquickjs::Error::Exception);
+        }
+        return Err(Exception::throw_type(ctx, type_msg));
+    }
+
+    for i in 0..len {
+        let atom = unsafe { (*tab.add(i as usize)).atom };
+        let raw_atom = unsafe { qjs::JS_AtomToValue(raw, atom) };
+        // A failed atom conversion leaves a pending QuickJS exception:
+        // surface it immediately instead of letting the descriptor lookup
+        // or conversion mask it behind a later generic error.
+        if unsafe { qjs::JS_IsException(raw_atom) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        // Wrap the owned atom value BEFORE the `has_exception` check so
+        // an early return frees it via Drop — never leak `raw_atom`.
+        let atom_val = unsafe { Value::from_raw(ctx.clone(), raw_atom) };
+        if ctx.has_exception() {
+            return Err(rquickjs::Error::Exception);
+        }
+        if atom_val.is_symbol() {
+            return Err(Exception::throw_type(
+                ctx,
+                "options must not contain symbol properties",
+            ));
+        }
+
+        let mut desc = MaybeUninit::<qjs::JSPropertyDescriptor>::uninit();
+        let found = unsafe { qjs::JS_GetOwnProperty(raw, desc.as_mut_ptr(), value.as_raw(), atom) };
+        if found <= 0 {
+            if ctx.has_exception() {
+                return Err(rquickjs::Error::Exception);
+            }
+            return Err(Exception::throw_type(ctx, type_msg));
+        }
+        let desc = unsafe { desc.assume_init() };
+        // Own the descriptor JSValues so they are freed on every exit path.
+        let field_val = unsafe { Value::from_raw(ctx.clone(), desc.value) };
+        let _getter = unsafe { Value::from_raw(ctx.clone(), desc.getter) };
+        let _setter = unsafe { Value::from_raw(ctx.clone(), desc.setter) };
+
+        if (desc.flags as u32 & qjs::JS_PROP_ENUMERABLE) == 0 {
+            return Err(Exception::throw_type(
+                ctx,
+                "options must not contain non-enumerable properties",
+            ));
+        }
+        if (desc.flags as u32 & qjs::JS_PROP_GETSET) != 0 {
+            return Err(Exception::throw_type(
+                ctx,
+                "options must not contain accessor properties",
+            ));
+        }
+        // Pre-copy UTF-16 length of the still-in-QuickJS key (no Rust
+        // copy yet): budgeted callers reject/reserve against this
+        // before converting. A length lookup exception surfaces as
+        // `None` here; the callback's own conversion path (or the
+        // `parse_options` wrapper) preserves pending exceptions.
+        let key_utf16_len = raw_js_string_utf16_len(ctx, atom_val.as_raw());
+        on_field(ctx, &atom_val, key_utf16_len, &field_val)?;
     }
     Ok(())
 }
@@ -978,6 +1404,28 @@ pub(super) enum BoundedStringError {
     Engine,
 }
 
+/// Errors from [`js_string_to_zeroizing_utf8`] (secret extraction).
+/// Separate from [`BoundedStringError`] so its exhaustive matches
+/// elsewhere stay untouched.
+#[cfg(any(
+    feature = "vael-linux",
+    feature = "vael-darwin",
+    feature = "vael-os-facades",
+    feature = "vael-win32",
+    feature = "node-compat",
+    feature = "vael-keepass",
+    feature = "vael-db"
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum SecretStringError {
+    NotString,
+    TooLarge,
+    Engine,
+    /// A UTF-16 code unit sequence contained an unpaired surrogate.
+    InvalidSurrogate,
+}
+
 #[allow(dead_code)]
 fn raw_js_string_utf16_len(ctx: &Ctx<'_>, raw_val: qjs::JSValue) -> Option<usize> {
     if unsafe { !qjs::JS_IsString(raw_val) } {
@@ -991,7 +1439,9 @@ fn raw_js_string_utf16_len(ctx: &Ctx<'_>, raw_val: qjs::JSValue) -> Option<usize
         )
     };
     if unsafe { qjs::JS_IsException(raw) } {
-        let _ = ctx.catch();
+        // Preserve the pending QuickJS exception (do NOT catch/clear
+        // it) so callers observing `ctx.has_exception()` propagate it
+        // exactly instead of masking it behind a generic error.
         return None;
     }
     let length = unsafe { Value::from_raw(ctx.clone(), raw) };
@@ -1015,15 +1465,92 @@ pub(crate) fn js_string_utf16_len<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Op
     raw_js_string_utf16_len(ctx, value.as_raw())
 }
 
+/// Counts `object`'s total own properties (string AND symbol keys)
+/// by enumerating their atoms and discarding them unread.
+///
+/// No atom is ever converted to a JS value or a Rust string
+/// (`JS_AtomToValue` / `JS_ToCStringLen2` are never called), so —
+/// unlike enumerating/converting property names — this avoids all
+/// Rust heap allocations and JS string/atom copies, and keys of any
+/// length or encoding (multibyte keys such as six `é` characters or
+/// a huge 1 MiB key) cost no key-string conversion.
+///
+/// That is not allocation-free overall: QuickJS's
+/// `JS_GetOwnPropertyNames` C API still allocates a temporary
+/// `JSPropertyEnum` table inside QuickJS proportional to the
+/// object's own-property count, until `vaeljs-quickjs-sys` exposes
+/// a native property-count C API. The enumeration table is freed
+/// immediately via [`PropertyEnumGuard`] (`JS_FreePropertyEnum`)
+/// before returning. On failure (`JS_GetOwnPropertyNames < 0`) any
+/// pending QuickJS exception is PRESERVED (never caught/cleared
+/// here) and propagated as `Error::Exception`.
+#[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+pub(super) fn count_own_properties<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result<usize> {
+    let raw = ctx.as_raw().as_ptr();
+    let mut tab: *mut qjs::JSPropertyEnum = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK) as std::ffi::c_int;
+    // SAFETY: `raw` is the live context for `ctx` and `object` is an
+    // object in it. `JS_GetOwnPropertyNames` writes the enumeration
+    // table and count through the out-pointers; the guard frees the
+    // table (and its atoms) exactly once on every path, including
+    // the error path below.
+    let rc =
+        unsafe { qjs::JS_GetOwnPropertyNames(raw, &mut tab, &mut count, object.as_raw(), flags) };
+    let _guard = PropertyEnumGuard {
+        raw,
+        tab,
+        len: count,
+    };
+    if rc < 0 {
+        // Preserve any pending exception for the caller instead of
+        // catching/clearing it and substituting a new error.
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    Ok(count as usize)
+}
+
 #[allow(dead_code)]
 struct Utf16CStringGuard {
     raw_ctx: *mut qjs::JSContext,
     ptr: *const u16,
+    /// UTF-16 code-unit length of the buffer at `ptr`.
+    len: usize,
+    /// Wipe `[ptr, ptr+len)` with volatile stores before freeing.
+    /// Only ever `true` when the buffer is PROVEN to be a fresh
+    /// temporary allocation (see `js_string_to_zeroizing_utf8`):
+    /// verified against quickjs.c, `JS_ToCStringLenUTF16` returns
+    /// `str16(p)` — for a wide-char NORMAL source it ALIASES the
+    /// live immutable JS string (wiping would corrupt it), and only
+    /// otherwise (8-bit Latin-1 or non-normal source) does it
+    /// `js_malloc` a fresh temporary JSString via `js_alloc_string`
+    /// and `copy_str16`, freed by `JS_FreeCStringUTF16` (which calls
+    /// `JS_FreeValueRT`). It does NOT always allocate, so callers
+    /// must prove freshness before setting this flag.
+    wipe: bool,
 }
 
 impl Drop for Utf16CStringGuard {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            if self.wipe {
+                // Buffer is a fresh temporary (proven by the
+                // double-call probe): scrub every code unit before
+                // the heap block is released, so the secret plaintext
+                // does not survive in freed memory.
+                for offset in 0..self.len {
+                    // SAFETY: `ptr` is a writable fresh allocation of
+                    // at least `len` UTF-16 units, still owned here.
+                    unsafe { self.ptr.add(offset).cast_mut().write_volatile(0) };
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            }
+            // SAFETY: `ptr` came from `JS_ToCStringLenUTF16` in this
+            // call and has not been freed yet.
             unsafe { qjs::JS_FreeCStringUTF16(self.raw_ctx, self.ptr) };
         }
     }
@@ -1056,8 +1583,13 @@ pub(super) fn js_string_to_bounded_utf8<'js>(
         }
         return Err(BoundedStringError::Engine);
     }
-    let _guard = Utf16CStringGuard { raw_ctx, ptr };
     let unit_len = usize::try_from(length).unwrap_or(usize::MAX);
+    let _guard = Utf16CStringGuard {
+        raw_ctx,
+        ptr,
+        len: unit_len,
+        wipe: false,
+    };
     if unit_len > max_bytes {
         return Err(BoundedStringError::TooLarge);
     }
@@ -1070,6 +1602,135 @@ pub(super) fn js_string_to_bounded_utf8<'js>(
         let ch = decoded.unwrap_or('\u{FFFD}');
         if out.len().saturating_add(ch.len_utf8()) > max_bytes {
             return Err(BoundedStringError::TooLarge);
+        }
+        out.push(ch);
+    }
+    Ok(out)
+}
+
+/// Strict secret extractor: transcodes a JS string through its
+/// UTF-16 code units (`JS_ToCStringLenUTF16`, guarded) directly
+/// into a [`Zeroizing<String>`] — never through an unwiped
+/// QuickJS UTF-8 `CString` intermediate. The UTF-16 length is
+/// checked against `max_bytes` BEFORE copying, each decoded char
+/// is length-checked incrementally as it is pushed, unpaired
+/// surrogates are `InvalidSurrogate`, and the buffer is wiped on
+/// drop on EVERY path (including both error returns), because the
+/// `Zeroizing` wrapper owns it from the first push.
+///
+/// Compiled only in feature unions that enable the `zeroize`
+/// dependency (the secret-bearing `vael-linux` / `vael-darwin` /
+/// `vael-os-facades` / `vael-win32` / `node-compat` builds).
+#[cfg(any(
+    feature = "vael-linux",
+    feature = "vael-darwin",
+    feature = "vael-os-facades",
+    feature = "vael-win32",
+    feature = "node-compat",
+    feature = "vael-keepass",
+    feature = "vael-db"
+))]
+#[allow(dead_code)]
+pub(super) fn js_string_to_zeroizing_utf8<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    max_bytes: usize,
+) -> std::result::Result<zeroize::Zeroizing<String>, SecretStringError> {
+    if !value.is_string() {
+        return Err(SecretStringError::NotString);
+    }
+    let Some(utf16_len) = js_string_utf16_len(ctx, value) else {
+        return Err(SecretStringError::Engine);
+    };
+    if utf16_len > max_bytes {
+        return Err(SecretStringError::TooLarge);
+    }
+    let mut length: qjs::size_t = 0;
+    let raw_ctx = ctx.as_raw().as_ptr();
+    let ptr = unsafe { qjs::JS_ToCStringLenUTF16(raw_ctx, &mut length, value.as_raw()) };
+    if ptr.is_null() {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        return Err(SecretStringError::Engine);
+    }
+    let unit_len = usize::try_from(length).unwrap_or(usize::MAX);
+    // Prove whether the QuickJS buffer is a FRESH temporary or an
+    // ALIAS of the live JS string, using only the public API
+    // (verified against quickjs.c `JS_ToCStringLenUTF16`): for a
+    // wide-char NORMAL source it returns `str16(p)` — the SAME live
+    // storage on every call — while for any other source it
+    // `js_malloc`s a NEW temporary JSString per call (`copy_str16`),
+    // so two simultaneously-live results can never share an address.
+    // Aliased  => never wipe (would corrupt the caller's string).
+    // Fresh    => wipe BOTH temporaries before freeing them, so the
+    //             secret plaintext does not survive in freed heap.
+    // Each call bumps the string refcount (`js_force_tostring`
+    // dups), and each result is freed exactly once below.
+    let mut length2: qjs::size_t = 0;
+    let ptr2 = unsafe { qjs::JS_ToCStringLenUTF16(raw_ctx, &mut length2, value.as_raw()) };
+    if ptr2.is_null() {
+        // `ptr2` failing PROVES `ptr` is a fresh temporary, not an
+        // alias: in quickjs.c `JS_ToCStringLenUTF16` (verified at
+        // vaeljs-quickjs-sys-0.0.0-alpha.0/quickjs.c:5192-5196)
+        // aliases live storage ONLY when
+        // `p->is_wide_char && p->kind == JS_STRING_KIND_NORMAL`;
+        // every other source goes through
+        // `q = js_alloc_string(ctx, p->len, true)` with
+        // `if (!q) goto fail;` — the ONLY allocation-failure path.
+        // A wide-normal (aliased) string therefore can never make
+        // this call return NULL, so NULL here means the wide-normal
+        // branch was NOT taken and `ptr` was `js_malloc`'d fresh by
+        // the first call. Wiping it before freeing is safe (and
+        // keeps the secret plaintext out of the freed heap).
+        for offset in 0..unit_len {
+            // SAFETY: `ptr` is a fresh writable temporary of
+            // `unit_len` UTF-16 units, still owned by this call.
+            unsafe { ptr.add(offset).cast_mut().write_volatile(0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: `ptr` is live and owned by this call.
+        unsafe { qjs::JS_FreeCStringUTF16(raw_ctx, ptr) };
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        return Err(SecretStringError::Engine);
+    }
+    let fresh_temp = ptr != ptr2;
+    if fresh_temp {
+        let wipe_len = usize::try_from(length2).unwrap_or(0);
+        for offset in 0..wipe_len {
+            // SAFETY: `ptr2` is a fresh writable temporary of
+            // `wipe_len` UTF-16 units, still owned by this call.
+            unsafe { ptr2.add(offset).cast_mut().write_volatile(0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    // SAFETY: `ptr2` is balanced by its own `JS_FreeCStringUTF16`.
+    unsafe { qjs::JS_FreeCStringUTF16(raw_ctx, ptr2) };
+    let _guard = Utf16CStringGuard {
+        raw_ctx,
+        ptr,
+        len: unit_len,
+        wipe: fresh_temp,
+    };
+    if unit_len > max_bytes {
+        return Err(SecretStringError::TooLarge);
+    }
+    // SAFETY: QuickJS returns `length` initialized UTF-16 code units valid
+    // until `_guard` drops (`JS_FreeCStringUTF16`).
+    let units = unsafe { std::slice::from_raw_parts(ptr, unit_len) };
+    // Copy into our OWN Zeroizing scratch and decode from there: the
+    // scratch is wiped on drop on every path. The QuickJS buffer is
+    // additionally wiped in the guard's drop when it is a proven
+    // fresh temporary (never when it aliases the live string).
+    let scratch = zeroize::Zeroizing::new(units.to_vec());
+    let cap = unit_len.saturating_mul(3).min(max_bytes);
+    let mut out = zeroize::Zeroizing::new(String::with_capacity(cap));
+    for decoded in std::char::decode_utf16(scratch.iter().copied()) {
+        let ch = decoded.map_err(|_| SecretStringError::InvalidSurrogate)?;
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            return Err(SecretStringError::TooLarge);
         }
         out.push(ch);
     }
@@ -1103,8 +1764,13 @@ pub(super) fn js_string_truncated_utf8(
         }
         return None;
     }
-    let _guard = Utf16CStringGuard { raw_ctx, ptr };
     let unit_len = usize::try_from(length).unwrap_or(0);
+    let _guard = Utf16CStringGuard {
+        raw_ctx,
+        ptr,
+        len: unit_len,
+        wipe: false,
+    };
     // SAFETY: QuickJS returns `length` initialized UTF-16 code units valid
     // until `_guard` drops (`JS_FreeCStringUTF16`).
     let units = unsafe { std::slice::from_raw_parts(ptr, unit_len) };

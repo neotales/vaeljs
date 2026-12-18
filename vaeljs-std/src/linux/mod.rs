@@ -1,7 +1,8 @@
 //! Linux-specific system integrations (`vael:linux/*`):
 //!
 //! * [`libsecret`] — freedesktop.org Secret Service via lazy runtime `dlopen`
-//!   (`libsecret-1.so.0` + `libglib-2.0.so.0`), zero compile-time C linkage.
+//!   (`libsecret-1.so.0` + `libglib-2.0.so.0` + `libgio-2.0.so.0` +
+//!   `libgobject-2.0.so.0`), zero compile-time C linkage.
 //! * [`keyring`] — Linux kernel `keyctl` session/user/process keyring syscalls.
 //! * [`systemd`] — pure-Rust `sd_notify` over `$NOTIFY_SOCKET` and fail-closed
 //!   argv-only `systemctl` unit management.
@@ -17,9 +18,12 @@ use thiserror::Error;
 
 pub mod keyring;
 pub mod libsecret;
-#[forbid(unsafe_code)]
+// Not `#[forbid(unsafe_code)]`: `find_mount` needs `statx` for the
+// mount-id lookup. The pure parser keeps its bounds regardless.
 pub mod mounts;
-#[forbid(unsafe_code)]
+// Not `#[forbid(unsafe_code)]`: the private `linux_impl` in
+// `systemd.rs` needs `killpg`/`poll`/`fcntl`. The pure submodules
+// (`sd_notify`, `units`) keep their own `#[forbid(unsafe_code)]`.
 pub mod systemd;
 
 /// Machine-readable error codes for [`LinuxError`].

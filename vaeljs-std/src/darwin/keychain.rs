@@ -4,6 +4,17 @@
 //! Uses `SecItemCopyMatching`, `SecItemAdd`, `SecItemUpdate`, and
 //! `SecItemDelete` with RAII `CFRelease` guards and [`zeroize::Zeroizing`]
 //! secret buffers. Zero extra crates.
+//!
+//! Secret zeroization notes: writes pass the caller's bytes to
+//! `CFDataCreate` with the default allocator, which makes a
+//! CoreFoundation-owned copy that CoreFoundation frees itself — the
+//! Rust buffer is never aliased by the `CFData`, so there is no
+//! double-free or use-after-free even if `SecItem*` retains the
+//! `CFData`, and no assumption that the Security calls are purely
+//! synchronous. Reads copy the framework-owned `CFData` into a
+//! `Zeroizing` buffer; the framework's own `CFData` allocation cannot
+//! be wiped by this crate and is simply released, so rust-side
+//! zeroization does not extend to that buffer.
 
 use zeroize::Zeroizing;
 
@@ -19,15 +30,93 @@ pub const MAX_SECRET_BYTES: usize = 1024 * 1024;
 /// Maximum items returned by [`list_secrets`] or [`list_accounts`].
 pub const MAX_LIST_ENTRIES: usize = 16_384;
 
+/// Keychain accessibility class (`kSecAttrAccessible`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeychainAccessible {
+    /// `kSecAttrAccessibleWhenUnlocked` — available only while the
+    /// device is unlocked; may sync via iCloud Keychain where supported.
+    WhenUnlocked,
+    /// `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` — like
+    /// `WhenUnlocked` but never migrates off this device. This is the
+    /// default applied on save when no accessibility is requested.
+    WhenUnlockedThisDeviceOnly,
+    /// `kSecAttrAccessibleAfterFirstUnlock` — available after the first
+    /// unlock since boot (background agents/daemons); may sync.
+    AfterFirstUnlock,
+    /// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` — available
+    /// after first unlock, bound to this device.
+    AfterFirstUnlockThisDeviceOnly,
+}
+
+impl KeychainAccessible {
+    /// Parses the JS-facing accessibility name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DarwinError::InvalidInput`] for unknown names.
+    pub fn parse(value: &str) -> Result<Self, DarwinError> {
+        match value {
+            "whenUnlocked" => Ok(Self::WhenUnlocked),
+            "whenUnlockedThisDeviceOnly" => Ok(Self::WhenUnlockedThisDeviceOnly),
+            "afterFirstUnlock" => Ok(Self::AfterFirstUnlock),
+            "afterFirstUnlockThisDeviceOnly" => Ok(Self::AfterFirstUnlockThisDeviceOnly),
+            _ => Err(DarwinError::InvalidInput("unknown keychain accessibility")),
+        }
+    }
+
+    /// Returns the JS-facing accessibility name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WhenUnlocked => "whenUnlocked",
+            Self::WhenUnlockedThisDeviceOnly => "whenUnlockedThisDeviceOnly",
+            Self::AfterFirstUnlock => "afterFirstUnlock",
+            Self::AfterFirstUnlockThisDeviceOnly => "afterFirstUnlockThisDeviceOnly",
+        }
+    }
+}
+
 /// Optional Keychain metadata attributes matching `@neotales/darwin-keychain`.
+///
+/// `label`/`comment` are save-only: passing them to lookup operations
+/// (`get`/`remove`/`list`) is an [`DarwinError::InvalidInput`] error
+/// rather than being silently ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeychainOptions {
-    /// Human-readable item label (`kSecAttrLabel`).
+    /// Human-readable item label (`kSecAttrLabel`). Save-only.
     pub label: Option<String>,
-    /// Optional comment (`kSecAttrComment`).
+    /// Optional comment (`kSecAttrComment`). Save-only.
     pub comment: Option<String>,
     /// Optional Keychain access group (`kSecAttrAccessGroup`).
+    ///
+    /// Whenever `access_group` (or an explicit `accessible`) is present
+    /// on ANY operation (`save`, `get`, `remove`, `list`,
+    /// `list_accounts`), the operation sets
+    /// `kSecUseDataProtectionKeychain = kCFBooleanTrue`: macOS silently
+    /// strips `kSecAttrAccessGroup` on the legacy file-based keychain
+    /// unless the data-protection keychain is selected, so an unscoped
+    /// query could otherwise silently hit unscoped legacy items. The
+    /// data-protection keychain requires a code-signed entitlement;
+    /// unsigned processes fail with `errSecMissingEntitlement`
+    /// (`-34018`), mapped to [`DarwinError::PermissionDenied`].
     pub access_group: Option<String>,
+    /// Accessibility class (`kSecAttrAccessible`). On save, when
+    /// omitted, [`KeychainAccessible::WhenUnlockedThisDeviceOnly`]
+    /// is applied explicitly on add (and left unchanged on update).
+    /// On `get`/`remove`/`list`/`list_accounts` it is accepted as a
+    /// Data Protection keychain selector (see below), symmetrically
+    /// with the options used for save.
+    ///
+    /// When explicitly specified, the operation also sets
+    /// `kSecUseDataProtectionKeychain = true`, because macOS's legacy
+    /// file-based keychain ignores accessibility classes. The
+    /// data-protection keychain requires a code-signed entitlement on
+    /// macOS; unsigned processes fail with `errSecMissingEntitlement`
+    /// (`-34018`), mapped to [`DarwinError::PermissionDenied`]. When
+    /// omitted (and no `access_group` is given), the legacy keychain
+    /// is used (compatible with unsigned CLI processes) and the
+    /// accessibility attribute is not enforced by macOS.
+    pub accessible: Option<KeychainAccessible>,
 }
 
 /// Keychain generic password metadata returned by [`list_secrets`] (never
@@ -67,6 +156,27 @@ pub fn validate_identifier(value: &str) -> Result<(), DarwinError> {
     Ok(())
 }
 
+/// Rejects save-only fields on lookup operations instead of silently
+/// ignoring them. `label`/`comment` remain save-only, but
+/// `accessible` is accepted on lookup operations as a Data
+/// Protection keychain selector (mirroring `access_group`):
+/// `uses_data_protection_keychain()` keys off it in the macOS
+/// implementation on every operation, so the exact options used
+/// for `save` work symmetrically for `get`/`remove`/`list`.
+fn validate_lookup_options(options: Option<&KeychainOptions>) -> Result<(), DarwinError> {
+    if let Some(opts) = options {
+        if opts.label.is_some() || opts.comment.is_some() {
+            return Err(DarwinError::InvalidInput(
+                "label/comment options are only accepted by saveSecret",
+            ));
+        }
+        if let Some(ref group) = opts.access_group {
+            validate_identifier(group)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_options(options: Option<&KeychainOptions>) -> Result<(), DarwinError> {
     if let Some(opts) = options {
         if let Some(ref label) = opts.label {
@@ -102,7 +212,7 @@ pub fn get_secret(
 ) -> Result<Option<Zeroizing<Vec<u8>>>, DarwinError> {
     validate_identifier(service)?;
     validate_identifier(account)?;
-    validate_options(options)?;
+    validate_lookup_options(options)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -181,7 +291,7 @@ pub fn remove_secret(
 ) -> Result<bool, DarwinError> {
     validate_identifier(service)?;
     validate_identifier(account)?;
-    validate_options(options)?;
+    validate_lookup_options(options)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -207,7 +317,7 @@ pub fn list_secrets(
     if let Some(svc) = service {
         validate_identifier(svc)?;
     }
-    validate_options(options)?;
+    validate_lookup_options(options)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -230,11 +340,12 @@ pub fn list_accounts(
     options: Option<&KeychainOptions>,
 ) -> Result<Vec<String>, DarwinError> {
     validate_identifier(service)?;
-    validate_options(options)?;
+    validate_lookup_options(options)?;
     let items = list_secrets(Some(service), options)?;
+    let mut seen = std::collections::HashSet::new();
     let mut accounts = Vec::new();
     for item in items {
-        if !item.account.is_empty() && !accounts.contains(&item.account) {
+        if !item.account.is_empty() && seen.insert(item.account.clone()) {
             accounts.push(item.account);
         }
     }
@@ -281,16 +392,42 @@ mod macos_impl {
     const ERR_SEC_AUTH_FAILED: OSStatus = -25293;
     const ERR_SEC_USER_CANCELED: OSStatus = -128;
     const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
+    const ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018;
 
     #[repr(transparent)]
     struct CfConstRef(CFTypeRef);
     // SAFETY: CoreFoundation / Security global constant CFTypeRefs are immutable process singletons.
     unsafe impl Sync for CfConstRef {}
 
+    /// `CFDictionaryKeyCallBacks` layout (Apple `CFDictionary.h`):
+    /// version + retain/release/copyDescription/equal/hash pointers
+    /// (6 fields; `hash` returns a `CFHashCode`, i.e. `usize`).
+    #[repr(C)]
+    struct CfDictionaryKeyCallbacks {
+        version: CFIndex,
+        retain: Option<unsafe extern "C" fn(CFAllocatorRef, CFTypeRef) -> CFTypeRef>,
+        release: Option<unsafe extern "C" fn(CFAllocatorRef, CFTypeRef)>,
+        copy_description: Option<unsafe extern "C" fn(CFTypeRef) -> CFTypeRef>,
+        equal: Option<unsafe extern "C" fn(CFTypeRef, CFTypeRef) -> Boolean>,
+        hash: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+    }
+
+    /// `CFDictionaryValueCallBacks` layout (Apple `CFDictionary.h`):
+    /// version + retain/release/copyDescription/equal pointers
+    /// (5 fields — NO `hash` field, unlike the key callbacks).
+    #[repr(C)]
+    struct CfDictionaryValueCallbacks {
+        version: CFIndex,
+        retain: Option<unsafe extern "C" fn(CFAllocatorRef, CFTypeRef) -> CFTypeRef>,
+        release: Option<unsafe extern "C" fn(CFAllocatorRef, CFTypeRef)>,
+        copy_description: Option<unsafe extern "C" fn(CFTypeRef) -> CFTypeRef>,
+        equal: Option<unsafe extern "C" fn(CFTypeRef, CFTypeRef) -> Boolean>,
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        static kCFTypeDictionaryKeyCallBacks: usize;
-        static kCFTypeDictionaryValueCallBacks: usize;
+        static kCFTypeDictionaryKeyCallBacks: CfDictionaryKeyCallbacks;
+        static kCFTypeDictionaryValueCallBacks: CfDictionaryValueCallbacks;
         static kCFBooleanTrue: CfConstRef;
 
         fn CFRelease(cf: CFTypeRef);
@@ -350,12 +487,18 @@ mod macos_impl {
         static kSecAttrLabel: CfConstRef;
         static kSecAttrComment: CfConstRef;
         static kSecAttrAccessGroup: CfConstRef;
+        static kSecAttrAccessible: CfConstRef;
+        static kSecAttrAccessibleWhenUnlocked: CfConstRef;
+        static kSecAttrAccessibleWhenUnlockedThisDeviceOnly: CfConstRef;
+        static kSecAttrAccessibleAfterFirstUnlock: CfConstRef;
+        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CfConstRef;
         static kSecValueData: CfConstRef;
         static kSecReturnData: CfConstRef;
         static kSecReturnAttributes: CfConstRef;
         static kSecMatchLimit: CfConstRef;
         static kSecMatchLimitOne: CfConstRef;
         static kSecMatchLimitAll: CfConstRef;
+        static kSecUseDataProtectionKeychain: CfConstRef;
 
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
@@ -402,15 +545,27 @@ mod macos_impl {
         }
     }
 
-    fn cf_data(bytes: &[u8]) -> Result<CfGuard, DarwinError> {
+    /// Creates a `CFData` with the default allocator, which copies the
+    /// bytes into CoreFoundation-owned storage. The Rust buffer is
+    /// never handed to CoreFoundation by pointer, so CoreFoundation
+    /// frees only its own copy on release: no use-after-free and no
+    /// double-free even if `SecItem*` retains the `CFData` past the
+    /// synchronous call, and no aliasing of any Rust-side `Zeroizing`
+    /// buffer. (A `NULL` deallocator to `CFDataCreateWithBytesNoCopy`
+    /// would instead select `kCFAllocatorNull` semantics incorrectly
+    /// documented here previously — in fact `NULL` there means the
+    /// default deallocator, which would free Rust's heap pointer.)
+    fn cf_data_copy(bytes: &[u8]) -> Result<CfGuard, DarwinError> {
         let len = CFIndex::try_from(bytes.len())
             .map_err(|_| DarwinError::LimitExceeded("CFData length overflow"))?;
+        // SAFETY: `bytes` is valid for `len` bytes during the call;
+        // `CFDataCreate` copies them into CF-owned storage.
         let data_ptr = if bytes.is_empty() {
-            ptr::null()
+            // Non-null dangling pointer for the zero-length copy.
+            ptr::NonNull::<u8>::dangling().as_ptr()
         } else {
             bytes.as_ptr()
         };
-        // SAFETY: `data_ptr` is valid for `len` bytes.
         let ptr = unsafe { CFDataCreate(ptr::null(), data_ptr, len) };
         if ptr.is_null() {
             Err(DarwinError::System(std::io::Error::other(
@@ -418,6 +573,36 @@ mod macos_impl {
             )))
         } else {
             Ok(CfGuard::new(ptr))
+        }
+    }
+
+    /// Whether this operation must use the data-protection keychain.
+    ///
+    /// macOS silently strips `kSecAttrAccessGroup` on the legacy
+    /// file-based keychain unless
+    /// `kSecUseDataProtectionKeychain = kCFBooleanTrue` is set, so any
+    /// scoped operation (`access_group` present) — and likewise any
+    /// operation carrying an explicit accessibility class — must opt
+    /// in explicitly or it would silently hit unscoped legacy items.
+    /// The caller surfaces `-34018` (`errSecMissingEntitlement`) as
+    /// [`DarwinError::PermissionDenied`] via [`map_os_status`].
+    fn uses_data_protection_keychain(options: Option<&KeychainOptions>) -> bool {
+        options.is_some_and(|o| o.access_group.is_some() || o.accessible.is_some())
+    }
+
+    fn accessible_value(accessible: super::KeychainAccessible) -> CFTypeRef {
+        // SAFETY: `kSecAttrAccessible*` are immutable framework symbols.
+        unsafe {
+            match accessible {
+                super::KeychainAccessible::WhenUnlocked => kSecAttrAccessibleWhenUnlocked.0,
+                super::KeychainAccessible::WhenUnlockedThisDeviceOnly => {
+                    kSecAttrAccessibleWhenUnlockedThisDeviceOnly.0
+                }
+                super::KeychainAccessible::AfterFirstUnlock => kSecAttrAccessibleAfterFirstUnlock.0,
+                super::KeychainAccessible::AfterFirstUnlockThisDeviceOnly => {
+                    kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly.0
+                }
+            }
         }
     }
 
@@ -457,6 +642,9 @@ mod macos_impl {
             ERR_SEC_USER_CANCELED | ERR_SEC_INTERACTION_NOT_ALLOWED => {
                 DarwinError::InteractionRequired
             }
+            ERR_SEC_MISSING_ENTITLEMENT => DarwinError::PermissionDenied(
+                "keychain data-protection keychain requires a code-signed entitlement",
+            ),
             _ => DarwinError::System(std::io::Error::from_raw_os_error(status)),
         }
     }
@@ -519,6 +707,11 @@ mod macos_impl {
         if let Some(ref grp) = cf_group {
             unsafe { entries.push((kSecAttrAccessGroup.0, grp.as_ref())) };
         }
+        if uses_data_protection_keychain(options) {
+            unsafe {
+                entries.push((kSecUseDataProtectionKeychain.0, kCFBooleanTrue.0));
+            }
+        }
         let query = build_dict(&entries)?;
         let mut result: CFTypeRef = ptr::null();
         // SAFETY: `query` is valid CFDictionary; `result` receives +1 retained CFDataRef.
@@ -549,6 +742,8 @@ mod macos_impl {
             return Ok(Some(Zeroizing::new(Vec::new())));
         }
         // SAFETY: `CFDataGetBytePtr` points to `len_usize` valid bytes while `res_guard` is alive.
+        // The framework-owned CFData buffer itself cannot be wiped by
+        // this crate; only the Rust copy below is zeroized.
         let slice = unsafe { std::slice::from_raw_parts(ptr, len_usize) };
         Ok(Some(Zeroizing::new(slice.to_vec())))
     }
@@ -561,7 +756,9 @@ mod macos_impl {
     ) -> Result<(), DarwinError> {
         let cf_svc = cf_string(service)?;
         let cf_acct = cf_string(account)?;
-        let cf_secret = cf_data(secret)?;
+        // `CFDataCreate` copies the bytes into CF-owned storage; the
+        // caller's slice is never aliased (see `cf_data_copy`).
+        let cf_secret = cf_data_copy(secret)?;
         let cf_label = options
             .and_then(|o| o.label.as_deref())
             .map(cf_string)
@@ -592,6 +789,25 @@ mod macos_impl {
         if let Some(ref grp) = cf_group {
             unsafe { add_entries.push((kSecAttrAccessGroup.0, grp.as_ref())) };
         }
+        // Always write an explicit accessibility class on add; default
+        // is device-only/unlocked (see `KeychainAccessible` docs).
+        let accessible_on_add = options
+            .and_then(|o| o.accessible)
+            .unwrap_or(super::KeychainAccessible::WhenUnlockedThisDeviceOnly);
+        unsafe {
+            add_entries.push((kSecAttrAccessible.0, accessible_value(accessible_on_add)));
+        }
+        // Any scoped operation (access group or explicit
+        // accessibility) opts into the data-protection keychain: the
+        // legacy file keychain silently strips `kSecAttrAccessGroup`
+        // and ignores `kSecAttrAccessible`. Default unscoped saves
+        // stay on the legacy keychain so unsigned CLI processes keep
+        // working.
+        if uses_data_protection_keychain(options) {
+            unsafe {
+                add_entries.push((kSecUseDataProtectionKeychain.0, kCFBooleanTrue.0));
+            }
+        }
         let add_dict = build_dict(&add_entries)?;
         // SAFETY: `add_dict` is a valid CFDictionary.
         let status = unsafe { SecItemAdd(add_dict.as_ref(), ptr::null_mut()) };
@@ -613,9 +829,20 @@ mod macos_impl {
         if let Some(ref grp) = cf_group {
             unsafe { query_entries.push((kSecAttrAccessGroup.0, grp.as_ref())) };
         }
+        if uses_data_protection_keychain(options) {
+            unsafe {
+                query_entries.push((kSecUseDataProtectionKeychain.0, kCFBooleanTrue.0));
+            }
+        }
         let query_dict = build_dict(&query_entries)?;
 
         let mut update_entries = unsafe { vec![(kSecValueData.0, cf_secret.as_ref())] };
+        // Accessibility changes only when explicitly requested.
+        if let Some(accessible) = options.and_then(|o| o.accessible) {
+            unsafe {
+                update_entries.push((kSecAttrAccessible.0, accessible_value(accessible)));
+            }
+        }
         if let Some(ref lbl) = cf_label {
             unsafe { update_entries.push((kSecAttrLabel.0, lbl.as_ref())) };
         }
@@ -655,6 +882,11 @@ mod macos_impl {
         if let Some(ref grp) = cf_group {
             unsafe { entries.push((kSecAttrAccessGroup.0, grp.as_ref())) };
         }
+        if uses_data_protection_keychain(options) {
+            unsafe {
+                entries.push((kSecUseDataProtectionKeychain.0, kCFBooleanTrue.0));
+            }
+        }
         let query = build_dict(&entries)?;
         // SAFETY: `query` is a valid CFDictionary.
         let status = unsafe { SecItemDelete(query.as_ref()) };
@@ -689,6 +921,11 @@ mod macos_impl {
         }
         if let Some(ref grp) = cf_group {
             unsafe { entries.push((kSecAttrAccessGroup.0, grp.as_ref())) };
+        }
+        if uses_data_protection_keychain(options) {
+            unsafe {
+                entries.push((kSecUseDataProtectionKeychain.0, kCFBooleanTrue.0));
+            }
         }
         let query = build_dict(&entries)?;
         let mut result: CFTypeRef = ptr::null();

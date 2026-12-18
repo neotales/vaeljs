@@ -1044,6 +1044,11 @@
         return s !== undefined && (s.reader !== null || s.readerState !== null);
     }
 
+    function isReadableStreamOpen(stream) {
+        const s = getReadableState(stream);
+        return s !== undefined && s.state === "readable";
+    }
+
     function cancelReadableStreamInternal(stream, reason) {
         const s = getReadableState(stream);
         if (!s) {
@@ -1056,6 +1061,7 @@
         markReadableStreamDisturbed,
         isReadableStreamDisturbed,
         isReadableStreamLocked,
+        isReadableStreamOpen,
         cancelReadableStreamInternal,
     });
 

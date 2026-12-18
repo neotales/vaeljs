@@ -2208,3 +2208,68 @@ if (imported) throw new Error("otel importable");
 "#)
     .unwrap();
 }
+
+/// Lite FreeBSD `AbortSignal` brand hook without `vael-fs`: the
+/// sealed `signalState` hook is stored on `VaelState` whenever
+/// `node-compat` is enabled, and validation never reads a mutable
+/// global. Compiled only in the no-`vael-fs` feature union; in
+/// default builds (`vael-fs` on) this test is cfg'd out.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "vael-freebsd",
+    feature = "node-compat",
+    not(feature = "vael-fs"),
+    not(feature = "virtual-fs")
+))]
+#[test]
+fn freebsd_abort_signal_brand_hook_without_vael_fs() {
+    run(
+        r#"
+        const rc = await import("vael:freebsd/rc");
+        async function startErr(signal) {
+            try { await rc.start("sshd", { signal }); return null; }
+            catch (e) { return e; }
+        }
+        // Genuine, non-aborted signal is accepted (brand-check
+        // passes; on a non-FreeBSD host dispatch then fails with
+        // VAEL_UNSUPPORTED_PLATFORM, never a TypeError).
+        const c = new AbortController();
+        const okErr = await startErr(c.signal);
+        if (!okErr || okErr instanceof TypeError) {
+            throw new Error("genuine AbortSignal must be accepted, got " + okErr);
+        }
+        if (okErr.code !== "VAEL_UNSUPPORTED_PLATFORM") {
+            throw new Error("expected unsupported-platform dispatch, got " + okErr.code);
+        }
+        // Genuine aborted signal yields AbortError.
+        const c2 = new AbortController();
+        c2.abort();
+        const abortedErr = await startErr(c2.signal);
+        if (!abortedErr || abortedErr.code !== "AbortError") {
+            throw new Error("aborted AbortSignal must yield AbortError, got " + abortedErr);
+        }
+        // Forged/Proxy/plain-object signals fail closed (TypeError).
+        const fakes = [
+            Object.create(AbortSignal.prototype),
+            { aborted: false },
+            new Proxy(new AbortController().signal, {}),
+        ];
+        for (const fake of fakes) {
+            const err = await startErr(fake);
+            if (!err || !(err instanceof TypeError)) {
+                throw new Error("forged AbortSignal must fail closed with TypeError, got " + err);
+            }
+        }
+        // Replacing the mutable AbortSignal global afterwards must
+        // not affect validation (no global is read).
+        const realSignal = globalThis.AbortSignal;
+        try { globalThis.AbortSignal = class {}; } catch {}
+        const afterErr = await startErr(c.signal);
+        try { globalThis.AbortSignal = realSignal; } catch {}
+        if (!afterErr || afterErr instanceof TypeError) {
+            throw new Error("genuine AbortSignal must work after global replacement, got " + afterErr);
+        }
+        "#,
+    )
+    .unwrap();
+}

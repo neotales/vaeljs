@@ -5,8 +5,9 @@ use vaeljs_std::http::{
     DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_COOKIES, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_PATH_BYTES,
     DEFAULT_MAX_PATH_SEGMENTS, DEFAULT_MAX_ROUTES, HttpCoreError, HttpCoreErrorCode, RouteMatch,
     Router, SameSite, SetCookie, format_set_cookie, mime_type_for_path, parse_cookies,
-    parse_cookies_with_limit, resolve_static_file, resolve_static_relative_path,
-    validate_header_name, validate_header_value,
+    parse_cookies_with_limit, resolve_static_file, resolve_static_file_with_dotfiles,
+    resolve_static_relative_path, resolve_static_relative_path_with_dotfiles, validate_header_name,
+    validate_header_value,
 };
 
 #[test]
@@ -205,13 +206,22 @@ fn router_percent_decodes_and_rejects_invalid_encodings() {
     router.add("GET /users/{id}", 1).unwrap();
     router.add("GET /files/{path...}", 2).unwrap();
 
-    // Space, UTF-8, literal '+', and %2F within a single param segment.
+    // Space, UTF-8, and literal '+' decode. Encoded separators and traversal
+    // tokens are rejected so a single-segment param cannot smuggle a path.
     assert_eq!(
-        router.match_route("GET", "/users/alice%20caf%C3%A9+1%2F2"),
+        router.match_route("GET", "/users/alice%20caf%C3%A9+1"),
         RouteMatch::Matched {
             handler_id: 1,
-            params: vec![("id".to_owned(), "alice café+1/2".to_owned())],
+            params: vec![("id".to_owned(), "alice café+1".to_owned())],
         }
+    );
+    assert_eq!(
+        router.match_route("GET", "/users/alice%2Fadmin"),
+        RouteMatch::NotFound
+    );
+    assert_eq!(
+        router.match_route("GET", "/users/..%2Fadmin"),
+        RouteMatch::NotFound
     );
 
     // Multi-segment wildcard percent-decoding and trailing slash empty wildcard.
@@ -649,11 +659,11 @@ fn cookies_parse_format_and_reject_injection() {
 
     assert_eq!(
         format_set_cookie(&SetCookie::new("s", "1").same_site(SameSite::Lax)).unwrap(),
-        "s=1; SameSite=Lax"
+        "s=1; HttpOnly; SameSite=Lax"
     );
     assert_eq!(
         format_set_cookie(&SetCookie::new("s", "1").same_site(SameSite::Strict)).unwrap(),
-        "s=1; SameSite=Strict"
+        "s=1; HttpOnly; SameSite=Strict"
     );
 
     // SameSite=None requires Secure.
@@ -714,4 +724,42 @@ fn policy_constants_and_header_validation() {
         let err = validate_header_value(bad_val).unwrap_err();
         assert_eq!(err.code(), HttpCoreErrorCode::InvalidHeader);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn static_resolvers_reject_in_root_symlink_aliases_to_dotfiles() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join(".env"), b"SECRET").unwrap();
+    fs::create_dir(root.path().join(".hidden")).unwrap();
+    fs::write(root.path().join(".hidden/inside.txt"), b"hidden").unwrap();
+    symlink(root.path().join(".env"), root.path().join("alias.txt")).unwrap();
+    symlink(root.path().join(".hidden"), root.path().join("sub")).unwrap();
+
+    // File alias -> dotfile is rejected by every path-only resolver.
+    for err in [
+        resolve_static_file(root.path(), "/alias.txt", None).unwrap_err(),
+        resolve_static_file_with_dotfiles(root.path(), "/alias.txt", None, false).unwrap_err(),
+        resolve_static_relative_path(root.path(), "alias.txt", None).unwrap_err(),
+        resolve_static_relative_path_with_dotfiles(root.path(), "alias.txt", None, false)
+            .unwrap_err(),
+    ] {
+        assert_eq!(err.code(), HttpCoreErrorCode::InvalidPath);
+    }
+
+    // Directory alias -> dot-directory is rejected the same way.
+    let err = resolve_static_file(root.path(), "/sub/inside.txt", None).unwrap_err();
+    assert_eq!(err.code(), HttpCoreErrorCode::InvalidPath);
+    let err = resolve_static_relative_path(root.path(), "sub/inside.txt", None).unwrap_err();
+    assert_eq!(err.code(), HttpCoreErrorCode::InvalidPath);
+
+    // Explicitly allowing dotfiles permits the same canonical targets.
+    let allowed = resolve_static_file_with_dotfiles(root.path(), "/alias.txt", None, true).unwrap();
+    assert_eq!(allowed.size, 6);
+    let allowed =
+        resolve_static_relative_path_with_dotfiles(root.path(), "sub/inside.txt", None, true)
+            .unwrap();
+    assert_eq!(allowed.size, 6);
 }

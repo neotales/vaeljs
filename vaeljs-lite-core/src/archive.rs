@@ -232,18 +232,34 @@ fn read_uint8_copy_bounded<'js>(
     type_msg: &str,
     max_bytes: u64,
 ) -> Result<std::result::Result<Vec<u8>, ArchiveError>> {
-    with_uint8_array_bytes(ctx, value, type_msg, |slice| {
+    // Report failures as pure-Rust errors from inside the callback;
+    // construct the JS RangeError only after `with_uint8_array_bytes`
+    // returns and the `&[u8]` borrow has ended.
+    enum CopyBytesError {
+        Limit(ArchiveError),
+        AllocFailed,
+    }
+    let copied = with_uint8_array_bytes(ctx, value, type_msg, |slice| {
         if (slice.len() as u64) > max_bytes {
-            return Ok(Err(ArchiveError::LimitExceeded {
+            return Ok(Err(CopyBytesError::Limit(ArchiveError::LimitExceeded {
                 reason: format!("entry data exceeds limit of {max_bytes} bytes"),
-            }));
+            })));
         }
         let mut out = Vec::new();
-        out.try_reserve_exact(slice.len())
-            .map_err(|_| Exception::throw_range(ctx, "byte buffer exceeds allocation limit"))?;
+        if out.try_reserve_exact(slice.len()).is_err() {
+            return Ok(Err(CopyBytesError::AllocFailed));
+        }
         out.extend_from_slice(slice);
         Ok(Ok(out))
-    })
+    })?;
+    match copied {
+        Ok(bytes) => Ok(Ok(bytes)),
+        Err(CopyBytesError::Limit(err)) => Ok(Err(err)),
+        Err(CopyBytesError::AllocFailed) => Err(Exception::throw_range(
+            ctx,
+            "byte buffer exceeds allocation limit",
+        )),
+    }
 }
 
 fn opt_bool<'js>(ctx: &Ctx<'js>, val: &Value<'js>, target: &mut bool, msg: &str) -> Result<()> {

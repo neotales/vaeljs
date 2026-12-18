@@ -12,6 +12,111 @@ use super::Win32Error;
 pub const MAX_REG_VALUE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum subkeys or values returned by an enumeration call.
 pub const MAX_REG_ENUM_ENTRIES: usize = 65_536;
+/// Maximum cumulative payload bytes across all values returned by a
+/// single [`list_values`] enumeration call (`16 MiB`).
+pub const MAX_REG_LIST_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative decoded subkey-name bytes across a single
+/// subkey enumeration call (`4 MiB`), charged in addition to the
+/// [`MAX_REG_ENUM_ENTRIES`] count cap.
+pub const MAX_ENUM_NAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Validates `REG_MULTI_SZ` items for writing: `REG_MULTI_SZ` is a
+/// NUL-terminated string sequence terminated by an EMPTY string, so
+/// an empty element cannot be represented (it would silently
+/// truncate the list at that point). Empty elements are rejected.
+///
+/// # Errors
+///
+/// Returns [`Win32Error::InvalidArgument`] on an empty element.
+pub fn validate_multi_sz_items(items: &[String]) -> Result<(), Win32Error> {
+    if items.iter().any(|item| item.is_empty()) {
+        return Err(Win32Error::InvalidArgument(
+            "REG_MULTI_SZ elements must not be empty (empty string is the list terminator)"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Maximum elements in a `REG_MULTI_SZ` value, matching the
+/// reader-side decode cap (`MAX_MULTI_SZ_ELEMENTS`, also
+/// `MAX_MULTI_SZ_ENTRIES` in the JS bindings) so raw writes cannot
+/// smuggle past the read limits.
+pub const MAX_MULTI_SZ_ENTRIES: usize = 16_384;
+
+/// Validates raw `REG_MULTI_SZ` UTF-16LE bytes for the raw-value
+/// write path, so `set_value_raw` cannot bypass MULTI_SZ
+/// validation: the byte length must be even, the data must end
+/// with the empty-string terminator (a final NUL unit after the
+/// last element's NUL, or the sole NUL unit for an empty list),
+/// no element may be empty before that terminator (an
+/// embedded empty element / double-NUL before the final
+/// terminator would silently truncate the list), the element
+/// count must not exceed [`MAX_MULTI_SZ_ENTRIES`], and every
+/// UTF-16 unit sequence must be strictly valid (no lone
+/// surrogates — `decode_utf16` must succeed for every element,
+/// matching what the reader can decode).
+///
+/// # Errors
+///
+/// Returns [`Win32Error::InvalidArgument`] on any malformed input
+/// and [`Win32Error::LimitExceeded`] when the element cap is
+/// exceeded.
+pub fn validate_raw_multi_sz_bytes(bytes: &[u8]) -> Result<(), Win32Error> {
+    let invalid = |msg: &str| Win32Error::InvalidArgument(msg.to_owned());
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(invalid("odd byte length for REG_MULTI_SZ data"));
+    }
+    if chunks.is_empty() {
+        return Err(invalid("REG_MULTI_SZ data must not be empty"));
+    }
+    let mut element_start = 0usize;
+    let mut element_count: usize = 0;
+    let mut terminated = false;
+    for (idx, pair) in chunks.iter().enumerate() {
+        if u16::from_le_bytes(*pair) != 0 {
+            continue;
+        }
+        if idx == element_start {
+            // Empty string: only valid as the FINAL terminator, at
+            // the very last unit (covers the empty-list sole NUL).
+            if idx != chunks.len() - 1 {
+                return Err(invalid(
+                    "REG_MULTI_SZ elements must not be empty (empty string is the list terminator)",
+                ));
+            }
+            terminated = true;
+            break;
+        }
+        element_count += 1;
+        if element_count > MAX_MULTI_SZ_ENTRIES {
+            return Err(Win32Error::LimitExceeded(
+                "REG_MULTI_SZ element count exceeds limit".to_owned(),
+            ));
+        }
+        // Strict UTF-16 validity for this element (lone surrogates
+        // rejected; no lossy replacement on the write path).
+        for decoded in std::char::decode_utf16(
+            chunks[element_start..idx]
+                .iter()
+                .map(|p| u16::from_le_bytes(*p)),
+        ) {
+            if decoded.is_err() {
+                return Err(invalid(
+                    "REG_MULTI_SZ contains an unpaired UTF-16 surrogate",
+                ));
+            }
+        }
+        element_start = idx + 1;
+    }
+    if !terminated {
+        return Err(invalid(
+            "REG_MULTI_SZ data must end with the empty-string terminator",
+        ));
+    }
+    Ok(())
+}
 
 /// Predefined Win32 registry root hives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -147,6 +252,8 @@ pub enum RegType {
     Dword,
     /// `REG_QWORD` (64-bit little-endian unsigned integer).
     Qword,
+    /// Any other `REG_*` type, preserved verbatim (see [`RegValue::Raw`]).
+    Raw,
 }
 
 /// Typed registry value payload.
@@ -164,6 +271,15 @@ pub enum RegValue {
     Dword(u32),
     /// `REG_QWORD` 64-bit unsigned integer.
     Qword(u64),
+    /// Unrecognized `REG_*` type preserved byte-for-byte with its raw
+    /// type code, so read-modify-write round-trips losslessly instead
+    /// of mutating e.g. `REG_LINK` into `REG_BINARY`.
+    Raw {
+        /// Original `REG_VALUE_TYPE` code.
+        raw_type: u32,
+        /// Raw payload bytes.
+        bytes: Vec<u8>,
+    },
 }
 
 impl RegValue {
@@ -177,6 +293,27 @@ impl RegValue {
             Self::Binary(_) => RegType::Binary,
             Self::Dword(_) => RegType::Dword,
             Self::Qword(_) => RegType::Qword,
+            Self::Raw { .. } => RegType::Raw,
+        }
+    }
+
+    /// Decoded in-memory byte size of this value: UTF-8 string lengths
+    /// (`MultiSz` element lengths via
+    /// [`super::decoded_multi_sz_utf8_len`]), binary payload length,
+    /// or fixed scalar width. Listing budgets
+    /// ([`MAX_REG_LIST_TOTAL_BYTES`]) charge this decoded size, NOT
+    /// the raw registry byte size, because UTF-8 expansion can make
+    /// the Rust representation larger than the raw UTF-16 payload.
+    #[must_use]
+    #[allow(dead_code)] // caller is Windows-only (`win_impl`)
+    pub(crate) fn decoded_len(&self) -> usize {
+        match self {
+            Self::Sz(s) | Self::ExpandSz(s) => s.len(),
+            Self::MultiSz(items) => super::decoded_multi_sz_utf8_len(items),
+            Self::Binary(bytes) => bytes.len(),
+            Self::Dword(_) => 4,
+            Self::Qword(_) => 8,
+            Self::Raw { bytes, .. } => bytes.len(),
         }
     }
 }
@@ -496,6 +633,13 @@ pub fn set_value(
     if let Some(n) = name {
         validate_reg_component("value_name", n)?;
     }
+    // Raw MULTI_SZ writes get the same validation as structured
+    // writes (on every platform, before any registry access).
+    if let RegValue::Raw { raw_type, bytes } = value
+        && *raw_type == 7
+    {
+        validate_raw_multi_sz_bytes(bytes)?;
+    }
     #[cfg(target_os = "windows")]
     {
         let (key, _) = win_impl::create_key(root, subkey, Rights::Write, view)?;
@@ -715,7 +859,11 @@ mod win_impl {
                     bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                 ])))
             }
-            _ => Ok(RegValue::Binary(bytes.to_vec())),
+            REG_BINARY => Ok(RegValue::Binary(bytes.to_vec())),
+            other => Ok(RegValue::Raw {
+                raw_type: other,
+                bytes: bytes.to_vec(),
+            }),
         }
     }
 
@@ -726,8 +874,12 @@ mod win_impl {
         let wide_name = name.map(to_wide_nul).transpose()?;
         let name_ptr = wide_name.as_ref().map_or(ptr::null(), Vec::as_ptr);
 
+        let max_cap = u32::try_from(MAX_REG_VALUE_BYTES).unwrap_or(u32::MAX);
         let mut buf_size: u32 = 256;
-        for _ in 0..8 {
+        // Enough doublings to walk 256 -> 16 MiB step-by-step (the
+        // HKEY_PERFORMANCE_DATA case, where the required size is
+        // undefined and must be grown into), with headroom.
+        for _ in 0..64 {
             let alloc_len = usize::try_from(buf_size).unwrap_or(MAX_REG_VALUE_BYTES);
             if alloc_len > MAX_REG_VALUE_BYTES {
                 return Err(Win32Error::LimitExceeded(
@@ -756,12 +908,21 @@ mod win_impl {
                 }
                 ERROR_FILE_NOT_FOUND => return Ok(None),
                 ERROR_MORE_DATA => {
-                    if actual_size as usize > MAX_REG_VALUE_BYTES {
+                    // `actual_size` is COMPLETELY IGNORED here: on
+                    // HKEY_PERFORMANCE_DATA Windows leaves it
+                    // undefined (it may be 0, garbage, or stale), and
+                    // trusting it would let a bogus huge value force
+                    // an oversized allocation or a bogus small value
+                    // spin forever. Growth is strictly doubling the
+                    // buffer, clamped at the cap; reaching the cap
+                    // without success is a limit error.
+                    let doubled = buf_size.saturating_mul(2).min(max_cap);
+                    if doubled <= buf_size {
                         return Err(Win32Error::LimitExceeded(
                             "registry value exceeds 16 MiB".into(),
                         ));
                     }
-                    buf_size = actual_size.max(buf_size.saturating_mul(2));
+                    buf_size = doubled;
                 }
                 other => return Err(Win32Error::from_win32(other)),
             }
@@ -797,7 +958,31 @@ mod win_impl {
                 (REG_EXPAND_SZ, out)
             }
             RegValue::MultiSz(items) => {
-                let mut out = Vec::new();
+                // Empty elements cannot be represented (the empty
+                // string is the REG_MULTI_SZ list terminator).
+                super::validate_multi_sz_items(items)?;
+                // Cumulative cap enforced BEFORE copying/encoding any
+                // element: each item costs its UTF-16 units plus a NUL,
+                // plus the final double-NUL terminator.
+                let mut total: usize = 2;
+                for item in items {
+                    let units = item.encode_utf16().count();
+                    let cost = units
+                        .checked_add(1)
+                        .and_then(|u| u.checked_mul(2))
+                        .ok_or_else(|| {
+                            Win32Error::LimitExceeded("registry value exceeds 16 MiB".into())
+                        })?;
+                    total = total.checked_add(cost).ok_or_else(|| {
+                        Win32Error::LimitExceeded("registry value exceeds 16 MiB".into())
+                    })?;
+                    if total > MAX_REG_VALUE_BYTES {
+                        return Err(Win32Error::LimitExceeded(
+                            "registry value exceeds 16 MiB".into(),
+                        ));
+                    }
+                }
+                let mut out = Vec::with_capacity(total);
                 for item in items {
                     for u in to_wide_nul(item)? {
                         out.extend_from_slice(&u.to_le_bytes());
@@ -809,6 +994,12 @@ mod win_impl {
             RegValue::Binary(b) => (REG_BINARY, b.clone()),
             RegValue::Dword(v) => (REG_DWORD, v.to_le_bytes().to_vec()),
             RegValue::Qword(v) => (REG_QWORD, v.to_le_bytes().to_vec()),
+            RegValue::Raw { raw_type, bytes } => {
+                if *raw_type == REG_MULTI_SZ {
+                    super::validate_raw_multi_sz_bytes(bytes)?;
+                }
+                (*raw_type, bytes.clone())
+            }
         };
 
         if bytes.len() > MAX_REG_VALUE_BYTES {
@@ -923,18 +1114,16 @@ mod win_impl {
     }
 
     pub(super) fn enum_keys_handle(hkey: HKEY) -> Result<Vec<String>, Win32Error> {
-        let stat = stat_handle(hkey)?;
-        let cap = usize::try_from(stat.subkey_count)
-            .unwrap_or(0)
-            .min(MAX_REG_ENUM_ENTRIES);
-        let name_cap = usize::try_from(stat.max_subkey_len)
-            .unwrap_or(255)
-            .saturating_add(2)
-            .clamp(256, 32_768);
-        let mut name_buf = vec![0u16; name_cap];
-        let mut out = Vec::with_capacity(cap);
+        // Start from a small probe buffer and grow on `ERROR_MORE_DATA`
+        // instead of paying a `RegQueryInfoKeyW` round trip per call.
+        let mut name_buf = vec![0u16; 256];
+        let mut out = Vec::new();
+        let mut total_name_bytes: usize = 0;
         let mut index = 0u32;
-        while (index as usize) < MAX_REG_ENUM_ENTRIES {
+        let mut exhausted = false;
+        // Probe one extra index so exactly MAX_REG_ENUM_ENTRIES
+        // entries succeed instead of being rejected at the boundary.
+        while (index as usize) <= MAX_REG_ENUM_ENTRIES {
             let mut len = u32::try_from(name_buf.len()).unwrap_or(u32::MAX);
             // SAFETY: `name_buf` is valid for `len` `u16` units.
             let status = unsafe {
@@ -952,10 +1141,28 @@ mod win_impl {
             match status {
                 ERROR_SUCCESS => {
                     let n = usize::try_from(len).unwrap_or(0).min(name_buf.len());
-                    out.push(String::from_utf16_lossy(&name_buf[..n]));
+                    let name = String::from_utf16_lossy(&name_buf[..n]);
+                    // Cumulative decoded-name byte cap (in addition
+                    // to the entry-count cap), charged BEFORE the
+                    // name is retained.
+                    total_name_bytes =
+                        total_name_bytes.checked_add(name.len()).ok_or_else(|| {
+                            Win32Error::LimitExceeded(
+                                "registry subkey enumeration name bytes exceed limit".into(),
+                            )
+                        })?;
+                    if total_name_bytes > super::MAX_ENUM_NAME_BYTES {
+                        return Err(Win32Error::LimitExceeded(
+                            "registry subkey enumeration name bytes exceed limit".into(),
+                        ));
+                    }
+                    out.push(name);
                     index += 1;
                 }
-                ERROR_NO_MORE_ITEMS => break,
+                ERROR_NO_MORE_ITEMS => {
+                    exhausted = true;
+                    break;
+                }
                 ERROR_MORE_DATA => {
                     let next_cap = name_buf.len().saturating_mul(2).min(32_768);
                     if next_cap <= name_buf.len() {
@@ -968,27 +1175,26 @@ mod win_impl {
                 other => return Err(Win32Error::from_win32(other)),
             }
         }
+        if !exhausted {
+            return Err(Win32Error::LimitExceeded(format!(
+                "registry subkey enumeration exceeds {MAX_REG_ENUM_ENTRIES} entries"
+            )));
+        }
         Ok(out)
     }
 
     pub(super) fn enum_values_handle(hkey: HKEY) -> Result<Vec<(String, RegValue)>, Win32Error> {
-        let stat = stat_handle(hkey)?;
-        let cap = usize::try_from(stat.value_count)
-            .unwrap_or(0)
-            .min(MAX_REG_ENUM_ENTRIES);
-        let name_cap = usize::try_from(stat.max_value_name_len)
-            .unwrap_or(255)
-            .saturating_add(2)
-            .clamp(256, 32_768);
-        let data_cap = usize::try_from(stat.max_value_len)
-            .unwrap_or(256)
-            .clamp(256, MAX_REG_VALUE_BYTES);
-        let mut name_buf = vec![0u16; name_cap];
-        let mut data_buf = vec![0u8; data_cap];
-        let mut out = Vec::with_capacity(cap);
+        // Probe buffers first; grow only on `ERROR_MORE_DATA`.
+        let mut name_buf = vec![0u16; 256];
+        let mut data_buf = vec![0u8; 256];
+        let mut out = Vec::new();
 
         let mut index = 0u32;
-        while (index as usize) < MAX_REG_ENUM_ENTRIES {
+        let mut exhausted = false;
+        let mut total_bytes: usize = 0;
+        // Probe one extra index so exactly MAX_REG_ENUM_ENTRIES
+        // entries succeed instead of being rejected at the boundary.
+        while (index as usize) <= MAX_REG_ENUM_ENTRIES {
             let mut name_len = u32::try_from(name_buf.len()).unwrap_or(u32::MAX);
             let mut data_len = u32::try_from(data_buf.len()).unwrap_or(u32::MAX);
             let mut raw_type: u32 = 0;
@@ -1010,11 +1216,48 @@ mod win_impl {
                     let n_chars = usize::try_from(name_len).unwrap_or(0).min(name_buf.len());
                     let n_bytes = usize::try_from(data_len).unwrap_or(0).min(data_buf.len());
                     let val_name = String::from_utf16_lossy(&name_buf[..n_chars]);
+                    // Incremental aggregate pre-check BEFORE decoding
+                    // this value: a worst-case decoded-size upper
+                    // bound from the still-encoded bytes (incl.
+                    // per-element MULTI_SZ descriptors) is charged
+                    // against the remaining listing budget first, so
+                    // an over-budget value is rejected without ever
+                    // allocating its decoded form.
+                    let upper =
+                        crate::win32::decoded_len_upper_bound(raw_type, &data_buf[..n_bytes]);
+                    let projected = total_bytes
+                        .saturating_add(val_name.len())
+                        .saturating_add(upper);
+                    if projected > super::MAX_REG_LIST_TOTAL_BYTES {
+                        return Err(Win32Error::LimitExceeded(format!(
+                            "registry value listing exceeds {} total bytes",
+                            super::MAX_REG_LIST_TOTAL_BYTES
+                        )));
+                    }
                     let val = decode_reg_value(raw_type, &data_buf[..n_bytes])?;
+                    // Cumulative cap across ALL enumerated values,
+                    // charged against the DECODED Rust representation
+                    // (UTF-8 name length + decoded value length), not
+                    // the raw registry byte size: UTF-8 expansion can
+                    // exceed the raw UTF-16 size, so the raw charge
+                    // would under-count retained memory. The charge
+                    // is applied before this entry is retained.
+                    total_bytes = total_bytes
+                        .saturating_add(val_name.len())
+                        .saturating_add(val.decoded_len());
+                    if total_bytes > super::MAX_REG_LIST_TOTAL_BYTES {
+                        return Err(Win32Error::LimitExceeded(format!(
+                            "registry value listing exceeds {} total bytes",
+                            super::MAX_REG_LIST_TOTAL_BYTES
+                        )));
+                    }
                     out.push((val_name, val));
                     index += 1;
                 }
-                ERROR_NO_MORE_ITEMS => break,
+                ERROR_NO_MORE_ITEMS => {
+                    exhausted = true;
+                    break;
+                }
                 ERROR_MORE_DATA => {
                     let needed_bytes = usize::try_from(data_len).unwrap_or(data_buf.len());
                     if needed_bytes > MAX_REG_VALUE_BYTES {
@@ -1035,6 +1278,11 @@ mod win_impl {
                 }
                 other => return Err(Win32Error::from_win32(other)),
             }
+        }
+        if !exhausted {
+            return Err(Win32Error::LimitExceeded(format!(
+                "registry value enumeration exceeds {MAX_REG_ENUM_ENTRIES} entries"
+            )));
         }
         Ok(out)
     }

@@ -55,6 +55,22 @@ if (imported) {
     );
 }
 
+#[test]
+fn web_globals_never_leak_http_inspect_carrier() {
+    // Lite has no `vael:http`: the private buffered-Response inspector
+    // must never appear on `globalThis` or on any bootstrap carrier.
+    run_js(
+        r#"
+if ("__vaelInspectWebResponseBody" in globalThis) {
+    throw new Error("__vaelInspectWebResponseBody must never exist on globalThis in Lite");
+}
+if (globalThis.__vaelHttpBootstrap && "inspectWebResponseBody" in globalThis.__vaelHttpBootstrap) {
+    throw new Error("inspectWebResponseBody must never be exposed on __vaelHttpBootstrap in Lite");
+}
+"#,
+    );
+}
+
 #[cfg(feature = "vael-fetch")]
 mod enabled {
     use std::collections::HashMap;
@@ -250,6 +266,279 @@ mod enabled {
 
     fn js_str(value: &str) -> String {
         serde_json::to_string(value).expect("json string")
+    }
+
+    #[test]
+    fn queued_fetches_time_out_without_deadlocking_the_worker_pool() {
+        // Regression: admission waiters used to park worker-pool
+        // threads on a condvar waiting for a permit, with the
+        // request timeout only starting once a worker finally ran
+        // the fetch. With concurrency above both the 32-permit
+        // admission cap and the worker count, that can deadlock the
+        // pool and never times out. Waiters must now queue
+        // non-blocking on the JS thread with an invocation-time
+        // deadline: every slow fetch below times out cleanly and a
+        // later fast fetch still succeeds (pool alive).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let server_handle = thread::spawn(move || {
+            while !shutdown_bg.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let req = read_http_request(&mut stream);
+                    let (body, delay): (&[u8], Duration) = if req.target.starts_with("/slow") {
+                        (b"slow-ok", Duration::from_millis(700))
+                    } else {
+                        (b"fast-ok", Duration::ZERO)
+                    };
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
+                    let reply = ScriptedReply {
+                        status: 200,
+                        reason: "OK",
+                        headers: Vec::new(),
+                        body: body.to_vec(),
+                        delay: Duration::ZERO,
+                    };
+                    let _ = write_http_reply(&mut stream, &reply);
+                    let _ = stream.shutdown(Shutdown::Both);
+                });
+            }
+        });
+        let slow_url = js_str(&format!("http://{addr}/slow"));
+        let fast_url = js_str(&format!("http://{addr}/fast"));
+        let result = std::panic::catch_unwind(move || {
+            run_js(&format!(
+                r#"
+import {{ fetch }} from "vael:fetch";
+const results = await Promise.allSettled(
+    Array.from({{ length: 48 }}, () => fetch({slow_url}, {{ allowPrivateIps: true, timeoutMs: 250 }})),
+);
+const bad = [];
+for (let i = 0; i < results.length; i += 1) {{
+    const r = results[i];
+    if (r.status !== "rejected" || !r.reason || r.reason.code !== "VAEL_FETCH_TIMEOUT") {{
+        bad.push(`${{i}}:${{r.status}}:${{r.reason && r.reason.code}}`);
+    }}
+}}
+if (bad.length > 0) {{
+    throw new Error(`queued slow fetches must all time out cleanly, got: ${{bad.slice(0, 8).join(", ")}}`);
+}}
+const after = await fetch({fast_url}, {{ allowPrivateIps: true, timeoutMs: 2000 }});
+if (after.status !== 200 || (await after.text()) !== "fast-ok") {{
+    throw new Error("worker pool deadlocked: fetch after queued timeouts failed");
+}}
+"#
+            ));
+        });
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(500));
+        let _ = server_handle.join();
+        if let Err(err) = result {
+            std::panic::resume_unwind(err);
+        }
+    }
+
+    #[test]
+    fn lite_shadowed_signal_props_cannot_suppress_cancellation() {
+        // Regression: Lite fetch must read `{ aborted, reason }`
+        // and subscribe through the private bootstrap hooks
+        // (`signalState`/`signalSubscribe` wired onto the fetch
+        // host bag), so instance-shadowed `aborted`/`reason`/
+        // `addEventListener` on a genuine `AbortSignal` can never
+        // suppress fetch/download cancellation.
+        let server = TestServer::spawn(2, |_, _| {
+            let mut reply = ScriptedReply::ok("slow-ok");
+            reply.delay = Duration::from_millis(600);
+            reply
+        });
+        let url_json = js_str(&server.url("/slow"));
+        let dir = tempdir().expect("temp dir");
+        let dest = dir.path().join("shadow-dl.bin");
+        let dest_json = js_str(dest.to_str().expect("utf8 path"));
+        run_js(&format!(
+            r#"
+import {{ fetch, download }} from "vael:fetch";
+const url = {url_json};
+function shadow(signal, fakeReason) {{
+    Object.defineProperty(signal, "aborted", {{ value: false, configurable: true }});
+    Object.defineProperty(signal, "reason", {{ value: fakeReason, configurable: true }});
+    Object.defineProperty(signal, "addEventListener", {{
+        value: () => {{ throw new Error("shadowed addEventListener must not be used"); }},
+        configurable: true,
+    }});
+    if (signal.aborted !== false || signal.reason !== fakeReason) {{
+        throw new Error("shadow did not apply; test would be vacuous");
+    }}
+}}
+// Pre-aborted + shadowed: pristine state must win.
+const ac1 = new AbortController();
+const real1 = new Error("real-pre-abort");
+ac1.abort(real1);
+shadow(ac1.signal, new Error("fake-pre-reason"));
+let caught1 = null;
+try {{ await fetch(url, {{ allowPrivateIps: true, signal: ac1.signal }}); }} catch (err) {{ caught1 = err; }}
+if (caught1 !== real1) throw new Error("pre-aborted shadowed fetch must reject with real reason, got: " + caught1);
+
+// Mid-flight fetch + shadowed before abort: pristine subscribe
+// must deliver the abort despite the shadowed addEventListener.
+const ac2 = new AbortController();
+const real2 = new Error("real-mid-abort");
+shadow(ac2.signal, new Error("fake-mid-reason"));
+const t0 = Date.now();
+setTimeout(() => ac2.abort(real2), 50);
+let caught2 = null;
+try {{ await fetch(url, {{ allowPrivateIps: true, signal: ac2.signal, timeoutMs: 5000 }}); }} catch (err) {{ caught2 = err; }}
+if (caught2 !== real2) throw new Error("mid-flight shadowed fetch must reject with real reason, got: " + caught2);
+if (Date.now() - t0 >= 600) throw new Error("mid-flight shadowed abort waited for slow server");
+
+// Mid-flight download + shadowed signal.
+const ac3 = new AbortController();
+const real3 = new Error("real-download-abort");
+shadow(ac3.signal, new Error("fake-download-reason"));
+setTimeout(() => ac3.abort(real3), 50);
+let caught3 = null;
+try {{
+    await download(url, {dest_json}, {{ allowPrivateIps: true, signal: ac3.signal, timeoutMs: 5000 }});
+}} catch (err) {{ caught3 = err; }}
+if (caught3 !== real3) throw new Error("shadowed download must reject with real reason, got: " + caught3);
+"#,
+        ));
+    }
+
+    #[test]
+    fn lite_abort_reason_never_consults_shadowed_reason_getter() {
+        // Regression: once the pristine `signalState` brand probe
+        // succeeds (non-null state), `abortReasonFrom` must return
+        // `state.reason` directly — even when it is `undefined` on
+        // an aborted `AbortSignal.any()` dependent signal (see the
+        // mid-flight case below) — and must never fall back to the
+        // shadowable public `signal.reason` getter.
+        let server = TestServer::spawn(3, |_, _| {
+            let mut reply = ScriptedReply::ok("slow-ok");
+            reply.delay = Duration::from_millis(600);
+            reply
+        });
+        let url_json = js_str(&server.url("/slow"));
+        run_js(&format!(
+            r#"
+import {{ fetch }} from "vael:fetch";
+const url = {url_json};
+const fake = new Error("fake-shadowed-reason");
+let getterCalled = false;
+function shadowReasonGetter(signal) {{
+    Object.defineProperty(signal, "reason", {{
+        configurable: true,
+        get() {{ getterCalled = true; return fake; }},
+    }});
+    const desc = Object.getOwnPropertyDescriptor(signal, "reason");
+    if (!desc || typeof desc.get !== "function") {{
+        throw new Error("shadow reason getter did not apply; test would be vacuous");
+    }}
+}}
+async function expectRejects(promise, label) {{
+    try {{ await promise; }} catch (err) {{ return err; }}
+    throw new Error(label + " fetch must reject");
+}}
+
+// Genuine pre-aborted AbortSignal + shadowed reason getter: the
+// pristine reason must win and the getter must never run.
+const ac1 = new AbortController();
+const real1 = new Error("real-pre-abort");
+ac1.abort(real1);
+shadowReasonGetter(ac1.signal);
+getterCalled = false;
+const caught1 = await expectRejects(fetch(url, {{ allowPrivateIps: true, signal: ac1.signal }}), "pre-aborted");
+if (caught1 !== real1) throw new Error("pre-aborted fetch must reject with real reason, got: " + caught1);
+if (getterCalled) throw new Error("shadowed reason getter must never be consulted (pre-aborted)");
+
+// Genuine mid-flight AbortSignal.any() whose pristine reason is
+// undefined at cancellation: shadow the SOURCE signal's public
+// `reason` getter to return undefined, so when the source aborts
+// the `any` follow closure (`markAborted(combined, source.reason)`)
+// propagates undefined into the dependent signal's pristine state
+// (aborted=true, reason=undefined). Then shadow the dependent
+// signal's `reason` with a spoofed getter. If abortReasonFrom fell
+// back to the public getter when state.reason is undefined, it
+// would consult the spoofed getter and reject with "spoofed".
+const ac2 = new AbortController();
+const anySignal = AbortSignal.any([ac2.signal]);
+if (anySignal.aborted !== false) throw new Error("precondition: fresh AbortSignal.any must not be aborted; test would be vacuous");
+const pristineReasonGet = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "reason")?.get;
+if (typeof pristineReasonGet !== "function") throw new Error("precondition: pristine AbortSignal reason getter unavailable; test would be vacuous");
+Object.defineProperty(ac2.signal, "reason", {{
+    configurable: true,
+    get() {{ return undefined; }},
+}});
+const sourceDesc = Object.getOwnPropertyDescriptor(ac2.signal, "reason");
+if (!sourceDesc || typeof sourceDesc.get !== "function") throw new Error("source shadow reason getter did not apply; test would be vacuous");
+let getterHit = false;
+Object.defineProperty(anySignal, "reason", {{
+    configurable: true,
+    get() {{ getterHit = true; return "spoofed"; }},
+}});
+const dependentDesc = Object.getOwnPropertyDescriptor(anySignal, "reason");
+if (!dependentDesc || typeof dependentDesc.get !== "function") throw new Error("shadowed dependent reason getter did not apply; test would be vacuous");
+getterHit = false;
+const real2 = new Error("real-any-abort");
+setTimeout(() => ac2.abort(real2), 50);
+const caught2 = await expectRejects(fetch(url, {{ allowPrivateIps: true, signal: anySignal, timeoutMs: 5000 }}), "AbortSignal.any");
+if (getterHit) throw new Error("shadowed reason getter must never be consulted (AbortSignal.any undefined reason)");
+const caught2Text = String(caught2 && caught2.message !== undefined ? caught2.message : caught2);
+if (caught2 === "spoofed" || caught2Text.includes("spoofed")) throw new Error("AbortSignal.any fetch must not reject with spoofed reason, got: " + caught2Text);
+if (anySignal.aborted !== true) throw new Error("precondition: AbortSignal.any must be aborted after source abort; test would be vacuous");
+if (pristineReasonGet.call(anySignal) !== undefined) throw new Error("precondition: aborted AbortSignal.any pristine reason must be undefined; test would be vacuous");
+
+"#,
+        ));
+    }
+
+    #[test]
+    fn lite_queued_timeout_message_and_url_survive_long_urls() {
+        // Regression (#5): the queued-timeout resolution reserves
+        // budget for BOTH the timeout URL copy and the formatted
+        // error message (which embeds the URL again) before
+        // allocating either, then trims to the retained message
+        // capacity — the settled error must still carry the full
+        // URL and the exact `request timed out for {url}` message.
+        let server = TestServer::spawn(40, |_, _| {
+            let mut reply = ScriptedReply::ok("slow-ok");
+            reply.delay = Duration::from_millis(700);
+            reply
+        });
+        let padding = "a".repeat(2048);
+        // Padding in the PATH: redacted URLs strip query/fragment,
+        // but keep the path verbatim.
+        let url_json = js_str(&server.url(&format!("/slow/{padding}")));
+        run_js(&format!(
+            r#"
+import {{ fetch }} from "vael:fetch";
+const url = {url_json};
+const results = await Promise.allSettled(
+    Array.from({{ length: 40 }}, () => fetch(url, {{ allowPrivateIps: true, timeoutMs: 250 }})),
+);
+for (let i = 0; i < results.length; i += 1) {{
+    const r = results[i];
+    if (r.status !== "rejected" || !r.reason || r.reason.code !== "VAEL_FETCH_TIMEOUT") {{
+        throw new Error(`queued fetch ${{i}} must time out, got: ${{r.status}}:${{r.reason && r.reason.code}}`);
+    }}
+    if (r.reason.url !== url) {{
+        throw new Error(`queued timeout url mismatch at ${{i}}: len ${{String(r.reason.url).length}} vs ${{url.length}}`);
+    }}
+    if (r.reason.message !== "request timed out for " + url) {{
+        throw new Error(`queued timeout message mismatch at ${{i}}: ${{String(r.reason.message).slice(0, 60)}}...`);
+    }}
+}}
+"#,
+        ));
     }
 
     #[test]
@@ -1785,5 +2074,183 @@ if (syncAbortOnlyErr !== abortReason) {{
         runtime
             .load_source("fetch-sync-abort-followup.js", "export const ok = 1;")
             .expect("runtime must remain clean with no leaked reactor ops");
+    }
+
+    #[test]
+    fn json_node_cap_charges_sparse_and_skipped_and_uint8array_hijack_is_inert() {
+        let server = TestServer::spawn(2, |_, _| ScriptedReply::ok(b"ok"));
+        let script = format!(
+            r#"
+const {{ fetchSync }} = Vael.getBuiltInModule("vael:fetch");
+const sparse = [];
+sparse.length = 200000;
+let sparseCode = null;
+try {{ fetchSync("https://example.com/", {{ method: "POST", json: sparse }}); }} catch (e) {{ sparseCode = e.code; }}
+if (sparseCode !== "VAEL_FETCH_INVALID_OPTION") throw new Error(`sparse cap: ${{sparseCode}}`);
+const undef = {{}};
+for (let i = 0; i < 100001; i += 1) undef[`k${{i}}`] = undefined;
+let undefCode = null;
+try {{ fetchSync("https://example.com/", {{ method: "POST", json: undef }}); }} catch (e) {{ undefCode = e.code; }}
+if (undefCode !== "VAEL_FETCH_INVALID_OPTION") throw new Error(`undefined cap: ${{undefCode}}`);
+const OrigUint8Array = globalThis.Uint8Array;
+globalThis.Uint8Array = function () {{ throw new Error("hijack"); }};
+try {{
+    const res = fetchSync("{url}", {{ allowPrivateIps: true }});
+    const bytes = res.bytes();
+    if (bytes.length !== 2 || bytes[0] !== 111 || bytes[1] !== 107) throw new Error("hijacked bytes wrong");
+}} finally {{
+    globalThis.Uint8Array = OrigUint8Array;
+}}
+"#,
+            url = server.url("/hijack")
+        );
+        run_js(&script);
+    }
+    #[test]
+    fn throwing_getter_on_option_value_preserves_original_error() {
+        // A getter invoked during option conversion (signal.aborted /
+        // addEventListener reads) throws a custom RangeError: the exact
+        // error must propagate, never be masked by a generic TypeError.
+        // Strict-string conversions likewise never invoke a value's
+        // toString at all (a throwing toString is inert and the value is
+        // rejected as a non-string TypeError).
+        run_js(
+            r#"
+const { fetchSync } = Vael.getBuiltInModule("vael:fetch");
+const url = "http://127.0.0.1:1/";
+let caught = null;
+try {
+    fetchSync(url, {
+        signal: {
+            get aborted() { throw new RangeError("custom-aborted-getter"); },
+            addEventListener() {},
+        },
+    });
+} catch (e) { caught = e; }
+if (!caught || caught.name !== "RangeError" || caught.message !== "custom-aborted-getter") {
+    throw new Error(`signal getter error not preserved: ${caught && caught.name}: ${caught && caught.message}`);
+}
+let listenerCaught = null;
+try {
+    fetchSync(url, {
+        signal: {
+            aborted: false,
+            get addEventListener() { throw new RangeError("custom-listener-getter"); },
+        },
+    });
+} catch (e) { listenerCaught = e; }
+if (!listenerCaught || listenerCaught.name !== "RangeError" || listenerCaught.message !== "custom-listener-getter") {
+    throw new Error(`listener getter error not preserved: ${listenerCaught && listenerCaught.name}: ${listenerCaught && listenerCaught.message}`);
+}
+let toStringCalled = false;
+const badHeaderValue = new String("v");
+badHeaderValue.toString = () => { toStringCalled = true; throw new RangeError("custom-tostring"); };
+let headerErr = null;
+try { fetchSync(url, { headers: { "x-a": badHeaderValue } }); } catch (e) { headerErr = e; }
+if (!headerErr || headerErr.name !== "TypeError") {
+    throw new Error(`non-string header value must be a TypeError, got ${headerErr && headerErr.name}`);
+}
+if (toStringCalled) throw new Error("strict conversion must never invoke toString");
+"#,
+        );
+    }
+
+    #[test]
+    fn many_header_pairs_referencing_one_large_string_fail_closed_before_copying() {
+        // 64 pairs all referencing ONE 8 KiB JS string cross the 64 KiB
+        // header budget after ~8 pairs: parsing must reject from the
+        // pre-copy UTF-16 lengths (+ isolate budget charge) with
+        // VAEL_FETCH_INVALID_OPTION, never reaching the network (a
+        // network attempt to 127.0.0.1:1 would surface a NETWORK code).
+        run_js(
+            r#"
+const { fetchSync } = Vael.getBuiltInModule("vael:fetch");
+const url = "http://127.0.0.1:1/pairs";
+const big = "x".repeat(8192);
+const headerPairs = [];
+const queryPairs = [];
+for (let i = 0; i < 64; i += 1) {
+    headerPairs.push(["x-big-" + i, big]);
+    queryPairs.push(["q" + i, big]);
+}
+let headerCode = null;
+try { fetchSync(url, { allowPrivateIps: true, headers: headerPairs }); }
+catch (e) { headerCode = e.code; }
+if (headerCode !== "VAEL_FETCH_INVALID_OPTION") {
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for headers, got ${headerCode}`);
+}
+let queryCode = null;
+try { fetchSync(url, { allowPrivateIps: true, query: queryPairs }); }
+catch (e) { queryCode = e.code; }
+if (queryCode !== "VAEL_FETCH_INVALID_OPTION") {
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for query, got ${queryCode}`);
+}
+let singleCode = null;
+try { fetchSync(url, { allowPrivateIps: true, headers: [["x-one", "y".repeat(70000)]] }); }
+catch (e) { singleCode = e.code; }
+if (singleCode !== "VAEL_FETCH_INVALID_OPTION") {
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for single pair, got ${singleCode}`);
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn oversized_object_form_header_and_query_keys_rejected_before_copy() {
+        // Object-form (record) headers/query: the KEY is huge (70k units
+        // > the 64 KiB pair budget). It must be rejected from its
+        // pre-copy UTF-16 length — before `atom.to_string()` copies it
+        // into Rust memory — with VAEL_FETCH_INVALID_OPTION (a network
+        // attempt to 127.0.0.1:1 would surface a NETWORK code instead).
+        run_js(
+            r#"
+const { fetchSync } = Vael.getBuiltInModule("vael:fetch");
+const url = "http://127.0.0.1:1/object-keys";
+const hugeKey = "x".repeat(70000);
+const hugeHeaders = {};
+hugeHeaders[hugeKey] = "v";
+let headerCode = null;
+try { fetchSync(url, { allowPrivateIps: true, headers: hugeHeaders }); }
+catch (e) { headerCode = e.code; }
+if (headerCode !== "VAEL_FETCH_INVALID_OPTION") {
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for oversized object header key, got ${headerCode}`);
+}
+const hugeQuery = {};
+hugeQuery["q-" + hugeKey] = "v";
+let queryCode = null;
+try { fetchSync(url, { allowPrivateIps: true, query: hugeQuery }); }
+catch (e) { queryCode = e.code; }
+if (queryCode !== "VAEL_FETCH_INVALID_OPTION") {
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for oversized object query key, got ${queryCode}`);
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn array_pair_huge_string_key_with_non_string_value_rejected_before_copy() {
+        // `[[hugeStr, 123]]`: the string key alone blows the pair
+        // budget, but the value is not a string. Parsing must throw
+        // TypeError BEFORE copying the uncapped key (the pre-copy
+        // guards cover both entries, not only the both-strings case).
+        run_js(
+            r#"
+const { fetchSync } = Vael.getBuiltInModule("vael:fetch");
+const url = "http://127.0.0.1:1/huge-key-nonstring";
+const hugeKey = "x".repeat(70000);
+let err = null;
+try { fetchSync(url, { allowPrivateIps: true, headers: [[hugeKey, 123]] }); }
+catch (e) { err = e; }
+if (!err || err.name !== "TypeError") {
+    throw new Error(`expected TypeError for huge key + non-string value, got ${err && err.name} (${err && err.code})`);
+}
+let codeErr = null;
+try { fetchSync(url, { allowPrivateIps: true, headers: [[hugeKey, "v"]] }); }
+catch (e) { codeErr = e; }
+if (!codeErr || codeErr.code !== "VAEL_FETCH_INVALID_OPTION") {
+    throw new Error(`expected VAEL_FETCH_INVALID_OPTION for huge key + string value, got ${codeErr && codeErr.name} (${codeErr && codeErr.code})`);
+}
+"#,
+        );
     }
 }

@@ -437,6 +437,8 @@ mod exec;
 mod exec_budget;
 #[cfg(feature = "vael-fetch")]
 mod fetch;
+#[cfg(feature = "vael-fetch")]
+mod fetch_backing;
 mod fs;
 mod fs_acl;
 mod host_bridge;
@@ -451,6 +453,7 @@ mod keepass;
 mod otel;
 #[cfg(feature = "vael-s3")]
 mod s3;
+mod utf8_view;
 // The transport-backed loader for the private JSR resolver. `Runtime::new` does
 // not install it, so a public `jsr:` import requires the remote-loading opt-in.
 // The engine-neutral JSR core, remote transport, cache, and GitHub parser live
@@ -488,6 +491,18 @@ mod path;
     feature = "vael-unix",
     feature = "vael-linux",
     feature = "vael-darwin",
+    feature = "vael-darwin-plist",
+    feature = "vael-freebsd",
+    feature = "vael-os-facades",
+    feature = "vael-win32",
+    feature = "vael-win32-pe"
+))]
+mod plain_object;
+#[cfg(any(
+    feature = "vael-unix",
+    feature = "vael-linux",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-freebsd",
     feature = "vael-os-facades"
 ))]
@@ -509,6 +524,8 @@ mod uuid;
 mod web_platform;
 #[cfg(feature = "vael-win32")]
 mod win32;
+#[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+mod win32_pe;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 pub mod worker_threads;
 

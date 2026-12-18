@@ -30,6 +30,26 @@ declare module "vael:linux/systemd" {
   export type SystemdScope = "system" | "user";
 
   /**
+   * Per-call options for `systemctl` invocations.
+   *
+   * Note on timeouts: on expiry the `systemctl` client program is
+   * killed, which does **not** cancel a job already queued in PID 1.
+   * Lifecycle verbs (`start`, `restart`, ...) may therefore still
+   * converge after a `"VAEL_LINUX_TIMEOUT"` error; re-check unit
+   * state instead of assuming failure.
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export interface SystemctlOptions {
+    /**
+     * Deadline in milliseconds (default 30000; `0` disables).
+     *
+     * @since 0.0.0-alpha.8
+     */
+    timeoutMs?: number;
+  }
+
+  /**
    * Unit summary row parsed from `systemctl list-units`.
    *
    * @since 0.0.0-alpha.8
@@ -164,7 +184,12 @@ declare module "vael:linux/systemd" {
    *
    * Resolves to `false` when `$NOTIFY_SOCKET` is unset, or `true` when sent.
    *
-   * @param state Systemd notify key/value lines (for example `"READY=1"`).
+   * @param state A single `KEY=VALUE` assignment (`KEY` matches
+   *   `[A-Z][A-Z0-9_]*`), e.g. `"READY=1"`. Non-assignment lines,
+   *   empty lines, embedded newlines, and control characters are
+   *   rejected with `"VAEL_LINUX_INVALID_INPUT"` so untrusted text
+   *   cannot forge extra keys (`READY`, `WATCHDOG`, `MAINPID`, ...).
+   *   Use `notifyRaw` for caller-controlled multi-line payloads.
    * @returns Promise resolving to `true` if sent, `false` if `$NOTIFY_SOCKET` is unset.
    * @throws {TypeError} when `state` is not a string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
@@ -187,7 +212,7 @@ declare module "vael:linux/systemd" {
   /**
    * Synchronously send an `sd_notify` state payload over `$NOTIFY_SOCKET`.
    *
-   * @param state Systemd notify key/value lines.
+   * @param state `KEY=VALUE` lines (see `notify`).
    * @returns `true` if sent, `false` if `$NOTIFY_SOCKET` is unset.
    * @throws {TypeError} when `state` is not a string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
@@ -205,6 +230,53 @@ declare module "vael:linux/systemd" {
    * @since 0.0.0-alpha.8
    */
   export function notifySync(state: string): boolean;
+
+  /**
+   * Asynchronously send a raw `sd_notify` payload without
+   * `KEY=VALUE` validation (only NUL/length checks apply). Prefer
+   * `notify` unless the caller intentionally needs arbitrary
+   * multi-line state.
+   *
+   * @param state Raw notify payload.
+   * @returns Promise resolving to `true` if sent, `false` if
+   *   `$NOTIFY_SOCKET` is unset.
+   * @throws {TypeError} when `state` is not a string.
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
+   *   `"VAEL_LINUX_INVALID_INPUT"`, `"VAEL_LINUX_NOT_FOUND"`,
+   *   `"VAEL_LINUX_PERMISSION_DENIED"`, or `"VAEL_LINUX_SYSTEM"`.
+   *
+   * @example
+   * ```ts
+   * import { notifyRaw } from "vael:linux/systemd";
+   *
+   * console.log(await notifyRaw("READY=1\nSTATUS=Listening"));
+   * ```
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export function notifyRaw(state: string): Promise<boolean>;
+
+  /**
+   * Synchronously send a raw `sd_notify` payload without
+   * `KEY=VALUE` validation. See `notifyRaw`.
+   *
+   * @param state Raw notify payload.
+   * @returns `true` if sent, `false` if `$NOTIFY_SOCKET` is unset.
+   * @throws {TypeError} when `state` is not a string.
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
+   *   `"VAEL_LINUX_INVALID_INPUT"`, `"VAEL_LINUX_NOT_FOUND"`,
+   *   `"VAEL_LINUX_PERMISSION_DENIED"`, or `"VAEL_LINUX_SYSTEM"`.
+   *
+   * @example
+   * ```ts
+   * import { notifyRawSync } from "vael:linux/systemd";
+   *
+   * console.log(notifyRawSync("READY=1"));
+   * ```
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export function notifyRawSync(state: string): boolean;
 
   /**
    * Asynchronously send `"READY=1"` over `$NOTIFY_SOCKET`.
@@ -461,7 +533,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function list(scope: SystemdScope): Promise<readonly SystemdUnitSummary[]>;
+  export function list(scope: SystemdScope, options?: SystemctlOptions): Promise<readonly SystemdUnitSummary[]>;
 
   /**
    * Synchronously list systemd units in `scope` (`systemctl list-units`).
@@ -485,7 +557,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function listSync(scope: SystemdScope): readonly SystemdUnitSummary[];
+  export function listSync(scope: SystemdScope, options?: SystemctlOptions): readonly SystemdUnitSummary[];
 
   /**
    * Asynchronously query detailed unit properties (`systemctl show`).
@@ -512,7 +584,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function unitStatus(scope: SystemdScope, unit: string): Promise<SystemdUnitStatus>;
+  export function unitStatus(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<SystemdUnitStatus>;
 
   /**
    * Synchronously query detailed unit properties (`systemctl show`).
@@ -539,14 +611,18 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function unitStatusSync(scope: SystemdScope, unit: string): SystemdUnitStatus;
+  export function unitStatusSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): SystemdUnitStatus;
 
   /**
    * Asynchronously check whether `unit` is active (`systemctl is-active`).
    *
    * @param scope `"system"` or `"user"`.
    * @param unit Validated systemd unit name.
-   * @returns Promise resolving to `true` if active, `false` otherwise.
+   * @returns Promise resolving to `true` if active, `false` only for
+   *   a genuinely inactive unit (exit code 3). Bus/auth failures
+   *   reject with `"VAEL_LINUX_PERMISSION_DENIED"` /
+   *   `"VAEL_LINUX_UNAVAILABLE"` instead of reporting `false`;
+   *   unknown units reject with `"VAEL_LINUX_NOT_FOUND"`.
    * @throws {TypeError} when `scope` is not `"system"` or `"user"`, or `unit`
    *   is not a string.
    * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
@@ -565,7 +641,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function isActive(scope: SystemdScope, unit: string): Promise<boolean>;
+  export function isActive(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<boolean>;
 
   /**
    * Synchronously check whether `unit` is active (`systemctl is-active`).
@@ -591,7 +667,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function isActiveSync(scope: SystemdScope, unit: string): boolean;
+  export function isActiveSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): boolean;
 
   /**
    * Asynchronously check whether `unit` is enabled (`systemctl is-enabled`).
@@ -617,7 +693,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function isEnabled(scope: SystemdScope, unit: string): Promise<boolean>;
+  export function isEnabled(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<boolean>;
 
   /**
    * Synchronously check whether `unit` is enabled (`systemctl is-enabled`).
@@ -643,7 +719,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function isEnabledSync(scope: SystemdScope, unit: string): boolean;
+  export function isEnabledSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): boolean;
 
   /**
    * Asynchronously start `unit` (`systemctl start`).
@@ -669,7 +745,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function start(scope: SystemdScope, unit: string): Promise<void>;
+  export function start(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<void>;
 
   /**
    * Synchronously start `unit` (`systemctl start`).
@@ -695,7 +771,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function startSync(scope: SystemdScope, unit: string): void;
+  export function startSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): void;
 
   /**
    * Asynchronously stop `unit` (`systemctl stop`).
@@ -721,7 +797,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function stop(scope: SystemdScope, unit: string): Promise<void>;
+  export function stop(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<void>;
 
   /**
    * Synchronously stop `unit` (`systemctl stop`).
@@ -747,7 +823,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function stopSync(scope: SystemdScope, unit: string): void;
+  export function stopSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): void;
 
   /**
    * Asynchronously restart `unit` (`systemctl restart`).
@@ -773,7 +849,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function restart(scope: SystemdScope, unit: string): Promise<void>;
+  export function restart(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<void>;
 
   /**
    * Synchronously restart `unit` (`systemctl restart`).
@@ -799,7 +875,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function restartSync(scope: SystemdScope, unit: string): void;
+  export function restartSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): void;
 
   /**
    * Asynchronously reload `unit` (`systemctl reload`).
@@ -825,7 +901,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function reload(scope: SystemdScope, unit: string): Promise<void>;
+  export function reload(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<void>;
 
   /**
    * Synchronously reload `unit` (`systemctl reload`).
@@ -851,7 +927,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function reloadSync(scope: SystemdScope, unit: string): void;
+  export function reloadSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): void;
 
   /**
    * Asynchronously enable `unit` (`systemctl enable`).
@@ -877,7 +953,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function enable(scope: SystemdScope, unit: string): Promise<void>;
+  export function enable(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<void>;
 
   /**
    * Synchronously enable `unit` (`systemctl enable`).
@@ -903,7 +979,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function enableSync(scope: SystemdScope, unit: string): void;
+  export function enableSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): void;
 
   /**
    * Asynchronously disable `unit` (`systemctl disable`).
@@ -929,7 +1005,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function disable(scope: SystemdScope, unit: string): Promise<void>;
+  export function disable(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<void>;
 
   /**
    * Synchronously disable `unit` (`systemctl disable`).
@@ -955,7 +1031,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function disableSync(scope: SystemdScope, unit: string): void;
+  export function disableSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): void;
 
   /**
    * Asynchronously reload the systemd manager unit definitions
@@ -979,7 +1055,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function daemonReload(scope: SystemdScope): Promise<void>;
+  export function daemonReload(scope: SystemdScope, options?: SystemctlOptions): Promise<void>;
 
   /**
    * Synchronously reload the systemd manager unit definitions
@@ -1003,7 +1079,7 @@ declare module "vael:linux/systemd" {
    *
    * @since 0.0.0-alpha.8
    */
-  export function daemonReloadSync(scope: SystemdScope): void;
+  export function daemonReloadSync(scope: SystemdScope, options?: SystemctlOptions): void;
 
   /**
    * Pure parser for `systemctl show` `Key=Value` output.

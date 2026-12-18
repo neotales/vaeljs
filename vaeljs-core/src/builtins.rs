@@ -277,6 +277,12 @@ const LINUX_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/linux.js")
 const DARWIN_REGISTRY_TOKEN: &str = "// __VAEL_DARWIN_REGISTRY_ENTRIES__";
 #[cfg(feature = "vael-darwin")]
 const DARWIN_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/darwin.js"), "\n)");
+#[cfg(all(feature = "vael-darwin-plist", not(feature = "vael-darwin")))]
+const DARWIN_PLIST_IMPL_SOURCE: &str = concat!(
+    "(\n",
+    include_str!("builtins/darwin-plist-factory.js"),
+    "\n)"
+);
 
 /// The marker replaced with the `freebsd` registry entries.
 const FREEBSD_REGISTRY_TOKEN: &str = "// __VAEL_FREEBSD_REGISTRY_ENTRIES__";
@@ -296,6 +302,9 @@ const WIN32_REGISTRY_TOKEN: &str = "// __VAEL_WIN32_REGISTRY_ENTRIES__";
 /// The `vael:win32/*` factory source, compiled in only when `vael-win32` is enabled.
 #[cfg(feature = "vael-win32")]
 const WIN32_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/win32.js"), "\n)");
+#[cfg(all(feature = "vael-win32-pe", not(feature = "vael-win32")))]
+const WIN32_PE_IMPL_SOURCE: &str =
+    concat!("(\n", include_str!("builtins/win32-pe-factory.js"), "\n)");
 
 const REDIS_REGISTRY_TOKEN: &str = "// __VAEL_REDIS_REGISTRY_ENTRY__";
 const NATS_REGISTRY_TOKEN: &str = "// __VAEL_NATS_REGISTRY_ENTRY__";
@@ -392,20 +401,31 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
     const {{
         Deno, ops, coreIsPromise, coreCreateTimer, coreCancelTimer, observePromise,
         print, setUnhandledRejectionHandler, eventLoopHasMoreWork, activeWorkIds,
-        defineProperty, freeze, makeError, makeRangeError, makeTypeError,
+        defineProperty, freeze, objectCreate, hasOwn, makeError, makeRangeError, makeTypeError,
         makeUint8Array, typedArrayIndexOf, typedArraySet, typedArrayByteLength,
         typedArrayToStringTag, uint8Slice, stringToLowerCase,
         os, mapGet, mapSet, mapDelete,
         weakMapGet, weakMapSet, weakMapHas, weakMapDelete,
-        weakSetAdd, weakSetHas, weakSetDelete, intrinsics,
+        weakSetAdd, weakSetHas, weakSetDelete, arrayIsArray, intrinsics,
         promiseThen, unwrapUnit, engine, getBuiltIn, getVaelChars, fetchInstrumentation,
         primordials,
         promiseHooks,
+        redisErrorSymbol: bootstrapRedisErrorSymbol,
+        reflectApply: bootstrapReflectApply,
+        promiseCtor, setCtor, weakMapCtor,
+        objectDefineProperty, objectGetOwnPropertyDescriptor, reflectOwnKeys,
+        objectGetPrototypeOf, objectProto,
+        promiseThenFn, objectHasOwnFn, finalizationRegistryUnregisterFn, finalizationRegistryRegisterFn,
+        mapForEachFn, mapSetFn, mapGetFn, mapDeleteFn, mapClearFn,
+        setAddFn, setDeleteFn, setForEachFn, setClearFn, setHasFn,
+        arrayPushFn, arrayShiftFn, arrayMapFn,
+        objectKeysFn, objectEntriesFn, stringToUpperCaseFn, promiseAllSettledFn, getOwnPropertyDescriptorFn,
+        abortSignalCtor, abortSignalAbortedGet, eventTargetAddEventListener, eventTargetRemoveEventListener,
         testIntrinsics,
-        WeakMap, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
+        WeakMap, WeakSet, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
         Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry, Proxy, RegExp,
         functionCall, registryRegister, registryUnregister, Number, String,
-        markExpandLimitError, isExpandLimitError, arrayIsArray, numberIsSafeInteger,
+        markExpandLimitError, isExpandLimitError, numberIsSafeInteger,
     }} = v;
     const makeBag = (src) => {{
         const out = Object.create(null);
@@ -516,7 +536,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-fetch")]
         "fetch" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:fetch\": (\n{FETCH_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, makeUint8Array, taByteLength: typedArrayByteLength, uint8Set: typedArraySet, typedArrayIndexOf, typedArrayToStringTag, uint8Slice, stringToLowerCase, fetchInstrumentation }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:fetch\": (\n{FETCH_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, makeUint8Array, taByteLength: typedArrayByteLength, uint8Set: typedArraySet, typedArrayIndexOf, typedArrayToStringTag, uint8Slice, stringToLowerCase, arrayIsArray, fetchInstrumentation, signalState: intrinsics.abortSignalSlot && typeof intrinsics.abortSignalSlot.signalState === \"function\" ? intrinsics.abortSignalSlot.signalState : null, signalSubscribe: intrinsics.abortSignalSlot && typeof intrinsics.abortSignalSlot.subscribe === \"function\" ? intrinsics.abortSignalSlot.subscribe : null }})) }});"
         ))),
         #[cfg(feature = "vael-s3")]
         "s3" => Some(cached_lazy_vael!(format!(
@@ -529,7 +549,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-http")]
         "http" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:http\": (\n{HTTP_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, console: getBuiltIn(\"vael:console\") }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:http\": (\n{HTTP_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, console: getBuiltIn(\"vael:console\"), intrinsics, primordials, Error, TypeError, RangeError, URIError: intrinsics.NativeURIError ?? null, String, Number, Uint8Array, WeakMap, WeakSet, Set, Promise, Array, Object, Math, JSON, Symbol, FinalizationRegistry, defineProperty, freeze, makeError, makeTypeError, makeRangeError, makeUint8Array, typedArrayIndexOf, typedArraySet, typedArrayByteLength, typedArrayToStringTag, uint8Slice, stringToLowerCase, weakMapGet, weakMapSet, weakMapHas, weakSetHas, weakSetAdd, weakSetDelete, promiseThen, functionCall, registryRegister, registryUnregister, httpBootstrap: typeof __vaelHttpBootstrap === \"object\" && __vaelHttpBootstrap !== null ? __vaelHttpBootstrap : null, inspectWebResponseBody: intrinsics.httpInspectSlot && typeof intrinsics.httpInspectSlot.inspectWebResponseBody === \"function\" ? intrinsics.httpInspectSlot.inspectWebResponseBody : null, WebResponse: intrinsics.httpResponseCtor ?? null, setTimeoutFn: intrinsics.httpSetTimeoutFn ?? null, clearTimeoutFn: intrinsics.httpClearTimeoutFn ?? null }})) }});"
         ))),
         #[cfg(feature = "vael-template")]
         "template" => Some(cached_lazy_vael!(format!(
@@ -548,6 +568,10 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         "darwin" => Some(cached_lazy_vael!(format!(
             "const m = (\n{DARWIN_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:darwin/keychain\": m.keychain, \"vael:darwin/launchd\": m.launchd, \"vael:darwin/plist\": m.plist }});"
         ))),
+        #[cfg(all(feature = "vael-darwin-plist", not(feature = "vael-darwin")))]
+        "darwin-plist" => Some(cached_lazy_vael!(format!(
+            "const m = (\n{DARWIN_PLIST_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:darwin/plist\": m.plist }});"
+        ))),
         #[cfg(feature = "vael-freebsd")]
         "freebsd" => Some(cached_lazy_vael!(format!(
             "const m = (\n{FREEBSD_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:freebsd/jails\": m.jails, \"vael:freebsd/rc\": m.rc }});"
@@ -558,7 +582,11 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-win32")]
         "win32" => Some(cached_lazy_vael!(format!(
-            "const m = (\n{WIN32_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:win32/accounts\": m.accounts, \"vael:win32/cred\": m.cred, \"vael:win32/env\": m.env, \"vael:win32/pe\": m.pe, \"vael:win32/registry\": m.registry, \"vael:win32/scheduler\": m.scheduler, \"vael:win32/service\": m.service, \"vael:win32/shortcut\": m.shortcut }});"
+            "const m = (\n{WIN32_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, FinalizationRegistry, registryRegister, registryUnregister }}));\nreturn makeBag({{ __proto__: null, \"vael:win32/accounts\": m.accounts, \"vael:win32/cred\": m.cred, \"vael:win32/env\": m.env, \"vael:win32/pe\": m.pe, \"vael:win32/registry\": m.registry, \"vael:win32/scheduler\": m.scheduler, \"vael:win32/service\": m.service, \"vael:win32/shortcut\": m.shortcut }});"
+        ))),
+        #[cfg(all(feature = "vael-win32-pe", not(feature = "vael-win32")))]
+        "win32-pe" => Some(cached_lazy_vael!(format!(
+            "const m = (\n{WIN32_PE_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:win32/pe\": m.pe }});"
         ))),
         #[cfg(feature = "vael-redis")]
         "redis" => Some(cached_lazy_vael!(format!(
@@ -623,6 +651,10 @@ pub fn op_vael_load_factory<'s, 'i>(
             "unknown or disabled built-in module group: {group}"
         )));
     };
+    // The private Redis error-envelope symbol reaches the facade only
+    // through the frozen bootstrap `vaelEnv` bag (captured once in
+    // `vael.js` via the one-shot `op_vael_redis_take_error_symbol`);
+    // `globalThis` is never read or written here.
     eval_static_v8(scope, src, group).map_err(JsErrorBox::generic)
 }
 
@@ -1031,6 +1063,8 @@ fn build_lazy_factories_init() -> String {
     }
     if cfg!(feature = "vael-darwin") {
         out.push_str("        registerLazy(\"darwin\", [\"vael:darwin/keychain\", \"vael:darwin/launchd\", \"vael:darwin/plist\"]);\n");
+    } else if cfg!(feature = "vael-darwin-plist") {
+        out.push_str("        registerLazy(\"darwin-plist\", [\"vael:darwin/plist\"]);\n");
     }
     if cfg!(feature = "vael-freebsd") {
         out.push_str(
@@ -1044,6 +1078,8 @@ fn build_lazy_factories_init() -> String {
     }
     if cfg!(feature = "vael-win32") {
         out.push_str("        registerLazy(\"win32\", [\"vael:win32/accounts\", \"vael:win32/cred\", \"vael:win32/env\", \"vael:win32/pe\", \"vael:win32/registry\", \"vael:win32/scheduler\", \"vael:win32/service\", \"vael:win32/shortcut\"]);\n");
+    } else if cfg!(feature = "vael-win32-pe") {
+        out.push_str("        registerLazy(\"win32-pe\", [\"vael:win32/pe\"]);\n");
     }
     if cfg!(feature = "vael-redis") {
         out.push_str("        registerLazy(\"redis\", [\"vael:redis\"]);\n");
@@ -1242,6 +1278,8 @@ fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
         })),
         DARWIN_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-darwin") {
             "[\"vael:darwin/keychain\", null],\n             [\"vael:darwin/launchd\", null],\n             [\"vael:darwin/plist\", null],"
+        } else if cfg!(feature = "vael-darwin-plist") {
+            "[\"vael:darwin/plist\", null],"
         } else {
             ""
         })),
@@ -1266,6 +1304,8 @@ fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
         }
         WIN32_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-win32") {
             "[\"vael:win32/accounts\", null],\n             [\"vael:win32/cred\", null],\n             [\"vael:win32/env\", null],\n             [\"vael:win32/pe\", null],\n             [\"vael:win32/registry\", null],\n             [\"vael:win32/scheduler\", null],\n             [\"vael:win32/service\", null],\n             [\"vael:win32/shortcut\", null],"
+        } else if cfg!(feature = "vael-win32-pe") {
+            "[\"vael:win32/pe\", null],"
         } else {
             ""
         })),
@@ -1980,9 +2020,9 @@ const DARWIN_KEYCHAIN_MODULE: &str = include_str!("builtins/darwin-keychain.esm.
 pub(crate) const DARWIN_LAUNCHD_SPECIFIER: &str = "vael:darwin/launchd";
 #[cfg(feature = "vael-darwin")]
 const DARWIN_LAUNCHD_MODULE: &str = include_str!("builtins/darwin-launchd.esm.js");
-#[cfg(feature = "vael-darwin")]
+#[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
 pub(crate) const DARWIN_PLIST_SPECIFIER: &str = "vael:darwin/plist";
-#[cfg(feature = "vael-darwin")]
+#[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
 const DARWIN_PLIST_MODULE: &str = include_str!("builtins/darwin-plist.esm.js");
 
 #[cfg(feature = "vael-freebsd")]
@@ -2045,9 +2085,9 @@ const WIN32_CRED_MODULE: &str = include_str!("builtins/win32-cred.esm.js");
 pub(crate) const WIN32_ENV_SPECIFIER: &str = "vael:win32/env";
 #[cfg(feature = "vael-win32")]
 const WIN32_ENV_MODULE: &str = include_str!("builtins/win32-env.esm.js");
-#[cfg(feature = "vael-win32")]
+#[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
 pub(crate) const WIN32_PE_SPECIFIER: &str = "vael:win32/pe";
-#[cfg(feature = "vael-win32")]
+#[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
 const WIN32_PE_MODULE: &str = include_str!("builtins/win32-pe.esm.js");
 #[cfg(feature = "vael-win32")]
 pub(crate) const WIN32_REGISTRY_SPECIFIER: &str = "vael:win32/registry";
@@ -2158,7 +2198,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("darwin/keychain", DARWIN_KEYCHAIN_SPECIFIER),
     #[cfg(feature = "vael-darwin")]
     ("darwin/launchd", DARWIN_LAUNCHD_SPECIFIER),
-    #[cfg(feature = "vael-darwin")]
+    #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
     ("darwin/plist", DARWIN_PLIST_SPECIFIER),
     #[cfg(feature = "vael-db")]
     ("db", DB_SPECIFIER),
@@ -2262,7 +2302,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("win32/cred", WIN32_CRED_SPECIFIER),
     #[cfg(feature = "vael-win32")]
     ("win32/env", WIN32_ENV_SPECIFIER),
-    #[cfg(feature = "vael-win32")]
+    #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
     ("win32/pe", WIN32_PE_SPECIFIER),
     #[cfg(feature = "vael-win32")]
     ("win32/registry", WIN32_REGISTRY_SPECIFIER),
@@ -2333,7 +2373,7 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         DARWIN_KEYCHAIN_SPECIFIER => Some(DARWIN_KEYCHAIN_MODULE),
         #[cfg(feature = "vael-darwin")]
         DARWIN_LAUNCHD_SPECIFIER => Some(DARWIN_LAUNCHD_MODULE),
-        #[cfg(feature = "vael-darwin")]
+        #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
         DARWIN_PLIST_SPECIFIER => Some(DARWIN_PLIST_MODULE),
         #[cfg(feature = "vael-db")]
         DB_SPECIFIER => Some(DB_MODULE),
@@ -2449,7 +2489,7 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         WIN32_CRED_SPECIFIER => Some(WIN32_CRED_MODULE),
         #[cfg(feature = "vael-win32")]
         WIN32_ENV_SPECIFIER => Some(WIN32_ENV_MODULE),
-        #[cfg(feature = "vael-win32")]
+        #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
         WIN32_PE_SPECIFIER => Some(WIN32_PE_MODULE),
         #[cfg(feature = "vael-win32")]
         WIN32_REGISTRY_SPECIFIER => Some(WIN32_REGISTRY_MODULE),

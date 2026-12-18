@@ -4,13 +4,10 @@ function createVaelDarwin(deps) {
     "use strict";
 
     const ops = deps.ops;
-    const makeError = Error;
-    const makeTypeError = TypeError;
-    const makeRangeError = RangeError;
-    const freeze = Object.freeze;
-    const defineProperty = Object.defineProperty;
-    const objectCreate = Object.create;
-    const hasOwn = Object.hasOwn;
+    // `freeze`, `defineProperty`, `objectCreate`, `hasOwn`, `makeError`,
+    // `makeTypeError`, and `makeRangeError` are bootstrap-injected by the
+    // lazy-factory wrapper; never shadow them with mutable `Object.*`
+    // reads (DARWIN-08).
 
     function defineOwn(target, key, value, enumerable, writable) {
         defineProperty(target, key, {

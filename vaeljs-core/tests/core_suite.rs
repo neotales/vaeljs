@@ -87,6 +87,8 @@ mod os_dirs;
 mod otel;
 #[path = "core_suite/path.rs"]
 mod path;
+#[path = "core_suite/plain_object.rs"]
+mod plain_object;
 #[cfg(feature = "test-support")]
 #[path = "core_suite/remote.rs"]
 mod remote;

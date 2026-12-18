@@ -53,7 +53,11 @@ declare module "vael:fetch" {
     | "VAEL_FETCH_NETWORK"
     | "VAEL_FETCH_IO"
     | "VAEL_FETCH_INVALID_UTF8"
-    | "VAEL_FETCH_INVALID_JSON";
+    | "VAEL_FETCH_INVALID_JSON"
+    | "VAEL_FETCH_CANCELLED"
+    | "VAEL_FETCH_BUSY"
+    | "VAEL_FETCH_LIMIT"
+    | "VAEL_FETCH_ABORTED";
 
   /**
    * Supported HTTP request methods accepted by `FetchOptions.method`.
@@ -208,6 +212,33 @@ declare module "vael:fetch" {
      */
     allowPrivateIps?: boolean;
 
+    /** Follow `https:` to `http:` redirects. Default `false`. */
+    allowInsecureRedirects?: boolean;
+
+    /** Bounded idle pool and a 30s SSRF-filtered DNS cache. Default `false`. */
+    keepAlive?: boolean;
+
+    /** `"follow"` (default), `"manual"`, or `"error"`. */
+    redirect?: "follow" | "manual" | "error";
+
+    /** PEM trust anchors. Verification stays mandatory. */
+    tlsCaPemPath?: string;
+
+    /** PEM client certificate chain. Requires `tlsClientKeyPemPath`. */
+    tlsClientCertPemPath?: string;
+
+    /** PEM client private key. Requires `tlsClientCertPemPath`. */
+    tlsClientKeyPemPath?: string;
+
+    /**
+     * HTTP(S) proxy URL. HTTPS uses CONNECT (TLS end-to-end). The proxy host
+     * is SSRF-checked unless `allowPrivateIps` is set.
+     */
+    proxy?: string;
+
+    /** Cancels the in-flight request. Already-aborted signals reject immediately. */
+    signal?: AbortSignal;
+
     /**
      * Custom `User-Agent` header value, or `null` to omit the default
      * `vaeljs/<version>` header.
@@ -321,10 +352,15 @@ declare module "vael:fetch" {
     bytes(): Uint8Array;
 
     /**
-     * Decode `body` as strict UTF-8 text.
+     * Decode `body` as text, honouring a supported `Content-Type`
+     * `charset` parameter when one is present: `iso-8859-1`/`latin1`
+     * bodies decode byte-to-code-point, `windows-1252`/`cp1252` bodies
+     * use the WHATWG windows-1252 table, and absent, `utf-8`, or
+     * unrecognized/unsupported charsets (for example `utf-16le`)
+     * fall back to strict UTF-8, per the stdlib charset decoder.
      *
-     * @returns Decoded UTF-8 response body string.
-     * @throws {FetchError} with code `"VAEL_FETCH_INVALID_UTF8"` if `body` is not valid UTF-8.
+     * @returns Decoded response body string.
+     * @throws {FetchError} with code `"VAEL_FETCH_INVALID_UTF8"` if the body is not valid under the applicable charset (strict UTF-8 for the fallback cases above).
      * @example
      * ```ts
      * import { fetch } from "vael:fetch";
@@ -426,6 +462,33 @@ declare module "vael:fetch" {
      * @since 0.0.0-alpha.2
      */
     allowPrivateIps?: boolean;
+
+    /** Follow `https:` to `http:` redirects. Default `false`. */
+    allowInsecureRedirects?: boolean;
+
+    /** Bounded idle pool and a 30s SSRF-filtered DNS cache. Default `false`. */
+    keepAlive?: boolean;
+
+    /** `"follow"` (default), `"manual"`, or `"error"`. */
+    redirect?: "follow" | "manual" | "error";
+
+    /** PEM trust anchors. Verification stays mandatory. */
+    tlsCaPemPath?: string;
+
+    /** PEM client certificate chain. Requires `tlsClientKeyPemPath`. */
+    tlsClientCertPemPath?: string;
+
+    /** PEM client private key. Requires `tlsClientCertPemPath`. */
+    tlsClientKeyPemPath?: string;
+
+    /**
+     * HTTP(S) proxy URL. HTTPS uses CONNECT (TLS end-to-end). The proxy host
+     * is SSRF-checked unless `allowPrivateIps` is set.
+     */
+    proxy?: string;
+
+    /** Cancels the in-flight download. Already-aborted signals reject immediately. */
+    signal?: AbortSignal;
 
     /**
      * Custom `User-Agent` header value, or `null` to omit the default
@@ -536,7 +599,7 @@ declare module "vael:fetch" {
    * @param options Optional request method, headers, query, body, and limits.
    * @returns Promise resolving to the buffered `FetchResponse`.
    * @throws {TypeError} on wrong argument types.
-   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, timeout, redirect limit, body limit, or network error.
+   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_BUSY"`, `"VAEL_FETCH_LIMIT"`, `"VAEL_FETCH_CANCELLED"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, timeout, redirect limit, body limit, admission overflow, isolate byte budget, abort/`signal.reason`, or network error.
    * @example
    * ```ts
    * import { fetch } from "vael:fetch";
@@ -573,7 +636,7 @@ declare module "vael:fetch" {
    * @param options Optional request method, headers, query, body, and limits.
    * @returns Buffered `FetchResponse`.
    * @throws {TypeError} on wrong argument types.
-   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, timeout, redirect limit, body limit, or network error.
+   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_BUSY"`, `"VAEL_FETCH_LIMIT"`, `"VAEL_FETCH_CANCELLED"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, timeout, redirect limit, body limit, admission overflow, isolate byte budget, abort/`signal.reason`, or network error.
    * @example
    * ```ts
    * import { fetchSync } from "vael:fetch";
@@ -610,7 +673,7 @@ declare module "vael:fetch" {
    * @param options Optional headers, timeout, size limit, SHA-256 digest, overwrite, and progress callback.
    * @returns Promise resolving to `DownloadResult` metadata.
    * @throws {TypeError} on wrong argument types.
-   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_HTTP_STATUS"`, `"VAEL_FETCH_CHECKSUM_MISMATCH"`, `"VAEL_FETCH_ALREADY_EXISTS"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, non-2xx status, checksum mismatch, existing target, or I/O error.
+   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_HTTP_STATUS"`, `"VAEL_FETCH_CHECKSUM_MISMATCH"`, `"VAEL_FETCH_ALREADY_EXISTS"`, `"VAEL_FETCH_BUSY"`, `"VAEL_FETCH_LIMIT"`, `"VAEL_FETCH_CANCELLED"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, non-2xx status, checksum mismatch, existing target, admission overflow, isolate byte budget, abort/`signal.reason`, or I/O error.
    * @example
    * ```ts
    * import { download } from "vael:fetch";
@@ -655,7 +718,7 @@ declare module "vael:fetch" {
    * @param options Optional headers, timeout, size limit, SHA-256 digest, overwrite, and progress callback.
    * @returns `DownloadResult` metadata.
    * @throws {TypeError} on wrong argument types.
-   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_HTTP_STATUS"`, `"VAEL_FETCH_CHECKSUM_MISMATCH"`, `"VAEL_FETCH_ALREADY_EXISTS"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, non-2xx status, checksum mismatch, existing target, or I/O error.
+   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_HTTP_STATUS"`, `"VAEL_FETCH_CHECKSUM_MISMATCH"`, `"VAEL_FETCH_ALREADY_EXISTS"`, `"VAEL_FETCH_BUSY"`, `"VAEL_FETCH_LIMIT"`, `"VAEL_FETCH_CANCELLED"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, non-2xx status, checksum mismatch, existing target, admission overflow, isolate byte budget, abort/`signal.reason`, or I/O error.
    * @example
    * ```ts
    * import { downloadSync } from "vael:fetch";

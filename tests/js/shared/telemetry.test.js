@@ -628,6 +628,1074 @@ test("vael:fetch auto-instrumentation: enable-before-import, async child span, h
     }
 });
 
+test("vael:fetch tracing never overwrites a caller-supplied traceparent", async () => {
+    const http = await import("node:http");
+    const seen = [];
+    const server = http.createServer((req, res) => {
+        seen.push(req.url);
+        res.statusCode = 200;
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+        let rejected = false;
+        try {
+            await fetch(`${allowedOrigin}/caller-bad`, {
+                allowPrivateIps: true,
+                headers: { traceparent: "bad\r\nvalue" },
+            });
+        } catch {
+            rejected = true;
+        }
+        assert.ok(rejected, "caller-supplied malformed traceparent must be rejected, not overwritten");
+        assert.strictEquals(seen.length, 0, "no request reached the server");
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch tracing injects traceparent when options omitted entirely", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push(req.headers);
+        res.statusCode = 200;
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+        // NO options argument at all: the wrapper must still inject
+        // traceHeaders into a fresh options object (SSRF-private-IP
+        // allowance is the only thing the omitted bag would have carried,
+        // so this fetch is expected to be SSRF-blocked at the network
+        // layer AFTER the traced options were built — assert the span ran
+        // and the block is the SSRF code, proving the undefined-options
+        // path built a valid traced request instead of bailing unchanged).
+        let errorCode = null;
+        try {
+            await fetch(`${allowedOrigin}/no-options`);
+        } catch (err) {
+            errorCode = err && err.code;
+        }
+        assert.strictEquals(
+            errorCode,
+            "VAEL_FETCH_SSRF_BLOCKED",
+            `no-options fetch must reach native validation, got ${errorCode}`,
+        );
+        const child = memory.spans.find((s) => s.name === "vael:fetch");
+        assert.ok(child, "traced fetch span recorded for no-options fetch");
+        // Contrast: an explicitly-passed invalid options value (`null`)
+        // must bail unchanged and be rejected by native validation as a
+        // TypeError — only the omitted (`undefined`) case gets the fresh
+        // traced options object.
+        let nullRejected = false;
+        try {
+            await fetch(`${allowedOrigin}/null-options`, null);
+        } catch (err) {
+            nullRejected = err && err.name === "TypeError";
+        }
+        assert.ok(nullRejected, "explicit null options must be rejected by native validation");
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch tracing cannot overwrite caller traceparent when Array.prototype.push is poisoned", async () => {
+    const http = await import("node:http");
+    const seen = [];
+    const server = http.createServer((req, res) => {
+        seen.push(req.url);
+        res.statusCode = 200;
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+        const realPush = Array.prototype.push;
+        let rejected = false;
+        try {
+            // Silently-dropping push: if caller-trace tracking relied on
+            // `callerTraceNames.push(...)`, the caller's malformed
+            // traceparent would be forgotten and tracing would overwrite
+            // it with a valid one, letting the request through.
+            Array.prototype.push = function () { return this.length; };
+            try {
+                await fetch(`${allowedOrigin}/caller-bad-push-poisoned`, {
+                    allowPrivateIps: true,
+                    headers: { traceparent: "bad\r\nvalue" },
+                });
+            } finally {
+                Array.prototype.push = realPush;
+            }
+        } catch {
+            rejected = true;
+        }
+        assert.ok(rejected, "caller-supplied malformed traceparent must be rejected even with poisoned push");
+        assert.strictEquals(seen.length, 0, "no request reached the server");
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch trace propagation: backslash authority trick cannot leak headers to a non-allowlisted origin", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/plain");
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    // Only `localhost` is allowlisted. The attack URL puts a backslash
+    // before `@localhost`: the native URL parser (like WHATWG for
+    // special schemes) treats `\` as an authority delimiter and
+    // connects to 127.0.0.1, while a naive originOf that scans past
+    // `\` to the `@` would misread the origin as the allowlisted
+    // localhost origin and leak traceparent/tracestate to 127.0.0.1.
+    const allowedOrigin = `http://localhost:${port}`;
+    const attackUrl = `http://127.0.0.1:${port}\\@localhost:${port}/backslash`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+
+        // Positive control: the genuinely allowlisted origin does
+        // receive the injected traceparent.
+        const controlRes = await fetch(`${allowedOrigin}/allowed`, { allowPrivateIps: true });
+        assert.strictEquals(controlRes.status, 200);
+        assert.strictEquals(await controlRes.text(), "ok");
+        const controlReq = seenHeaders.find((h) => h.url.startsWith("/allowed"));
+        assert.ok(controlReq && controlReq.headers.traceparent, "allowlisted origin received traceparent (control)");
+
+        // Explicit options: the backslash attack must reach the real
+        // (127.0.0.1) origin WITHOUT any trace headers.
+        const attackRes = await fetch(attackUrl, { allowPrivateIps: true });
+        assert.strictEquals(attackRes.status, 200, "native parser connected to 127.0.0.1");
+        assert.strictEquals(await attackRes.text(), "ok");
+        const attackReq = seenHeaders.find((h) => h.url.includes("localhost"));
+        assert.ok(attackReq, `server captured the backslash attack request, saw ${JSON.stringify(seenHeaders.map((h) => h.url))}`);
+        assert.strictEquals(attackReq.headers.traceparent, undefined, "no traceparent leaked via backslash authority trick");
+        assert.strictEquals(attackReq.headers.tracestate, undefined, "no tracestate leaked via backslash authority trick");
+
+        // Options omitted entirely: still no leak — the request is
+        // SSRF-blocked on the private target before any network I/O,
+        // and no further request (let alone a traced one) is made.
+        const seenBefore = seenHeaders.length;
+        let errorCode = null;
+        try {
+            await fetch(attackUrl);
+        } catch (err) {
+            errorCode = err && err.code;
+        }
+        assert.strictEquals(errorCode, "VAEL_FETCH_SSRF_BLOCKED", `omitted-options attack must be SSRF-blocked, got ${errorCode}`);
+        assert.strictEquals(seenHeaders.length, seenBefore, "omitted-options attack made no request and received no headers");
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch trace propagation: tab/LF authority tricks never receive trace headers", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/plain");
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://localhost:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+
+        // Positive control: the genuinely allowlisted origin receives
+        // the injected traceparent.
+        const controlRes = await fetch(`${allowedOrigin}/tab-control`, { allowPrivateIps: true });
+        assert.strictEquals(controlRes.status, 200);
+        assert.strictEquals(await controlRes.text(), "ok");
+        const controlReq = seenHeaders.find((h) => h.url.startsWith("/tab-control"));
+        assert.ok(controlReq && controlReq.headers.traceparent, "allowlisted origin received traceparent (control)");
+
+        // WHATWG URL parsing removes ASCII tab/LF/CR anywhere before
+        // parsing, so the native parser reads these as userinfo@host
+        // URLs — never as the allowlisted authority a naive scan
+        // (authority text ends at the tab) would derive. originOf
+        // fails closed on any embedded tab/LF, and the fetch layer
+        // rejects embedded credentials: either way no trace headers
+        // may be sent and no attack request may reach the server.
+        const attacks = [
+            `http://localhost:${port}\t@127.0.0.1:${port}/tab-attack`,
+            `http://localhost:${port}\n@127.0.0.1:${port}/lf-attack`,
+            `http://127.0.0.1:${port}\t@localhost:${port}/tab-reverse`,
+            `http://127.0.0.1:${port}\r@localhost:${port}/cr-reverse`,
+        ];
+        for (const attackUrl of attacks) {
+            let rejected = false;
+            try {
+                const res = await fetch(attackUrl, { allowPrivateIps: true });
+                await res.text();
+            } catch {
+                rejected = true;
+            }
+            assert.ok(rejected, `tab/LF authority trick must not complete as a traced fetch: ${JSON.stringify(attackUrl)}`);
+            assert.ok(
+                !seenHeaders.some((h) => h.headers.traceparent && !h.url.startsWith("/tab-control")),
+                "no traceparent leaked via tab/LF authority trick",
+            );
+        }
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch trace propagation: poisoned Array.prototype.includes cannot authorize propagation", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/plain");
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        // Empty allowlist: NOTHING may receive trace headers, even if
+        // guest code replaces Array.prototype.includes with () => true.
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+        const realIncludes = Array.prototype.includes;
+        let promise = null;
+        Array.prototype.includes = () => true;
+        try {
+            promise = fetch(`${allowedOrigin}/includes-poison`, { allowPrivateIps: true });
+        } finally {
+            Array.prototype.includes = realIncludes;
+        }
+        const res = await promise;
+        assert.strictEquals(res.status, 200);
+        assert.strictEquals(await res.text(), "ok");
+        const req = seenHeaders.find((h) => h.url.startsWith("/includes-poison"));
+        assert.ok(req, "server captured the includes-poisoned request");
+        assert.strictEquals(
+            req.headers.traceparent,
+            undefined,
+            "poisoned Array.prototype.includes must not authorize trace propagation with an empty allowlist",
+        );
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch trace propagation: poisoned String.prototype methods cannot spoof originOf", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/plain");
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    const deniedOrigin = `http://localhost:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+
+        // Poison the exact String.prototype methods a naive
+        // `originOf` would call on the untrusted URL, crafted so a
+        // prototype-based implementation derives the ALLOWLISTED
+        // authority for the denied `localhost` URL. `originOf` must
+        // use bootstrap-captured intrinsics only, so the denied
+        // fetch gets no traceparent and the allowed fetch still does.
+        const realSlice = String.prototype.slice;
+        const realToLowerCase = String.prototype.toLowerCase;
+        const realIndexOf = String.prototype.indexOf;
+        const realLastIndexOf = String.prototype.lastIndexOf;
+        const realCharCodeAt = String.prototype.charCodeAt;
+        async function fetchUnderPoison(url) {
+            const spoofedAuthority = `127.0.0.1:${port}`;
+            String.prototype.slice = function (start, end) {
+                if (start === 0) return "http";
+                if (start === 7) return spoofedAuthority;
+                return realSlice.call(this, start, end);
+            };
+            String.prototype.toLowerCase = () => spoofedAuthority;
+            String.prototype.indexOf = function (needle) {
+                if (needle === "://") return 4;
+                return realIndexOf.call(this, needle);
+            };
+            String.prototype.lastIndexOf = function (needle) {
+                if (needle === "@") return -1;
+                return realLastIndexOf.call(this, needle);
+            };
+            String.prototype.charCodeAt = function (i) {
+                return realCharCodeAt.call(this, i);
+            };
+            let promise;
+            try {
+                promise = fetch(url, { allowPrivateIps: true });
+            } finally {
+                String.prototype.slice = realSlice;
+                String.prototype.toLowerCase = realToLowerCase;
+                String.prototype.indexOf = realIndexOf;
+                String.prototype.lastIndexOf = realLastIndexOf;
+                String.prototype.charCodeAt = realCharCodeAt;
+            }
+            const res = await promise;
+            assert.strictEquals(res.status, 200);
+            assert.strictEquals(await res.text(), "ok");
+        }
+
+        await fetchUnderPoison(`${deniedOrigin}/string-poison-denied`);
+        const deniedReq = seenHeaders.find((h) => h.url.startsWith("/string-poison-denied"));
+        assert.ok(deniedReq, "server captured the denied fetch");
+        assert.strictEquals(
+            deniedReq.headers.traceparent,
+            undefined,
+            "poisoned String.prototype methods must not spoof originOf into matching the allowlist",
+        );
+
+        await fetchUnderPoison(`${allowedOrigin}/string-poison-allowed`);
+        const allowedReq = seenHeaders.find((h) => h.url.startsWith("/string-poison-allowed"));
+        assert.ok(allowedReq, "server captured the allowed fetch");
+        assert.ok(
+            allowedReq.headers.traceparent,
+            "allowlisted origin still receives traceparent under String.prototype poison (captured intrinsics)",
+        );
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch trace propagation: Unicode lookalike hosts never match an ASCII allowlist entry", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/plain");
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://localhost:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            // `k.example` IS allowlisted here: the Kelvin-sign URL
+            // below must still not match it (fail-closed on
+            // non-ASCII hosts — Unicode lowercasing would fold
+            // U+212A to `k`, colliding with the ASCII entry).
+            propagateTo: ["https://k.example", allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+
+        let kelvinReachedServer = false;
+        try {
+            await fetch("https://\u212A.example/kelvin", {
+                allowPrivateIps: true,
+                timeoutMs: 2000,
+            });
+        } catch {
+            // DNS/network failure expected: no local server is bound
+            // to that host. The assertion that matters is that no
+            // request reached this server with propagation.
+        }
+        kelvinReachedServer = seenHeaders.some((h) => h.url.startsWith("/kelvin"));
+        assert.strictEquals(kelvinReachedServer, false, "Kelvin-sign fetch must not reach the local server");
+
+        // Fullwidth `ｌ` (U+FF4C) in the host: the native URL parser
+        // maps it to ASCII `l`, so the request DOES reach this
+        // server via `localhost` — but `originOf` fails closed on
+        // the non-ASCII host, so no traceparent may be injected
+        // even though `http://localhost:port` is allowlisted.
+        const fullwidth = await fetch(`http://\uFF4Cocalhost:${port}/fullwidth`, {
+            allowPrivateIps: true,
+        });
+        assert.strictEquals(fullwidth.status, 200);
+        assert.strictEquals(await fullwidth.text(), "ok");
+        const fullwidthReq = seenHeaders.find((h) => h.url.startsWith("/fullwidth"));
+        assert.ok(fullwidthReq, "server captured the fullwidth-host fetch");
+        assert.strictEquals(
+            fullwidthReq.headers.traceparent,
+            undefined,
+            "non-ASCII lookalike host must fail closed, never match the ASCII localhost allowlist entry",
+        );
+
+        // Positive control: the genuine ASCII allowlisted origin
+        // still receives trace headers.
+        const control = await fetch(`${allowedOrigin}/control`, { allowPrivateIps: true });
+        assert.strictEquals(control.status, 200);
+        assert.strictEquals(await control.text(), "ok");
+        const controlReq = seenHeaders.find((h) => h.url.startsWith("/control"));
+        assert.ok(controlReq && controlReq.headers.traceparent, "allowlisted ASCII origin received traceparent (control)");
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch trace merge: over-cap caller headers pass through to native limit errors without cloning", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/plain");
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+
+        // 300 headers exceeds the native 256 cap: withTraceHeaders must
+        // not clone/lowercase them first (that allocation spike is
+        // what the cap prevents) — native validation returns the exact
+        // documented limit error and no request reaches the server.
+        const manyHeaders = [];
+        for (let i = 0; i < 300; i += 1) manyHeaders.push([`x-h-${i}`, "v"]);
+        let caught = null;
+        try {
+            await fetch(`${allowedOrigin}/too-many-headers`, {
+                allowPrivateIps: true,
+                headers: manyHeaders,
+            });
+        } catch (err) {
+            caught = err;
+        }
+        assert.ok(caught, "over-cap header count must reject");
+        assert.strictEquals(caught.code, "VAEL_FETCH_INVALID_OPTION", `expected native limit error, got ${caught.code}: ${caught.message}`);
+        assert.ok(
+            caught.message.includes("too many request headers (maximum is 256)"),
+            `native limit message must pass through untouched, got: ${caught.message}`,
+        );
+        assert.ok(!seenHeaders.some((h) => h.url.startsWith("/too-many-headers")), "no request reached the server");
+
+        // One oversized value exceeds the cumulative 64 KiB cap the
+        // same way.
+        caught = null;
+        try {
+            await fetch(`${allowedOrigin}/too-big-header`, {
+                allowPrivateIps: true,
+                headers: [["x-big", "y".repeat(70000)]],
+            });
+        } catch (err) {
+            caught = err;
+        }
+        assert.ok(caught, "over-cap header bytes must reject");
+        assert.strictEquals(caught.code, "VAEL_FETCH_INVALID_OPTION", `expected native limit error, got ${caught.code}: ${caught.message}`);
+        assert.ok(
+            caught.message.includes("request headers exceed 64 KiB limit"),
+            `native limit message must pass through untouched, got: ${caught.message}`,
+        );
+        assert.ok(!seenHeaders.some((h) => h.url.startsWith("/too-big-header")), "no request reached the server");
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch tracing header merge is immune to a poisoned Array.prototype[Symbol.iterator]", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/plain");
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+        const realIterator = Array.prototype[Symbol.iterator];
+        const poisonIterator = function () {
+            return { next: () => ({ done: true, value: undefined }) };
+        };
+        try {
+            // Caller header + trace merge under a silently-empty
+            // iterator: the index-based merge must keep `x-keep` and
+            // still inject traceparent. Poison only spans the
+            // synchronous fetch() call (where the merge runs); the
+            // promise is awaited after restoration.
+            let promise = null;
+            Array.prototype[Symbol.iterator] = poisonIterator;
+            try {
+                promise = fetch(`${allowedOrigin}/iter-keep`, {
+                    allowPrivateIps: true,
+                    headers: { "x-keep": "yes-please" },
+                });
+            } finally {
+                Array.prototype[Symbol.iterator] = realIterator;
+            }
+            const res = await promise;
+            assert.strictEquals(res.status, 200);
+            assert.strictEquals(await res.text(), "ok");
+            const kept = seenHeaders.find((h) => h.url.startsWith("/iter-keep"));
+            assert.ok(kept, "server captured the iterator-poisoned request");
+            assert.strictEquals(kept.headers["x-keep"], "yes-please", "caller header survived the poisoned iterator during trace merge");
+            assert.ok(kept.headers.traceparent, "traceparent injected despite the poisoned iterator");
+
+            // Duplicate detection under the same poison: a caller-
+            // supplied malformed traceparent must be noted (not
+            // skipped by an empty iterator), preserved untouched, and
+            // rejected by native validation instead of overwritten.
+            let rejected = false;
+            let badPromise = null;
+            Array.prototype[Symbol.iterator] = poisonIterator;
+            try {
+                badPromise = fetch(`${allowedOrigin}/iter-bad-trace`, {
+                    allowPrivateIps: true,
+                    headers: { traceparent: "bad\r\nvalue" },
+                });
+            } catch {
+                rejected = true;
+            } finally {
+                Array.prototype[Symbol.iterator] = realIterator;
+            }
+            if (!rejected && badPromise) {
+                try {
+                    await badPromise;
+                } catch {
+                    rejected = true;
+                }
+            }
+            assert.ok(rejected, "caller traceparent must be preserved and rejected even with poisoned iterator");
+            assert.ok(!seenHeaders.some((h) => h.url.startsWith("/iter-bad-trace")), "no request with overwritten traceparent reached the server");
+        } finally {
+            Array.prototype[Symbol.iterator] = realIterator;
+        }
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch span URL redacts userinfo BEFORE truncating and gates oversized URLs first", async () => {
+    const memory = new MemoryTracerProvider();
+    setTracerProvider(memory);
+    const handle = enableAutoInstrumentation({ channels: ["vael:fetch"] });
+    assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+    try {
+        const { fetch } = await import("vael:fetch");
+        // Truncating this URL to 2048 bytes BEFORE redaction would cut
+        // the text before the final `@`, leaking `secretuser:secretpass`
+        // into the span. Redaction must run first.
+        const leakyUrl = `https://secretuser:secretpass@${"a".repeat(2000)}@host/`;
+        try {
+            await fetch(leakyUrl, { allowPrivateIps: true });
+        } catch {
+            // Invalid/host-unreachable either way; the span is the subject.
+        }
+        const spanAttrs = memory.spans.map((s) => JSON.stringify(s.attributes || {}));
+        const serialized = spanAttrs.join("\n");
+        assert.ok(!serialized.includes("secretuser"), "span attributes must not leak userinfo user");
+        assert.ok(!serialized.includes("secretpass"), "span attributes must not leak userinfo password");
+
+        // Oversized URLs hit the 65,536-char gate BEFORE any scanning of
+        // raw input and become a fixed placeholder.
+        const oversizedUrl = `https://secretuser:secretpass@${"b".repeat(70000)}@host/`;
+        try {
+            await fetch(oversizedUrl, { allowPrivateIps: true });
+        } catch {
+            // Rejected by native URL limits; the span is the subject.
+        }
+        const oversized = memory.spans.find((s) => s.attributes && s.attributes.url === "[redacted:url-too-long]");
+        assert.ok(oversized, "oversized span URL replaced by the fixed redacted placeholder");
+        const serializedAfter = memory.spans.map((s) => JSON.stringify(s.attributes || {})).join("\n");
+        assert.ok(!serializedAfter.includes("secretuser"), "oversized span URL must not leak userinfo");
+        assert.ok(!serializedAfter.includes("secretpass"), "oversized span URL must not leak password");
+    } finally {
+        disableAutoInstrumentation();
+    }
+});
+
+test("vael:fetch propagateTo sparse holes never authorize via Array.prototype", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    const evilOrigin = `http://localhost:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        // Index 0 is a HOLE in the caller's array; only a poisoned
+        // `Array.prototype[0]` could fill it. The allowlist builder must
+        // check `hasOwn` before reading so the evil origin is never
+        // authorized, while the own index-1 entry still works.
+        Array.prototype[0] = evilOrigin;
+        let handle;
+        try {
+            handle = enableAutoInstrumentation({
+                channels: ["vael:fetch"],
+                propagateTo: [ , allowedOrigin],
+            });
+        } finally {
+            delete Array.prototype[0];
+        }
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+        const evilRes = await fetch(`${evilOrigin}/sparse-evil`, { allowPrivateIps: true });
+        assert.strictEquals(evilRes.status, 200);
+        assert.strictEquals(await evilRes.text(), "ok");
+        const allowedRes = await fetch(`${allowedOrigin}/sparse-allowed`, { allowPrivateIps: true });
+        assert.strictEquals(allowedRes.status, 200);
+        assert.strictEquals(await allowedRes.text(), "ok");
+
+        const evilReq = seenHeaders.find((h) => h.url.startsWith("/sparse-evil"));
+        const allowedReq = seenHeaders.find((h) => h.url.startsWith("/sparse-allowed"));
+        assert.ok(evilReq && allowedReq, "both sparse-array fetches reached the server");
+        assert.strictEquals(evilReq.headers.traceparent, undefined, "prototype-filled hole must NOT authorize evil.example origin");
+        assert.ok(allowedReq.headers.traceparent, "own allowlist entry still receives traceparent");
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch span URL redacts userinfo containing whitespace or quotes", async () => {
+    const memory = new MemoryTracerProvider();
+    setTracerProvider(memory);
+    const handle = enableAutoInstrumentation({ channels: ["vael:fetch"] });
+    assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+    try {
+        const { fetch } = await import("vael:fetch");
+        // Native fetch rejects URLs whose userinfo contains a raw
+        // space or quote, but the span is created BEFORE dispatch:
+        // the authority scan must run past both characters to the
+        // last `@` before `/` so neither credential leaks.
+        for (const leakyUrl of [
+            "https://spaceuser:p4ss with-space@host/",
+            "https://user pass:secret@host/path",
+            'https://u"a:qsecret-pw@host/',
+            'https://u"a:secret@host/path',
+            "https://o'clock:apos-pw@host/",
+        ]) {
+            try {
+                await fetch(leakyUrl, { allowPrivateIps: true });
+            } catch {
+                // Rejected either way; the span attributes are the subject.
+            }
+        }
+        const serialized = memory.spans.map((s) => JSON.stringify(s.attributes || {})).join("\n");
+        for (const marker of ["spaceuser", "p4ss with-space", "user pass", "user pass:secret", "pass:secret", "qsecret-pw", "u\"a:secret", "apos-pw", "o'clock"]) {
+            assert.ok(!serialized.includes(marker), `span attributes must not leak ${JSON.stringify(marker)}`);
+        }
+        assert.ok(serialized.includes("[REDACTED]"), "span URL userinfo replaced by the redaction marker");
+    } finally {
+        disableAutoInstrumentation();
+    }
+});
+
+test("vael:log freeform text scrubs second URL userinfo after a pathless first URL", () => {
+    const provider = new MemoryProvider({});
+    const log = createLogger({ name: "test.freeform-url", provider });
+    // The first URL has no path slash: freeform authority scanning
+    // must stop at the following whitespace so it cannot swallow
+    // the separator into the SECOND URL's `://` and skip redacting
+    // that URL's `user:secret` userinfo.
+    log.info("first https://ok.example second https://user:secret@evil.example/path");
+    const message = provider.records[0].message;
+    assert.ok(!message.includes("user:secret"), `freeform second-URL userinfo must be scrubbed, got ${message}`);
+    assert.ok(!message.includes("secret"), `freeform second-URL password must not leak, got ${message}`);
+    assert.ok(message.includes("https://ok.example"), "first URL preserved");
+    assert.ok(message.includes("[REDACTED]@evil.example"), "second URL host preserved with redacted userinfo");
+    assert.ok(message.includes("/path"), "second URL path preserved");
+});
+
+test("vael:fetch span URL scrubbing covers alternate authority spellings and quoted/space query values", async () => {
+    const memory = new MemoryTracerProvider();
+    setTracerProvider(memory);
+    const handle = enableAutoInstrumentation({ channels: ["vael:fetch"] });
+    assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+    const { fetchSync } = await import("vael:fetch");
+    try {
+        // Alternate HTTP/scheme authority spellings: after `scheme:`
+        // any leading `/`/`\` is skipped and the authority (up to the
+        // first `/`, `\`, `?`, `#`) is redacted up to its last `@`.
+        const authorityUrls = [
+            "http:user:pass@host/",
+            "https:\\\\user:pass@host/",
+            "https:/\\user:pass@host/",
+            "https:///user:pass@host/",
+        ];
+        // Sensitive query values containing whitespace/quotes must
+        // be redacted all the way to `&`/`#`, not stop at the space
+        // or quote.
+        const queryUrls = [
+            "https://example.com/?token=secret value&ok=1",
+            'https://example.com/?api_key="secret"&ok=1',
+        ];
+        for (const url of [...authorityUrls, ...queryUrls]) {
+            try {
+                fetchSync(url, { timeoutMs: 250 });
+            } catch {
+                // Parse/network rejection is expected; the span was
+                // still begun (and scrubbed) before the attempt.
+            }
+        }
+        const spanUrls = memory.spans
+            .filter((s) => s.name === "vael:fetch")
+            .map((s) => String(s.attributes.url));
+        for (const url of authorityUrls) {
+            assert.ok(
+                spanUrls.some((u) => u.includes("[REDACTED]@host")),
+                `alternate authority in ${url} must be redacted, got: ${spanUrls.join(" | ")}`,
+            );
+        }
+        for (const u of spanUrls) {
+            assert.ok(!u.includes("user:pass"), `userinfo must not leak in span url: ${u}`);
+            assert.ok(!u.includes("secret value"), `spaced query secret must not leak in span url: ${u}`);
+            assert.ok(!u.includes('"secret"'), `quoted query secret must not leak in span url: ${u}`);
+            assert.ok(!u.includes("secret"), `query secret must not leak in span url: ${u}`);
+        }
+        // Non-sensitive trailing params survive the scrub.
+        assert.ok(spanUrls.some((u) => u.includes("ok=1")), `ok=1 preserved, got: ${spanUrls.join(" | ")}`);
+    } finally {
+        disableAutoInstrumentation();
+    }
+});
+
+test("vael:fetch span URL does not treat a colon inside a query value as a scheme", async () => {
+    const memory = new MemoryTracerProvider();
+    setTracerProvider(memory);
+    const handle = enableAutoInstrumentation({ channels: ["vael:fetch"] });
+    assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+    const { fetchSync } = await import("vael:fetch");
+    try {
+        // `foo:` inside the query value of `a` is not a scheme. The
+        // single-URL authority scan runs only for a leading scheme at
+        // offset 0, so it must never eat `&token=u@` as userinfo and
+        // leave `TOPSECRET` behind; Pass 2 must redact the token value.
+        try {
+            fetchSync("https://example.com/?a=foo:bar&token=u@TOPSECRET", { timeoutMs: 250 });
+        } catch {
+            // Parse/network rejection is expected; the span was still
+            // begun (and scrubbed) before the attempt.
+        }
+        const spanUrls = memory.spans
+            .filter((s) => s.name === "vael:fetch")
+            .map((s) => String(s.attributes.url));
+        assert.ok(spanUrls.length > 0, "a vael:fetch span was recorded");
+        for (const u of spanUrls) {
+            assert.ok(!u.includes("TOPSECRET"), `query secret must not leak in span url: ${u}`);
+            assert.ok(u.includes("a=foo:bar"), `non-sensitive query value preserved in span url: ${u}`);
+            assert.ok(u.includes("token=[REDACTED]"), `token query value redacted in span url: ${u}`);
+        }
+    } finally {
+        disableAutoInstrumentation();
+    }
+});
+
+test("vael:fetch span URL scrubbing handles long schemes and & inside the path before ?", async () => {
+    const memory = new MemoryTracerProvider();
+    setTracerProvider(memory);
+    const handle = enableAutoInstrumentation({ channels: ["vael:fetch"] });
+    assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+    const { fetchSync } = await import("vael:fetch");
+    try {
+        // Regression 1: a scheme longer than 32 chars is still a valid
+        // leading scheme in single-URL mode (input bounded by
+        // `safeSpanUrl`), so its userinfo must be scrubbed.
+        // Regression 2: an `&` inside the path must not make Pass 2
+        // skip the real `?` and miss the sensitive query parameter.
+        const longSchemeUrl = "a".repeat(33) + "://user:SECRET@host/";
+        const ampPathUrl = "https://example.com/a&b?token=TOPSECRET";
+        for (const url of [longSchemeUrl, ampPathUrl]) {
+            try {
+                fetchSync(url, { timeoutMs: 250 });
+            } catch {
+                // Parse/network rejection is expected; the span was
+                // still begun (and scrubbed) before the attempt.
+            }
+        }
+        const spanUrls = memory.spans
+            .filter((s) => s.name === "vael:fetch")
+            .map((s) => String(s.attributes.url));
+        assert.ok(spanUrls.length > 0, "vael:fetch spans were recorded");
+        assert.ok(
+            spanUrls.some((u) => u.includes("a".repeat(33) + "://[REDACTED]@host/")),
+            `long-scheme userinfo must be scrubbed, got: ${spanUrls.join(" | ")}`,
+        );
+        assert.ok(
+            spanUrls.some((u) => u.includes("https://example.com/a&b?token=[REDACTED]")),
+            `token after path-& must be scrubbed, got: ${spanUrls.join(" | ")}`,
+        );
+        for (const u of spanUrls) {
+            assert.ok(!u.includes("user:SECRET"), `long-scheme userinfo must not leak in span url: ${u}`);
+            assert.ok(!u.includes("TOPSECRET"), `query secret must not leak in span url: ${u}`);
+        }
+    } finally {
+        disableAutoInstrumentation();
+    }
+});
+
+test("vael:fetch span query scrubbing survives poisoned String methods", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled");
+        const { fetch } = await import("vael:fetch");
+        // `%74oken` percent-decodes to the sensitive name `token`:
+        // redacting it requires percent-decoding + case folding,
+        // which must use ONLY bootstrap-captured primordials.
+        const poisoned = () => { throw new Error("poisoned String method must not run"); };
+        const saved = {
+            charCodeAt: String.prototype.charCodeAt,
+            toLowerCase: String.prototype.toLowerCase,
+            slice: String.prototype.slice,
+            indexOf: String.prototype.indexOf,
+            fromCharCode: String.fromCharCode,
+        };
+        let promise = null;
+        String.prototype.charCodeAt = poisoned;
+        String.prototype.toLowerCase = poisoned;
+        String.prototype.slice = poisoned;
+        String.prototype.indexOf = poisoned;
+        String.fromCharCode = poisoned;
+        try {
+            promise = fetch(`${allowedOrigin}/poison?%74oken=psecretvalue&x=1`, {
+                allowPrivateIps: true,
+            });
+        } finally {
+            String.prototype.charCodeAt = saved.charCodeAt;
+            String.prototype.toLowerCase = saved.toLowerCase;
+            String.prototype.slice = saved.slice;
+            String.prototype.indexOf = saved.indexOf;
+            String.fromCharCode = saved.fromCharCode;
+        }
+        const res = await promise;
+        assert.strictEquals(res.status, 200);
+        assert.strictEquals(await res.text(), "ok");
+        assert.ok(seenHeaders.some((h) => h.url.startsWith("/poison?")), "poisoned request reached the server");
+        const serialized = memory.spans.map((s) => JSON.stringify(s.attributes || {})).join("\n");
+        assert.ok(!serialized.includes("psecretvalue"), "percent-encoded sensitive query value must be redacted despite poisoned String methods");
+        assert.ok(serialized.includes("%74oken=[REDACTED]"), "span URL shows the redacted percent-encoded token parameter");
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
+test("vael:fetch propagateTo is a single own read and tolerates huge sparse arrays", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    const evilOrigin = `http://localhost:${port}`;
+    const traceparentFor = (path) => {
+        const hit = seenHeaders.find((h) => h.url.startsWith(path));
+        assert.ok(hit, `server captured ${path}`);
+        return hit.headers.traceparent;
+    };
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        const { fetch } = await import("vael:fetch");
+        disableAutoInstrumentation();
+
+        // 1. An INHERITED propagateTo must never authorize: only an
+        // own property of the options object counts.
+        const inheritedOpts = Object.create({ propagateTo: [allowedOrigin] });
+        inheritedOpts.channels = ["vael:fetch"];
+        enableAutoInstrumentation(inheritedOpts);
+        let res = await fetch(`${allowedOrigin}/inherited-pt`, { allowPrivateIps: true });
+        assert.strictEquals(await res.text(), "ok");
+        assert.strictEquals(traceparentFor("/inherited-pt"), undefined, "inherited propagateTo must NOT authorize propagation");
+        disableAutoInstrumentation();
+
+        // 2. A mutating getter: the value is read exactly once, so
+        // the second (evil) array a re-read would return is never
+        // consulted, while the first (allowed) array authorizes.
+        let reads = 0;
+        const getterOpts = { channels: ["vael:fetch"] };
+        Object.defineProperty(getterOpts, "propagateTo", {
+            enumerable: true,
+            configurable: true,
+            get() {
+                reads += 1;
+                return reads === 1 ? [allowedOrigin] : [evilOrigin];
+            },
+        });
+        enableAutoInstrumentation(getterOpts);
+        assert.strictEquals(reads, 1, "propagateTo getter must be read exactly once");
+        res = await fetch(`${allowedOrigin}/getter-allowed`, { allowPrivateIps: true });
+        assert.strictEquals(await res.text(), "ok");
+        assert.ok(traceparentFor("/getter-allowed"), "first-read allowlist entry still receives traceparent");
+        res = await fetch(`${evilOrigin}/getter-evil`, { allowPrivateIps: true });
+        assert.strictEquals(await res.text(), "ok");
+        assert.strictEquals(traceparentFor("/getter-evil"), undefined, "second-read evil entry must NOT authorize");
+        disableAutoInstrumentation();
+
+        // 3. A huge sparse array: enablement probes only indices
+        // `0..1024` against `length` (no `Object.keys` enumeration,
+        // no billion-step length loop). Index 0 authorizes; the
+        // index-1e9 entry is past the cap and never probed, and a
+        // custom non-index property hung on the array is ignored.
+        const sparse = [];
+        sparse[0] = allowedOrigin;
+        sparse[1_000_000_000] = evilOrigin;
+        sparse.evilKey = evilOrigin;
+        const started = Date.now();
+        enableAutoInstrumentation({ channels: ["vael:fetch"], propagateTo: sparse });
+        assert.ok(Date.now() - started < 2000, "huge sparse propagateTo must enable promptly");
+        res = await fetch(`${allowedOrigin}/sparse-huge-allowed`, { allowPrivateIps: true });
+        assert.strictEquals(await res.text(), "ok");
+        assert.ok(traceparentFor("/sparse-huge-allowed"), "index-0 sparse entry still receives traceparent");
+        res = await fetch(`${evilOrigin}/sparse-huge-evil`, { allowPrivateIps: true });
+        assert.strictEquals(await res.text(), "ok");
+        assert.strictEquals(traceparentFor("/sparse-huge-evil"), undefined, "index-1e9 entry past the 1024 cap (and non-index property) must NOT authorize");
+        assert.strictEquals(disableAutoInstrumentation(), true);
+
+        // 4. A dense >1024 array: only the first 1024 entries are
+        // checked (zero O(n) key enumeration); an evil entry at
+        // index 1024 (the first past the cap) never authorizes,
+        // while index 0 still does.
+        const dense = new Array(5000).fill("https://invalid.example");
+        dense[0] = allowedOrigin;
+        dense[1024] = evilOrigin;
+        dense[4999] = evilOrigin;
+        const denseStarted = Date.now();
+        enableAutoInstrumentation({ channels: ["vael:fetch"], propagateTo: dense });
+        assert.ok(Date.now() - denseStarted < 2000, "dense >1024 propagateTo must enable promptly");
+        res = await fetch(`${allowedOrigin}/dense-allowed`, { allowPrivateIps: true });
+        assert.strictEquals(await res.text(), "ok");
+        assert.ok(traceparentFor("/dense-allowed"), "dense index-0 entry still receives traceparent");
+        res = await fetch(`${evilOrigin}/dense-evil`, { allowPrivateIps: true });
+        assert.strictEquals(await res.text(), "ok");
+        assert.strictEquals(traceparentFor("/dense-evil"), undefined, "dense entry past the first 1024 must NOT authorize");
+        assert.strictEquals(disableAutoInstrumentation(), true);
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+});
+
 test("node:diagnostics_channel TracingChannel auto-instrumentation", async () => {
     const memory = new MemoryTracerProvider();
     setTracerProvider(memory);

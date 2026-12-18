@@ -50,7 +50,10 @@ pub mod archive;
 pub mod crypto;
 
 #[cfg(any(feature = "darwin", feature = "darwin-plist"))]
-#[cfg_attr(not(feature = "darwin"), forbid(unsafe_code))]
+// `deny` (not `forbid`) when only `darwin-plist` is enabled so the
+// plist module's single Unix atomic-write `#[allow(unsafe_code)]`
+// site can override; safe-code submodules keep their own forbids.
+#[cfg_attr(not(feature = "darwin"), deny(unsafe_code))]
 pub mod darwin;
 
 #[cfg(feature = "dotenv")]
@@ -75,6 +78,10 @@ mod fetch_socket_unix;
 
 #[cfg(all(feature = "fetch", windows, not(target_arch = "wasm32")))]
 mod fetch_socket_windows;
+
+#[cfg(all(feature = "http", windows, not(target_arch = "wasm32")))]
+#[path = "http/static_openat_windows.rs"]
+mod http_static_openat_windows;
 
 #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 #[forbid(unsafe_code)]
@@ -139,6 +146,32 @@ pub mod unix;
 #[cfg(any(feature = "win32", feature = "win32-pe"))]
 #[cfg_attr(not(feature = "win32"), forbid(unsafe_code))]
 pub mod win32;
+
+/// Returns `true` when an open Windows file handle is a regular
+/// disk file (`GetFileType(handle) == FILE_TYPE_DISK`), rejecting
+/// pipes, devices, consoles, and FIFOs consistently with the Unix
+/// `fstat` regular-file check. Lives at the crate root (only
+/// `deny(unsafe_code)` applies here, locally allow-able) so the
+/// `#[forbid(unsafe_code)]` standalone `darwin-plist` / `win32-pe`
+/// modules can call it on Windows without the `windows-sys`
+/// dependency that only the full `win32` feature enables.
+#[cfg(all(
+    windows,
+    any(feature = "win32-pe", feature = "darwin-plist"),
+    not(target_arch = "wasm32")
+))]
+#[allow(unsafe_code)]
+pub(crate) fn windows_file_is_regular_disk(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+
+    unsafe extern "C" {
+        fn GetFileType(handle: *mut std::ffi::c_void) -> u32;
+    }
+    const FILE_TYPE_DISK: u32 = 1;
+    // SAFETY: `file` is a live open handle owned by the caller;
+    // `GetFileType` only inspects the handle value.
+    unsafe { GetFileType(file.as_raw_handle().cast()) == FILE_TYPE_DISK }
+}
 
 #[cfg(all(
     doctest,

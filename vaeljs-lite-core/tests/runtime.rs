@@ -3196,3 +3196,53 @@ if (!finalReport || !finalReport.mc || !finalReport.mp || !finalReport.bc || !fi
         )
         .expect("Lite worker thread exposes MessageChannel/MessagePort/BroadcastChannel by default");
 }
+
+#[cfg(feature = "vael-darwin-plist")]
+#[test]
+fn uint8_array_reads_never_invoke_js_buffer_getters_and_reject_resizable() {
+    // Regression (Batch 2C P0): `with_uint8_array_bytes_non_shared`
+    // and `wipe_uint8_array_secret` must classify buffers with pure
+    // C API checks BEFORE capturing the raw pointer — a hostile
+    // `ArrayBuffer.prototype` getter must neither run nor detach/
+    // spoof the buffer, and a genuinely resizable backing store is
+    // rejected by both paths.
+    Runtime::new()
+        .unwrap()
+        .run_source(
+            "uint8-hostile-buffer-getters.js",
+            r#"
+const { parseBinary, encodeBinary } = await import("vael:darwin/plist");
+const keyring = await import("vael:os/keyring");
+const valid = encodeBinary({ a: 1 });
+const keys = ["resizable", "maxByteLength", "byteLength"];
+const saved = keys.map((k) => [k, Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, k)]);
+let getterCalls = 0;
+try {
+  for (const k of keys) {
+    Object.defineProperty(ArrayBuffer.prototype, k, {
+      configurable: true,
+      enumerable: false,
+      get() { getterCalls += 1; throw new Error("hostile getter invoked"); },
+    });
+  }
+  const parsed = parseBinary(valid);
+  if (parsed.a !== 1) throw new Error("parseBinary failed under hostile getters");
+  const bytes = new Uint8Array([9, 9, 9]);
+  keyring.wipeSecret(bytes);
+  if (bytes[0] !== 0 || bytes[2] !== 0) throw new Error("wipeSecret failed under hostile getters");
+  if (getterCalls !== 0) throw new Error("hostile ArrayBuffer getter invoked " + getterCalls + " times");
+} finally {
+  for (const [k, desc] of saved) {
+    if (desc) Object.defineProperty(ArrayBuffer.prototype, k, desc);
+  }
+}
+let rejected = false;
+try { parseBinary(new Uint8Array(new ArrayBuffer(8, { maxByteLength: 16 }))); } catch { rejected = true; }
+if (!rejected) throw new Error("parseBinary accepted a resizable-backed Uint8Array");
+rejected = false;
+try { keyring.wipeSecret(new Uint8Array(new ArrayBuffer(8, { maxByteLength: 16 }))); } catch { rejected = true; }
+if (!rejected) throw new Error("wipeSecret accepted a resizable-backed Uint8Array");
+"#,
+        )
+        .unwrap();
+}

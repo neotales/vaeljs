@@ -374,12 +374,124 @@ fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
     extract_tag_raw(xml, tag).map(|raw| xml_unescape(raw.trim()))
 }
 
+/// Single XML-aware lexical pass stripping `<!-- ... -->` comments
+/// AND neutralizing `<![CDATA[ ... ]]>` sections, so neither
+/// commented-out nor CDATA-quoted tags can ever be matched as real
+/// `<Command>` / `<UserId>` / `<Principals>` elements during
+/// extraction. The scanner tracks whether it is currently inside
+/// an open tag `<...>` (honoring quoted attribute values `"..."`
+/// and `'...'`):
+///
+/// * Inside an open tag, ANY raw `<` is malformed XML — including
+///   inside quoted attribute values, where XML 1.0 §2.3 forbids a
+///   literal `<` (`<Tag attr="a<b">`, `attr="a<!--b"`) — immediately
+///   rejected with `"malformed XML tag"`. This is XML-1.0-exact:
+///   `<Com<!-- -->mand>` and `<Command<!-- -->foo>` are never
+///   spliced or tolerated.
+/// * Outside tags (element content), comments and processing
+///   instructions are skipped cleanly WITHOUT inserting a space,
+///   preserving exact text (`<Command>a<!-- c -->b</Command>`
+///   yields `"ab"`). Whichever opener comes FIRST wins: a `<!--`
+///   inside CDATA is literal CDATA text, a `<![CDATA[` inside a
+///   comment/PI is text, never an opener.
+/// * CDATA content (outside tags) is XML-ESCAPED in place: tags
+///   inside it become inert text (`&lt;Command&gt;...`) that tag
+///   extraction cannot match, while a CDATA section inside a real
+///   element (e.g. `<Command><![CDATA[C:\app\svc.exe]]></Command>`)
+///   still yields its literal text through the unescape step.
+///
+/// An unclosed comment, CDATA section or PI is malformed XML and
+/// rejected.
+///
+/// # Errors
+///
+/// Returns [`Win32Error::InvalidArgument`] (`"malformed XML tag"`)
+/// on a comment/PI/CDATA opener inside an open tag, or on an
+/// unclosed comment/CDATA/PI section.
+fn strip_xml_comments_and_cdata(xml: &str) -> Result<String, Win32Error> {
+    // Single linear pass over the bytes: every terminator search
+    // jumps the cursor strictly forward, so the whole pass is
+    // O(n) with zero quadratic rescanning.
+    let bytes = xml.as_bytes();
+    let mut out = String::with_capacity(xml.len());
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+    let mut in_tag = false;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rest = &bytes[i..];
+            if in_tag {
+                // XML 1.0 §2.3: raw `<` is forbidden inside quoted
+                // attribute values too — ANY `<` while in_tag (in or
+                // out of quotes) is a malformed tag.
+                return Err(Win32Error::InvalidArgument("malformed XML tag".to_owned()));
+            }
+            if rest.starts_with(b"<!--") {
+                // Comment in element content: skip WITHOUT a space
+                // (exact text preserved: `a<!-- c -->b` -> `ab`).
+                out.push_str(&xml[last_copied..i]);
+                let Some(end_rel) = xml[i + 4..].find("-->") else {
+                    return Err(Win32Error::InvalidArgument(
+                        "invalid Task Scheduler XML: unclosed XML comment".to_owned(),
+                    ));
+                };
+                i += 4 + end_rel + 3;
+                last_copied = i;
+            } else if rest.starts_with(b"<![CDATA[") {
+                // CDATA: content XML-escaped in place (inert text).
+                out.push_str(&xml[last_copied..i]);
+                let Some(end_rel) = xml[i + 9..].find("]]>") else {
+                    return Err(Win32Error::InvalidArgument(
+                        "invalid Task Scheduler XML: unclosed CDATA section".to_owned(),
+                    ));
+                };
+                let content_end = i + 9 + end_rel;
+                out.push_str(&xml_escape(&xml[i + 9..content_end]));
+                i = content_end + 3;
+                last_copied = i;
+            } else if rest.starts_with(b"<?") {
+                // PI / XML declaration in element content: skip
+                // WITHOUT a space; a literal `<!--` or `<![CDATA[`
+                // inside is PI text, never an opener.
+                out.push_str(&xml[last_copied..i]);
+                let Some(end_rel) = xml[i + 2..].find("?>") else {
+                    return Err(Win32Error::InvalidArgument(
+                        "invalid Task Scheduler XML: unclosed processing instruction".to_owned(),
+                    ));
+                };
+                i += 2 + end_rel + 2;
+                last_copied = i;
+            } else {
+                // Ordinary tag open.
+                in_tag = true;
+                quote = None;
+                i += 1;
+            }
+        } else if in_tag {
+            match quote {
+                Some(q) if bytes[i] == q => quote = None,
+                Some(_) => {}
+                None if bytes[i] == b'"' || bytes[i] == b'\'' => quote = Some(bytes[i]),
+                None if bytes[i] == b'>' => in_tag = false,
+                None => {}
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&xml[last_copied..]);
+    Ok(out)
+}
+
 /// Parses a Windows Task Scheduler XML definition into [`ScheduledTaskInfo`].
 ///
 /// # Errors
 ///
 /// Returns [`Win32Error::InvalidArgument`] if `xml` exceeds
-/// [`MAX_TASK_XML_BYTES`] or does not contain a `<Task` root element.
+/// [`MAX_TASK_XML_BYTES`], contains an unclosed XML comment/CDATA section, or
+/// does not contain a `<Task` root element.
 pub fn parse_task_xml(name: &str, xml: &str) -> Result<ScheduledTaskInfo, Win32Error> {
     let canonical_name = validate_task_name(name)?;
     if xml.len() > MAX_TASK_XML_BYTES {
@@ -387,6 +499,13 @@ pub fn parse_task_xml(name: &str, xml: &str) -> Result<ScheduledTaskInfo, Win32E
             "task XML exceeds 1 MiB limit".to_owned(),
         ));
     }
+    // Strip XML comments and neutralize CDATA sections BEFORE
+    // extracting any tags (single lexical pass): a
+    // commented-out or CDATA-quoted `<Principals>`/`<UserId>`/
+    // `<Command>` must never override the real values.
+    let stripped = strip_xml_comments_and_cdata(xml)?;
+    let raw_xml_owned = xml.to_owned();
+    let xml = stripped.as_str();
     if !xml.contains("<Task") {
         return Err(Win32Error::InvalidArgument(
             "invalid Task Scheduler XML: missing <Task> element".to_owned(),
@@ -412,7 +531,7 @@ pub fn parse_task_xml(name: &str, xml: &str) -> Result<ScheduledTaskInfo, Win32E
         user_id,
         enabled,
         run_level_highest,
-        raw_xml: xml.to_owned(),
+        raw_xml: raw_xml_owned,
     })
 }
 
@@ -624,9 +743,10 @@ pub fn set_enabled(name: &str, enabled: bool) -> Result<(), Win32Error> {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 mod win_impl {
-    use std::fs::{self, OpenOptions};
-    use std::io::{Read as _, Write};
+    use std::fs;
+    use std::io::Read as _;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -636,25 +756,58 @@ mod win_impl {
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    struct TempXmlFile(PathBuf);
+    /// Cleanup guard for the private staging directory and the staged
+    /// XML file inside it. Armed immediately upon directory creation
+    /// (and updated immediately upon file creation, before any write),
+    /// so every failure path removes both.
+    struct StagingGuard {
+        dir: PathBuf,
+        file: Option<PathBuf>,
+    }
 
-    impl Drop for TempXmlFile {
+    impl Drop for StagingGuard {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
+            if let Some(ref f) = self.file {
+                let _ = fs::remove_file(f);
+            }
+            let _ = fs::remove_dir(&self.dir);
         }
+    }
+
+    /// A staged task XML file plus the SAME handle used to write and
+    /// verify it, kept open while `schtasks.exe` reads the file. The
+    /// handle shares `FILE_SHARE_READ` only (no write, no delete), so
+    /// no concurrent process can modify, replace, or delete the file
+    /// mid-read, and no close-then-reopen window exists.
+    struct StagedXml {
+        // Declaration order is drop order: the handle must close
+        // before the guard unlinks the file (Windows refuses deleting
+        // a file opened without FILE_SHARE_DELETE).
+        _handle: std::fs::File,
+        _guard: StagingGuard,
+        file_path: PathBuf,
     }
 
     const MAX_COMMAND_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
     const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     fn schtasks_path() -> Result<PathBuf, Win32Error> {
-        let Some(root) = std::env::var_os("SystemRoot") else {
+        // Resolve via the OS system directory, never the mutable
+        // `SystemRoot` environment variable (script-writable via
+        // `vael:env`), which would let same-process code redirect
+        // privileged Task Scheduler operations to an arbitrary binary.
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = vec![0u16; 32_768];
+        // SAFETY: `buf` is writable for `buf.len()` UTF-16 units.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 || len as usize >= buf.len() {
             return Err(Win32Error::System {
                 code: 0,
-                message: "SystemRoot environment variable is not set".to_owned(),
+                message: "GetSystemDirectoryW failed".to_owned(),
             });
-        };
-        let candidate = PathBuf::from(root).join("System32").join("schtasks.exe");
+        }
+        buf.truncate(len as usize);
+        let candidate = PathBuf::from(String::from_utf16_lossy(&buf)).join("schtasks.exe");
         if !candidate.is_file() {
             return Err(Win32Error::System {
                 code: 0,
@@ -781,48 +934,467 @@ mod win_impl {
         String::from_utf8_lossy(bytes).into_owned()
     }
 
-    fn write_temp_utf16_xml(xml: &str) -> Result<TempXmlFile, Win32Error> {
-        let dir = std::env::temp_dir();
+    /// RAII owner of an SDDL security descriptor (`LocalFree` on drop).
+    struct DescriptorGuard(*mut std::ffi::c_void);
+
+    impl Drop for DescriptorGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: descriptor allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+                unsafe {
+                    windows_sys::Win32::Foundation::LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn sys_err(message: &str) -> Win32Error {
+        Win32Error::System {
+            code: std::io::Error::last_os_error()
+                .raw_os_error()
+                .map_or(0, |c| c as u32),
+            message: message.to_owned(),
+        }
+    }
+
+    /// Builds an owner-only DACL descriptor (`D:P(A;;FA;;;OW)`),
+    /// failing closed if it cannot be built.
+    fn owner_only_descriptor() -> Result<DescriptorGuard, Win32Error> {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+
+        let mut sddl: Vec<u16> = "D:P(A;;FA;;;OW)".encode_utf16().collect();
+        sddl.push(0);
+        let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SDDL_REVISION_1 = 1.
+        // SAFETY: `sddl` is NUL-terminated; `descriptor` receives an
+        // owned security descriptor (freed with `LocalFree` by the guard).
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &raw mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if converted == 0 || descriptor.is_null() {
+            return Err(sys_err(
+                "failed to build owner-only DACL for task XML staging",
+            ));
+        }
+        Ok(DescriptorGuard(descriptor))
+    }
+
+    fn owner_only_attrs(
+        descriptor: &DescriptorGuard,
+    ) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        }
+    }
+
+    fn wide_nul(path: &std::path::Path) -> Vec<u16> {
+        let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        wide
+    }
+
+    fn verify_not_reparse_point(path: &std::path::Path) -> Result<(), Win32Error> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW,
+        };
+
+        let wide = wide_nul(path);
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs == u32::MAX {
+            return Err(sys_err("failed to inspect staged task XML path"));
+        }
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Win32Error::System {
+                code: 0,
+                message: "staged task XML path is a reparse point; refusing to use it".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Resolves the user's trusted LocalAppData directory via
+    /// `SHGetKnownFolderPath(FOLDERID_LocalAppData, ...)`.
+    ///
+    /// The mutable `%LOCALAPPDATA%` / `%TEMP%` environment variables
+    /// are deliberately NOT consulted: same-process script code can
+    /// rewrite them (`vael:env`) and redirect staging into an
+    /// attacker-controlled directory.
+    fn local_app_data_dir() -> Result<PathBuf, Win32Error> {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        };
+        use windows_sys::core::PWSTR;
+
+        struct CoTaskMemGuard(PWSTR);
+
+        impl Drop for CoTaskMemGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: allocated by `SHGetKnownFolderPath` via `CoTaskMemAlloc`.
+                    unsafe { CoTaskMemFree(self.0.cast()) };
+                }
+            }
+        }
+
+        let mut raw: PWSTR = std::ptr::null_mut();
+        let folder_id = FOLDERID_LocalAppData;
+        // SAFETY: `folder_id` is a valid GUID; `raw` is a valid
+        // out-pointer freed by `CoTaskMemGuard`.
+        let hr = unsafe {
+            SHGetKnownFolderPath(
+                &raw const folder_id,
+                KF_FLAG_DEFAULT as u32,
+                std::ptr::null_mut(),
+                &raw mut raw,
+            )
+        };
+        let _guard = CoTaskMemGuard(raw);
+        if hr < 0 || raw.is_null() {
+            return Err(Win32Error::System {
+                code: hr as u32,
+                message: "SHGetKnownFolderPath(FOLDERID_LocalAppData) failed".to_owned(),
+            });
+        }
+        let mut len = 0usize;
+        // SAFETY: `SHGetKnownFolderPath` guarantees a NUL-terminated
+        // UTF-16 string on success.
+        while unsafe { *raw.add(len) } != 0 {
+            len += 1;
+        }
+        if len == 0 {
+            return Err(Win32Error::System {
+                code: 0,
+                message: "SHGetKnownFolderPath(FOLDERID_LocalAppData) returned empty path"
+                    .to_owned(),
+            });
+        }
+        // SAFETY: `raw` is valid for `len` `u16` elements before the NUL.
+        let slice = unsafe { std::slice::from_raw_parts(raw, len) };
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(slice)))
+    }
+
+    /// Creates a fresh private staging subdirectory under the user's
+    /// LocalAppData directory (resolved via
+    /// `SHGetKnownFolderPath`, never the mutable `%LOCALAPPDATA%` /
+    /// `%TEMP%` environment variables) with an explicit
+    /// current-user-only DACL, and verifies it is not a reparse point.
+    /// The cleanup guard is armed immediately upon creation.
+    fn create_private_staging_dir() -> Result<StagingGuard, Win32Error> {
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+        let base = local_app_data_dir()?;
+        let descriptor = owner_only_descriptor()?;
+        let attrs = owner_only_attrs(&descriptor);
         let pid = std::process::id();
         for _ in 0..32 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos());
-            let path = dir.join(format!("vael-task-{pid}-{nanos}-{seq}.xml"));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    // Write UTF-16LE BOM + UTF-16LE units so `schtasks.exe /Create /XML`
-                    // accepts both `encoding="UTF-16"` and Unicode text cleanly.
-                    let mut payload = Vec::with_capacity(2 + xml.len() * 2);
-                    payload.extend_from_slice(&[0xFF, 0xFE]);
-                    for u in xml.encode_utf16() {
-                        payload.extend_from_slice(&u.to_le_bytes());
-                    }
-                    f.write_all(&payload).map_err(|e| Win32Error::System {
-                        code: e.raw_os_error().map_or(0, |c| c as u32),
-                        message: e.to_string(),
-                    })?;
-                    return Ok(TempXmlFile(path));
+            let dir = base.join(format!("vael-task-{pid}-{nanos}-{seq}"));
+            let wide = wide_nul(&dir);
+            // SAFETY: `wide` is NUL-terminated; `attrs` references the
+            // live descriptor for the duration of the call.
+            let ok = unsafe { CreateDirectoryW(wide.as_ptr(), &raw const attrs) };
+            if ok == 0 {
+                // Capture the OS error before anything can clobber it.
+                let err = std::io::Error::last_os_error();
+                let code = err.raw_os_error().map_or(0, |c| c as u32);
+                // ERROR_FILE_EXISTS (80) / ERROR_ALREADY_EXISTS (183): retry.
+                if code == 80 || code == 183 {
+                    continue;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(Win32Error::System {
-                        code: e.raw_os_error().map_or(0, |c| c as u32),
-                        message: e.to_string(),
-                    });
-                }
+                return Err(Win32Error::System {
+                    code,
+                    message: format!("failed to create private task staging directory: {err}"),
+                });
             }
+            let guard = StagingGuard {
+                dir: dir.clone(),
+                file: None,
+            };
+            if let Err(e) = verify_not_reparse_point(&dir) {
+                return Err(e);
+            }
+            return Ok(guard);
         }
         Err(Win32Error::System {
             code: 0,
-            message: "failed to allocate temporary task XML file".to_owned(),
+            message: "failed to allocate private task staging directory".to_owned(),
+        })
+    }
+
+    /// Creates `path` with `CREATE_NEW` plus an owner-only DACL and
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` (so a pre-planted junction at
+    /// `path` is opened as-is and then rejected by the caller's
+    /// reparse-point check instead of being followed).
+    fn create_owner_only_file(
+        path: &std::path::Path,
+        access: u32,
+        share_mode: u32,
+        create_new: bool,
+    ) -> Result<std::fs::File, Win32Error> {
+        use std::os::windows::io::FromRawHandle as _;
+
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+            OPEN_EXISTING,
+        };
+
+        let descriptor = owner_only_descriptor()?;
+        let attrs = owner_only_attrs(&descriptor);
+        let wide_path = wide_nul(path);
+        // SAFETY: `wide_path` is NUL-terminated; `attrs` references the
+        // live descriptor for the duration of the call.
+        let handle = unsafe {
+            CreateFileW(
+                wide_path.as_ptr(),
+                access,
+                share_mode,
+                &raw const attrs,
+                if create_new {
+                    CREATE_NEW
+                } else {
+                    OPEN_EXISTING
+                },
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        // Capture the OS error IMMEDIATELY, before the descriptor
+        // guard's `LocalFree` (or anything else) can overwrite it.
+        let failure = if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        drop(descriptor);
+        if let Some(err) = failure {
+            return Err(Win32Error::System {
+                code: u32::try_from(err.raw_os_error().unwrap_or(0)).unwrap_or(0),
+                message: format!("failed to create staged task XML file: {err}"),
+            });
+        }
+        // SAFETY: `handle` is a valid file handle owned by the caller now.
+        Ok(unsafe { std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle) })
+    }
+
+    /// Canonical NT final path (`\Device\...`) of an open handle via
+    /// `GetFinalPathNameByHandleW`, growing the buffer up to 32K units.
+    fn final_path_by_handle(file: &std::fs::File) -> Result<String, Win32Error> {
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
+        };
+
+        let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
+        let mut cap = 512u32;
+        loop {
+            if cap > 32_768 {
+                return Err(Win32Error::LimitExceeded(
+                    "staged task XML final path exceeds 32K units".to_owned(),
+                ));
+            }
+            let mut buf = vec![0u16; cap as usize];
+            // SAFETY: `file` is an open handle; `buf` is writable for
+            // `cap` units and not retained by the call.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(file.as_raw_handle().cast(), buf.as_mut_ptr(), cap, flags)
+            };
+            if n == 0 {
+                return Err(sys_err(
+                    "GetFinalPathNameByHandleW failed for staged task XML",
+                ));
+            }
+            if n >= cap {
+                cap = n;
+                continue;
+            }
+            return String::from_utf16(&buf[..n as usize]).map_err(|_| Win32Error::System {
+                code: 0,
+                message: "staged task XML final path is not valid UTF-16".to_owned(),
+            });
+        }
+    }
+
+    /// Opens the staging directory (no-follow semantics) solely to
+    /// obtain its canonical final path for handle verification.
+    fn open_staging_dir_handle(dir: &std::path::Path) -> Result<std::fs::File, Win32Error> {
+        use std::os::windows::io::{FromRawHandle as _, RawHandle};
+
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        let wide = wide_nul(dir);
+        // SAFETY: `wide` is NUL-terminated; no security descriptor is
+        // supplied, so the existing DACL of our own directory applies.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(sys_err("failed to open staged task XML directory"));
+        }
+        // SAFETY: `handle` is a valid directory handle owned by the caller now.
+        Ok(unsafe { std::fs::File::from_raw_handle(handle as RawHandle) })
+    }
+
+    /// Verifies the OPEN staged-file handle itself: its canonical
+    /// `GetFinalPathNameByHandleW` path must be exactly
+    /// `<staging-dir-final-path>\task.xml`, and
+    /// `GetFileInformationByHandleEx(FileAttributeTagInfo)` must
+    /// report zero reparse points (attributes and reparse tag).
+    fn verify_staged_handle(
+        file: &std::fs::File,
+        staging_dir: &std::path::Path,
+    ) -> Result<(), Win32Error> {
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
+            GetFileInformationByHandleEx,
+        };
+
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: `file` is an open handle; `tag` is valid writable
+        // storage of exactly the structure size for this class.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle().cast(),
+                FileAttributeTagInfo,
+                (&raw mut tag).cast(),
+                u32::try_from(std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>()).unwrap_or(u32::MAX),
+            )
+        };
+        if ok == 0 {
+            return Err(sys_err(
+                "GetFileInformationByHandleEx(FileAttributeTagInfo) failed for staged task XML",
+            ));
+        }
+        if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || tag.ReparseTag != 0 {
+            return Err(Win32Error::System {
+                code: 0,
+                message: "staged task XML file is a reparse point; refusing to use it".to_owned(),
+            });
+        }
+
+        let dir_handle = open_staging_dir_handle(staging_dir)?;
+        let dir_final = final_path_by_handle(&dir_handle)?;
+        let file_final = final_path_by_handle(file)?;
+        let mut expected = dir_final.trim_end_matches('\\').to_owned();
+        expected.push('\\');
+        expected.push_str("task.xml");
+        if file_final != expected {
+            return Err(Win32Error::System {
+                code: 0,
+                message:
+                    "staged task XML handle does not resolve inside the private staging directory"
+                        .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn write_staged_utf16_xml(xml: &str) -> Result<StagedXml, Win32Error> {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        use std::os::windows::io::AsRawHandle as _;
+
+        // Arm the cleanup guard immediately upon directory creation.
+        let mut staging = create_private_staging_dir()?;
+        let path = staging.dir.join("task.xml");
+        // Open the staged file ONCE with GENERIC_READ | GENERIC_WRITE
+        // and FILE_SHARE_READ only (no write, no delete sharing). This
+        // SAME handle is written, flushed, verified, and then kept
+        // open across the `schtasks.exe /Create /XML` call — there is
+        // no close-then-reopen window in which the file could be
+        // modified, replaced, or deleted while schtasks reads it.
+        // GENERIC_READ = 0x8000_0000, GENERIC_WRITE = 0x4000_0000,
+        // FILE_SHARE_READ = 0x0000_0001.
+        let mut handle = create_owner_only_file(&path, 0xC000_0000, 0x0000_0001, true)?;
+        // Arm file cleanup BEFORE writing any bytes, so a write
+        // failure cannot leak the staged file (Low #13).
+        staging.file = Some(path.clone());
+        // Write UTF-16LE BOM + UTF-16LE units so `schtasks.exe /Create /XML`
+        // accepts both `encoding="UTF-16"` and Unicode text cleanly.
+        let mut payload = Vec::with_capacity(2 + xml.len() * 2);
+        payload.extend_from_slice(&[0xFF, 0xFE]);
+        for u in xml.encode_utf16() {
+            payload.extend_from_slice(&u.to_le_bytes());
+        }
+        handle.write_all(&payload).map_err(|e| Win32Error::System {
+            code: e.raw_os_error().map_or(0, |c| c as u32),
+            message: e.to_string(),
+        })?;
+        // Flush to the file system so schtasks.exe (a separate
+        // process opening the same file) observes the complete XML.
+        // SAFETY: `handle` is a valid open file handle.
+        let flushed = unsafe {
+            windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(handle.as_raw_handle().cast())
+        };
+        if flushed == 0 {
+            return Err(sys_err("FlushFileBuffers failed for staged task XML"));
+        }
+        handle
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| Win32Error::System {
+                code: e.raw_os_error().map_or(0, |c| c as u32),
+                message: e.to_string(),
+            })?;
+        verify_not_reparse_point(&staging.dir)?;
+        verify_not_reparse_point(&path)?;
+        // Verify the opened handle itself (canonical final path
+        // inside the private staging dir + zero reparse points)
+        // BEFORE handing the path to schtasks.exe.
+        verify_staged_handle(&handle, &staging.dir)?;
+        drop(payload);
+        Ok(StagedXml {
+            _guard: staging,
+            _handle: handle,
+            file_path: path,
         })
     }
 
     pub(super) fn list() -> Result<Vec<ScheduledTaskSummary>, Win32Error> {
         let out = run_schtasks(&["/Query", "/FO", "CSV", "/NH"])?;
-        Ok(parse_schtasks_csv(&out))
+        let parsed = parse_schtasks_csv(&out);
+        let data_lines = out
+            .lines()
+            .filter(|l| {
+                let trimmed = l.trim_start();
+                !trimmed.is_empty() && !trimmed.starts_with("\"TaskName\"")
+            })
+            .count();
+        if parsed.len() >= super::MAX_LISTED_TASKS && data_lines > super::MAX_LISTED_TASKS {
+            return Err(Win32Error::LimitExceeded(format!(
+                "scheduled task enumeration exceeds {} entries",
+                super::MAX_LISTED_TASKS
+            )));
+        }
+        Ok(parsed)
     }
 
     pub(super) fn get(canonical_name: &str) -> Result<ScheduledTaskInfo, Win32Error> {
@@ -835,8 +1407,8 @@ mod win_impl {
         xml: &str,
         force: bool,
     ) -> Result<(), Win32Error> {
-        let tmp = write_temp_utf16_xml(xml)?;
-        let path_str = tmp.0.to_str().ok_or_else(|| {
+        let tmp = write_staged_utf16_xml(xml)?;
+        let path_str = tmp.file_path.to_str().ok_or_else(|| {
             Win32Error::InvalidArgument("temporary XML path is not valid UTF-8".to_owned())
         })?;
         let mut args = vec!["/Create", "/TN", canonical_name, "/XML", path_str];
@@ -915,5 +1487,161 @@ mod tests {
             .expect("parse xml with trigger userId only");
         assert_eq!(parsed_trigger_only.user_id, None);
         assert!(!parsed_trigger_only.run_level_highest);
+    }
+
+    #[test]
+    fn parse_task_xml_ignores_commented_out_tags() {
+        // Commented-out values must never override the real ones.
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2">
+  <!-- <Principals><UserId>COMMENTED</UserId></Principals> -->
+  <Principals>
+    <UserId>REALUSER</UserId>
+  </Principals>
+  <Actions Context="Author">
+    <Exec>
+      <!-- <Command>evil.exe</Command> -->
+      <Command>real.exe</Command>
+      <Arguments>--real</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#;
+        let parsed = parse_task_xml(r"\Vael\Commented", xml).expect("parse commented xml");
+        assert_eq!(parsed.user_id.as_deref(), Some("REALUSER"));
+        assert_eq!(parsed.command.as_deref(), Some("real.exe"));
+        assert_eq!(parsed.arguments.as_deref(), Some("--real"));
+        // Unclosed comments are malformed and rejected.
+        let bad = format!("{xml}\n<!-- never closed");
+        assert!(parse_task_xml(r"\Vael\Commented", &bad).is_err());
+    }
+
+    #[test]
+    fn parse_task_xml_ignores_cdata_quoted_tags() {
+        // Tags inside CDATA must never be matched as real elements,
+        // and a `<!--` sequence INSIDE CDATA is literal text, not a
+        // comment opener (single lexical pass, first opener wins).
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2">
+  <Principals>
+    <![CDATA[<UserId>CDATAUSER</UserId> <!-- not a comment -->]]>
+    <UserId>REALUSER</UserId>
+  </Principals>
+  <Actions Context="Author">
+    <Exec>
+      <![CDATA[<Command>evil.exe</Command>]]>
+      <Command>real.exe</Command>
+    </Exec>
+  </Actions>
+</Task>"#;
+        let parsed = parse_task_xml(r"\Vael\Cdata", xml).expect("parse cdata xml");
+        assert_eq!(parsed.user_id.as_deref(), Some("REALUSER"));
+        assert_eq!(parsed.command.as_deref(), Some("real.exe"));
+        // Unclosed CDATA is malformed and rejected.
+        let bad = format!("{xml}\n<![CDATA[never closed");
+        assert!(parse_task_xml(r"\Vael\Cdata", &bad).is_err());
+        // A CDATA section inside a real element still yields its
+        // literal text content.
+        let inner = r#"<Task version="1.2"><Actions Context="Author"><Exec><Command><![CDATA[C:\bin\svc.exe]]></Command></Exec></Actions></Task>"#;
+        let parsed_inner =
+            parse_task_xml(r"\Vael\CdataInner", inner).expect("parse inner cdata xml");
+        assert_eq!(parsed_inner.command.as_deref(), Some(r"C:\bin\svc.exe"));
+    }
+
+    #[test]
+    fn parse_task_xml_pi_containing_comment_opener_is_skipped() {
+        // A literal `<!--` (and a fake tag) inside a processing
+        // instruction is PI text: the PI is skipped wholesale in the
+        // single lexical pass, so the real elements win and the XML
+        // does not fail as an unclosed comment.
+        let xml = r#"<?xml version="1.0"?>
+<?vael-pi <!-- <Command>evil.exe</Command> <Principals><UserId>PIUSER</UserId></Principals> <![CDATA[still pi ]]> ?>
+<Task version="1.2">
+  <Principals><UserId>REALUSER</UserId></Principals>
+  <Actions Context="Author"><Exec><Command>real.exe</Command></Exec></Actions>
+</Task>"#;
+        let parsed = parse_task_xml(r"\Vael\Pi", xml).expect("parse PI xml");
+        assert_eq!(parsed.user_id.as_deref(), Some("REALUSER"));
+        assert_eq!(parsed.command.as_deref(), Some("real.exe"));
+        // Unclosed PI is malformed and rejected.
+        let bad = format!("{xml}\n<?vael-pi never closed");
+        assert!(parse_task_xml(r"\Vael\Pi", &bad).is_err());
+    }
+
+    #[test]
+    fn parse_task_xml_comment_or_pi_splice_never_forms_command_tag() {
+        // A comment/PI inside an open tag (`<Com<!-- -->mand>`) is
+        // malformed XML — strictly rejected, never spliced into a
+        // real `<Command>` tag.
+        for spliced in [
+            "<Com<!-- -->mand>evil</Com<!-- -->mand>",
+            "<Com<?pi?>mand>evil</Com<?pi?>mand>",
+        ] {
+            let xml = format!(
+                r#"<?xml version="1.0"?><Task version="1.2"><Actions Context="Author"><Exec>{spliced}</Exec></Actions></Task>"#
+            );
+            assert!(
+                parse_task_xml(r"\Vael\Splice", &xml).is_err(),
+                "{spliced} must be rejected as a malformed XML tag"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_task_xml_comment_in_content_preserves_exact_text() {
+        // Outside tags, a comment is skipped WITHOUT inserting a
+        // space: `<Command>a<!-- c -->b</Command>` yields "ab".
+        let xml = r#"<?xml version="1.0"?><Task version="1.2"><Actions Context="Author"><Exec><Command>a<!-- c -->b</Command></Exec></Actions></Task>"#;
+        let parsed = parse_task_xml(r"\Vael\ExactText", xml).expect("parse exact-text xml");
+        assert_eq!(parsed.command.as_deref(), Some("ab"));
+        // A comment opener INSIDE an open tag is malformed XML
+        // and strictly rejected (even after a valid tag name).
+        let bad = r#"<?xml version="1.0"?><Task version="1.2"><Actions Context="Author"><Exec><Command<!-- -->foo>evil</Command></Exec></Actions></Task>"#;
+        assert!(parse_task_xml(r"\Vael\ExactText", bad).is_err());
+        // Raw `<` inside a QUOTED attribute value is forbidden by
+        // XML 1.0 §2.3 — rejected, never treated as plain text.
+        let quoted = r#"<?xml version="1.0"?><Task version="1.2"><Actions Context="Author"><Exec><Command data-note="<!--">real.exe</Command></Exec></Actions></Task>"#;
+        assert!(
+            parse_task_xml(r"\Vael\ExactText", quoted).is_err(),
+            "raw < in quoted attribute value must be rejected"
+        );
+    }
+
+    #[test]
+    fn parse_task_xml_raw_lt_in_attribute_value_rejected() {
+        // R11-08: `<Tag attr="a<b">` and `attr="a<!--b"` are both
+        // malformed XML (raw `<` forbidden in attribute values).
+        for snippet in [
+            r#"<Tag attr="a<b">x</Tag>"#,
+            r#"<Tag attr="a<!--b">x</Tag>"#,
+            r#"<Tag attr='a<b'>x</Tag>"#,
+        ] {
+            let xml = format!(
+                r#"<?xml version="1.0"?><Task version="1.2"><Actions Context="Author"><Exec><Command>real.exe</Command></Exec></Actions>{snippet}</Task>"#
+            );
+            let err = parse_task_xml(r"\Vael\RawLt", &xml)
+                .expect_err("raw < inside attribute value must be rejected");
+            assert!(
+                err.to_string().contains("malformed XML tag"),
+                "{snippet} must fail as malformed XML tag, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_task_xml_many_comments_no_cdata_linear() {
+        // Many comments and NO CDATA anywhere: the single-pass
+        // scanner stays linear (the old dual-find loop rescanned
+        // the tail for a CDATA opener after every comment).
+        let mut xml = String::from(r#"<?xml version="1.0"?><Task version="1.2">"#);
+        for i in 0..2048 {
+            xml.push_str(&format!(
+                "<!-- comment {i} <Command>evil{i}.exe</Command> -->"
+            ));
+        }
+        xml.push_str(
+            "<Actions Context=\"Author\"><Exec><Command>real.exe</Command></Exec></Actions></Task>",
+        );
+        let parsed = parse_task_xml(r"\Vael\ManyComments", &xml).expect("parse many comments");
+        assert_eq!(parsed.command.as_deref(), Some("real.exe"));
     }
 }

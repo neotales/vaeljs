@@ -13,18 +13,28 @@ function createVaelWin32(deps) {
     const hasOwn = Object.hasOwn;
     const disposeSymbol = typeof Symbol.dispose === "symbol" ? Symbol.dispose : null;
     const regKeyToken = Symbol("RegistryKey");
-    const finalizationRegister = Function.prototype.call.bind(
-        FinalizationRegistry.prototype.register,
-    );
-    const finalizationUnregister = Function.prototype.call.bind(
-        FinalizationRegistry.prototype.unregister,
-    );
+    // Captured eagerly from bootstrap intrinsics (deps), never lazily
+    // read from mutable globals/prototypes at call time.
+    const FinalizationRegistryCtor = deps.FinalizationRegistry;
+    const finalizationRegister =
+        deps.registryRegister ??
+        (typeof FinalizationRegistryCtor === "function"
+            ? Function.prototype.call.bind(FinalizationRegistryCtor.prototype.register)
+            : null);
+    const finalizationUnregister =
+        deps.registryUnregister ??
+        (typeof FinalizationRegistryCtor === "function"
+            ? Function.prototype.call.bind(FinalizationRegistryCtor.prototype.unregister)
+            : null);
     const opRegKeyClose = ops.op_vael_win32_reg_key_close;
-    const regKeyRegistry = new FinalizationRegistry((id) => {
-        try {
-            opRegKeyClose(id);
-        } catch {}
-    });
+    const regKeyRegistry =
+        typeof FinalizationRegistryCtor === "function"
+            ? new FinalizationRegistryCtor((id) => {
+                  try {
+                      opRegKeyClose(id);
+                  } catch {}
+              })
+            : null;
 
     function defineOwn(target, key, value, enumerable, writable) {
         defineProperty(target, key, {
@@ -204,7 +214,20 @@ function createVaelWin32(deps) {
             }
             this.#id = id;
             this.#gcToken = objectCreate(null);
-            finalizationRegister(regKeyRegistry, this, id, this.#gcToken);
+            // Shield against inherited `Object.prototype.then`
+            // assimilation (async-returned keys are awaited):
+            // own non-enumerable `then: undefined`, defined
+            // before the freeze below.
+            defineProperty(this, "then", {
+                __proto__: null,
+                value: undefined,
+                writable: false,
+                enumerable: false,
+                configurable: false,
+            });
+            if (regKeyRegistry !== null && finalizationRegister !== null) {
+                finalizationRegister(regKeyRegistry, this, id, this.#gcToken);
+            }
             freeze(this);
         }
 
@@ -223,7 +246,9 @@ function createVaelWin32(deps) {
                 return;
             }
             this.#closed = true;
-            finalizationUnregister(regKeyRegistry, this.#gcToken);
+            if (regKeyRegistry !== null && finalizationUnregister !== null) {
+                finalizationUnregister(regKeyRegistry, this.#gcToken);
+            }
             opRegKeyClose(this.#id);
         }
 
@@ -323,11 +348,34 @@ function createVaelWin32(deps) {
     freeze(RegistryKey.prototype);
     freeze(RegistryKey);
 
+    // The native handle slot is guarded until wrapper construction
+    // succeeds: if `new RegistryKey` (finalizer registration) or the
+    // result freeze throws, the native handle is closed immediately
+    // instead of leaking the slot.
+    function makeRegistryKey(rid) {
+        try {
+            return new RegistryKey(rid, regKeyToken);
+        } catch (e) {
+            try {
+                opRegKeyClose(rid);
+            } catch {}
+            throw e;
+        }
+    }
+
     function wrapCreateKeyResult(res) {
-        return freezeNullMod([
-            ["key", new RegistryKey(res.rid, regKeyToken)],
-            ["created", res.created],
-        ]);
+        const key = makeRegistryKey(res.rid);
+        try {
+            return freezeNullMod([
+                ["key", key],
+                ["created", res.created],
+            ]);
+        } catch (e) {
+            try {
+                key.close();
+            } catch {}
+            throw e;
+        }
     }
 
     const registryMod = freezeNullMod([
@@ -384,14 +432,14 @@ function createVaelWin32(deps) {
                 throw new makeTypeError("openKey takes 2 or 3 arguments");
             }
             const rid = unwrap(await ops.op_vael_win32_reg_open_key(root, subkey, options));
-            return new RegistryKey(rid, regKeyToken);
+            return makeRegistryKey(rid);
         }],
         ["openKeySync", function (root, subkey, options) {
             if (arguments.length < 2 || arguments.length > 3) {
                 throw new makeTypeError("openKeySync takes 2 or 3 arguments");
             }
             const rid = unwrap(ops.op_vael_win32_reg_open_key_sync(root, subkey, options));
-            return new RegistryKey(rid, regKeyToken);
+            return makeRegistryKey(rid);
         }],
         ["createKey", async function (root, subkey, options) {
             if (arguments.length < 2 || arguments.length > 3) {
@@ -455,6 +503,7 @@ function createVaelWin32(deps) {
     // ---- vael:win32/pe ----
     const peMod = freezeNullMod([
         ["isAvailable", () => ops.op_vael_win32_pe_is_available()],
+        ["canVerifySignature", () => ops.op_vael_win32_pe_can_verify_signature()],
         ["parseVersionInfo", sync1(ops.op_vael_win32_pe_parse, "parseVersionInfo")],
         ["readVersionInfo", async1(ops.op_vael_win32_pe_read, "readVersionInfo")],
         ["readVersionInfoSync", sync1(ops.op_vael_win32_pe_read_sync, "readVersionInfoSync")],

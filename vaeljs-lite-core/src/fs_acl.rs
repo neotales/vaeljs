@@ -664,16 +664,32 @@ fn host_set_xattr_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
             Some(text.into_bytes())
         }
     } else {
-        with_uint8_array_bytes(&ctx, val, "value must be a Uint8Array or string", |slice| {
-            if slice.len() > acl::MAX_XATTR_SIZE {
-                return Ok(None);
+        // Pure-Rust alloc-failure marker inside the callback; the JS
+        // RangeError is built only after the `&[u8]` borrow ends.
+        enum CopyBytesError {
+            AllocFailed,
+        }
+        let copied =
+            with_uint8_array_bytes(&ctx, val, "value must be a Uint8Array or string", |slice| {
+                if slice.len() > acl::MAX_XATTR_SIZE {
+                    return Ok(Ok(None));
+                }
+                let mut out = Vec::new();
+                if out.try_reserve_exact(slice.len()).is_err() {
+                    return Ok(Err(CopyBytesError::AllocFailed));
+                }
+                out.extend_from_slice(slice);
+                Ok(Ok(Some(out)))
+            })?;
+        match copied {
+            Ok(bytes) => bytes,
+            Err(CopyBytesError::AllocFailed) => {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "value exceeds allocation limit",
+                ));
             }
-            let mut out = Vec::new();
-            out.try_reserve_exact(slice.len())
-                .map_err(|_| Exception::throw_range(&ctx, "value exceeds allocation limit"))?;
-            out.extend_from_slice(slice);
-            Ok(Some(out))
-        })?
+        }
     };
 
     let follow_symlinks = parse_follow_symlinks_options(&ctx, args.0.get(3))?;

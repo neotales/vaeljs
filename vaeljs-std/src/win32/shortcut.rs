@@ -18,6 +18,10 @@ pub enum ShortcutShowCmd {
     Maximized,
     /// Minimized window without stealing focus (`SW_SHOWMINNOACTIVE = 7`).
     Minimized,
+    /// Minimized window with activation (`SW_SHOWMINIMIZED = 2`).
+    /// Distinct from [`Self::Minimized`] so read-modify-write round
+    /// trips are lossless.
+    MinimizedActive,
 }
 
 impl ShortcutShowCmd {
@@ -28,6 +32,7 @@ impl ShortcutShowCmd {
             Self::Normal => 1,
             Self::Maximized => 3,
             Self::Minimized => 7,
+            Self::MinimizedActive => 2,
         }
     }
 
@@ -36,7 +41,8 @@ impl ShortcutShowCmd {
     pub const fn from_win32(raw: i32) -> Self {
         match raw {
             3 => Self::Maximized,
-            2 | 7 => Self::Minimized,
+            2 => Self::MinimizedActive,
+            7 => Self::Minimized,
             _ => Self::Normal,
         }
     }
@@ -415,60 +421,119 @@ mod win_impl {
         let (sl, pf) = create_shell_link()?;
         let wide_lnk = to_wide_nul(lnk_str)?;
 
-        let mut target_buf = vec![0u16; 32_768];
-        let mut args_buf = vec![0u16; 32_768];
-        let mut wd_buf = vec![0u16; 32_768];
-        let mut desc_buf = vec![0u16; 4096];
-        let mut icon_buf = vec![0u16; 32_768];
         let mut icon_index: i32 = 0;
         let mut hotkey: u16 = 0;
         let mut show_cmd: i32 = 1;
 
-        // SAFETY: `pf.0` and `sl.0` are valid COM pointers; all buffers are zero-initialized with explicit capacities.
-        unsafe {
+        // SAFETY: `pf.0` and `sl.0` are valid COM pointers.
+        let vtbl = unsafe {
             let pf_vtbl = *(pf.0.cast::<*const IPersistFileVtbl>());
             check_hr(((*pf_vtbl).load)(pf.0, wide_lnk.as_ptr(), STGM_READ))?;
+            *(sl.0.cast::<*const IShellLinkWVtbl>())
+        };
 
-            let vtbl = *(sl.0.cast::<*const IShellLinkWVtbl>());
-            check_hr(((*vtbl).get_path)(
-                sl.0,
-                target_buf.as_mut_ptr(),
-                i32::try_from(target_buf.len()).unwrap_or(32_768),
-                ptr::null_mut(),
-                SLGP_RAWPATH as u32,
-            ))?;
+        // Grow-on-demand: start small (512 units) and retry larger only
+        // when the previous buffer came back full. Win32 APIs write a
+        // NUL terminator even when truncating, so a NUL in the LAST
+        // slot (`buf.len() - 1` filled) is indistinguishable from
+        // truncation and must grow too; at the maximum buffer that
+        // case is `LimitExceeded`, never a silently truncated string.
+        fn read_growing<F>(mut get: F) -> Result<String, Win32Error>
+        where
+            F: FnMut(&mut [u16]) -> Result<(), Win32Error>,
+        {
+            const MAX_CAP: usize = 32_768;
+            for cap in [512usize, 2048, 8192, MAX_CAP] {
+                let mut buf = vec![0u16; cap];
+                get(&mut buf)?;
+                match buf.iter().position(|&u| u == 0) {
+                    Some(pos) if pos + 1 < cap => {
+                        return Ok(read_wide_field(&buf));
+                    }
+                    _ if cap == MAX_CAP => {
+                        return Err(Win32Error::LimitExceeded(
+                            "shortcut field exceeds maximum length".to_owned(),
+                        ));
+                    }
+                    _ => continue,
+                }
+            }
+            Err(Win32Error::LimitExceeded(
+                "shortcut field exceeds maximum length".to_owned(),
+            ))
+        }
+
+        let target = read_growing(|buf| {
+            // SAFETY: `buf` is writable for `buf.len()` units.
+            unsafe {
+                check_hr(((*vtbl).get_path)(
+                    sl.0,
+                    buf.as_mut_ptr(),
+                    i32::try_from(buf.len()).unwrap_or(32_768),
+                    ptr::null_mut(),
+                    SLGP_RAWPATH as u32,
+                ))
+            }
+        })?;
+        // `IShellLinkW::GetPath` never returns more than `MAX_PATH`
+        // (260 UTF-16 units including the NUL) regardless of buffer
+        // size, so a returned length of 259 may be a silently
+        // truncated prefix of a longer target path — and a NUL in
+        // the last slot (`buf.len() - 1`) of any smaller buffer has
+        // the same ambiguity (already grown past by `read_growing`,
+        // except at the ceiling above). Treat 259+ as potentially
+        // truncated and fail closed instead of reporting a wrong
+        // target. A legitimate exactly-259-unit target is rejected
+        // conservatively: it is indistinguishable from truncation.
+        if target.encode_utf16().count() >= 259 {
+            return Err(Win32Error::LimitExceeded(
+                "shortcut target path meets or exceeds MAX_PATH limit; \
+                 GetPath result may be truncated"
+                    .to_owned(),
+            ));
+        }
+        let arguments = read_growing(|buf| unsafe {
             check_hr(((*vtbl).get_arguments)(
                 sl.0,
-                args_buf.as_mut_ptr(),
-                i32::try_from(args_buf.len()).unwrap_or(32_768),
-            ))?;
+                buf.as_mut_ptr(),
+                i32::try_from(buf.len()).unwrap_or(32_768),
+            ))
+        })?;
+        let working_dir = read_growing(|buf| unsafe {
             check_hr(((*vtbl).get_working_directory)(
                 sl.0,
-                wd_buf.as_mut_ptr(),
-                i32::try_from(wd_buf.len()).unwrap_or(32_768),
-            ))?;
+                buf.as_mut_ptr(),
+                i32::try_from(buf.len()).unwrap_or(32_768),
+            ))
+        })?;
+        let description = read_growing(|buf| unsafe {
             check_hr(((*vtbl).get_description)(
                 sl.0,
-                desc_buf.as_mut_ptr(),
-                i32::try_from(desc_buf.len()).unwrap_or(4096),
-            ))?;
+                buf.as_mut_ptr(),
+                i32::try_from(buf.len()).unwrap_or(4096),
+            ))
+        })?;
+        let icon_location = read_growing(|buf| unsafe {
             check_hr(((*vtbl).get_icon_location)(
                 sl.0,
-                icon_buf.as_mut_ptr(),
-                i32::try_from(icon_buf.len()).unwrap_or(32_768),
+                buf.as_mut_ptr(),
+                i32::try_from(buf.len()).unwrap_or(32_768),
                 &raw mut icon_index,
-            ))?;
+            ))
+        })?;
+        // SAFETY: `sl.0` is a valid COM pointer; scalar outputs by pointer.
+        unsafe {
             check_hr(((*vtbl).get_hotkey)(sl.0, &raw mut hotkey))?;
             check_hr(((*vtbl).get_show_cmd)(sl.0, &raw mut show_cmd))?;
         }
 
         Ok(ShortcutInfo {
             path: lnk_str.to_owned(),
-            target: read_wide_field(&target_buf),
-            arguments: read_wide_field(&args_buf),
-            working_dir: read_wide_field(&wd_buf),
-            description: read_wide_field(&desc_buf),
-            icon_location: read_wide_field(&icon_buf),
+            target,
+            arguments,
+            working_dir,
+            description,
+            icon_location,
             icon_index,
             hotkey,
             show_cmd: ShortcutShowCmd::from_win32(show_cmd),

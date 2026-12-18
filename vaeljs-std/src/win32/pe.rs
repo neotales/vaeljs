@@ -187,18 +187,66 @@ pub const fn machine_to_arch(machine: u16) -> &'static str {
     }
 }
 
-fn rva_to_offset(sections: &[SectionHeader], rva: u32) -> Option<usize> {
-    for sec in sections {
-        let span = sec.virtual_size.max(sec.size_of_raw_data);
-        if rva >= sec.virtual_address && rva.checked_sub(sec.virtual_address)? < span {
-            let delta = rva - sec.virtual_address;
-            if delta < sec.size_of_raw_data {
-                let raw = sec.pointer_to_raw_data.checked_add(delta)?;
-                return usize::try_from(raw).ok();
-            }
-        }
+/// Maps the `RT_VERSION` payload RVA to a file offset through the
+/// RESOURCE section bounds established by [`resource_bounds`] — the
+/// ONE shared mapping used by both the slice parser and the
+/// seek-based parser.
+///
+/// The resource section is selected first (first section in table
+/// order containing `rsrc_rva`, via [`resource_bounds`]), and the
+/// payload offset is then derived purely as
+/// `rsrc_file_offset + (data_rva - rsrc_rva)`, bounds-checked
+/// against the resource region end. A generic first-matching-section
+/// RVA scan is deliberately NOT used for the payload: with
+/// overlapping sections it could select a different section than
+/// the one that bounded the resource region, making the two parsers
+/// produce different bytes (or different verdicts) for the same
+/// malformed image.
+fn resource_data_offset(
+    rsrc_rva: u32,
+    rsrc_base: usize,
+    rsrc_end: usize,
+    data_rva: u32,
+    data_size: usize,
+) -> Option<usize> {
+    let delta = usize::try_from(data_rva.checked_sub(rsrc_rva)?).ok()?;
+    let offset = rsrc_base.checked_add(delta)?;
+    let end = offset.checked_add(data_size)?;
+    if end > rsrc_end {
+        return None;
     }
-    None
+    Some(offset)
+}
+
+/// Bounds the resource directory region by ALL THREE authorities: the
+/// declared `IMAGE_DATA_DIRECTORY[RESOURCE].Size`, the containing
+/// section's `SizeOfRawData`, and the available slice/file length.
+/// Returns `(file_offset, end)` with `end <= offset + declared_size`,
+/// `end <= pointer_to_raw_data + size_of_raw_data`, and
+/// `end <= available_len`. The full declared size must fit; partial
+/// regions are rejected.
+fn resource_bounds(
+    sections: &[SectionHeader],
+    rsrc_rva: u32,
+    rsrc_size: u32,
+    available_len: usize,
+) -> Option<(usize, usize)> {
+    let sec = sections.iter().find(|sec| {
+        let span = sec.virtual_size.max(sec.size_of_raw_data);
+        rsrc_rva >= sec.virtual_address
+            && rsrc_rva
+                .checked_sub(sec.virtual_address)
+                .is_some_and(|delta| delta < span && delta < sec.size_of_raw_data)
+    })?;
+    let delta = (rsrc_rva - sec.virtual_address) as usize;
+    let base = (sec.pointer_to_raw_data as usize).checked_add(delta)?;
+    let declared_end = base.checked_add(rsrc_size as usize)?;
+    let section_end =
+        (sec.pointer_to_raw_data as usize).checked_add(sec.size_of_raw_data as usize)?;
+    if declared_end > section_end || declared_end > available_len {
+        return None;
+    }
+    Some((base, declared_end))
 }
 
 /// Parses a Portable Executable (`PE32` or `PE32+`) byte slice and extracts
@@ -307,9 +355,12 @@ pub fn parse_pe_version(bytes: &[u8]) -> Result<PeVersionInfo, PeError> {
     if rsrc_rva == 0 || rsrc_size == 0 {
         return Err(PeError::MissingVersionResource);
     }
-    let rsrc_base = rva_to_offset(&sections, rsrc_rva).ok_or(PeError::MissingVersionResource)?;
+    let (rsrc_base, rsrc_end) = resource_bounds(&sections, rsrc_rva, rsrc_size, bytes.len())
+        .ok_or(PeError::InvalidVersionResource(
+            "resource directory exceeds section or file bounds",
+        ))?;
 
-    let (data_rva, data_size) = find_version_resource_data_entry(bytes, rsrc_base)?;
+    let (data_rva, data_size) = find_version_resource_data_entry(bytes, rsrc_base, rsrc_end)?;
     if data_size == 0 {
         return Err(PeError::MissingVersionResource);
     }
@@ -318,8 +369,14 @@ pub fn parse_pe_version(bytes: &[u8]) -> Result<PeVersionInfo, PeError> {
     if data_size_usize > MAX_VERSION_RESOURCE_BYTES {
         return Err(PeError::TooLarge("RT_VERSION exceeds 1 MiB"));
     }
-    let data_offset = rva_to_offset(&sections, data_rva)
-        .ok_or(PeError::InvalidVersionResource("invalid data RVA"))?;
+    // Shared resource-section-first mapping (see
+    // `resource_data_offset`): the payload must lie inside the
+    // bounded resource region (declared size, section raw size, and
+    // file length), not merely inside some section or the slice.
+    let data_offset =
+        resource_data_offset(rsrc_rva, rsrc_base, rsrc_end, data_rva, data_size_usize).ok_or(
+            PeError::InvalidVersionResource("RT_VERSION data outside resource bounds"),
+        )?;
     let data_end = data_offset
         .checked_add(data_size_usize)
         .ok_or(PeError::InvalidVersionResource("data offset overflow"))?;
@@ -346,11 +403,13 @@ struct RsrcDirEntry {
     offset_to_data: u32,
 }
 
-fn read_rsrc_dir_entries(bytes: &[u8], dir_offset: usize) -> Result<Vec<RsrcDirEntry>, PeError> {
-    if dir_offset
-        .checked_add(16)
-        .is_none_or(|end| end > bytes.len())
-    {
+fn read_rsrc_dir_entries(
+    bytes: &[u8],
+    dir_offset: usize,
+    limit: usize,
+) -> Result<Vec<RsrcDirEntry>, PeError> {
+    let limit = limit.min(bytes.len());
+    if dir_offset.checked_add(16).is_none_or(|end| end > limit) {
         return Err(PeError::InvalidVersionResource(
             "truncated resource directory",
         ));
@@ -365,7 +424,7 @@ fn read_rsrc_dir_entries(bytes: &[u8], dir_offset: usize) -> Result<Vec<RsrcDirE
     let entries_end = entries_start
         .checked_add(total * 8)
         .ok_or(PeError::InvalidVersionResource("resource table overflow"))?;
-    if entries_end > bytes.len() {
+    if entries_end > limit {
         return Err(PeError::InvalidVersionResource(
             "truncated resource entries",
         ));
@@ -394,22 +453,27 @@ fn subdir_offset(rsrc_base: usize, offset_to_data: u32) -> Result<usize, PeError
         .ok_or(PeError::InvalidVersionResource("resource offset overflow"))
 }
 
-fn find_version_resource_data_entry(bytes: &[u8], rsrc_base: usize) -> Result<(u32, u32), PeError> {
-    let level1 = read_rsrc_dir_entries(bytes, rsrc_base)?;
+fn find_version_resource_data_entry(
+    bytes: &[u8],
+    rsrc_base: usize,
+    limit: usize,
+) -> Result<(u32, u32), PeError> {
+    let limit = limit.min(bytes.len());
+    let level1 = read_rsrc_dir_entries(bytes, rsrc_base, limit)?;
     let type_entry = level1
         .into_iter()
         .find(|e| (e.name_or_id & 0x8000_0000) == 0 && e.name_or_id == RT_VERSION)
         .ok_or(PeError::MissingVersionResource)?;
 
     let name_dir = subdir_offset(rsrc_base, type_entry.offset_to_data)?;
-    let level2 = read_rsrc_dir_entries(bytes, name_dir)?;
+    let level2 = read_rsrc_dir_entries(bytes, name_dir, limit)?;
     let name_entry = level2
         .into_iter()
         .next()
         .ok_or(PeError::MissingVersionResource)?;
 
     let lang_dir = subdir_offset(rsrc_base, name_entry.offset_to_data)?;
-    let level3 = read_rsrc_dir_entries(bytes, lang_dir)?;
+    let level3 = read_rsrc_dir_entries(bytes, lang_dir, limit)?;
     let lang_entry = level3
         .iter()
         .copied()
@@ -430,10 +494,7 @@ fn find_version_resource_data_entry(bytes: &[u8], rsrc_base: usize) -> Result<(u
             .ok_or(PeError::InvalidVersionResource(
                 "data entry offset overflow",
             ))?;
-    if data_entry_off
-        .checked_add(16)
-        .is_none_or(|end| end > bytes.len())
-    {
+    if data_entry_off.checked_add(16).is_none_or(|end| end > limit) {
         return Err(PeError::InvalidVersionResource(
             "truncated resource data entry",
         ));
@@ -472,6 +533,10 @@ fn read_utf16z(bytes: &[u8], start: usize, end: usize) -> Result<(String, usize)
 struct NodeHeader {
     end: usize,
     value_length: usize,
+    /// Raw `wType` word: `1` = text (UTF-16-unit-counted value
+    /// length), `0` = binary (byte-counted). String-table string
+    /// nodes must enforce the UTF-16 interpretation regardless.
+    w_type: u16,
     key: String,
     value_start: usize,
 }
@@ -482,7 +547,7 @@ fn read_node_header(bytes: &[u8], start: usize, parent_end: usize) -> Result<Nod
     }
     let w_length = read_u16_le(bytes, start).unwrap_or(0) as usize;
     let w_value_length = read_u16_le(bytes, start + 2).unwrap_or(0) as usize;
-    let _w_type = read_u16_le(bytes, start + 4).unwrap_or(0);
+    let w_type = read_u16_le(bytes, start + 4).unwrap_or(0);
     if w_length < 6 {
         return Err(PeError::InvalidVersionResource(
             "invalid version node length",
@@ -490,15 +555,49 @@ fn read_node_header(bytes: &[u8], start: usize, parent_end: usize) -> Result<Nod
     }
     let end = start
         .checked_add(w_length)
-        .ok_or(PeError::InvalidVersionResource("node length overflow"))?
-        .min(parent_end);
+        .ok_or(PeError::InvalidVersionResource("node length overflow"))?;
+    // Reject (never clamp) a node whose declared length exceeds its
+    // parent's bounds: clamping would silently parse bytes belonging
+    // to a sibling/parent structure as this node's children.
+    if end > parent_end {
+        return Err(PeError::InvalidVersionResource(
+            "version node length exceeds parent bounds",
+        ));
+    }
     let (key, after_key) = read_utf16z(bytes, start + 6, end)?;
-    let value_start = align4(after_key)
-        .ok_or(PeError::InvalidVersionResource("alignment overflow"))?
-        .min(end);
+    let value_start =
+        align4(after_key).ok_or(PeError::InvalidVersionResource("alignment overflow"))?;
+    if value_start > end {
+        return Err(PeError::InvalidVersionResource(
+            "version node value starts beyond node end",
+        ));
+    }
+    // Reject (never clamp) an oversized `wValueLength`: for text
+    // nodes (`wType == 1`, e.g. String values) the length counts
+    // UTF-16 code units, so it scales to bytes by two; for binary
+    // nodes (`wType == 0`, including the `VS_VERSIONINFO` root) it
+    // already counts bytes. Either way the declared value bytes
+    // must fit inside this node's own end.
+    let value_bytes = if w_type == 1 {
+        w_value_length.checked_mul(2)
+    } else {
+        Some(w_value_length)
+    }
+    .ok_or(PeError::InvalidVersionResource(
+        "version node value length overflow",
+    ))?;
+    if value_start
+        .checked_add(value_bytes)
+        .is_none_or(|value_end| value_end > end)
+    {
+        return Err(PeError::InvalidVersionResource(
+            "version node value length exceeds node bounds",
+        ));
+    }
     Ok(NodeHeader {
         end,
         value_length: w_value_length,
+        w_type,
         key,
         value_start,
     })
@@ -509,6 +608,14 @@ fn parse_vs_version_info(bytes: &[u8], out: &mut PeVersionInfo) -> Result<(), Pe
     if root.key != "VS_VERSION_INFO" {
         return Err(PeError::InvalidVersionResource(
             "root key is not VS_VERSION_INFO",
+        ));
+    }
+    // The root's binary payload (`VS_FIXEDFILEINFO`) is byte-counted:
+    // when `wValueLength > 0` its `wType` MUST be 0 (binary), so the
+    // byte-count length interpretation below matches `wType` strictly.
+    if root.value_length > 0 && root.w_type != 0 {
+        return Err(PeError::InvalidVersionResource(
+            "VS_VERSION_INFO wType must be 0 (binary) when it carries a value",
         ));
     }
 
@@ -602,9 +709,30 @@ fn parse_string_file_info(
                 return Err(PeError::TooLarge("too many StringFileInfo entries"));
             }
             let item = read_node_header(bytes, entry_cursor, table.end)?;
-            // `wValueLength` for String nodes is measured in UTF-16 code units.
-            let max_units = (item.end.saturating_sub(item.value_start)) / 2;
-            let unit_count = item.value_length.min(max_units);
+            // String-table nodes MUST be text (`wType == 1`) with a
+            // UTF-16-unit-counted `wValueLength`, enforced
+            // REGARDLESS of the declared type: a `wType == 0` node
+            // here (byte-counted length) or a `wValueLength * 2`
+            // that overruns this node's own bounds is a hard error —
+            // never silently clamp the unit count to the node size
+            // and decode bytes belonging to padding/siblings.
+            if item.w_type != 1 {
+                return Err(PeError::InvalidVersionResource(
+                    "version string node wType must be 1 (text)",
+                ));
+            }
+            let value_bytes =
+                item.value_length
+                    .checked_mul(2)
+                    .ok_or(PeError::InvalidVersionResource(
+                        "version string value length overflow",
+                    ))?;
+            if value_bytes > item.end.saturating_sub(item.value_start) {
+                return Err(PeError::InvalidVersionResource(
+                    "version string value length exceeds node bounds",
+                ));
+            }
+            let unit_count = item.value_length;
             let mut units = Vec::with_capacity(unit_count);
             for i in 0..unit_count {
                 let off = item.value_start + i * 2;
@@ -653,6 +781,14 @@ fn parse_var_file_info(
     while cursor < end {
         let item = read_node_header(bytes, cursor, end)?;
         if item.key == "Translation" {
+            // `Translation` payloads are binary (4-byte
+            // lang+codepage pairs): `wType` MUST be 0 so its
+            // byte-counted `wValueLength` is interpreted strictly.
+            if item.w_type != 0 {
+                return Err(PeError::InvalidVersionResource(
+                    "Translation wType must be 0 (binary)",
+                ));
+            }
             let val_end = item
                 .value_start
                 .saturating_add(item.value_length)
@@ -676,13 +812,20 @@ fn parse_var_file_info(
     Ok(())
 }
 
-#[cfg(feature = "win32")]
+#[cfg(feature = "win32-pe")]
 mod win32_extras {
+    use std::collections::BTreeMap;
     use std::fs::File;
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     use std::path::Path;
 
-    use super::{MAX_PE_BYTES, PeError, PeVersionInfo, parse_pe_version};
+    use super::{
+        IMAGE_DIRECTORY_ENTRY_RESOURCE, IMAGE_DOS_SIGNATURE, IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+        IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE, MAX_PE_BYTES, MAX_SECTIONS,
+        MAX_VERSION_RESOURCE_BYTES, PeError, PeVersionInfo, SectionHeader,
+        find_version_resource_data_entry, machine_to_arch, parse_pe_version, parse_vs_version_info,
+        read_u16_le, read_u32_le, resource_bounds, resource_data_offset,
+    };
     use crate::win32::Win32Error;
 
     /// Options controlling Windows Authenticode signature verification via
@@ -720,15 +863,30 @@ mod win32_extras {
     }
 
     /// Returns `true` when running on Windows where `WinVerifyTrust` is available.
+    ///
+    /// Note: this gates only Authenticode *signature verification*.
+    /// `parseVersionInfo` / `readVersionInfo` are portable pure-Rust
+    /// parsers available on every OS; use [`can_verify_signature`]
+    /// (currently the same condition) to guard signature checks
+    /// explicitly.
     #[must_use]
     pub const fn is_available() -> bool {
-        cfg!(target_os = "windows")
+        cfg!(all(target_os = "windows", feature = "win32"))
+    }
+
+    /// Returns `true` when Authenticode signature verification
+    /// (`verify_signature`) is available on this host. Portable PE
+    /// parsing never depends on this.
+    #[must_use]
+    pub const fn can_verify_signature() -> bool {
+        cfg!(all(target_os = "windows", feature = "win32"))
     }
 
     fn map_io_error(err: &std::io::Error) -> Win32Error {
         match err.kind() {
             std::io::ErrorKind::NotFound => Win32Error::NotFound,
             std::io::ErrorKind::PermissionDenied => Win32Error::AccessDenied,
+            std::io::ErrorKind::InvalidInput => Win32Error::InvalidArgument(err.to_string()),
             _ => Win32Error::System {
                 code: err.raw_os_error().map_or(0, |c| c as u32),
                 message: err.to_string(),
@@ -744,6 +902,186 @@ mod win32_extras {
                 Win32Error::InvalidArgument(msg.to_owned())
             }
         }
+    }
+
+    fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), PeError> {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| PeError::InvalidHeader("seek failed"))?;
+        file.read_exact(buf)
+            .map_err(|_| PeError::InvalidHeader("truncated PE file"))
+    }
+
+    /// Seek-based fast path: reads only the DOS/COFF/optional headers,
+    /// the section table, and the `.rsrc` section (bounded by the data
+    /// directory size) rather than the whole ≤64 MiB image.
+    fn read_version_info_seeked(file: &mut File, meta_len: u64) -> Result<PeVersionInfo, PeError> {
+        let meta = usize::try_from(meta_len)
+            .map_err(|_| PeError::TooLarge("PE file exceeds 64 MiB limit"))?;
+        if meta < 64 {
+            return Err(PeError::InvalidHeader("truncated DOS header"));
+        }
+        let mut dos = [0u8; 64];
+        read_exact_at(file, 0, &mut dos)?;
+        if read_u16_le(&dos, 0) != Some(IMAGE_DOS_SIGNATURE) {
+            return Err(PeError::InvalidHeader("missing MZ signature"));
+        }
+        let e_lfanew = usize::try_from(read_u32_le(&dos, 0x3C).unwrap_or(0))
+            .map_err(|_| PeError::InvalidHeader("invalid e_lfanew"))?;
+        if e_lfanew < 64 || e_lfanew.saturating_add(24) > meta {
+            return Err(PeError::InvalidHeader("e_lfanew out of bounds"));
+        }
+        let mut nt = [0u8; 24];
+        read_exact_at(file, e_lfanew as u64, &mut nt)?;
+        if read_u32_le(&nt, 0) != Some(IMAGE_NT_SIGNATURE) {
+            return Err(PeError::InvalidHeader("missing PE signature"));
+        }
+        let machine = read_u16_le(&nt, 4).unwrap_or(0);
+        let num_sections = read_u16_le(&nt, 6).unwrap_or(0) as usize;
+        if num_sections > MAX_SECTIONS {
+            return Err(PeError::TooLarge("too many COFF sections"));
+        }
+        let size_of_optional = read_u16_le(&nt, 20).unwrap_or(0) as usize;
+        let opt_off = e_lfanew + 24;
+        if opt_off.saturating_add(size_of_optional) > meta || size_of_optional < 70 {
+            return Err(PeError::InvalidHeader("truncated optional header"));
+        }
+        let mut opt = vec![0u8; size_of_optional];
+        read_exact_at(file, opt_off as u64, &mut opt)?;
+        let (data_dir_rel, num_rva_rel) = match read_u16_le(&opt, 0) {
+            Some(IMAGE_NT_OPTIONAL_HDR32_MAGIC) => (96usize, 92usize),
+            Some(IMAGE_NT_OPTIONAL_HDR64_MAGIC) => (112usize, 108usize),
+            _ => return Err(PeError::InvalidHeader("unsupported PE optional magic")),
+        };
+        if size_of_optional < data_dir_rel {
+            return Err(PeError::InvalidHeader("optional header too small"));
+        }
+        let subsystem = read_u16_le(&opt, 68).unwrap_or(0);
+        let num_rva_and_sizes = read_u32_le(&opt, num_rva_rel).unwrap_or(0) as usize;
+        let (rsrc_rva, rsrc_size) = if num_rva_and_sizes > IMAGE_DIRECTORY_ENTRY_RESOURCE {
+            let dir_off = data_dir_rel + IMAGE_DIRECTORY_ENTRY_RESOURCE * 8;
+            (
+                read_u32_le(&opt, dir_off).unwrap_or(0),
+                read_u32_le(&opt, dir_off + 4).unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
+        if rsrc_rva == 0 || rsrc_size == 0 {
+            return Err(PeError::MissingVersionResource);
+        }
+        let sec_off = opt_off + size_of_optional;
+        let sec_bytes_len = num_sections
+            .checked_mul(40)
+            .ok_or(PeError::InvalidHeader("section table overflow"))?;
+        if sec_off.saturating_add(sec_bytes_len) > meta {
+            return Err(PeError::InvalidHeader("truncated section headers"));
+        }
+        let mut sec_bytes = vec![0u8; sec_bytes_len];
+        if sec_bytes_len > 0 {
+            read_exact_at(file, sec_off as u64, &mut sec_bytes)?;
+        }
+        let mut sections = Vec::with_capacity(num_sections);
+        for i in 0..num_sections {
+            let off = i * 40;
+            sections.push(SectionHeader {
+                virtual_size: read_u32_le(&sec_bytes, off + 8).unwrap_or(0),
+                virtual_address: read_u32_le(&sec_bytes, off + 12).unwrap_or(0),
+                size_of_raw_data: read_u32_le(&sec_bytes, off + 16).unwrap_or(0),
+                pointer_to_raw_data: read_u32_le(&sec_bytes, off + 20).unwrap_or(0),
+            });
+        }
+        // Bound the resource region by declared size, section raw
+        // size, and file length — the same rule as the slice parser.
+        let (rsrc_file_off, rsrc_end) = resource_bounds(&sections, rsrc_rva, rsrc_size, meta)
+            .ok_or(PeError::InvalidVersionResource(
+                "resource directory exceeds section or file bounds",
+            ))?;
+        let rsrc_len = rsrc_end - rsrc_file_off;
+        if rsrc_len > MAX_PE_BYTES {
+            return Err(PeError::InvalidHeader("truncated resource section"));
+        }
+        let mut section_bytes = vec![0u8; rsrc_len];
+        read_exact_at(file, rsrc_file_off as u64, &mut section_bytes)?;
+
+        // Resource-directory offsets are relative to the section start.
+        let (data_rva, data_size) =
+            find_version_resource_data_entry(&section_bytes, 0, section_bytes.len())?;
+        if data_size == 0 {
+            return Err(PeError::MissingVersionResource);
+        }
+        let data_size_usize = usize::try_from(data_size)
+            .map_err(|_| PeError::TooLarge("version resource too large"))?;
+        if data_size_usize > MAX_VERSION_RESOURCE_BYTES {
+            return Err(PeError::TooLarge("RT_VERSION exceeds 1 MiB"));
+        }
+        // Same shared resource-section-first mapping as the slice
+        // parser: derive the payload file offset from the resource
+        // bounds, then translate it into the already-read resource
+        // region buffer. Overlapping sections can therefore never
+        // make the two parsers disagree.
+        let data_offset =
+            resource_data_offset(rsrc_rva, rsrc_file_off, rsrc_end, data_rva, data_size_usize)
+                .ok_or(PeError::InvalidVersionResource(
+                    "RT_VERSION data outside resource bounds",
+                ))?;
+        let rel = data_offset
+            .checked_sub(rsrc_file_off)
+            .ok_or(PeError::InvalidVersionResource("invalid data RVA"))?;
+        let resource_bytes = section_bytes
+            .get(rel..rel.saturating_add(data_size_usize))
+            .ok_or(PeError::InvalidVersionResource("truncated RT_VERSION data"))?;
+
+        let mut info = PeVersionInfo {
+            machine,
+            machine_arch: machine_to_arch(machine),
+            subsystem,
+            fixed: None,
+            strings: BTreeMap::new(),
+            string_tables: Vec::new(),
+            translations: Vec::new(),
+        };
+        parse_vs_version_info(resource_bytes, &mut info)?;
+        Ok(info)
+    }
+
+    /// Opens `path` read-only WITHOUT ever blocking on a FIFO: on
+    /// Unix the open uses `O_NONBLOCK | O_CLOEXEC`, and the opened
+    /// handle is immediately `fstat`-checked via `metadata()` —
+    /// non-regular files (FIFOs, sockets, devices, directories) are
+    /// rejected with `InvalidInput` BEFORE any `read()`, so a FIFO
+    /// can neither block a sync caller nor pin an async worker. On
+    /// Windows the handle must additionally report
+    /// `GetFileType == FILE_TYPE_DISK` (any Windows build).
+    fn open_regular_file(path: &Path) -> Result<File, Win32Error> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        let file = opts.open(path).map_err(|e| map_io_error(&e))?;
+        let meta = file.metadata().map_err(|e| map_io_error(&e))?;
+        if !meta.file_type().is_file() {
+            return Err(Win32Error::InvalidArgument(
+                "PE path is not a regular file".to_owned(),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            // Explicit `GetFileType(handle) == FILE_TYPE_DISK` check
+            // via the crate-root scoped helper (this module tree
+            // forbids `unsafe_code` when the `win32` feature is off,
+            // and `windows-sys` is not enabled in standalone
+            // `win32-pe` builds): pipes, devices, and FIFOs are
+            // rejected consistently with Unix.
+            if !crate::windows_file_is_regular_disk(&file) {
+                return Err(Win32Error::InvalidArgument(
+                    "PE path is not a regular file".to_owned(),
+                ));
+            }
+        }
+        Ok(file)
     }
 
     /// Reads up to [`MAX_PE_BYTES`] from `path` and parses PE `VS_VERSIONINFO`
@@ -763,7 +1101,7 @@ mod win32_extras {
             ));
         }
 
-        let file = File::open(path).map_err(|e| map_io_error(&e))?;
+        let mut file = open_regular_file(path)?;
         let meta_len = file.metadata().map_err(|e| map_io_error(&e))?.len();
         if meta_len > MAX_PE_BYTES as u64 {
             return Err(Win32Error::LimitExceeded(
@@ -771,8 +1109,16 @@ mod win32_extras {
             ));
         }
 
+        // Fast path: seek to the headers and read only the `.rsrc`
+        // section instead of the whole image. Any inconsistency falls
+        // back to the bounded whole-file parse below.
+        if let Ok(info) = read_version_info_seeked(&mut file, meta_len) {
+            return Ok(info);
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| map_io_error(&e))?;
         let mut buf = Vec::with_capacity(usize::try_from(meta_len).unwrap_or(0));
-        let mut limited = file.take((MAX_PE_BYTES as u64) + 1);
+        let mut limited = (&mut file).take((MAX_PE_BYTES as u64) + 1);
         limited
             .read_to_end(&mut buf)
             .map_err(|e| map_io_error(&e))?;
@@ -785,8 +1131,10 @@ mod win32_extras {
     }
 
     /// Verifies the Windows Authenticode signature of `path` using
-    /// `WinVerifyTrust` and inspects the embedded signer certificate via
-    /// `CryptQueryObject`.
+    /// `WinVerifyTrust`, keeping the `WTD_STATEACTION_VERIFY` state open
+    /// while signer metadata is read from its provider data
+    /// (`WTHelperProvDataFromStateData`), so metadata always describes
+    /// the exact verified signature.
     ///
     /// # Errors
     ///
@@ -804,32 +1152,26 @@ mod win32_extras {
                 "PE path must be non-empty without NUL bytes".to_owned(),
             ));
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "win32"))]
         {
             win_impl::verify_signature(raw_str, options)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", feature = "win32")))]
         {
             let _ = options;
             Err(Win32Error::UnsupportedPlatform)
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "win32"))]
     #[allow(unsafe_code)]
     mod win_impl {
-        use core::ffi::c_void;
         use std::ptr;
 
         use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND};
         use windows_sys::Win32::Security::Cryptography::{
-            CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_ISSUER_FLAG,
-            CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-            CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CERT_SHA1_HASH_PROP_ID,
-            CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore,
-            CertFreeCertificateContext, CertGetCertificateContextProperty, CertGetNameStringW,
-            CryptMsgClose, CryptMsgGetParam, CryptQueryObject, HCERTSTORE, PKCS_7_ASN_ENCODING,
-            X509_ASN_ENCODING,
+            CERT_CONTEXT, CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            CERT_SHA1_HASH_PROP_ID, CertGetCertificateContextProperty, CertGetNameStringW,
         };
         use windows_sys::Win32::Security::WinTrust::{
             WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
@@ -860,36 +1202,6 @@ mod win32_extras {
                             (&raw mut self.data).cast(),
                         );
                     }
-                }
-            }
-        }
-
-        struct CertStoreGuard(HCERTSTORE);
-        impl Drop for CertStoreGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: Store handle obtained from `CryptQueryObject`.
-                    unsafe { CertCloseStore(self.0, 0) };
-                }
-            }
-        }
-
-        struct CryptMsgGuard(*mut c_void);
-        impl Drop for CryptMsgGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: Message handle obtained from `CryptQueryObject`.
-                    unsafe { CryptMsgClose(self.0) };
-                }
-            }
-        }
-
-        struct CertContextGuard(*const CERT_CONTEXT);
-        impl Drop for CertContextGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: Context obtained from `CertFindCertificateInStore`.
-                    unsafe { CertFreeCertificateContext(self.0) };
                 }
             }
         }
@@ -952,88 +1264,44 @@ mod win32_extras {
             Some(hex)
         }
 
-        fn extract_signer_details(
-            wide_path: &[u16],
+        /// Extracts signer metadata from the EXACT provider data bound
+        /// to the still-open `WTD_STATEACTION_VERIFY` state
+        /// (`hWVTStateData`), never by re-opening the pathname: the
+        /// signer certificate returned here is the one `WinVerifyTrust`
+        /// actually verified for the opened file.
+        fn extract_signer_details_from_state(
+            state_data: windows_sys::Win32::Foundation::HANDLE,
         ) -> (Option<String>, Option<String>, Option<String>) {
-            let mut encoding: u32 = 0;
-            let mut content_type: u32 = 0;
-            let mut format_type: u32 = 0;
-            let mut store: HCERTSTORE = ptr::null_mut();
-            let mut msg: *mut c_void = ptr::null_mut();
-            // SAFETY: `wide_path` is NUL-terminated UTF-16.
-            let ok = unsafe {
-                CryptQueryObject(
-                    CERT_QUERY_OBJECT_FILE,
-                    wide_path.as_ptr().cast(),
-                    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-                    CERT_QUERY_FORMAT_FLAG_BINARY,
-                    0,
-                    &raw mut encoding,
-                    &raw mut content_type,
-                    &raw mut format_type,
-                    &raw mut store,
-                    &raw mut msg,
-                    ptr::null_mut(),
-                )
+            use windows_sys::Win32::Security::WinTrust::{
+                WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
+                WTHelperProvDataFromStateData,
             };
-            let _store_guard = CertStoreGuard(store);
-            let _msg_guard = CryptMsgGuard(msg);
-            if ok == 0 || store.is_null() || msg.is_null() {
-                return (None, None, None);
-            }
 
-            let mut signer_len: u32 = 0;
-            // SAFETY: `msg` is a valid HCRYPTMSG.
-            let ok_len = unsafe {
-                CryptMsgGetParam(
-                    msg,
-                    CMSG_SIGNER_INFO_PARAM,
-                    0,
-                    ptr::null_mut(),
-                    &raw mut signer_len,
-                )
-            };
-            if ok_len == 0
-                || (signer_len as usize) < std::mem::size_of::<CMSG_SIGNER_INFO>()
-                || signer_len > 1024 * 1024
-            {
+            if state_data.is_null() {
                 return (None, None, None);
             }
-            let mut buf = vec![0u8; signer_len as usize];
-            // SAFETY: `buf` has `signer_len` writable bytes.
-            let ok_data = unsafe {
-                CryptMsgGetParam(
-                    msg,
-                    CMSG_SIGNER_INFO_PARAM,
-                    0,
-                    buf.as_mut_ptr().cast(),
-                    &raw mut signer_len,
-                )
-            };
-            if ok_data == 0 || (signer_len as usize) < std::mem::size_of::<CMSG_SIGNER_INFO>() {
+            // SAFETY: `state_data` is the live `hWVTStateData` from the
+            // `WTD_STATEACTION_VERIFY` call, closed only by the guard's
+            // later `WTD_STATEACTION_CLOSE`.
+            let prov_data = unsafe { WTHelperProvDataFromStateData(state_data) };
+            if prov_data.is_null() {
                 return (None, None, None);
             }
-
-            // SAFETY: `buf` is at least `size_of::<CMSG_SIGNER_INFO>()` bytes; read unaligned to avoid alignment UB.
-            let signer_info =
-                unsafe { ptr::read_unaligned(buf.as_ptr().cast::<CMSG_SIGNER_INFO>()) };
-            let mut cert_id = CERT_INFO {
-                Issuer: signer_info.Issuer,
-                SerialNumber: signer_info.SerialNumber,
-                ..Default::default()
-            };
-            // SAFETY: `store` and `cert_id` are valid; `buf` remains live during the lookup.
-            let cert_ctx = unsafe {
-                CertFindCertificateInStore(
-                    store,
-                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-                    0,
-                    CERT_FIND_SUBJECT_CERT,
-                    (&raw mut cert_id).cast(),
-                    ptr::null(),
-                )
-            };
-            let _ctx_guard = CertContextGuard(cert_ctx);
+            // SAFETY: `prov_data` is a valid CRYPT_PROVIDER_DATA owned
+            // by the open verification state.
+            let signer = unsafe { WTHelperGetProvSignerFromChain(prov_data, 0, 0, 0) };
+            if signer.is_null() {
+                return (None, None, None);
+            }
+            // SAFETY: `signer` is a valid CRYPT_PROVIDER_SGNR from the chain.
+            let prov_cert = unsafe { WTHelperGetProvCertFromChain(signer, 0) };
+            if prov_cert.is_null() {
+                return (None, None, None);
+            }
+            // SAFETY: `prov_cert` is a valid CRYPT_PROVIDER_CERT; `pCert`
+            // is the PCCERT_CONTEXT of the verified signer certificate.
+            // It is owned by the provider data and must NOT be freed here.
+            let cert_ctx = unsafe { (*prov_cert).pCert };
             if cert_ctx.is_null() {
                 return (None, None, None);
             }
@@ -1049,10 +1317,26 @@ mod win32_extras {
         ) -> Result<SignatureInfo, Win32Error> {
             std::fs::metadata(path).map_err(|e| map_io_error(&e))?;
             let wide_path = to_wide_nul(path)?;
+            // Open the exact disk file and pass its HANDLE to
+            // WinVerifyTrust (`WINTRUST_FILE_INFO.hFile`) after the
+            // FILE_TYPE_DISK check, so verification binds to the
+            // already-validated handle instead of re-resolving the
+            // pathname at verify time (TOCTOU-safe). `file` stays
+            // alive until after the guard closes the WVT state.
+            let file = std::fs::File::open(path).map_err(|e| map_io_error(&e))?;
+            if !crate::windows_file_is_regular_disk(&file) {
+                return Err(Win32Error::InvalidArgument(
+                    "PE path is not a regular file".to_owned(),
+                ));
+            }
+            let h_file = {
+                use std::os::windows::io::AsRawHandle as _;
+                file.as_raw_handle()
+            };
             let mut file_info = WINTRUST_FILE_INFO {
                 cbStruct: u32::try_from(std::mem::size_of::<WINTRUST_FILE_INFO>()).unwrap_or(0),
                 pcwszFilePath: wide_path.as_ptr(),
-                hFile: ptr::null_mut(),
+                hFile: h_file,
                 pgKnownSubject: ptr::null_mut(),
             };
             let mut prov_flags = if options.revocation_check {
@@ -1094,7 +1378,12 @@ mod win32_extras {
             let status_code = unsafe {
                 WinVerifyTrust(hwnd, &raw mut guard.action, (&raw mut guard.data).cast())
             };
-            let (subject, issuer, thumbprint_sha1) = extract_signer_details(&wide_path);
+            // Inspect signer metadata while the VERIFY state is still
+            // open (the guard closes it afterwards with
+            // WTD_STATEACTION_CLOSE); the provider data is bound to
+            // the exact file `WinVerifyTrust` verified.
+            let (subject, issuer, thumbprint_sha1) =
+                extract_signer_details_from_state(guard.data.hWVTStateData);
             Ok(SignatureInfo {
                 valid: status_code == ERROR_SUCCESS as i32,
                 status_code,
@@ -1106,9 +1395,10 @@ mod win32_extras {
     }
 }
 
-#[cfg(feature = "win32")]
+#[cfg(feature = "win32-pe")]
 pub use win32_extras::{
-    SignatureInfo, VerifySignatureOptions, is_available, read_version_info, verify_signature,
+    SignatureInfo, VerifySignatureOptions, can_verify_signature, is_available, read_version_info,
+    verify_signature,
 };
 
 #[cfg(test)]
@@ -1375,5 +1665,79 @@ mod tests {
         )
         .expect_err("expected MAX_STRING_ENTRIES limit");
         assert!(matches!(err, PeError::TooLarge(_)));
+    }
+
+    #[test]
+    fn version_node_length_exceeding_parent_is_rejected_not_clamped() {
+        // A child node whose declared wLength runs past its parent's
+        // end is a format error, never silently clamped to the
+        // parent bound.
+        let mut node = build_version_node("StringFileInfo", 1, &[], &[]);
+        let parent_end = node.len();
+        node[0..2].copy_from_slice(&u16::MAX.to_le_bytes());
+        let err = match read_node_header(&node, 0, parent_end) {
+            Ok(_) => panic!("oversized node length must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, PeError::InvalidVersionResource(_)), "{err:?}");
+        // The unmodified node parses with end == parent_end.
+        let ok = build_version_node("StringFileInfo", 1, &[], &[]);
+        let header = read_node_header(&ok, 0, ok.len()).expect("valid node parses");
+        assert_eq!(header.end, ok.len());
+    }
+
+    #[test]
+    fn version_node_oversized_value_length_is_rejected_not_clamped() {
+        // Root (`wType` 0, byte-counted): declared value length far
+        // beyond the node's own end is rejected, never clamped to
+        // the node end or skipped past it.
+        let root = build_version_node_raw("VS_VERSION_INFO", 0, 60_000, &[1, 2, 3, 4], &[]);
+        let err = match read_node_header(&root, 0, root.len()) {
+            Ok(_) => panic!("oversized root wValueLength must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, PeError::InvalidVersionResource(_)), "{err:?}");
+        // Text child (`wType` 1, UTF-16-unit-counted): the scaled
+        // byte length must likewise fit inside the node.
+        let mut val = Vec::new();
+        push_utf16z(&mut val, "Ok");
+        let child = build_version_node_raw("Status", 1, 60_000, &val, &[]);
+        let err = match read_node_header(&child, 0, child.len()) {
+            Ok(_) => panic!("oversized child wValueLength must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, PeError::InvalidVersionResource(_)), "{err:?}");
+        // A well-formed root + child still parse end-to-end.
+        let blob = build_synthetic_vs_version_info();
+        let pe = build_synthetic_pe(0x8664, 3, true, &blob);
+        assert!(parse_pe_version(&pe).is_ok());
+    }
+
+    #[cfg(all(unix, feature = "win32-pe"))]
+    #[test]
+    fn read_version_info_rejects_fifo_without_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "vael-pe-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fifo = dir.join("probe.exe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made {
+            let err = read_version_info(&fifo).expect_err("FIFO must be rejected before reading");
+            assert!(
+                matches!(err, crate::win32::Win32Error::InvalidArgument(_)),
+                "expected InvalidArgument, got {err:?}"
+            );
+            let _ = std::fs::remove_file(&fifo);
+        }
+        let _ = std::fs::remove_dir(&dir);
     }
 }

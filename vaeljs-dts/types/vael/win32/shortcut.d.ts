@@ -30,7 +30,11 @@ declare module "vael:win32/shortcut" {
    *
    * @since 0.0.0-alpha.8
    */
-  export type ShortcutShowCmd = "normal" | "maximized" | "minimized";
+  export type ShortcutShowCmd =
+    | "normal"
+    | "maximized"
+    | "minimized"
+    | "minimized-active";
 
   /**
    * Options for creating or updating a `.lnk` shortcut via `create` / `createSync`.

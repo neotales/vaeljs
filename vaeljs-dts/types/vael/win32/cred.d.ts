@@ -8,6 +8,16 @@
  * naming convention (with an optional explicit `targetName` override) and
  * scrubs secret bytes on drop. Installs no globals.
  *
+ * Note on naming/shape vs the portable facade: this module takes a
+ * target bag (`{ service, account }`) as its first argument, unlike
+ * `vael:os/keyring` which takes positional `(service, account, ...)`.
+ * Entry `service`/`account` are nullable here (explicit
+ * `targetName` credentials may have neither) and entries carry
+ * extra fields (`targetName`, `comment`, `persistence`, `userName`)
+ * that the facade does not expose. Verb naming follows the family
+ * convention documented per module (`removeSecret` here,
+ * `deleteService`/`deleteTask`/`deleteKey` in sibling modules).
+ *
  * @example
  * ```ts
  * import {
@@ -31,10 +41,17 @@
 declare module "vael:win32/cred" {
   /**
    * Windows Credential Manager persistence scope (`CRED_PERSIST_*`).
+   * Unrecognized OS values surface as `` `unknown(<raw u32>)` `` and
+   * round-trip verbatim on save; they are never silently reported
+   * as `"local-machine"`.
    *
    * @since 0.0.0-alpha.8
    */
-  export type CredPersistence = "session" | "local-machine" | "enterprise";
+  export type CredPersistence =
+    | "session"
+    | "local-machine"
+    | "enterprise"
+    | `unknown(${number})`;
 
   /**
    * Target selector identifying a generic Windows credential either by

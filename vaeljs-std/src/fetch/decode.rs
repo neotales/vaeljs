@@ -78,6 +78,77 @@ pub(crate) fn parse_content_encodings(
     Ok(Some(codings))
 }
 
+/// Like [`parse_content_encodings`], but unknown tokens fail closed.
+///
+/// `identity` is ignored. Used by buffered `vael:fetch`, which must not return
+/// compressed bytes as if they were the entity body.
+pub(crate) fn parse_content_encodings_strict(
+    headers: &[(String, String)],
+    redacted_url: &str,
+) -> Result<Option<Vec<ContentCoding>>, FetchError> {
+    let mut codings = Vec::new();
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("content-encoding") {
+            continue;
+        }
+        for raw_token in value.split(',') {
+            let token = raw_token.trim_matches(|c| c == ' ' || c == '\t');
+            if token.is_empty() || token.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            if codings.len() >= MAX_CONTENT_ENCODING_LAYERS {
+                return Err(FetchError::Network {
+                    url: redacted_url.to_owned(),
+                    reason: "too many stacked Content-Encoding layers",
+                });
+            }
+            if token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip") {
+                codings.push(ContentCoding::Gzip);
+            } else if token.eq_ignore_ascii_case("deflate") {
+                codings.push(ContentCoding::Deflate);
+            } else if token.eq_ignore_ascii_case("br") {
+                codings.push(ContentCoding::Brotli);
+            } else {
+                return Err(FetchError::Network {
+                    url: redacted_url.to_owned(),
+                    reason: "unsupported Content-Encoding",
+                });
+            }
+        }
+    }
+    if codings.is_empty() {
+        return Ok(None);
+    }
+    codings.reverse();
+    Ok(Some(codings))
+}
+
+/// Decodes a fully buffered body with the same caps as the streaming pipeline.
+#[allow(dead_code)]
+pub(crate) fn decode_buffered_body(
+    codings: &[ContentCoding],
+    wire: Vec<u8>,
+    max_response_bytes: usize,
+    redacted_url: String,
+) -> Result<Vec<u8>, FetchError> {
+    let mut pipeline =
+        ContentDecoderPipeline::new(codings, wire, max_response_bytes, redacted_url, None)?;
+    let mut out = Vec::new();
+    loop {
+        let (chunk, done) = pipeline.drain_with_eof(true, 64 * 1024)?;
+        out.extend_from_slice(&chunk);
+        if done {
+            return Ok(out);
+        }
+        if chunk.is_empty() {
+            return Err(FetchError::Network {
+                url: pipeline.redacted_url.clone(),
+                reason: "truncated encoded HTTP response body",
+            });
+        }
+    }
+}
+
 #[must_use]
 pub(crate) fn wire_limit_for_decoded(max_response_bytes: usize) -> usize {
     // Allow modest compression container framing overhead above `max_response_bytes`
@@ -314,6 +385,7 @@ enum GzipPhase {
 }
 
 struct GzipStage {
+    has_pending_output: bool,
     phase: GzipPhase,
     header: GzipHeaderProgress,
     decomp: Box<Decompress>,
@@ -327,6 +399,7 @@ struct GzipStage {
 impl GzipStage {
     fn new() -> Self {
         Self {
+            has_pending_output: false,
             phase: GzipPhase::Header,
             header: GzipHeaderProgress::new(),
             decomp: Box::new(Decompress::new(false)),
@@ -412,7 +485,9 @@ impl GzipStage {
                             finished: false,
                         });
                     }
-                    if rem_in.is_empty() && !is_eof {
+                    // Pending inflater output must drain on empty non-EOF
+                    // input; only skip stepping when nothing is pending.
+                    if rem_in.is_empty() && !is_eof && !self.has_pending_output {
                         return Ok(StageStep {
                             consumed: in_pos,
                             produced: out_pos,
@@ -532,12 +607,14 @@ enum DeflateMode {
 
 struct DeflateStage {
     mode: DeflateMode,
+    has_pending_output: bool,
 }
 
 impl DeflateStage {
     fn new() -> Self {
         Self {
             mode: DeflateMode::Sniff { buf: Vec::new() },
+            has_pending_output: false,
         }
     }
 
@@ -692,7 +769,7 @@ impl DeflateStage {
                             finished: false,
                         });
                     }
-                    if rem_in.is_empty() && !is_eof {
+                    if rem_in.is_empty() && !is_eof && !self.has_pending_output {
                         return Ok(StageStep {
                             consumed: in_pos,
                             produced: out_pos,
@@ -777,7 +854,9 @@ impl DeflateStage {
                 DeflateMode::Zlib(decomp) => {
                     let rem_in = &input[in_pos..];
                     let rem_out = &mut output[out_pos..];
-                    if rem_out.is_empty() || (rem_in.is_empty() && !is_eof) {
+                    if rem_out.is_empty()
+                        || (rem_in.is_empty() && !is_eof && !self.has_pending_output)
+                    {
                         return Ok(StageStep {
                             consumed: in_pos,
                             produced: out_pos,
@@ -875,7 +954,7 @@ impl DeflateStage {
                     }
 
                     let rem_in = &input[in_pos..];
-                    if rem_in.is_empty() && !is_eof {
+                    if rem_in.is_empty() && !is_eof && !self.has_pending_output {
                         return Ok(StageStep {
                             consumed: in_pos,
                             produced: out_pos,
@@ -1124,6 +1203,7 @@ struct BrotliStage {
     total_out: usize,
     finished: bool,
     saw_input: bool,
+    has_pending_output: bool,
 }
 
 impl BrotliStage {
@@ -1140,6 +1220,7 @@ impl BrotliStage {
             total_out: 0,
             finished: false,
             saw_input: false,
+            has_pending_output: false,
         }
     }
 
@@ -1204,6 +1285,7 @@ impl BrotliStage {
                 Err(StageError::Network("corrupt Brotli stream"))
             }
             BrotliResult::ResultSuccess => {
+                self.has_pending_output = false;
                 if input_offset < input.len() {
                     return Err(StageError::Network("trailing bytes after Brotli stream"));
                 }
@@ -1214,12 +1296,19 @@ impl BrotliStage {
                     finished: true,
                 })
             }
-            BrotliResult::NeedsMoreOutput => Ok(StageStep {
-                consumed: input_offset,
-                produced: output_offset,
-                finished: false,
-            }),
+            BrotliResult::NeedsMoreOutput => {
+                // The decoder consumed all available input yet still holds
+                // buffered decompressed bytes: callers must keep draining
+                // with empty input before reading more wire bytes.
+                self.has_pending_output = true;
+                Ok(StageStep {
+                    consumed: input_offset,
+                    produced: output_offset,
+                    finished: false,
+                })
+            }
             BrotliResult::NeedsMoreInput => {
+                self.has_pending_output = false;
                 if is_eof && input_offset == input.len() && output_offset == 0 {
                     return Err(StageError::Network("truncated Brotli stream"));
                 }
@@ -1254,10 +1343,36 @@ impl DecoderStage {
         output: &mut [u8],
         is_eof: bool,
     ) -> Result<StageStep, StageError> {
-        match self {
+        let result = match self {
             Self::Gzip(s) => s.step(input, output, is_eof),
             Self::Deflate(s) => s.step(input, output, is_eof),
             Self::Brotli(s) => s.step(input, output, is_eof),
+        }?;
+        // A step that filled the output buffer without finishing may hold
+        // more decompressed bytes internally (Brotli `NeedsMoreOutput`
+        // after consuming every input byte, or a flate2 decoder that
+        // stopped only because the output slice filled).
+        let filled_output =
+            !result.finished && !output.is_empty() && result.produced == output.len();
+        match self {
+            Self::Gzip(s) => s.has_pending_output = filled_output,
+            Self::Deflate(s) => s.has_pending_output = filled_output,
+            Self::Brotli(s) => {
+                if result.finished {
+                    s.has_pending_output = false;
+                } else if filled_output {
+                    s.has_pending_output = true;
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn has_pending_output(&self) -> bool {
+        match self {
+            Self::Gzip(s) => s.has_pending_output,
+            Self::Deflate(s) => s.has_pending_output,
+            Self::Brotli(s) => s.has_pending_output,
         }
     }
 }
@@ -1324,10 +1439,26 @@ impl ContentDecoderPipeline {
     }
 
     fn all_stages_and_buffers_finished(&self) -> bool {
-        self.stage_done
+        self.stage_done.iter().enumerate().all(|(i, &done)| {
+            done && self.cursors[i] >= self.inputs[i].len() && !self.stages[i].has_pending_output()
+        })
+    }
+
+    /// Returns `true` while any stage still holds unconsumed input bytes, so
+    /// callers must keep draining decoded output before reading more wire
+    /// bytes from the socket (bounding RAM at O(chunk) for expansion bombs).
+    pub(crate) fn has_buffered_input(&self) -> bool {
+        self.cursors
             .iter()
-            .enumerate()
-            .all(|(i, &done)| done && self.cursors[i] >= self.inputs[i].len())
+            .zip(&self.inputs)
+            .any(|(&cursor, input)| cursor < input.len())
+    }
+
+    /// Returns `true` while either buffered wire input OR pending decoder
+    /// output (e.g. Brotli `NeedsMoreOutput` after `avail_in == 0`) remains,
+    /// so callers must drain before the next wire read.
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.has_buffered_input() || self.stages.iter().any(DecoderStage::has_pending_output)
     }
 
     fn map_stage_err(&self, err: StageError) -> FetchError {
@@ -1428,6 +1559,9 @@ impl ContentDecoderPipeline {
 
         loop {
             raw.check_cancel_or_deadline()?;
+            if crate::fetch::security::bound_is_cancelled() {
+                return Err(FetchError::Cancelled);
+            }
             let mut progressed = false;
 
             for idx in (0..self.stages.len()).rev() {
@@ -1440,7 +1574,11 @@ impl ContentDecoderPipeline {
                 } else {
                     self.stage_done[idx - 1] && self.cursors[idx - 1] >= self.inputs[idx - 1].len()
                 };
-                if !self.stage_done[idx] && avail_len == 0 && !prev_eof {
+                if !self.stage_done[idx]
+                    && avail_len == 0
+                    && !prev_eof
+                    && !self.stages[idx].has_pending_output()
+                {
                     continue;
                 }
 
@@ -1544,6 +1682,150 @@ impl ContentDecoderPipeline {
         Ok((out, eof))
     }
 
+    /// Appends already-framed wire bytes (caller enforces the wire cap).
+    pub(crate) fn push_wire(&mut self, chunk: &[u8]) -> Result<(), FetchError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.wire_bytes_read = self
+            .wire_bytes_read
+            .checked_add(chunk.len())
+            .ok_or_else(|| FetchError::BodyTooLarge {
+                url: self.redacted_url.clone(),
+                limit: self.max_response_bytes as u64,
+            })?;
+        if self.wire_bytes_read > self.max_wire_bytes {
+            return Err(FetchError::BodyTooLarge {
+                url: self.redacted_url.clone(),
+                limit: self.max_response_bytes as u64,
+            });
+        }
+        self.compact_input(0);
+        self.inputs[0].extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// Drains decoded bytes. `wire_eof` means no further wire bytes will arrive.
+    pub(crate) fn drain_with_eof(
+        &mut self,
+        wire_eof: bool,
+        max_len: usize,
+    ) -> Result<(Vec<u8>, bool), FetchError> {
+        let last = self.stages.len() - 1;
+        if wire_eof && self.all_stages_and_buffers_finished() {
+            return Ok((Vec::new(), true));
+        }
+        let rem_decoded = self.max_response_bytes.saturating_sub(self.bytes_decoded);
+        let target_out = if rem_decoded == 0 {
+            1
+        } else {
+            max_len.max(1).min(rem_decoded.saturating_add(1))
+        };
+        let mut out = Vec::new();
+        let mut scratch = [0u8; STAGE_SLICE_BYTES];
+        let mut spins = 0usize;
+        loop {
+            if crate::fetch::security::bound_is_cancelled() {
+                return Err(FetchError::Cancelled);
+            }
+            let mut progressed = false;
+            for idx in (0..self.stages.len()).rev() {
+                let avail_len = self.inputs[idx].len().saturating_sub(self.cursors[idx]);
+                if self.stage_done[idx] && avail_len == 0 {
+                    continue;
+                }
+                let prev_eof = if idx == 0 {
+                    wire_eof
+                } else {
+                    self.stage_done[idx - 1] && self.cursors[idx - 1] >= self.inputs[idx - 1].len()
+                };
+                if !self.stage_done[idx]
+                    && avail_len == 0
+                    && !prev_eof
+                    && !self.stages[idx].has_pending_output()
+                {
+                    continue;
+                }
+                if idx == last {
+                    let room = target_out.saturating_sub(out.len());
+                    if room == 0 && !self.stage_done[idx] {
+                        continue;
+                    }
+                    let slice_cap = if self.stage_done[idx] {
+                        0
+                    } else {
+                        room.min(scratch.len())
+                    };
+                    let input_slice = &self.inputs[idx][self.cursors[idx]..];
+                    let step = self.stages[idx]
+                        .step(input_slice, &mut scratch[..slice_cap], prev_eof)
+                        .map_err(|err| self.map_stage_err(err))?;
+                    self.advance_input(idx, step.consumed);
+                    if step.produced > 0 {
+                        self.record_stage_output(idx, step.produced)?;
+                        out.extend_from_slice(&scratch[..step.produced]);
+                    }
+                    if step.finished {
+                        self.stage_done[idx] = true;
+                    }
+                    if step.consumed > 0 || step.produced > 0 || step.finished {
+                        progressed = true;
+                    }
+                } else {
+                    let downstream_avail = self.inputs[idx + 1]
+                        .len()
+                        .saturating_sub(self.cursors[idx + 1]);
+                    // Staging stays at a fixed high-water, independent of `max_response_bytes`.
+                    if !self.stage_done[idx] && downstream_avail >= INTERMEDIATE_BUF_HIGH_WATER {
+                        continue;
+                    }
+                    let input_slice = &self.inputs[idx][self.cursors[idx]..];
+                    let step = self.stages[idx]
+                        .step(input_slice, &mut scratch, prev_eof)
+                        .map_err(|err| self.map_stage_err(err))?;
+                    self.advance_input(idx, step.consumed);
+                    if step.produced > 0 {
+                        self.record_stage_output(idx, step.produced)?;
+                        self.compact_input(idx + 1);
+                        let room = INTERMEDIATE_BUF_HIGH_WATER.saturating_add(STAGE_SLICE_BYTES);
+                        if self.inputs[idx + 1].len().saturating_add(step.produced) > room {
+                            return Err(FetchError::BodyTooLarge {
+                                url: self.redacted_url.clone(),
+                                limit: self.max_response_bytes as u64,
+                            });
+                        }
+                        self.inputs[idx + 1].extend_from_slice(&scratch[..step.produced]);
+                    }
+                    if step.finished {
+                        self.stage_done[idx] = true;
+                    }
+                    if step.consumed > 0 || step.produced > 0 || step.finished {
+                        progressed = true;
+                    }
+                }
+            }
+            if out.len() >= target_out || (wire_eof && self.all_stages_and_buffers_finished()) {
+                break;
+            }
+            if progressed {
+                spins = 0;
+                continue;
+            }
+            spins += 1;
+            if spins > 8 {
+                if wire_eof {
+                    return Err(FetchError::Network {
+                        url: self.redacted_url.clone(),
+                        reason: "truncated encoded HTTP response body",
+                    });
+                }
+                break;
+            }
+        }
+        let done = wire_eof && self.all_stages_and_buffers_finished();
+        Ok((out, done))
+    }
+
     fn advance_input(&mut self, idx: usize, consumed: usize) {
         self.cursors[idx] += consumed;
         if self.cursors[idx] >= self.inputs[idx].len() {
@@ -1557,6 +1839,11 @@ impl ContentDecoderPipeline {
             self.inputs[idx].drain(..self.cursors[idx]);
             self.cursors[idx] = 0;
         }
+        // Bound retained spare capacity: staging buffers are fixed-size by
+        // design, so any large capacity is growth slack, not live input.
+        if self.inputs[idx].capacity() > 64 * 1024 {
+            self.inputs[idx].shrink_to_fit();
+        }
     }
 }
 
@@ -1564,7 +1851,7 @@ impl ContentDecoderPipeline {
 mod tests {
     use super::*;
     use flate2::Compression;
-    use flate2::write::GzEncoder;
+    use flate2::write::{GzEncoder, ZlibEncoder};
     use std::io::Write;
 
     #[test]
@@ -1658,6 +1945,177 @@ mod tests {
             .expect("large-window Brotli must fail under new_strict");
         assert!(matches!(err, StageError::Network("corrupt Brotli stream")));
         assert_eq!(shared_lw.live_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn buffered_input_reports_pending_until_fully_drained() {
+        // Justification (unit test): the download loop must know a single
+        // wire chunk still holds unproduced output (expansion bomb) before
+        // reading more wire bytes; `has_buffered_input` is that signal.
+        let plain = vec![0u8; 200 * 1024];
+        let compressed = {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&plain).unwrap();
+            enc.finish().unwrap()
+        };
+        let mut pipeline = ContentDecoderPipeline::new(
+            &[ContentCoding::Gzip],
+            Vec::new(),
+            1024 * 1024,
+            "https://example.invalid/bomb".to_owned(),
+            None,
+        )
+        .unwrap();
+        pipeline.push_wire(&compressed).unwrap();
+        assert!(pipeline.has_buffered_input());
+        let mut total = 0usize;
+        let mut chunks = 0usize;
+        loop {
+            let (chunk, _done) = pipeline.drain_with_eof(false, 16 * 1024).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            total += chunk.len();
+            chunks += 1;
+            if total < plain.len() {
+                assert!(
+                    pipeline.has_buffered_input(),
+                    "pending output must remain drainable without new wire bytes"
+                );
+            }
+        }
+        assert_eq!(total, plain.len());
+        assert!(chunks > 4, "expected many drained chunks, got {chunks}");
+        assert!(!pipeline.has_buffered_input());
+    }
+
+    #[test]
+    fn brotli_pending_output_drains_after_all_input_consumed() {
+        // Justification (unit test): one wire chunk expands across many
+        // output chunks; Brotli reports `NeedsMoreOutput` even after
+        // `avail_in == 0`, so `has_pending_work` (not buffered input) must
+        // keep the caller draining before the next wire read.
+        let plain: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut compressed = Vec::new();
+        {
+            let mut enc = brotli::CompressorWriter::new(&mut compressed, 4096, 5, 22);
+            enc.write_all(&plain).unwrap();
+        }
+        let mut pipeline = ContentDecoderPipeline::new(
+            &[ContentCoding::Brotli],
+            Vec::new(),
+            1024 * 1024,
+            "https://example.invalid/brotli".to_owned(),
+            None,
+        )
+        .unwrap();
+        pipeline.push_wire(&compressed).unwrap();
+        let mut total = Vec::new();
+        let mut saw_pending_without_buffered_input = false;
+        for _ in 0..10_000 {
+            if !pipeline.has_pending_work() {
+                break;
+            }
+            if !pipeline.has_buffered_input() {
+                saw_pending_without_buffered_input = true;
+            }
+            let (chunk, _done) = pipeline.drain_with_eof(false, 8 * 1024).unwrap();
+            if chunk.is_empty() {
+                assert!(
+                    !pipeline.has_pending_work(),
+                    "drain made no progress while pending work remains"
+                );
+                break;
+            }
+            total.extend_from_slice(&chunk);
+        }
+        assert!(
+            saw_pending_without_buffered_input,
+            "expected a phase with pending Brotli output but no buffered input"
+        );
+        assert_eq!(total, plain);
+        assert!(!pipeline.has_pending_work());
+    }
+
+    #[test]
+    fn gzip_and_deflate_single_wire_chunk_drain_all_pending_output_before_next_read() {
+        // Justification (unit test): one high-ratio wire chunk expands to
+        // many output chunks. After the wire input is fully consumed the
+        // inflater may still hold pending output, so the stage must keep
+        // stepping on empty non-EOF input (gated on `has_pending_output`)
+        // until every pending chunk is drained — proven here by draining
+        // the entire plain body from a single `push_wire` with no further
+        // wire reads.
+        let plain: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+
+        let gzip_wire = {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(&plain).unwrap();
+            enc.finish().unwrap()
+        };
+        let mut pipeline = ContentDecoderPipeline::new(
+            &[ContentCoding::Gzip],
+            Vec::new(),
+            1024 * 1024,
+            "https://example.invalid/gzip-pending".to_owned(),
+            None,
+        )
+        .unwrap();
+        pipeline.push_wire(&gzip_wire).unwrap();
+        let mut total = Vec::new();
+        let mut saw_pending_without_buffered_input = false;
+        for _ in 0..10_000 {
+            if !pipeline.has_pending_work() {
+                break;
+            }
+            if !pipeline.has_buffered_input() {
+                saw_pending_without_buffered_input = true;
+            }
+            let (chunk, _done) = pipeline.drain_with_eof(false, 8 * 1024).unwrap();
+            if chunk.is_empty() {
+                assert!(
+                    !pipeline.has_pending_work(),
+                    "gzip drain made no progress while pending work remains"
+                );
+                break;
+            }
+            total.extend_from_slice(&chunk);
+        }
+        assert_eq!(total, plain, "gzip single chunk must drain fully");
+        assert!(!pipeline.has_pending_work());
+        let _ = saw_pending_without_buffered_input;
+
+        let deflate_wire = {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(&plain).unwrap();
+            enc.finish().unwrap()
+        };
+        let mut pipeline = ContentDecoderPipeline::new(
+            &[ContentCoding::Deflate],
+            Vec::new(),
+            1024 * 1024,
+            "https://example.invalid/deflate-pending".to_owned(),
+            None,
+        )
+        .unwrap();
+        pipeline.push_wire(&deflate_wire).unwrap();
+        let mut total = Vec::new();
+        for _ in 0..10_000 {
+            if !pipeline.has_pending_work() {
+                break;
+            }
+            let (chunk, _done) = pipeline.drain_with_eof(false, 8 * 1024).unwrap();
+            if chunk.is_empty() {
+                assert!(
+                    !pipeline.has_pending_work(),
+                    "deflate drain made no progress while pending work remains"
+                );
+                break;
+            }
+            total.extend_from_slice(&chunk);
+        }
+        assert_eq!(total, plain, "deflate single chunk must drain fully");
+        assert!(!pipeline.has_pending_work());
     }
 
     #[test]

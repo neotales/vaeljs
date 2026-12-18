@@ -5,8 +5,11 @@
  * Pure-Rust `parseVersionInfo(bytes)` and `readVersionInfo(path)` work on
  * **all operating systems** (and `parseVersionInfo` works on `wasm32` as well).
  * Authenticode `verifySignature` / `verifySignatureSync` is Windows-only: on
- * non-Windows hosts, `isAvailable()` returns `false` and signature
- * verification rejects/throws with `code: "VAEL_UNSUPPORTED_PLATFORM"`.
+ * non-Windows hosts, `isAvailable()` (and `canVerifySignature()`) returns
+ * `false` and signature verification rejects/throws with
+ * `code: "VAEL_UNSUPPORTED_PLATFORM"`. Note `isAvailable()` gates only
+ * signature verification, not this module: portable parsing works
+ * everywhere, so guard signature calls with `canVerifySignature()`.
  * Installs no globals.
  *
  * @example
@@ -210,7 +213,8 @@ declare module "vael:win32/pe" {
 
   /**
    * Return `true` when running on Windows where `WinVerifyTrust` signature
-   * verification is available.
+   * verification is available. This gates only signature verification,
+   * not the portable parsers in this module.
    *
    * @returns `true` on Windows, `false` otherwise.
    * @example
@@ -222,6 +226,24 @@ declare module "vael:win32/pe" {
    * @since 0.0.0-alpha.8
    */
   export function isAvailable(): boolean;
+
+  /**
+   * Return `true` when Authenticode signature verification
+   * (`verifySignature` / `verifySignatureSync`) is available on this
+   * host. Portable parsing (`parseVersionInfo` / `readVersionInfo`)
+   * never depends on this; prefer this over `isAvailable()` when
+   * guarding signature calls specifically.
+   *
+   * @returns `true` on Windows with host bindings, `false` otherwise.
+   * @example
+   * ```ts
+   * import { canVerifySignature } from "vael:win32/pe";
+   *
+   * console.log(canVerifySignature());
+   * ```
+   * @since 0.0.0-alpha.8
+   */
+  export function canVerifySignature(): boolean;
 
   /**
    * Pure-Rust bounded parser extracting COFF/OptionalHeader fields and

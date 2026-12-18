@@ -41,12 +41,21 @@ function installWebGlobals(nodeModules) {
     const setSize = Function.prototype.call.bind(getOwnPropertyDescriptor(Set.prototype, "size").get);
 
     function defineData(target, key, value) {
-        defineProperty(target, key, {
+        // Null-prototype descriptor literal: a polluted
+        // `Object.prototype` carrying `get`/`set` must not make this
+        // data descriptor look like an accessor descriptor to
+        // `defineProperty`, and a guest-mutated `Object.create` must
+        // never break listener registration (this helper backs
+        // `AbortSignal`/`EventTarget` bookkeeping). An object literal
+        // with `__proto__: null` needs no `Object.create` call at all.
+        const desc = {
+            __proto__: null,
             value: value,
             writable: true,
             enumerable: true,
             configurable: true,
-        });
+        };
+        defineProperty(target, key, desc);
     }
 
     function defineGlobal(name, value, enumerable) {
@@ -148,6 +157,24 @@ function installWebGlobals(nodeModules) {
     defineGlobal("Headers", readExport(webBag, "Headers"), false);
     defineGlobal("Request", readExport(webBag, "Request"), false);
     defineGlobal("Response", readExport(webBag, "Response"), false);
+    // Private `vael:http` body inspection: the helper stays ONLY on
+    // the private non-global `__vaelWebGlobals` bag above (handed to
+    // this installer by the host, never placed on `globalThis`). It
+    // is handed to the V8 bootstrap's private slot through the
+    // temporary `__vaelHttpInspectSink` setter the vael.js shim
+    // installs for bootstrap only (deleted before user code runs;
+    // absent in Lite and in the fs fallback namespace, where
+    // `vael:http` does not exist). It is NEVER defined as
+    // the legacy global inspect carrier at any point.
+    const inspectWebResponseBody = readExport(webBag, "inspectWebResponseBody");
+    if (typeof inspectWebResponseBody === "function") {
+        try {
+            const sink = globalThis.__vaelHttpInspectSink;
+            if (typeof sink === "function") sink(inspectWebResponseBody);
+        } catch (_err) {
+            // A hostile/broken sink must not abort global installation.
+        }
+    }
     defineGlobal("fetch", readExport(webBag, "fetch"), true);
     defineGlobal("MessageChannel", readExport(webBag, "MessageChannel"), false);
     defineGlobal("MessagePort", readExport(webBag, "MessagePort"), false);

@@ -15,17 +15,62 @@ pub const MAX_RCVAR_KEY_BYTES: usize = 128;
 /// Maximum accepted `rcvar` value length in bytes.
 pub const MAX_RCVAR_VALUE_BYTES: usize = 1024;
 
+/// Maximum records retained by [`parse_rcvar`]. Charged BEFORE each
+/// record's strings are allocated, so a 4 MiB input cannot expand
+/// into a million records / JS objects.
+pub const MAX_RCVAR_RECORDS: usize = 4096;
+
 /// Maximum command stdout/stderr bytes read (`4 MiB`).
 #[cfg(target_os = "freebsd")]
 const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default timeout for `service`/`sysrc` invocations (`30` seconds).
+pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum `timeoutMs` accepted by rc verbs (`24` hours). Positive
+/// values above this clamp to the ceiling identically everywhere.
+pub const MAX_TIMEOUT_MS: u64 = 86_400_000;
+
+/// Per-call options for `rc` action verbs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RcOptions {
+    /// Deadline in milliseconds. `None` uses
+    /// [`DEFAULT_COMMAND_TIMEOUT_MS`]; `Some(0)` applies the bounded
+    /// maximum ceiling of 24 hours (it does not disable the deadline).
+    ///
+    /// On expiry the child process group is SIGKILLed; the service may
+    /// be left in an indeterminate state and callers should re-check
+    /// [`status`] afterwards.
+    pub timeout_ms: Option<u64>,
+}
+
+impl RcOptions {
+    // Used by the FreeBSD-only impl; dead on other targets.
+    #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+    fn timeout_duration(self) -> std::time::Duration {
+        // 24-hour ceiling (`MAX_TIMEOUT_MS`): `Some(0)` and any
+        // positive value above the ceiling clamp to exactly 24h,
+        // identically in std, .d.ts, V8, and Lite.
+        match self.timeout_ms {
+            None => std::time::Duration::from_millis(DEFAULT_COMMAND_TIMEOUT_MS),
+            Some(0) => std::time::Duration::from_millis(MAX_TIMEOUT_MS),
+            Some(ms) => std::time::Duration::from_millis(ms.min(MAX_TIMEOUT_MS)),
+        }
+    }
+}
 
 /// Status returned by [`status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RcServiceStatus {
     /// Service name.
     pub service: String,
-    /// `true` if `service <name> status` exited `0`.
+    /// `true` if `service <name> status` exited `0`. Note a broken
+    /// `status` verb or config error also exits non-zero; distinguish
+    /// that from a cleanly stopped service via [`Self::exit_code`].
     pub running: bool,
+    /// Exit code of the `service <name> status` invocation when it
+    /// exited normally (`None` when terminated by a signal).
+    pub exit_code: Option<i32>,
     /// Parsed PID when reported (`"is running as pid <N>."`).
     pub pid: Option<u32>,
     /// Combined command output.
@@ -143,14 +188,20 @@ pub fn parse_service_status(
     RcServiceStatus {
         service: service.to_owned(),
         running: exit_code == 0,
+        exit_code: Some(exit_code),
         pid,
         output: combined,
     }
 }
 
 /// Parses `service <name> rcvar` output into [`RcVarEntry`] records.
-#[must_use]
-pub fn parse_rcvar(text: &str) -> Vec<RcVarEntry> {
+///
+/// # Errors
+///
+/// Returns [`FreeBsdError::LimitExceeded`] when the record count
+/// would exceed [`MAX_RCVAR_RECORDS`] (charged before each record
+/// is allocated).
+pub fn parse_rcvar(text: &str) -> Result<Vec<RcVarEntry>, FreeBsdError> {
     let mut entries: Vec<RcVarEntry> = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -176,6 +227,10 @@ pub fn parse_rcvar(text: &str) -> Vec<RcVarEntry> {
             if name.is_empty() {
                 continue;
             }
+            // Charge the record BEFORE allocating its strings.
+            if entries.len() >= MAX_RCVAR_RECORDS {
+                return Err(FreeBsdError::LimitExceeded("rcvar records exceed limit"));
+            }
             let val = v.trim().trim_matches('"').trim_matches('\'').to_owned();
             entries.push(RcVarEntry {
                 name: name.to_owned(),
@@ -184,7 +239,7 @@ pub fn parse_rcvar(text: &str) -> Vec<RcVarEntry> {
             });
         }
     }
-    entries
+    Ok(entries)
 }
 
 /// Returns `true` when FreeBSD `rc.d` (`service` / `sysrc`) is available on
@@ -229,6 +284,30 @@ pub fn status(service: &str) -> Result<RcServiceStatus, FreeBsdError> {
     }
 }
 
+/// Checks whether `service` is currently running (`status().running`).
+///
+/// # Errors
+///
+/// Returns [`FreeBsdError`] on invalid service name, unsupported
+/// platform, or execution failure (including `NotFound`).
+pub fn is_active(service: &str) -> Result<bool, FreeBsdError> {
+    Ok(status(service)?.running)
+}
+
+/// Checks whether `service` is enabled in `rc.conf` (any `*_enable`
+/// rcvar equals `"YES"`).
+///
+/// # Errors
+///
+/// Returns [`FreeBsdError`] on invalid service name, unsupported
+/// platform, or execution failure.
+pub fn is_enabled(service: &str) -> Result<bool, FreeBsdError> {
+    let vars = rcvar(service)?;
+    Ok(vars
+        .iter()
+        .any(|v| v.name.ends_with("_enable") && v.value == "YES"))
+}
+
 /// Starts `service` (`service <name> start`).
 ///
 /// # Errors
@@ -236,13 +315,25 @@ pub fn status(service: &str) -> Result<RcServiceStatus, FreeBsdError> {
 /// Returns [`FreeBsdError`] on invalid service name, unsupported platform, or
 /// command failure.
 pub fn start(service: &str) -> Result<(), FreeBsdError> {
+    start_with_options(service, RcOptions::default())
+}
+
+/// Starts `service` with per-call options (timeout).
+/// On timeout the child is SIGKILLed and the service state is
+/// uncertain; re-check with [`status`].
+///
+/// # Errors
+///
+/// Same as [`start`].
+pub fn start_with_options(service: &str, options: RcOptions) -> Result<(), FreeBsdError> {
     validate_service_name(service)?;
     #[cfg(target_os = "freebsd")]
     {
-        freebsd_impl::service_verb(service, "start")
+        freebsd_impl::service_verb(service, "start", options.timeout_duration())
     }
     #[cfg(not(target_os = "freebsd"))]
     {
+        let _ = options;
         Err(FreeBsdError::UnsupportedPlatform)
     }
 }
@@ -254,13 +345,25 @@ pub fn start(service: &str) -> Result<(), FreeBsdError> {
 /// Returns [`FreeBsdError`] on invalid service name, unsupported platform, or
 /// command failure.
 pub fn stop(service: &str) -> Result<(), FreeBsdError> {
+    stop_with_options(service, RcOptions::default())
+}
+
+/// Stops `service` with per-call options (timeout).
+/// On timeout the child is SIGKILLed and the service state is
+/// uncertain; re-check with [`status`].
+///
+/// # Errors
+///
+/// Same as [`stop`].
+pub fn stop_with_options(service: &str, options: RcOptions) -> Result<(), FreeBsdError> {
     validate_service_name(service)?;
     #[cfg(target_os = "freebsd")]
     {
-        freebsd_impl::service_verb(service, "stop")
+        freebsd_impl::service_verb(service, "stop", options.timeout_duration())
     }
     #[cfg(not(target_os = "freebsd"))]
     {
+        let _ = options;
         Err(FreeBsdError::UnsupportedPlatform)
     }
 }
@@ -272,13 +375,25 @@ pub fn stop(service: &str) -> Result<(), FreeBsdError> {
 /// Returns [`FreeBsdError`] on invalid service name, unsupported platform, or
 /// command failure.
 pub fn restart(service: &str) -> Result<(), FreeBsdError> {
+    restart_with_options(service, RcOptions::default())
+}
+
+/// Restarts `service` with per-call options (timeout).
+/// On timeout the child is SIGKILLed and the service state is
+/// uncertain; re-check with [`status`].
+///
+/// # Errors
+///
+/// Same as [`restart`].
+pub fn restart_with_options(service: &str, options: RcOptions) -> Result<(), FreeBsdError> {
     validate_service_name(service)?;
     #[cfg(target_os = "freebsd")]
     {
-        freebsd_impl::service_verb(service, "restart")
+        freebsd_impl::service_verb(service, "restart", options.timeout_duration())
     }
     #[cfg(not(target_os = "freebsd"))]
     {
+        let _ = options;
         Err(FreeBsdError::UnsupportedPlatform)
     }
 }
@@ -290,13 +405,25 @@ pub fn restart(service: &str) -> Result<(), FreeBsdError> {
 /// Returns [`FreeBsdError`] on invalid service name, unsupported platform, or
 /// command failure.
 pub fn reload(service: &str) -> Result<(), FreeBsdError> {
+    reload_with_options(service, RcOptions::default())
+}
+
+/// Reloads `service` with per-call options (timeout).
+/// On timeout the child is SIGKILLed and the service state is
+/// uncertain; re-check with [`status`].
+///
+/// # Errors
+///
+/// Same as [`reload`].
+pub fn reload_with_options(service: &str, options: RcOptions) -> Result<(), FreeBsdError> {
     validate_service_name(service)?;
     #[cfg(target_os = "freebsd")]
     {
-        freebsd_impl::service_verb(service, "reload")
+        freebsd_impl::service_verb(service, "reload", options.timeout_duration())
     }
     #[cfg(not(target_os = "freebsd"))]
     {
+        let _ = options;
         Err(FreeBsdError::UnsupportedPlatform)
     }
 }
@@ -308,13 +435,25 @@ pub fn reload(service: &str) -> Result<(), FreeBsdError> {
 /// Returns [`FreeBsdError`] on invalid service name, unsupported platform, or
 /// command failure.
 pub fn enable(service: &str) -> Result<(), FreeBsdError> {
+    enable_with_options(service, RcOptions::default())
+}
+
+/// Enables `service` with per-call options (timeout).
+/// On timeout the child is SIGKILLed and the service state is
+/// uncertain; re-check with [`status`].
+///
+/// # Errors
+///
+/// Same as [`enable`].
+pub fn enable_with_options(service: &str, options: RcOptions) -> Result<(), FreeBsdError> {
     validate_service_name(service)?;
     #[cfg(target_os = "freebsd")]
     {
-        freebsd_impl::service_verb(service, "enable")
+        freebsd_impl::service_verb(service, "enable", options.timeout_duration())
     }
     #[cfg(not(target_os = "freebsd"))]
     {
+        let _ = options;
         Err(FreeBsdError::UnsupportedPlatform)
     }
 }
@@ -326,13 +465,25 @@ pub fn enable(service: &str) -> Result<(), FreeBsdError> {
 /// Returns [`FreeBsdError`] on invalid service name, unsupported platform, or
 /// command failure.
 pub fn disable(service: &str) -> Result<(), FreeBsdError> {
+    disable_with_options(service, RcOptions::default())
+}
+
+/// Disables `service` with per-call options (timeout).
+/// On timeout the child is SIGKILLed and the service state is
+/// uncertain; re-check with [`status`].
+///
+/// # Errors
+///
+/// Same as [`disable`].
+pub fn disable_with_options(service: &str, options: RcOptions) -> Result<(), FreeBsdError> {
     validate_service_name(service)?;
     #[cfg(target_os = "freebsd")]
     {
-        freebsd_impl::service_verb(service, "disable")
+        freebsd_impl::service_verb(service, "disable", options.timeout_duration())
     }
     #[cfg(not(target_os = "freebsd"))]
     {
+        let _ = options;
         Err(FreeBsdError::UnsupportedPlatform)
     }
 }
@@ -392,6 +543,206 @@ pub fn set_sysrc(key: &str, value: &str) -> Result<(), FreeBsdError> {
     }
 }
 
+/// Lists available `rc.d` services bounded by an absolute
+/// `deadline` computed by the caller before admission.
+///
+/// # Errors
+///
+/// Same as [`list`], plus [`FreeBsdError::Timeout`] on deadline expiry.
+pub fn list_with_deadline(deadline: std::time::Instant) -> Result<Vec<String>, FreeBsdError> {
+    #[cfg(target_os = "freebsd")]
+    {
+        freebsd_impl::list_with_deadline(deadline)
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = deadline;
+        Err(FreeBsdError::UnsupportedPlatform)
+    }
+}
+
+/// Queries `service` status bounded by an absolute `deadline`.
+///
+/// # Errors
+///
+/// Same as [`status`], plus [`FreeBsdError::Timeout`] on deadline expiry.
+pub fn status_with_deadline(
+    service: &str,
+    deadline: std::time::Instant,
+) -> Result<RcServiceStatus, FreeBsdError> {
+    validate_service_name(service)?;
+    #[cfg(target_os = "freebsd")]
+    {
+        freebsd_impl::status_with_deadline(service, deadline)
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = deadline;
+        Err(FreeBsdError::UnsupportedPlatform)
+    }
+}
+
+/// Checks whether `service` is running, bounded by `deadline`.
+///
+/// # Errors
+///
+/// Same as [`is_active`], plus [`FreeBsdError::Timeout`] on deadline expiry.
+pub fn is_active_with_deadline(
+    service: &str,
+    deadline: std::time::Instant,
+) -> Result<bool, FreeBsdError> {
+    Ok(status_with_deadline(service, deadline)?.running)
+}
+
+/// Checks whether `service` is enabled, bounded by `deadline`.
+///
+/// # Errors
+///
+/// Same as [`is_enabled`], plus [`FreeBsdError::Timeout`] on deadline expiry.
+pub fn is_enabled_with_deadline(
+    service: &str,
+    deadline: std::time::Instant,
+) -> Result<bool, FreeBsdError> {
+    let vars = rcvar_with_deadline(service, deadline)?;
+    Ok(vars
+        .iter()
+        .any(|v| v.name.ends_with("_enable") && v.value == "YES"))
+}
+
+/// Queries `rcvar` variables bounded by an absolute `deadline`.
+///
+/// # Errors
+///
+/// Same as [`rcvar`], plus [`FreeBsdError::Timeout`] on deadline expiry.
+pub fn rcvar_with_deadline(
+    service: &str,
+    deadline: std::time::Instant,
+) -> Result<Vec<RcVarEntry>, FreeBsdError> {
+    validate_service_name(service)?;
+    #[cfg(target_os = "freebsd")]
+    {
+        freebsd_impl::rcvar_with_deadline(service, deadline)
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = deadline;
+        Err(FreeBsdError::UnsupportedPlatform)
+    }
+}
+
+/// Reads an `rc.conf` variable bounded by an absolute `deadline`.
+///
+/// # Errors
+///
+/// Same as [`get_sysrc`], plus [`FreeBsdError::Timeout`] on deadline expiry.
+pub fn get_sysrc_with_deadline(
+    key: &str,
+    deadline: std::time::Instant,
+) -> Result<Option<String>, FreeBsdError> {
+    validate_rcvar_key(key)?;
+    #[cfg(target_os = "freebsd")]
+    {
+        freebsd_impl::get_sysrc_with_deadline(key, deadline)
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = deadline;
+        Err(FreeBsdError::UnsupportedPlatform)
+    }
+}
+
+/// Sets an `rc.conf` variable bounded by an absolute `deadline`.
+///
+/// # Errors
+///
+/// Same as [`set_sysrc`], plus [`FreeBsdError::Timeout`] on deadline expiry.
+pub fn set_sysrc_with_deadline(
+    key: &str,
+    value: &str,
+    deadline: std::time::Instant,
+) -> Result<(), FreeBsdError> {
+    validate_rcvar_key(key)?;
+    validate_rcvar_value(value)?;
+    #[cfg(target_os = "freebsd")]
+    {
+        freebsd_impl::set_sysrc_with_deadline(key, value, deadline)
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = deadline;
+        Err(FreeBsdError::UnsupportedPlatform)
+    }
+}
+
+macro_rules! rc_verb_with_deadline {
+    ($name:ident, $verb:literal, $plain:ident) => {
+        /// Runs this verb bounded by an absolute `deadline` computed
+        /// by the caller before admission; no duration is recomputed
+        /// from the remaining time inside the worker.
+        ///
+        /// # Errors
+        ///
+        /// Same as [`$plain`], plus [`FreeBsdError::Timeout`] on
+        /// deadline expiry.
+        pub fn $name(service: &str, deadline: std::time::Instant) -> Result<(), FreeBsdError> {
+            validate_service_name(service)?;
+            #[cfg(target_os = "freebsd")]
+            {
+                freebsd_impl::service_verb_with_deadline(service, $verb, deadline)
+            }
+            #[cfg(not(target_os = "freebsd"))]
+            {
+                let _ = deadline;
+                Err(FreeBsdError::UnsupportedPlatform)
+            }
+        }
+    };
+}
+
+rc_verb_with_deadline!(start_with_deadline, "start", start);
+rc_verb_with_deadline!(stop_with_deadline, "stop", stop);
+rc_verb_with_deadline!(restart_with_deadline, "restart", restart);
+rc_verb_with_deadline!(reload_with_deadline, "reload", reload);
+rc_verb_with_deadline!(enable_with_deadline, "enable", enable);
+rc_verb_with_deadline!(disable_with_deadline, "disable", disable);
+
+macro_rules! rc_verb_with_deadline_abort {
+    ($name:ident, $verb:literal) => {
+        /// Abort-aware variant of the corresponding
+        /// `*_with_deadline` verb: `abort` (when set) cancels the
+        /// admission wait and pre-spawn checks, yielding
+        /// [`FreeBsdError::Aborted`] without spawning the child.
+        ///
+        /// # Errors
+        ///
+        /// Same as the `*_with_deadline` verb, plus
+        /// [`FreeBsdError::Aborted`].
+        pub fn $name(
+            service: &str,
+            deadline: std::time::Instant,
+            abort: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), FreeBsdError> {
+            validate_service_name(service)?;
+            #[cfg(target_os = "freebsd")]
+            {
+                freebsd_impl::service_verb_with_deadline_abort(service, $verb, deadline, abort)
+            }
+            #[cfg(not(target_os = "freebsd"))]
+            {
+                let _ = (deadline, abort);
+                Err(FreeBsdError::UnsupportedPlatform)
+            }
+        }
+    };
+}
+
+rc_verb_with_deadline_abort!(start_with_deadline_abort, "start");
+rc_verb_with_deadline_abort!(stop_with_deadline_abort, "stop");
+rc_verb_with_deadline_abort!(restart_with_deadline_abort, "restart");
+rc_verb_with_deadline_abort!(reload_with_deadline_abort, "reload");
+rc_verb_with_deadline_abort!(enable_with_deadline_abort, "enable");
+rc_verb_with_deadline_abort!(disable_with_deadline_abort, "disable");
+
 #[cfg(target_os = "freebsd")]
 mod freebsd_impl {
     use std::process::Command;
@@ -401,7 +752,10 @@ mod freebsd_impl {
         parse_service_status,
     };
     use crate::freebsd::FreeBsdError;
-    use crate::freebsd::process::{COMMAND_TIMEOUT, PostExitPolicy, run_command};
+    use crate::freebsd::process::{
+        COMMAND_TIMEOUT, PostExitPolicy, run_command, run_command_with_deadline,
+        run_command_with_deadline_abort,
+    };
 
     fn run_bin(
         bin: &str,
@@ -409,16 +763,90 @@ mod freebsd_impl {
         context: &'static str,
         post_exit: PostExitPolicy,
     ) -> Result<(Option<i32>, String, String), FreeBsdError> {
+        run_bin_with_timeout(bin, args, context, post_exit, COMMAND_TIMEOUT)
+    }
+
+    fn run_bin_with_timeout(
+        bin: &str,
+        args: &[&str],
+        context: &'static str,
+        post_exit: PostExitPolicy,
+        timeout: std::time::Duration,
+    ) -> Result<(Option<i32>, String, String), FreeBsdError> {
         let mut cmd = Command::new(bin);
+        // Privileged helpers never inherit the JS-mutable environment.
+        cmd.env_clear();
+        cmd.env("PATH", "/sbin:/bin:/usr/sbin:/usr/bin");
         cmd.args(args);
         run_command(
             &mut cmd,
             MAX_COMMAND_OUTPUT_BYTES,
             "freebsd service output exceeded 4 MiB",
-            COMMAND_TIMEOUT,
+            timeout,
             context,
             post_exit,
         )
+    }
+
+    fn run_bin_with_deadline(
+        bin: &str,
+        args: &[&str],
+        context: &'static str,
+        post_exit: PostExitPolicy,
+        deadline: std::time::Instant,
+    ) -> Result<(Option<i32>, String, String), FreeBsdError> {
+        run_bin_with_deadline_abort(bin, args, context, post_exit, deadline, None)
+    }
+
+    fn run_bin_with_deadline_abort(
+        bin: &str,
+        args: &[&str],
+        context: &'static str,
+        post_exit: PostExitPolicy,
+        deadline: std::time::Instant,
+        abort: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Option<i32>, String, String), FreeBsdError> {
+        let mut cmd = Command::new(bin);
+        cmd.env_clear();
+        cmd.env("PATH", "/sbin:/bin:/usr/sbin:/usr/bin");
+        cmd.args(args);
+        run_command_with_deadline_abort(
+            &mut cmd,
+            MAX_COMMAND_OUTPUT_BYTES,
+            "freebsd service output exceeded 4 MiB",
+            deadline,
+            context,
+            post_exit,
+            abort,
+        )
+    }
+
+    /// Centralized stderr phrase classification (FREEBSD-15).
+    ///
+    /// `service`/`sysrc` expose no machine-readable error codes, so
+    /// classification relies on English stderr phrases. Keep every
+    /// known phrase here so tool wording changes are a one-place fix;
+    /// unrecognized failures fall through to `CommandFailed` rather
+    /// than being silently reclassified.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ServiceStderrClass {
+        NotFound,
+        PermissionDenied,
+        UnknownVariable,
+        Other,
+    }
+
+    fn classify_service_stderr(stderr: &str) -> ServiceStderrClass {
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("does not exist in") {
+            ServiceStderrClass::NotFound
+        } else if lower.contains("permission denied") {
+            ServiceStderrClass::PermissionDenied
+        } else if lower.contains("unknown variable") {
+            ServiceStderrClass::UnknownVariable
+        } else {
+            ServiceStderrClass::Other
+        }
     }
 
     pub(super) fn list() -> Result<Vec<String>, FreeBsdError> {
@@ -444,39 +872,100 @@ mod freebsd_impl {
             "service status",
             PostExitPolicy::FailOnLingeringPipes,
         )?;
-        let lower_err = stderr.to_ascii_lowercase();
-        if lower_err.contains("does not exist in") {
+        if classify_service_stderr(&stderr) == ServiceStderrClass::NotFound {
             return Err(FreeBsdError::NotFound);
         }
-        Ok(parse_service_status(
-            service,
-            code.unwrap_or(-1),
-            &stdout,
-            &stderr,
-        ))
+        let mut parsed = parse_service_status(service, code.unwrap_or(-1), &stdout, &stderr);
+        // Prefer the real exit code (including `None` for signals) over
+        // the parser's `-1` sentinel so callers can distinguish a clean
+        // stop from a failed probe.
+        parsed.exit_code = code;
+        Ok(parsed)
     }
 
-    pub(super) fn service_verb(service: &str, verb: &'static str) -> Result<(), FreeBsdError> {
-        let (code, _, stderr) = run_bin(
+    pub(super) fn list_with_deadline(
+        deadline: std::time::Instant,
+    ) -> Result<Vec<String>, FreeBsdError> {
+        let (code, stdout, _) = run_bin_with_deadline(
+            "/usr/sbin/service",
+            &["-l"],
+            "service -l",
+            PostExitPolicy::FailOnLingeringPipes,
+            deadline,
+        )?;
+        if code != Some(0) {
+            return Err(FreeBsdError::CommandFailed {
+                context: "service -l",
+                exit_code: code,
+            });
+        }
+        Ok(parse_service_list(&stdout))
+    }
+
+    pub(super) fn status_with_deadline(
+        service: &str,
+        deadline: std::time::Instant,
+    ) -> Result<RcServiceStatus, FreeBsdError> {
+        let (code, stdout, stderr) = run_bin_with_deadline(
+            "/usr/sbin/service",
+            &[service, "status"],
+            "service status",
+            PostExitPolicy::FailOnLingeringPipes,
+            deadline,
+        )?;
+        if classify_service_stderr(&stderr) == ServiceStderrClass::NotFound {
+            return Err(FreeBsdError::NotFound);
+        }
+        let mut parsed = parse_service_status(service, code.unwrap_or(-1), &stdout, &stderr);
+        parsed.exit_code = code;
+        Ok(parsed)
+    }
+
+    pub(super) fn service_verb(
+        service: &str,
+        verb: &'static str,
+        timeout: std::time::Duration,
+    ) -> Result<(), FreeBsdError> {
+        service_verb_with_deadline(service, verb, std::time::Instant::now() + timeout)
+    }
+
+    pub(super) fn service_verb_with_deadline(
+        service: &str,
+        verb: &'static str,
+        deadline: std::time::Instant,
+    ) -> Result<(), FreeBsdError> {
+        service_verb_with_deadline_abort(service, verb, deadline, None)
+    }
+
+    pub(super) fn service_verb_with_deadline_abort(
+        service: &str,
+        verb: &'static str,
+        deadline: std::time::Instant,
+        abort: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), FreeBsdError> {
+        let (code, _, stderr) = run_bin_with_deadline_abort(
             "/usr/sbin/service",
             &[service, verb],
             "service action",
             PostExitPolicy::CloseLingeringPipes,
+            deadline,
+            abort,
         )?;
         if code == Some(0) {
             Ok(())
         } else {
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("does not exist in") {
-                return Err(FreeBsdError::NotFound);
+            match classify_service_stderr(&stderr) {
+                ServiceStderrClass::NotFound => Err(FreeBsdError::NotFound),
+                ServiceStderrClass::PermissionDenied => {
+                    Err(FreeBsdError::PermissionDenied("service action denied"))
+                }
+                ServiceStderrClass::UnknownVariable | ServiceStderrClass::Other => {
+                    Err(FreeBsdError::CommandFailed {
+                        context: "service action",
+                        exit_code: code,
+                    })
+                }
             }
-            if lower.contains("permission denied") {
-                return Err(FreeBsdError::PermissionDenied("service action denied"));
-            }
-            Err(FreeBsdError::CommandFailed {
-                context: "service action",
-                exit_code: code,
-            })
         }
     }
 
@@ -488,8 +977,7 @@ mod freebsd_impl {
             PostExitPolicy::FailOnLingeringPipes,
         )?;
         if code != Some(0) {
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("does not exist in") {
+            if classify_service_stderr(&stderr) == ServiceStderrClass::NotFound {
                 return Err(FreeBsdError::NotFound);
             }
             return Err(FreeBsdError::CommandFailed {
@@ -497,7 +985,7 @@ mod freebsd_impl {
                 exit_code: code,
             });
         }
-        Ok(parse_rcvar(&stdout))
+        parse_rcvar(&stdout)
     }
 
     pub(super) fn get_sysrc(key: &str) -> Result<Option<String>, FreeBsdError> {
@@ -510,8 +998,7 @@ mod freebsd_impl {
         if code == Some(0) {
             Ok(Some(stdout.trim().to_owned()))
         } else {
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("unknown variable") {
+            if classify_service_stderr(&stderr) == ServiceStderrClass::UnknownVariable {
                 return Ok(None);
             }
             Err(FreeBsdError::CommandFailed {
@@ -532,8 +1019,80 @@ mod freebsd_impl {
         if code == Some(0) {
             Ok(())
         } else {
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("permission denied") {
+            if classify_service_stderr(&stderr) == ServiceStderrClass::PermissionDenied {
+                return Err(FreeBsdError::PermissionDenied("sysrc permission denied"));
+            }
+            Err(FreeBsdError::CommandFailed {
+                context: "sysrc set",
+                exit_code: code,
+            })
+        }
+    }
+
+    pub(super) fn rcvar_with_deadline(
+        service: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<RcVarEntry>, FreeBsdError> {
+        let (code, stdout, stderr) = run_bin_with_deadline(
+            "/usr/sbin/service",
+            &[service, "rcvar"],
+            "service rcvar",
+            PostExitPolicy::FailOnLingeringPipes,
+            deadline,
+        )?;
+        if code != Some(0) {
+            if classify_service_stderr(&stderr) == ServiceStderrClass::NotFound {
+                return Err(FreeBsdError::NotFound);
+            }
+            return Err(FreeBsdError::CommandFailed {
+                context: "service rcvar",
+                exit_code: code,
+            });
+        }
+        parse_rcvar(&stdout)
+    }
+
+    pub(super) fn get_sysrc_with_deadline(
+        key: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Option<String>, FreeBsdError> {
+        let (code, stdout, stderr) = run_bin_with_deadline(
+            "/usr/sbin/sysrc",
+            &["-n", key],
+            "sysrc -n",
+            PostExitPolicy::FailOnLingeringPipes,
+            deadline,
+        )?;
+        if code == Some(0) {
+            Ok(Some(stdout.trim().to_owned()))
+        } else {
+            if classify_service_stderr(&stderr) == ServiceStderrClass::UnknownVariable {
+                return Ok(None);
+            }
+            Err(FreeBsdError::CommandFailed {
+                context: "sysrc -n",
+                exit_code: code,
+            })
+        }
+    }
+
+    pub(super) fn set_sysrc_with_deadline(
+        key: &str,
+        value: &str,
+        deadline: std::time::Instant,
+    ) -> Result<(), FreeBsdError> {
+        let assignment = format!("{key}={value}");
+        let (code, _, stderr) = run_bin_with_deadline(
+            "/usr/sbin/sysrc",
+            &[&assignment],
+            "sysrc set",
+            PostExitPolicy::FailOnLingeringPipes,
+            deadline,
+        )?;
+        if code == Some(0) {
+            Ok(())
+        } else {
+            if classify_service_stderr(&stderr) == ServiceStderrClass::PermissionDenied {
                 return Err(FreeBsdError::PermissionDenied("sysrc permission denied"));
             }
             Err(FreeBsdError::CommandFailed {

@@ -250,7 +250,7 @@ declare module "vael:http" {
    * @since 0.0.0-alpha.0
    */
   export interface ResponseInit {
-    /** HTTP status code (`100..=599`, default `200`). @since 0.0.0-alpha.0 */
+    /** HTTP status code (`200..=599`, default `200`; informational `1xx` is rejected). @since 0.0.0-alpha.0 */
     status?: number;
     /** HTTP response headers, validated against RFC 9110 and CRLF-safe rules. @since 0.0.0-alpha.0 */
     headers?: HeadersInit;
@@ -286,11 +286,11 @@ declare module "vael:http" {
     domain?: string;
     /** Optional `Max-Age` attribute in whole seconds. @since 0.0.0-alpha.0 */
     maxAge?: number;
-    /** Whether to include the `HttpOnly` attribute. @since 0.0.0-alpha.0 */
+    /** Whether to include the `HttpOnly` attribute (default `true`). @since 0.0.0-alpha.0 */
     httpOnly?: boolean;
-    /** Whether to include the `Secure` attribute. @since 0.0.0-alpha.0 */
+    /** Whether to include the `Secure` attribute (default `false`). @since 0.0.0-alpha.0 */
     secure?: boolean;
-    /** Optional `SameSite` attribute (`"Lax"`, `"Strict"`, or `"None"`). @since 0.0.0-alpha.0 */
+    /** Optional `SameSite` attribute (`"Lax"`, `"Strict"`, or `"None"`; default `"Lax"`). @since 0.0.0-alpha.0 */
     sameSite?: SameSitePolicy;
   }
 
@@ -300,7 +300,8 @@ declare module "vael:http" {
    * @since 0.0.0-alpha.0
    */
   export class HttpRequest {
-    /** Uppercase HTTP request method (for example `"GET"` or `"POST"`). @since 0.0.0-alpha.0 */
+    private constructor();
+    /** Uppercase HTTP request method (for example `"GET"` or `"POST"`). Live and `.fetch()` requests are uppercased. @since 0.0.0-alpha.0 */
     readonly method: string;
     /** Raw request URL or path+query string. @since 0.0.0-alpha.0 */
     readonly url: string;
@@ -334,6 +335,24 @@ declare module "vael:http" {
      * @since 0.0.0-alpha.0
      */
     header(name: string): string | undefined;
+
+    /**
+     * All values for a request header, including duplicates.
+     *
+     * @param name Header field name.
+     * @returns Values in arrival order. Empty when the header is absent.
+     * @example
+     * ```ts
+     * import { createRouter, text } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/echo", (req) => text(req.headerValues("x-trace").join(",")));
+     * const res = await router.fetch("/echo", { headers: [["x-trace", "a"], ["x-trace", "b"]] });
+     * console.log(res.text());
+     * ```
+     * @since 0.0.0-alpha.20
+     */
+    headerValues(name: string): readonly string[];
 
     /**
      * Route path parameter lookup.
@@ -433,7 +452,8 @@ declare module "vael:http" {
    * @since 0.0.0-alpha.0
    */
   export class HttpResponse {
-    /** HTTP status code (`100..=599`). @since 0.0.0-alpha.0 */
+    private constructor();
+    /** HTTP status code (`200..=599`; 1xx is rejected). @since 0.0.0-alpha.0 */
     readonly status: number;
     /** Lowercased frozen response header map. @since 0.0.0-alpha.0 */
     readonly headers: Readonly<Record<string, string>>;
@@ -472,6 +492,34 @@ declare module "vael:http" {
      * @since 0.0.0-alpha.0
      */
     headerValues(name: string): string[];
+
+    /**
+     * Return a new response with one extra header and the same body buffer.
+     *
+     * @example
+     * ```ts
+     * import { text } from "vael:http";
+     *
+     * const res = text("ok").withHeader("x-trace", "1");
+     * console.log(res.header("x-trace"));
+     * ```
+     * @since 0.0.0-alpha.20
+     */
+    withHeader(name: string, value: string): HttpResponse;
+
+    /**
+     * Return a new response with extra headers and the same body buffer.
+     *
+     * @example
+     * ```ts
+     * import { text } from "vael:http";
+     *
+     * const res = text("ok").withHeaders({ "x-trace": "1" });
+     * console.log(res.header("x-trace"));
+     * ```
+     * @since 0.0.0-alpha.20
+     */
+    withHeaders(headers: HeadersInit): HttpResponse;
 
     /**
      * Return a fresh copy of the response body bytes.
@@ -540,11 +588,18 @@ declare module "vael:http" {
   }
 
   /**
-   * Pure HTTP handler returning an `HttpResponse` (synchronously or as a `Promise`).
+   * HTTP handler returning an `HttpResponse` or a Web `Response` (synchronously or as a `Promise`).
+   *
+   * Returning a Web `Response` converts it into an immutable `HttpResponse`;
+   * opaque/network-error responses with `status === 0` and non-empty bodies on
+   * `204`, `205`, or `304` are rejected.
    *
    * @since 0.0.0-alpha.0
    */
-  export type Handler = (req: HttpRequest, ctx: RequestContext) => HttpResponse | Promise<HttpResponse>;
+  export type Handler = (
+    req: HttpRequest,
+    ctx: RequestContext,
+  ) => HttpResponse | Response | Promise<HttpResponse | Response>;
 
   /**
    * Composable middleware wrapping a downstream `Handler`.
@@ -577,7 +632,7 @@ declare module "vael:http" {
      * @param message Optional error message.
      * @param code Optional machine-readable error code.
      * @param details Optional structured error details.
-     * @throws {RangeError} when `status` is not an integer between `100` and `599`.
+     * @throws {RangeError} when `status` is not an integer between `400` and `599`.
      * @throws {TypeError} when `code` is supplied and not a string.
      * @example
      * ```ts
@@ -600,6 +655,13 @@ declare module "vael:http" {
   export interface StaticOptions {
     /** Directory index filename (default `"index.html"`, or `null` to disable directory index). @since 0.0.0-alpha.0 */
     index?: string | null;
+    /**
+     * Whether dotfile path components (names starting with `.`) may be served.
+     * Default `false`; when false every component, including the index file,
+     * must be non-dotfile, and symlinks/reparse points are always refused.
+     * @since 0.0.0-alpha.20
+     */
+    dotfiles?: boolean;
   }
 
   /**
@@ -618,6 +680,24 @@ declare module "vael:http" {
     body?: string | Uint8Array | null;
     /** Synthetic remote address string for testing. @since 0.0.0-alpha.0 */
     remoteAddr?: string;
+    /**
+     * Overall deadline for the dispatch, in milliseconds:
+     * an integer between `1` and `600000`. Default `30000` (30s), the
+     * read timeout applied to streaming response bodies. The deadline
+     * is absolute from the start of the call (handler and middleware
+     * time counts against it, never added back); expiry rejects the
+     * returned promise with a `RangeError` and cancels any in-flight
+     * body read.
+     * @since 0.0.0-alpha.0
+     */
+    readonly timeoutMs?: number;
+    /**
+     * `AbortSignal` cancelling the dispatch: aborting rejects the
+     * returned promise and cancels any in-flight streaming body read
+     * instead of leaving the call pending.
+     * @since 0.0.0-alpha.0
+     */
+    readonly signal?: AbortSignal;
   }
 
   /**
@@ -634,6 +714,22 @@ declare module "vael:http" {
     body?: string | Uint8Array | null;
     /** Synthetic remote address override. @since 0.0.0-alpha.0 */
     remoteAddr?: string;
+    /**
+     * Overall dispatch deadline in milliseconds: an integer between
+     * `1` and `600000`, absolute from the start of the call (default
+     * `30000`, the streaming read timeout). Expiry rejects with a
+     * `RangeError` and cancels any in-flight body read. Overrides
+     * `FetchInput.timeoutMs` when both are supplied.
+     * @since 0.0.0-alpha.0
+     */
+    readonly timeoutMs?: number;
+    /**
+     * `AbortSignal` cancelling the dispatch: aborting rejects the
+     * returned promise and cancels any in-flight streaming body read.
+     * Overrides `FetchInput.signal` when both are supplied.
+     * @since 0.0.0-alpha.0
+     */
+    readonly signal?: AbortSignal;
   }
 
   /**
@@ -663,7 +759,9 @@ declare module "vael:http" {
      * @param pattern Route pattern string (optional method prefix + path with `{param}` or `{rest...}` wildcards).
      * @param handler Route handler function.
      * @returns `this` for chaining.
-     * @throws {TypeError} when `pattern` is invalid or conflicts with an existing route.
+     * @throws {TypeError} when `pattern` is not a string or `handler` is not a function.
+     * @throws {Error} (`"VAEL_HTTP_INVALID_PATTERN"`, `"VAEL_HTTP_ROUTE_CONFLICT"`, `"VAEL_HTTP_ROUTE_LIMIT_EXCEEDED"`, `"VAEL_HTTP_CLOSED"`) when the pattern is invalid, conflicts, exceeds the route limit, or the router is closed.
+     * @throws {Error} when called on a closed route group.
      * @example
      * ```ts
      * import { createRouter, json, text } from "vael:http";
@@ -837,6 +935,36 @@ declare module "vael:http" {
     static(urlPrefix: string, rootDir: string, options?: StaticOptions): ServeMux;
 
     /**
+     * Release the router's native slot. Idempotent.
+     *
+     * Abandoned muxes are also closed by a `FinalizationRegistry` backstop.
+     * @example
+     * ```ts
+     * import { createRouter } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.close();
+     * ```
+     * @since 0.0.0-alpha.20
+     */
+    close(): void;
+
+    /**
+     * Sync disposal hook delegating to `close()`.
+     * @example
+     * ```ts
+     * import { createRouter } from "vael:http";
+     *
+     * {
+     *   using router = createRouter();
+     *   router.get("/", () => undefined as never);
+     * }
+     * ```
+     * @since 0.0.0-alpha.20
+     */
+    [Symbol.dispose](): void;
+
+    /**
      * Dispatch a direct in-memory request through the router with zero sockets.
      *
      * @param input Request URL string or `FetchInput` descriptor.
@@ -904,7 +1032,9 @@ declare module "vael:http" {
    * @param body Optional response body string, bytes, or `null`.
    * @param init Optional status code and headers.
    * @returns Immutable `HttpResponse`.
-   * @throws {TypeError} on invalid status code or unsafe header values.
+   * @throws {TypeError} when `init` is not an object or `body` is not a string, `Uint8Array`, or `null`.
+   * @throws {RangeError} when `status` is not an integer between `100` and `599` or is `1xx`.
+   * @throws {Error} (`"VAEL_HTTP_INVALID_HEADER"`) when a header name or value fails validation.
    * @example
    * ```ts
    * import { response } from "vael:http";
@@ -925,8 +1055,9 @@ declare module "vael:http" {
    * @param data JSON-serializable value.
    * @param init Optional status code and headers.
    * @returns Immutable JSON `HttpResponse`.
-   * @throws {TypeError} if `data` is not JSON-serializable (`undefined`, cycles, `BigInt`) or `init` is invalid.
-   * @throws {RangeError} when `init.status` is outside `100..=599`.
+   * @throws {TypeError} if `data` is not JSON-serializable (`undefined`, cycles, `BigInt`, functions) or `init` is not an object.
+   * @throws {RangeError} when `init.status` is not an integer between `100` and `599` or is `1xx`.
+   * @throws {Error} (`"VAEL_HTTP_INVALID_HEADER"`) when a header name or value fails validation.
    * @example
    * ```ts
    * import { json } from "vael:http";
@@ -945,7 +1076,7 @@ declare module "vael:http" {
    * @param init Optional status code and headers.
    * @returns Immutable HTML `HttpResponse`.
    * @throws {TypeError} when `body` is not a string or `init` is invalid.
-   * @throws {RangeError} when `init.status` is outside `100..=599`.
+   * @throws {RangeError} when `init.status` is outside `200..=599`.
    * @example
    * ```ts
    * import { html } from "vael:http";
@@ -964,7 +1095,7 @@ declare module "vael:http" {
    * @param init Optional status code and headers.
    * @returns Immutable plain-text `HttpResponse`.
    * @throws {TypeError} when `body` is not a string or `init` is invalid.
-   * @throws {RangeError} when `init.status` is outside `100..=599`.
+   * @throws {RangeError} when `init.status` is outside `200..=599`.
    * @example
    * ```ts
    * import { text } from "vael:http";
@@ -982,8 +1113,9 @@ declare module "vael:http" {
    * @param location Target `Location` header URL or path (CRLF-free).
    * @param status Redirect status code (`301`, `302`, `303`, `307`, or `308`, default `302`).
    * @returns Immutable redirect `HttpResponse`.
-   * @throws {TypeError} on invalid status code or unsafe `location`.
+   * @throws {TypeError} when `location` is not a non-empty string.
    * @throws {RangeError} when `status` is not `301`, `302`, `303`, `307`, or `308`.
+   * @throws {Error} (`"VAEL_HTTP_INVALID_HEADER"`) when `location` contains forbidden header bytes.
    * @example
    * ```ts
    * import { redirect } from "vael:http";
@@ -998,10 +1130,11 @@ declare module "vael:http" {
   /**
    * Create an immutable `204 No Content` `HttpResponse`.
    *
-   * @param init Optional status/headers overrides (defaults to status `204`).
+   * @param init Optional headers and status override (`204`, `205`, or `304`; default `204`).
    * @returns Immutable empty `HttpResponse`.
-   * @throws {TypeError} when `init` is invalid.
-   * @throws {RangeError} when `init.status` is outside `100..=599`.
+   * @throws {TypeError} when `init` is not an object.
+   * @throws {RangeError} when `init.status` is not `204`, `205`, or `304`.
+   * @throws {Error} (`"VAEL_HTTP_INVALID_HEADER"`) when a header name or value fails validation.
    * @example
    * ```ts
    * import { noContent } from "vael:http";
@@ -1019,7 +1152,9 @@ declare module "vael:http" {
    * @param res Base immutable `HttpResponse`.
    * @param cookie Cookie name, value, and attributes.
    * @returns New `HttpResponse` with the `Set-Cookie` header appended.
-   * @throws {TypeError} when cookie name, value, or attributes fail validation.
+   * @throws {TypeError} when `res` is not an `HttpResponse`, or cookie options, name, value, or attribute types are invalid.
+   * @throws {RangeError} when `maxAge` is not a finite integer.
+   * @throws {Error} (`"VAEL_HTTP_INVALID_COOKIE"`) when the cookie name, value, or attributes fail RFC 6265 validation.
    * @example
    * ```ts
    * import { json, setCookie } from "vael:http";
@@ -1044,7 +1179,7 @@ declare module "vael:http" {
    * @param code Optional machine-readable error code.
    * @param details Optional structured error details.
    * @returns New `HttpError` instance.
-   * @throws {RangeError} when `status` is not an integer between `100` and `599`.
+   * @throws {RangeError} when `status` is not an integer between `400` and `599`.
    * @throws {TypeError} when `code` is supplied and not a string.
    * @example
    * ```ts
@@ -1234,7 +1369,7 @@ declare module "vael:http" {
    * @since 0.0.0-alpha.0
    */
   export interface LoggerOptions {
-    /** Custom sink receiving each `LogEntry` and its sanitized log line (defaults to `console.log`). @since 0.0.0-alpha.0 */
+    /** Custom sink receiving each `LogEntry` and its sanitized log line (defaults to `console.info`). @since 0.0.0-alpha.0 */
     sink?: (entry: LogEntry, line: string) => void;
   }
 
@@ -1356,6 +1491,33 @@ declare module "vael:http" {
     maxBodyBytes?: number;
     /** Optional abort signal that closes the server when aborted. @since 0.0.0-alpha.0 */
     signal?: AbortSignalLike;
+    /**
+     * Aggregate in-flight request-body budget in bytes. Default 64 MiB.
+     * Maximum 256 MiB. Exhaustion fails the request with 503.
+     * @since 0.0.0-alpha.20
+     */
+    maxAggregateBodyBytes?: number;
+    /** Response write stall deadline in milliseconds. Default 30000. Maximum 600000. @since 0.0.0-alpha.20 */
+    writeTimeoutMs?: number;
+    /**
+     * Bound for `close()` / `finished` handler drain. Default 5000.
+     * @since 0.0.0-alpha.20
+     */
+    shutdownTimeoutMs?: number;
+    /**
+     * Observes unexpected handler failures (expected `HttpError`s are mapped
+     * directly and do not invoke this hook). May return an `HttpResponse` or
+     * Web `Response` replacement.
+     * @since 0.0.0-alpha.20
+     */
+    onError?: (
+      error: unknown,
+      req?: HttpRequest,
+    ) =>
+      | HttpResponse
+      | Response
+      | void
+      | Promise<HttpResponse | Response | void>;
   }
 
   /**
@@ -1442,7 +1604,7 @@ declare module "vael:http" {
    * @param handlerOrMux Request handler function or `ServeMux` router instance.
    * @returns Running `Server` handle.
    * @throws {TypeError} on invalid options or handler/router.
-   * @throws {RangeError} when `port` or `maxBodyBytes` is out of range.
+   * @throws {RangeError} when `port`, `maxBodyBytes`, `maxAggregateBodyBytes`, `writeTimeoutMs`, or `shutdownTimeoutMs` is out of range.
    * @throws {Error} (`"VAEL_HTTP_BIND"`, `"VAEL_HTTP_LIMIT"`, `"VAEL_HTTP_NO_EXECUTOR"`) on bind or runtime failure.
    * @since 0.0.0-alpha.0
    */
@@ -1471,7 +1633,9 @@ declare module "vael:http" {
    *
    * @param options Cookie name, value, and attributes.
    * @returns Formatted `Set-Cookie` header string.
-   * @throws {TypeError} when cookie name, value, or attributes fail validation.
+   * @throws {TypeError} when cookie options, name, value, or attribute types are invalid.
+   * @throws {RangeError} when `maxAge` is not a finite integer.
+   * @throws {Error} (`"VAEL_HTTP_INVALID_COOKIE"`) when the cookie name, value, or attributes fail RFC 6265 validation.
    * @example
    * ```ts
    * import { formatSetCookie } from "vael:http";

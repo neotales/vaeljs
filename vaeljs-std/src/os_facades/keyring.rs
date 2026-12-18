@@ -42,7 +42,7 @@ impl KeyringBackend {
 pub fn backend() -> KeyringBackend {
     #[cfg(all(target_os = "linux", feature = "linux"))]
     {
-        if crate::linux::libsecret::is_available() {
+        if linux_secret_service_available() {
             KeyringBackend::Libsecret
         } else if crate::linux::keyring::is_available() {
             KeyringBackend::LinuxKernel
@@ -215,7 +215,11 @@ fn linux_secret_service_available() -> bool {
     {
         return cached.value;
     }
-    let value = crate::linux::libsecret::is_available();
+    // Live Secret Service round trip (not the cheap library-presence
+    // check): an unavailable/hung daemon must fall back cleanly to
+    // the Linux kernel keyring instead of being selected and then
+    // failing every operation.
+    let value = crate::linux::libsecret::probe();
     let at = Instant::now();
     if let Ok(mut guard) = CACHED.lock() {
         *guard = Some(Cache { value, at });
@@ -578,6 +582,7 @@ mod linux_backend {
                 let ls_opts = options.map(|o| libsecret::SecretOptions {
                     label: o.label.clone(),
                     collection: None,
+                    timeout_ms: None,
                 });
                 libsecret::save_secret(service, account, secret, ls_opts.as_ref()).map_err(map_err)
             }

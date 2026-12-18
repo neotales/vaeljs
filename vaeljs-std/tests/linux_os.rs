@@ -139,14 +139,24 @@ fn linux_systemd_sd_notify_unix_datagram_roundtrip() {
 
 #[test]
 fn linux_keyring_describe_parser_and_roundtrip() {
-    let parsed = keyring::parse_keyctl_describe(42, "user;1000;1000;3f010000;vael-app:alice")
-        .expect("parse_keyctl_describe");
+    // A printable `vael:<len>:...` description is LEGACY (only the
+    // `\x1fvael:v2:` sentinel is length-prefixed): it splits at the
+    // LAST colon like every other legacy description.
+    let parsed =
+        keyring::parse_keyctl_describe(42, "user;1000;1000;3f010000;vael:8:vael-app:alice")
+            .expect("parse_keyctl_describe");
     assert_eq!(parsed.id, 42);
     assert_eq!(parsed.key_type, "user");
     assert_eq!(parsed.uid, 1000);
     assert_eq!(parsed.permissions, 0x3f01_0000);
-    assert_eq!(parsed.service.as_deref(), Some("vael-app"));
+    assert_eq!(parsed.service.as_deref(), Some("vael:8:vael-app"));
     assert_eq!(parsed.account.as_deref(), Some("alice"));
+
+    // Legacy `"{service}:{account}"` descriptions still parse.
+    let legacy = keyring::parse_keyctl_describe(43, "user;1000;1000;3f010000;vael-app:alice")
+        .expect("parse legacy description");
+    assert_eq!(legacy.service.as_deref(), Some("vael-app"));
+    assert_eq!(legacy.account.as_deref(), Some("alice"));
 
     if !keyring::is_available() {
         return;
@@ -164,7 +174,7 @@ fn linux_keyring_describe_parser_and_roundtrip() {
             let keys = keyring::list_keys(keyring::KeyringScope::Session).expect("list_keys");
             assert!(
                 keys.iter()
-                    .any(|k| k.description == format!("{svc}:{acct}"))
+                    .any(|k| k.description == keyring::encode_key_description(&svc, acct))
             );
 
             keyring::set_timeout(keyring::KeyringScope::Session, &svc, acct, 60)
@@ -187,6 +197,75 @@ fn linux_keyring_describe_parser_and_roundtrip() {
 }
 
 #[test]
+fn linux_keyring_user_scope_roundtrip_live() {
+    if !keyring::is_available() {
+        return;
+    }
+    let svc = format!("vael-test-user-svc-{}", std::process::id());
+    let acct = "tester";
+
+    // Seed a same-name Session key (best effort) to prove the
+    // User-scope staging flow never disturbs it.
+    let session_seeded = matches!(
+        keyring::save_secret(keyring::KeyringScope::Session, &svc, acct, b"session-value"),
+        Ok(())
+    );
+
+    match keyring::save_secret(keyring::KeyringScope::User, &svc, acct, b"user-value") {
+        Ok(()) => {
+            let fetched = keyring::get_secret_string(keyring::KeyringScope::User, &svc, acct)
+                .expect("get_secret_string (user)")
+                .expect("user secret present");
+            assert_eq!(fetched.as_str(), "user-value");
+
+            if session_seeded {
+                let session_fetched =
+                    keyring::get_secret_string(keyring::KeyringScope::Session, &svc, acct)
+                        .expect("get_secret_string (session after user save)")
+                        .expect("session secret still present");
+                assert_eq!(session_fetched.as_str(), "session-value");
+            }
+
+            assert!(
+                keyring::remove_secret(keyring::KeyringScope::User, &svc, acct)
+                    .expect("remove_secret (user)")
+            );
+            assert_eq!(
+                keyring::get_secret(keyring::KeyringScope::User, &svc, acct)
+                    .expect("get user after remove"),
+                None
+            );
+
+            if session_seeded {
+                let _ = keyring::remove_secret(keyring::KeyringScope::Session, &svc, acct);
+            }
+        }
+        // Gracefully skip if container seccomp/LSM blocks keyctl.
+        Err(LinuxError::PermissionDenied(_) | LinuxError::Unavailable(_)) => {
+            if session_seeded {
+                let _ = keyring::remove_secret(keyring::KeyringScope::Session, &svc, acct);
+            }
+        }
+        Err(err) => panic!("unexpected user keyring error: {err}"),
+    }
+}
+
+#[test]
+fn linux_mounts_reject_nul_in_trailing_fields() {
+    // Octal-decoded NUL in an extra trailing field beyond the
+    // standard columns is rejected, not ignored.
+    let trailing_octal_nul = "1 0 8:1 / /tmp rw - ext4 /dev/sda1 rw extra\\000field\n";
+    assert!(matches!(
+        mounts::parse_mountinfo(trailing_octal_nul),
+        Err(LinuxError::InvalidFormat(_))
+    ));
+    // A harmless extra trailing field without NUL still parses.
+    let trailing_ok = "1 0 8:1 / /tmp rw - ext4 /dev/sda1 rw extra-field\n";
+    let entries = mounts::parse_mountinfo(trailing_ok).expect("trailing field without NUL parses");
+    assert_eq!(entries.len(), 1);
+}
+
+#[test]
 fn linux_libsecret_headless_safety() {
     let _avail = libsecret::is_available();
     if !libsecret::is_available() {
@@ -204,6 +283,194 @@ fn linux_libsecret_headless_safety() {
     ));
     assert!(matches!(
         libsecret::get_secret("svc", "bad\0acct"),
+        Err(LinuxError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn linux_systemd_unit_name_escapes_and_notify_guard() {
+    // systemd-escape output is valid (LINUX-07).
+    assert!(systemd::validate_unit_name(r"dev-disk-by\x2duuid-abc.device").is_ok());
+    assert!(systemd::validate_unit_name(r"mnt-my\x20disk.mount").is_ok());
+    // Malformed escapes stay rejected.
+    assert!(systemd::validate_unit_name(r"\x2dfoo.service").is_ok());
+    for bad in [r"foo\x2", r"foo\xZZbar", r"foo\", r"foo\x00bar"] {
+        assert!(matches!(
+            systemd::validate_unit_name(bad),
+            Err(LinuxError::InvalidInput(_))
+        ));
+    }
+    // notify() is single-line KEY=VALUE only (LINUX-18); forging a
+    // second key via an embedded newline is rejected, while
+    // notify_raw remains the explicit multi-line escape hatch (it
+    // only fails here on socket grounds, never on validation).
+    assert!(matches!(
+        systemd::notify("STATUS=a\nREADY=1"),
+        Err(LinuxError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        systemd::notify("not a kv line"),
+        Err(LinuxError::InvalidInput(_))
+    ));
+    assert!(systemd::validate_notify_state("READY=1\nSTATUS=Listening").is_ok());
+    match systemd::notify_raw("READY=1\nSTATUS=Listening") {
+        Ok(_) => {}
+        Err(LinuxError::InvalidInput(_)) => panic!("notify_raw must not apply KV validation"),
+        Err(_) => {}
+    }
+    // list caps (LINUX-12).
+    let many: String = (0..20_000)
+        .map(|i| format!("unit-{i}.service loaded active running test\n"))
+        .collect();
+    assert_eq!(
+        systemd::parse_systemctl_list(&many).len(),
+        systemd::MAX_UNIT_ENTRIES
+    );
+}
+
+#[test]
+fn linux_mounts_find_mount_rejects_nul() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/a\0b"));
+    assert!(matches!(
+        mounts::find_mount(path),
+        Err(LinuxError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn linux_keyring_payload_caps_precheck() {
+    // Kernel "user" key payload cap (32 767) is enforced before any
+    // syscall (LINUX-04), on every platform.
+    let big = vec![0u8; 40_000];
+    assert!(matches!(
+        keyring::save_secret(keyring::KeyringScope::Process, "svc", "acct", &big),
+        Err(LinuxError::LimitExceeded(_))
+    ));
+    assert!(matches!(
+        keyring::save_secret(keyring::KeyringScope::Process, "svc", "acct", &[]),
+        Err(LinuxError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn linux_keyring_owner_only_permissions_and_unambiguous_encoding() {
+    // KEY_POS_ALL | KEY_USR_ALL = 0x3f3f_0000: zero group/other bits.
+    assert_eq!(keyring::KEY_PERM_USER_OWNER, 0x3f3f_0000);
+    assert_eq!(keyring::KEY_PERM_USER_OWNER & 0x0000_ffff, 0);
+
+    // Length-prefixed descriptions never collide across the boundary.
+    let a = keyring::encode_key_description("a:b", "c");
+    let b = keyring::encode_key_description("a", "b:c");
+    assert_ne!(a, b);
+    for (encoded, svc, acct) in [(a, "a:b", "c"), (b, "a", "b:c")] {
+        let parsed =
+            keyring::parse_keyctl_describe(7, &format!("user;1000;1000;3f3f0000;{encoded}"))
+                .expect("parse encoded description");
+        assert_eq!(parsed.service.as_deref(), Some(svc));
+        assert_eq!(parsed.account.as_deref(), Some(acct));
+    }
+}
+
+#[test]
+fn linux_systemd_show_cap_applies_to_all_properties() {
+    let mut text = String::new();
+    for i in 0..5000 {
+        text.push_str(&format!("Prop{i}=v{i}\n"));
+    }
+    text.push_str("Id=late.service\nMainPID=77\n");
+    let status = systemd::parse_systemctl_show(&text);
+    assert_eq!(status.properties.len(), systemd::MAX_SHOW_PROPERTIES);
+    // Keys arriving after the cap are ignored CONSISTENTLY: they are
+    // neither stored in `properties` nor captured into typed fields,
+    // so the two representations can never disagree.
+    assert!(!status.properties.contains_key("Id"));
+    assert_eq!(status.id, "");
+    assert_eq!(status.main_pid, None);
+    // A duplicate key arriving after the cap is likewise ignored in
+    // both representations (the retained snapshot is frozen).
+    let dup = format!("{text}Prop0=updated\n");
+    let status = systemd::parse_systemctl_show(&dup);
+    assert_eq!(status.properties.len(), systemd::MAX_SHOW_PROPERTIES);
+    assert_eq!(
+        status.properties.get("Prop0").map(String::as_str),
+        Some("v0")
+    );
+    // A duplicate typed key past the cap does not overwrite the
+    // typed field inconsistently with the retained map value.
+    let mut text2 = String::from("Id=early.service\n");
+    for i in 0..5000 {
+        text2.push_str(&format!("Prop{i}=v{i}\n"));
+    }
+    text2.push_str("Id=late.service\n");
+    let status = systemd::parse_systemctl_show(&text2);
+    assert_eq!(status.id, "early.service");
+    assert_eq!(
+        status.properties.get("Id").map(String::as_str),
+        Some("early.service")
+    );
+}
+
+#[test]
+fn linux_mounts_reject_nul_and_decode_option_escapes() {
+    // Literal NUL byte in a line.
+    let literal_nul = "1 0 8:1 / /tmp/a\0b rw - ext4 /dev/sda1 rw\n";
+    assert!(matches!(
+        mounts::parse_mountinfo(literal_nul),
+        Err(LinuxError::InvalidFormat(_))
+    ));
+    // Octal-decoded `\000` NUL in the mount point.
+    let octal_nul = "1 0 8:1 / /tmp/a\\000b rw - ext4 /dev/sda1 rw\n";
+    assert!(matches!(
+        mounts::parse_mountinfo(octal_nul),
+        Err(LinuxError::InvalidFormat(_))
+    ));
+    // Octal escapes inside mount/super options are decoded.
+    let opts = "1 0 8:1 / / rw,foo\\040bar - ext4 /dev/sda1 rw,baz\\011qux\n";
+    let entries = mounts::parse_mountinfo(opts).expect("option escapes decode");
+    assert_eq!(entries[0].mount_options, vec!["rw", "foo bar"]);
+    assert_eq!(entries[0].super_options, vec!["rw", "baz\tqux"]);
+}
+
+#[test]
+fn linux_libsecret_collection_selector_validation() {
+    for ok in [
+        "default",
+        "session",
+        "/org/freedesktop/secrets/collection/login",
+        "/org/freedesktop/secrets/collection/a1_B2",
+    ] {
+        assert!(libsecret::validate_collection_selector(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "",
+        "login",
+        "/org/freedesktop/secrets/collection/",
+        "/org/freedesktop/secrets/collection/a/b",
+        "/org/freedesktop/secrets/collection/a..b",
+        "/org/freedesktop/secrets/collection/a b",
+        "/org/freedesktop/secrets/collection/a-b",
+        "/org/freedesktop/secrets/collection/\0",
+        "/org/freedesktop/secrets/alias/login",
+        "default\0",
+    ] {
+        assert!(
+            matches!(
+                libsecret::validate_collection_selector(bad),
+                Err(LinuxError::InvalidInput(_))
+            ),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn linux_libsecret_label_validation() {
+    // Labels are display strings (LINUX-17): "" and spaces are fine.
+    assert!(libsecret::validate_label("").is_ok());
+    assert!(libsecret::validate_label("My Label With Spaces").is_ok());
+    assert!(matches!(
+        libsecret::validate_label("bad\nlabel"),
         Err(LinuxError::InvalidInput(_))
     ));
 }
