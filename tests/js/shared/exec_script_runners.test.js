@@ -511,6 +511,37 @@ test("vael:exec/<runner> inline, file, cmd, script, and spawn execution", async 
     }
 }, { timeout: 90000 });
 
+test("vael:exec/dotnet disables build servers (argv + bounded exec)", async () => {
+    // Pure argv contract (no SDK needed): `dotnet run` routes (inline and
+    // `.cs` file) must carry `--disable-build-servers` so persistent
+    // Roslyn/MSBuild servers cannot inherit captured pipes and hang, while
+    // a direct `dotnet app.dll` has no build step and must omit it.
+    const dotnet = Vael.getBuiltInModule("vael:exec/dotnet");
+    const inlineArgs = dotnet.inline(RUNNER_INLINE_SOURCES.dotnet).toArgs();
+    assert.ok(
+        inlineArgs.includes("--disable-build-servers"),
+        `dotnet inline argv must include --disable-build-servers: ${inlineArgs}`,
+    );
+    const csFileArgs = dotnet.file("Program.cs").toArgs();
+    assert.ok(
+        csFileArgs.includes("--disable-build-servers"),
+        `dotnet file("Program.cs") argv must include --disable-build-servers: ${csFileArgs}`,
+    );
+    const dllFileArgs = dotnet.file("app.dll").toArgs();
+    assert.ok(
+        !dllFileArgs.includes("--disable-build-servers"),
+        `dotnet file("app.dll") argv must omit --disable-build-servers: ${dllFileArgs}`,
+    );
+    // Bounded integration counterpart: with a .NET 10+ SDK present the
+    // inline run must finish promptly instead of hanging on a build server.
+    if (runnerActuallyRuns("dotnet")) {
+        const out = await dotnet.exec(RUNNER_INLINE_SOURCES.dotnet, [], { timeout: 30000 });
+        assert.strictEquals(out.timedOut, false, `dotnet exec timed out: ${out.errorText()}`);
+        assert.strictEquals(out.code, 0, `dotnet exec failed: ${out.errorText()}`);
+        assert.strictEquals(out.text().trim(), "runner-hi");
+    }
+}, { timeout: 60000 });
+
 test("runner shellArgs policy and lazy temp-file cleanup", async () => {
     const allowShell = ["sh", "bash", "pwsh", "powershell", "cmd", "deno"];
     for (const name of RUNNER_NAMES) {
@@ -736,20 +767,20 @@ test("in-flight AbortSignal rejects vael:exec/script promptly", async () => {
     if (IS_WINDOWS || whichSync("sleep") === null) return;
     const controller = new AbortController();
     const started = Date.now();
-    // The 1.5s runner timeout bounds the detached background worker (the
+    // The 500ms runner timeout bounds the detached background worker (the
     // upstream runner has no cooperative cancel handle); the JS promise
     // must still reject promptly on abort, long before that deadline.
     const promise = scriptModule.exec("sleep 5", {
         signal: controller.signal,
-        timeout: 1500,
+        timeout: 500,
     });
     await new Promise((resolve) => setTimeout(resolve, 60));
     controller.abort();
     await assertExecErrorAsync(() => promise, "VAEL_EXEC_ABORTED");
     const elapsed = Date.now() - started;
-    assert.ok(elapsed < 1000, `abort must reject promptly, took ${elapsed}ms`);
+    assert.ok(elapsed < 400, `abort must reject promptly, took ${elapsed}ms`);
     // Drain the bounded background worker so no work is left unsettled.
-    const remaining = 1700 - elapsed;
+    const remaining = Math.max(1200, 1800 - elapsed);
     if (remaining > 0) {
         await new Promise((resolve) => setTimeout(resolve, remaining));
     }
@@ -932,7 +963,7 @@ test("repeated async vael:exec/script calls succeed and abort settles promptly",
     }
     if (IS_WINDOWS || whichSync("sleep") === null) return;
     const controller = new AbortController();
-    const promise = scriptModule.exec("sleep 5", { signal: controller.signal, timeout: 700 });
+    const promise = scriptModule.exec("sleep 5", { signal: controller.signal, timeout: 400 });
     await new Promise((resolve) => setTimeout(resolve, 60));
     controller.abort();
     await assertExecErrorAsync(() => promise, "VAEL_EXEC_ABORTED");
@@ -940,7 +971,7 @@ test("repeated async vael:exec/script calls succeed and abort settles promptly",
     const after = await scriptModule.exec("echo after");
     assert.strictEquals(after.text().trim(), "after");
     // Drain the bounded background worker (its configured timeout).
-    await new Promise((resolve) => setTimeout(resolve, 750));
+    await new Promise((resolve) => setTimeout(resolve, 1500));
 });
 
 test("poisoned prototypes before first vael:exec import do not break the facade", async () => {

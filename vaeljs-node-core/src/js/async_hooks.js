@@ -51,7 +51,6 @@
         const mapDelete = fnCallBind(makeMap.prototype.delete);
         const mapKeys = fnCallBind(makeMap.prototype.keys);
         const mapSizeOf = fnCallBind(getOwnPropertyDescriptor(makeMap.prototype, "size").get);
-        const promiseThenBound = fnCallBind(bootProtos.promiseThen);
         // Bootstrap carrier, captured once. Guest code cannot replace this
         // binding, and a pre-populated well-known symbol is never consulted.
         const promiseHooksCarrier = host.promiseHooks && typeof host.promiseHooks === "object"

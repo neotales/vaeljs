@@ -828,18 +828,6 @@
             return currentAsyncNode() ?? syncCurrentNode ?? currentSuiteNode;
         }
 
-        function runWithNodeContext(node, fn) {
-            const prevSync = syncCurrentNode;
-            syncCurrentNode = node;
-            try {
-                if (testAls !== null) return testAls.run(node, fn);
-                return fn();
-            } catch (err) {
-                syncCurrentNode = prevSync;
-                throw err;
-            }
-        }
-
         const before = (fn, opts) => addHook(registrationParent(), "before", fn, opts);
         const after = (fn, opts) => addHook(registrationParent(), "after", fn, opts);
         const beforeEach = (fn, opts) => addHook(registrationParent(), "beforeEach", fn, opts);
@@ -2677,7 +2665,7 @@
                                             queueWaitResolve = resolve;
                                         });
                                     }
-                                } else if (writerTask !== null) {
+                                } else {
                                     await writerTask;
                                 }
                             } finally {

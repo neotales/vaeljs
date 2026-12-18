@@ -954,9 +954,11 @@ fn build(
         (ScriptRunner::Dotnet, RunnerInputKind::File) => {
             let path = normalize_dash_path(&effective_input);
             let route = dotnet_route(&path);
+            // Persistent Roslyn `VBCSCompiler` / MSBuild servers inherit child stdout/stderr pipes
+            // on Windows & macOS, captured exec()/output() hangs until idle-exit (orphan daemons).
             if let Some(route) = route {
-                push_strs(&mut out, &["run", route]);
-                push_strs(&mut preview_out, &["run", route]);
+                push_strs(&mut out, &["run", "--disable-build-servers", route]);
+                push_strs(&mut preview_out, &["run", "--disable-build-servers", route]);
             }
             out.push(path.clone());
             preview_out.push(path);
@@ -968,8 +970,13 @@ fn build(
             push_all(&mut preview_out, args);
         }
         (ScriptRunner::Dotnet, RunnerInputKind::Inline) => {
-            push_strs(&mut out, &["run", "--file"]);
-            push_strs(&mut preview_out, &["run", "--file"]);
+            // Persistent Roslyn `VBCSCompiler` / MSBuild servers inherit child stdout/stderr pipes
+            // on Windows & macOS, captured exec()/output() hangs until idle-exit (orphan daemons).
+            push_strs(&mut out, &["run", "--disable-build-servers", "--file"]);
+            push_strs(
+                &mut preview_out,
+                &["run", "--disable-build-servers", "--file"],
+            );
             temp!(&effective_input, "cs", "<inline-script.cs>");
             if !args.is_empty() {
                 out.push("--".to_owned());
@@ -1745,6 +1752,94 @@ mod tests {
         )
         .expect("python preview");
         assert!(py.iter().any(|token| token == "./-job.py"), "{py:?}");
+    }
+
+    #[test]
+    fn dotnet_run_disables_build_servers() {
+        // `dotnet run` must disable persistent build servers, which would
+        // otherwise inherit captured stdout/stderr pipes and hang/orphan.
+        //
+        // Unit-test exception (`code-ergonomics.md` § Testing: integration
+        // first), case 3: this is a deterministic argv-builder/codec contract
+        // check verifiable on hosts without a .NET 10+ SDK. It asserts the
+        // exact preview argv without spawning `dotnet`, so the
+        // `--disable-build-servers` contract holds even where the bounded
+        // integration counterpart in `exec_script_runners.test.js` (which
+        // runs `vael:exec/dotnet` only when a .NET 10+ SDK is present) must
+        // skip execution.
+        for (input, expected) in [
+            (
+                "Program.cs",
+                [
+                    "dotnet",
+                    "run",
+                    "--disable-build-servers",
+                    "--file",
+                    "Program.cs",
+                ],
+            ),
+            (
+                "app.csproj",
+                [
+                    "dotnet",
+                    "run",
+                    "--disable-build-servers",
+                    "--project",
+                    "app.csproj",
+                ],
+            ),
+        ] {
+            let tokens = preview_runner_command(
+                ScriptRunner::Dotnet,
+                RunnerInputKind::File,
+                input,
+                &[],
+                None,
+            )
+            .expect("dotnet file preview");
+            assert_eq!(tokens, expected, "{input}");
+            assert!(
+                tokens
+                    .iter()
+                    .any(|token| token == "--disable-build-servers")
+            );
+        }
+        let inline = preview_runner_command(
+            ScriptRunner::Dotnet,
+            RunnerInputKind::Inline,
+            "Console.WriteLine(1);",
+            &[],
+            None,
+        )
+        .expect("dotnet inline preview");
+        assert_eq!(
+            inline,
+            [
+                "dotnet",
+                "run",
+                "--disable-build-servers",
+                "--file",
+                "<inline-script.cs>"
+            ]
+        );
+        // Direct `dotnet app.dll`/`app.exe` execution has no `run` build
+        // step, so the flag must be omitted.
+        for input in ["app.dll", "app.exe"] {
+            let tokens = preview_runner_command(
+                ScriptRunner::Dotnet,
+                RunnerInputKind::File,
+                input,
+                &[],
+                None,
+            )
+            .expect("dotnet dll/exe preview");
+            assert_eq!(tokens, ["dotnet", input], "{input}");
+            assert!(
+                !tokens
+                    .iter()
+                    .any(|token| token == "--disable-build-servers")
+            );
+        }
     }
 
     #[test]
