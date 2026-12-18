@@ -781,19 +781,31 @@ test("in-flight AbortSignal rejects vael:exec/script promptly", async () => {
     // The 500ms runner timeout bounds the detached background worker (the
     // upstream runner has no cooperative cancel handle); the JS promise
     // must still reject promptly on abort, long before that deadline.
-    const promise = scriptModule.exec("sleep 5", {
+    const promise = scriptModule.exec("sleep 2", {
         signal: controller.signal,
         timeout: 500,
     });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    let abortTimer;
+    try {
+        await new Promise((resolve) => { abortTimer = setTimeout(resolve, 60); });
+    } finally {
+        clearTimeout(abortTimer);
+    }
     controller.abort();
     await assertExecErrorAsync(() => promise, "VAEL_EXEC_ABORTED");
     const elapsed = Date.now() - started;
     assert.ok(elapsed < 400, `abort must reject promptly, took ${elapsed}ms`);
-    // Drain the bounded background worker so no work is left unsettled.
-    const remaining = Math.max(1200, 1800 - elapsed);
+    // Drain the bounded background worker (and its `sleep 2` grandchild,
+    // whose pipe can outlive the killed worker on macOS) so no work is
+    // left unsettled when the file finishes.
+    const remaining = Math.max(0, 3000 - elapsed);
     if (remaining > 0) {
-        await new Promise((resolve) => setTimeout(resolve, remaining));
+        let drainTimer;
+        try {
+            await new Promise((resolve) => { drainTimer = setTimeout(resolve, remaining); });
+        } finally {
+            clearTimeout(drainTimer);
+        }
     }
 });
 
@@ -974,15 +986,31 @@ test("repeated async vael:exec/script calls succeed and abort settles promptly",
     }
     if (IS_WINDOWS || whichSync("sleep") === null) return;
     const controller = new AbortController();
-    const promise = scriptModule.exec("sleep 5", { signal: controller.signal, timeout: 400 });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    const sleepStarted = Date.now();
+    const promise = scriptModule.exec("sleep 2", { signal: controller.signal, timeout: 400 });
+    let abortTimer;
+    try {
+        await new Promise((resolve) => { abortTimer = setTimeout(resolve, 60); });
+    } finally {
+        clearTimeout(abortTimer);
+    }
     controller.abort();
     await assertExecErrorAsync(() => promise, "VAEL_EXEC_ABORTED");
     // Cancellation slots released by finally: the next call works.
     const after = await scriptModule.exec("echo after");
     assert.strictEquals(after.text().trim(), "after");
-    // Drain the bounded background worker (its configured timeout).
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    // Drain the bounded background worker and its `sleep 2` grandchild
+    // (whose pipe can outlive the killed worker, e.g. on macOS) so no
+    // work remains unsettled when the file finishes.
+    const drainMs = Math.max(0, 3000 - (Date.now() - sleepStarted));
+    if (drainMs > 0) {
+        let drainTimer;
+        try {
+            await new Promise((resolve) => { drainTimer = setTimeout(resolve, drainMs); });
+        } finally {
+            clearTimeout(drainTimer);
+        }
+    }
 });
 
 test("poisoned prototypes before first vael:exec import do not break the facade", async () => {

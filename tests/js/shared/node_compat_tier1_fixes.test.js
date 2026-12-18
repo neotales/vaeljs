@@ -58,7 +58,12 @@ test("fs.Dirent is constructable and rmdir reports directory errors", async () =
 
 test("node:constants merges errno, signals, fs, and crypto", () => {
     assert.strictEquals(typeof constants.ENOENT, "number");
-    assert.strictEquals(typeof constants.SIGHUP, "number");
+    // Node's win32 signals table has no SIGHUP (SIGINT is present there).
+    if (globalThis.process && globalThis.process.platform === "win32") {
+        assert.strictEquals(typeof constants.SIGINT, "number");
+    } else {
+        assert.strictEquals(typeof constants.SIGHUP, "number");
+    }
     assert.strictEquals(constants.F_OK, 0);
     assert.strictEquals(typeof constants.SSL_OP_NO_TLSv1_2, "number");
 });

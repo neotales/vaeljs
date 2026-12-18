@@ -19,7 +19,6 @@
     const pathDirname = pathMod.dirname;
     const pathBasename = pathMod.basename;
     const pathIsAbsolute = pathMod.isAbsolute;
-    const pathRelative = pathMod.relative;
 
     function shieldFsResult(value) {
         // Promise resolution reads `then` even on plain host result objects.
@@ -400,7 +399,6 @@
             // (SEC-R2-2).
             if (typeof bootUrlHrefGet === "function" && typeof bootUrlProtocolGet === "function") {
                 let href;
-                let protocol;
                 let branded = true;
                 try {
                     href = bootUrlHrefGet(pathLike);
@@ -409,7 +407,9 @@
                 }
                 if (branded) {
                     try {
-                        protocol = bootUrlProtocolGet(pathLike);
+                        // Brand check only: the protocol value is unused;
+                        // the host converter validates the scheme itself.
+                        bootUrlProtocolGet(pathLike);
                     } catch {
                         branded = false;
                     }
@@ -826,10 +826,6 @@
     function isNoEntryError(err) {
         return err !== null && err !== undefined
             && (err.code === "ENOENT" || err.code === "ENOTDIR");
-    }
-
-    function makeStats(raw, options) {
-        return new Stats(raw, parseStatOptions(options).bigint);
     }
 
     function readlinkEncoding(options) {
@@ -2001,13 +1997,6 @@
         }
         segments.push(current);
         return segments;
-    }
-
-    function findReaddirEntry(entries, name) {
-        for (let i = 0; i < entries.length; i++) {
-            if (entries[i].name === name) return entries[i];
-        }
-        return null;
     }
 
     const GLOB_MAX_VISITED_ENTRIES = 65536;

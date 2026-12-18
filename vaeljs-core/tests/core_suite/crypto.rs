@@ -340,7 +340,9 @@ fn crypto_random_bytes_is_bounded_synchronous_and_validated() {
     run_js(
         r#"
 import { randomBytes } from "vael:crypto";
-const MAX = 8 * 1024 * 1024;
+// MAX_RANDOM_BYTES raised 8 MiB -> 64 MiB in batch 5B-1
+// (vaeljs-std/src/crypto/envelope.rs); vael:crypto enforces that cap.
+const MAX = 64 * 1024 * 1024;
 
 function expectTypeError(fn) {
     try {

@@ -2427,15 +2427,18 @@ fn access_fallback(path: &Path, mode: u32) -> Result<(), FsError> {
     }
 
     if (mode & W_OK) != 0 {
+        // Windows (libuv `_waccess` parity): a read-only file fails W_OK
+        // even when an elevated caller could still open it for writing.
+        if meta.permissions().readonly() {
+            return Err(FsError::PermissionDenied {
+                source: io::Error::from(io::ErrorKind::PermissionDenied),
+            });
+        }
         if meta.is_file() {
             OpenOptions::new()
                 .write(true)
                 .open(path)
                 .map_err(map_io_error)?;
-        } else if meta.permissions().readonly() {
-            return Err(FsError::PermissionDenied {
-                source: io::Error::from(io::ErrorKind::PermissionDenied),
-            });
         }
     }
 
@@ -2731,7 +2734,9 @@ pub fn statfs(path: impl AsRef<Path>) -> Result<crate::fs::FsStatFs, FsError> {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetVolumePathNameW,
+        };
         let text = path.to_str().ok_or(FsError::InvalidPath {
             reason: "path encoding is invalid",
             source: None,
@@ -2747,13 +2752,57 @@ pub fn statfs(path: impl AsRef<Path>) -> Result<crate::fs::FsStatFs, FsError> {
         if ok == 0 {
             return Err(map_io_error(io::Error::last_os_error()));
         }
+        // `GetDiskFreeSpaceExW` reports byte counts; convert to blocks of
+        // the volume's allocation-unit size (sectors × bytes/sector) so
+        // `bsize`/`frsize` are non-zero and `blocks` counts blocks, like
+        // the Unix `statvfs` result. Fall back to a 4 KiB unit if the
+        // geometry probe fails.
+        let (mut sectors_per_cluster, mut bytes_per_sector) = (0u32, 0u32);
+        let (mut free_clusters, mut total_clusters) = (0u32, 0u32);
+        // `GetDiskFreeSpaceW` requires a volume root path (e.g. `C:\` or
+        // `\\server\share\`), not an arbitrary subdirectory/file path, so
+        // resolve `wide` to its volume mount root first. This handles
+        // drive roots, mounted volumes, and UNC shares cleanly.
+        let mut vol_buf = vec![0u16; wide.len().max(260) + 16];
+        // SAFETY: `wide` is NUL-terminated and `vol_buf` is a valid,
+        // writable buffer of `vol_buf.len()` wide chars.
+        let vol_ok = unsafe {
+            GetVolumePathNameW(wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf.len() as u32)
+        };
+        // SAFETY: on success `vol_buf` is NUL-terminated and the
+        // out-pointers address live `u32` locals. On failure skip the
+        // probe and fall back to a 4 KiB unit below.
+        let geom_ok = if vol_ok != 0 {
+            unsafe {
+                GetDiskFreeSpaceW(
+                    vol_buf.as_ptr(),
+                    &mut sectors_per_cluster,
+                    &mut bytes_per_sector,
+                    &mut free_clusters,
+                    &mut total_clusters,
+                )
+            }
+        } else {
+            0
+        };
+        let _ = (free_clusters, total_clusters);
+        let cluster_bytes = if geom_ok != 0 {
+            u64::from(sectors_per_cluster) * u64::from(bytes_per_sector)
+        } else {
+            0
+        };
+        let bsize = if cluster_bytes > 0 {
+            cluster_bytes
+        } else {
+            4096
+        };
         Ok(crate::fs::FsStatFs {
             fs_type: 0,
-            bsize: 0,
-            frsize: 0,
-            blocks: total,
-            bfree: total_free,
-            bavail: free_avail,
+            bsize,
+            frsize: bsize,
+            blocks: total / bsize,
+            bfree: total_free / bsize,
+            bavail: free_avail / bsize,
             files: 0,
             ffree: 0,
         })

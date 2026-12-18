@@ -49,10 +49,12 @@ const FMT_SEQUENCE_ONE_HEX: &str =
 /// `resource operation` from the host `vael:fs` resource dispatcher in `src/fs.rs`.
 const FS_RESOURCE_SEQUENCE_ONE_HEX: &str = "7265736f75726365206f7065726174696f6e";
 
-/// `create_new and append cannot both be enabled` from the Node write backend
+/// `unrecognized file open flag bits` from the Node write backend
 /// `write_file_with_creation_mode` in `vaeljs-std/src/fs/ops.rs`.
+/// (Batch 5A-1 removed the old `create_new and append cannot both be
+/// enabled` error: Node allows `create_new + append` via the `"ax"` flag.)
 const NODE_FS_SEQUENCE_ONE_HEX: &str =
-    "6372656174655f6e657720616e6420617070656e642063616e6e6f7420626f746820626520656e61626c6564";
+    "756e7265636f676e697a65642066696c65206f70656e20666c61672062697473";
 
 /// `node:child_process` from `vaeljs-node-core`.
 const NODE_COMPAT_SEQUENCE_ONE_HEX: &str = "6e6f64653a6368696c645f70726f63657373";

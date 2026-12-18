@@ -153,7 +153,15 @@ test("NFS-01: access() consults the OS, not mode-bit heuristics", () => {
         fs.writeFileSync(file, "secret");
         fs.chmodSync(file, 0o000);
         const euid = typeof process.geteuid === "function" ? process.geteuid() : -1;
-        if (euid !== 0) {
+        if (isWin) {
+            // Windows has no mode bits: chmod 0o444 sets FILE_ATTRIBUTE_READONLY,
+            // and access(W_OK) must fail EACCES for a read-only file (libuv
+            // `_waccess` parity), even for elevated callers. R_OK still
+            // succeeds and X_OK has no Windows meaning.
+            fs.chmodSync(file, 0o444);
+            assert.strictEquals(codeOf(() => fs.accessSync(file, fs.constants.W_OK)), "EACCES");
+            fs.accessSync(file, fs.constants.R_OK);
+        } else if (euid !== 0) {
             assert.strictEquals(codeOf(() => fs.accessSync(file, fs.constants.R_OK)), "EACCES");
             assert.strictEquals(codeOf(() => fs.accessSync(file, fs.constants.X_OK)), "EACCES");
         }
@@ -407,7 +415,14 @@ test("NFS-23: chown family, lchmod, lutimes, futimes, fdatasync, fchmod, readv/w
             fs.closeSync(fd);
         }
         if (hasLink) {
-            await fsp.lutimes(linkPath, new Date(), new Date());
+            if (isWin) {
+                // lutimes is intentionally ENOSYS on Windows (no
+                // FILE_FLAG_OPEN_REPARSE_POINT + SetFileTime path), like
+                // lchmod's ENOSYS below.
+                assert.strictEquals(codeOf(() => fs.lutimesSync(linkPath, new Date(), new Date())), "ENOSYS");
+            } else {
+                await fsp.lutimes(linkPath, new Date(), new Date());
+            }
             // REV-7: lchmod succeeds on darwin (fchmodat); ENOSYS elsewhere.
             if (process.platform === "darwin") {
                 fs.lchmodSync(linkPath, 0o777);
@@ -1104,7 +1119,9 @@ test("SEC-R2-2: Symbol.toStringTag/hasInstance pollution cannot redirect paths",
 
 test("REV-R2-2/3/4/6: glob exclude traversal, dot rule, bounded walk, lazy fsp.glob", async () => {
     const root = tmpRoot("glob-r3");
-    const sorted = (arr) => [...arr].sort().join(",");
+    // Node's globSync returns platform separators (`\` on Windows, `/`
+    // on POSIX); normalize so the expectations below hold on both.
+    const sorted = (arr) => [...arr].map((p) => String(p).replaceAll("\\", "/")).sort().join(",");
     try {
         fs.writeFileSync(join(root, "a.txt"), "x");
         fs.writeFileSync(join(root, ".hidden"), "x");
@@ -1140,7 +1157,7 @@ test("REV-R2-2/3/4/6: glob exclude traversal, dot rule, bounded walk, lazy fsp.g
         assert.strictEquals(direntExcluded.map((d) => d.name).join(","), "a.txt");
         assert.strictEquals(
             sorted(fs.globSync(join(root, "**/*.txt"), { exclude: [join(root, "sub")] })),
-            join(root, "a.txt"),
+            join(root, "a.txt").replaceAll("\\", "/"),
         );
 
         // REV-R2-4: an unreadable subdir must not drop root matches.
