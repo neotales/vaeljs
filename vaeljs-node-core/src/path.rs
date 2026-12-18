@@ -3155,8 +3155,25 @@ mod tests {
                 && resolved_drive_relative.ends_with("\\foo"),
             "{resolved_drive_relative}"
         );
-        let resolved_rooted = to_namespaced_path(Style::Win32, "\\foo\\bar").unwrap();
+        // Rooted inputs resolve against the drive of the supplied cwd:
+        // a POSIX cwd leaves them device-less, a Windows drive cwd
+        // anchors them on that drive.
+        let resolved_rooted = to_namespaced_path_with_cwd_and_env(
+            Style::Win32,
+            "\\foo\\bar",
+            Some("/vael-posix-cwd"),
+            &mut |_| None,
+        )
+        .unwrap();
         assert_eq!(resolved_rooted, "\\foo\\bar");
+        let resolved_rooted_win = to_namespaced_path_with_cwd_and_env(
+            Style::Win32,
+            "\\foo\\bar",
+            Some("D:\\vael-win-cwd"),
+            &mut |_| None,
+        )
+        .unwrap();
+        assert_eq!(resolved_rooted_win, "\\\\?\\D:\\foo\\bar");
         assert_eq!(
             to_namespaced_path(Style::Win32, "C:\\a\\b\\").unwrap(),
             "\\\\?\\C:\\a\\b"
@@ -3379,8 +3396,24 @@ mod tests {
         // the result is `..` plus the encoded remainder (the JS facade
         // decodes it to `..\u{E000}x`).
         assert_eq!(
-            relative(Style::Win32, "/\u{E000}\u{E000}", "/\u{E000}\u{E000}x").unwrap(),
+            relative_with_cwd(
+                Style::Win32,
+                "/\u{E000}\u{E000}",
+                "/\u{E000}\u{E000}x",
+                Some("/vael-posix-cwd"),
+            )
+            .unwrap(),
             "..\u{E000}\u{E000}x"
+        );
+        assert_eq!(
+            relative_with_cwd(
+                Style::Win32,
+                "/\u{E000}\u{E000}",
+                "/\u{E000}\u{E000}x",
+                Some("D:\\vael-win-cwd"),
+            )
+            .unwrap(),
+            "..\\\u{E000}\u{E000}x"
         );
     }
 
@@ -3388,10 +3421,38 @@ mod tests {
     fn round2_relative_panics_and_glob_bounds() {
         // H-2: device-less rooted Win32 relative must never panic and
         // matches Node's clamped-slice results.
-        assert_eq!(relative(Style::Win32, "/abc", "/ab").unwrap(), "");
-        assert_eq!(relative(Style::Win32, "/ab", "/abc").unwrap(), "c");
-        assert_eq!(relative(Style::Win32, "\\abc", "\\ab").unwrap(), "");
-        assert_eq!(relative(Style::Win32, "\\ab", "\\abc").unwrap(), "c");
+        assert_eq!(
+            relative_with_cwd(Style::Win32, "/abc", "/ab", Some("/vael-posix-cwd")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            relative_with_cwd(Style::Win32, "/ab", "/abc", Some("/vael-posix-cwd")).unwrap(),
+            "c"
+        );
+        assert_eq!(
+            relative_with_cwd(Style::Win32, "\\abc", "\\ab", Some("/vael-posix-cwd")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            relative_with_cwd(Style::Win32, "\\ab", "\\abc", Some("/vael-posix-cwd")).unwrap(),
+            "c"
+        );
+        assert_eq!(
+            relative_with_cwd(Style::Win32, "/abc", "/ab", Some("D:\\vael-win-cwd")).unwrap(),
+            "..\\ab"
+        );
+        assert_eq!(
+            relative_with_cwd(Style::Win32, "/ab", "/abc", Some("D:\\vael-win-cwd")).unwrap(),
+            "..\\abc"
+        );
+        assert_eq!(
+            relative_with_cwd(Style::Win32, "\\abc", "\\ab", Some("D:\\vael-win-cwd")).unwrap(),
+            "..\\ab"
+        );
+        assert_eq!(
+            relative_with_cwd(Style::Win32, "\\ab", "\\abc", Some("D:\\vael-win-cwd")).unwrap(),
+            "..\\abc"
+        );
         assert_eq!(
             relative(Style::Win32, "C:\\abc", "C:\\ab").unwrap(),
             "..\\ab"

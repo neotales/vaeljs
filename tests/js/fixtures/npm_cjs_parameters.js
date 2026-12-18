@@ -3,7 +3,7 @@ var __vael_e;
 exports.ok = 1;
 if (exports !== module.exports || typeof require("node:buffer").Buffer !== "function"
     || typeof __filename !== "string" || typeof __dirname !== "string"
-    || !__filename.startsWith(__dirname + "/")) {
+    || !(__filename.startsWith(__dirname + "/") || __filename.startsWith(__dirname + "\\"))) {
     throw new Error("bare var wrapper bindings lost");
 }
 exports.strict = (function () { return this === undefined; })();

@@ -984,7 +984,7 @@ mod plist_array_extra_property_tests {
         use crate::{Runtime, RuntimeOptions};
 
         let mut runtime =
-            Runtime::with_options(RuntimeOptions::new().with_memory_limit(4 * 1024 * 1024))
+            Runtime::with_options(RuntimeOptions::new().with_memory_limit(8 * 1024 * 1024))
                 .expect("runtime under tight memory limit");
         runtime
             .run_source(

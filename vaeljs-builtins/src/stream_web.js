@@ -746,18 +746,16 @@
                     byobRemovePending(rs, view);
                     return streamPromiseReject(new makeTypeError("BYOB view is detached or out of bounds"));
                 }
-                if (liveAtStart !== null && liveAtStart.byteLength > 0) {
-                    const bpeInitial = bytesPerElementOf(view, liveAtStart);
-                    if (rs.byobRemainder && rs.byobRemainder.byteLength > 0 && rs.byobRemainder.byteLength >= bpeInitial) {
-                        return streamPromiseResolve(finishFrom(null, new streamUint8Array(0)));
-                    }
-                    if (rs.byobRemainder && rs.byobRemainder.byteLength > 0 && rs.byobRemainder.byteLength < bpeInitial
-                        && s.queue.length === 0 && (s.state === "closed" || s.closeRequested)) {
-                        rs.byobRemainder = null;
-                        byobRemovePending(rs, view);
-                        try { s.finishClose(); } catch { /* ignore */ }
-                        return streamPromiseReject(new makeTypeError("BYOB read: unaligned partial element at EOF"));
-                    }
+                const bpeInitial = bytesPerElementOf(view, liveAtStart);
+                if (rs.byobRemainder && rs.byobRemainder.byteLength > 0 && rs.byobRemainder.byteLength >= bpeInitial) {
+                    return streamPromiseResolve(finishFrom(null, new streamUint8Array(0)));
+                }
+                if (rs.byobRemainder && rs.byobRemainder.byteLength > 0 && rs.byobRemainder.byteLength < bpeInitial
+                    && s.queue.length === 0 && (s.state === "closed" || s.closeRequested)) {
+                    rs.byobRemainder = null;
+                    byobRemovePending(rs, view);
+                    try { s.finishClose(); } catch { /* ignore */ }
+                    return streamPromiseReject(new makeTypeError("BYOB read: unaligned partial element at EOF"));
                 }
                 const attemptRead = () => streamPromiseThen(super.read(), (res) => {
                     if (res.done) {

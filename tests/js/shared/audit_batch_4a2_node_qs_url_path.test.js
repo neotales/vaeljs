@@ -278,7 +278,8 @@ test("NURL-11/12 pathToFileURL trailing separator and relative resolution", () =
 
 test("NURL-13 fileURLToPath error contract and windows option", () => {
     throwsCode(() => url.fileURLToPath("https://x/a"), "ERR_INVALID_URL_SCHEME");
-    throwsCode(() => url.fileURLToPath("file://remote.host/tmp/x"), "ERR_INVALID_FILE_URL_HOST");
+    throwsCode(() => url.fileURLToPath("file://remote.host/tmp/x", { windows: false }), "ERR_INVALID_FILE_URL_HOST");
+    assert.equal(url.fileURLToPath("file://remote.host/tmp/x", { windows: true }), "\\\\remote.host\\tmp\\x");
     if (process.platform !== "win32") {
         assert.equal(url.fileURLToPath("file:///C:"), "/C:");
         assert.equal(url.fileURLToPath("file:///c:rel"), "/c:rel");

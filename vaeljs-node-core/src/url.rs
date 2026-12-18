@@ -1223,11 +1223,20 @@ mod tests {
     fn npm_package_url_is_a_virtual_posix_path_and_other_schemes_stay_rejected() {
         let url = "npm://registry.npmjs.org/yargs/18.2.1/0/lib/platform-shims/esm.mjs";
         let path = file_url_to_path(url).unwrap();
+        #[cfg(not(windows))]
         assert_eq!(
             path,
             PathBuf::from(
                 "/__vael_npm__/registry.npmjs.org/yargs/18.2.1/0/lib/platform-shims/esm.mjs"
             )
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            path,
+            std::path::absolute(Path::new(
+                "/__vael_npm__/registry.npmjs.org/yargs/18.2.1/0/lib/platform-shims/esm.mjs"
+            ))
+            .unwrap()
         );
         assert_eq!(
             confined_npm_filename(path.to_str().unwrap())
