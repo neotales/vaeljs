@@ -1304,6 +1304,10 @@ mod tests {
         for _ in 0..slots {
             held.push(budget.reserve_pending(chunk).unwrap());
         }
+        let rem = MAX_PENDING_ASYNC_BYTES - slots * chunk;
+        if rem > 0 {
+            held.push(budget.reserve_pending(rem).unwrap());
+        }
         let error = match budget.reserve_pending(1) {
             Ok(_) => panic!("an over-limit reservation must fail"),
             Err(error) => error,
@@ -1311,11 +1315,16 @@ mod tests {
         assert_eq!(error.code(), HashErrorCode::Busy);
         {
             let state = budget.lock();
-            assert_eq!(state.pending_jobs, slots);
+            assert_eq!(state.pending_jobs, held.len());
             assert_eq!(state.pending_bytes, MAX_PENDING_ASYNC_BYTES);
         }
-        held.pop();
-        let again = budget.reserve_pending(chunk).unwrap();
+        let mut freed = 0_usize;
+        while freed == 0 {
+            let reservation = held.pop().expect("held reservations");
+            freed += reservation.bytes;
+            drop(reservation);
+        }
+        let again = budget.reserve_pending(freed).unwrap();
         drop(held);
         drop(again);
         let state = budget.lock();
