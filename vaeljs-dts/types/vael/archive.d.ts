@@ -1,6 +1,6 @@
 /**
  * Hardened archive creation, listing, reading, and extraction (`tar`, `tar.gz`,
- * `tar.zst`, `zip`).
+ * `tar.zst`, `tar.xz`, `tar.bz2`, `zip`).
  *
  * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`)
  * with both synchronous and async worker-thread APIs (`create`, `extract`,
@@ -9,7 +9,10 @@
  *
  * Enforces path-traversal rejection, symlink/hardlink/special-entry blocking,
  * bounded streaming decompression, and compression-bomb ratio detection
- * (`VAEL_ARCHIVE_ZIP_BOMB`).
+ * (`VAEL_ARCHIVE_ZIP_BOMB`). XZ decompression additionally caps the LZMA2
+ * dictionary memory a block may declare (72 MiB ceiling, checked before
+ * allocation), so a crafted tiny `.tar.xz` declaring a multi-GiB dictionary
+ * fails with `VAEL_ARCHIVE_LIMIT_EXCEEDED`.
  *
  * @example
  * ```ts
@@ -24,6 +27,15 @@
  * console.log(entries[0].path, entries[0].size);
  * ```
  *
+ * @example
+ * ```ts
+ * import { packBytesSync, unpackBytesSync } from "vael:archive";
+ *
+ * const xz = packBytesSync([{ path: "note.txt", data: "hi" }], { format: "tar.xz", level: 9 });
+ * const bz2 = packBytesSync([{ path: "note.txt", data: "hi" }], { format: "tbz2", level: 1 });
+ * console.log(unpackBytesSync(xz)[0].path, unpackBytesSync(bz2)[0].path); // "note.txt" "note.txt"
+ * ```
+ *
  * @since 0.0.0-alpha.2
  */
 declare module "vael:archive" {
@@ -32,7 +44,7 @@ declare module "vael:archive" {
    *
    * @since 0.0.0-alpha.2
    */
-  export type ArchiveFormat = "tar" | "tar.gz" | "tar.zst" | "zip";
+  export type ArchiveFormat = "tar" | "tar.gz" | "tar.zst" | "tar.xz" | "tar.bz2" | "zip";
 
   /**
    * Stable machine-readable `VAEL_ARCHIVE_*` error codes exposed on
@@ -165,15 +177,18 @@ declare module "vael:archive" {
    */
   export interface PackOptions {
     /**
-     * Target archive format (`"tar"`, `"tar.gz"`, `"tar.zst"`, or `"zip"`,
-     * plus `"tgz"` / `"tzst"` aliases).
+     * Target archive format (`"tar"`, `"tar.gz"`, `"tar.zst"`, `"tar.xz"`,
+     * `"tar.bz2"`, or `"zip"`, plus `"tgz"` / `"tzst"` / `"txz"` / `"tar.bz"` /
+     * `"tbz2"` / `"tbz"` aliases).
      *
      * @since 0.0.0-alpha.2
      */
-    format: ArchiveFormat | "tgz" | "tzst";
+    format: ArchiveFormat | "tgz" | "tzst" | "txz" | "tar.bz" | "tbz2" | "tbz";
 
     /**
-     * Optional compression level (`0..=9` for gzip/zip, `0..=22` for zstd).
+     * Optional compression level (`0..=9` for gzip/xz/zip, `1..=9` for bzip2
+     * — libbz2 has no level 0 — and `0..=22` for zstd; omitted defaults to 6
+     * for gzip/xz/bzip2).
      *
      * @since 0.0.0-alpha.2
      */
@@ -202,7 +217,7 @@ declare module "vael:archive" {
      *
      * @since 0.0.0-alpha.2
      */
-    format?: ArchiveFormat | "tgz" | "tzst";
+    format?: ArchiveFormat | "tgz" | "tzst" | "txz" | "tar.bz" | "tbz2" | "tbz";
 
     /**
      * Resource and security bounds applied during reading or unpacking.
@@ -321,7 +336,7 @@ declare module "vael:archive" {
      *
      * @since 0.0.0-alpha.2
      */
-    format?: ArchiveFormat | "tgz" | "tzst";
+    format?: ArchiveFormat | "tgz" | "tzst" | "txz" | "tar.bz" | "tbz2" | "tbz";
 
     /**
      * Whether existing regular files at the destination may be overwritten
@@ -412,16 +427,18 @@ declare module "vael:archive" {
    */
   export interface CreateOptions {
     /**
-     * Target archive format (`"tar"`, `"tar.gz"`, `"tar.zst"`, or `"zip"`,
-     * plus `"tgz"` / `"tzst"` aliases). When omitted, inferred from the
+     * Target archive format (`"tar"`, `"tar.gz"`, `"tar.zst"`, `"tar.xz"`,
+     * `"tar.bz2"`, or `"zip"`, plus `"tgz"` / `"tzst"` / `"txz"` / `"tar.bz"` /
+     * `"tbz2"` / `"tbz"` aliases). When omitted, inferred from the
      * `destPath` file extension.
      *
      * @since 0.0.0-alpha.2
      */
-    format?: ArchiveFormat | "tgz" | "tzst";
+    format?: ArchiveFormat | "tgz" | "tzst" | "txz" | "tar.bz" | "tbz2" | "tbz";
 
     /**
-     * Optional compression level (`0..=9` for `tar`/`tar.gz`/`zip`, `0..=22` for `tar.zst`).
+     * Optional compression level (`0..=9` for `tar`/`tar.gz`/`tar.xz`/`zip`, `1..=9` for
+     * `tar.bz2`, `0..=22` for `tar.zst`; omitted defaults to 6 for gzip/xz/bzip2).
      *
      * @since 0.0.0-alpha.2
      */
@@ -520,7 +537,8 @@ declare module "vael:archive" {
 
   /**
    * Detect an `ArchiveFormat` from leading archive magic bytes or a filename
-   * extension (`.tar`, `.tar.gz`, `.tgz`, `.tar.zst`, `.tzst`, `.zip`).
+   * extension (`.tar`, `.tar.gz`, `.tgz`, `.tar.zst`, `.tzst`, `.tar.xz`, `.txz`,
+   * `.tar.bz2`, `.tar.bz`, `.tbz2`, `.tbz`, `.zip`).
    *
    * @remarks Intentionally unprefixed despite being synchronous: it performs no
    * filesystem I/O (only magic-byte/string inspection), and there is no async
@@ -533,6 +551,8 @@ declare module "vael:archive" {
    * import { detectFormat } from "vael:archive";
    *
    * console.log(detectFormat("release.tar.zst")); // "tar.zst"
+   * console.log(detectFormat("release.txz")); // "tar.xz"
+   * console.log(detectFormat("release.tbz")); // "tar.bz2"
    * console.log(detectFormat(new Uint8Array([0x50, 0x4b, 0x03, 0x04]))); // "zip"
    * ```
    * @since 0.0.0-alpha.2
@@ -540,8 +560,8 @@ declare module "vael:archive" {
   export function detectFormat(input: Uint8Array | string): ArchiveFormat | null;
 
   /**
-   * Synchronously pack in-memory entries into a `tar`, `tar.gz`, `tar.zst`, or
-   * `zip` byte buffer.
+   * Synchronously pack in-memory entries into a `tar`, `tar.gz`, `tar.zst`,
+   * `tar.xz`, `tar.bz2`, or `zip` byte buffer.
    *
    * Validates all entry paths, rejects traversal segments and duplicate paths,
    * and enforces resource limits (defaults for `ArchiveLimits` below, or

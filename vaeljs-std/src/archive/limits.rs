@@ -161,7 +161,7 @@ pub struct ExtractOptions {
 pub struct CreateOptions {
     /// Explicit archive format override; inferred from `dest_path` extension when `None`.
     pub format: Option<ArchiveFormat>,
-    /// Optional compression level (gzip/zip `0..=9`, zstd `0..=22`).
+    /// Optional compression level (gzip/xz/zip `0..=9`, bzip2 `1..=9`, zstd `0..=22`).
     pub level: Option<i32>,
     /// Whether an existing file at `dest_path` may be atomically replaced (default `false`).
     pub overwrite: bool,

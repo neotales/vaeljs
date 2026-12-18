@@ -1,4 +1,4 @@
-//! Engine-neutral, hardened archive core for `vael:archive` (`tar`, `tar.gz`, `tar.zst`, `zip`).
+//! Engine-neutral, hardened archive core for `vael:archive` (`tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `zip`).
 //!
 //! Designed to be shared by both the V8 runtime (`vaeljs-core`) and the QuickJS
 //! runtime (`vaeljs-lite-core`) with zero JavaScript engine, Tokio, Hyper, or
@@ -15,8 +15,19 @@
 //! * **Pre-allocation bomb defense**: never allocates upfront from untrusted
 //!   header sizes; streams in bounded 64 KiB chunks.
 //! * **Compression bomb detection**: tracks compressed vs decompressed bytes
-//!   across `tar.gz`, `tar.zst`, and `zip` (`Deflate`) streams and aborts
-//!   immediately with [`ArchiveErrorCode::ZipBombDetected`] above the 1 MiB floor.
+//!   across `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, and `zip` (`Deflate`)
+//!   streams and aborts immediately with
+//!   [`ArchiveErrorCode::ZipBombDetected`] above the 1 MiB floor. Concatenated
+//!   XZ streams and multi-member BZ2 streams share the same budget.
+//! * **XZ dictionary memory-bomb guard**: XZ decoding uses
+//!   `lzma_rust2::XzReader::new_mem_limit` with a 72 MiB ceiling, checked
+//!   against each block's declared LZMA2 dictionary before allocation, so a
+//!   tiny file declaring a multi-GiB dictionary fails with
+//!   [`ArchiveErrorCode::LimitExceeded`] instead of allocating gigabytes.
+//!   Concatenated XZ streams are capped at 64 streams and BZ2 members at
+//!   64 members, and a token-bucket zero-output watchdog (128 KiB burst
+//!   for XZ, 2 MiB for BZ2) bounds compressed input consumed without
+//!   decompressed output net of a `2 * n` credit per produced byte.
 //! * **Symlink-safe disk extraction**: uses `O_NOFOLLOW` on Unix,
 //!   `FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_ATTRIBUTE_REPARSE_POINT` on Windows,
 //!   per-component `symlink_metadata` + canonical containment checks, and

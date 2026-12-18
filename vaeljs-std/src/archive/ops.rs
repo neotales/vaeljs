@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -24,14 +24,15 @@ use crate::archive::path_guard::{
     validate_and_normalize_archive_path, validate_host_path,
 };
 use crate::archive::tar::{
-    CompressedCounterReader, DecompressGuardReader, TarWriter, read_tar_stream,
+    COMPRESSED_INPUT_LIMIT_MSG, CompressedCounterReader, DecompressGuardReader,
+    MEMBER_COUNT_LIMIT_MSG, TarWriter, ZERO_OUTPUT_LIMIT_MSG, read_tar_stream,
     read_tar_stream_budget,
 };
 use crate::archive::zip_fmt::{
     ZipBombTracker, ZipWriter, read_zip_index, read_zip_index_budget, stream_zip_entry,
 };
 
-/// Packs in-memory [`PackEntry`] items into a `tar`, `tar.gz`, `tar.zst`, or `zip` byte buffer.
+/// Packs in-memory [`PackEntry`] items into a `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, or `zip` byte buffer.
 ///
 /// Validates all entry paths against [`ArchiveLimits::default()`], rejects duplicate paths,
 /// uses USTAR + PAX extended headers for TAR paths longer than 100 bytes, and writes
@@ -58,6 +59,7 @@ pub fn pack_bytes_with_limits(
     limits_in: &ArchiveLimits,
 ) -> Result<Vec<u8>, ArchiveError> {
     limits_in.validate()?;
+    validate_compression_level(format, level)?;
     let limits = limits_in;
     if entries.len() > limits.max_entries {
         return Err(ArchiveError::LimitExceeded {
@@ -72,6 +74,11 @@ pub fn pack_bytes_with_limits(
     let mut validated = Vec::with_capacity(entries.len());
     let mut seen = BTreeSet::new();
     let mut total_bytes: u64 = 0;
+    // Conservative upper bound on the serialized TAR stream (1024-byte EOF
+    // marker plus, per entry, the 512-byte block header, a possible PAX
+    // header+body, and 512-alignment padding). Used only to clamp the XZ
+    // encoder dictionary to what the known input size can ever reference.
+    let mut estimated_tar_bytes: u64 = 1024;
     let meta = MetaBudget::new();
 
     for entry in entries {
@@ -116,6 +123,10 @@ pub fn pack_bytes_with_limits(
                     limits.max_total_bytes
                 ),
             })?;
+        let padded_size = size.saturating_add(511) & !511u64;
+        estimated_tar_bytes = estimated_tar_bytes
+            .saturating_add(8192)
+            .saturating_add(padded_size);
         validated.push((norm_path, entry));
     }
 
@@ -169,6 +180,40 @@ pub fn pack_bytes_with_limits(
             let enc = tar.finish()?;
             enc.finish().map_err(map_io_error)
         }
+        ArchiveFormat::TarXz => {
+            let xz = lzma_rust2::XzWriter::new(
+                Vec::new(),
+                xz_options_capped(level, Some(estimated_tar_bytes)),
+            )
+            .map_err(map_io_error)?;
+            let mut tar = TarWriter::new(xz);
+            for (norm_path, entry) in validated {
+                tar.write_entry_from_slice(
+                    &norm_path,
+                    entry.kind,
+                    &entry.data,
+                    entry.mode,
+                    entry.mtime,
+                )?;
+            }
+            let xz = tar.finish()?;
+            xz.finish().map_err(map_io_error)
+        }
+        ArchiveFormat::TarBz2 => {
+            let bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2_compression(level));
+            let mut tar = TarWriter::new(bz);
+            for (norm_path, entry) in validated {
+                tar.write_entry_from_slice(
+                    &norm_path,
+                    entry.kind,
+                    &entry.data,
+                    entry.mode,
+                    entry.mtime,
+                )?;
+            }
+            let bz = tar.finish()?;
+            bz.finish().map_err(map_io_error)
+        }
         ArchiveFormat::Zip => {
             let mut zip = ZipWriter::new(io::Cursor::new(Vec::new()), level, limits, &meta);
             for (norm_path, entry) in validated {
@@ -221,6 +266,24 @@ pub fn unpack_bytes(
             let mut stream = DecompressGuardReader::new_compressed(dec, counter, limits);
             unpack_tar_stream(&mut stream, limits)
         }
+        ArchiveFormat::TarXz => {
+            let counter = Rc::new(Cell::new(0));
+            let counted = CompressedCounterReader::new(archive_bytes, Rc::clone(&counter));
+            let zero_output = Rc::new(Cell::new(0));
+            let dec = new_bounded_xz_decoder(counted, Rc::clone(&zero_output));
+            let mut stream = DecompressGuardReader::new_compressed(dec, counter, limits)
+                .with_zero_output_watchdog(zero_output);
+            unpack_tar_stream(&mut stream, limits)
+        }
+        ArchiveFormat::TarBz2 => {
+            let counter = Rc::new(Cell::new(0));
+            let counted = CompressedCounterReader::new(archive_bytes, Rc::clone(&counter));
+            let zero_output = Rc::new(Cell::new(0));
+            let dec = new_bounded_bz2_decoder(counted, Rc::clone(&zero_output));
+            let mut stream = DecompressGuardReader::new_compressed(dec, counter, limits)
+                .with_zero_output_watchdog(zero_output);
+            unpack_tar_stream(&mut stream, limits)
+        }
         ArchiveFormat::Zip => {
             let mut cursor = io::Cursor::new(archive_bytes);
             let index = read_zip_index(&mut cursor, limits)?;
@@ -262,7 +325,11 @@ pub fn list_file(
     let (mut file, resolved) = open_archive_for_read(path, format)?;
 
     match resolved {
-        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst => {
+        ArchiveFormat::Tar
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarZst
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::TarBz2 => {
             let mut entries = Vec::new();
             let meta_budget = MetaBudget::new();
             visit_tar_file(
@@ -325,7 +392,11 @@ pub fn read_entry_file(
     let (mut file, resolved) = open_archive_for_read(path, format)?;
 
     match resolved {
-        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst => {
+        ArchiveFormat::Tar
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarZst
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::TarBz2 => {
             let mut found: Option<Vec<u8>> = None;
             let mut is_dir_match = false;
             let mut matches = 0usize;
@@ -427,7 +498,11 @@ pub fn extract_file(
     let mut dir_meta: Vec<(usize, Option<u32>, Option<u64>)> = Vec::new();
 
     match resolved {
-        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst => {
+        ArchiveFormat::Tar
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarZst
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::TarBz2 => {
             let total = pins.total_bytes();
             visit_tar_file(
                 &mut file,
@@ -625,6 +700,7 @@ pub fn create_file(
         .ok_or_else(|| ArchiveError::InvalidFormat {
             reason: "unable to infer archive format from destination path".to_owned(),
         })?;
+    validate_compression_level(resolved, options.level)?;
 
     if !options.overwrite {
         match fs::symlink_metadata(dest_path) {
@@ -744,6 +820,52 @@ pub fn create_file(
                 )?;
                 let enc = tar.finish()?;
                 let w = enc.finish().map_err(map_io_error)?;
+                w.get_ref().sync_all().map_err(map_io_error)?;
+            }
+            ArchiveFormat::TarXz => {
+                // Streaming create does not know the total TAR size up front
+                // (pinned sources stream as they walk), so only the absolute
+                // 8 MiB dictionary ceiling applies here.
+                let xz = lzma_rust2::XzWriter::new(writer, xz_options_capped(options.level, None))
+                    .map_err(map_io_error)?;
+                let mut tar = TarWriter::new(xz);
+                emit_create_entries(
+                    &mut tar,
+                    sources,
+                    options,
+                    &collected,
+                    #[cfg(unix)]
+                    &source_pins,
+                    stream_pinned,
+                    &mut entries_written,
+                    &mut files_written,
+                    &mut dirs_created,
+                    &meta_budget,
+                )?;
+                let xz = tar.finish()?;
+                let mut w = xz.finish().map_err(map_io_error)?;
+                w.flush().map_err(map_io_error)?;
+                w.get_ref().sync_all().map_err(map_io_error)?;
+            }
+            ArchiveFormat::TarBz2 => {
+                let bz = bzip2::write::BzEncoder::new(writer, bzip2_compression(options.level));
+                let mut tar = TarWriter::new(bz);
+                emit_create_entries(
+                    &mut tar,
+                    sources,
+                    options,
+                    &collected,
+                    #[cfg(unix)]
+                    &source_pins,
+                    stream_pinned,
+                    &mut entries_written,
+                    &mut files_written,
+                    &mut dirs_created,
+                    &meta_budget,
+                )?;
+                let bz = tar.finish()?;
+                let mut w = bz.finish().map_err(map_io_error)?;
+                w.flush().map_err(map_io_error)?;
                 w.get_ref().sync_all().map_err(map_io_error)?;
             }
             ArchiveFormat::Zip => {
@@ -1848,6 +1970,36 @@ where
                 on_entry(entry, payload)
             })
         }
+        ArchiveFormat::TarXz => {
+            let counter = Rc::new(Cell::new(0));
+            let counted = CompressedCounterReader::new(BufReader::new(file), Rc::clone(&counter));
+            let zero_output = Rc::new(Cell::new(0));
+            let dec = new_bounded_xz_decoder(counted, Rc::clone(&zero_output));
+            let mut stream = DecompressGuardReader::new_compressed(
+                Box::new(dec) as Box<dyn Read>,
+                counter,
+                limits,
+            )
+            .with_zero_output_watchdog(zero_output);
+            read_tar_stream_budget(&mut stream, limits, total_bytes, meta, |entry, payload| {
+                on_entry(entry, payload)
+            })
+        }
+        ArchiveFormat::TarBz2 => {
+            let counter = Rc::new(Cell::new(0));
+            let counted = CompressedCounterReader::new(BufReader::new(file), Rc::clone(&counter));
+            let zero_output = Rc::new(Cell::new(0));
+            let dec = new_bounded_bz2_decoder(counted, Rc::clone(&zero_output));
+            let mut stream = DecompressGuardReader::new_compressed(
+                Box::new(dec) as Box<dyn Read>,
+                counter,
+                limits,
+            )
+            .with_zero_output_watchdog(zero_output);
+            read_tar_stream_budget(&mut stream, limits, total_bytes, meta, |entry, payload| {
+                on_entry(entry, payload)
+            })
+        }
         ArchiveFormat::Zip => unreachable!("visit_tar_file called for Zip"),
     }
 }
@@ -1871,6 +2023,427 @@ fn new_bounded_zstd_decoder<R: Read>(
     Ok(dec)
 }
 
+/// Hard ceiling for XZ/LZMA2 decompressor memory, in KiB (`72 MiB`).
+///
+/// `lzma-rust2::XzReader::new_mem_limit` checks each block's LZMA2 dictionary
+/// size (plus its estimated decoder overhead of ~104 KiB) against this limit
+/// *before* allocating the dictionary and reports `OutOfMemory`, which
+/// [`crate::archive::tar`] surfaces as `VAEL_ARCHIVE_LIMIT_EXCEEDED`. The
+/// largest legitimate preset dictionary is preset 9 at exactly 64 MiB
+/// (decoder need ≈ 65,640 KiB), so 72 MiB admits every preset-0..=9 stream
+/// this module (and system `xz -9`) produces while rejecting a crafted
+/// tiny file that declares a multi-GiB dictionary before any large
+/// allocation happens.
+const MAX_XZ_MEM_LIMIT_KB: u32 = 72 * 1024;
+
+/// Hard ceiling on concatenated XZ streams (empty streams included).
+const MAX_XZ_STREAMS: usize = 64;
+
+/// Buffered reader handed to each single-stream XZ decoder. The
+/// `BudgetRead` cumulative counter survives across streams because the same
+/// buffered reader is recovered with `into_inner` at each stream boundary.
+type XzBufferedReader<R> = BufReader<ZeroOutputWatchdogRead<BudgetRead<R>>>;
+
+enum XzState<R: Read> {
+    Start(XzBufferedReader<R>),
+    // Boxed: the single-stream XZ decoder state is several KiB, unlike the
+    // compact BZ2/GZ member decoders.
+    Body(Box<lzma_rust2::XzReader<XzBufferedReader<R>>>),
+    Eof,
+    Poisoned,
+}
+
+/// Bounded multi-stream XZ decoder built from single-stream
+/// `XzReader::new_mem_limit(..., false, ...)` streams over one shared
+/// `BufReader<ZeroOutputWatchdogRead<BudgetRead<…>>>`.
+///
+/// The blocking `XzReader` exposes no `streams_started()` counter (only the
+/// sans-I/O `XzStream` does, and it rejects blocks chaining multiple
+/// non-LZMA2 filters), so this wrapper mirrors
+/// [`BoundedMultiBz2Decoder`]: each stream is decoded by a fresh
+/// single-stream reader, the buffered input is recovered at the stream
+/// boundary, and the wrapper caps concatenated streams at
+/// [`MAX_XZ_STREAMS`]. Between streams it skips valid 4-byte-aligned zero
+/// stream padding — bounded by the shared 256 MiB compressed-input budget
+/// and the zero-output watchdog, whose counters survive across streams
+/// inside the recovered buffered reader — and rejects trailing
+/// non-padding garbage as an invalid archive instead of ignoring it the
+/// way a finished single-stream reader would.
+struct BoundedMultiXzDecoder<R: Read> {
+    state: XzState<R>,
+    streams: usize,
+}
+
+impl<R: Read> BoundedMultiXzDecoder<R> {
+    fn new(inner: R, zero_output_bytes: Rc<Cell<u64>>) -> Self {
+        Self {
+            state: XzState::Start(BufReader::new(ZeroOutputWatchdogRead {
+                inner: BudgetRead { inner, read: 0 },
+                since_output: zero_output_bytes,
+                max_burst: MAX_XZ_ZERO_OUTPUT_BURST,
+            })),
+            streams: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedMultiXzDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        const XZ_MAGIC: [u8; 6] = [0xfd, b'7', b'z', b'X', b'Z', 0x00];
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let state = std::mem::replace(&mut self.state, XzState::Poisoned);
+            match state {
+                XzState::Start(mut reader) => {
+                    // Between streams, skip zero stream padding. The
+                    // shared watchdog/budget inside `reader` bounds this
+                    // loop: the buffered reader's fills charge every
+                    // padding byte to both counters, and the watchdog
+                    // errors once the burst ceiling is passed.
+                    let mut padding_bytes: u64 = 0;
+                    if self.streams > 0 {
+                        loop {
+                            let buffered = match reader.fill_buf() {
+                                Ok(buffered) => buffered,
+                                Err(err) => {
+                                    self.state = XzState::Eof;
+                                    return Err(err);
+                                }
+                            };
+                            if buffered.first() != Some(&0) {
+                                break;
+                            }
+                            let zero_len = buffered.iter().take_while(|&&b| b == 0).count();
+                            padding_bytes = padding_bytes.saturating_add(zero_len as u64);
+                            reader.consume(zero_len);
+                        }
+                    }
+                    let peeked = reader.fill_buf();
+                    let (available, is_xz_header) = match peeked {
+                        Ok(buffered) => {
+                            let is_xz_header = buffered.starts_with(&XZ_MAGIC);
+                            (buffered.len(), is_xz_header)
+                        }
+                        Err(err) => {
+                            self.state = XzState::Eof;
+                            return Err(err);
+                        }
+                    };
+                    if !padding_bytes.is_multiple_of(4) {
+                        self.state = XzState::Eof;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid XZ stream padding size",
+                        ));
+                    }
+                    if available == 0 {
+                        if self.streams == 0 {
+                            // 0-byte input: hand the empty reader to a
+                            // single-stream decoder so it surfaces the
+                            // missing stream header as an invalid archive
+                            // (consistent with `TarBz2`/`TarGz`), not as a
+                            // clean empty TAR stream.
+                            self.streams += 1;
+                            self.state =
+                                XzState::Body(Box::new(lzma_rust2::XzReader::new_mem_limit(
+                                    reader,
+                                    false,
+                                    MAX_XZ_MEM_LIMIT_KB,
+                                )));
+                            continue;
+                        }
+                        self.state = XzState::Eof;
+                        return Ok(0);
+                    }
+                    self.streams += 1;
+                    if self.streams > MAX_XZ_STREAMS {
+                        self.state = XzState::Eof;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            MEMBER_COUNT_LIMIT_MSG,
+                        ));
+                    }
+                    if available >= XZ_MAGIC.len() && !is_xz_header {
+                        self.state = XzState::Eof;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid XZ stream header",
+                        ));
+                    }
+                    self.state = XzState::Body(Box::new(lzma_rust2::XzReader::new_mem_limit(
+                        reader,
+                        false,
+                        MAX_XZ_MEM_LIMIT_KB,
+                    )));
+                }
+                XzState::Body(mut decoder) => match decoder.read(buf) {
+                    Ok(0) => {
+                        // Single stream finished (including empty
+                        // streams). Recover the buffered reader — its
+                        // unconsumed bytes are stream padding, the next
+                        // stream, or garbage (rejected at the `Start`
+                        // peek) — and continue within this read so
+                        // concatenated streams decode as one continuous
+                        // stream. The stream cap and the zero-output
+                        // watchdog bound this loop.
+                        self.state = XzState::Start(decoder.into_inner());
+                    }
+                    Ok(n) => {
+                        self.state = XzState::Body(decoder);
+                        return Ok(n);
+                    }
+                    Err(err) => {
+                        self.state = XzState::Eof;
+                        return Err(err);
+                    }
+                },
+                XzState::Eof => {
+                    self.state = XzState::Eof;
+                    return Ok(0);
+                }
+                XzState::Poisoned => {
+                    return Err(io::Error::other("xz decoder in invalid state"));
+                }
+            }
+        }
+    }
+}
+
+fn new_bounded_xz_decoder<R: Read>(
+    reader: R,
+    zero_output_bytes: Rc<Cell<u64>>,
+) -> BoundedMultiXzDecoder<R> {
+    BoundedMultiXzDecoder::new(reader, zero_output_bytes)
+}
+
+/// Buffered reader handed to each single-stream BZ2 member decoder. The
+/// `BudgetRead` cumulative counter survives across members because the same
+/// buffered reader is recovered with `into_inner` at each member boundary.
+type Bz2BufferedReader<R> = BufReader<BudgetRead<ZeroOutputWatchdogRead<R>>>;
+
+enum BzState<R: Read> {
+    Start(Bz2BufferedReader<R>),
+    Body(bzip2::bufread::BzDecoder<Bz2BufferedReader<R>>),
+    Eof,
+    Poisoned,
+}
+
+/// Bounded multi-member BZ2 decoder built from single-stream
+/// `bzip2::bufread::BzDecoder` members over one shared
+/// `BufReader<BudgetRead<…>>`.
+///
+/// Enforces the 256 MiB compressed-input ceiling and the zero-output
+/// watchdog through the shared inner readers, caps concatenated members at
+/// [`MAX_BZ2_MEMBERS`], and rejects trailing garbage after the final member
+/// while still decoding legitimate concatenated `.tar.bz2` streams.
+struct BoundedMultiBz2Decoder<R: Read> {
+    state: BzState<R>,
+    members: usize,
+}
+
+impl<R: Read> BoundedMultiBz2Decoder<R> {
+    fn new(inner: R, zero_output_bytes: Rc<Cell<u64>>) -> Self {
+        Self {
+            state: BzState::Start(BufReader::new(BudgetRead {
+                inner: ZeroOutputWatchdogRead {
+                    inner,
+                    since_output: zero_output_bytes,
+                    max_burst: MAX_BZ2_ZERO_OUTPUT_BURST,
+                },
+                read: 0,
+            })),
+            members: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedMultiBz2Decoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let state = std::mem::replace(&mut self.state, BzState::Poisoned);
+            match state {
+                BzState::Start(mut reader) => {
+                    let peeked = reader.fill_buf();
+                    let (available, is_bz2_header) = match peeked {
+                        Ok(buffered) => {
+                            let is_bz2_header = buffered.len() >= 4
+                                && buffered[0] == b'B'
+                                && buffered[1] == b'Z'
+                                && buffered[2] == b'h'
+                                && (b'1'..=b'9').contains(&buffered[3]);
+                            (buffered.len(), is_bz2_header)
+                        }
+                        Err(err) => {
+                            self.state = BzState::Eof;
+                            return Err(err);
+                        }
+                    };
+                    if available == 0 {
+                        self.state = BzState::Eof;
+                        if self.members == 0 {
+                            // 0-byte input is not a valid (empty) bzip2
+                            // stream: fail as an invalid archive, matching
+                            // `TarXz` and `TarGz`, instead of decoding as a
+                            // clean empty TAR stream.
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "empty bzip2 stream",
+                            ));
+                        }
+                        return Ok(0);
+                    }
+                    self.members += 1;
+                    if self.members > MAX_BZ2_MEMBERS {
+                        self.state = BzState::Eof;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            MEMBER_COUNT_LIMIT_MSG,
+                        ));
+                    }
+                    if available >= 4 && !is_bz2_header {
+                        self.state = BzState::Eof;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid bzip2 member header",
+                        ));
+                    }
+                    self.state = BzState::Body(bzip2::bufread::BzDecoder::new(reader));
+                }
+                BzState::Body(mut decoder) => match decoder.read(buf) {
+                    Ok(0) => {
+                        // Single-stream member finished (including empty
+                        // members). Recover the buffered reader — its
+                        // unconsumed bytes are the next member (or garbage,
+                        // rejected at the `Start` peek) — and continue within
+                        // this read so concatenated members decode as one
+                        // continuous stream. Member count and the zero-output
+                        // watchdog bound this loop.
+                        self.state = BzState::Start(decoder.into_inner());
+                    }
+                    Ok(n) => {
+                        self.state = BzState::Body(decoder);
+                        return Ok(n);
+                    }
+                    Err(err) => {
+                        self.state = BzState::Eof;
+                        return Err(err);
+                    }
+                },
+                BzState::Eof => {
+                    self.state = BzState::Eof;
+                    return Ok(0);
+                }
+                BzState::Poisoned => {
+                    return Err(io::Error::other("bzip2 decoder in invalid state"));
+                }
+            }
+        }
+    }
+}
+
+fn new_bounded_bz2_decoder<R: Read>(
+    reader: R,
+    zero_output_bytes: Rc<Cell<u64>>,
+) -> BoundedMultiBz2Decoder<R> {
+    BoundedMultiBz2Decoder::new(reader, zero_output_bytes)
+}
+
+/// Rejects compression levels outside the range each new format accepts.
+///
+/// Existing formats keep their historical direct-Rust-API behaviour: plain
+/// `tar` ignores `level`, and `tar.gz`/`tar.zst`/`zip` clamp out-of-range
+/// levels inside their encoder helpers (`gzip_compression` clamps `0..=9`,
+/// `zstd_compression_level` clamps `0..=22`, `ZipWriter` clamps `1..=9`), so
+/// existing Rust callers are unaffected. The JS host bindings still
+/// range-check every format and reject bad levels with `RangeError` before
+/// reaching this core. Only the new formats validate here: `tar.xz`
+/// `0..=9` and `tar.bz2` `1..=9` (libbz2 has no level 0, and
+/// `bzip2::Compression::new` would panic outside that range).
+fn validate_compression_level(
+    format: ArchiveFormat,
+    level: Option<i32>,
+) -> Result<(), ArchiveError> {
+    let Some(lvl) = level else {
+        return Ok(());
+    };
+    let (min, max) = match format {
+        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst | ArchiveFormat::Zip => {
+            return Ok(());
+        }
+        ArchiveFormat::TarXz => (0, 9),
+        ArchiveFormat::TarBz2 => (1, 9),
+    };
+    if !(min..=max).contains(&lvl) {
+        return Err(ArchiveError::InvalidFormat {
+            reason: format!(
+                "compression level {lvl} out of range {min}..={max} for {}",
+                format.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn xz_preset(level: Option<i32>) -> u32 {
+    // Default preset 6, matching gzip's `Compression::default` tier. The
+    // level was already range-checked by `validate_compression_level` for
+    // `tar.xz`; the clamp here is defensive only.
+    match level {
+        Some(lvl) => u32::try_from(lvl.clamp(0, 9)).unwrap_or(6),
+        None => 6,
+    }
+}
+
+/// Encoder dictionary ceiling (8 MiB), mirroring `MAX_ZSTD_WINDOW_LOG`
+/// (`2^23`). Preset 9 would otherwise select a 64 MiB dictionary — and a
+/// ~674 MiB encoder allocation — even for an empty archive.
+const MAX_XZ_DICT_SIZE: u32 = 8 * 1024 * 1024;
+/// Smallest LZMA2 dictionary the encoder accepts.
+const MIN_XZ_DICT_SIZE: u32 = 4096;
+
+/// Builds XZ encoder options with the dictionary capped at
+/// [`MAX_XZ_DICT_SIZE`] and, when the uncompressed TAR size is known
+/// (`pack_bytes_with_limits`), clamped down to that size (floored at
+/// [`MIN_XZ_DICT_SIZE`] and rounded down to a power of two, which is always
+/// a representable LZMA2 dictionary size). A dictionary larger than the
+/// input can never be referenced by a match, so shrinking it loses no
+/// compression for the known-size case while keeping encoder allocation
+/// proportional to the input instead of the preset.
+fn xz_options_capped(level: Option<i32>, uncompressed_size: Option<u64>) -> lzma_rust2::XzOptions {
+    let mut options = lzma_rust2::XzOptions::with_preset(xz_preset(level));
+    let mut dict_size = options.lzma_options.dict_size.min(MAX_XZ_DICT_SIZE);
+    if let Some(size) = uncompressed_size {
+        let target = size.clamp(u64::from(MIN_XZ_DICT_SIZE), u64::from(MAX_XZ_DICT_SIZE));
+        dict_size = dict_size.min(target as u32);
+        let pow2_floor = if dict_size == 0 {
+            MIN_XZ_DICT_SIZE
+        } else {
+            1u32 << (31 - dict_size.leading_zeros())
+        };
+        dict_size = pow2_floor.max(MIN_XZ_DICT_SIZE);
+    }
+    options.lzma_options.dict_size = dict_size;
+    options
+}
+
+fn bzip2_compression(level: Option<i32>) -> bzip2::Compression {
+    // Default level 6. `try_new` (never the panicking `new`) keeps an
+    // unvalidated caller from crashing the process; ranges are rejected
+    // earlier by `validate_compression_level` and by the JS bindings.
+    match level {
+        Some(lvl) => u32::try_from(lvl)
+            .ok()
+            .and_then(bzip2::Compression::try_new)
+            .unwrap_or_default(),
+        None => bzip2::Compression::default(),
+    }
+}
+
 enum GzState<R: Read> {
     Header(BufReader<BudgetRead<R>>),
     Body(DeflateDecoder<BufReader<BudgetRead<R>>>, Crc, u32),
@@ -1881,7 +2454,24 @@ enum GzState<R: Read> {
 /// Multi-member RFC 1952 gzip decoder that bounds header metadata (`FEXTRA`,
 /// `FNAME`, `FCOMMENT`) to `MAX_GZIP_HEADER_BYTES` before reading member payloads.
 const MAX_GZIP_MEMBERS: usize = 64;
-const MAX_GZIP_COMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard ceiling on concatenated BZ2 members (empty members included).
+const MAX_BZ2_MEMBERS: usize = 64;
+/// Shared 256 MiB compressed-input ceiling for the bounded gzip, XZ, and
+/// BZ2 decoders (matching `TarGz`).
+const MAX_COMPRESSED_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+/// Per-format zero-output watchdog burst ceilings: at most this many
+/// compressed bytes may be consumed (net of the token-bucket debit in
+/// `DecompressGuardReader`) without producing decompressed output.
+///
+/// * XZ (`128 KiB`): covers one maximal silent stretch of a legitimate
+///   stream — a maximum 65,536-byte LZMA2 chunk plus its header, a maximal
+///   1,024-byte block header, and stream framing — all of which the decoder
+///   consumes before emitting the chunk's first byte.
+/// * BZ2 (`2 MiB`): covers a worst-case level-9 block — up to ~900 KiB of
+///   incompressible BWT data the decoder must consume in full before byte
+///   0 of the block exists — plus `BufReader` chunking slack.
+const MAX_XZ_ZERO_OUTPUT_BURST: u64 = 128 * 1024;
+const MAX_BZ2_ZERO_OUTPUT_BURST: u64 = 2 * 1024 * 1024;
 
 struct BudgetRead<R: Read> {
     inner: R,
@@ -1890,15 +2480,15 @@ struct BudgetRead<R: Read> {
 
 impl<R: Read> Read for BudgetRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.read > MAX_GZIP_COMPRESSED_BYTES {
+        if self.read > MAX_COMPRESSED_INPUT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "gzip compressed input exceeds budget",
+                COMPRESSED_INPUT_LIMIT_MSG,
             ));
         }
         // EOF exactly at the ceiling is a complete input. Fail only when at
         // least one more byte exists past 256 MiB.
-        if self.read == MAX_GZIP_COMPRESSED_BYTES {
+        if self.read == MAX_COMPRESSED_INPUT_BYTES {
             let mut probe = [0u8; 1];
             let extra = self.inner.read(&mut probe)?;
             if extra == 0 {
@@ -1906,13 +2496,47 @@ impl<R: Read> Read for BudgetRead<R> {
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "gzip compressed input exceeds budget",
+                COMPRESSED_INPUT_LIMIT_MSG,
             ));
         }
-        let room = (MAX_GZIP_COMPRESSED_BYTES - self.read) as usize;
+        let room = (MAX_COMPRESSED_INPUT_BYTES - self.read) as usize;
         let limit = buf.len().min(room);
         let n = self.inner.read(&mut buf[..limit])?;
         self.read = self.read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+/// Reader that fails once more than `max_burst` compressed bytes have been
+/// read since the last decompressed output (net of token-bucket debit).
+///
+/// The shared counter is debited by `2 * n` by `DecompressGuardReader`
+/// whenever it reads `n > 0` decompressed bytes (never reset to `0`), so
+/// the watchdog fires for compressed input consumed by decompressor reads
+/// that return little or no output — trailing stream padding,
+/// concatenated empty streams/members, long silent block headers, or a
+/// 1-byte drip between empty blocks — while a legitimate silent stretch
+/// (one maximal LZMA2 chunk, one maximal BWT block) stays under its
+/// per-format burst ceiling.
+struct ZeroOutputWatchdogRead<R: Read> {
+    inner: R,
+    since_output: Rc<Cell<u64>>,
+    max_burst: u64,
+}
+
+impl<R: Read> Read for ZeroOutputWatchdogRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            let total = self.since_output.get().saturating_add(n as u64);
+            self.since_output.set(total);
+            if total > self.max_burst {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    ZERO_OUTPUT_LIMIT_MSG,
+                ));
+            }
+        }
         Ok(n)
     }
 }
@@ -2033,7 +2657,7 @@ impl<R: Read> Read for BoundedMultiGzDecoder<R> {
                             self.state = GzState::Eof;
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
-                                "gzip member count exceeds limit",
+                                MEMBER_COUNT_LIMIT_MSG,
                             ));
                         }
                         self.state = GzState::Body(DeflateDecoder::new(reader), Crc::new(), 0);

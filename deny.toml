@@ -44,6 +44,11 @@ allow = [
   "ISC",
   "Unicode-3.0",
   "Zlib",
+  # Permissive BSD-like license of the pure-Rust `libbz2-rs-sys` backend
+  # (Trifecta Tech Foundation port of bzip2/libbz2) used by `bzip2` for
+  # `.tar.bz2` archives. Not GPL: redistribution with/without modification
+  # is permitted provided the copyright/conditions are retained.
+  "bzip2-1.0.6",
   "CC0-1.0",
   "CDLA-Permissive-2.0",
 ]
@@ -95,6 +100,11 @@ deny = [
   { name = "tar", wrappers = [] },
   # vaeljs-std (ssh) uses pure-Rust neotales-ssh.
   { name = "ssh2", wrappers = [] },
+  # Pure-Rust archive backends only: `bzip2` 0.6 uses the pure-Rust
+  # `libbz2-rs-sys` port (never the C `bzip2-sys`), and `lzma-rust2` is
+  # pure Rust (never the C `liblzma-sys`).
+  { name = "bzip2-sys", wrappers = [] },
+  { name = "liblzma-sys", wrappers = [] },
 ]
 
 # Explicit baseline skips for existing multi-version splits in Cargo.lock.

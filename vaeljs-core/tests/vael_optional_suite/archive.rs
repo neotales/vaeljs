@@ -86,6 +86,12 @@ if (detectFormat("bundle.tar.gz") !== "tar.gz") throw new Error("detect path tar
 if (detectFormat("bundle.tgz") !== "tar.gz") throw new Error("detect path tgz");
 if (detectFormat("bundle.tar.zst") !== "tar.zst") throw new Error("detect path tar.zst");
 if (detectFormat("bundle.tzst") !== "tar.zst") throw new Error("detect path tzst");
+if (detectFormat("bundle.tar.xz") !== "tar.xz") throw new Error("detect path tar.xz");
+if (detectFormat("bundle.txz") !== "tar.xz") throw new Error("detect path txz");
+if (detectFormat("bundle.tar.bz2") !== "tar.bz2") throw new Error("detect path tar.bz2");
+if (detectFormat("bundle.tar.bz") !== "tar.bz2") throw new Error("detect path tar.bz");
+if (detectFormat("bundle.tbz2") !== "tar.bz2") throw new Error("detect path tbz2");
+if (detectFormat("bundle.tbz") !== "tar.bz2") throw new Error("detect path tbz");
 if (detectFormat("bundle.tar") !== "tar") throw new Error("detect path tar");
 if (detectFormat("bundle.zip") !== "zip") throw new Error("detect path zip");
 if (detectFormat("bundle.txt") !== null) throw new Error("detect path unknown");
@@ -97,7 +103,7 @@ const entries = [
     { path: "bin.dat", data: Uint8Array.from([0, 1, 2, 255]) },
 ];
 
-for (const fmt of ["tar", "tar.gz", "tar.zst", "zip"]) {
+for (const fmt of ["tar", "tar.gz", "tar.zst", "tar.xz", "tar.bz2", "zip"]) {
     const packed = packBytesSync(entries, { format: fmt, level: 3 });
     if (!(packed instanceof Uint8Array)) throw new Error(`${fmt}: expected Uint8Array`);
     if (detectFormat(packed) !== fmt) throw new Error(`${fmt}: detectFormat(bytes) mismatch`);

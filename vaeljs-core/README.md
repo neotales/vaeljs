@@ -159,7 +159,7 @@ fn main() -> Result<(), vaeljs_core::Error> {
 | Feature | Default | What it enables |
 | --- | --- | --- |
 | `vael-ansi` | Yes | `vael:ansi` terminal styling and color detection. |
-| `vael-archive` | Yes | `vael:archive` hardened `tar`, `tar.gz`, `tar.zst`, `zip` (8 sync + 4 async). |
+| `vael-archive` | Yes | `vael:archive` hardened `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `zip` (8 sync + 4 async). |
 | `vael-chars` | Yes | `vael:chars` Unicode character predicates. |
 | `vael-concurrency` | Yes | `vael:concurrency` structured concurrency, cancellation, and timers (implies `vael-error`, `vael-results`). |
 | `vael-darwin` | Yes | All 3 `vael:darwin/*` macOS Keychain, `launchd`, and property list modules. |

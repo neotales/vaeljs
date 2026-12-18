@@ -16,6 +16,13 @@ use crate::archive::path_guard::{
 const BLOCK_SIZE: usize = 512;
 const MAX_PAX_HEADER_BYTES: usize = 64 * 1024;
 
+/// Sentinel message for the 256 MiB compressed-input budget in `ops::BudgetRead`.
+pub(crate) const COMPRESSED_INPUT_LIMIT_MSG: &str = "compressed input exceeds budget";
+/// Sentinel message for bounded multi-member decoders (`MAX_BZ2_MEMBERS`, gzip members).
+pub(crate) const MEMBER_COUNT_LIMIT_MSG: &str = "archive member count exceeds limit";
+/// Sentinel message for the zero-output compressed-byte watchdog.
+pub(crate) const ZERO_OUTPUT_LIMIT_MSG: &str = "compressed input produced no output within limit";
+
 /// Metadata parsed from a single TAR entry header.
 #[derive(Clone, Debug)]
 pub(crate) struct TarEntryMeta {
@@ -51,6 +58,14 @@ impl<R: Read> Read for CompressedCounterReader<R> {
 pub(crate) struct DecompressGuardReader<R> {
     inner: R,
     compressed_bytes: Option<Rc<Cell<u64>>>,
+    /// Shared zero-output watchdog counter (compressed bytes read since the
+    /// last decompressed output, debited by produced output). Every read
+    /// producing `n` bytes subtracts `2 * n` from the counter (saturating
+    /// at `0`) rather than resetting it, so a trickle of tiny outputs cannot
+    /// reset the ceiling indefinitely; the watchdog reader below the
+    /// decompressor fails the stream when the counter passes its
+    /// per-format burst ceiling.
+    zero_output_bytes: Option<Rc<Cell<u64>>>,
     decompressed_bytes: u64,
     max_decompressed_bytes: u64,
     max_compression_ratio: u32,
@@ -61,6 +76,7 @@ impl<R: Read> DecompressGuardReader<R> {
         Self {
             inner,
             compressed_bytes: None,
+            zero_output_bytes: None,
             decompressed_bytes: 0,
             max_decompressed_bytes: raw_tar_stream_ceiling(limits),
             max_compression_ratio: limits.max_compression_ratio,
@@ -75,19 +91,50 @@ impl<R: Read> DecompressGuardReader<R> {
         Self {
             inner,
             compressed_bytes: Some(compressed_bytes),
+            zero_output_bytes: None,
             decompressed_bytes: 0,
             max_decompressed_bytes: raw_tar_stream_ceiling(limits),
             max_compression_ratio: limits.max_compression_ratio,
         }
     }
 
+    /// Attaches the shared zero-output watchdog counter that the reader
+    /// below the decompressor increments and this guard debits (by twice
+    /// the produced byte count) on output.
+    pub(crate) fn with_zero_output_watchdog(mut self, zero_output_bytes: Rc<Cell<u64>>) -> Self {
+        self.zero_output_bytes = Some(zero_output_bytes);
+        self
+    }
+
     fn read_checked(&mut self, buf: &mut [u8]) -> Result<usize, ArchiveError> {
         let n = self.inner.read(buf).map_err(|err| {
+            let msg = err.to_string();
+            // Bounded-decoder sentinel errors (compressed-input budget,
+            // multi-member count, zero-output watchdog) are limit errors,
+            // never malformed-archive errors.
+            if msg.contains(COMPRESSED_INPUT_LIMIT_MSG)
+                || msg.contains(MEMBER_COUNT_LIMIT_MSG)
+                || msg.contains(ZERO_OUTPUT_LIMIT_MSG)
+            {
+                return ArchiveError::LimitExceeded { reason: msg };
+            }
             // ARCHIVE-23: gzip header-limit violations are limit errors, not
             // malformed-archive errors (matching the TAR PAX cap).
-            if err.to_string().contains("exceeds 64 KiB limit") {
+            if msg.contains("exceeds 64 KiB limit") {
                 return ArchiveError::LimitExceeded {
                     reason: "gzip header metadata exceeds 64 KiB limit".to_owned(),
+                };
+            }
+            // Decompressor memory-bomb guard: `lzma-rust2` reports its
+            // pre-allocation `mem_limit` rejection (a crafted LZMA2 dictionary
+            // far above the preset-9 ceiling in a tiny file) as
+            // `OutOfMemory`. The message is format-neutral because any
+            // decompressor may surface the same guard. Surface that as a
+            // limit error, never as an allocation attempt or a generic
+            // corrupt-stream failure.
+            if err.kind() == io::ErrorKind::OutOfMemory {
+                return ArchiveError::LimitExceeded {
+                    reason: "archive decompressor memory limit exceeded".to_owned(),
                 };
             }
             ArchiveError::InvalidArchive {
@@ -106,6 +153,15 @@ impl<R: Read> DecompressGuardReader<R> {
             return Err(ArchiveError::LimitExceeded {
                 reason: "decompressed tar stream exceeded safety ceiling".to_owned(),
             });
+        }
+        if n > 0
+            && let Some(ref cell) = self.zero_output_bytes
+        {
+            // Token-bucket debit, never a full reset: `n` decompressed
+            // bytes only credit `2 * n` bytes of compressed slack, so a
+            // 1-byte drip between long silent stretches still accumulates
+            // against the burst ceiling instead of resetting it.
+            cell.set(cell.get().saturating_sub((n as u64).saturating_mul(2)));
         }
         Ok(n)
     }

@@ -84,6 +84,8 @@ fn build_seed_archives() -> Vec<Vec<u8>> {
         pack_bytes(&entries, ArchiveFormat::TarZst, None).expect("tarzst pack"),
         pack_bytes(&entries, ArchiveFormat::Zip, None).expect("zip pack"),
     ];
+    // XZ/BZ2 seeds append after the crafted cases below (indices 4..11 are
+    // the traversal/symlink cases asserted on); pushes keep those intact.
 
     // Crafted traversal / ADS / colon / symlink / hardlink / PAX / GNU TAR cases.
     seeds.push(make_tar_with_header(
@@ -135,6 +137,8 @@ fn build_seed_archives() -> Vec<Vec<u8>> {
     zip64.extend_from_slice(b"PK\x06\x06\x2c\0\0\0\0\0\0\0");
     zip64.extend_from_slice(b"PK\x06\x07\0\0\0\0\0\0\0\0");
     seeds.push(zip64);
+    seeds.push(pack_bytes(&entries, ArchiveFormat::TarXz, None).expect("tarxz pack"));
+    seeds.push(pack_bytes(&entries, ArchiveFormat::TarBz2, None).expect("tarbz2 pack"));
 
     // Crafted Deflate bomb payload inside a valid single-entry ZIP local+central header.
     let mut def = DeflateEncoder::new(Vec::new(), Compression::best());
@@ -247,6 +251,8 @@ fn fuzz_archives_limits_and_no_panic() {
         Some(ArchiveFormat::Tar),
         Some(ArchiveFormat::TarGz),
         Some(ArchiveFormat::TarZst),
+        Some(ArchiveFormat::TarXz),
+        Some(ArchiveFormat::TarBz2),
         Some(ArchiveFormat::Zip),
     ];
 

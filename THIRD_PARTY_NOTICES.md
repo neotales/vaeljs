@@ -125,6 +125,14 @@ These tables are the inventory of third-party components recorded for `vaeljs-co
 | JSR test fixtures `@neotales/chars` and `@neotales/slices` | captured test fixtures | MIT | Test fixtures only. Not linked into release binaries. |
 | `unicode-general-category` | 1.1.0 | Apache-2.0 | Linked by `vaeljs-builtins` for Unicode 16.0 General_Category tables. |
 
+Both binaries also link the `vaeljs-std` `archive` codecs below (full notices in [`vaeljs-std/THIRD_PARTY_NOTICES.md`](https://github.com/vaelworks/vaeljs/blob/dev/vaeljs-std/THIRD_PARTY_NOTICES.md)):
+
+| Component | Version | License | How it is included |
+| --- | --- | --- | --- |
+| `lzma-rust2` | 0.26.1 | Apache-2.0 | Linked, unmodified, by `vaeljs-std` (`archive` feature) for pure-Rust XZ/LZMA2 `.tar.xz` streaming; the default `optimization` feature stays off. |
+| `bzip2` | 0.6.1 | MIT OR Apache-2.0 | Linked, unmodified, by `vaeljs-std` (`archive` feature) for `.tar.bz2` streaming via its default pure-Rust backend. |
+| `libbz2-rs-sys` | 0.2.8 | bzip2-1.0.6 | Linked, unmodified, as the `bzip2` default backend (pure-Rust libbzip2 port, zero C); the C `bzip2-sys` backend is not enabled. |
+
 `vaeljs-dbapi`:
 
 | Component | Version | License | How it is included |

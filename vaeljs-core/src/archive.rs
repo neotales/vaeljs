@@ -1,6 +1,6 @@
 //! V8/`deno_core` host ops for `vael:archive`.
 //!
-//! All hardened TAR/TAR.GZ/TAR.ZST/ZIP parsing, writing, path traversal
+//! All hardened TAR/TAR.GZ/TAR.ZST/TAR.XZ/TAR.BZ2/ZIP parsing, writing, path traversal
 //! validation, zip-bomb defense, and symlink-safe extraction live in
 //! [`vaeljs_std::archive`]. This module parses V8 arguments strictly (rejecting
 //! non-plain objects, getters, Proxies, `SharedArrayBuffer`,
@@ -882,13 +882,17 @@ fn validate_level_for_format(
         return Ok(());
     };
     match format {
-        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::Zip
+        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::Zip
             if !(0..=9).contains(&lvl) =>
         {
             Err(ArchiveBindingError::Range(
                 "options.level must be an integer in 0..=9",
             ))
         }
+        // libbz2 has no level 0: `tar.bz2` levels are exactly 1..=9.
+        ArchiveFormat::TarBz2 if !(1..=9).contains(&lvl) => Err(ArchiveBindingError::Range(
+            "options.level must be an integer in 1..=9 for tar.bz2",
+        )),
         ArchiveFormat::TarZst if !(0..=22).contains(&lvl) => Err(ArchiveBindingError::Range(
             "options.level must be an integer in 0..=22",
         )),

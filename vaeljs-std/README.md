@@ -157,7 +157,7 @@ All module features are opt-in (`default = []`):
 
 | Feature | Default | Module | Built-in Surface & What It Enables |
 | --- | --- | --- | --- |
-| `archive` | No | `vaeljs_std::archive` | `vael:archive` (`tar`, `tar.gz`, `tar.zst`, `zip`) with traversal and zip-bomb defense |
+| `archive` | No | `vaeljs_std::archive` | `vael:archive` (`tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `zip`) with traversal and zip-bomb defense |
 | `crypto` | No | `vaeljs_std::crypto` | `vael:crypto` (BLAKE2/3, SHA-2, HMAC, AES-GCM/CBC, HKDF, PBKDF2, scrypt, bcrypt, Shamir, NEO1) |
 | `darwin-plist` | No | `vaeljs_std::darwin::plist` | `vael:darwin/plist` (pure-Rust XML and binary `bplist00` property list codec; Wasm-compatible) |
 | `darwin` | No | `vaeljs_std::darwin` | `vael:darwin/{keychain,launchd,plist}` (macOS Keychain, `launchd`, property lists) |

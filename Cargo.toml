@@ -264,6 +264,19 @@ url = "2"
 unicode-general-category = "1.1.0"
 # Zstandard compression/decompression for `.tar.zst` / `.tzst` archives.
 zstd = { version = "0.14.5", default-features = false }
+# Pure-Rust XZ/LZMA2 compression/decompression for `.tar.xz` / `.txz`
+# archives. Apache-2.0, zero C/cc deps; `default-features = false` keeps the
+# optional `optimization` (unsafe/assembly) feature off. `encoder` is required
+# for streaming `XzWriter`; `xz` + `std` provide `XzReader`/`XzWriter`.
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz", "encoder"] }
+# Pure-Rust bzip2 for `.tar.bz2` / `.tar.bz` / `.tbz2` / `.tbz` archives.
+# In `bzip2` 0.6.1 the default feature is exactly `dep:libbz2-rs-sys` — the
+# Trifecta Tech Foundation pure-Rust port (zero C/cc) — while the C
+# `bzip2-sys` backend is an opt-in, non-default feature that stays off.
+# (There is no public `libbz2-rs-sys` feature token to enable; naming it is
+# an error in 0.6.1.) `bzip2` itself is MIT OR Apache-2.0; `libbz2-rs-sys`
+# carries the permissive bzip2-1.0.6 license.
+bzip2 = "0.6.1"
 
 [profile.dev]
 debug = "line-tables-only"

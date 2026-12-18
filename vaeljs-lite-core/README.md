@@ -204,7 +204,7 @@ fn run_with_manifest() -> Result<(), Box<dyn std::error::Error>> {
 | `timers` | Yes | Zero-Tokio native timer queue (bounded min-heap + `std::thread::sleep`) backing `vael:concurrency` (`sleep`, `timeout`, `CancellationSignal.timeout`) and `vael:resilience` delayed policies on non-`wasm32` targets. |
 | `intl-segmenter` | Yes | `Intl.Segmenter` (`grapheme`, `word`, and `sentence` segmentation via `unicode-segmentation`). |
 | `vael-ansi` | Yes | `vael:ansi` terminal styling and color detection (`vaeljs-builtins/ansi`). |
-| `vael-archive` | Yes | `vael:archive` hardened `tar`, `tar.gz`, `tar.zst`, `zip` (8 sync + 4 async via `HostReactor`). |
+| `vael-archive` | Yes | `vael:archive` hardened `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `zip` (8 sync + 4 async via `HostReactor`). |
 | `vael-assert` | Yes | `vael:assert` assertions and Promise hooks (`vaeljs-builtins/assert`). |
 | `vael-chars` | Yes | `vael:chars` Unicode character predicates (`vaeljs-builtins/chars`). |
 | `vael-concurrency` | Yes | `vael:concurrency` structured concurrency, cancellation, and sync primitives (implies `vael-error`, `vael-results`). |

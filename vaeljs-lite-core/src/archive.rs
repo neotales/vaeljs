@@ -340,14 +340,18 @@ fn validate_level_for_format(
     let Some(lvl) = level else {
         return Ok(());
     };
-    let max_lvl = match format {
-        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::Zip => 9,
-        ArchiveFormat::TarZst => 22,
+    let (min_lvl, max_lvl) = match format {
+        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::Zip => {
+            (0, 9)
+        }
+        // libbz2 has no level 0: `tar.bz2` levels are exactly 1..=9.
+        ArchiveFormat::TarBz2 => (1, 9),
+        ArchiveFormat::TarZst => (0, 22),
     };
-    if !(0..=max_lvl).contains(&lvl) {
+    if !(min_lvl..=max_lvl).contains(&lvl) {
         return Err(Exception::throw_range(
             ctx,
-            &format!("options.level must be an integer in 0..={max_lvl}"),
+            &format!("options.level must be an integer in {min_lvl}..={max_lvl}"),
         ));
     }
     Ok(())

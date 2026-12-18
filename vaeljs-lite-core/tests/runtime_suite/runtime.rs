@@ -1624,10 +1624,12 @@ function decodeAscii(bytes) {{
 
 if (detectFormat("bundle.tar.gz") !== "tar.gz") throw new Error("detectFormat .tar.gz");
 if (detectFormat("bundle.tzst") !== "tar.zst") throw new Error("detectFormat .tzst");
+if (detectFormat("bundle.txz") !== "tar.xz") throw new Error("detectFormat .txz");
+if (detectFormat("bundle.tar.bz") !== "tar.bz2") throw new Error("detectFormat .tar.bz");
 if (detectFormat("bundle.zip") !== "zip") throw new Error("detectFormat .zip");
 if (detectFormat("notes.txt") !== null) throw new Error("detectFormat unknown");
 
-for (const fmt of ["tar", "tar.gz", "tar.zst", "zip"]) {{
+for (const fmt of ["tar", "tar.gz", "tar.zst", "tar.xz", "tar.bz2", "zip"]) {{
     const packed = packBytesSync(
         [
             {{ path: "pkg", isDir: true }},

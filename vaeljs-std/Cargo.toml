@@ -15,8 +15,8 @@ categories = ["cryptography", "filesystem", "template-engine", "network-programm
 
 [features]
 default = []
-# Hardened synchronous archive core (`tar`, `tar.gz`, `tar.zst`, `zip`) for `vael:archive`.
-archive = ["dep:flate2", "dep:getrandom", "dep:libc", "dep:thiserror", "dep:windows-sys", "dep:zstd"]
+# Hardened synchronous archive core (`tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `zip`) for `vael:archive`.
+archive = ["dep:bzip2", "dep:flate2", "dep:getrandom", "dep:libc", "dep:lzma-rust2", "dep:thiserror", "dep:windows-sys", "dep:zstd"]
 # Synchronous cryptographic core for `vael:crypto`.
 crypto = [
     "dep:aes",
@@ -140,6 +140,7 @@ aes-gcm = { workspace = true, optional = true }
 bcrypt = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
+bzip2 = { workspace = true, optional = true }
 cbc = { workspace = true, optional = true }
 dom_query = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
@@ -151,6 +152,7 @@ getrandom = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 sha1 = { version = "0.11.0", default-features = false, features = ["zeroize"], optional = true }
 indexmap = { workspace = true, optional = true }
+lzma-rust2 = { workspace = true, optional = true }
 neotales-dotenv = { workspace = true, optional = true }
 neotales-env = { workspace = true, optional = true }
 neotales-gotmpl = { workspace = true, optional = true }

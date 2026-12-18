@@ -45,7 +45,7 @@ const EXPECTED_EXPORTS = [
     "unpackBytesSync",
 ];
 
-const ALL_FORMATS = ["tar", "tar.gz", "tar.zst", "zip"];
+const ALL_FORMATS = ["tar", "tar.gz", "tar.zst", "tar.xz", "tar.bz2", "zip"];
 
 function withTempDir(fn) {
     const root = join(tmpdir(), `vaeljs-archive-test-${v4()}`);
@@ -279,19 +279,68 @@ test("vael:archive exposes frozen module shape matching profile", async () => {
     assert.strictEquals(err.code, "VAEL_ARCHIVE_INVALID_FORMAT");
 });
 
-test("vael:archive detectFormat recognizes all 4 formats from paths and bytes", () => {
+test("vael:archive detectFormat recognizes all 6 formats from paths and bytes", () => {
     assert.strictEquals(detectFormat("bundle.tar"), "tar");
     assert.strictEquals(detectFormat("bundle.tar.gz"), "tar.gz");
     assert.strictEquals(detectFormat("bundle.tgz"), "tar.gz");
     assert.strictEquals(detectFormat("bundle.tar.zst"), "tar.zst");
     assert.strictEquals(detectFormat("bundle.tzst"), "tar.zst");
+    assert.strictEquals(detectFormat("bundle.tar.xz"), "tar.xz");
+    assert.strictEquals(detectFormat("bundle.txz"), "tar.xz");
+    assert.strictEquals(detectFormat("BUNDLE.TAR.XZ"), "tar.xz");
+    assert.strictEquals(detectFormat("bundle.tar.bz2"), "tar.bz2");
+    assert.strictEquals(detectFormat("bundle.tar.bz"), "tar.bz2");
+    assert.strictEquals(detectFormat("bundle.tbz2"), "tar.bz2");
+    assert.strictEquals(detectFormat("bundle.tbz"), "tar.bz2");
     assert.strictEquals(detectFormat("bundle.zip"), "zip");
     assert.strictEquals(detectFormat("bundle.txt"), null);
     assert.strictEquals(detectFormat(new Uint8Array(0)), null);
     assert.strictEquals(detectFormat(Uint8Array.from([1, 2, 3, 4])), null);
+    // XZ magic (\xfd7zXZ\0) and bzip2 magic (BZh<1..9>) from raw bytes.
+    assert.strictEquals(
+        detectFormat(Uint8Array.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])),
+        "tar.xz",
+    );
+    assert.strictEquals(detectFormat(Uint8Array.from([0x42, 0x5a, 0x68, 0x39])), "tar.bz2");
+    assert.strictEquals(detectFormat(Uint8Array.from([0x42, 0x5a, 0x68, 0x31])), "tar.bz2");
+    assert.strictEquals(detectFormat(Uint8Array.from([0x42, 0x5a, 0x68, 0x30])), null);
 });
 
-test("vael:archive packBytesSync and unpackBytesSync round-trip across all 4 formats", () => {
+test("vael:archive packBytesSync accepts tar.xz/tar.bz2 aliases and level bounds", () => {
+    const entries = [{ path: "note.txt", data: "alias payload" }];
+    const aliases = [
+        ["txz", "tar.xz"],
+        ["tar.bz", "tar.bz2"],
+        ["tbz2", "tar.bz2"],
+        ["tbz", "tar.bz2"],
+    ];
+    for (const [alias, canonical] of aliases) {
+        const packed = packBytesSync(entries, { format: alias });
+        assert.strictEquals(detectFormat(packed), canonical, `${alias} must pack as ${canonical}`);
+        const unpacked = unpackBytesSync(packed, { format: alias });
+        assert.strictEquals(unpacked[0].path, "note.txt");
+        assert.equals(Array.from(unpacked[0].data), Array.from(utf8Bytes("alias payload")));
+    }
+
+    // tar.xz levels 0..=9 (9 = 64 MiB preset dictionary, still readable
+    // under the decoder memory ceiling); tar.bz2 levels 1..=9.
+    for (const level of [0, 6, 9]) {
+        const packed = packBytesSync(entries, { format: "tar.xz", level });
+        assert.strictEquals(unpackBytesSync(packed)[0].path, "note.txt");
+    }
+    for (const level of [1, 6, 9]) {
+        const packed = packBytesSync(entries, { format: "tar.bz2", level });
+        assert.strictEquals(unpackBytesSync(packed)[0].path, "note.txt");
+    }
+    for (const bad of [-1, 10, 1.5, NaN]) {
+        assert.throws(() => packBytesSync(entries, { format: "tar.xz", level: bad }), RangeError);
+    }
+    for (const bad of [-1, 0, 10, 1.5, NaN]) {
+        assert.throws(() => packBytesSync(entries, { format: "tar.bz2", level: bad }), RangeError);
+    }
+});
+
+test("vael:archive packBytesSync and unpackBytesSync round-trip across all 6 formats", () => {
     const entries = [
         { path: "pkg", isDir: true },
         { path: "pkg/hello.txt", data: "hello vael archive\n" },
@@ -323,7 +372,7 @@ test("vael:archive packBytesSync and unpackBytesSync round-trip across all 4 for
     }
 });
 
-test("vael:archive createSync, listSync, readEntrySync, and extractSync round-trip across all 4 formats", () => {
+test("vael:archive createSync, listSync, readEntrySync, and extractSync round-trip across all 6 formats", () => {
     withTempDir((root) => {
         const srcDir = join(root, "src");
         const subDir = join(srcDir, "nested");
@@ -373,26 +422,37 @@ test("vael:archive async create, list, readEntry, and extract round-trip", async
         mkdirSync(srcDir, { recursive: true });
         writeTextFileSync(join(srcDir, "async.txt"), "async archive payload");
 
-        const archivePath = join(root, "async.tar.zst");
-        const outDir = join(root, "out");
-        mkdirSync(outDir, { recursive: true });
+        for (const format of ["tar.zst", "tar.xz", "tar.bz2"]) {
+            const tag = format.replaceAll(".", "_");
+            const archivePath = join(root, `async-${tag}.${format}`);
+            const outDir = join(root, `out-${tag}`);
+            mkdirSync(outDir, { recursive: true });
 
-        const created = await archiveMod.create(
-            archivePath,
-            [{ path: srcDir, archivePath: "app" }],
-            { format: "tar.zst" },
-        );
-        assert.ok(created.entriesWritten >= 2);
+            const created = await archiveMod.create(
+                archivePath,
+                [{ path: srcDir, archivePath: "app" }],
+                { format },
+            );
+            assert.ok(created.entriesWritten >= 2, `${format} async create`);
 
-        const listing = await archiveMod.list(archivePath);
-        assert.ok(listing.some((entry) => entry.path === "app/async.txt"));
+            const listing = await archiveMod.list(archivePath);
+            assert.ok(listing.some((entry) => entry.path === "app/async.txt"), `${format} async list`);
 
-        const bytes = await archiveMod.readEntry(archivePath, "app/async.txt");
-        assert.equals(Array.from(bytes), Array.from(utf8Bytes("async archive payload")));
+            const bytes = await archiveMod.readEntry(archivePath, "app/async.txt");
+            assert.equals(
+                Array.from(bytes),
+                Array.from(utf8Bytes("async archive payload")),
+                `${format} async readEntry`,
+            );
 
-        const extracted = await archiveMod.extract(archivePath, outDir);
-        assert.strictEquals(extracted.filesExtracted, 1);
-        assert.strictEquals(readTextFileSync(join(outDir, "app", "async.txt")), "async archive payload");
+            const extracted = await archiveMod.extract(archivePath, outDir);
+            assert.strictEquals(extracted.filesExtracted, 1, `${format} async extract`);
+            assert.strictEquals(
+                readTextFileSync(join(outDir, "app", "async.txt")),
+                "async archive payload",
+                `${format} async extracted content`,
+            );
+        }
     });
 });
 
@@ -463,6 +523,8 @@ test("vael:archive rejects maxTotalBytes and maxCompressionRatio bombs", () => {
     const zeros = new Uint8Array(1_200_000);
     const gzBomb = packBytesSync([{ path: "zeros.bin", data: zeros }], { format: "tar.gz" });
     const zipBomb = packBytesSync([{ path: "zeros.bin", data: zeros }], { format: "zip" });
+    const xzBomb = packBytesSync([{ path: "zeros.bin", data: zeros }], { format: "tar.xz" });
+    const bz2Bomb = packBytesSync([{ path: "zeros.bin", data: zeros }], { format: "tar.bz2" });
 
     assertArchiveError(
         () => unpackBytesSync(gzBomb, { limits: { maxCompressionRatio: 10 } }),
@@ -472,6 +534,21 @@ test("vael:archive rejects maxTotalBytes and maxCompressionRatio bombs", () => {
         () => unpackBytesSync(zipBomb, { limits: { maxCompressionRatio: 10 } }),
         "VAEL_ARCHIVE_ZIP_BOMB",
     );
+    assertArchiveError(
+        () => unpackBytesSync(xzBomb, { limits: { maxCompressionRatio: 10 } }),
+        "VAEL_ARCHIVE_ZIP_BOMB",
+    );
+    assertArchiveError(
+        () => unpackBytesSync(bz2Bomb, { limits: { maxCompressionRatio: 10 } }),
+        "VAEL_ARCHIVE_ZIP_BOMB",
+    );
+    // Corrupted xz/bz2 streams are rejected as invalid archives, not panics.
+    const corruptXz = Uint8Array.from(xzBomb);
+    corruptXz[Math.floor(corruptXz.length / 2)] ^= 0xff;
+    assertArchiveError(() => unpackBytesSync(corruptXz), "VAEL_ARCHIVE_INVALID_ARCHIVE");
+    const corruptBz2 = Uint8Array.from(bz2Bomb);
+    corruptBz2[Math.floor(corruptBz2.length / 2)] ^= 0xff;
+    assertArchiveError(() => unpackBytesSync(corruptBz2), "VAEL_ARCHIVE_INVALID_ARCHIVE");
 });
 
 test("vael:archive cross-engine parity, createSync options, sparse arrays, getters, and bounds", () => {
@@ -522,6 +599,28 @@ test("vael:archive cross-engine parity, createSync options, sparse arrays, gette
         }
         assert.throws(() => packBytesSync([], { format: "tar.zst", level: 23 }), RangeError);
         assert.throws(() => createSync(join(root, "bad.tgz"), [pkgDir], { level: 10 }), RangeError);
+        for (const bad of [-1, 10, 1.5, NaN]) {
+            assert.throws(
+                () => packBytesSync([], { format: "tar.xz", level: bad }),
+                RangeError,
+            );
+        }
+        for (const bad of [-1, 0, 10, 1.5, NaN]) {
+            assert.throws(
+                () => packBytesSync([], { format: "tar.bz2", level: bad }),
+                RangeError,
+            );
+        }
+        // createSync infers the format (and its level range) from alias extensions.
+        assert.throws(() => createSync(join(root, "bad.txz"), [pkgDir], { level: 10 }), RangeError);
+        assert.throws(() => createSync(join(root, "bad.tbz2"), [pkgDir], { level: 0 }), RangeError);
+        assert.throws(() => createSync(join(root, "bad.tar.bz"), [pkgDir], { level: 0 }), RangeError);
+        const aliasTxzPath = join(root, "alias.txz");
+        createSync(aliasTxzPath, [pkgDir]);
+        assert.ok(listSync(aliasTxzPath).some((e) => e.path === "pkg/hello.txt"));
+        const aliasTbzPath = join(root, "alias.tbz");
+        createSync(aliasTbzPath, [pkgDir]);
+        assert.ok(listSync(aliasTbzPath).some((e) => e.path === "pkg/hello.txt"));
 
         // 5. Sparse array OOM guard (must not SIGABRT)
         const sparse5k = [];
