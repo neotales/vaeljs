@@ -227,6 +227,7 @@ fn startup_failure(prog_name: &str, message: &str) -> ExitCode {
 struct NpmFlags {
     enabled: bool,
     frozen_lockfile: bool,
+    auto_install_peers: bool,
     offline: bool,
     npm_cjs: bool,
 }
@@ -236,6 +237,7 @@ impl Default for NpmFlags {
         Self {
             enabled: true,
             frozen_lockfile: false,
+            auto_install_peers: true,
             offline: false,
             npm_cjs: true,
         }
@@ -629,6 +631,7 @@ fn is_runtime_option_flag(text: &str) -> bool {
             | "--no-npm"
             | "--no-npm-cjs"
             | "--frozen-lockfile"
+            | "--no-peer"
             | "--offline"
             | "--no-node-compat"
             | "--no-config"
@@ -693,6 +696,17 @@ fn consume_runtime_option(
             #[cfg(feature = "npm")]
             {
                 npm.enabled = false;
+                Ok(Some(1))
+            }
+        }
+        "--no-peer" => {
+            #[cfg(not(feature = "npm"))]
+            return Err(
+                "`--no-peer` requires `vaeljs-lite` built with the `npm` feature".to_string(),
+            );
+            #[cfg(feature = "npm")]
+            {
+                npm.auto_install_peers = false;
                 Ok(Some(1))
             }
         }
@@ -1031,7 +1045,7 @@ fn parse_args_with_local_root(
                 }
                 if npm != NpmFlags::default() {
                     return Err(
-                        "`types` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`"
+                        "`types` does not accept `--no-npm`, `--no-peer`, `--frozen-lockfile`, or `--offline`"
                             .to_string(),
                     );
                 }
@@ -1107,6 +1121,7 @@ fn parse_args_with_local_root(
                         config,
                         npm.offline,
                         npm.frozen_lockfile,
+                        npm.auto_install_peers,
                     )
                     .map(Command::Install);
                 }
@@ -1357,6 +1372,18 @@ fn parse_test_args(
             #[cfg(feature = "npm")]
             {
                 npm.frozen_lockfile = true;
+                index += 1;
+                continue;
+            }
+        }
+        if !after_double_dash && value == "--no-peer" {
+            #[cfg(not(feature = "npm"))]
+            return Err(
+                "`--no-peer` requires `vaeljs-lite` built with the `npm` feature".to_string(),
+            );
+            #[cfg(feature = "npm")]
+            {
+                npm.auto_install_peers = false;
                 index += 1;
                 continue;
             }
@@ -1641,6 +1668,7 @@ fn create_runtime(
         let npm_options = NpmOptions::new()
             .with_enabled(npm.enabled)
             .with_frozen_lockfile(npm.frozen_lockfile)
+            .with_auto_install_peers(npm.auto_install_peers)
             .with_offline(npm.offline)
             .with_discover_project_npmrc(discover_project_config)
             .with_discover_workspace_lock(discover_project_config);
@@ -2047,6 +2075,7 @@ fn help(prog_name: &str) -> String {
         "  --no-npm             disable npm: and package.json module resolution\n",
         "  --no-npm-cjs         keep npm: ESM loading but reject CommonJS package files\n",
         "  --frozen-lockfile    refuse npm resolutions not pinned in vael.lock\n",
+        "  --no-peer            do not auto-install missing peer dependencies\n",
         "  --offline            refuse network fetches; serve npm packages from the cache\n",
     );
     #[cfg(all(feature = "remote", not(feature = "npm")))]
@@ -2308,6 +2337,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&[
                 "--no-npm",
+                "--no-peer",
                 "--frozen-lockfile",
                 "--offline",
                 "main.js"
@@ -2322,6 +2352,7 @@ mod tests {
                     enabled: false,
                     frozen_lockfile: true,
                     offline: true,
+                    auto_install_peers: false,
                     npm_cjs: true,
                 },
                 node_compat: true,
@@ -2332,6 +2363,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&[
                 "test",
+                "--no-peer",
                 "--frozen-lockfile",
                 "--offline",
                 "a.test.js"
@@ -2345,6 +2377,7 @@ mod tests {
                     enabled: true,
                     frozen_lockfile: true,
                     offline: true,
+                    auto_install_peers: false,
                     npm_cjs: true,
                 },
                 node_compat: true,
@@ -2415,7 +2448,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--offline", "types"])),
             Err(
-                "`types` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`"
+                "`types` does not accept `--no-npm`, `--no-peer`, `--frozen-lockfile`, or `--offline`"
                     .to_string()
             )
         );

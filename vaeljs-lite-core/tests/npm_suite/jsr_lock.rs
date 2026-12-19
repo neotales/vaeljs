@@ -127,6 +127,7 @@ fn install_jsr(dir: &Path, cache: &Path, package_name: Option<String>) {
     add_packages_with_jsr(
         &AddOptions {
             cwd: dir.to_path_buf(),
+            auto_install_peers: true,
             config: None,
             name: None,
             package_name,

@@ -1919,6 +1919,15 @@ impl RuntimeOptions {
         self
     }
 
+    /// Auto-installs missing required npm `peerDependencies` when
+    /// `true` (the default); `false` (`--no-peer`) fails closed on a
+    /// missing required peer.
+    #[cfg(feature = "npm")]
+    pub fn with_auto_install_peers(mut self, enabled: bool) -> Self {
+        self.npm = self.npm.with_auto_install_peers(enabled);
+        self
+    }
+
     /// Refuses network fetches for npm packages, serving strictly from `CasStore`.
     #[cfg(feature = "npm")]
     pub fn with_offline(mut self, offline: bool) -> Self {

@@ -38,8 +38,9 @@ use crate::lockfile::{
 };
 use crate::package_json::{MAX_PACKAGE_JSON_BYTES, PackageJson, TargetPlatform};
 use crate::resolver::{
-    LockRequestOptions, NpmGraphResolver, NpmRegistry, NpmRootRequest, ResolvedNpmGraph,
-    ResolverError, resolve_lock_requests, resolve_requests_with_lockfile,
+    LockRequestOptions, NpmRegistry, NpmRootRequest, ResolvedNpmGraph, ResolverError,
+    declared_lockfile_pins, resolve_lock_requests,
+    resolve_requests_with_lockfile_and_npmrc_and_peer_policy, unambiguous_lockfile_pins,
 };
 use crate::semver::{NpmVersion, VersionConstraint};
 use crate::specifier::{NpmSpecifier, PackageName};
@@ -81,6 +82,15 @@ impl InstallFailure {
 }
 
 /// Arguments for [`add_packages`].
+///
+/// `auto_install_peers` defaults to `true` via [`Default`]; set it to
+/// `false` (`--no-peer`) so a missing required peer fails closed.
+///
+/// This is a pre-`0.1.0` options field: in this pre-`0.1.0` alpha,
+/// adding `auto_install_peers` to the struct is a breaking change for
+/// exhaustive struct literals that name every field. Such literals
+/// must name the new field or use `..Default::default()` (recommended)
+/// to receive its default.
 pub struct AddOptions {
     /// Directory the command was run from.
     pub cwd: PathBuf,
@@ -95,13 +105,40 @@ pub struct AddOptions {
     pub dev: bool,
     /// Resolve only from `vael.lock` and the CAS.
     pub offline: bool,
+    /// Auto-install missing required `peerDependencies` (default `true`).
+    pub auto_install_peers: bool,
     /// Package specifiers, in order.
     pub specifiers: Vec<String>,
     /// CAS root (`$XDG_CACHE_HOME/vaeljs/packages`).
     pub cache_root: PathBuf,
 }
 
+impl Default for AddOptions {
+    fn default() -> Self {
+        Self {
+            cwd: PathBuf::new(),
+            config: None,
+            name: None,
+            package_name: None,
+            dev: false,
+            offline: false,
+            auto_install_peers: true,
+            specifiers: Vec::new(),
+            cache_root: PathBuf::new(),
+        }
+    }
+}
+
 /// Arguments for [`install_project`].
+///
+/// `auto_install_peers` defaults to `true` via [`Default`]; set it to
+/// `false` (`--no-peer`) so a missing required peer fails closed.
+///
+/// This is a pre-`0.1.0` options field: in this pre-`0.1.0` alpha,
+/// adding `auto_install_peers` to the struct is a breaking change for
+/// exhaustive struct literals that name every field. Such literals
+/// must name the new field or use `..Default::default()` (recommended)
+/// to receive its default.
 pub struct InstallOptions {
     /// Directory the command was run from.
     pub cwd: PathBuf,
@@ -111,8 +148,23 @@ pub struct InstallOptions {
     pub frozen_lockfile: bool,
     /// Do not use the network and do not write `vael.lock`.
     pub offline: bool,
+    /// Auto-install missing required `peerDependencies` (default `true`).
+    pub auto_install_peers: bool,
     /// CAS root.
     pub cache_root: PathBuf,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self {
+            cwd: PathBuf::new(),
+            config: None,
+            frozen_lockfile: false,
+            offline: false,
+            auto_install_peers: true,
+            cache_root: PathBuf::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +333,27 @@ where
         let bytes = read_destination(&path)?;
         Some((path, bytes))
     };
+    // Standalone `vael` target: a sibling `package.json` is also declared
+    // project state (install reads both). Snapshot its exact bytes (or
+    // absence) when it can be read, so the recheck below can refuse a
+    // concurrent change before `vael.lock` is replaced. An unreadable or
+    // oversized sibling contributes no declared specs, as before.
+    let standalone_sibling_package =
+        if root_package.is_none() && matches!(target, ManifestTarget::Vael { .. }) {
+            let path = edit_dir.join(PACKAGE_JSON);
+            match read_destination(&path) {
+                Ok(bytes)
+                    if bytes
+                        .as_ref()
+                        .is_none_or(|b| b.len() <= MAX_PACKAGE_JSON_BYTES) =>
+                {
+                    Some((path, bytes))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
     let offline_pins = options.offline.then(|| lockfile.clone());
     let cas = CasStore::new(&options.cache_root);
     let resolved = resolve_npm_adds(
@@ -295,6 +368,18 @@ where
     reject_key_collisions(&resolved, &github_adds)?;
     reject_existing_keys(&target, &resolved, &github_adds, options.dev)?;
 
+    // Existing declared specs seed lazy on-demand peer pins for the new
+    // packages, so adding a consumer binds the project's declared/locked
+    // peer instead of auto-installing a conflicting or newer version.
+    // They are never resolved as roots: an unrelated add must not fetch,
+    // fail on, or drift an existing declaration it does not need. This
+    // never widens the manifest edit, which still writes only the new adds.
+    let existing_declared_specs = existing_declared_specs(
+        &target,
+        &workspace_snapshots,
+        &root_package,
+        &standalone_sibling_package,
+    );
     // Fetch and publish CAS objects before the advisory lock. The snapshots are
     // the bytes a concurrent writer must not have changed by the time we write.
     let graph = resolve_graph(
@@ -305,6 +390,8 @@ where
         &cas,
         &mut lockfile,
         policy,
+        options.auto_install_peers,
+        &existing_declared_specs,
     )?;
     let jsr_added = resolve_add_jsr(&parsed, options, jsr, &cas, &mut lockfile, registry)?;
     reject_jsr_collisions(&resolved, &github_adds, &jsr_added)?;
@@ -346,6 +433,9 @@ where
             return Err(input_layout_changed());
         }
         if let Some((path, bytes)) = &root_package {
+            ensure_unchanged(path, bytes.as_deref())?;
+        }
+        if let Some((path, bytes)) = &standalone_sibling_package {
             ensure_unchanged(path, bytes.as_deref())?;
         }
         for (path, text) in &workspace_snapshots {
@@ -530,6 +620,11 @@ where
                 npmrc: None,
                 registry_origin_overridden: false,
                 audit: policy.audits_scripts(),
+                auto_install_peers: options.auto_install_peers,
+                auto_peer_pins: BTreeMap::new(),
+                // `install` already sends every declared root as a
+                // request, so sibling visibility supplies declared peers.
+                declared_peer_pins: BTreeMap::new(),
             },
         )
         .map_err(|err| map_resolve_error(err, frozen))?
@@ -542,6 +637,7 @@ where
         registry,
         offline,
         frozen,
+        options.auto_install_peers,
     )
     .map_err(|err| map_jsr_error(err, frozen))?;
     fill_github_npm_keys(&mut github_adds, &lockfile)?;
@@ -1430,6 +1526,88 @@ fn offline_resolved_version(
     Ok(pkg.version.clone())
 }
 
+/// Declared `npm:` specs from one `vael.jsonc`/`vael.json` text, as
+/// `(package_name, version_token)` pairs for
+/// [`declared_lockfile_pins`]. Parse failures yield no specs: the target
+/// manifest is parsed again on the authoritative paths, which surface the
+/// real error.
+fn declared_specs_from_vael_text(text: &str) -> Vec<(String, String)> {
+    let Ok(manifest) = Manifest::parse(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (_, spec) in manifest.imports.iter() {
+        let NormalizedSpecifier::Npm(npm) = spec else {
+            continue;
+        };
+        out.push((npm.name().to_owned(), npm.version().to_owned()));
+    }
+    out
+}
+
+/// Declared specs from one `package.json` text, as `(bind_name, range)`
+/// pairs for [`declared_lockfile_pins`], mirroring
+/// `ProjectPackageResolver::root_requests`: a name dual-listed in
+/// `optionalDependencies` is optional, so its `dependencies` and
+/// `devDependencies` entries are skipped (the optional entry wins, with its
+/// range) and it is never treated as a required declaration.
+fn declared_specs_from_package_json_text(text: &str) -> Vec<(String, String)> {
+    let Ok(pkg) = PackageJson::parse_str(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (bind, range) in &pkg.dependencies {
+        if pkg.optional_dependencies.contains_key(bind) {
+            continue;
+        }
+        out.push((bind.clone(), range.clone()));
+    }
+    for (bind, range) in &pkg.optional_dependencies {
+        out.push((bind.clone(), range.clone()));
+    }
+    for (bind, range) in &pkg.dev_dependencies {
+        if pkg.dependencies.contains_key(bind) || pkg.optional_dependencies.contains_key(bind) {
+            continue;
+        }
+        out.push((bind.clone(), range.clone()));
+    }
+    out
+}
+
+/// Existing declared project `npm:` specs that `add` seeds as lazy
+/// on-demand peer pins: the target manifest, every other workspace `vael`
+/// manifest snapshot, the workspace-root `package.json` snapshot, and
+/// (standalone `vael` target only) the sibling `package.json` snapshot
+/// taken before resolution. These specs are never resolved as roots;
+/// [`declared_lockfile_pins`] turns them into pins at resolution time.
+fn existing_declared_specs(
+    target: &ManifestTarget,
+    workspace_snapshots: &[(&PathBuf, String)],
+    root_package: &Option<(PathBuf, Option<Vec<u8>>)>,
+    standalone_sibling_package: &Option<(PathBuf, Option<Vec<u8>>)>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    match target {
+        ManifestTarget::Vael { text, .. } => out.extend(declared_specs_from_vael_text(text)),
+        ManifestTarget::PackageJson { text, .. } => {
+            out.extend(declared_specs_from_package_json_text(text))
+        }
+        ManifestTarget::CreateVael { .. } => {}
+    }
+    for (_, text) in workspace_snapshots {
+        out.extend(declared_specs_from_vael_text(text));
+    }
+    for snapshot in [root_package, standalone_sibling_package] {
+        if let Some((_, Some(bytes))) = snapshot
+            && let Ok(text) = String::from_utf8(bytes.clone())
+        {
+            out.extend(declared_specs_from_package_json_text(&text));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_graph<R: NpmRegistry + ?Sized>(
     adds: &[NpmAdd],
     github: &[GithubAdd],
@@ -1438,6 +1616,8 @@ fn resolve_graph<R: NpmRegistry + ?Sized>(
     cas: &CasStore,
     lockfile: &mut Lockfile,
     policy: &LifecyclePolicy,
+    auto_install_peers: bool,
+    existing_declared_specs: &[(String, String)],
 ) -> Result<ResolvedNpmGraph, InstallFailure> {
     let mut requests = Vec::new();
     for add in adds {
@@ -1469,33 +1649,40 @@ fn resolve_graph<R: NpmRegistry + ?Sized>(
         return ResolvedNpmGraph::new(registry_origin_of(registry), cas.clone())
             .map_err(|err| InstallFailure::Runtime(err.to_string()));
     }
-    if offline {
-        let (graph, _) = resolve_requests_with_lockfile(
-            &requests,
-            lockfile,
-            cas,
-            registry,
-            registry_origin_of(registry),
-            false,
-            true,
-            NpmLimits::default(),
-            &TargetPlatform::current(),
-        )
-        .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
-        rewrite_omitted_specifiers(lockfile, adds);
-        return Ok(graph);
-    }
-    let registry = registry.ok_or_else(|| {
-        InstallFailure::Runtime(
-            "offline npm resolution failed: remote loading is disabled".to_owned(),
-        )
-    })?;
-    let resolver = NpmGraphResolver::new(registry, cas.clone())
-        .with_authenticated_cached_trees(policy.audits_scripts());
-    let graph = resolver
-        .resolve_requests(&requests)
-        .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
-    lockfile.record_graph(&graph);
+    // Only the newly added requests are resolved. Existing declared
+    // specs become lazy on-demand peer pins (exact locked version when
+    // `lockfile.specifiers` pins them, otherwise the manifest range), so
+    // a consumer binds the project's peer when it actually needs it --
+    // even under `--no-peer` -- while an unrelated add never re-fetches,
+    // fails on, or drifts an existing declaration. Auto-peer pins are the
+    // unambiguous specifier fallback only (never transitive packages).
+    // Routing through `resolve_lock_requests` (never a bare fresh graph)
+    // keeps locked roots on their pinned instances and enforces
+    // `ConflictingInstance` against any locked sibling in this batch, so
+    // existing `vael.lock` entries are never silently overwritten.
+    let declared_peer_pins = declared_lockfile_pins(lockfile, existing_declared_specs);
+    let auto_peer_pins = unambiguous_lockfile_pins(lockfile);
+    let platform = TargetPlatform::current();
+    let (graph, _) = resolve_lock_requests(
+        &requests,
+        lockfile,
+        cas,
+        registry,
+        LockRequestOptions {
+            registry_origin: registry_origin_of(registry),
+            frozen_lockfile: false,
+            offline,
+            limits: NpmLimits::default(),
+            platform: &platform,
+            npmrc: None,
+            registry_origin_overridden: false,
+            audit: policy.audits_scripts(),
+            auto_install_peers,
+            auto_peer_pins,
+            declared_peer_pins,
+        },
+    )
+    .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
     rewrite_omitted_specifiers(lockfile, adds);
     Ok(graph)
 }
@@ -1838,6 +2025,7 @@ fn resolve_add_jsr<R: NpmRegistry + ?Sized>(
             cas,
             lockfile,
             false,
+            options.auto_install_peers,
         )?;
         link_npm_dependencies(lockfile, &output.npm_links)
             .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
@@ -1852,6 +2040,7 @@ fn resolve_add_jsr<R: NpmRegistry + ?Sized>(
     Ok(added)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_install_jsr<R: NpmRegistry + ?Sized>(
     requests: &[JsrRequest],
     jsr: Option<&dyn JsrRegistry>,
@@ -1860,6 +2049,7 @@ fn resolve_install_jsr<R: NpmRegistry + ?Sized>(
     npm: Option<&R>,
     offline: bool,
     frozen: bool,
+    auto_install_peers: bool,
 ) -> Result<bool, JsrInstallError> {
     if requests.is_empty() {
         return Ok(false);
@@ -1869,8 +2059,16 @@ fn resolve_install_jsr<R: NpmRegistry + ?Sized>(
         .map_err(|err| JsrInstallError::Other(err.to_string()))?;
     let output = resolve_jsr_graph(requests, lockfile, cas, jsr, offline)?;
     if !output.npm_requests.is_empty() {
-        resolve_npm_requests(&output.npm_requests, offline, npm, cas, lockfile, frozen)
-            .map_err(|err| JsrInstallError::Other(err.to_string()))?;
+        resolve_npm_requests(
+            &output.npm_requests,
+            offline,
+            npm,
+            cas,
+            lockfile,
+            frozen,
+            auto_install_peers,
+        )
+        .map_err(|err| JsrInstallError::Other(err.to_string()))?;
         link_npm_dependencies(lockfile, &output.npm_links)?;
     }
     let after = lockfile
@@ -1886,11 +2084,20 @@ fn resolve_npm_requests<R: NpmRegistry + ?Sized>(
     cas: &CasStore,
     lockfile: &mut Lockfile,
     frozen: bool,
+    auto_install_peers: bool,
 ) -> Result<(), InstallFailure> {
     if requests.is_empty() {
         return Ok(());
     }
-    resolve_requests_with_lockfile(
+    // `--no-peer` must fail closed for transitive npm dependencies of a
+    // JSR package exactly as it does for direct npm roots: thread the
+    // caller's peer policy through instead of defaulting to
+    // auto-installation. Pins come strictly from unambiguous
+    // `lockfile.specifiers` roots, never from transitive packages; no
+    // manifest specs are in scope here, so nothing is a declared peer
+    // beyond the locked siblings `resolve_lock_requests` merges in.
+    let auto_peer_pins = unambiguous_lockfile_pins(lockfile);
+    resolve_requests_with_lockfile_and_npmrc_and_peer_policy(
         requests,
         lockfile,
         cas,
@@ -1900,6 +2107,11 @@ fn resolve_npm_requests<R: NpmRegistry + ?Sized>(
         offline,
         NpmLimits::default(),
         &TargetPlatform::current(),
+        None,
+        false,
+        auto_install_peers,
+        &auto_peer_pins,
+        &BTreeMap::new(),
     )
     .map_err(|err| map_resolve_error(err, frozen))?;
     Ok(())

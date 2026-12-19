@@ -131,6 +131,7 @@ fn install(dir: &Path, cache: &Path) {
     add_packages_with_jsr(
         &AddOptions {
             cwd: dir.to_path_buf(),
+            auto_install_peers: true,
             config: None,
             name: None,
             package_name: Some("@app/demo".to_owned()),

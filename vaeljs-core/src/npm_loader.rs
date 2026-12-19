@@ -21,8 +21,9 @@ use vaeljs_npm::{
     MAX_DISCOVERY_DEPTH, NpmCjsTarget, NpmLimits, NpmReferrerResolution, NpmResolveOutcome,
     NpmResolvedFile, NpmRootRequest, NpmSpecifier, NpmrcConfig, PackageName,
     ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry, ResolvedNpmGraph, ResolverError,
-    TargetPlatform, VersionConstraint, resolve_requests_with_lockfile_and_npmrc,
-    split_bare_package_specifier, workspace_lock_dir,
+    TargetPlatform, VersionConstraint, declared_lockfile_pins,
+    resolve_requests_with_lockfile_and_npmrc_and_peer_policy, split_bare_package_specifier,
+    unambiguous_lockfile_pins, workspace_lock_dir,
 };
 use vaeljs_remote::{RemoteClient, RemoteOptions};
 
@@ -34,6 +35,7 @@ pub struct NpmOptions {
     enabled: bool,
     frozen_lockfile: bool,
     offline: bool,
+    auto_install_peers: bool,
     cache_dir: Option<PathBuf>,
     registry_origin: String,
     registry_origin_overridden: bool,
@@ -51,6 +53,7 @@ impl Default for NpmOptions {
             enabled: true,
             frozen_lockfile: false,
             offline: false,
+            auto_install_peers: true,
             cache_dir: None,
             registry_origin: DEFAULT_REGISTRY_ORIGIN.to_owned(),
             registry_origin_overridden: false,
@@ -92,6 +95,16 @@ impl NpmOptions {
         self
     }
 
+    /// When `true` (the default), missing required `peerDependencies`
+    /// are auto-installed; `false` (`--no-peer`) fails closed for peers
+    /// the project does not declare. Project-declared peers are still
+    /// synthesized from their declared/locked pins under `--no-peer`,
+    /// and always take precedence over the synthesized range.
+    pub fn with_auto_install_peers(mut self, enabled: bool) -> Self {
+        self.auto_install_peers = enabled;
+        self
+    }
+
     /// Overrides the CAS cache root directory used for npm packages.
     pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cache_dir = Some(dir.into());
@@ -124,6 +137,11 @@ impl NpmOptions {
     /// Returns whether `--offline` mode is enabled.
     pub fn is_offline(&self) -> bool {
         self.offline
+    }
+
+    /// Returns whether missing required peers are auto-installed.
+    pub fn auto_install_peers(&self) -> bool {
+        self.auto_install_peers
     }
 
     /// Returns the explicit CAS cache directory, if configured.
@@ -867,8 +885,44 @@ impl NpmLoader {
                 + p.package_json().optional_dependencies.len()
         });
 
+        // Declared peer pins are seeded strictly from
+        // `lockfile.specifiers` entries matching the project's declared
+        // specs (exact locked version when pinned, otherwise the manifest
+        // range), keyed by fetch name via `declared_lockfile_pins`: a lazy
+        // resolve reuses the locked peer version instead of selecting a
+        // newer release, and a declared peer still binds under
+        // `--no-peer`. Auto-peer pins are the unambiguous specifier
+        // fallback only; transitive-only locked packages never pin a peer.
+        // Dual-listed `optionalDependencies` names follow
+        // `root_requests`: the optional entry wins and is not also
+        // declared as a required dependency.
+        let declared_specs: Vec<(String, String)> = project.map_or_else(Vec::new, |proj| {
+            let pkg = proj.package_json();
+            let mut specs = Vec::new();
+            for (name, range) in &pkg.dependencies {
+                if pkg.optional_dependencies.contains_key(name) {
+                    continue;
+                }
+                specs.push((name.clone(), range.clone()));
+            }
+            for (name, range) in &pkg.optional_dependencies {
+                specs.push((name.clone(), range.clone()));
+            }
+            for (name, range) in &pkg.dev_dependencies {
+                if pkg.dependencies.contains_key(name)
+                    || pkg.optional_dependencies.contains_key(name)
+                {
+                    continue;
+                }
+                specs.push((name.clone(), range.clone()));
+            }
+            specs
+        });
+        let declared_peer_pins = declared_lockfile_pins(&slot.lockfile, &declared_specs);
+        let auto_peer_pins = unambiguous_lockfile_pins(&slot.lockfile);
+
         let (sub_graph, modified) = loop {
-            match resolve_requests_with_lockfile_and_npmrc(
+            match resolve_requests_with_lockfile_and_npmrc_and_peer_policy(
                 &requests,
                 &mut slot.lockfile,
                 &cas,
@@ -880,10 +934,13 @@ impl NpmLoader {
                 &TargetPlatform::current(),
                 Some(&npmrc),
                 self.options.registry_origin_overridden,
+                self.options.auto_install_peers,
+                &auto_peer_pins,
+                &declared_peer_pins,
             ) {
                 Ok(res) => break res,
                 Err(ResolverError::MissingPeerDependency { ref peer, .. })
-                    if requests.len() < max_attempts =>
+                    if !self.options.auto_install_peers && requests.len() < max_attempts =>
                 {
                     let Some(proj) = project else {
                         return Err(format!(

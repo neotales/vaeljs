@@ -155,6 +155,7 @@ fn write_manifest(dir: &Path, body: &str) {
 fn install_opts(cwd: &Path, cache: &Path, config: Option<PathBuf>) -> InstallOptions {
     InstallOptions {
         cwd: cwd.to_path_buf(),
+        auto_install_peers: true,
         config,
         frozen_lockfile: false,
         offline: false,
@@ -165,6 +166,7 @@ fn install_opts(cwd: &Path, cache: &Path, config: Option<PathBuf>) -> InstallOpt
 fn add_opts(cwd: &Path, cache: &Path, config: Option<PathBuf>, specifiers: &[&str]) -> AddOptions {
     AddOptions {
         cwd: cwd.to_path_buf(),
+        auto_install_peers: true,
         config,
         name: None,
         package_name: None,

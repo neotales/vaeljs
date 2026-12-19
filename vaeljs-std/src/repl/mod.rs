@@ -228,6 +228,7 @@ pub fn shell_help(prog_name: &str, capabilities: HelpCapabilities) -> String {
             "  --no-npm-cjs         reject CommonJS package files while keeping npm: ESM\n",
         );
         options.push_str("  --frozen-lockfile    refuse npm resolutions not pinned in vael.lock\n");
+        options.push_str("  --no-peer            do not auto-install missing peer dependencies\n");
         options
             .push_str("  --offline            serve npm packages from the cache; refuse network\n");
     }

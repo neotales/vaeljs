@@ -10,6 +10,7 @@ Options:
   --package-name <n>   package name when creating vael.jsonc
   --dev, -D            write package.json devDependencies
   --offline            use only vael.lock and the cache
+  --no-peer            do not auto-install missing peer dependencies
   --deny-lifecycle-scripts   reject any dependency declaring lifecycle hooks
   --allow-scripts[=LIST]    require signed authorization; execution unavailable
   --script-key=<hex>        Ed25519 public key (required with allow)

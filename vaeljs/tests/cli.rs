@@ -1892,6 +1892,7 @@ fn expected_help() -> String {
         "  --no-npm             disable npm: and package.json module resolution\n",
         "  --no-npm-cjs         keep npm: ESM loading but reject CommonJS package files\n",
         "  --frozen-lockfile    refuse npm resolutions not pinned in vael.lock\n",
+        "  --no-peer            do not auto-install missing peer dependencies\n",
         "  --offline            refuse network fetches; serve npm packages from the cache\n",
     );
     #[cfg(not(feature = "npm"))]
@@ -8404,4 +8405,63 @@ mod compat_and_scripts;
 mod otel {
     const BIN: &str = env!("CARGO_BIN_EXE_vjs");
     include!("../../tests/cli/otel.rs");
+}
+
+#[cfg(feature = "npm")]
+#[test]
+fn no_peer_flag_is_a_runtime_and_install_option_and_rejected_elsewhere() {
+    let project = Project::new();
+    let dir = project.dir.path();
+
+    for args in [
+        ["--help"].as_slice(),
+        ["add", "--help"].as_slice(),
+        ["install", "--help"].as_slice(),
+        ["repl", "--help"].as_slice(),
+    ] {
+        let out = run_in(dir, args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+        assert!(
+            stdout(&out)
+                .contains("--no-peer            do not auto-install missing peer dependencies"),
+            "{args:?}: {}",
+            stdout(&out)
+        );
+    }
+
+    // Runtime flag before the entry point is accepted.
+    let ran = run_in(dir, &["--no-peer", "-e", "console.log('peer-ok');"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+    assert_eq!(stdout(&ran), "peer-ok\n");
+
+    // `types` and `tasks` do not accept npm runtime flags.
+    for (args, needle) in [
+        (["--no-peer", "types"].as_slice(), "`types` does not accept"),
+        (["--no-peer", "tasks"].as_slice(), "`tasks` does not accept"),
+    ] {
+        let out = run_in(dir, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        let err = stderr(&out);
+        assert!(err.contains(needle), "{args:?}: {err}");
+        assert!(err.contains("--no-peer"), "{args:?}: {err}");
+    }
+
+    // `install --no-peer` parses the flag and reaches install itself
+    // (which then reports there is nothing to install in an empty dir).
+    let install = run_in(dir, &["install", "--no-peer"]);
+    assert_eq!(install.status.code(), Some(2), "{install:?}");
+    assert!(
+        stderr(&install).contains("nothing to install"),
+        "{}",
+        stderr(&install)
+    );
+
+    // `add --no-peer` parses the flag and reaches add's own validation.
+    let add = run_in(dir, &["add", "--no-peer"]);
+    assert_eq!(add.status.code(), Some(2), "{add:?}");
+    assert!(
+        stderr(&add).contains("at least one package specifier"),
+        "{}",
+        stderr(&add)
+    );
 }

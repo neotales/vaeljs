@@ -44,6 +44,8 @@ pub(crate) struct AddArgs {
     pub config: ConfigChoice,
     /// Resolve only from `vael.lock` and the CAS.
     pub offline: bool,
+    /// Auto-install missing required peers (`--no-peer` sets `false`).
+    pub auto_install_peers: bool,
     /// Write `package.json` `devDependencies`.
     pub dev: bool,
     /// Import-map key override.
@@ -65,6 +67,8 @@ pub(crate) struct InstallArgs {
     pub offline: bool,
     /// Refuse missing pins and do not write `vael.lock`.
     pub frozen_lockfile: bool,
+    /// Auto-install missing required peers (`--no-peer` sets `false`).
+    pub auto_install_peers: bool,
 }
 
 /// Flags that may appear before the `add` subcommand.
@@ -100,6 +104,7 @@ Options:
   --package-name <n>   package name when creating vael.jsonc
   --dev, -D            write package.json devDependencies
   --offline            use only vael.lock and the cache
+  --no-peer            do not auto-install missing peer dependencies
   --deny-lifecycle-scripts   reject any dependency declaring lifecycle hooks
   --allow-scripts[=LIST]    require signed authorization; execution unavailable
   --script-key=<hex>        Ed25519 public key (required with allow)
@@ -131,6 +136,7 @@ Options:
   --config <path>      read vael.jsonc, vael.json, or package.json
   --frozen-lockfile    fail if vael.lock does not already pin every dependency
   --offline            use only vael.lock and the cache
+  --no-peer            do not auto-install missing peer dependencies
   --deny-lifecycle-scripts   reject any dependency declaring lifecycle hooks
   --allow-scripts[=LIST]    require signed authorization; execution unavailable
   --script-key=<hex>        Ed25519 public key (required with allow)
@@ -167,6 +173,7 @@ pub(crate) fn parse_add_args(
     let mut name = prefix.name;
     let mut package_name = prefix.package_name;
     let mut offline = npm.offline;
+    let mut auto_install_peers = npm.auto_install_peers;
     let mut specifiers = Vec::new();
     let mut lifecycle = vaeljs_npm::LifecycleArgs::default();
     let mut after_double_dash = false;
@@ -202,6 +209,11 @@ pub(crate) fn parse_add_args(
             return Err(
                 "`add` updates vael.lock; --frozen-lockfile is only valid on install".to_owned(),
             );
+        }
+        if !after_double_dash && value == "--no-peer" {
+            auto_install_peers = false;
+            index += 1;
+            continue;
         }
         if !after_double_dash && value == "--no-config" {
             return Err("`add` requires a manifest target".to_owned());
@@ -278,6 +290,7 @@ pub(crate) fn parse_add_args(
         policy: lifecycle.finish()?,
         config,
         offline,
+        auto_install_peers,
         dev,
         name,
         package_name,
@@ -294,6 +307,7 @@ pub(crate) fn parse_install_args(
     mut config: ConfigChoice,
     mut offline: bool,
     mut frozen_lockfile: bool,
+    mut auto_install_peers: bool,
 ) -> Result<InstallArgs, String> {
     let mut lifecycle = vaeljs_npm::LifecycleArgs::default();
     let mut after_double_dash = false;
@@ -322,6 +336,11 @@ pub(crate) fn parse_install_args(
         }
         if !after_double_dash && value == "--frozen-lockfile" {
             frozen_lockfile = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--no-peer" {
+            auto_install_peers = false;
             index += 1;
             continue;
         }
@@ -359,6 +378,7 @@ pub(crate) fn parse_install_args(
         config,
         offline,
         frozen_lockfile,
+        auto_install_peers,
     })
 }
 
@@ -506,6 +526,7 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
     let built = build_clients(&cwd, args.offline).map_err(vaeljs_npm::InstallFailure::Runtime)?;
     vaeljs_npm::add_packages_with_clients_and_policy(
         &vaeljs_npm::AddOptions {
+            auto_install_peers: args.auto_install_peers,
             cwd,
             config: match &args.config {
                 ConfigChoice::Explicit(path) => Some(path.clone()),
@@ -540,6 +561,7 @@ fn execute_install(
     let built = build_clients(&cwd, offline).map_err(vaeljs_npm::InstallFailure::Runtime)?;
     vaeljs_npm::install_project_with_clients_and_policy(
         &vaeljs_npm::InstallOptions {
+            auto_install_peers: args.auto_install_peers,
             cwd,
             config: match &args.config {
                 ConfigChoice::Explicit(path) => Some(path.clone()),

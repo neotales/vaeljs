@@ -229,6 +229,7 @@ fn standard_fixture() -> (Docs, NpmMock) {
 fn add_opts(dir: &Path, cache: &Path, specifiers: &[&str]) -> AddOptions {
     AddOptions {
         cwd: dir.to_path_buf(),
+        auto_install_peers: true,
         config: None,
         name: None,
         package_name: Some("@app/demo".to_owned()),
@@ -351,6 +352,7 @@ fn offline_frozen_install_verifies_transitive_npm_cas() {
     install_project_with_jsr(
         &InstallOptions {
             cwd: dir.clone(),
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: true,
             offline: true,
@@ -371,6 +373,7 @@ fn offline_frozen_install_verifies_transitive_npm_cas() {
     let frozen = install_project_with_jsr(
         &InstallOptions {
             cwd: dir.clone(),
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: true,
             offline: false,
@@ -398,6 +401,7 @@ fn offline_frozen_install_verifies_transitive_npm_cas() {
     let offline = install_project_with_jsr(
         &InstallOptions {
             cwd: dir,
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: false,
             offline: true,
@@ -547,6 +551,7 @@ fn v1_lockfile_plus_jsr_import_fails_frozen_and_upgrades_otherwise() {
     let err = install_project_with_jsr(
         &InstallOptions {
             cwd: frozen_dir.clone(),
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: true,
             offline: false,
@@ -583,6 +588,7 @@ fn v1_lockfile_plus_jsr_import_fails_frozen_and_upgrades_otherwise() {
     install_project_with_jsr(
         &InstallOptions {
             cwd: dir.clone(),
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: false,
             offline: false,
@@ -611,6 +617,7 @@ fn github_install_still_fails_closed() {
     let err = install_project_with_jsr(
         &InstallOptions {
             cwd: dir.clone(),
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: false,
             offline: false,
@@ -637,6 +644,7 @@ fn github_install_still_fails_closed() {
     let err = install_project_with_jsr(
         &InstallOptions {
             cwd: invalid.clone(),
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: false,
             offline: false,
@@ -692,4 +700,112 @@ fn tar_header(name: &str, size: usize) -> [u8; 512] {
 #[allow(dead_code)]
 fn _fetched_set(docs: &Docs) -> BTreeSet<String> {
     docs.fetched.lock().unwrap().iter().cloned().collect()
+}
+
+#[test]
+fn jsr_transitive_npm_peer_honors_no_peer_on_add_and_install() {
+    let root = tempfile::tempdir().unwrap();
+    // JSR package whose only file imports an npm package that declares a
+    // required peer (§S-M1): the peer policy must reach the transitive
+    // npm resolution for both `add` and `install`.
+    let mod_ts = "import \"npm:peer-consumer@1.0.0\";\nexport const ok = 1;\n";
+    let graph = r#"{
+        "/mod.ts":{"dependencies":[{"type":"static","kind":"import","specifier":"npm:peer-consumer@1.0.0"}]}
+    }"#;
+    let mut docs = Docs::new();
+    docs.insert("meta:@std/peeruser", meta_json("std", "peeruser", "1.0.0"));
+    docs.insert(
+        "ver:@std/peeruser@1.0.0",
+        version_meta(&[("/mod.ts", mod_ts)], r#"{ ".": "./mod.ts" }"#, graph),
+    );
+    docs.insert(
+        "file:@std/peeruser@1.0.0/mod.ts",
+        mod_ts.as_bytes().to_vec(),
+    );
+    let mut npm = NpmMock::new();
+    npm.publish(
+        "peer-host",
+        "1.5.0",
+        r#"{"name":"peer-host","version":"1.5.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const host = true;\n")],
+    );
+    npm.publish(
+        "peer-consumer",
+        "1.0.0",
+        r#"{"name":"peer-consumer","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"peer-host":"^1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    // Default `add`: the transitive npm peer is auto-installed and pinned.
+    let dir = root.path().join("default-add");
+    fs::create_dir(&dir).unwrap();
+    let cache = root.path().join("cache");
+    add_packages_with_jsr(
+        &add_opts(&dir, &cache, &["jsr:@std/peeruser@1.0.0"]),
+        Some(&npm),
+        Some(&docs),
+    )
+    .expect("default JSR add must auto-install the transitive npm peer");
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(
+        lock.packages.contains_key("peer-host@1.5.0"),
+        "transitive auto-peer must be pinned: {:?}",
+        lock.packages.keys().collect::<Vec<_>>()
+    );
+
+    // `--no-peer` `add`: fails closed, writes neither manifest nor lock.
+    let strict_dir = root.path().join("strict-add");
+    fs::create_dir(&strict_dir).unwrap();
+    let mut strict_opts = add_opts(&strict_dir, &cache, &["jsr:@std/peeruser@1.0.0"]);
+    strict_opts.auto_install_peers = false;
+    let err = add_packages_with_jsr(&strict_opts, Some(&npm), Some(&docs)).unwrap_err();
+    assert!(
+        err.to_string().contains("peer-host") && err.to_string().contains("missing"),
+        "{err}"
+    );
+    assert!(!strict_dir.join("vael.jsonc").exists());
+    assert!(!strict_dir.join("vael.lock").exists());
+
+    // `--no-peer` `install` of the same JSR import also fails closed;
+    // the default install then succeeds and pins the peer.
+    let install_dir = root.path().join("install-app");
+    fs::create_dir(&install_dir).unwrap();
+    fs::write(
+        install_dir.join("vael.jsonc"),
+        "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"@std/peeruser\": \"jsr:@std/peeruser@1.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    let err = install_project_with_jsr(
+        &InstallOptions {
+            cwd: install_dir.clone(),
+            auto_install_peers: false,
+            config: None,
+            frozen_lockfile: false,
+            offline: false,
+            cache_root: cache.clone(),
+        },
+        Some(&npm),
+        Some(&docs),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("peer-host") && err.to_string().contains("missing"),
+        "{err}"
+    );
+    assert!(!install_dir.join("vael.lock").exists());
+    install_project_with_jsr(
+        &InstallOptions {
+            cwd: install_dir.clone(),
+            auto_install_peers: true,
+            config: None,
+            frozen_lockfile: false,
+            offline: false,
+            cache_root: cache,
+        },
+        Some(&npm),
+        Some(&docs),
+    )
+    .expect("default JSR install must auto-install the transitive npm peer");
+    let lock = Lockfile::read_from_path(&install_dir.join("vael.lock")).unwrap();
+    assert!(lock.packages.contains_key("peer-host@1.5.0"));
 }

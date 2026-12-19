@@ -189,6 +189,7 @@ fn tar_header(name: &str, typeflag: u8, size: usize) -> [u8; 512] {
 fn add_opts(dir: &Path, cache: &Path, specifiers: &[&str]) -> AddOptions {
     AddOptions {
         cwd: dir.to_path_buf(),
+        auto_install_peers: true,
         config: None,
         name: None,
         package_name: Some("@app/demo".to_owned()),
@@ -389,6 +390,7 @@ fn install_frozen_does_not_rewrite_and_offline_refuses_a_missing_pin() {
     install_project(
         &InstallOptions {
             cwd: dir.clone(),
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: true,
             offline: false,
@@ -407,6 +409,7 @@ fn install_frozen_does_not_rewrite_and_offline_refuses_a_missing_pin() {
     let err = install_project(
         &InstallOptions {
             cwd: dir.clone(),
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: false,
             offline: true,
@@ -545,6 +548,7 @@ fn install_skips_file_form_github_and_installs_npm_and_package_form() {
     let report = install_project_with_github(
         &InstallOptions {
             cwd: dir.clone(),
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: false,
             offline: false,
@@ -729,6 +733,7 @@ fn github_package_npm_aliases_link_and_replay() {
     };
     let opts = InstallOptions {
         cwd: dir.clone(),
+        auto_install_peers: true,
         config: None,
         frozen_lockfile: false,
         offline: false,
@@ -879,6 +884,7 @@ fn install_dual_listed_optional_foreign_platform_is_not_fetched() {
     install_project(
         &InstallOptions {
             cwd: dir.clone(),
+            auto_install_peers: true,
             config: None,
             frozen_lockfile: false,
             offline: false,
@@ -903,4 +909,732 @@ fn install_dual_listed_optional_foreign_platform_is_not_fetched() {
             "omitted optional must not be pinned: {text}"
         );
     }
+}
+
+#[test]
+fn add_auto_installs_missing_peer_replays_frozen_and_offline_and_no_peer_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let cache = root.path().join("cache");
+    let mut registry = MockRegistry::new();
+    registry.publish_version(
+        "auto-host",
+        "1.5.0",
+        r#"{"name":"auto-host","version":"1.5.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const host = true;\n")],
+    );
+    registry.publish_version(
+        "auto-consumer",
+        "1.0.0",
+        r#"{"name":"auto-consumer","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"auto-host":"^1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    // Default: the missing required peer is auto-installed and pinned in
+    // vael.lock, but it is not written to the manifest as a declaration.
+    let report = add_packages(
+        &add_opts(&dir, &cache, &["npm:auto-consumer@1.0.0"]),
+        Some(&registry),
+    )
+    .expect("default add auto-installs the missing peer");
+    assert!(
+        report
+            .stdout
+            .contains("added auto-consumer -> npm:auto-consumer@1.0.0 (1.0.0)"),
+        "{}",
+        report.stdout
+    );
+    let manifest = fs::read_to_string(dir.join("vael.jsonc")).unwrap();
+    assert!(manifest.contains("\"auto-consumer\": \"npm:auto-consumer@1.0.0\""));
+    assert!(
+        !manifest.contains("\"auto-host\""),
+        "auto-installed peer must not be declared: {manifest}"
+    );
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(
+        lock.packages.contains_key("auto-host@1.5.0"),
+        "auto-installed peer must be pinned: {:?}",
+        lock.packages.keys().collect::<Vec<_>>()
+    );
+    let consumer_pkg = lock
+        .packages
+        .iter()
+        .find(|(key, _)| key.starts_with("auto-consumer@"))
+        .map(|(_, pkg)| pkg)
+        .unwrap_or_else(|| {
+            panic!(
+                "consumer pin missing: {:?}",
+                lock.packages.keys().collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        consumer_pkg
+            .dependencies
+            .get("auto-host")
+            .map(String::as_str),
+        Some("auto-host@1.5.0")
+    );
+    let locked = fs::read(dir.join("vael.lock")).unwrap();
+
+    // Frozen and offline install replay the auto-installed peer from the
+    // lockfile without selecting a new version or rewriting vael.lock.
+    for (frozen, offline) in [(true, false), (false, true), (true, true)] {
+        install_project(
+            &InstallOptions {
+                cwd: dir.clone(),
+                auto_install_peers: true,
+                config: None,
+                frozen_lockfile: frozen,
+                offline,
+                cache_root: cache.clone(),
+            },
+            Some(&registry),
+        )
+        .unwrap_or_else(|err| {
+            panic!("frozen={frozen} offline={offline} replay must succeed: {err}")
+        });
+        assert_eq!(
+            fs::read(dir.join("vael.lock")).unwrap(),
+            locked,
+            "frozen={frozen} offline={offline} replay must not rewrite vael.lock"
+        );
+    }
+
+    // `--no-peer`: the same add fails closed and writes neither file.
+    let strict_dir = root.path().join("strict");
+    fs::create_dir(&strict_dir).unwrap();
+    let mut strict_opts = add_opts(&strict_dir, &cache, &["npm:auto-consumer@1.0.0"]);
+    strict_opts.auto_install_peers = false;
+    let err = add_packages(&strict_opts, Some(&registry)).unwrap_err();
+    assert!(
+        err.to_string().contains("auto-host") && err.to_string().contains("missing"),
+        "{err}"
+    );
+    assert!(!strict_dir.join("vael.jsonc").exists());
+    assert!(!strict_dir.join("vael.lock").exists());
+}
+
+#[test]
+fn add_binds_existing_declared_peer_root_instead_of_auto_installing() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let mut registry = MockRegistry::new();
+    for version in ["1.0.0", "1.5.0", "2.0.0"] {
+        registry.publish_version(
+            "prec-host",
+            version,
+            &format!(
+                r#"{{"name":"prec-host","version":"{version}","type":"module","main":"index.js"}}"#
+            ),
+            &[("index.js", "export const host = true;\n")],
+        );
+    }
+    // The consumer's peer range admits both majors; auto-installation
+    // alone would pick 2.0.0. The project's declared `^1.0.0` root must
+    // win and provide 1.5.0.
+    registry.publish_version(
+        "prec-consumer",
+        "1.0.0",
+        r#"{"name":"prec-consumer","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"prec-host":"^1.0.0 || ^2.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    // vael.jsonc project declaring the peer root.
+    let dir = root.path().join("vael-app");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("vael.jsonc"),
+        "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"prec-host\": \"npm:prec-host@^1.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    let mut opts = add_opts(&dir, &cache, &["npm:prec-consumer@1.0.0"]);
+    opts.package_name = None;
+    add_packages(&opts, Some(&registry)).expect("add consumer against declared host");
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(lock.packages.contains_key("prec-host@1.5.0"), "{lock:?}");
+    assert!(
+        !lock.packages.contains_key("prec-host@2.0.0"),
+        "existing declared root must beat auto-installing the peer range's newest: {:?}",
+        lock.packages.keys().collect::<Vec<_>>()
+    );
+    let consumer_pkg = lock
+        .packages
+        .iter()
+        .find(|(key, _)| key.starts_with("prec-consumer@"))
+        .map(|(_, pkg)| pkg)
+        .unwrap_or_else(|| {
+            panic!(
+                "consumer pin missing: {:?}",
+                lock.packages.keys().collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        consumer_pkg
+            .dependencies
+            .get("prec-host")
+            .map(String::as_str),
+        Some("prec-host@1.5.0")
+    );
+    let manifest = fs::read_to_string(dir.join("vael.jsonc")).unwrap();
+    assert_eq!(manifest.matches("\"prec-host\"").count(), 1, "{manifest}");
+    assert!(manifest.contains("\"prec-host\": \"npm:prec-host@^1.0.0\""));
+    assert!(manifest.contains("\"prec-consumer\": \"npm:prec-consumer@1.0.0\""));
+
+    // package.json project declaring the peer root.
+    let pkg_dir = root.path().join("pkg-app");
+    fs::create_dir(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("package.json"),
+        "{\"name\":\"app\",\"dependencies\":{\"prec-host\":\"^1.0.0\"}}\n",
+    )
+    .unwrap();
+    let mut pkg_opts = add_opts(&pkg_dir, &cache, &["npm:prec-consumer@1.0.0"]);
+    pkg_opts.package_name = None;
+    add_packages(&pkg_opts, Some(&registry)).expect("package.json add against declared host");
+    let lock = Lockfile::read_from_path(&pkg_dir.join("vael.lock")).unwrap();
+    assert!(lock.packages.contains_key("prec-host@1.5.0"));
+    assert!(!lock.packages.contains_key("prec-host@2.0.0"));
+    let consumer_pkg = lock
+        .packages
+        .iter()
+        .find(|(key, _)| key.starts_with("prec-consumer@"))
+        .map(|(_, pkg)| pkg)
+        .unwrap_or_else(|| {
+            panic!(
+                "consumer pin missing: {:?}",
+                lock.packages.keys().collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        consumer_pkg
+            .dependencies
+            .get("prec-host")
+            .map(String::as_str),
+        Some("prec-host@1.5.0")
+    );
+    let pkg_text = fs::read_to_string(pkg_dir.join("package.json")).unwrap();
+    assert_eq!(pkg_text.matches("\"prec-host\"").count(), 1, "{pkg_text}");
+    assert!(pkg_text.contains("\"prec-host\":\"^1.0.0\""), "{pkg_text}");
+    assert!(
+        pkg_text.contains("\"prec-consumer\": \"1.0.0\""),
+        "{pkg_text}"
+    );
+}
+
+#[test]
+fn add_unrelated_succeeds_with_broken_existing_declared_dep_and_preserves_locked_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let mut registry = MockRegistry::new();
+    registry.publish_version(
+        "good",
+        "1.0.0",
+        r#"{"name":"good","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const good = true;\n")],
+    );
+    registry.publish_version(
+        "unrelated",
+        "1.0.0",
+        r#"{"name":"unrelated","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const unrelated = true;\n")],
+    );
+    // `broken-pkg` is deliberately never published: eager re-resolution of
+    // existing declared roots would fetch `^9.0.0` and fail the add.
+
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("vael.jsonc"),
+        "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"good\": \"npm:good@1.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    let mut first = add_opts(&dir, &cache, &["npm:good@1.0.0"]);
+    first.package_name = None;
+    add_packages(&first, Some(&registry)).expect("initial good add");
+    let lock_before = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    let good_pkg_before = lock_before.packages["good@1.0.0"].clone();
+    let good_spec_before = lock_before.specifiers["good@1.0.0"].clone();
+
+    // Declare the broken dependency without installing it, then add an
+    // unrelated package. The add must only resolve the new request.
+    fs::write(
+        dir.join("vael.jsonc"),
+        "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"good\": \"npm:good@1.0.0\",\n    \"broken-pkg\": \"npm:broken-pkg@^9.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    let mut opts = add_opts(&dir, &cache, &["npm:unrelated@1.0.0"]);
+    opts.package_name = None;
+    add_packages(&opts, Some(&registry))
+        .expect("unrelated add must not resolve the broken existing declaration");
+
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert_eq!(
+        lock.packages["good@1.0.0"], good_pkg_before,
+        "existing locked entry must not drift: {lock:?}"
+    );
+    assert_eq!(lock.specifiers["good@1.0.0"], good_spec_before);
+    assert!(
+        lock.packages
+            .keys()
+            .all(|key| !key.starts_with("broken-pkg@")),
+        "broken declaration must not be fetched or pinned: {:?}",
+        lock.packages.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        lock.specifiers
+            .keys()
+            .all(|key| !key.starts_with("broken-pkg@")),
+        "{:?}",
+        lock.specifiers.keys().collect::<Vec<_>>()
+    );
+    assert!(lock.packages.contains_key("unrelated@1.0.0"));
+    let manifest = fs::read_to_string(dir.join("vael.jsonc")).unwrap();
+    assert!(
+        manifest.contains("\"good\": \"npm:good@1.0.0\""),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains("\"broken-pkg\": \"npm:broken-pkg@^9.0.0\""),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains("\"unrelated\": \"npm:unrelated@1.0.0\""),
+        "{manifest}"
+    );
+}
+
+#[test]
+fn transitive_foo_in_lockfile_does_not_override_declared_foo_peer_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let mut registry = MockRegistry::new();
+    for version in ["1.0.0", "2.0.0"] {
+        registry.publish_version(
+            "foo",
+            version,
+            &format!(r#"{{"name":"foo","version":"{version}","type":"module","main":"index.js"}}"#),
+            &[("index.js", "export const foo = true;\n")],
+        );
+    }
+    registry.publish_version(
+        "transitive-parent",
+        "1.0.0",
+        r#"{"name":"transitive-parent","version":"1.0.0","type":"module","main":"index.js","dependencies":{"foo":"1.0.0"}}"#,
+        &[("index.js", "export const parent = true;\n")],
+    );
+    // The peer range admits both majors; the declared `foo@^2.0.0` pin
+    // must win over the transitive `foo@1.0.0` package row in vael.lock.
+    registry.publish_version(
+        "foo-consumer",
+        "1.0.0",
+        r#"{"name":"foo-consumer","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"foo":"^1.0.0 || ^2.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    // Fresh directory: this add creates vael.jsonc beside the lockfile.
+    let parent_opts = add_opts(&dir, &cache, &["npm:transitive-parent@1.0.0"]);
+    add_packages(&parent_opts, Some(&registry)).expect("transitive parent add");
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(
+        lock.packages.contains_key("foo@1.0.0"),
+        "transitive foo pin must exist: {:?}",
+        lock.packages.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !lock.specifiers.contains_key("foo@1.0.0"),
+        "transitive foo must not be a root specifier: {:?}",
+        lock.specifiers.keys().collect::<Vec<_>>()
+    );
+
+    // Declare foo@^2.0.0 (unlocked) beside the transitive parent, then add
+    // the consumer under `--no-peer`: the declared pin still binds.
+    fs::write(
+        dir.join("vael.jsonc"),
+        "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"transitive-parent\": \"npm:transitive-parent@1.0.0\",\n    \"foo\": \"npm:foo@^2.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    let mut opts = add_opts(&dir, &cache, &["npm:foo-consumer@1.0.0"]);
+    opts.package_name = None;
+    opts.auto_install_peers = false;
+    add_packages(&opts, Some(&registry)).expect("consumer add against declared foo");
+
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(lock.packages.contains_key("foo@2.0.0"), "{lock:?}");
+    assert!(lock.packages.contains_key("foo@1.0.0"));
+    let consumer_pkg = lock
+        .packages
+        .iter()
+        .find(|(key, _)| key.starts_with("foo-consumer@"))
+        .map(|(_, pkg)| pkg)
+        .unwrap_or_else(|| {
+            panic!(
+                "consumer pin missing: {:?}",
+                lock.packages.keys().collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        consumer_pkg.dependencies.get("foo").map(String::as_str),
+        Some("foo@2.0.0"),
+        "declared foo@^2.0.0 must beat transitive foo@1.0.0"
+    );
+}
+
+#[test]
+fn dual_listed_optional_dependency_does_not_break_unrelated_add() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let mut registry = MockRegistry::new();
+    registry.publish_version(
+        "unrelated",
+        "1.0.0",
+        r#"{"name":"unrelated","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const unrelated = true;\n")],
+    );
+    // `dual-broken` is dual-listed (dependencies + optionalDependencies)
+    // and unavailable. Optional wins, so it is never a required
+    // declaration; the unrelated add must succeed without fetching it.
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        "{\"name\":\"app\",\"dependencies\":{\"dual-broken\":\"^9.0.0\"},\"optionalDependencies\":{\"dual-broken\":\"^9.0.0\"}}\n",
+    )
+    .unwrap();
+    let mut opts = add_opts(&dir, &cache, &["npm:unrelated@1.0.0"]);
+    opts.package_name = None;
+    add_packages(&opts, Some(&registry))
+        .expect("unrelated add must ignore the dual-listed optional broken dep");
+
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(lock.packages.contains_key("unrelated@1.0.0"), "{lock:?}");
+    assert!(
+        lock.packages
+            .keys()
+            .all(|key| !key.starts_with("dual-broken@")),
+        "{:?}",
+        lock.packages.keys().collect::<Vec<_>>()
+    );
+    let pkg_text = fs::read_to_string(dir.join("package.json")).unwrap();
+    assert!(
+        pkg_text.contains("\"dual-broken\":\"^9.0.0\""),
+        "{pkg_text}"
+    );
+    assert!(pkg_text.contains("\"unrelated\": \"1.0.0\""), "{pkg_text}");
+}
+
+#[test]
+fn no_peer_add_succeeds_when_peer_declared_and_fails_when_undeclared() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let mut registry = MockRegistry::new();
+    for version in ["1.0.0", "1.5.0", "2.0.0"] {
+        registry.publish_version(
+            "prec-host",
+            version,
+            &format!(
+                r#"{{"name":"prec-host","version":"{version}","type":"module","main":"index.js"}}"#
+            ),
+            &[("index.js", "export const host = true;\n")],
+        );
+    }
+    registry.publish_version(
+        "prec-consumer",
+        "1.0.0",
+        r#"{"name":"prec-consumer","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"prec-host":"^1.0.0 || ^2.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    // Declared but unlocked: `--no-peer` binds the manifest range's 1.x.
+    let declared_dir = root.path().join("declared");
+    fs::create_dir(&declared_dir).unwrap();
+    fs::write(
+        declared_dir.join("vael.jsonc"),
+        "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"prec-host\": \"npm:prec-host@^1.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    let mut declared_opts = add_opts(&declared_dir, &cache, &["npm:prec-consumer@1.0.0"]);
+    declared_opts.package_name = None;
+    declared_opts.auto_install_peers = false;
+    add_packages(&declared_opts, Some(&registry))
+        .expect("--no-peer add must bind the declared peer");
+    let lock = Lockfile::read_from_path(&declared_dir.join("vael.lock")).unwrap();
+    assert!(lock.packages.contains_key("prec-host@1.5.0"), "{lock:?}");
+    assert!(!lock.packages.contains_key("prec-host@2.0.0"));
+    let consumer_pkg = lock
+        .packages
+        .iter()
+        .find(|(key, _)| key.starts_with("prec-consumer@"))
+        .map(|(_, pkg)| pkg)
+        .unwrap();
+    assert_eq!(
+        consumer_pkg
+            .dependencies
+            .get("prec-host")
+            .map(String::as_str),
+        Some("prec-host@1.5.0")
+    );
+    let manifest = fs::read_to_string(declared_dir.join("vael.jsonc")).unwrap();
+    assert_eq!(manifest.matches("\"prec-host\"").count(), 1, "{manifest}");
+    assert!(manifest.contains("\"prec-host\": \"npm:prec-host@^1.0.0\""));
+
+    // Declared and locked at an exact older version: the locked pin wins.
+    let locked_dir = root.path().join("locked");
+    fs::create_dir(&locked_dir).unwrap();
+    let mut host_opts = add_opts(&locked_dir, &cache, &["npm:prec-host@1.0.0"]);
+    host_opts.package_name = Some("@app/demo".to_owned());
+    add_packages(&host_opts, Some(&registry)).expect("initial locked host add");
+    // Widen the declaration to a range after locking 1.0.0; the lockfile
+    // specifier for the new range must be the one the pin lookup uses, so
+    // rewrite it to point at the locked exact version.
+    let mut lock = Lockfile::read_from_path(&locked_dir.join("vael.lock")).unwrap();
+    lock.specifiers
+        .insert("prec-host@^1.0.0".to_owned(), "prec-host@1.0.0".to_owned());
+    lock.write_atomic(&locked_dir.join("vael.lock")).unwrap();
+    fs::write(
+        locked_dir.join("vael.jsonc"),
+        "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"prec-host\": \"npm:prec-host@^1.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    let mut locked_opts = add_opts(&locked_dir, &cache, &["npm:prec-consumer@1.0.0"]);
+    locked_opts.package_name = None;
+    locked_opts.auto_install_peers = false;
+    add_packages(&locked_opts, Some(&registry))
+        .expect("--no-peer add must bind the locked declared peer");
+    let lock = Lockfile::read_from_path(&locked_dir.join("vael.lock")).unwrap();
+    assert!(lock.packages.contains_key("prec-host@1.0.0"), "{lock:?}");
+    assert!(!lock.packages.contains_key("prec-host@1.5.0"));
+    let consumer_pkg = lock
+        .packages
+        .iter()
+        .find(|(key, _)| key.starts_with("prec-consumer@"))
+        .map(|(_, pkg)| pkg)
+        .unwrap();
+    assert_eq!(
+        consumer_pkg
+            .dependencies
+            .get("prec-host")
+            .map(String::as_str),
+        Some("prec-host@1.0.0"),
+        "exact locked specifier pin must win over the manifest range"
+    );
+
+    // Undeclared: `--no-peer` still fails closed and writes nothing.
+    let strict_dir = root.path().join("strict");
+    fs::create_dir(&strict_dir).unwrap();
+    let mut strict_opts = add_opts(&strict_dir, &cache, &["npm:prec-consumer@1.0.0"]);
+    strict_opts.auto_install_peers = false;
+    let err = add_packages(&strict_opts, Some(&registry)).unwrap_err();
+    assert!(
+        err.to_string().contains("prec-host") && err.to_string().contains("missing"),
+        "{err}"
+    );
+    assert!(!strict_dir.join("vael.jsonc").exists());
+    assert!(!strict_dir.join("vael.lock").exists());
+}
+
+#[test]
+fn add_declared_peer_with_changed_locked_tarball_fails_closed_without_overwriting_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let mut registry = MockRegistry::new();
+    registry.publish_version(
+        "prec-host",
+        "1.0.0",
+        r#"{"name":"prec-host","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const host = true;\n")],
+    );
+    registry.publish_version(
+        "prec-consumer",
+        "1.0.0",
+        r#"{"name":"prec-consumer","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"prec-host":"1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let host_opts = add_opts(&dir, &cache, &["npm:prec-host@1.0.0"]);
+    add_packages(&host_opts, Some(&registry)).expect("initial locked host add");
+    let lock_before = fs::read(dir.join("vael.lock")).unwrap();
+    let locked_integrity = Lockfile::read_from_path(&dir.join("vael.lock"))
+        .unwrap()
+        .packages["prec-host@1.0.0"]
+        .integrity
+        .clone();
+
+    // The registry now serves different bytes for the same locked version.
+    registry.publish_version(
+        "prec-host",
+        "1.0.0",
+        r#"{"name":"prec-host","version":"1.0.0","type":"module","main":"index.js","scripts":{"install":"touch pwned"}}"#,
+        &[("index.js", "export const host = 'tampered';\n")],
+    );
+    let mut opts = add_opts(&dir, &cache, &["npm:prec-consumer@1.0.0"]);
+    opts.package_name = None;
+    opts.auto_install_peers = false;
+    let err = add_packages(&opts, Some(&registry)).unwrap_err();
+    assert!(
+        err.to_string().contains("conflicting locked and fresh"),
+        "{err}"
+    );
+    assert_eq!(fs::read(dir.join("vael.lock")).unwrap(), lock_before);
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert_eq!(lock.packages["prec-host@1.0.0"].integrity, locked_integrity);
+    assert!(!dir.join("pwned").exists());
+    let manifest = fs::read_to_string(dir.join("vael.jsonc")).unwrap();
+    assert!(!manifest.contains("prec-consumer"), "{manifest}");
+}
+
+#[test]
+fn no_peer_add_fails_for_undeclared_peer_present_only_in_lockfile_specifiers() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let mut registry = MockRegistry::new();
+    registry.publish_version(
+        "stale-host",
+        "1.0.0",
+        r#"{"name":"stale-host","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const host = true;\n")],
+    );
+    registry.publish_version(
+        "stale-consumer",
+        "1.0.0",
+        r#"{"name":"stale-consumer","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"stale-host":"^1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    // Stale specifier: `vael.lock` still pins `stale-host`, but the
+    // manifest no longer declares it. The undeclared lockfile specifier
+    // must not satisfy the peer under `--no-peer`.
+    let stale_dir = root.path().join("stale");
+    fs::create_dir(&stale_dir).unwrap();
+    let host_opts = add_opts(&stale_dir, &cache, &["npm:stale-host@1.0.0"]);
+    add_packages(&host_opts, Some(&registry)).expect("initial stale-host add");
+    let lock = Lockfile::read_from_path(&stale_dir.join("vael.lock")).unwrap();
+    assert!(
+        lock.specifiers.contains_key("stale-host@1.0.0"),
+        "stale specifier must be present: {:?}",
+        lock.specifiers.keys().collect::<Vec<_>>()
+    );
+    fs::write(
+        stale_dir.join("vael.jsonc"),
+        "{\n  \"name\": \"@app/demo\"\n}\n",
+    )
+    .unwrap();
+    let lock_before = fs::read(stale_dir.join("vael.lock")).unwrap();
+    let mut stale_opts = add_opts(&stale_dir, &cache, &["npm:stale-consumer@1.0.0"]);
+    stale_opts.package_name = None;
+    stale_opts.auto_install_peers = false;
+    let err = add_packages(&stale_opts, Some(&registry)).unwrap_err();
+    assert!(
+        err.to_string().contains("stale-host") && err.to_string().contains("missing"),
+        "{err}"
+    );
+    assert_eq!(fs::read(stale_dir.join("vael.lock")).unwrap(), lock_before);
+    let manifest = fs::read_to_string(stale_dir.join("vael.jsonc")).unwrap();
+    assert!(!manifest.contains("stale-consumer"), "{manifest}");
+
+    // Declared contrast: the same locked host, still declared in the
+    // manifest, does satisfy the peer under `--no-peer`.
+    let declared_dir = root.path().join("declared");
+    fs::create_dir(&declared_dir).unwrap();
+    let host_opts = add_opts(&declared_dir, &cache, &["npm:stale-host@1.0.0"]);
+    add_packages(&host_opts, Some(&registry)).expect("initial declared host add");
+    let mut declared_opts = add_opts(&declared_dir, &cache, &["npm:stale-consumer@1.0.0"]);
+    declared_opts.package_name = None;
+    declared_opts.auto_install_peers = false;
+    add_packages(&declared_opts, Some(&registry))
+        .expect("--no-peer add must bind the declared peer");
+    let lock = Lockfile::read_from_path(&declared_dir.join("vael.lock")).unwrap();
+    let consumer_pkg = lock
+        .packages
+        .iter()
+        .find(|(key, _)| key.starts_with("stale-consumer@"))
+        .map(|(_, pkg)| pkg)
+        .unwrap();
+    assert_eq!(
+        consumer_pkg
+            .dependencies
+            .get("stale-host")
+            .map(String::as_str),
+        Some("stale-host@1.0.0")
+    );
+}
+
+#[test]
+fn online_add_cannot_overwrite_transitively_reachable_locked_dependency_integrity() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let mut registry = MockRegistry::new();
+    registry.publish_version(
+        "trans-leaf",
+        "1.0.0",
+        r#"{"name":"trans-leaf","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const leaf = true;\n")],
+    );
+    registry.publish_version(
+        "trans-parent",
+        "1.0.0",
+        r#"{"name":"trans-parent","version":"1.0.0","type":"module","main":"index.js","dependencies":{"trans-leaf":"1.0.0"}}"#,
+        &[("index.js", "export const parent = true;\n")],
+    );
+    registry.publish_version(
+        "trans-second",
+        "1.0.0",
+        r#"{"name":"trans-second","version":"1.0.0","type":"module","main":"index.js","dependencies":{"trans-leaf":"1.0.0"}}"#,
+        &[("index.js", "export const second = true;\n")],
+    );
+
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let parent_opts = add_opts(&dir, &cache, &["npm:trans-parent@1.0.0"]);
+    add_packages(&parent_opts, Some(&registry)).expect("transitive parent add");
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(
+        lock.specifiers.contains_key("trans-parent@1.0.0"),
+        "parent must be a root specifier: {:?}",
+        lock.specifiers.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !lock.specifiers.contains_key("trans-leaf@1.0.0"),
+        "leaf must be transitive-only, not a root specifier: {:?}",
+        lock.specifiers.keys().collect::<Vec<_>>()
+    );
+    assert!(lock.packages.contains_key("trans-leaf@1.0.0"), "{lock:?}");
+    assert_eq!(
+        lock.packages["trans-parent@1.0.0"]
+            .dependencies
+            .get("trans-leaf")
+            .map(String::as_str),
+        Some("trans-leaf@1.0.0")
+    );
+    let lock_before = fs::read(dir.join("vael.lock")).unwrap();
+    let locked_integrity = lock.packages["trans-leaf@1.0.0"].integrity.clone();
+
+    // The registry now serves different bytes for the same transitive
+    // locked version; a fresh online add resolving it must fail closed
+    // instead of silently overwriting its locked integrity.
+    registry.publish_version(
+        "trans-leaf",
+        "1.0.0",
+        r#"{"name":"trans-leaf","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const leaf = 'tampered';\n")],
+    );
+    let mut opts = add_opts(&dir, &cache, &["npm:trans-second@1.0.0"]);
+    opts.package_name = None;
+    let err = add_packages(&opts, Some(&registry)).unwrap_err();
+    assert!(
+        err.to_string().contains("conflicting locked and fresh"),
+        "{err}"
+    );
+    assert_eq!(fs::read(dir.join("vael.lock")).unwrap(), lock_before);
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert_eq!(
+        lock.packages["trans-leaf@1.0.0"].integrity,
+        locked_integrity
+    );
+    let manifest = fs::read_to_string(dir.join("vael.jsonc")).unwrap();
+    assert!(!manifest.contains("trans-second"), "{manifest}");
 }

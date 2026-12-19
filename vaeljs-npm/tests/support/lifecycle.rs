@@ -147,6 +147,7 @@ impl Fixture {
             _dir: dir,
             options: InstallOptions {
                 cwd: project,
+                auto_install_peers: true,
                 config: None,
                 frozen_lockfile: true,
                 offline: false,
@@ -572,6 +573,7 @@ fn mixed_pinned_and_fresh_closures_accept_omitted_optional_dependency() {
     .unwrap();
     let options = InstallOptions {
         cwd: project,
+        auto_install_peers: true,
         cache_root: cache,
         config: None,
         offline: false,
@@ -630,6 +632,7 @@ fn mixed_pinned_and_fresh_closures_cannot_disagree_about_one_instance() {
     );
     let options = InstallOptions {
         cwd: project,
+        auto_install_peers: true,
         cache_root: cache,
         config: None,
         offline: false,
@@ -685,8 +688,13 @@ fn fresh_deny_checks_cached_tree_against_its_archive() {
         sha256: digest.sha256,
         size: digest.size,
     };
+    // The add resolves scripted from its locked pin, so the tampered tree
+    // must replace the LOCKED integrity's tree file (the republished
+    // tarball's gzip bytes -- and SRI -- differ from the locked ones).
+    // Locked loading verifies that file against the locked treeSha256.
     let trees = cas.npm_origin_dir(DEFAULT_REGISTRY_ORIGIN).join("trees");
-    let archive_key = vaeljs_npm::tarball::parse_sha512_sri(sri).unwrap();
+    let locked_sri = fixture.pinned_package().integrity;
+    let archive_key = vaeljs_npm::tarball::parse_sha512_sri(&locked_sri).unwrap();
     let key: String = archive_key
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -953,6 +961,7 @@ fn offline_add_and_offline_frozen_install_keep_scoped_origin_without_transport()
         install_project_with_clients_and_policy(
             &InstallOptions {
                 cwd: project.clone(),
+                auto_install_peers: true,
                 config: None,
                 offline,
                 frozen_lockfile,
@@ -1058,6 +1067,7 @@ fn fresh_and_cached_ignore_and_deny_cover_workspace_cycles_optional_peers_and_ve
         }
         let mut options = InstallOptions {
             cwd: project.clone(),
+            auto_install_peers: true,
             cache_root: dir.path().join("cache"),
             offline: false,
             frozen_lockfile: false,
@@ -1173,6 +1183,7 @@ fn add_and_install_recheck_workspace_membership_and_preferred_target() {
     };
     let install = InstallOptions {
         cwd: workspace.clone(),
+        auto_install_peers: true,
         config: None,
         offline: false,
         frozen_lockfile: false,

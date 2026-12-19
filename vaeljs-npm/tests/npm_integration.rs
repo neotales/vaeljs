@@ -5568,3 +5568,452 @@ fn unknown_provenance_registry_preserves_multi_constraint_resolution() {
         "Unknown provenance must fetch once per distinct constraint (`^1.0.0` cached, `^2.0.0` refetched)"
     );
 }
+
+#[test]
+fn auto_install_peers_binds_shared_singleton_excludes_roots_and_round_trips_lockfile() {
+    use vaeljs_npm::{
+        DEFAULT_REGISTRY_ORIGIN, Lockfile, NpmRootRequest, VersionConstraint,
+        resolve_requests_with_lockfile,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "auto-host",
+        "1.5.0",
+        true,
+        r#"{"name":"auto-host","version":"1.5.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const host = true;\n")],
+    );
+    for consumer in ["auto-consumer-a", "auto-consumer-b"] {
+        reg.publish_simple(
+            consumer,
+            "1.0.0",
+            true,
+            &format!(
+                r#"{{"name":"{consumer}","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{{"auto-host":"^1.0.0"}}}}"#
+            ),
+            &[("index.js", "import 'auto-host'; export const ok = true;\n")],
+        );
+    }
+    let specs = [
+        NpmSpecifier::parse("npm:auto-consumer-a@1.0.0").unwrap(),
+        NpmSpecifier::parse("npm:auto-consumer-b@1.0.0").unwrap(),
+    ];
+
+    // Default: the missing peer is auto-installed once as a shared
+    // singleton, bound into both consumers, and kept out of `roots`.
+    let graph = NpmGraphResolver::new(&reg, cas.clone())
+        .resolve_specifiers(&specs)
+        .expect("default resolver auto-installs the missing required peer");
+    let host = PackageName::parse("auto-host").unwrap();
+    assert!(
+        graph
+            .roots()
+            .keys()
+            .all(|(name, _)| name.as_str() != "auto-host"),
+        "auto-installed peer must not be a root: {:?}",
+        graph.roots()
+    );
+    let host_instances: Vec<_> = graph
+        .instances()
+        .values()
+        .filter(|pkg| pkg.name == host)
+        .collect();
+    assert_eq!(host_instances.len(), 1, "siblings share one peer singleton");
+    assert_eq!(host_instances[0].version, "1.5.0");
+    let host_id = host_instances[0].instance_id.clone();
+    for consumer in ["auto-consumer-a", "auto-consumer-b"] {
+        let pkg = graph
+            .instances()
+            .values()
+            .find(|pkg| pkg.name.as_str() == consumer)
+            .unwrap();
+        assert_eq!(
+            pkg.peer_dependencies.get(&host),
+            Some(&Some(host_id.clone())),
+            "{consumer} must bind the auto-installed peer"
+        );
+    }
+
+    // `--no-peer` (`auto_install_peers(false)`) restores the strict error.
+    let err = NpmGraphResolver::new(&reg, cas.clone())
+        .with_auto_install_peers(false)
+        .resolve_specifiers(&specs)
+        .expect_err("strict mode must fail on the missing peer");
+    assert!(
+        matches!(err, ResolverError::MissingPeerDependency { ref peer, .. } if peer == "auto-host"),
+        "{err:?}"
+    );
+
+    // The recorded lockfile pins the auto-installed peer through the
+    // consumers' dependency edges, so an offline frozen reload succeeds
+    // from the pinned instances without selecting a new version.
+    let mut lockfile = Lockfile::new();
+    lockfile.record_graph(&graph);
+    assert!(
+        lockfile.packages.contains_key("auto-host@1.5.0"),
+        "auto-installed peer must be pinned: {:?}",
+        lockfile.packages.keys().collect::<Vec<_>>()
+    );
+    let mut parsed = Lockfile::parse(&lockfile.to_json_pretty().unwrap()).unwrap();
+    let requests = ["auto-consumer-a", "auto-consumer-b"]
+        .iter()
+        .map(|name| NpmRootRequest {
+            name: PackageName::parse(name).unwrap(),
+            constraint: VersionConstraint::parse("1.0.0").unwrap(),
+            optional: false,
+        })
+        .collect::<Vec<_>>();
+    let (reloaded, _) = resolve_requests_with_lockfile(
+        &requests,
+        &mut parsed,
+        &cas,
+        Some(&reg),
+        DEFAULT_REGISTRY_ORIGIN,
+        true,
+        true,
+        NpmLimits::default(),
+        &TargetPlatform::current(),
+    )
+    .expect("frozen offline reload must succeed from pinned auto-peer instances");
+    assert!(
+        reloaded
+            .instances()
+            .values()
+            .any(|pkg| pkg.name == host && pkg.version == "1.5.0"),
+        "reloaded graph must contain the pinned auto-installed peer"
+    );
+}
+
+#[test]
+fn auto_install_peers_never_installs_optional_and_supports_alias_peers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "alias-host",
+        "1.2.0",
+        true,
+        r#"{"name":"alias-host","version":"1.2.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const host = true;\n")],
+    );
+    reg.publish_simple(
+        "optional-ghost",
+        "9.9.9",
+        true,
+        r#"{"name":"optional-ghost","version":"9.9.9","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const ghost = true;\n")],
+    );
+    reg.publish_simple(
+        "alias-consumer",
+        "1.0.0",
+        true,
+        r#"{"name":"alias-consumer","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"host-alias":"npm:alias-host@^1.0.0","optional-ghost":"*"},"peerDependenciesMeta":{"optional-ghost":{"optional":true}}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    let graph = NpmGraphResolver::new(&reg, cas)
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:alias-consumer@1.0.0").unwrap()])
+        .expect("alias peer auto-installs and optional peer is omitted");
+    let consumer = graph
+        .instances()
+        .values()
+        .find(|pkg| pkg.name.as_str() == "alias-consumer")
+        .unwrap();
+    let bound = consumer
+        .peer_dependencies
+        .get(&PackageName::parse("host-alias").unwrap())
+        .and_then(|value| value.as_deref());
+    assert_eq!(bound, Some("alias-host@1.2.0~0"));
+    assert_eq!(
+        consumer
+            .peer_dependencies
+            .get(&PackageName::parse("optional-ghost").unwrap()),
+        Some(&None),
+        "optional peers are never auto-installed"
+    );
+    assert!(
+        graph
+            .instances()
+            .values()
+            .all(|pkg| pkg.name.as_str() != "optional-ghost"),
+        "optional peer instance must not be fetched into the graph"
+    );
+    assert!(
+        graph
+            .roots()
+            .keys()
+            .all(|(name, _)| name.as_str() != "alias-host"),
+        "auto-installed alias peer must not be a root"
+    );
+}
+
+#[test]
+fn auto_install_peers_handles_deep_chains_conflicts_and_mutual_cycles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    // Deep peer chain: chain-0 -> chain-1 -> chain-2 (no peer).
+    reg.publish_simple(
+        "chain-2",
+        "1.0.0",
+        true,
+        r#"{"name":"chain-2","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+    reg.publish_simple(
+        "chain-1",
+        "1.0.0",
+        true,
+        r#"{"name":"chain-1","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"chain-2":"1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+    reg.publish_simple(
+        "chain-0",
+        "1.0.0",
+        true,
+        r#"{"name":"chain-0","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"chain-1":"1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+    // Conflicting peer ranges on the same singleton name.
+    for version in ["1.0.0", "2.0.0"] {
+        reg.publish_simple(
+            "conflict-host",
+            version,
+            version == "2.0.0",
+            &format!(
+                r#"{{"name":"conflict-host","version":"{version}","type":"module","main":"index.js"}}"#
+            ),
+            &[("index.js", "export const ok = true;\n")],
+        );
+    }
+    reg.publish_simple(
+        "conflict-a",
+        "1.0.0",
+        true,
+        r#"{"name":"conflict-a","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"conflict-host":"^1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+    reg.publish_simple(
+        "conflict-b",
+        "1.0.0",
+        true,
+        r#"{"name":"conflict-b","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"conflict-host":"^2.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+    // Mutual peer cycle: cycle-a needs cycle-b, cycle-b needs cycle-a.
+    reg.publish_simple(
+        "cycle-a",
+        "1.0.0",
+        true,
+        r#"{"name":"cycle-a","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"cycle-b":"1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+    reg.publish_simple(
+        "cycle-b",
+        "1.0.0",
+        true,
+        r#"{"name":"cycle-b","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"cycle-a":"1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    let resolver = || NpmGraphResolver::new(&reg, cas.clone());
+
+    let graph = resolver()
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:chain-0@1.0.0").unwrap()])
+        .expect("deep auto-peer chain resolves within budget");
+    for name in ["chain-1", "chain-2"] {
+        assert!(
+            graph
+                .instances()
+                .values()
+                .any(|pkg| pkg.name.as_str() == name),
+            "{name} must be auto-installed"
+        );
+        assert!(
+            graph.roots().keys().all(|(root, _)| root.as_str() != name),
+            "{name} must not be a root"
+        );
+    }
+
+    let err = resolver()
+        .resolve_specifiers(&[
+            NpmSpecifier::parse("npm:conflict-a@1.0.0").unwrap(),
+            NpmSpecifier::parse("npm:conflict-b@1.0.0").unwrap(),
+        ])
+        .expect_err("conflicting auto-peer ranges must fail closed, not duplicate");
+    assert!(
+        matches!(err, ResolverError::PeerDependencyMismatch { ref peer, .. } if peer == "conflict-host"),
+        "{err:?}"
+    );
+
+    // Mutual cycle: `cycle-a` (visiting root) auto-installs `cycle-b`,
+    // whose peer `cycle-a` has no node yet. Resolution must fail
+    // cleanly with a missing-peer error, never loop or re-synthesize.
+    let err = resolver()
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:cycle-a@1.0.0").unwrap()])
+        .expect_err("mutual peer cycle must fail cleanly");
+    assert!(
+        matches!(
+            err,
+            ResolverError::MissingPeerDependency {
+                ref package,
+                ref peer,
+                ..
+            } if package == "cycle-b" && peer == "cycle-a"
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn auto_install_alias_peer_does_not_poison_real_sibling_peer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "bar",
+        "1.2.0",
+        true,
+        r#"{"name":"bar","version":"1.2.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const bar = true;\n")],
+    );
+    reg.publish_simple(
+        "foo",
+        "2.3.0",
+        true,
+        r#"{"name":"foo","version":"2.3.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const foo = true;\n")],
+    );
+    // A binds the visible name `foo` to the real package `bar` via an
+    // alias peer. B (a sibling root) peers on the real `foo` package.
+    reg.publish_simple(
+        "poison-a",
+        "1.0.0",
+        true,
+        r#"{"name":"poison-a","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"foo":"npm:bar@^1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+    reg.publish_simple(
+        "poison-b",
+        "1.0.0",
+        true,
+        r#"{"name":"poison-b","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"foo":"^2.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+    reg.publish_simple(
+        "poison-b-opt",
+        "1.0.0",
+        true,
+        r#"{"name":"poison-b-opt","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"foo":"^2.0.0"},"peerDependenciesMeta":{"foo":{"optional":true}}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    let foo = PackageName::parse("foo").unwrap();
+    // A resolves first and auto-installs `bar` under its alias. B (required
+    // peer on the real `foo`) must then auto-install the real `foo@2`
+    // instead of failing with `UnresolvedTarget` against A's alias
+    // instance, and B-opt's optional peer on `foo` must bind that same
+    // real instance instead of being silently dropped to `None`.
+    let specs = [
+        NpmSpecifier::parse("npm:poison-a@1.0.0").unwrap(),
+        NpmSpecifier::parse("npm:poison-b@1.0.0").unwrap(),
+        NpmSpecifier::parse("npm:poison-b-opt@1.0.0").unwrap(),
+    ];
+    let graph = NpmGraphResolver::new(&reg, cas)
+        .resolve_specifiers(&specs)
+        .expect("alias auto-peer must not poison real-foo siblings");
+    let bound = |name: &str| {
+        let pkg = graph
+            .instances()
+            .values()
+            .find(|pkg| pkg.name.as_str() == name)
+            .unwrap();
+        pkg.peer_dependencies
+            .get(&foo)
+            .and_then(|value| value.as_deref())
+            .map(str::to_owned)
+    };
+    assert_eq!(bound("poison-a").as_deref(), Some("bar@1.2.0~0"));
+    assert_eq!(bound("poison-b").as_deref(), Some("foo@2.3.0~0"));
+    assert_eq!(bound("poison-b-opt").as_deref(), Some("foo@2.3.0~0"));
+    assert!(
+        graph
+            .roots()
+            .keys()
+            .all(|(name, _)| { matches!(name.as_str(), "poison-a" | "poison-b" | "poison-b-opt") }),
+        "auto-installed peers must not be roots: {:?}",
+        graph.roots()
+    );
+}
+
+#[test]
+fn auto_install_peer_chain_exceeding_graph_limit_fails_closed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRegistry {
+        inner: MockRegistry,
+        tarballs: AtomicUsize,
+    }
+    impl NpmRegistry for CountingRegistry {
+        fn registry_origin(&self) -> &str {
+            self.inner.registry_origin()
+        }
+        fn fetch_packument(&self, package_name: &PackageName) -> Result<Packument, ResolverError> {
+            self.inner.fetch_packument(package_name)
+        }
+        fn fetch_tarball(
+            &self,
+            tarball_url: &str,
+            integrity: &str,
+        ) -> Result<Vec<u8>, ResolverError> {
+            self.tarballs.fetch_add(1, Ordering::SeqCst);
+            self.inner.fetch_tarball(tarball_url, integrity)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    for i in 0..8usize {
+        let name = format!("limit-chain-{i}");
+        let pkg_json = if i + 1 < 8 {
+            format!(
+                r#"{{"name":"{name}","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{{"limit-chain-{}":"1.0.0"}}}}"#,
+                i + 1
+            )
+        } else {
+            format!(r#"{{"name":"{name}","version":"1.0.0","type":"module","main":"index.js"}}"#)
+        };
+        reg.publish_simple(
+            &name,
+            "1.0.0",
+            true,
+            &pkg_json,
+            &[("index.js", "export const ok = true;\n")],
+        );
+    }
+    let counting = CountingRegistry {
+        inner: reg,
+        tarballs: AtomicUsize::new(0),
+    };
+    let limits = NpmLimits {
+        max_graph_packages: 3,
+        ..NpmLimits::default()
+    };
+    let err = NpmGraphResolver::new(&counting, cas)
+        .with_limits(limits)
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:limit-chain-0@1.0.0").unwrap()])
+        .expect_err("a peer chain beyond max_graph_packages must fail closed");
+    assert!(
+        matches!(err, ResolverError::GraphLimitExceeded { limit: 3 }),
+        "{err:?}"
+    );
+    assert!(
+        counting.tarballs.load(Ordering::SeqCst) <= 3,
+        "auto-peer synthesis must stop fetching at the limit, fetched {} tarballs",
+        counting.tarballs.load(Ordering::SeqCst)
+    );
+}

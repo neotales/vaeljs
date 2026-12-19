@@ -8,6 +8,7 @@ Options:
   --config <path>      read vael.jsonc, vael.json, or package.json
   --frozen-lockfile    fail if vael.lock does not already pin every dependency
   --offline            use only vael.lock and the cache
+  --no-peer            do not auto-install missing peer dependencies
   --deny-lifecycle-scripts   reject any dependency declaring lifecycle hooks
   --allow-scripts[=LIST]    require signed authorization; execution unavailable
   --script-key=<hex>        Ed25519 public key (required with allow)

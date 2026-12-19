@@ -108,12 +108,14 @@ pub use package_json::{
     PeerDependencyMeta, ScriptAudit, TargetPlatform,
 };
 pub use resolver::{
-    DEFAULT_REGISTRY_ORIGIN, LoadedNpmModule, MAX_DISCOVERY_DEPTH, NpmCjsTarget, NpmGraphResolver,
-    NpmReferrerResolution, NpmRegistry, NpmResolveOutcome, NpmResolvedFile, NpmRootRequest,
-    OfflineNpmRegistry, Packument, PackumentDist, PackumentProvenance, PackumentVersion,
-    ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry, ResolvedNpmGraph,
-    ResolvedNpmPackage, ResolverError, load_locked_npm_package, resolve_requests_with_lockfile,
+    DEFAULT_REGISTRY_ORIGIN, DependencySpec, LoadedNpmModule, MAX_DISCOVERY_DEPTH, NpmCjsTarget,
+    NpmGraphResolver, NpmReferrerResolution, NpmRegistry, NpmResolveOutcome, NpmResolvedFile,
+    NpmRootRequest, OfflineNpmRegistry, Packument, PackumentDist, PackumentProvenance,
+    PackumentVersion, ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry,
+    ResolvedNpmGraph, ResolvedNpmPackage, ResolverError, declared_lockfile_pins,
+    load_locked_npm_package, parse_dependency_spec, resolve_requests_with_lockfile,
     resolve_requests_with_lockfile_and_npmrc,
+    resolve_requests_with_lockfile_and_npmrc_and_peer_policy, unambiguous_lockfile_pins,
 };
 pub use semver::{
     MAX_COMPARATORS_PER_CLAUSE, MAX_CONSTRAINT_BYTES, MAX_OR_CLAUSES, NpmRange, NpmVersion,

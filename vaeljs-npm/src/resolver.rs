@@ -2536,12 +2536,30 @@ fn is_refused_cjs_scheme(specifier: &str) -> bool {
 }
 
 /// Engine-neutral peer-context-isolated npm dependency graph resolver.
+///
+/// By default ([`NpmGraphResolver::with_auto_install_peers`]) required
+/// `peerDependencies` that no declared root or ancestor provides are
+/// auto-installed (npm 7+ / Bun ergonomics): the peer is synthesized as a
+/// non-root instance in the shared root peer scope, so every sibling binds
+/// the same singleton and user code cannot bare-import it unless the
+/// project manifest declares it. Optional peers are never auto-installed,
+/// an incompatible version already present in a peer scope still fails
+/// with [`ResolverError::PeerDependencyMismatch`], and mutual peer cycles
+/// (root `A` peer-depends on `B`, `B` peer-depends on `A`) fail cleanly
+/// with [`ResolverError::MissingPeerDependency`] instead of looping.
+/// Set `auto_install_peers` to `false` (`--no-peer`) for the strict
+/// behaviour where an undeclared missing required peer is an error;
+/// peers present in [`NpmGraphResolver::declared_peer_pins`] are still
+/// synthesized from their declared/locked pins.
 pub struct NpmGraphResolver<'a, R: NpmRegistry + ?Sized> {
     registry: &'a R,
     ingestor: TarballIngestor,
     limits: NpmLimits,
     platform: TargetPlatform,
     authenticate_cached_trees: bool,
+    auto_install_peers: bool,
+    auto_peer_pins: BTreeMap<PackageName, VersionConstraint>,
+    declared_peer_pins: BTreeMap<PackageName, VersionConstraint>,
 }
 
 impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
@@ -2555,7 +2573,62 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
             limits,
             platform: TargetPlatform::current(),
             authenticate_cached_trees: false,
+            auto_install_peers: true,
+            auto_peer_pins: BTreeMap::new(),
+            declared_peer_pins: BTreeMap::new(),
         }
+    }
+
+    /// Enables or disables auto-installation of missing required
+    /// `peerDependencies` (default `true`). When `false`, an undeclared
+    /// missing required peer fails with
+    /// [`ResolverError::MissingPeerDependency`]; peers in
+    /// [`Self::declared_peer_pins`] are still synthesized on demand.
+    pub fn with_auto_install_peers(mut self, enabled: bool) -> Self {
+        self.auto_install_peers = enabled;
+        self
+    }
+
+    /// Returns whether missing required peers are auto-installed.
+    #[must_use]
+    pub fn auto_install_peers(&self) -> bool {
+        self.auto_install_peers
+    }
+
+    /// Pins the constraint used when auto-installing a peer fetched
+    /// under `name`, overriding the dependent's declared peer range.
+    /// Pins are keyed strictly by fetch name, never by a peer's
+    /// caller-private alias bind name. Lockfile resolution uses this for
+    /// already-locked sibling roots and project resolution for
+    /// manifest-declared dependencies, so an explicit declaration always
+    /// beats the synthesized range. An incompatible pin still fails
+    /// closed with [`ResolverError::PeerDependencyMismatch`].
+    pub fn with_auto_peer_pins(mut self, pins: BTreeMap<PackageName, VersionConstraint>) -> Self {
+        self.auto_peer_pins = pins;
+        self
+    }
+
+    /// Declares peer pins for packages the project already declares, keyed
+    /// strictly by fetch name. A missing required peer present here is
+    /// synthesized on demand from its declared/locked pin even when
+    /// auto-installation is disabled (`--no-peer`), because the project
+    /// explicitly declares that peer; it is bound as a peer instance
+    /// (`is_auto_peer`) without entering `graph.roots`. Use
+    /// [`declared_lockfile_pins`] to seed these from manifest declarations
+    /// and `vael.lock` specifiers (exact locked version when pinned,
+    /// otherwise the manifest range).
+    pub fn with_declared_peer_pins(
+        mut self,
+        pins: BTreeMap<PackageName, VersionConstraint>,
+    ) -> Self {
+        self.declared_peer_pins = pins;
+        self
+    }
+
+    /// Returns the declared-peer pins.
+    #[must_use]
+    pub fn declared_peer_pins(&self) -> &BTreeMap<PackageName, VersionConstraint> {
+        &self.declared_peer_pins
     }
 
     /// Overrides resource limits.
@@ -2630,6 +2703,13 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
             artifact_key: Option<String>,
             required_peers: BTreeSet<PackageName>,
             optional_peers: BTreeSet<PackageName>,
+            /// Alias binding name for a synthesized auto-peer root.
+            /// `None` for declared roots and for peers whose binding
+            /// name equals the fetched package name.
+            bind_name: Option<PackageName>,
+            /// Synthesized auto-peer roots are resolved into the shared
+            /// root peer scope but never recorded in `roots`.
+            is_auto_peer: bool,
         }
         impl HasPeerNames for PreparedRoot {
             fn pkg_name(&self) -> &PackageName {
@@ -2663,6 +2743,8 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                             artifact_key: None,
                             required_peers: BTreeSet::new(),
                             optional_peers: BTreeSet::new(),
+                            bind_name: None,
+                            is_auto_peer: false,
                         });
                         continue;
                     }
@@ -2680,6 +2762,8 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                         artifact_key: None,
                         required_peers: BTreeSet::new(),
                         optional_peers: BTreeSet::new(),
+                        bind_name: None,
+                        is_auto_peer: false,
                     });
                     continue;
                 }
@@ -2699,6 +2783,8 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                             artifact_key: None,
                             required_peers: BTreeSet::new(),
                             optional_peers: BTreeSet::new(),
+                            bind_name: None,
+                            is_auto_peer: false,
                         });
                         continue;
                     }
@@ -2716,6 +2802,8 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                         artifact_key: None,
                         required_peers: BTreeSet::new(),
                         optional_peers: BTreeSet::new(),
+                        bind_name: None,
+                        is_auto_peer: false,
                     });
                     continue;
                 }
@@ -2737,6 +2825,8 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                 artifact_key: Some(art_key),
                 required_peers,
                 optional_peers,
+                bind_name: None,
+                is_auto_peer: false,
             });
         }
 
@@ -2759,6 +2849,11 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
         let mut root_peer_scope: BTreeMap<PackageName, usize> = BTreeMap::new();
         let mut root_node_ids: Vec<Option<usize>> = vec![None; prepared.len()];
         let mut visiting_roots = vec![false; prepared.len()];
+        // Refcount of visiting roots by provided name (fetch name plus any
+        // private alias bind name). Kept in step with every
+        // `visiting_roots[idx]` transition so the visiting-provider check
+        // below is O(1) instead of an O(K) scan over all roots.
+        let mut visiting_names: HashMap<PackageName, usize> = HashMap::new();
         let mut done_roots = vec![false; prepared.len()];
 
         struct RootFrame {
@@ -2766,6 +2861,10 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
             deferred_roots: BTreeSet<usize>,
         }
         let mut work_stack: Vec<RootFrame> = Vec::new();
+        // `(bind, fetch, constraint)` keys already synthesized as
+        // auto-peers. Prevents re-synthesis loops on peer cycles where
+        // the same missing peer keeps bubbling up.
+        let mut auto_peer_attempts: BTreeSet<(PackageName, PackageName, String)> = BTreeSet::new();
 
         for start_idx in root_order {
             if done_roots[start_idx] {
@@ -2775,7 +2874,14 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                 done_roots[start_idx] = true;
                 continue;
             }
-            visiting_roots[start_idx] = true;
+            if !visiting_roots[start_idx] {
+                visiting_roots[start_idx] = true;
+                visiting_name_inc(
+                    &mut visiting_names,
+                    &prepared[start_idx].request.name,
+                    prepared[start_idx].bind_name.as_ref(),
+                );
+            }
             work_stack.push(RootFrame {
                 idx: start_idx,
                 deferred_roots: BTreeSet::new(),
@@ -2784,13 +2890,27 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
             while let Some(top) = work_stack.last_mut() {
                 let idx = top.idx;
                 if done_roots[idx] {
-                    visiting_roots[idx] = false;
+                    if visiting_roots[idx] {
+                        visiting_roots[idx] = false;
+                        visiting_name_dec(
+                            &mut visiting_names,
+                            &prepared[idx].request.name,
+                            prepared[idx].bind_name.as_ref(),
+                        );
+                    }
                     work_stack.pop();
                     continue;
                 }
                 let Some(art_key) = prepared[idx].artifact_key.as_deref() else {
                     done_roots[idx] = true;
-                    visiting_roots[idx] = false;
+                    if visiting_roots[idx] {
+                        visiting_roots[idx] = false;
+                        visiting_name_dec(
+                            &mut visiting_names,
+                            &prepared[idx].request.name,
+                            prepared[idx].bind_name.as_ref(),
+                        );
+                    }
                     work_stack.pop();
                     continue;
                 };
@@ -2803,11 +2923,26 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                 ) {
                     Ok(node_id) => {
                         root_node_ids[idx] = Some(node_id);
+                        // Key the shared scope strictly by fetch name. A
+                        // synthesized alias auto-peer's caller-private
+                        // `bind_name` must never enter the global scope:
+                        // the requester still binds it via the
+                        // `peer_scope.get(&fetch_name)` fallback, while an
+                        // unrelated sibling peering on the real `<bind_name>`
+                        // package is not poisoned into binding (or dropping)
+                        // this alias instance.
                         root_peer_scope
                             .entry(prepared[idx].request.name.clone())
                             .or_insert(node_id);
                         done_roots[idx] = true;
-                        visiting_roots[idx] = false;
+                        if visiting_roots[idx] {
+                            visiting_roots[idx] = false;
+                            visiting_name_dec(
+                                &mut visiting_names,
+                                &prepared[idx].request.name,
+                                prepared[idx].bind_name.as_ref(),
+                            );
+                        }
                         work_stack.pop();
                     }
                     Err(NodeResolveErr::MissingPeer(info)) => {
@@ -2815,11 +2950,14 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                             err,
                             bind_name,
                             fetch_name,
+                            constraint: peer_range,
                         } = *info;
                         state.truncate_to(checkpoint);
                         state.charge_step(1)?;
                         // Prefer a root matching the visible binding name, falling
                         // back to the real fetch name only when no alias root exists.
+                        // Declared roots always take precedence over
+                        // auto-installation, so deferral runs first.
                         let find_eligible = |target: &PackageName| -> Option<usize> {
                             roots_by_name.get(target).and_then(|indices| {
                                 indices
@@ -2833,17 +2971,148 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                                 .then(|| find_eligible(&fetch_name))
                                 .flatten()
                         });
-                        if let Some(peer_idx) = candidate
-                            && top.deferred_roots.insert(peer_idx)
-                        {
-                            visiting_roots[peer_idx] = true;
-                            work_stack.push(RootFrame {
-                                idx: peer_idx,
-                                deferred_roots: BTreeSet::new(),
-                            });
-                            continue;
+                        if let Some(peer_idx) = candidate {
+                            if top.deferred_roots.insert(peer_idx) {
+                                if !visiting_roots[peer_idx] {
+                                    visiting_roots[peer_idx] = true;
+                                    visiting_name_inc(
+                                        &mut visiting_names,
+                                        &prepared[peer_idx].request.name,
+                                        prepared[peer_idx].bind_name.as_ref(),
+                                    );
+                                }
+                                work_stack.push(RootFrame {
+                                    idx: peer_idx,
+                                    deferred_roots: BTreeSet::new(),
+                                });
+                                continue;
+                            }
+                            return Err(err);
                         }
-                        return Err(err);
+                        // Declared peers are checked FIRST, by fetch name:
+                        // the project explicitly declares them, so they are
+                        // synthesized on demand from their declared/locked
+                        // pin even under `--no-peer`. Only an undeclared peer
+                        // is subject to the auto-install gate.
+                        let declared_pin = self.declared_peer_pins.get(&fetch_name).cloned();
+                        if declared_pin.is_none() && !self.auto_install_peers {
+                            return Err(err);
+                        }
+                        // A peer provided by a root currently on the work
+                        // stack is a peer cycle (e.g. `A` peer-depends on
+                        // auto-installed `B`, and `B` peer-depends on
+                        // visiting `A`): that root has no node yet, so the
+                        // cycle cannot be bound. Fail cleanly with the
+                        // missing-peer error instead of synthesizing a
+                        // duplicate or looping.
+                        let visiting_provider = visiting_names.contains_key(&bind_name)
+                            || visiting_names.contains_key(&fetch_name);
+                        if visiting_provider {
+                            return Err(err);
+                        }
+                        // A declared pin beats everything; otherwise an
+                        // auto-peer pin (locked sibling root) beats the
+                        // dependent's range. Pins are keyed strictly by
+                        // fetch name, never by the caller-private bind name.
+                        let constraint = declared_pin
+                            .or_else(|| self.auto_peer_pins.get(&fetch_name).cloned())
+                            .unwrap_or(peer_range);
+                        let attempt_key = (
+                            bind_name.clone(),
+                            fetch_name.clone(),
+                            constraint.to_string(),
+                        );
+                        if !auto_peer_attempts.insert(attempt_key) {
+                            return Err(err);
+                        }
+                        state.charge_step(1)?;
+                        // Charge the graph budget before any version
+                        // selection or download for a synthesized peer, so
+                        // a long peer chain fails closed having fetched at
+                        // most `limit` packages.
+                        if prepared.len() >= self.limits.max_graph_packages
+                            || state.artifacts.len() >= self.limits.max_graph_packages
+                            || state.nodes.len() >= self.limits.max_graph_packages
+                        {
+                            return Err(ResolverError::GraphLimitExceeded {
+                                limit: self.limits.max_graph_packages,
+                            });
+                        }
+                        // Synthesize the auto-peer like a required root:
+                        // platform checks fail closed before any download.
+                        let meta = match state.select_version(&fetch_name, &constraint) {
+                            Ok((meta, _)) => meta,
+                            Err(select_err) => return Err(select_err),
+                        };
+                        if !self.platform.matches(
+                            meta.os.as_deref(),
+                            meta.cpu.as_deref(),
+                            meta.libc.as_deref(),
+                        ) {
+                            return Err(ResolverError::UnsupportedPlatform {
+                                package: fetch_name.to_string(),
+                                version: meta.version,
+                                os: self.platform.os.clone(),
+                                cpu: self.platform.cpu.clone(),
+                            });
+                        }
+                        let art_package_json = {
+                            let art = state.load_artifact(&fetch_name, &meta)?;
+                            art.package_json.clone()
+                        };
+                        if !self.platform.matches(
+                            art_package_json.os.as_deref(),
+                            art_package_json.cpu.as_deref(),
+                            art_package_json.libc.as_deref(),
+                        ) {
+                            return Err(ResolverError::UnsupportedPlatform {
+                                package: fetch_name.to_string(),
+                                version: meta.version.clone(),
+                                os: self.platform.os.clone(),
+                                cpu: self.platform.cpu.clone(),
+                            });
+                        }
+                        let auto_art_key = format!("{}@{}", fetch_name, meta.version);
+                        let (required_peers, optional_peers) = collect_peer_names(
+                            &art_package_json,
+                            &mut state.resolution_steps,
+                            state.max_resolution_steps,
+                        )?;
+                        prepared.push(PreparedRoot {
+                            request: NpmRootRequest {
+                                name: fetch_name.clone(),
+                                constraint,
+                                optional: false,
+                            },
+                            artifact_key: Some(auto_art_key),
+                            required_peers,
+                            optional_peers,
+                            bind_name: (bind_name != fetch_name).then_some(bind_name.clone()),
+                            is_auto_peer: true,
+                        });
+                        let auto_idx = prepared.len() - 1;
+                        // Index the synthesized peer strictly by fetch
+                        // name. Indexing it under `bind_name` would let an
+                        // unrelated sibling defer to this alias instance
+                        // as if it provided the real package.
+                        roots_by_name
+                            .entry(fetch_name.clone())
+                            .or_default()
+                            .push(auto_idx);
+                        root_node_ids.push(None);
+                        visiting_roots.push(true);
+                        visiting_name_inc(
+                            &mut visiting_names,
+                            &prepared[auto_idx].request.name,
+                            prepared[auto_idx].bind_name.as_ref(),
+                        );
+                        done_roots.push(false);
+                        top.deferred_roots.insert(auto_idx);
+                        work_stack.push(RootFrame {
+                            idx: auto_idx,
+                            deferred_roots: BTreeSet::new(),
+                        });
+                        continue;
                     }
                     Err(NodeResolveErr::Fatal(err)) => {
                         state.truncate_to(checkpoint);
@@ -2919,6 +3188,12 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
 
         let mut roots = BTreeMap::new();
         for (idx, item) in prepared.iter().enumerate() {
+            // Auto-installed peers live in `instances` and are bound via
+            // `peer_dependencies`, but never in `roots`: user code cannot
+            // bare-import an undeclared auto-installed peer.
+            if item.is_auto_peer {
+                continue;
+            }
             let key = (
                 item.request.name.clone(),
                 item.request.constraint.to_string(),
@@ -2992,10 +3267,52 @@ struct WorkingNode {
     ctx: String,
 }
 
+/// Increment the visiting-root refcount for a root's fetch name and its
+/// private alias bind name (when distinct from the fetch name).
+fn visiting_name_inc(
+    visiting_names: &mut HashMap<PackageName, usize>,
+    fetch_name: &PackageName,
+    bind_name: Option<&PackageName>,
+) {
+    *visiting_names.entry(fetch_name.clone()).or_default() += 1;
+    if let Some(bind_name) = bind_name
+        && bind_name != fetch_name
+    {
+        *visiting_names.entry(bind_name.clone()).or_default() += 1;
+    }
+}
+
+/// Decrement the visiting-root refcount added by [`visiting_name_inc`],
+/// removing names whose refcount reaches zero.
+fn visiting_name_dec(
+    visiting_names: &mut HashMap<PackageName, usize>,
+    fetch_name: &PackageName,
+    bind_name: Option<&PackageName>,
+) {
+    let mut names = vec![fetch_name.clone()];
+    if let Some(bind_name) = bind_name
+        && bind_name != fetch_name
+    {
+        names.push(bind_name.clone());
+    }
+    for name in names {
+        match visiting_names.get_mut(&name) {
+            Some(count) if *count > 1 => *count -= 1,
+            Some(_) => {
+                visiting_names.remove(&name);
+            }
+            None => {}
+        }
+    }
+}
+
 struct MissingPeerInfo {
     err: ResolverError,
     bind_name: PackageName,
     fetch_name: PackageName,
+    /// Declared peer range as a constraint, used to synthesize an
+    /// auto-installed peer when no declared root provides it.
+    constraint: VersionConstraint,
 }
 
 enum NodeResolveErr {
@@ -3555,6 +3872,7 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
                     },
                     bind_name: peer_name,
                     fetch_name,
+                    constraint: VersionConstraint::Range(range.clone()),
                 })));
             }
         }
@@ -4661,8 +4979,156 @@ pub fn resolve_requests_with_lockfile_and_npmrc<R: NpmRegistry + ?Sized>(
             npmrc,
             registry_origin_overridden,
             audit: false,
+            auto_install_peers: true,
+            auto_peer_pins: BTreeMap::new(),
+            declared_peer_pins: BTreeMap::new(),
         },
     )
+}
+
+/// Like [`resolve_requests_with_lockfile_and_npmrc`], with explicit peer
+/// policy. When `auto_install_peers` is `true` (the CLI default), missing
+/// required peers are auto-installed from their declared ranges, pinned
+/// to `auto_peer_pins` where an entry exists for the peer's fetched
+/// name; `false` (`--no-peer`) keeps the strict missing-peer error for
+/// peers the project does not declare. A missing peer present in
+/// `declared_peer_pins` (keyed by fetch name; see
+/// [`declared_lockfile_pins`]) is synthesized from that pin even under
+/// `--no-peer`, because the project explicitly declares it. Locked
+/// resolutions never contact the network for a peer that the lockfile
+/// already pins via the dependent's `dependencies` edges.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_requests_with_lockfile_and_npmrc_and_peer_policy<R: NpmRegistry + ?Sized>(
+    requests: &[NpmRootRequest],
+    lockfile: &mut Lockfile,
+    cas: &CasStore,
+    registry: Option<&R>,
+    registry_origin: &str,
+    frozen_lockfile: bool,
+    offline: bool,
+    limits: NpmLimits,
+    platform: &TargetPlatform,
+    npmrc: Option<&NpmrcConfig>,
+    registry_origin_overridden: bool,
+    auto_install_peers: bool,
+    auto_peer_pins: &BTreeMap<PackageName, VersionConstraint>,
+    declared_peer_pins: &BTreeMap<PackageName, VersionConstraint>,
+) -> Result<(ResolvedNpmGraph, bool), ResolverError> {
+    resolve_lock_requests(
+        requests,
+        lockfile,
+        cas,
+        registry,
+        LockRequestOptions {
+            registry_origin,
+            frozen_lockfile,
+            offline,
+            limits,
+            platform,
+            npmrc,
+            registry_origin_overridden,
+            audit: false,
+            auto_install_peers,
+            auto_peer_pins: auto_peer_pins.clone(),
+            declared_peer_pins: declared_peer_pins.clone(),
+        },
+    )
+}
+
+/// Seeds declared peer pins strictly from `declared_specs`, keyed by fetch
+/// name.
+///
+/// Each declared spec is a `(bind_name, spec_str)` pair as written in a
+/// manifest (`package.json` dependency value, or a `vael.jsonc` import's
+/// package name plus its version token); it is parsed with
+/// [`parse_dependency_spec`] so an `npm:real@range` alias pins its fetch
+/// name, never the alias bind name. The lockfile specifier key is
+/// `<fetch_name>@<constraint>` (the format `record_graph` writes; a legacy
+/// `npm:<fetch_name>@<constraint>` key is also accepted). When that key is
+/// pinned, the target package's exact locked version wins; otherwise the
+/// manifest's declared constraint is the pin. Malformed declared specs are
+/// skipped (authoritative manifest parsing elsewhere surfaces the error).
+///
+/// Pins are returned ONLY for packages present in `declared_specs`.
+/// Undeclared `lockfile.specifiers` entries are never included here, so a
+/// stale or unrelated lockfile specifier cannot satisfy a missing peer
+/// under `--no-peer`; see [`unambiguous_lockfile_pins`] for the separate
+/// fallback used only for auto-installed peers. Arbitrary transitive-only
+/// `lockfile.packages` rows are never used as peer pins.
+pub fn declared_lockfile_pins(
+    lockfile: &Lockfile,
+    declared_specs: &[(String, String)],
+) -> BTreeMap<PackageName, VersionConstraint> {
+    let mut pins: BTreeMap<PackageName, VersionConstraint> = BTreeMap::new();
+    let mut exact_pinned = BTreeSet::new();
+    for (bind_name, spec_str) in declared_specs {
+        let Ok(spec) = parse_dependency_spec(bind_name, spec_str) else {
+            continue;
+        };
+        if exact_pinned.contains(&spec.fetch_name) {
+            continue;
+        }
+        let constraint_str = spec.constraint.to_string();
+        let pkg_key = lockfile
+            .specifiers
+            .get(&format!("{}@{}", spec.fetch_name, constraint_str))
+            .or_else(|| {
+                lockfile
+                    .specifiers
+                    .get(&format!("npm:{}@{}", spec.fetch_name, constraint_str))
+            });
+        let exact = pkg_key
+            .and_then(|key| lockfile.packages.get(key))
+            .and_then(|locked| VersionConstraint::parse(&locked.version).ok());
+        match exact {
+            Some(exact) => {
+                pins.insert(spec.fetch_name.clone(), exact);
+                exact_pinned.insert(spec.fetch_name);
+            }
+            None => {
+                pins.entry(spec.fetch_name).or_insert(spec.constraint);
+            }
+        }
+    }
+    pins
+}
+
+/// Fallback peer pins from `lockfile.specifiers` entries that map
+/// unambiguously to a single exact version, keyed by fetch name.
+///
+/// A name pinned to multiple versions is omitted rather than picking an
+/// arbitrary first entry. Arbitrary transitive-only `lockfile.packages`
+/// rows are never used. This fallback is for auto-installed peers only:
+/// callers must pass its result as `auto_peer_pins` (consulted only when
+/// `auto_install_peers` is true), never as `declared_peer_pins`, so an
+/// undeclared or stale lockfile specifier cannot bypass `--no-peer`.
+pub fn unambiguous_lockfile_pins(lockfile: &Lockfile) -> BTreeMap<PackageName, VersionConstraint> {
+    let mut versions_by_fetch: BTreeMap<PackageName, BTreeSet<String>> = BTreeMap::new();
+    for (spec_key, pkg_key) in &lockfile.specifiers {
+        let bare_key = spec_key.strip_prefix("npm:").unwrap_or(spec_key.as_str());
+        let Some((name_str, _range)) = bare_key.rsplit_once('@') else {
+            continue;
+        };
+        let Ok(name) = PackageName::parse(name_str) else {
+            continue;
+        };
+        if let Some(locked) = lockfile.packages.get(pkg_key) {
+            versions_by_fetch
+                .entry(name)
+                .or_default()
+                .insert(locked.version.clone());
+        }
+    }
+    let mut pins: BTreeMap<PackageName, VersionConstraint> = BTreeMap::new();
+    for (name, versions) in versions_by_fetch {
+        if versions.len() == 1
+            && let Some(version) = versions.iter().next()
+            && let Ok(exact) = VersionConstraint::parse(version)
+        {
+            pins.insert(name, exact);
+        }
+    }
+    pins
 }
 
 /// Frozen-lockfile range check for one locked version.
@@ -4718,6 +5184,9 @@ pub(crate) struct LockRequestOptions<'a> {
     pub npmrc: Option<&'a NpmrcConfig>,
     pub registry_origin_overridden: bool,
     pub audit: bool,
+    pub auto_install_peers: bool,
+    pub auto_peer_pins: BTreeMap<PackageName, VersionConstraint>,
+    pub declared_peer_pins: BTreeMap<PackageName, VersionConstraint>,
 }
 
 pub(crate) fn resolve_lock_requests<R: NpmRegistry + ?Sized>(
@@ -4736,6 +5205,9 @@ pub(crate) fn resolve_lock_requests<R: NpmRegistry + ?Sized>(
         npmrc,
         registry_origin_overridden,
         audit,
+        auto_install_peers,
+        auto_peer_pins,
+        declared_peer_pins,
     } = options;
     let origin = registry_origin.trim_end_matches('/').to_owned();
     let mut graph = ResolvedNpmGraph::new(&origin, cas.clone())?;
@@ -4822,10 +5294,69 @@ pub(crate) fn resolve_lock_requests<R: NpmRegistry + ?Sized>(
         let reg = registry.ok_or_else(|| ResolverError::Offline {
             reason: "remote loading is disabled (--allow-remote required)".to_owned(),
         })?;
+        // Snapshot every locked row reachable from an existing root: a
+        // fresh instance landing on one of those package keys must be
+        // the same artifact (version + integrity + tree); otherwise
+        // `record_graph` would silently overwrite the locked row. The
+        // traversal is cycle-safe (iterative DFS with a `visited` set,
+        // bounded by `lockfile.packages.len()` pinned rows) and starts
+        // from `lockfile.specifiers` values plus the npm dependency
+        // targets of every locked JSR/GitHub package, walking across
+        // `locked.dependencies` values so transitive rows are protected
+        // too. Unreferenced orphan rows remain updatable by
+        // `record_graph`, as a legitimate lock update may supersede one.
+        let mut pinned_rows: BTreeMap<String, LockedPackage> = BTreeMap::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut stack: Vec<String> = Vec::new();
+        stack.extend(lockfile.specifiers.values().cloned());
+        stack.extend(
+            lockfile
+                .jsr
+                .packages
+                .values()
+                .flat_map(|pkg| pkg.dependencies.npm.values().cloned()),
+        );
+        stack.extend(
+            lockfile
+                .github
+                .packages
+                .values()
+                .flat_map(|pkg| pkg.dependencies.npm.values().cloned()),
+        );
+        while let Some(pkg_key) = stack.pop() {
+            if pinned_rows.len() >= lockfile.packages.len() {
+                break;
+            }
+            if !visited.insert(pkg_key.clone()) {
+                continue;
+            }
+            if let Some(locked) = lockfile.packages.get(&pkg_key) {
+                stack.extend(locked.dependencies.values().cloned());
+                pinned_rows.insert(pkg_key, locked.clone());
+            }
+        }
+        // Locked sibling roots are existing declarations: pin any
+        // auto-installed peer to their exact locked version so the
+        // fresh resolution binds the locked instance's version instead
+        // of silently selecting a newer satisfying release. They are
+        // also declared peers for this batch, so a `--no-peer` fresh
+        // resolution synthesizes them on demand instead of failing;
+        // the synthetic-root retry below remains as a fallback.
+        let mut effective_auto_peer_pins = auto_peer_pins;
+        let mut effective_declared_peer_pins = declared_peer_pins;
+        for (sibling_name, sibling_version) in &locked_siblings {
+            if let Ok(exact) = VersionConstraint::parse(&sibling_version.to_string()) {
+                effective_auto_peer_pins.insert(sibling_name.clone(), exact.clone());
+                effective_declared_peer_pins.insert(sibling_name.clone(), exact);
+            }
+        }
         let resolver = NpmGraphResolver::new(reg, cas.clone())
             .with_limits(limits)
             .with_platform(platform.clone())
-            .with_authenticated_cached_trees(audit);
+            .with_authenticated_cached_trees(audit)
+            .with_auto_install_peers(auto_install_peers)
+            .with_auto_peer_pins(effective_auto_peer_pins)
+            .with_declared_peer_pins(effective_declared_peer_pins);
 
         let mut combined_reqs = unlocked_reqs.clone();
         let mut synthetic_roots: Vec<(PackageName, String)> = Vec::new();
@@ -4868,28 +5399,53 @@ pub(crate) fn resolve_lock_requests<R: NpmRegistry + ?Sized>(
         for root_key in &synthetic_roots {
             sub_graph.roots.remove(root_key);
         }
-        if audit {
-            // `record_graph` replaces rows while `merge` keeps existing
-            // instances. They must agree before either operation runs.
-            for (id, fresh) in &sub_graph.instances {
-                if let Some(pinned) = graph.instances.get(id)
-                    && (pinned.name != fresh.name
-                        || pinned.version != fresh.version
-                        || pinned.registry_origin != fresh.registry_origin
-                        || pinned.integrity != fresh.integrity
-                        || pinned.tree_sha256 != fresh.tree_sha256
-                        || pinned.tarball_url != fresh.tarball_url
-                        || pinned.dependencies != fresh.dependencies
-                        // Lockfiles omit unselected optional and peer edges.
-                        || pinned.optional_dependencies.iter().filter(|(_, target)| target.is_some())
-                            .ne(fresh.optional_dependencies.iter().filter(|(_, target)| target.is_some()))
-                        || pinned.peer_dependencies.iter().filter(|(_, target)| target.is_some())
-                            .ne(fresh.peer_dependencies.iter().filter(|(_, target)| target.is_some())))
-                {
-                    return Err(ResolverError::ConflictingInstance {
-                        instance: id.clone(),
-                    });
-                }
+        // A fresh instance on a transitively reachable locked package key must be
+        // the locked artifact; a same-version tarball the registry now
+        // serves differently is a conflicting instance, not a silent
+        // integrity/tree overwrite. (Same integrity implies the same
+        // tarball and tree, so binding differences alone do not conflict.)
+        for (id, fresh) in &sub_graph.instances {
+            let pkg_key = if fresh.ctx == "0" {
+                format!("{}@{}", fresh.name, fresh.version)
+            } else {
+                id.clone()
+            };
+            if let Some(locked) = pinned_rows.get(&pkg_key)
+                && (locked.version != fresh.version
+                    || locked.integrity != fresh.integrity
+                    || locked
+                        .tree_sha256
+                        .as_deref()
+                        .is_some_and(|tree| tree != fresh.tree_sha256))
+            {
+                return Err(ResolverError::ConflictingInstance {
+                    instance: id.clone(),
+                });
+            }
+        }
+        // `record_graph` replaces rows while `merge` keeps existing
+        // instances. They must agree before either operation runs. This
+        // check is unconditional: with `audit == false` an unlocked root
+        // must still never overwrite a locked sibling's integrity or
+        // edges in `vael.lock` while keeping the old instance in memory.
+        for (id, fresh) in &sub_graph.instances {
+            if let Some(pinned) = graph.instances.get(id)
+                && (pinned.name != fresh.name
+                    || pinned.version != fresh.version
+                    || pinned.registry_origin != fresh.registry_origin
+                    || pinned.integrity != fresh.integrity
+                    || pinned.tree_sha256 != fresh.tree_sha256
+                    || pinned.tarball_url != fresh.tarball_url
+                    || pinned.dependencies != fresh.dependencies
+                    // Lockfiles omit unselected optional and peer edges.
+                    || pinned.optional_dependencies.iter().filter(|(_, target)| target.is_some())
+                        .ne(fresh.optional_dependencies.iter().filter(|(_, target)| target.is_some()))
+                    || pinned.peer_dependencies.iter().filter(|(_, target)| target.is_some())
+                        .ne(fresh.peer_dependencies.iter().filter(|(_, target)| target.is_some())))
+            {
+                return Err(ResolverError::ConflictingInstance {
+                    instance: id.clone(),
+                });
             }
         }
         if lockfile.record_graph(&sub_graph) {
@@ -5300,22 +5856,20 @@ pub fn load_locked_npm_package(
 }
 
 /// A `package.json` dependency, including an `npm:` alias.
-pub(crate) struct DependencySpec {
+pub struct DependencySpec {
     /// Name used by `require` / `import` (the object key).
-    pub(crate) bind_name: PackageName,
+    pub bind_name: PackageName,
     /// Registry package to fetch. Equals `bind_name` unless this is an alias.
-    pub(crate) fetch_name: PackageName,
-    pub(crate) constraint: VersionConstraint,
+    pub fetch_name: PackageName,
+    /// Version constraint for the fetched package.
+    pub constraint: VersionConstraint,
 }
 
 /// Parses `key` + `spec` from `dependencies` or `optionalDependencies`.
 ///
 /// `npm:react-is@^18.3.1` and `npm:@scope/bar@1.2.3` fetch the target package
 /// and bind it under `key`. A malformed `npm:` spec fails closed.
-pub(crate) fn parse_dependency_spec(
-    key: &str,
-    spec: &str,
-) -> Result<DependencySpec, ResolverError> {
+pub fn parse_dependency_spec(key: &str, spec: &str) -> Result<DependencySpec, ResolverError> {
     let bind_name = PackageName::parse(key)?;
     if let Some(rest) = spec.strip_prefix("npm:") {
         let (fetch_name, constraint) = parse_npm_alias_target(rest, spec)?;
@@ -5890,6 +6444,9 @@ mod cjs_graph_tests {
                 npmrc: None,
                 registry_origin_overridden: false,
                 audit: false,
+                auto_install_peers: true,
+                auto_peer_pins: BTreeMap::new(),
+                declared_peer_pins: BTreeMap::new(),
             },
         )
         .unwrap_err();
@@ -5973,6 +6530,9 @@ mod cjs_graph_tests {
                 npmrc: None,
                 registry_origin_overridden: false,
                 audit: false,
+                auto_install_peers: true,
+                auto_peer_pins: BTreeMap::new(),
+                declared_peer_pins: BTreeMap::new(),
             },
         )
         .unwrap_err();
