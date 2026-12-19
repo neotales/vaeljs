@@ -62,7 +62,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned cargo-audit
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-audit@0.23.0
 
@@ -97,7 +97,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-deny
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.22.1
 
@@ -284,7 +284,7 @@ jobs:
         run: actionlint .github/workflows/*.yml
 
       - name: Install pinned zizmor
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: zizmor@1.33.1
 
