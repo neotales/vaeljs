@@ -1733,6 +1733,7 @@ impl TestReport {
 #[derive(Clone, Debug)]
 pub struct RuntimeOptions {
     script_argv: Option<Vec<String>>,
+    exec_argv: Option<Vec<String>>,
     remote: Option<RemoteOptions>,
     import_resolver: Option<ImportResolver>,
     #[cfg(feature = "npm")]
@@ -1781,6 +1782,7 @@ impl Default for RuntimeOptions {
             allow_ffi: None,
             node_globals: false,
             script_argv: None,
+            exec_argv: None,
             #[cfg(feature = "npm")]
             npm_cjs: true,
             bare_node_specifiers: false,
@@ -1968,6 +1970,14 @@ impl RuntimeOptions {
     /// Overrides the script argument vector exposed by process introspection.
     pub fn with_script_argv(mut self, argv: Vec<String>) -> Self {
         self.script_argv = Some(argv);
+        self
+    }
+
+    /// Overrides the `process.execArgv` vector exposed by process
+    /// introspection (NWT-02). Workers inherit the parent runtime's
+    /// exec argv followed by their own `options.execArgv`.
+    pub fn with_exec_argv(mut self, argv: Vec<String>) -> Self {
+        self.exec_argv = Some(argv);
         self
     }
 
@@ -2247,6 +2257,8 @@ fn default_worker_entry_policy() -> vaeljs_node_core::worker_threads::WorkerEntr
 
 pub(crate) struct ScriptArgv(pub Vec<String>);
 
+pub(crate) struct ScriptExecArgv(pub Vec<String>);
+
 // Under `node-compat` the worker bridge defaults on, which a derive cannot
 // express. Every other feature combination has only plain-default fields, so
 // derive there and keep the manual impl behind the same cfg that adds the
@@ -2265,6 +2277,7 @@ struct HostRuntimeConfig {
     #[cfg(feature = "native-addons")]
     local_cjs_root: Option<std::path::PathBuf>,
     script_argv: Option<Vec<String>>,
+    exec_argv: Option<Vec<String>>,
     #[cfg(feature = "node-compat")]
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     host_modules: Vec<HostModule>,
@@ -2296,6 +2309,7 @@ impl Default for HostRuntimeConfig {
             local_cjs_root: None,
             host_modules: Vec::new(),
             script_argv: None,
+            exec_argv: None,
             #[cfg(feature = "node-compat")]
             sea_assets: None,
             marshal_limits: HostMarshalLimits::default(),
@@ -2547,6 +2561,7 @@ impl Runtime {
                 }
             },
             script_argv: options.script_argv,
+            exec_argv: options.exec_argv,
             #[cfg(feature = "node-compat")]
             sea_assets: options.sea_assets,
             host_modules: options.host_modules,
@@ -2720,6 +2735,7 @@ impl Runtime {
                 }
             },
             script_argv: options.script_argv,
+            exec_argv: options.exec_argv,
             #[cfg(feature = "node-compat")]
             sea_assets: options.sea_assets,
             host_modules: options.host_modules,
@@ -3325,6 +3341,9 @@ impl Runtime {
             }
             if let Some(argv) = host_config.script_argv {
                 state.put(ScriptArgv(argv));
+            }
+            if let Some(argv) = host_config.exec_argv {
+                state.put(ScriptExecArgv(argv));
             }
             state.put(HostPluginRegistry::new(
                 &host_config.host_modules,

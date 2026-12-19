@@ -29,6 +29,19 @@ pub const MAX_ENV_DATA_ENTRIES: usize = 1024;
 pub const MAX_ENV_DATA_BYTES: usize = 1024 * 1024;
 /// Maximum number of broadcast subscribers fanned out in one [`WorkerGroupState::broadcast_post`].
 pub const MAX_BROADCAST_SUBSCRIBERS: usize = 256;
+/// Maximum number of distinct broadcast channel names in one worker tree.
+pub const MAX_BROADCAST_CHANNEL_NAMES: usize = 1024;
+/// Maximum aggregate broadcast channel-name bytes (distinct names) in one tree.
+pub const MAX_BROADCAST_NAME_BYTES_TOTAL: usize = 16 * 1024 * 1024;
+/// Maximum length of a single broadcast channel name.
+pub const MAX_BROADCAST_NAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total broadcast subscribers across one worker tree.
+pub const MAX_BROADCAST_TOTAL_SUBSCRIBERS: usize = 4096;
+/// Maximum aggregate queued broadcast payload bytes across one worker tree.
+pub const MAX_BROADCAST_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum worker `options.name` size in bytes (NWT-05), matching the
+/// Lite bridge cap on both engines.
+pub const MAX_WORKER_NAME_BYTES: usize = 4 * 1024;
 
 /// Node exposes the main thread as `threadId === 0`; worker IDs start at one.
 pub const MAIN_THREAD_ID: u64 = 0;
@@ -84,15 +97,32 @@ pub enum WorkerValue {
     },
     /// Transferable byte buffer.
     ArrayBuffer(Vec<u8>),
-    /// Typed-array element type and backing bytes.
+    /// Typed-array element type over a backing buffer (NWT-11).
     TypedArray {
         /// Typed-array element kind.
         kind: String,
-        /// Raw backing bytes.
+        /// Full backing-buffer bytes. Empty when `buffer_node` is set
+        /// (graph mode): the backing buffer then lives in the referenced
+        /// graph node so sibling views keep sharing one buffer.
         bytes: Vec<u8>,
+        /// Byte offset of the view inside its backing buffer.
+        byte_offset: usize,
+        /// Visible byte length of the view.
+        byte_length: usize,
+        /// Graph node index of the backing `ArrayBuffer` node, if any.
+        buffer_node: Option<u64>,
     },
-    /// DataView backing bytes.
-    DataView(Vec<u8>),
+    /// DataView over a backing buffer (NWT-11).
+    DataView {
+        /// Full backing-buffer bytes (see [`Self::TypedArray`]).
+        bytes: Vec<u8>,
+        /// Byte offset of the view inside its backing buffer.
+        byte_offset: usize,
+        /// Visible byte length of the view.
+        byte_length: usize,
+        /// Graph node index of the backing `ArrayBuffer` node, if any.
+        buffer_node: Option<u64>,
+    },
     /// Ordered array values.
     Array(Vec<Self>),
     /// String-keyed object properties.
@@ -169,8 +199,9 @@ impl WorkerValue {
                             .saturating_add(err_stack.as_ref().map_or(0, String::len)),
                     );
                 }
-                Self::ArrayBuffer(b) | Self::DataView(b) => total = total.saturating_add(b.len()),
-                Self::TypedArray { kind, bytes } => {
+                Self::ArrayBuffer(b) => total = total.saturating_add(b.len()),
+                Self::DataView { bytes, .. } => total = total.saturating_add(bytes.len()),
+                Self::TypedArray { kind, bytes, .. } => {
                     total = total.saturating_add(kind.len().saturating_add(bytes.len()));
                 }
                 Self::Array(items) | Self::Set(items) => {
@@ -278,8 +309,39 @@ impl WorkerValue {
                     name.len() + message.len() + stack.as_ref().map_or(0, String::len),
                 )?;
             }
-            Self::ArrayBuffer(b) | Self::DataView(b) => account_bytes(bytes, b.len())?,
-            Self::TypedArray { kind, bytes: b } => {
+            Self::ArrayBuffer(b) => account_bytes(bytes, b.len())?,
+            Self::DataView {
+                bytes: b,
+                byte_offset,
+                byte_length,
+                buffer_node,
+            } => {
+                if buffer_node.is_some() {
+                    return Err(CloneLimitError::Reference);
+                }
+                if byte_offset.saturating_add(*byte_length) > b.len() {
+                    return Err(CloneLimitError::Bytes);
+                }
+                account_bytes(bytes, b.len())?;
+            }
+            Self::TypedArray {
+                kind,
+                bytes: b,
+                byte_offset,
+                byte_length,
+                buffer_node,
+            } => {
+                if buffer_node.is_some() {
+                    return Err(CloneLimitError::Reference);
+                }
+                if byte_offset.saturating_add(*byte_length) > b.len() {
+                    return Err(CloneLimitError::Bytes);
+                }
+                if byte_offset % typed_array_element_size(kind) != 0
+                    || byte_length % typed_array_element_size(kind) != 0
+                {
+                    return Err(CloneLimitError::Bytes);
+                }
                 account_bytes(bytes, kind.len() + b.len())?;
             }
             Self::Array(items) | Self::Set(items) => {
@@ -306,6 +368,17 @@ impl WorkerValue {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// Element size for a typed-array kind name; unknown kinds report 1 so the
+/// alignment check stays permissive and rehydration rejects them instead.
+fn typed_array_element_size(kind: &str) -> usize {
+    match kind {
+        "Int16Array" | "Uint16Array" | "Float16Array" => 2,
+        "Int32Array" | "Uint32Array" | "Float32Array" => 4,
+        "Float64Array" | "BigInt64Array" | "BigUint64Array" => 8,
+        _ => 1,
     }
 }
 
@@ -455,11 +528,81 @@ impl WorkerGraph {
                     name.len() + message.len() + stack.as_ref().map_or(0, String::len),
                 )?;
             }
-            WorkerValue::ArrayBuffer(b) | WorkerValue::DataView(b) => {
+            WorkerValue::ArrayBuffer(b) => {
                 account_bytes(bytes, b.len())?;
             }
-            WorkerValue::TypedArray { kind, bytes: b } => {
+            WorkerValue::DataView {
+                bytes: b,
+                byte_offset,
+                byte_length,
+                buffer_node,
+            } => {
+                match buffer_node {
+                    Some(buffer_node) => {
+                        let target_len = self.buffer_target_len(*buffer_node)?;
+                        if byte_offset
+                            .checked_add(*byte_length)
+                            .is_none_or(|end| end > target_len)
+                        {
+                            return Err(CloneLimitError::Bytes);
+                        }
+                    }
+                    None => {
+                        if byte_offset.saturating_add(*byte_length) > b.len() {
+                            return Err(CloneLimitError::Bytes);
+                        }
+                    }
+                }
+                account_bytes(bytes, b.len())?;
+                if let Some(buffer_node) = buffer_node {
+                    self.visit_dependency(
+                        &WorkerValue::Node(*buffer_node),
+                        depth + 1,
+                        nodes,
+                        bytes,
+                        visiting,
+                        done,
+                    )?;
+                }
+            }
+            WorkerValue::TypedArray {
+                kind,
+                bytes: b,
+                byte_offset,
+                byte_length,
+                buffer_node,
+            } => {
+                let element_size = typed_array_element_size(kind);
+                if byte_offset % element_size != 0 || byte_length % element_size != 0 {
+                    return Err(CloneLimitError::Bytes);
+                }
+                match buffer_node {
+                    Some(buffer_node) => {
+                        let target_len = self.buffer_target_len(*buffer_node)?;
+                        if byte_offset
+                            .checked_add(*byte_length)
+                            .is_none_or(|end| end > target_len)
+                        {
+                            return Err(CloneLimitError::Bytes);
+                        }
+                    }
+                    None => {
+                        if byte_offset.saturating_add(*byte_length) > b.len() {
+                            return Err(CloneLimitError::Bytes);
+                        }
+                    }
+                }
                 account_bytes(bytes, kind.len() + b.len())?;
+                if let Some(buffer_node) = buffer_node {
+                    self.visit_dependency(
+                        &WorkerValue::Node(*buffer_node),
+                        depth + 1,
+                        nodes,
+                        bytes,
+                        visiting,
+                        done,
+                    )?;
+                }
             }
             WorkerValue::Array(items) | WorkerValue::Set(items) => {
                 for item in items {
@@ -489,6 +632,16 @@ impl WorkerGraph {
         visiting[index] = false;
         done[index] = true;
         Ok(())
+    }
+
+    /// Byte length of the `ArrayBuffer` node a view references; the target
+    /// must exist and actually be an ArrayBuffer node.
+    fn buffer_target_len(&self, buffer_node: u64) -> Result<usize, CloneLimitError> {
+        let index = usize::try_from(buffer_node).map_err(|_| CloneLimitError::Reference)?;
+        match self.nodes.get(index) {
+            Some(WorkerValue::ArrayBuffer(bytes)) => Ok(bytes.len()),
+            _ => Err(CloneLimitError::Reference),
+        }
     }
 
     fn visit_dependency(
@@ -607,6 +760,14 @@ impl MessageQueue {
         self.bytes
     }
 
+    /// R3 H3: queued bytes plus bytes reserved by in-flight posts on
+    /// other threads. Tree-wide caps must sum this, not `bytes()`,
+    /// or concurrent broadcasters can each pass the check against
+    /// the same un-reserved total and overshoot the cap.
+    pub fn accounted_bytes(&self) -> usize {
+        self.bytes().saturating_add(self.reserved_bytes)
+    }
+
     /// True when the queue cannot retain another message of this size without
     /// crossing a limit.
     pub fn is_full_for(&self, bytes: usize) -> bool {
@@ -722,6 +883,11 @@ struct State {
     channels: HashMap<String, Vec<u64>>,
     environment: HashMap<String, WorkerValue>,
     env_bytes: usize,
+    /// Broadcast subscription id -> owning isolate token (NWT-14).
+    /// Token 0 is the unowned Rust-API default.
+    sub_owners: HashMap<u64, u64>,
+    /// Aggregate bytes of distinct broadcast channel names in the tree.
+    broadcast_name_bytes: usize,
 }
 
 /// Isolate-group-local shared state for message ports, broadcasts and environment data.
@@ -801,6 +967,81 @@ impl WorkerGroupState {
             bytes,
             committed: false,
         })
+    }
+
+    /// Reserve queue capacity with a caller-computed byte count.
+    ///
+    /// NWT-06: values produced by a local encoder have already been
+    /// validated and measured during encoding, so [`Self::reserve_message`]'s
+    /// validate + measure re-walks are skipped here. The caller must pass
+    /// the same accounting [`WorkerValue::encoded_len`] would produce.
+    pub fn reserve_message_sized(
+        self: &Arc<Self>,
+        port_id: u64,
+        bytes: usize,
+        transferred_ports: &[u64],
+    ) -> Result<GroupMessageReservation, PostError> {
+        let bytes = bytes.saturating_add(
+            transferred_ports
+                .len()
+                .saturating_mul(std::mem::size_of::<u64>()),
+        );
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(peer) = state
+            .ports
+            .get(&port_id)
+            .and_then(|p| (!p.closed).then_some(p.peer_id).flatten())
+        else {
+            return Err(PostError::Closed);
+        };
+        let Some(target) = state.ports.get_mut(&peer) else {
+            return Err(PostError::Closed);
+        };
+        if target.closed {
+            return Err(PostError::Closed);
+        }
+        target
+            .messages
+            .try_reserve_bytes(bytes)
+            .map_err(PostError::Queue)?;
+        Ok(GroupMessageReservation {
+            group: Arc::clone(self),
+            peer,
+            bytes,
+            committed: false,
+        })
+    }
+
+    /// Number of messages currently queued on a port (0 when absent).
+    pub fn queued_message_count(&self, port_id: u64) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ports
+            .get(&port_id)
+            .map(|port| port.messages.len())
+            .unwrap_or(0)
+    }
+
+    /// Install (or replace) the wakeup callback for one port endpoint.
+    pub fn set_port_wake(&self, port_id: u64, wake: Box<dyn Fn() + Send + Sync>) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match state.ports.get_mut(&port_id) {
+            Some(port) => {
+                port.wake = Some(wake);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a broadcast subscriber id is still registered on `name`.
+    pub fn has_broadcast_subscriber(&self, name: &str, id: u64) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .channels
+            .get(name)
+            .is_some_and(|ids| ids.contains(&id))
     }
 
     /// Queue a message for the peer of `port_id`.
@@ -905,7 +1146,19 @@ impl WorkerGroupState {
     /// Call [`Self::broadcast_close`] to unsubscribe and release admission
     /// headroom.
     pub fn subscribe(&self, name: impl Into<String>) -> Result<u64, BroadcastError> {
+        self.subscribe_owned(name, 0)
+    }
+
+    /// Register a broadcast subscriber owned by isolate `owner` (NWT-14).
+    pub fn subscribe_owned(
+        &self,
+        name: impl Into<String>,
+        owner: u64,
+    ) -> Result<u64, BroadcastError> {
         let name = name.into();
+        if name.len() > MAX_BROADCAST_NAME_BYTES {
+            return Err(BroadcastError::SubscriberLimit);
+        }
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state
             .channels
@@ -914,11 +1167,39 @@ impl WorkerGroupState {
         {
             return Err(BroadcastError::SubscriberLimit);
         }
+        // Tree-wide admission caps: distinct names, aggregate name bytes,
+        // and total subscribers across the whole worker tree.
+        let is_new_name = !state.channels.contains_key(&name);
+        let total_subscribers: usize = state.channels.values().map(Vec::len).sum();
+        if total_subscribers >= MAX_BROADCAST_TOTAL_SUBSCRIBERS
+            || (is_new_name
+                && (state.channels.len() >= MAX_BROADCAST_CHANNEL_NAMES
+                    || state.broadcast_name_bytes.saturating_add(name.len())
+                        > MAX_BROADCAST_NAME_BYTES_TOTAL))
+        {
+            return Err(BroadcastError::SubscriberLimit);
+        }
+        if is_new_name {
+            state.broadcast_name_bytes = state.broadcast_name_bytes.saturating_add(name.len());
+        }
         state.next_port = state.next_port.wrapping_add(1).max(1);
         let id = state.next_port;
         state.ports.insert(id, PortState::default());
+        if owner != 0 {
+            state.sub_owners.insert(id, owner);
+        }
         state.channels.entry(name).or_default().push(id);
         Ok(id)
+    }
+
+    /// Whether any subscriber on `name` belongs to a different isolate
+    /// than `owner` (NWT-14 fast path for isolate-local broadcasts).
+    pub fn has_broadcast_remote(&self, name: &str, owner: u64) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.channels.get(name).is_some_and(|ids| {
+            ids.iter()
+                .any(|id| state.sub_owners.get(id).copied().unwrap_or(0) != owner)
+        })
     }
 
     /// Publish a message to up to [`MAX_BROADCAST_SUBSCRIBERS`] subscribers
@@ -927,6 +1208,29 @@ impl WorkerGroupState {
     /// Reserves target queue slots under the lock, clones payloads outside the
     /// group mutex, and then commits deliveries.
     pub fn broadcast_post(&self, name: &str, sender: u64, value: WorkerValue) -> usize {
+        self.broadcast_post_inner(name, sender, None, value)
+    }
+
+    /// Publish a message only to subscribers owned by a different isolate
+    /// than `sender_owner` (native same-isolate filtering; the JS layer
+    /// delivers to same-isolate channels itself).
+    pub fn broadcast_post_owned(
+        &self,
+        name: &str,
+        sender: u64,
+        sender_owner: u64,
+        value: WorkerValue,
+    ) -> usize {
+        self.broadcast_post_inner(name, sender, Some(sender_owner), value)
+    }
+
+    fn broadcast_post_inner(
+        &self,
+        name: &str,
+        sender: u64,
+        sender_owner: Option<u64>,
+        value: WorkerValue,
+    ) -> usize {
         if value.validate().is_err() {
             return 0;
         }
@@ -935,6 +1239,17 @@ impl WorkerGroupState {
         };
         let reserved_ids: Vec<u64> = {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            // Tree-wide queued broadcast bytes already outstanding on this
+            // channel's subscriber queues; never reserve past the cap.
+            // R3 H3: include in-flight reservations (`accounted_bytes`)
+            // so concurrent worker threads cannot overshoot the cap.
+            let mut queued_bytes: usize = state
+                .channels
+                .values()
+                .flatten()
+                .filter_map(|id| state.ports.get(id))
+                .map(|port| port.messages.accounted_bytes())
+                .sum();
             let candidates: Vec<u64> = state
                 .channels
                 .get(name)
@@ -942,16 +1257,25 @@ impl WorkerGroupState {
                     ids.iter()
                         .copied()
                         .filter(|id| *id != sender)
+                        .filter(|id| {
+                            sender_owner.is_none_or(|owner| {
+                                state.sub_owners.get(id).copied().unwrap_or(0) != owner
+                            })
+                        })
                         .take(MAX_BROADCAST_SUBSCRIBERS)
                         .collect()
                 })
                 .unwrap_or_default();
             let mut reserved = Vec::with_capacity(candidates.len());
             for id in candidates {
+                if queued_bytes.saturating_add(msg_bytes) > MAX_BROADCAST_QUEUED_BYTES {
+                    break;
+                }
                 if let Some(port) = state.ports.get_mut(&id)
                     && !port.closed
                     && port.messages.try_reserve_bytes(msg_bytes).is_ok()
                 {
+                    queued_bytes = queued_bytes.saturating_add(msg_bytes);
                     reserved.push(id);
                 }
             }
@@ -1003,6 +1327,9 @@ impl WorkerGroupState {
                 if !port.closed {
                     port.messages.commit_reserved(message, msg_bytes);
                     delivered += 1;
+                    if let Some(wake) = &port.wake {
+                        wake();
+                    }
                 } else {
                     port.messages.release_reserved(msg_bytes);
                 }
@@ -1019,8 +1346,45 @@ impl WorkerGroupState {
         }
         if state.channels.get(name).is_some_and(Vec::is_empty) {
             state.channels.remove(name);
+            state.broadcast_name_bytes = state.broadcast_name_bytes.saturating_sub(name.len());
         }
+        state.sub_owners.remove(&id);
         state.ports.remove(&id);
+    }
+
+    /// Remove every broadcast subscription owned by `owner` (worker-exit
+    /// cleanup). Returns how many subscriptions were reclaimed.
+    pub fn remove_broadcasts_for_owner(&self, owner: u64) -> usize {
+        if owner == 0 {
+            return 0;
+        }
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let stale: Vec<u64> = state
+            .sub_owners
+            .iter()
+            .filter(|(_, token)| **token == owner)
+            .map(|(id, _)| *id)
+            .collect();
+        let removed = stale.len();
+        for id in stale {
+            state.sub_owners.remove(&id);
+            state.ports.remove(&id);
+            for (name, ids) in state.channels.iter_mut() {
+                ids.retain(|item| *item != id);
+                let _ = name;
+            }
+        }
+        let empty: Vec<String> = state
+            .channels
+            .iter()
+            .filter(|(_, ids)| ids.is_empty())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in empty {
+            state.channels.remove(&name);
+            state.broadcast_name_bytes = state.broadcast_name_bytes.saturating_sub(name.len());
+        }
+        removed
     }
 
     /// Set an environment-data entry; `None` removes it.
@@ -1948,6 +2312,91 @@ mod tests {
         // Unsubscribing frees admission headroom again.
         group.broadcast_close("capped", sender);
         assert!(group.subscribe("capped").is_ok());
+    }
+
+    #[test]
+    fn broadcast_owned_post_filters_same_owner_and_owner_sweep_reclaims() {
+        // R2 M1/H3: native owner filtering + worker-exit sweep.
+        let group = WorkerGroupState::new();
+        let sender = group.subscribe_owned("topic", 7).unwrap();
+        let same_isolate = group.subscribe_owned("topic", 7).unwrap();
+        let other_isolate = group.subscribe_owned("topic", 9).unwrap();
+        let delivered = group.broadcast_post_owned("topic", sender, 7, WorkerValue::Bool(true));
+        assert_eq!(delivered, 1, "only the other isolate's subscriber receives");
+        assert!(group.receive_message_on_port(same_isolate).is_none());
+        assert!(group.receive_message_on_port(other_isolate).is_some());
+        // Sweeping owner 9 reclaims its subscription and name budget.
+        assert_eq!(group.remove_broadcasts_for_owner(9), 1);
+        assert!(!group.has_broadcast_subscriber("topic", other_isolate));
+        assert!(group.has_broadcast_subscriber("topic", same_isolate));
+    }
+
+    #[test]
+    fn broadcast_subscribe_caps_distinct_names_and_name_bytes() {
+        let group = WorkerGroupState::new();
+        for index in 0..MAX_BROADCAST_CHANNEL_NAMES {
+            group.subscribe_owned(format!("chan-{index}"), 1).unwrap();
+        }
+        assert_eq!(
+            group.subscribe_owned("one-too-many", 1),
+            Err(BroadcastError::SubscriberLimit)
+        );
+        // Aggregate name bytes: a single huge distinct name over the
+        // remaining budget is rejected at admission.
+        let group2 = WorkerGroupState::new();
+        let huge = "n".repeat(MAX_BROADCAST_NAME_BYTES_TOTAL + 1);
+        assert_eq!(
+            group2.subscribe_owned(huge, 1),
+            Err(BroadcastError::SubscriberLimit)
+        );
+    }
+
+    #[test]
+    fn graph_validate_rejects_bad_view_geometry() {
+        // R2 L1: buffer_node must target an ArrayBuffer node and the
+        // view geometry must fit it with element alignment.
+        let bad_target = WorkerGraph::new(
+            vec![
+                WorkerValue::String("not-a-buffer".into()),
+                WorkerValue::TypedArray {
+                    kind: "Uint8Array".into(),
+                    bytes: Vec::new(),
+                    byte_offset: 0,
+                    byte_length: 1,
+                    buffer_node: Some(0),
+                },
+            ],
+            1,
+        );
+        assert!(bad_target.validate().is_err());
+        let out_of_bounds = WorkerGraph::new(
+            vec![
+                WorkerValue::ArrayBuffer(vec![0u8; 4]),
+                WorkerValue::TypedArray {
+                    kind: "Uint32Array".into(),
+                    bytes: Vec::new(),
+                    byte_offset: 2,
+                    byte_length: 4,
+                    buffer_node: Some(0),
+                },
+            ],
+            1,
+        );
+        assert!(out_of_bounds.validate().is_err());
+        let good = WorkerGraph::new(
+            vec![
+                WorkerValue::ArrayBuffer(vec![0u8; 8]),
+                WorkerValue::TypedArray {
+                    kind: "Uint32Array".into(),
+                    bytes: Vec::new(),
+                    byte_offset: 4,
+                    byte_length: 4,
+                    buffer_node: Some(0),
+                },
+            ],
+            1,
+        );
+        assert!(good.validate().is_ok());
     }
 
     #[test]

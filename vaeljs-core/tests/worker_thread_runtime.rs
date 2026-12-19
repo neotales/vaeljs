@@ -1297,6 +1297,240 @@ mod v8_worker_bridge {
     }
 
     #[test]
+    fn worker_inherits_stdout_sink_and_force_tty() {
+        // NWT-01: worker output (console + process.stdout) stays inside
+        // the embedder's captured sinks, including the forced-TTY policy.
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let mut runtime = Runtime::with_options(
+            RuntimeOptions::new()
+                .with_worker_host(true)
+                .with_stdout(std::sync::Arc::clone(&sink))
+                .with_force_tty(true),
+        )
+        .expect("sink runtime");
+        runtime
+            .run_source(
+                "worker-io-sinks.mjs",
+                r#"
+                import { Worker } from "node:worker_threads";
+                import process from "node:process";
+                const worker = new Worker(`
+                    import { parentPort } from "node:worker_threads";
+                    import process from "node:process";
+                    console.log("marker-from-worker");
+                    parentPort.postMessage(process.stdout.isTTY === true);
+                    parentPort.close();
+                `, { eval: true });
+                const isTty = await new Promise((resolve, reject) => {
+                    worker.once("message", resolve);
+                    worker.once("error", reject);
+                });
+                if (isTty !== true) throw new Error("worker did not inherit force_tty");
+                const code = await new Promise((resolve) => worker.once("exit", resolve));
+                if (code !== 0) throw new Error(`worker exit ${code}`);
+                "#,
+            )
+            .expect("worker io sink inheritance");
+        let captured = sink.lock().unwrap_or_else(|err| err.into_inner());
+        let text = String::from_utf8_lossy(&captured);
+        assert!(
+            text.contains("marker-from-worker"),
+            "worker console output bypassed the embedder sink: {text:?}"
+        );
+    }
+
+    #[test]
+    fn esm_caller_spawns_worker_after_loading_confined_cjs() {
+        // NWT-09: loading a confined CJS module must not poison later
+        // worker spawns from ordinary ESM code (sync or deferred),
+        // while a spawn attempted from inside the CJS module itself
+        // stays denied.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("helper.cjs"),
+            r#"
+            const { Worker } = require("node:worker_threads");
+            exports.value = 42;
+            exports.trySpawn = () => {
+                try {
+                    new Worker("1 + 1", { eval: true });
+                    return "spawned";
+                } catch (error) {
+                    return error && error.code ? error.code : String(error);
+                }
+            };
+            "#,
+        )
+        .expect("write helper cjs");
+        let main = dir.path().join("main.mjs");
+        std::fs::write(
+            &main,
+            r#"
+            import { Worker } from "node:worker_threads";
+            import { createRequire } from "node:module";
+            const requireFn = createRequire(import.meta.url);
+            const helper = requireFn("./helper.cjs");
+            if (helper.value !== 42) throw new Error("helper.cjs did not load");
+            const fromCjs = helper.trySpawn();
+            if (fromCjs !== "ERR_ACCESS_DENIED") {
+                throw new Error("confined CJS spawn not denied: " + fromCjs);
+            }
+            const workerSource = `
+                import { parentPort } from "node:worker_threads";
+                parentPort.postMessage("alive");
+                parentPort.close();
+            `;
+            const first = new Worker(workerSource, { eval: true });
+            const firstMessage = await new Promise((resolve, reject) => {
+                first.once("message", resolve);
+                first.once("error", reject);
+            });
+            if (firstMessage !== "alive") throw new Error("bad first worker message");
+            const firstCode = await new Promise((resolve) => first.once("exit", resolve));
+            if (firstCode !== 0) throw new Error(`first worker exit ${firstCode}`);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            const second = new Worker(workerSource, { eval: true });
+            const secondCode = await new Promise((resolve) => second.once("exit", resolve));
+            if (secondCode !== 0) throw new Error(`second worker exit ${secondCode}`);
+            "#,
+        )
+        .expect("write main mjs");
+        let mut runtime = Runtime::with_options(
+            RuntimeOptions::new()
+                .with_local_cjs_root(dir.path())
+                .with_worker_host(true),
+        )
+        .expect("esm+cjs runtime");
+        runtime
+            .run_file(&main)
+            .expect("ESM spawns after confined CJS load must succeed");
+    }
+
+    #[test]
+    fn confined_cjs_trampoline_vm_and_spoofed_name_spawns_stay_denied() {
+        // R2 C1 (V8): a confined CJS module cannot launder a spawn
+        // through an unconfined ESM trampoline, vm.compileFunction /
+        // vm.runInThisContext code, or a forged function name. The
+        // direct ESM spawn afterwards still succeeds.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("helper.cjs"),
+            r#"
+            const { Worker } = require("node:worker_threads");
+            exports.value = 42;
+            exports.spawnViaEsm = (spawnFn) => {
+                try { spawnFn(); return "spawned"; }
+                catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            exports.trySpawnViaVm = () => {
+                try {
+                    const vm = require("node:vm");
+                    const compiled = vm.compileFunction(
+                        "return new Worker('1 + 1', { eval: true });",
+                        ["Worker"],
+                        { filename: "vm-spawn.mjs" },
+                    );
+                    compiled(Worker);
+                    return "spawned";
+                } catch (error) {
+                    return error && error.code ? error.code : String(error);
+                }
+            };
+            exports.trySpawnViaRunInThisContext = () => {
+                try {
+                    const vm = require("node:vm");
+                    vm.runInThisContext("globalThis.__vaelSpawnProbe = typeof Worker;");
+                    return "spawned";
+                } catch (error) {
+                    return error && error.code ? error.code : String(error);
+                }
+            };
+            const spoof = () => {
+                try { new Worker("1 + 1", { eval: true }); return "spawned"; }
+                catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            Object.defineProperty(spoof, "name", {
+                value: "f (file:///ok.mjs:1:1)\n    at g",
+            });
+            exports.trySpawnSpoofedName = spoof;
+            // R3 C1/C2 (V8): C trampolines and deep ESM recursion.
+            exports.spawnViaMap = (spawnFn) => {
+                try { [0].map(spawnFn); return "spawned"; }
+                catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            exports.spawnViaReflectApply = (spawnFn) => {
+                try { Reflect.apply(spawnFn, null, []); return "spawned"; }
+                catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            exports.spawnViaCall = (spawnFn) => {
+                try { spawnFn.call(null); return "spawned"; }
+                catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            "#,
+        )
+        .expect("write helper cjs");
+        let main = dir.path().join("main.mjs");
+        std::fs::write(
+            &main,
+            r#"
+            import { Worker } from "node:worker_threads";
+            import { createRequire } from "node:module";
+            const requireFn = createRequire(import.meta.url);
+            const helper = requireFn("./helper.cjs");
+            if (helper.value !== 42) throw new Error("helper.cjs did not load");
+            const viaEsm = helper.spawnViaEsm(() => new Worker("1 + 1", { eval: true }));
+            if (viaEsm !== "ERR_ACCESS_DENIED") {
+                throw new Error("ESM trampoline spawn not denied: " + viaEsm);
+            }
+            const viaVm = helper.trySpawnViaVm();
+            if (viaVm !== "ERR_ACCESS_DENIED") {
+                throw new Error("vm.compileFunction spawn not denied: " + viaVm);
+            }
+            const spoofed = helper.trySpawnSpoofedName();
+            if (spoofed !== "ERR_ACCESS_DENIED") {
+                throw new Error("spoofed-name spawn not denied: " + spoofed);
+            }
+            const trampolineSpawn = () => new Worker("1 + 1", { eval: true });
+            const viaMap = helper.spawnViaMap(trampolineSpawn);
+            if (viaMap !== "ERR_ACCESS_DENIED") {
+                throw new Error("[0].map trampoline spawn not denied: " + viaMap);
+            }
+            const viaReflect = helper.spawnViaReflectApply(trampolineSpawn);
+            if (viaReflect !== "ERR_ACCESS_DENIED") {
+                throw new Error("Reflect.apply trampoline spawn not denied: " + viaReflect);
+            }
+            const viaCall = helper.spawnViaCall(trampolineSpawn);
+            if (viaCall !== "ERR_ACCESS_DENIED") {
+                throw new Error(".call trampoline spawn not denied: " + viaCall);
+            }
+            // R3 C1: 130-frame ESM recursion from confined CJS hits
+            // the inspection cap and fails closed.
+            const dive = (n) => {
+                if (n > 0) return dive(n - 1);
+                return helper.spawnViaEsm(() => new Worker("1 + 1", { eval: true }));
+            };
+            const viaDeep = dive(130);
+            if (viaDeep !== "ERR_ACCESS_DENIED") {
+                throw new Error("deep ESM recursion spawn not denied: " + viaDeep);
+            }
+            const worker = new Worker("1 + 1", { eval: true });
+            const code = await new Promise((resolve) => worker.once("exit", resolve));
+            if (code !== 0) throw new Error(`direct ESM spawn exit ${code}`);
+            "#,
+        )
+        .expect("write main mjs");
+        let mut runtime = Runtime::with_options(
+            RuntimeOptions::new()
+                .with_local_cjs_root(dir.path())
+                .with_worker_host(true),
+        )
+        .expect("esm+cjs runtime");
+        runtime
+            .run_file(&main)
+            .expect("confined trampoline/vm/spoof spawns must stay denied; ESM spawn succeeds");
+    }
+
+    #[test]
     fn polluted_object_prototype_get_on_error_event_still_delivers_exit_and_reaps() {
         let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
             .expect("host-enabled runtime");

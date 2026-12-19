@@ -46,6 +46,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -58,11 +59,12 @@ use serde::Deserialize;
 use tokio::sync::Notify;
 
 use vaeljs_node_core::worker_threads::{
-    CloneLimitError, GroupMessageReservation, MAIN_THREAD_ID, MAX_QUEUED_BYTES,
-    MAX_QUEUED_MESSAGES, MAX_WORKER_DEPTH, MAX_WORKER_ENTRY_BYTES, MAX_WORKER_VALUE_BYTES,
-    MAX_WORKER_VALUE_DEPTH, MAX_WORKER_VALUE_NODES, PortMessage, PostError, WorkerBudget,
-    WorkerEntry, WorkerEntryError, WorkerEntryPolicy, WorkerEvent, WorkerGraph, WorkerGroupState,
-    WorkerSpawnError, WorkerValue, resolve_worker_entry,
+    BroadcastError, CloneLimitError, GroupMessageReservation, MAIN_THREAD_ID, MAX_ENV_DATA_BYTES,
+    MAX_ENV_DATA_ENTRIES, MAX_QUEUED_BYTES, MAX_QUEUED_MESSAGES, MAX_WORKER_DEPTH,
+    MAX_WORKER_ENTRY_BYTES, MAX_WORKER_NAME_BYTES, MAX_WORKER_VALUE_BYTES, MAX_WORKER_VALUE_DEPTH,
+    MAX_WORKER_VALUE_NODES, PortMessage, PostError, WorkerBudget, WorkerEntry, WorkerEntryError,
+    WorkerEntryPolicy, WorkerEvent, WorkerGraph, WorkerGroupState, WorkerSpawnError, WorkerValue,
+    resolve_worker_entry,
 };
 
 use crate::error::Error as RuntimeError;
@@ -204,9 +206,13 @@ struct UncaughtError {
     stack: Option<String>,
 }
 
+/// NWT-04: bounded (1024 entries / 1 MiB) environment-data store.
+/// Entries live behind an `Arc` so spawning a worker shares the
+/// parent's snapshot copy-on-write instead of deep-copying it: the
+/// first mutation after a spawn clones the map once.
 #[derive(Clone, Default)]
 struct WorkerEnvironmentData {
-    entries: HashMap<String, WorkerValue>,
+    entries: Arc<HashMap<String, WorkerValue>>,
     total_bytes: usize,
 }
 
@@ -224,21 +230,21 @@ impl WorkerEnvironmentData {
                 .checked_add(entry_bytes)
                 .ok_or(())?
         } else {
-            if self.entries.len() >= MAX_WORKER_VALUE_NODES {
+            if self.entries.len() >= MAX_ENV_DATA_ENTRIES {
                 return Err(());
             }
             self.total_bytes.checked_add(entry_bytes).ok_or(())?
         };
-        if next_total > MAX_WORKER_VALUE_BYTES {
+        if next_total > MAX_ENV_DATA_BYTES {
             return Err(());
         }
-        self.entries.insert(key, value);
+        Arc::make_mut(&mut self.entries).insert(key, value);
         self.total_bytes = next_total;
         Ok(())
     }
 
     fn remove(&mut self, key: &str) {
-        if let Some(old) = self.entries.remove(key) {
+        if let Some(old) = Arc::make_mut(&mut self.entries).remove(key) {
             let old_bytes = key.len().saturating_add(old.encoded_len());
             self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
         }
@@ -249,7 +255,10 @@ struct WorkerRuntimeRole {
     thread_id: u64,
     thread_name: String,
     depth: u32,
-    worker_data: Option<WorkerValue>,
+    /// NWT-03: taken (and dropped) by `install()` as soon as the value
+    /// has been materialized into the worker isolate, instead of being
+    /// retained for the worker's whole life.
+    worker_data: Mutex<Option<WorkerValue>>,
     group: Arc<WorkerGroupState>,
     endpoint: u64,
     shared: Arc<WorkerShared>,
@@ -273,6 +282,19 @@ struct WorkerRuntimeRole {
     /// inside embedder capture.
     stdout: Option<crate::host_bridge::OutputSink>,
     stderr: Option<crate::host_bridge::OutputSink>,
+    /// Parent runtime forced-TTY policy (NWT-01), inherited verbatim.
+    force_tty: Option<bool>,
+    /// Worker `process.argv` (exec path, entry, `options.argv`): built
+    /// by the spawner so the worker never observes the parent's argv
+    /// (NWT-02).
+    script_argv: Vec<String>,
+    /// Worker `process.execArgv`: parent exec argv followed by
+    /// `options.execArgv`, stored for introspection only (the flags are
+    /// never applied to the worker runtime) (NWT-02).
+    exec_argv: Vec<String>,
+    /// Broadcast owner token for this worker isolate, minted at spawn so
+    /// `finish_worker` can sweep its subscriptions from the shared group.
+    broadcast_token: u64,
 }
 
 /// One worker's lifecycle/message event queue.
@@ -567,7 +589,13 @@ impl V8Worker {
         &self,
         value: &WorkerValue,
     ) -> Result<(GroupMessageReservation, Arc<WorkerShared>), PostError> {
-        let reservation = self.group.reserve_message(self.endpoint, value, &[])?;
+        // NWT-06: values reaching here were produced and validated by
+        // the local graph encoder; measure once and reserve with the
+        // precomputed size instead of re-validating and re-measuring.
+        let bytes = value.encoded_len();
+        let reservation = self
+            .group
+            .reserve_message_sized(self.endpoint, bytes, &[])?;
         Ok((reservation, Arc::clone(&self.shared)))
     }
 
@@ -651,6 +679,9 @@ pub fn spawn_worker(
         true,
         None,
         None,
+        None,
+        Vec::new(),
+        Vec::new(),
     )
 }
 
@@ -684,7 +715,29 @@ pub fn spawn_worker_with_policy(
         true,
         None,
         None,
+        None,
+        Vec::new(),
+        Vec::new(),
     )
+}
+
+/// Builds a worker's `process.argv` (NWT-02): `[execPath, entry, ...argv]`,
+/// matching Node (`[worker eval]` for eval workers).
+fn worker_script_argv(entry: &WorkerEntry, argv: Vec<String>) -> Vec<String> {
+    let exec_path = std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "vjs".to_owned());
+    let entry_name = match entry {
+        WorkerEntry::Eval(_) => "[worker eval]".to_owned(),
+        WorkerEntry::File(path) => path.clone(),
+        WorkerEntry::FileUrl(url) | WorkerEntry::DataUrl(url) => url.clone(),
+        WorkerEntry::Remote(url) | WorkerEntry::Npm(url) => url.clone(),
+    };
+    let mut script_argv = Vec::with_capacity(argv.len() + 2);
+    script_argv.push(exec_path);
+    script_argv.push(entry_name);
+    script_argv.extend(argv);
+    script_argv
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -700,10 +753,16 @@ fn spawn_worker_inner(
     ffi_allowed: bool,
     stdout: Option<crate::host_bridge::OutputSink>,
     stderr: Option<crate::host_bridge::OutputSink>,
+    force_tty: Option<bool>,
+    argv: Vec<String>,
+    exec_argv: Vec<String>,
 ) -> Result<V8Worker, WorkerSpawnError> {
     if options.depth == 0 || options.depth > MAX_WORKER_DEPTH {
         return Err(WorkerSpawnError::DepthExceeded);
     }
+    // NWT-02: the worker's process.argv never leaks the parent's command
+    // line; it is [execPath, entry, ...options.argv] like Node.
+    let script_argv = worker_script_argv(&options.entry, argv);
     options.memory_limit = options
         .memory_limit
         .map(crate::runtime::effective_v8_memory_limit);
@@ -714,16 +773,22 @@ fn spawn_worker_inner(
     let delivery = WorkerDelivery::new();
     let shared = Arc::new(WorkerShared::default());
     let thread_name = options.name.clone();
+    let broadcast_token = next_broadcast_token();
     let slot = match budget.spawn_reserved(reservation, options.depth, {
         let group = Arc::clone(&group);
         let delivery = Arc::clone(&delivery);
         let shared = Arc::clone(&shared);
         move |context| {
+            // NWT-03: move workerData into the role (taken at install
+            // time) instead of cloning it, and leave only an Undefined
+            // placeholder in the long-lived spawn options.
+            let mut options = options;
+            let worker_data = std::mem::replace(&mut options.worker_data, WorkerValue::Undefined);
             let role = Arc::new(WorkerRuntimeRole {
                 thread_id: context.thread_id,
                 thread_name: thread_name.clone(),
                 depth: context.depth,
-                worker_data: Some(options.worker_data.clone()),
+                worker_data: Mutex::new(Some(worker_data)),
                 group,
                 endpoint: worker_endpoint,
                 shared,
@@ -743,6 +808,10 @@ fn spawn_worker_inner(
                 ffi_allowed,
                 stdout,
                 stderr,
+                force_tty,
+                script_argv,
+                exec_argv,
+                broadcast_token,
             });
             run_worker_thread(role, options);
         }
@@ -831,6 +900,10 @@ fn finish_worker(role: &WorkerRuntimeRole) {
         .unwrap_or_else(|err| err.into_inner()) = None;
     role.shared.closed.store(true, Ordering::Release);
     role.shared.unref.notify_one();
+    // R2 H3: reclaim every broadcast subscription this isolate owned so
+    // a dead worker cannot reserve tree-wide name/subscriber budget or
+    // accumulate queued broadcasts forever.
+    role.group.remove_broadcasts_for_owner(role.broadcast_token);
     role.group.close_port(role.endpoint);
 }
 
@@ -918,6 +991,14 @@ fn run_worker_inner(role: &WorkerRuntimeRole, options: &V8WorkerSpawn) -> Result
         runtime_options = runtime_options.with_memory_limit(limit);
     }
     runtime_options = runtime_options.with_output_sinks(role.stdout.clone(), role.stderr.clone());
+    // NWT-01/NWT-02: inherit the embedder's forced-TTY policy and the
+    // worker argv/execArgv decided at spawn time.
+    if let Some(force_tty) = role.force_tty {
+        runtime_options = runtime_options.with_force_tty(force_tty);
+    }
+    runtime_options = runtime_options
+        .with_script_argv(role.script_argv.clone())
+        .with_exec_argv(role.exec_argv.clone());
     runtime_options = runtime_options.with_worker_termination(role.shared.termination.clone());
     let mut runtime = Runtime::with_options(runtime_options).map_err(RunFailure::from)?;
     *role
@@ -1074,6 +1155,98 @@ pub(crate) struct WorkerHostState {
     environment: WorkerEnvironmentData,
     blocked_builtins: Vec<String>,
     ffi_allowed: bool,
+    /// This isolate's broadcast subscriptions (NWT-14): subscription id
+    /// -> (channel name, wakeup). Presence in this map is the ownership
+    /// proof for post/receive/close ops in this isolate.
+    broadcast_notifies: RefCell<HashMap<u64, (String, Arc<Notify>)>>,
+    /// This isolate's broadcast owner token (NWT-14); unique per
+    /// WorkerHostState instance.
+    broadcast_token: u64,
+    /// R3 H2-B: boot-captured intrinsic `RegExp.prototype` flag
+    /// getters, in `REGEXP_FLAG_PROPS` order.
+    regexp_flag_getters: [Option<v8::Global<v8::Function>>; 8],
+}
+
+/// R3 H2-B: the eight `RegExp.prototype` flag accessors, in wire order.
+const REGEXP_FLAG_PROPS: [(&str, char); 8] = [
+    ("hasIndices", 'd'),
+    ("global", 'g'),
+    ("ignoreCase", 'i'),
+    ("multiline", 'm'),
+    ("dotAll", 's'),
+    ("unicode", 'u'),
+    ("unicodeSets", 'v'),
+    ("sticky", 'y'),
+];
+
+/// Captures the intrinsic `RegExp.prototype` flag getters from the
+/// current realm's descriptors. Called during bootstrap (`install`)
+/// before guest code can tamper with prototypes; the returned handles
+/// are later invoked directly on `RegExp` receivers, so no prototype
+/// walk, proxy hazard, or mutable-prototype spoofing is possible at
+/// clone time.
+fn capture_regexp_flag_getters(
+    scope: &mut v8::PinScope<'_, '_>,
+) -> [Option<v8::Global<v8::Function>>; 8] {
+    let mut out: [Option<v8::Global<v8::Function>>; 8] = std::array::from_fn(|_| None);
+    v8::tc_scope!(let tc, scope);
+    let context = tc.get_current_context();
+    let global = context.global(tc);
+    let Some(reg_exp_key) = v8::String::new(tc, "RegExp") else {
+        return out;
+    };
+    let Some(reg_exp_value) = global.get(tc, reg_exp_key.into()) else {
+        return out;
+    };
+    let Ok(reg_exp_ctor) = v8::Local::<v8::Object>::try_from(reg_exp_value) else {
+        return out;
+    };
+    let Some(proto_key) = v8::String::new(tc, "prototype") else {
+        return out;
+    };
+    let Some(proto_value) = reg_exp_ctor.get(tc, proto_key.into()) else {
+        return out;
+    };
+    let Ok(proto) = v8::Local::<v8::Object>::try_from(proto_value) else {
+        return out;
+    };
+    let get_key = v8::String::new(tc, "get");
+    for (index, (prop, _letter)) in REGEXP_FLAG_PROPS.iter().enumerate() {
+        let Some(get_key) = get_key else { break };
+        let Some(prop_key) = v8::String::new(tc, prop) else {
+            continue;
+        };
+        let Some(descriptor) = proto.get_own_property_descriptor(tc, prop_key.into()) else {
+            continue;
+        };
+        let Ok(descriptor) = v8::Local::<v8::Object>::try_from(descriptor) else {
+            continue;
+        };
+        let Some(getter_value) = descriptor.get(tc, get_key.into()) else {
+            continue;
+        };
+        let Ok(func) = v8::Local::<v8::Function>::try_from(getter_value) else {
+            continue;
+        };
+        out[index] = Some(v8::Global::new(tc, func));
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+    out
+}
+
+static NEXT_BROADCAST_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_broadcast_token() -> u64 {
+    NEXT_BROADCAST_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Drop for WorkerHostState {
+    fn drop(&mut self) {
+        // R2 H3: an isolate's subscriptions must not outlive it.
+        self.group.remove_broadcasts_for_owner(self.broadcast_token);
+    }
 }
 
 pub(crate) fn web_fetch_limits(
@@ -1108,6 +1281,15 @@ pub(crate) fn install(js: &mut deno_core::JsRuntime) -> Result<(), String> {
             ffi_allowed: false,
         });
     let role = current_role();
+    // R3 H2-B: capture RegExp flag getters at bootstrap, before guest
+    // code runs in this isolate.
+    let regexp_flag_getters = {
+        let context = js.main_context();
+        v8::scope!(let scope, js.v8_isolate());
+        let context_local = v8::Local::new(scope, context);
+        let scope = &mut v8::ContextScope::new(scope, context_local);
+        capture_regexp_flag_getters(scope)
+    };
     {
         let state = js.op_state();
         let mut state = state.borrow_mut();
@@ -1138,6 +1320,11 @@ pub(crate) fn install(js: &mut deno_core::JsRuntime) -> Result<(), String> {
                     |r| r.blocked_builtins.clone(),
                 ),
                 ffi_allowed: role.as_ref().map_or(config.ffi_allowed, |r| r.ffi_allowed),
+                broadcast_notifies: RefCell::new(HashMap::new()),
+                broadcast_token: role
+                    .as_ref()
+                    .map_or_else(next_broadcast_token, |role| role.broadcast_token),
+                regexp_flag_getters,
             });
         }
     }
@@ -1191,10 +1378,17 @@ pub(crate) fn install(js: &mut deno_core::JsRuntime) -> Result<(), String> {
     );
     js.execute_script("<vaeljs:worker-threads-host>", script)
         .map_err(|err| err.to_string())?;
-    if let Some(role) = role
-        && let Some(worker_data) = role.worker_data.as_ref()
-    {
-        install_worker_data(js, worker_data)?;
+    if let Some(role) = role {
+        // NWT-03: take (release) the Rust copy now that it is installed
+        // into the isolate; the role must not retain it for its lifetime.
+        let worker_data = role
+            .worker_data
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(worker_data) = worker_data {
+            install_worker_data(js, &worker_data)?;
+        }
     }
     Ok(())
 }
@@ -1239,6 +1433,25 @@ struct SpawnDescriptor {
     memory_limit_bytes: Option<u64>,
     #[serde(default)]
     env: HashMap<String, String>,
+    /// `options.argv` tail appended after `[execPath, entry]` (NWT-02).
+    #[serde(default)]
+    argv: Vec<String>,
+    /// `options.execArgv` appended after the parent exec argv (NWT-02).
+    #[serde(default, rename = "execArgv")]
+    exec_argv: Vec<String>,
+}
+
+/// Bounds for worker `argv`/`execArgv` arrays (NWT-02).
+const MAX_WORKER_ARGV_ENTRIES: usize = 1024;
+const MAX_WORKER_ARGV_BYTES: usize = 1024 * 1024;
+
+fn worker_argv_within_limits(argv: &[String], exec_argv: &[String]) -> bool {
+    argv.len().saturating_add(exec_argv.len()) <= MAX_WORKER_ARGV_ENTRIES
+        && argv
+            .iter()
+            .chain(exec_argv.iter())
+            .try_fold(0usize, |sum, item| sum.checked_add(item.len()))
+            .is_some_and(|total| total <= MAX_WORKER_ARGV_BYTES)
 }
 
 fn bridge_error_object<'s>(
@@ -1447,12 +1660,6 @@ fn read_truncated_utf8(
     out
 }
 
-fn is_untrusted_frame_script(name: &str) -> bool {
-    matches!(name, "" | "undefined" | "<input>" | "eval_script")
-        || name.starts_with("<vaeljs:")
-        || name.starts_with("npm://")
-}
-
 fn caller_is_confined(scope: &mut v8::PinScope<'_, '_>, state: &OpState) -> bool {
     const MAX_STACK_FRAMES: usize = 128;
     let policy = state.try_borrow::<std::rc::Rc<crate::npm_cjs::NpmCjsPolicy>>();
@@ -1460,17 +1667,35 @@ fn caller_is_confined(scope: &mut v8::PinScope<'_, '_>, state: &OpState) -> bool
     let has_confined =
         policy.is_some_and(|p| p.require_esm_scope().has_confined()) || has_local_cjs;
     let Some(trace) = v8::StackTrace::current_stack_trace(scope, MAX_STACK_FRAMES) else {
-        return true;
+        return has_confined;
     };
     let count = trace.get_frame_count();
-    if count == 0 && has_confined {
+    if count == 0 {
+        return has_confined;
+    }
+    // R2 C1: scan EVERY frame. Deciding on the first non-internal frame
+    // let a confined CJS module (or require(esm) graph) launder the
+    // spawn through an unconfined ESM trampoline, vm.runInThisContext /
+    // vm.compileFunction code, or a helper in an ordinary ESM file:
+    // the trampoline frame looked benign and stopped the walk before
+    // the confined caller below it. Internal bootstrap frames
+    // (`<vaeljs:*>`, `vael-npm-cjs:*`, `node:`) are skipped; a spawn is
+    // denied when ANY remaining frame is confined, eval-origin, or
+    // classified untrusted by the shared cjs_caller rules. A stack with
+    // no external frame at all still fails closed once any confined
+    // module has loaded, and ordinary ESM spawns (sync or deferred)
+    // still succeed after a confined CJS module merely loaded.
+    // R3 C1: a stack at/over the inspection cap may hide a confined
+    // frame below the window (e.g. 130-frame ESM recursion launched
+    // from confined CJS); fail closed whenever confinement is armed.
+    if count >= MAX_STACK_FRAMES && has_confined {
         return true;
     }
     let inspect = count.min(MAX_STACK_FRAMES);
-    let mut saw_non_internal = false;
+    let mut saw_external = false;
     for index in 0..inspect {
         let Some(frame) = trace.get_frame(scope, index) else {
-            return true;
+            continue;
         };
         if frame.is_wasm() {
             return true;
@@ -1478,51 +1703,69 @@ fn caller_is_confined(scope: &mut v8::PinScope<'_, '_>, state: &OpState) -> bool
         let script_name = frame
             .get_script_name(scope)
             .map(|s| s.to_rust_string_lossy(scope));
-        match script_name.as_deref() {
-            Some("<vaeljs:npm-cjs>") => return true,
-            Some(name)
-                if !frame.is_eval()
-                    && (name == "<vaeljs:worker-threads-host>"
-                        || name == "<vaeljs:node>"
-                        || name == "<vaeljs:node-globals>"
-                        || name.starts_with("ext:")) =>
-            {
+        let Some(name) = script_name.as_deref() else {
+            // Unnamed frames are the host installer (not eval: skip) or
+            // eval-compiled bodies such as confined CJS modules (eval
+            // with no script name: fail closed when any confined module
+            // has loaded).
+            if frame.is_eval() && has_confined {
+                return true;
+            }
+            continue;
+        };
+        if name == "<vaeljs:npm-cjs>" {
+            return true;
+        }
+        if vaeljs_node_core::cjs_caller::is_internal_frame(name) {
+            continue;
+        }
+        // R3 C1: empty names carry no provenance and must not mark the
+        // stack as external before the eval/npm checks below.
+        if name.is_empty() {
+            if frame.is_eval() && has_confined {
+                return true;
+            }
+            continue;
+        }
+        saw_external = true;
+        if policy.is_some_and(|p| p.require_esm_scope().confines(name)) {
+            return true;
+        }
+        // R3 C1: unify npm:// handling before the eval branch so an
+        // eval-origin npm:// frame cannot `continue` past the guard.
+        if has_confined && name.starts_with("npm://") {
+            return true;
+        }
+        if vaeljs_node_core::cjs_caller::is_untrusted_frame(name) {
+            return true;
+        }
+        if frame.is_eval() {
+            // npm:// ESM modules are reported eval-origin by V8 module
+            // compilation even without confinement; keep scanning so a
+            // confined frame below still denies, but do not trust the
+            // eval mark alone for them.
+            if name.starts_with("npm://") {
                 continue;
             }
-            Some(name) => {
-                saw_non_internal = true;
-                if policy.is_some_and(|p| p.require_esm_scope().confines(name)) {
-                    return true;
-                }
-                if name.starts_with("npm://") && has_confined {
-                    return true;
-                }
-                if has_confined && (frame.is_eval() || is_untrusted_frame_script(name)) {
-                    return true;
-                }
-            }
-            None => {
-                saw_non_internal = true;
-                if has_confined {
-                    return true;
-                }
-            }
+            return true;
         }
     }
-    has_confined && (count >= MAX_STACK_FRAMES || !saw_non_internal)
+    if saw_external { false } else { has_confined }
 }
 
-#[op2]
+#[op2(reentrant)]
 fn op_vael_worker_spawn<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
-    state: &mut OpState,
+    state: Rc<RefCell<OpState>>,
     specifier_val: v8::Local<'s, v8::Value>,
     eval: bool,
     options_json_val: v8::Local<'s, v8::Value>,
     worker_data: v8::Local<'s, v8::Value>,
     transfer_list: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    if caller_is_confined(scope, state) {
+    // Reentrant (R2 H2): graph encoding below can run guest getters that
+    // re-enter ops; no OpState borrow is held across it.
+    if caller_is_confined(scope, &state.borrow()) {
         return bridge_error_object(
             scope,
             "Error",
@@ -1565,6 +1808,26 @@ fn op_vael_worker_spawn<'s, 'i>(
             );
         }
     };
+    // NWT-05: cap the worker name at the same 4 KiB bound as Lite.
+    if descriptor.name.len() > MAX_WORKER_NAME_BYTES {
+        return bridge_error_object(
+            scope,
+            "RangeError",
+            Some("ERR_OUT_OF_RANGE"),
+            "RangeError",
+            "Worker name exceeds supported limits",
+        );
+    }
+    // NWT-02: bound options.argv / options.execArgv.
+    if !worker_argv_within_limits(&descriptor.argv, &descriptor.exec_argv) {
+        return bridge_error_object(
+            scope,
+            "RangeError",
+            Some("ERR_OUT_OF_RANGE"),
+            "RangeError",
+            "Worker argv exceeds supported limits",
+        );
+    }
     if descriptor.env.len() > MAX_WORKER_VALUE_NODES
         || descriptor
             .env
@@ -1592,9 +1855,10 @@ fn op_vael_worker_spawn<'s, 'i>(
         );
     }
     let role = current_role();
-    let policy = role
-        .as_ref()
-        .map_or_else(|| default_entry_policy(state), |role| role.entry_policy);
+    let policy = role.as_ref().map_or_else(
+        || default_entry_policy(&state.borrow()),
+        |role| role.entry_policy,
+    );
     let entry = match resolve_worker_entry(&specifier, eval, policy) {
         Ok(entry) => entry,
         Err(error) => {
@@ -1619,10 +1883,39 @@ fn op_vael_worker_spawn<'s, 'i>(
         return bridge_clone_error(scope, err);
     }
 
-    let (parent_stdout, parent_stderr) = state
-        .try_borrow::<crate::host_bridge::HostIoSinks>()
-        .map(|sinks| (sinks.stdout.clone(), sinks.stderr.clone()))
-        .unwrap_or((None, None));
+    let (parent_stdout, parent_stderr, parent_force_tty) = {
+        let borrowed = state.borrow();
+        borrowed
+            .try_borrow::<crate::host_bridge::HostIoSinks>()
+            .map(|sinks| (sinks.stdout.clone(), sinks.stderr.clone(), sinks.force_tty))
+            .unwrap_or((None, None, None))
+    };
+    // NWT-02: the worker's execArgv is the parent's followed by
+    // options.execArgv (introspection only; flags are never applied).
+    let parent_exec_argv = {
+        let borrowed = state.borrow();
+        borrowed
+            .try_borrow::<crate::runtime::ScriptExecArgv>()
+            .map_or_else(Vec::new, |argv| argv.0.clone())
+    };
+    let mut worker_exec_argv = parent_exec_argv;
+    worker_exec_argv.extend(descriptor.exec_argv.iter().cloned());
+    // R2 L2: the merged parent+option execArgv must itself stay within
+    // the entry/byte caps across nested workers.
+    if worker_exec_argv.len() > MAX_WORKER_ARGV_ENTRIES
+        || worker_exec_argv
+            .iter()
+            .try_fold(0usize, |sum, item| sum.checked_add(item.len()))
+            .is_none_or(|bytes| bytes > MAX_WORKER_ARGV_BYTES)
+    {
+        return bridge_error_object(
+            scope,
+            "RangeError",
+            Some("ERR_OUT_OF_RANGE"),
+            "RangeError",
+            "Worker argv exceeds supported limits",
+        );
+    }
     let (
         budget,
         group,
@@ -1636,7 +1929,8 @@ fn op_vael_worker_spawn<'s, 'i>(
         blocked_builtins,
         ffi_allowed,
     ) = {
-        let host = match state.try_borrow::<WorkerHostState>() {
+        let borrowed = state.borrow();
+        let host = match borrowed.try_borrow::<WorkerHostState>() {
             Some(host) => host,
             None => {
                 return bridge_error_object(
@@ -1721,6 +2015,9 @@ fn op_vael_worker_spawn<'s, 'i>(
         ffi_allowed,
         parent_stdout,
         parent_stderr,
+        parent_force_tty,
+        descriptor.argv,
+        worker_exec_argv,
     ) {
         Ok(mut worker) => {
             let thread_id = worker.thread_id();
@@ -1744,7 +2041,11 @@ fn op_vael_worker_spawn<'s, 'i>(
                 let _ = worker.shutdown();
                 return bridge_clone_error(scope, err);
             }
-            let Some(host) = state.try_borrow::<WorkerHostState>() else {
+            let host_present = {
+                let borrowed = state.borrow();
+                borrowed.try_borrow::<WorkerHostState>().is_some()
+            };
+            if !host_present {
                 let _ = worker.shutdown();
                 return bridge_error_object(
                     scope,
@@ -1753,8 +2054,14 @@ fn op_vael_worker_spawn<'s, 'i>(
                     "Error",
                     "worker host is not installed",
                 );
-            };
-            host.workers.borrow_mut().insert(thread_id, worker);
+            }
+            {
+                let borrowed = state.borrow();
+                let host = borrowed
+                    .try_borrow::<WorkerHostState>()
+                    .expect("host presence checked above");
+                host.workers.borrow_mut().insert(thread_id, worker);
+            }
             object.into()
         }
         Err(error) => bridge_error_object(
@@ -1801,14 +2108,16 @@ fn spawn_error_message(error: WorkerSpawnError) -> &'static str {
     }
 }
 
-#[op2]
+#[op2(reentrant)]
 fn op_vael_worker_post<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
-    state: &mut OpState,
+    state: Rc<RefCell<OpState>>,
     #[smi] id: u32,
     value: v8::Local<'s, v8::Value>,
     transfer_list: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    // Reentrant (R2 H2): encoding runs guest getters; OpState is only
+    // borrowed after encoding finishes.
     let captured_transfers = match capture_transfer_list(scope, transfer_list) {
         Ok(list) => list,
         Err(err) => return bridge_clone_error(scope, err),
@@ -1821,7 +2130,8 @@ fn op_vael_worker_post<'s, 'i>(
         return bridge_clone_error(scope, err);
     }
     let reservation = {
-        let host = match state.try_borrow::<WorkerHostState>() {
+        let borrowed = state.borrow();
+        let host = match borrowed.try_borrow::<WorkerHostState>() {
             Some(host) => host,
             None => {
                 return bridge_error_object(
@@ -1917,21 +2227,27 @@ fn op_vael_worker_recv<'s, 'i>(
 }
 
 fn release_host_worker(host: &WorkerHostState, id: u32) -> bool {
-    let mut workers = host.workers.borrow_mut();
-    let key = u64::from(id);
-    let can_release = workers
-        .get(&key)
-        .is_some_and(|worker| worker.delivery.is_closed() || worker.is_finished());
-    if !can_release {
+    // NWT-16: end the RefCell borrow before dropping the owned worker
+    // (whose drop joins the worker thread), so a stalled join cannot
+    // block every other worker op on this isolate.
+    let worker = {
+        let mut workers = host.workers.borrow_mut();
+        let key = u64::from(id);
+        let can_release = workers
+            .get(&key)
+            .is_some_and(|worker| worker.delivery.is_closed() || worker.is_finished());
+        if !can_release {
+            return false;
+        }
+        workers.remove(&key)
+    };
+    let Some(worker) = worker else {
         return false;
-    }
-    if let Some(worker) = workers.remove(&key) {
-        worker.shared.released.store(true, Ordering::Release);
-        worker.shared.unref.notify_one();
-        true
-    } else {
-        false
-    }
+    };
+    worker.shared.released.store(true, Ordering::Release);
+    worker.shared.unref.notify_one();
+    drop(worker);
+    true
 }
 
 #[op2(fast)]
@@ -2076,12 +2392,19 @@ fn op_vael_worker_set_ref(state: &mut OpState, #[smi] id: u32, is_ref: bool) -> 
 // worker-side parentPort ops
 // ---------------------------------------------------------------------------
 
-#[op2]
+#[op2(reentrant)]
 fn op_vael_worker_parent_post<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<RefCell<OpState>>,
     value: v8::Local<'s, v8::Value>,
     transfer_list: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    // R3 H2-A: reentrant because graph encoding below can run guest
+    // getters that re-enter ops (e.g. `console.log` or another
+    // parentPort.postMessage). No OpState borrow is held across
+    // `capture_transfer_list` / `worker_graph_from_v8`; the state
+    // handle is taken only to satisfy the reentrant-op contract.
+    drop(state);
     let Some(role) = current_role() else {
         return bridge_error_object(
             scope,
@@ -2110,6 +2433,18 @@ fn op_vael_worker_parent_post<'s, 'i>(
     };
     if let Err(err) = captured_transfers.verify_ready(scope) {
         return bridge_clone_error(scope, err);
+    }
+    // R3 H2-A: guest getters above may have closed/terminated this
+    // worker re-entrantly; re-check before reserving/committing so a
+    // post that raced a close cannot enqueue into a dead delivery.
+    if role.shared.closed.load(Ordering::Acquire) || role.termination.is_terminated() {
+        return bridge_error_object(
+            scope,
+            "Error",
+            Some("ERR_CLOSED_MESSAGE_PORT"),
+            "Error",
+            "parentPort is closed",
+        );
     }
     let Some(reservation) = role.delivery.reserve_message(value.encoded_len()) else {
         return bridge_error_object(
@@ -2235,17 +2570,20 @@ fn op_vael_worker_parent_close() -> bool {
     true
 }
 
-#[op2]
+#[op2(reentrant)]
 fn op_vael_worker_env_set<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
-    state: &mut OpState,
+    state: Rc<RefCell<OpState>>,
     key_val: v8::Local<'s, v8::Value>,
     value: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    // R2 H2/M4: key and value are bounded to the 1 MiB environment cap
+    // during read/encode, and no OpState borrow is held while guest
+    // getters may run during encoding.
     let key = match read_bounded_v8_string(
         scope,
         key_val,
-        MAX_WORKER_VALUE_BYTES,
+        MAX_ENV_DATA_BYTES,
         "Worker environment key must be a string",
         "ERR_OUT_OF_RANGE",
         "Worker environment data exceeds supported limits",
@@ -2253,9 +2591,21 @@ fn op_vael_worker_env_set<'s, 'i>(
         Ok(key) => key,
         Err(err) => return bridge_clone_error(scope, err),
     };
-    let value = match worker_graph_from_v8(scope, value).map(wrap_wire_value) {
+    let value = match worker_graph_from_v8_with_limit(scope, value, MAX_ENV_DATA_BYTES)
+        .map(wrap_wire_value)
+    {
         Ok(value) => value,
-        Err(err) => return bridge_clone_error(scope, err),
+        Err(mut err) => {
+            // R2 M4: hitting the 1 MiB encode budget is a range error,
+            // not a data-clone error.
+            if err.message.contains("maximum payload size") {
+                err = ValueCloneError::range_error(
+                    "ERR_OUT_OF_RANGE",
+                    "Worker environment data exceeds supported limits",
+                );
+            }
+            return bridge_clone_error(scope, err);
+        }
     };
     let result = if let Some(role) = current_role() {
         let mut environment = role
@@ -2263,16 +2613,20 @@ fn op_vael_worker_env_set<'s, 'i>(
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         environment.insert(key, value)
-    } else if let Some(host) = state.try_borrow_mut::<WorkerHostState>() {
-        host.environment.insert(key, value)
     } else {
-        return bridge_error_object(
-            scope,
-            "Error",
-            Some("ERR_WORKER_INIT_FAILED"),
-            "Error",
-            "worker host is not installed",
-        );
+        let mut borrowed = state.borrow_mut();
+        match borrowed.try_borrow_mut::<WorkerHostState>() {
+            Some(host) => host.environment.insert(key, value),
+            None => {
+                return bridge_error_object(
+                    scope,
+                    "Error",
+                    Some("ERR_WORKER_INIT_FAILED"),
+                    "Error",
+                    "worker host is not installed",
+                );
+            }
+        }
     };
     if result.is_err() {
         return bridge_error_object(
@@ -2297,7 +2651,7 @@ fn op_vael_worker_env_delete<'s, 'i>(
     let Ok(key_str) = v8::Local::<v8::String>::try_from(key_val) else {
         return false;
     };
-    if key_str.utf8_length(scope) > MAX_WORKER_VALUE_BYTES {
+    if key_str.utf8_length(scope) > MAX_ENV_DATA_BYTES {
         return false;
     }
     let key = key_str.to_rust_string_lossy(scope);
@@ -2323,7 +2677,7 @@ fn op_vael_worker_env_get<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let value = (|| {
         let key_str = v8::Local::<v8::String>::try_from(key_val).ok()?;
-        if key_str.utf8_length(scope) > MAX_WORKER_VALUE_BYTES {
+        if key_str.utf8_length(scope) > MAX_ENV_DATA_BYTES {
             return None;
         }
         let key = key_str.to_rust_string_lossy(scope);
@@ -2364,6 +2718,301 @@ fn op_vael_worker_env_get<'s, 'i>(
         ),
     }
     object.into()
+}
+
+// ---------------------------------------------------------------------------
+// Cross-isolate BroadcastChannel (NWT-14)
+//
+// Subscriptions live in the shared WorkerGroupState (the same table the
+// Rust broadcast API uses); each isolate only ever touches subscriptions
+// it created itself (tracked in WorkerHostState::broadcast_notifies).
+// ---------------------------------------------------------------------------
+
+fn broadcast_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Result<String, ValueCloneError> {
+    read_bounded_v8_string(
+        scope,
+        value,
+        16 * 1024 * 1024,
+        "BroadcastChannel name must be a string",
+        "ERR_OUT_OF_RANGE",
+        "BroadcastChannel name exceeds supported limits",
+    )
+}
+
+#[op2]
+fn op_vael_broadcast_subscribe<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    name_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let name = match broadcast_name(scope, name_val) {
+        Ok(name) => name,
+        Err(err) => return bridge_clone_error(scope, err),
+    };
+    let Some(host) = state.try_borrow::<WorkerHostState>() else {
+        return bridge_error_object(
+            scope,
+            "Error",
+            Some("ERR_WORKER_INIT_FAILED"),
+            "Error",
+            "worker host is not installed",
+        );
+    };
+    match host
+        .group
+        .subscribe_owned(name.clone(), host.broadcast_token)
+    {
+        Ok(id) => {
+            let notify = Arc::new(Notify::new());
+            let wake_notify = Arc::clone(&notify);
+            host.group.set_port_wake(
+                id,
+                Box::new(move || {
+                    wake_notify.notify_one();
+                }),
+            );
+            host.broadcast_notifies
+                .borrow_mut()
+                .insert(id, (name, notify));
+            let object = null_object(scope);
+            set_number(scope, object, "id", id as f64);
+            object.into()
+        }
+        Err(BroadcastError::SubscriberLimit) => bridge_error_object(
+            scope,
+            "Error",
+            Some("ERR_WORKER_MESSAGE_QUEUE_FULL"),
+            "Error",
+            "BroadcastChannel subscriber limit exceeded",
+        ),
+    }
+}
+
+/// Validates a broadcast subscription id arriving as a JS number (R2 L3:
+/// ids are u64 in the group table, so they cross the op boundary as
+/// validated safe-integer f64 values instead of truncating smi u32s).
+fn broadcast_id(id: f64) -> Option<u64> {
+    if id.is_finite() && id >= 0.0 && id.fract() == 0.0 && id <= 9_007_199_254_740_991.0 {
+        Some(id as u64)
+    } else {
+        None
+    }
+}
+
+#[op2(fast)]
+fn op_vael_broadcast_has_remote<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    name_val: v8::Local<'s, v8::Value>,
+) -> bool {
+    // Bounded read before allocating a Rust String (R2 M4).
+    let Ok(name) = broadcast_name(scope, name_val) else {
+        return false;
+    };
+    let Some(host) = state.try_borrow::<WorkerHostState>() else {
+        return false;
+    };
+    host.group.has_broadcast_remote(&name, host.broadcast_token)
+}
+
+#[op2(reentrant)]
+fn op_vael_broadcast_post<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<RefCell<OpState>>,
+    name_val: v8::Local<'s, v8::Value>,
+    id: f64,
+    value: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    // R2 H2: reentrant op. Ownership is checked, ALL OpState borrows are
+    // dropped before graph encoding (guest getters may re-enter ops,
+    // including bc.close()/bc.postMessage()/console.log), then ownership
+    // is re-checked after encoding before publishing (closes the TOCTOU
+    // where a getter closed the channel mid-encode).
+    let name = match broadcast_name(scope, name_val) {
+        Ok(name) => name,
+        Err(err) => return bridge_clone_error(scope, err),
+    };
+    let Some(id) = broadcast_id(id) else {
+        return bridge_error_object(
+            scope,
+            "TypeError",
+            Some("ERR_INVALID_ARG_VALUE"),
+            "TypeError",
+            "Invalid broadcast subscription",
+        );
+    };
+    let (group, token) = {
+        let borrowed = state.borrow();
+        let Some(host) = borrowed.try_borrow::<WorkerHostState>() else {
+            return bridge_error_object(
+                scope,
+                "Error",
+                Some("ERR_WORKER_INIT_FAILED"),
+                "Error",
+                "worker host is not installed",
+            );
+        };
+        let own = host
+            .broadcast_notifies
+            .borrow()
+            .get(&id)
+            .is_some_and(|(own_name, _)| own_name == &name);
+        if !own {
+            return bridge_error_object(
+                scope,
+                "TypeError",
+                Some("ERR_INVALID_ARG_VALUE"),
+                "TypeError",
+                "Invalid broadcast subscription",
+            );
+        }
+        (Arc::clone(&host.group), host.broadcast_token)
+    };
+    let graph = match worker_graph_from_v8(scope, value).map(wrap_wire_value) {
+        Ok(value) => value,
+        Err(err) => return bridge_clone_error(scope, err),
+    };
+    let still_own = {
+        let borrowed = state.borrow();
+        borrowed
+            .try_borrow::<WorkerHostState>()
+            .is_some_and(|host| {
+                host.broadcast_notifies
+                    .borrow()
+                    .get(&id)
+                    .is_some_and(|(own_name, _)| own_name == &name)
+            })
+    };
+    if !still_own {
+        return bridge_error_object(
+            scope,
+            "TypeError",
+            Some("ERR_INVALID_ARG_VALUE"),
+            "TypeError",
+            "Invalid broadcast subscription",
+        );
+    }
+    // Native owner filtering: same-isolate delivery is the JS layer's
+    // job; the group only fans out to other isolates' subscriptions.
+    let delivered = group.broadcast_post_owned(&name, id, token, graph);
+    let object = null_object(scope);
+    set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+    set_number(scope, object, "delivered", delivered as f64);
+    object.into()
+}
+
+#[op2]
+async fn op_vael_broadcast_next(state: std::rc::Rc<RefCell<OpState>>, id: f64) -> bool {
+    let Some(id) = broadcast_id(id) else {
+        return false;
+    };
+    let (group, name, notify) = {
+        let state = state.borrow();
+        let Some(host) = state.try_borrow::<WorkerHostState>() else {
+            return false;
+        };
+        let notifies = host.broadcast_notifies.borrow();
+        let Some(entry) = notifies.get(&id) else {
+            return false;
+        };
+        (
+            Arc::clone(&host.group),
+            entry.0.clone(),
+            Arc::clone(&entry.1),
+        )
+    };
+    loop {
+        let notified = notify.notified();
+        if group.queued_message_count(id) > 0 {
+            return true;
+        }
+        if !group.has_broadcast_subscriber(&name, id) {
+            return false;
+        }
+        notified.await;
+    }
+}
+
+#[op2]
+fn op_vael_broadcast_receive<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    id: f64,
+) -> v8::Local<'s, v8::Value> {
+    let Some(id) = broadcast_id(id) else {
+        let object = null_object(scope);
+        set(
+            scope,
+            object,
+            "found",
+            v8::Boolean::new(scope, false).into(),
+        );
+        return object.into();
+    };
+    let Some(host) = state.try_borrow::<WorkerHostState>() else {
+        let object = null_object(scope);
+        set(
+            scope,
+            object,
+            "found",
+            v8::Boolean::new(scope, false).into(),
+        );
+        return object.into();
+    };
+    if !host.broadcast_notifies.borrow().contains_key(&id) {
+        let object = null_object(scope);
+        set(
+            scope,
+            object,
+            "found",
+            v8::Boolean::new(scope, false).into(),
+        );
+        return object.into();
+    }
+    let object = null_object(scope);
+    match host.group.receive_message_on_port(id) {
+        Some(message) => {
+            set(scope, object, "found", v8::Boolean::new(scope, true).into());
+            match transport_value_to_v8(scope, &message.value) {
+                Ok(value) => set(scope, object, "value", value),
+                Err(err) => {
+                    set(
+                        scope,
+                        object,
+                        "found",
+                        v8::Boolean::new(scope, false).into(),
+                    );
+                    set_string(scope, object, "message", &err.message);
+                }
+            }
+        }
+        None => set(
+            scope,
+            object,
+            "found",
+            v8::Boolean::new(scope, false).into(),
+        ),
+    }
+    object.into()
+}
+
+#[op2(fast)]
+fn op_vael_broadcast_close(state: &mut OpState, id: f64) -> bool {
+    let Some(id) = broadcast_id(id) else {
+        return false;
+    };
+    let Some(host) = state.try_borrow::<WorkerHostState>() else {
+        return false;
+    };
+    let Some((name, notify)) = host.broadcast_notifies.borrow_mut().remove(&id) else {
+        return false;
+    };
+    host.group.broadcast_close(&name, id);
+    notify.notify_one();
+    true
 }
 
 fn private_symbol<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> v8::Local<'s, v8::Private> {
@@ -2627,6 +3276,12 @@ deno_core::extension!(
         op_vael_worker_mark_untransferable,
         op_vael_worker_is_untransferable,
         op_vael_worker_uncaught,
+        op_vael_broadcast_subscribe,
+        op_vael_broadcast_has_remote,
+        op_vael_broadcast_post,
+        op_vael_broadcast_next,
+        op_vael_broadcast_receive,
+        op_vael_broadcast_close,
     ],
 );
 
@@ -2766,25 +3421,46 @@ fn accounted_string_property<'s>(
     Ok(Some(string.to_rust_string_lossy(scope)))
 }
 
-fn plain_object<'s>(scope: &mut v8::PinScope<'s, '_>, value: v8::Local<'s, v8::Value>) -> bool {
-    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
-        return false;
-    };
-    let plain = v8::Object::new(scope);
-    let Some(proto) = plain.get_prototype(scope) else {
-        return false;
-    };
-    let Some(object_proto) = object.get_prototype(scope) else {
-        return false;
-    };
-    object_proto.strict_equals(proto)
+/// R3 H2-B: builds a RegExp flags string by invoking the
+/// BOOT-CAPTURED intrinsic `RegExp.prototype` flag getters directly
+/// on the `RegExp` receiver inside a `TryCatch` — zero prototype
+/// walk, zero proxy hazard, zero mutable-prototype spoofing, and no
+/// `object.get("flags")` fallback (the composite getter is itself
+/// property-based and would consult guest own getters). The
+/// individual accessors read the internal [[OriginalFlags]] slot.
+fn regexp_flags_intrinsic<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    regexp: v8::Local<'s, v8::RegExp>,
+    getters: &[Option<v8::Global<v8::Function>>; 8],
+) -> Option<String> {
+    let true_value = v8::Boolean::new(scope, true);
+    let mut flags = String::new();
+    for (index, (_prop, letter)) in REGEXP_FLAG_PROPS.iter().enumerate() {
+        let getter_global = getters.get(index).and_then(Option::as_ref)?;
+        let getter = v8::Local::new(scope, getter_global);
+        let value = {
+            v8::tc_scope!(let tc, scope);
+            let result = getter.call(tc, regexp.into(), &[]);
+            if tc.has_caught() {
+                let _ = tc.exception();
+                None
+            } else {
+                result
+            }
+        }?;
+        if value.strict_equals(true_value.into()) {
+            flags.push(*letter);
+        }
+    }
+    Some(flags)
 }
 
-fn buffer_view_bytes<'s>(
+/// NWT-11: geometry of one view over its backing buffer. The buffer
+/// itself is encoded as a (shared, memoized) graph node by the caller.
+fn buffer_view_parts<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    state: &mut GraphEncodeState<'_>,
     value: v8::Local<'s, v8::Value>,
-) -> Result<Vec<u8>, ValueCloneError> {
+) -> Result<(v8::Local<'s, v8::ArrayBuffer>, usize, usize), ValueCloneError> {
     let view = v8::Local::<v8::ArrayBufferView>::try_from(value)
         .map_err(|_| ValueCloneError::data_clone("failed to read ArrayBufferView"))?;
     let Some(buffer) = view.buffer(scope) else {
@@ -2798,17 +3474,19 @@ fn buffer_view_bytes<'s>(
             "SharedArrayBuffer-backed views cannot be cloned",
         ));
     }
-    let len = view.byte_length();
-    graph_account_bytes(state, len)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|_| {
-        ValueCloneError::data_clone("Structured clone value exceeds the maximum payload size")
-    })?;
-    bytes.resize(len, 0);
-    if view.copy_contents(&mut bytes) != len {
-        return Err(ValueCloneError::data_clone("ArrayBufferView is detached"));
+    let byte_offset = view.byte_offset();
+    let byte_length = view.byte_length();
+    // Shrunk resizable-ArrayBuffer views must be rejected cleanly rather
+    // than serialized as degenerate 0-length views at offset 0.
+    if byte_offset
+        .checked_add(byte_length)
+        .is_none_or(|end| end > buffer.byte_length())
+    {
+        return Err(ValueCloneError::data_clone(
+            "ArrayBufferView exceeds its backing buffer",
+        ));
     }
-    Ok(bytes)
+    Ok((buffer, byte_offset, byte_length))
 }
 
 /// Closed set of typed-array kinds that may cross the worker boundary.
@@ -2912,34 +3590,63 @@ impl TypedArrayKind {
         self,
         scope: &mut v8::PinScope<'s, '_>,
         buffer: v8::Local<'s, v8::ArrayBuffer>,
+        byte_offset: usize,
+        byte_length: usize,
     ) -> Result<v8::Local<'s, v8::Value>, ValueCloneError> {
-        let byte_length = buffer.byte_length();
         let element_size = self.element_size();
-        if !byte_length.is_multiple_of(element_size) {
+        if !byte_offset.is_multiple_of(element_size) || !byte_length.is_multiple_of(element_size) {
             return Err(ValueCloneError::data_clone(
                 "TypedArray payload is not aligned to its element size",
             ));
         }
+        if byte_offset
+            .checked_add(byte_length)
+            .is_none_or(|end| end > buffer.byte_length())
+        {
+            return Err(ValueCloneError::data_clone(
+                "TypedArray view exceeds its backing buffer",
+            ));
+        }
         let elements = byte_length / element_size;
         let value = match self {
-            Self::Int8 => v8::Int8Array::new(scope, buffer, 0, elements).map(Into::into),
-            Self::Uint8 => v8::Uint8Array::new(scope, buffer, 0, elements).map(Into::into),
-            Self::Uint8Clamped => {
-                v8::Uint8ClampedArray::new(scope, buffer, 0, elements).map(Into::into)
+            Self::Int8 => v8::Int8Array::new(scope, buffer, byte_offset, elements).map(Into::into),
+            Self::Uint8 => {
+                v8::Uint8Array::new(scope, buffer, byte_offset, elements).map(Into::into)
             }
-            Self::Int16 => v8::Int16Array::new(scope, buffer, 0, elements).map(Into::into),
-            Self::Uint16 => v8::Uint16Array::new(scope, buffer, 0, elements).map(Into::into),
-            Self::Int32 => v8::Int32Array::new(scope, buffer, 0, elements).map(Into::into),
-            Self::Uint32 => v8::Uint32Array::new(scope, buffer, 0, elements).map(Into::into),
-            Self::Float16 => v8::Float16Array::new(scope, buffer, 0, elements).map(|array| {
-                // SAFETY: `Float16Array` is a `Value` subtype; the v8 crate lacks
-                // the convenience `From` impl for this one constructor only.
-                unsafe { v8::Local::<v8::Value>::cast_unchecked(array) }
-            }),
-            Self::Float32 => v8::Float32Array::new(scope, buffer, 0, elements).map(Into::into),
-            Self::Float64 => v8::Float64Array::new(scope, buffer, 0, elements).map(Into::into),
-            Self::BigInt64 => v8::BigInt64Array::new(scope, buffer, 0, elements).map(Into::into),
-            Self::BigUint64 => v8::BigUint64Array::new(scope, buffer, 0, elements).map(Into::into),
+            Self::Uint8Clamped => {
+                v8::Uint8ClampedArray::new(scope, buffer, byte_offset, elements).map(Into::into)
+            }
+            Self::Int16 => {
+                v8::Int16Array::new(scope, buffer, byte_offset, elements).map(Into::into)
+            }
+            Self::Uint16 => {
+                v8::Uint16Array::new(scope, buffer, byte_offset, elements).map(Into::into)
+            }
+            Self::Int32 => {
+                v8::Int32Array::new(scope, buffer, byte_offset, elements).map(Into::into)
+            }
+            Self::Uint32 => {
+                v8::Uint32Array::new(scope, buffer, byte_offset, elements).map(Into::into)
+            }
+            Self::Float16 => {
+                v8::Float16Array::new(scope, buffer, byte_offset, elements).map(|array| {
+                    // SAFETY: `Float16Array` is a `Value` subtype; the v8 crate lacks
+                    // the convenience `From` impl for this one constructor only.
+                    unsafe { v8::Local::<v8::Value>::cast_unchecked(array) }
+                })
+            }
+            Self::Float32 => {
+                v8::Float32Array::new(scope, buffer, byte_offset, elements).map(Into::into)
+            }
+            Self::Float64 => {
+                v8::Float64Array::new(scope, buffer, byte_offset, elements).map(Into::into)
+            }
+            Self::BigInt64 => {
+                v8::BigInt64Array::new(scope, buffer, byte_offset, elements).map(Into::into)
+            }
+            Self::BigUint64 => {
+                v8::BigUint64Array::new(scope, buffer, byte_offset, elements).map(Into::into)
+            }
         };
         value.ok_or_else(|| ValueCloneError::data_clone("failed to construct a typed array"))
     }
@@ -3033,8 +3740,9 @@ fn array_buffer_from_bytes<'s>(
     if bytes.is_empty() {
         return v8::ArrayBuffer::new(scope, 0);
     }
-    let store = v8::ArrayBuffer::new_backing_store_from_bytes(bytes.to_vec().into_boxed_slice())
-        .make_shared();
+    // NWT-06: move the owned Vec into the backing store instead of
+    // copying it again into a boxed slice.
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes.to_vec()).make_shared();
     v8::ArrayBuffer::with_backing_store(scope, &store)
 }
 
@@ -3097,18 +3805,47 @@ fn worker_value_to_v8<'s>(
             count_bytes(state, bytes.len())?;
             array_buffer_from_bytes(scope, bytes).into()
         }
-        WorkerValue::TypedArray { kind, bytes } => {
+        WorkerValue::TypedArray {
+            kind,
+            bytes,
+            byte_offset,
+            byte_length,
+            buffer_node,
+        } => {
+            if buffer_node.is_some() {
+                return Err(ValueCloneError::data_clone(
+                    "typed-array buffer reference outside a graph",
+                ));
+            }
             count_bytes(state, bytes.len())?;
             let kind = TypedArrayKind::from_name(kind).ok_or_else(|| {
                 ValueCloneError::data_clone("unknown typed-array kind in worker message")
             })?;
             let buffer = array_buffer_from_bytes(scope, bytes);
-            kind.to_v8(scope, buffer)?
+            kind.to_v8(scope, buffer, *byte_offset, *byte_length)?
         }
-        WorkerValue::DataView(bytes) => {
+        WorkerValue::DataView {
+            bytes,
+            byte_offset,
+            byte_length,
+            buffer_node,
+        } => {
+            if buffer_node.is_some() {
+                return Err(ValueCloneError::data_clone(
+                    "DataView buffer reference outside a graph",
+                ));
+            }
             count_bytes(state, bytes.len())?;
+            if byte_offset
+                .checked_add(*byte_length)
+                .is_none_or(|end| end > bytes.len())
+            {
+                return Err(ValueCloneError::data_clone(
+                    "DataView view exceeds its backing buffer",
+                ));
+            }
             let buffer = array_buffer_from_bytes(scope, bytes);
-            v8::DataView::new(scope, buffer, 0, bytes.len()).into()
+            v8::DataView::new(scope, buffer, *byte_offset, *byte_length).into()
         }
         WorkerValue::Array(items) => {
             let mut values = Vec::with_capacity(items.len());
@@ -3173,9 +3910,13 @@ fn worker_value_to_v8<'s>(
 struct GraphEncodeState<'s> {
     nodes: Vec<WorkerValue>,
     bytes: usize,
+    max_bytes: usize,
     edges: usize,
     seen: HashMap<i32, Vec<(v8::Local<'s, v8::Object>, u64)>>,
     shared_undefined: Option<u64>,
+    /// R3 H2-B: boot-captured `RegExp.prototype` flag getters cloned
+    /// into this scope for direct invocation on RegExp receivers.
+    regexp_flag_getters: [Option<v8::Global<v8::Function>>; 8],
 }
 
 /// Upper bound on container child edges in one clone.
@@ -3186,7 +3927,7 @@ fn graph_account_bytes(
     amount: usize,
 ) -> Result<(), ValueCloneError> {
     state.bytes = state.bytes.saturating_add(amount);
-    if state.bytes > MAX_WORKER_VALUE_BYTES {
+    if state.bytes > state.max_bytes {
         return Err(ValueCloneError::data_clone(
             "Structured clone value exceeds the maximum payload size",
         ));
@@ -3243,12 +3984,39 @@ fn worker_graph_from_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
 ) -> Result<WorkerGraph, ValueCloneError> {
+    worker_graph_from_v8_with_limit(scope, value, MAX_WORKER_VALUE_BYTES)
+}
+
+/// Graph encoding with an explicit byte budget enforced during the walk
+/// (environmentData uses the 1 MiB cap instead of the 64 MiB clone cap).
+fn worker_graph_from_v8_with_limit<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    max_bytes: usize,
+) -> Result<WorkerGraph, ValueCloneError> {
+    // R3 H2-B: clone the boot-captured flag getters into this scope
+    // via OpState; fall back to a realm capture only when no worker
+    // host was installed (direct unit-test calls).
+    let regexp_flag_getters = {
+        let op_state = deno_core::JsRuntime::op_state_from(scope);
+        let borrowed = op_state.borrow();
+        match borrowed.try_borrow::<WorkerHostState>() {
+            Some(host) => std::array::from_fn(|index| {
+                host.regexp_flag_getters[index]
+                    .as_ref()
+                    .map(|getter| v8::Global::new(scope, v8::Local::new(scope, getter)))
+            }),
+            None => capture_regexp_flag_getters(scope),
+        }
+    };
     let mut state = GraphEncodeState {
         nodes: Vec::new(),
         bytes: 0,
+        max_bytes,
         edges: 0,
         seen: HashMap::new(),
         shared_undefined: None,
+        regexp_flag_getters,
     };
     let root = graph_encode_value(scope, value, 0, &mut state)?;
     let graph = WorkerGraph::new(state.nodes, root);
@@ -3375,17 +4143,32 @@ fn graph_encode_object<'s>(
         return Ok(WorkerValue::ArrayBuffer(bytes));
     }
     if value.is_data_view() {
-        return Ok(WorkerValue::DataView(buffer_view_bytes(
-            scope, state, value,
-        )?));
+        // NWT-11: encode the backing buffer as a shared graph node and
+        // keep the view geometry, so byteOffset/byteLength and sibling
+        // buffer identity survive the crossing.
+        let (buffer, byte_offset, byte_length) = buffer_view_parts(scope, value)?;
+        let buffer_value: v8::Local<v8::Value> = buffer.into();
+        let buffer_node = graph_encode_value(scope, buffer_value, depth, state)?;
+        return Ok(WorkerValue::DataView {
+            bytes: Vec::new(),
+            byte_offset,
+            byte_length,
+            buffer_node: Some(buffer_node),
+        });
     }
     if value.is_typed_array() {
         let kind = TypedArrayKind::from_value(value).ok_or_else(|| {
             ValueCloneError::data_clone("unknown typed-array kind in worker message")
         })?;
+        let (buffer, byte_offset, byte_length) = buffer_view_parts(scope, value)?;
+        let buffer_value: v8::Local<v8::Value> = buffer.into();
+        let buffer_node = graph_encode_value(scope, buffer_value, depth, state)?;
         return Ok(WorkerValue::TypedArray {
             kind: kind.name().to_owned(),
-            bytes: buffer_view_bytes(scope, state, value)?,
+            bytes: Vec::new(),
+            byte_offset,
+            byte_length,
+            buffer_node: Some(buffer_node),
         });
     }
     if value.is_date() {
@@ -3394,8 +4177,21 @@ fn graph_encode_object<'s>(
         return Ok(WorkerValue::Date(date.value_of()));
     }
     if value.is_reg_exp() {
-        let source = accounted_string_property(scope, state, object, "source")?.unwrap_or_default();
-        let flags = accounted_string_property(scope, state, object, "flags")?.unwrap_or_default();
+        // Internal-slot reads (NV8-01 analogue for the worker graph):
+        // source via the native RegExp getter, flags via the
+        // RegExp.prototype accessor invoked on the instance, so own
+        // guest getters on the regexp object are never consulted.
+        let regexp = v8::Local::<v8::RegExp>::try_from(value)
+            .map_err(|_| ValueCloneError::data_clone("failed to read RegExp"))?;
+        let source_value = regexp.get_source(scope);
+        graph_account_bytes(state, source_value.utf8_length(scope))?;
+        let source = source_value.to_rust_string_lossy(scope);
+        // R3 H2-B: no `object.get("flags")` fallback — a missing or
+        // throwing boot-captured getter is a clone failure, never a
+        // guest-property read.
+        let flags = regexp_flags_intrinsic(scope, regexp, &state.regexp_flag_getters)
+            .ok_or_else(|| ValueCloneError::data_clone("failed to read RegExp flags"))?;
+        graph_account_bytes(state, flags.len())?;
         return Ok(WorkerValue::RegExp { source, flags });
     }
     if value.is_native_error() {
@@ -3512,7 +4308,22 @@ fn graph_encode_object<'s>(
         }
         return Ok(WorkerValue::Array(items));
     }
-    if plain_object(scope, value) {
+    // NWT-10: any remaining object (class instances, null-prototype and
+    // cross-realm objects) clones as a plain bag of own enumerable
+    // string-keyed properties, matching Node's structured clone and
+    // the Lite bridge. Genuinely uncloneable exotics stay rejected.
+    if value.is_promise()
+        || value.is_weak_map()
+        || value.is_weak_set()
+        || value.is_number_object()
+        || value.is_string_object()
+        || value.is_boolean_object()
+    {
+        return Err(ValueCloneError::data_clone(
+            "Value could not be cloned across a worker boundary",
+        ));
+    }
+    {
         let keys = {
             v8::tc_scope!(let tc, scope);
             let keys = object.get_own_property_names(
@@ -3560,6 +4371,7 @@ fn graph_encode_object<'s>(
         }
         return Ok(WorkerValue::Object(items));
     }
+    #[allow(unreachable_code)]
     Err(ValueCloneError::data_clone(
         "Value could not be cloned across a worker boundary",
     ))
@@ -3610,6 +4422,30 @@ fn expand_tree_item(
             budget.charge_node()?;
             expand_node_value(nodes, other, depth, visiting, budget)
         }
+    }
+}
+
+/// Resolves a view's backing-buffer bytes for tree expansion (NWT-11):
+/// graph views reference their buffer node, tree views carry it inline.
+fn expand_view_buffer(
+    nodes: &[WorkerValue],
+    buffer_node: Option<u64>,
+    inline_bytes: &[u8],
+    depth: usize,
+    visiting: &mut [bool],
+    budget: &mut TreeExpandBudget,
+) -> Result<Vec<u8>, ValueCloneError> {
+    match buffer_node {
+        None => {
+            budget.charge_bytes(inline_bytes.len())?;
+            Ok(inline_bytes.to_vec())
+        }
+        Some(index) => match expand_graph_node(nodes, index, depth + 1, visiting, budget)? {
+            WorkerValue::ArrayBuffer(bytes) => Ok(bytes),
+            _ => Err(ValueCloneError::data_clone(
+                "view buffer node is not an ArrayBuffer",
+            )),
+        },
     }
 }
 
@@ -3666,15 +4502,38 @@ fn expand_node_value(
             budget.charge_bytes(b.len())?;
             WorkerValue::ArrayBuffer(b.clone())
         }
-        WorkerValue::DataView(b) => {
-            budget.charge_bytes(b.len())?;
-            WorkerValue::DataView(b.clone())
+        WorkerValue::DataView {
+            bytes,
+            byte_offset,
+            byte_length,
+            buffer_node,
+        } => {
+            // NWT-11: tree form carries the full backing buffer.
+            let full_bytes =
+                expand_view_buffer(nodes, *buffer_node, bytes, depth, visiting, budget)?;
+            WorkerValue::DataView {
+                bytes: full_bytes,
+                byte_offset: *byte_offset,
+                byte_length: *byte_length,
+                buffer_node: None,
+            }
         }
-        WorkerValue::TypedArray { kind, bytes } => {
-            budget.charge_bytes(kind.len().saturating_add(bytes.len()))?;
+        WorkerValue::TypedArray {
+            kind,
+            bytes,
+            byte_offset,
+            byte_length,
+            buffer_node,
+        } => {
+            budget.charge_bytes(kind.len())?;
+            let full_bytes =
+                expand_view_buffer(nodes, *buffer_node, bytes, depth, visiting, budget)?;
             WorkerValue::TypedArray {
                 kind: kind.clone(),
-                bytes: bytes.clone(),
+                bytes: full_bytes,
+                byte_offset: *byte_offset,
+                byte_length: *byte_length,
+                buffer_node: None,
             }
         }
         WorkerValue::Array(items) | WorkerValue::Set(items) => {
@@ -3869,6 +4728,49 @@ fn render_graph_node<'s>(
             }
             cache[slot].expect("map is cached")
         }
+        WorkerValue::TypedArray {
+            kind,
+            byte_offset,
+            byte_length,
+            buffer_node: Some(buffer_node),
+            ..
+        } => {
+            // NWT-11: render the shared buffer node once (cached) and
+            // construct the view at its original offset.
+            let buffer_value = render_graph_node(scope, nodes, *buffer_node, cache, depth + 1)?;
+            let buffer = v8::Local::<v8::ArrayBuffer>::try_from(buffer_value).map_err(|_| {
+                ValueCloneError::data_clone("view buffer node is not an ArrayBuffer")
+            })?;
+            let kind = TypedArrayKind::from_name(kind).ok_or_else(|| {
+                ValueCloneError::data_clone("unknown typed-array kind in worker message")
+            })?;
+            let value = kind.to_v8(scope, buffer, *byte_offset, *byte_length)?;
+            cache[slot] = Some(value);
+            value
+        }
+        WorkerValue::DataView {
+            byte_offset,
+            byte_length,
+            buffer_node: Some(buffer_node),
+            ..
+        } => {
+            let buffer_value = render_graph_node(scope, nodes, *buffer_node, cache, depth + 1)?;
+            let buffer = v8::Local::<v8::ArrayBuffer>::try_from(buffer_value).map_err(|_| {
+                ValueCloneError::data_clone("view buffer node is not an ArrayBuffer")
+            })?;
+            if byte_offset
+                .checked_add(*byte_length)
+                .is_none_or(|end| end > buffer.byte_length())
+            {
+                return Err(ValueCloneError::data_clone(
+                    "DataView view exceeds its backing buffer",
+                ));
+            }
+            let value: v8::Local<v8::Value> =
+                v8::DataView::new(scope, buffer, *byte_offset, *byte_length).into();
+            cache[slot] = Some(value);
+            value
+        }
         other => {
             let value = worker_value_to_v8(scope, other, depth, &mut ValueCloneState::default())?;
             cache[slot] = Some(value);
@@ -4035,6 +4937,9 @@ mod worker_host_regression_tests {
             environment: WorkerEnvironmentData::default(),
             blocked_builtins: Vec::new(),
             ffi_allowed: true,
+            broadcast_notifies: RefCell::new(HashMap::new()),
+            broadcast_token: next_broadcast_token(),
+            regexp_flag_getters: std::array::from_fn(|_| None),
         };
         host.workers.borrow_mut().insert(id, worker);
         let id_u32 = u32::try_from(id).expect("thread id fits u32");

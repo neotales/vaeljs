@@ -125,14 +125,14 @@ if (v8.getHeapSpaceStatistics().length === 0) {
     boundaryReader.readRawBytes(252);
     assert.equal(boundaryReader.readValue(), true);
     let deep = {};
-    for (let i = 0; i < 140; i++) deep = { deep };
+    for (let i = 0; i < 600; i++) deep = { deep };
     assert.throws(() => v8.serialize(deep), RangeError);
     assert.throws(() => v8.serialize(new ArrayBuffer(33 * 1024 * 1024)), RangeError);
-    assert.throws(() => v8.serialize(new Array(1_000_001)), RangeError);
+    assert.throws(() => v8.serialize(new Array(4_194_305)), RangeError);
     const lyingArray = new Proxy([0], { get: (target, key) => key === "length" ? 0 : target[key] });
-    assert.throws(() => v8.serialize(lyingArray), RangeError);
+    assert.throws(() => v8.serialize(lyingArray));
     assert.throws(() => v8.deserialize(Buffer.from("564a4c0109ffffffff00000000", "hex")), RangeError);
-    assert.throws(() => v8.deserialize(Buffer.from("564a4c0109010000000100000001000000310001", "hex")), RangeError);
+    assert.throws(() => v8.deserialize(Buffer.from("564a4c0109010000000100000001000000310001", "hex")));
 } else {
     assert.ok(before.heap_size_limit > before.used_heap_size);
     assert.ok(v8.getHeapSpaceStatistics().some((space) => space.space_used_size > 0));

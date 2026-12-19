@@ -1488,10 +1488,12 @@ fn close_endpoint(
 }
 
 /// Bounded per-isolate `worker_threads.getEnvironmentData` store with O(1)
-/// aggregate byte tracking.
+/// aggregate byte tracking. NWT-04: capped at the dedicated
+/// 1024-entry / 1 MiB bounds, with copy-on-write `Arc` snapshots so a
+/// spawn does not deep-copy the parent's map.
 #[derive(Clone, Default)]
 struct WorkerEnvironmentData {
-    entries: HashMap<String, String>,
+    entries: Arc<HashMap<String, String>>,
     total_bytes: usize,
 }
 
@@ -1502,7 +1504,7 @@ impl WorkerEnvironmentData {
             acc.saturating_add(k.len()).saturating_add(v.len())
         });
         Self {
-            entries,
+            entries: Arc::new(entries),
             total_bytes,
         }
     }
@@ -1520,26 +1522,51 @@ impl WorkerEnvironmentData {
                 .checked_add(entry_bytes)
                 .ok_or(())?
         } else {
-            if self.entries.len() >= vaeljs_node_core::worker_threads::MAX_WORKER_VALUE_NODES {
+            if self.entries.len() >= vaeljs_node_core::worker_threads::MAX_ENV_DATA_ENTRIES {
                 return Err(());
             }
             self.total_bytes.checked_add(entry_bytes).ok_or(())?
         };
-        if next_total > vaeljs_node_core::worker_threads::MAX_WORKER_VALUE_BYTES {
+        if next_total > vaeljs_node_core::worker_threads::MAX_ENV_DATA_BYTES {
             return Err(());
         }
-        self.entries.insert(key, value);
+        Arc::make_mut(&mut self.entries).insert(key, value);
         self.total_bytes = next_total;
         Ok(())
     }
 
     fn remove(&mut self, key: &str) {
-        if let Some(old) = self.entries.remove(key) {
+        if let Some(old) = Arc::make_mut(&mut self.entries).remove(key) {
             let old_bytes = key.len().saturating_add(old.len());
             self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
         }
     }
 }
+
+/// One cross-isolate `BroadcastChannel` subscription (NWT-14).
+struct BroadcastSub {
+    name: String,
+    owner: u64,
+    queue: VecDeque<HostDelivery>,
+    bytes: usize,
+    waiters: VecDeque<HostWaiter>,
+}
+
+/// Subscription table for cross-isolate broadcasts in one worker tree.
+#[derive(Default)]
+struct BroadcastTable {
+    subs: HashMap<u64, BroadcastSub>,
+    by_name: HashMap<String, Vec<u64>>,
+    next_id: u64,
+    /// Aggregate bytes of distinct channel names in the tree.
+    name_bytes: usize,
+}
+
+const MAX_BROADCAST_SUBS_PER_NAME: usize = 256;
+const MAX_BROADCAST_SUBS_TOTAL: usize = 4096;
+const MAX_BROADCAST_NAME_BYTES_LITE: usize = 16 * 1024 * 1024;
+const MAX_BROADCAST_NAMES_LITE: usize = 1024;
+const MAX_BROADCAST_QUEUED_BYTES_LITE: usize = 64 * 1024 * 1024;
 
 /// A worker's lifecycle queue and the parent-side handles that wait on it.
 #[derive(Default)]
@@ -1561,6 +1588,8 @@ pub(crate) struct WorkerHost {
     slots: Mutex<HashMap<u64, WorkerSlot>>,
     /// Application environment data, one bounded map per isolate.
     environments: Mutex<HashMap<u64, WorkerEnvironmentData>>,
+    /// Cross-isolate BroadcastChannel subscriptions (NWT-14).
+    broadcasts: Mutex<BroadcastTable>,
     /// The root isolate's identity.
     isolate_id: u64,
     next_worker_id: AtomicU64,
@@ -1590,6 +1619,7 @@ impl WorkerHost {
             workers: Mutex::new(HashMap::new()),
             slots: Mutex::new(HashMap::new()),
             environments: Mutex::new(environments),
+            broadcasts: Mutex::new(BroadcastTable::default()),
             isolate_id,
             next_worker_id: AtomicU64::new(1),
             next_isolate_id: AtomicU64::new(isolate_id + 1),
@@ -1627,6 +1657,37 @@ impl WorkerHost {
     /// Reclaims one isolate's environment map after its worker exits.
     fn drop_environment(&self, isolate: u64) {
         self.lock_environments().remove(&isolate);
+        self.drop_broadcasts_for_isolate(isolate);
+    }
+
+    fn lock_broadcasts(&self) -> std::sync::MutexGuard<'_, BroadcastTable> {
+        self.broadcasts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Removes every broadcast subscription owned by a dead isolate
+    /// (NWT-14). Parked waiters belong to the dead isolate's reactor and
+    /// are simply discarded with the subscription.
+    fn drop_broadcasts_for_isolate(&self, isolate: u64) {
+        let mut table = self.lock_broadcasts();
+        let stale: Vec<u64> = table
+            .subs
+            .iter()
+            .filter(|(_, sub)| sub.owner == isolate)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            if let Some(sub) = table.subs.remove(&id)
+                && let Some(ids) = table.by_name.get_mut(&sub.name)
+            {
+                ids.retain(|item| *item != id);
+                if ids.is_empty() {
+                    table.by_name.remove(&sub.name);
+                    table.name_bytes = table.name_bytes.saturating_sub(sub.name.len());
+                }
+            }
+        }
     }
 
     fn lock_ports(&self) -> std::sync::MutexGuard<'_, PortTable> {
@@ -1953,6 +2014,9 @@ impl WorkerHost {
         }
         drop(dropped_waiters);
         resolve_port_waiters(&self.ports, peer_waiters);
+        // R2 H3: broadcast subscriptions owned by a dead isolate are
+        // reclaimed on every sweep path, not only via drop_environment.
+        self.drop_broadcasts_for_isolate(isolate);
     }
 
     /// Closes one endpoint from JavaScript, which closes its peer as well.
@@ -1986,6 +2050,11 @@ pub(crate) struct WorkerPolicy {
     /// Parent runtime stdout/stderr sinks so worker output stays captured.
     stdout: Option<crate::runtime::StdoutSink>,
     stderr: Option<crate::runtime::StdoutSink>,
+    /// Parent runtime forced-TTY policy (NWT-01), inherited verbatim.
+    force_tty: Option<bool>,
+    /// Parent runtime exec argv (NWT-02); a worker's exec argv is this
+    /// followed by its own `options.execArgv`.
+    exec_argv: Vec<String>,
 }
 
 impl WorkerPolicy {
@@ -2013,6 +2082,8 @@ impl WorkerPolicy {
             ffi_allowed: true,
             stdout: None,
             stderr: None,
+            force_tty: None,
+            exec_argv: Vec::new(),
         }
     }
 
@@ -2032,6 +2103,20 @@ impl WorkerPolicy {
     ) -> Self {
         self.stdout = stdout;
         self.stderr = stderr;
+        self
+    }
+
+    /// Sets the inherited forced-TTY policy (NWT-01).
+    #[must_use]
+    pub(crate) fn with_force_tty(mut self, force_tty: Option<bool>) -> Self {
+        self.force_tty = force_tty;
+        self
+    }
+
+    /// Sets the parent runtime exec argv (NWT-02).
+    #[must_use]
+    pub(crate) fn with_parent_exec_argv(mut self, exec_argv: Vec<String>) -> Self {
+        self.exec_argv = exec_argv;
         self
     }
 
@@ -2057,6 +2142,8 @@ impl WorkerPolicy {
             ffi_allowed: self.ffi_allowed,
             stdout: self.stdout.clone(),
             stderr: self.stderr.clone(),
+            force_tty: self.force_tty,
+            exec_argv: self.exec_argv.clone(),
         }
     }
 }
@@ -2086,8 +2173,14 @@ pub(crate) struct WorkerRuntimeRole {
     pub(crate) thread_id: u64,
     pub(crate) thread_name: String,
     pub(crate) depth: u32,
-    pub(crate) worker_data_json: String,
-    pub(crate) worker_data_grants: Vec<String>,
+    /// NWT-03: taken by `install_host` once the worker context is built.
+    pub(crate) worker_data_json: Arc<Mutex<Option<String>>>,
+    /// NWT-03: taken by `install_host` alongside `worker_data_json`.
+    pub(crate) worker_data_grants: Arc<Mutex<Option<Vec<String>>>>,
+    /// Worker `process.argv` decided at spawn time (NWT-02).
+    pub(crate) script_argv: Vec<String>,
+    /// Worker `process.execArgv` decided at spawn time (NWT-02).
+    pub(crate) exec_argv: Vec<String>,
     pub(crate) parent_port: u64,
     pub(crate) resource_limits: Vec<(String, f64)>,
     pub(crate) process_env: HashMap<String, String>,
@@ -2602,6 +2695,272 @@ fn host_port_discard_grants<'js>(
     Ok(())
 }
 
+/// NWT-14: cross-isolate BroadcastChannel host functions (wire mode).
+fn host_broadcast_subscribe<'js>(
+    ctx: &Ctx<'js>,
+    host: &Arc<WorkerHost>,
+    isolate: u64,
+    name_val: Value<'js>,
+) -> rquickjs::Result<f64> {
+    // Bounded read before allocating the Rust String (R2 M4).
+    let name = read_bounded_js_string(
+        ctx,
+        &name_val,
+        MAX_BROADCAST_NAME_BYTES_LITE,
+        Some("ERR_OUT_OF_RANGE"),
+        "BroadcastChannel name",
+    )?;
+    let mut table = host.lock_broadcasts();
+    let per_name = table.by_name.get(&name).map_or(0, Vec::len);
+    let is_new_name = !table.by_name.contains_key(&name);
+    if per_name >= MAX_BROADCAST_SUBS_PER_NAME
+        || table.subs.len() >= MAX_BROADCAST_SUBS_TOTAL
+        || (is_new_name
+            && (table.by_name.len() >= MAX_BROADCAST_NAMES_LITE
+                || table.name_bytes.saturating_add(name.len()) > MAX_BROADCAST_NAME_BYTES_LITE))
+    {
+        return Err(super::node_compat::throw_with_code(
+            ctx,
+            None,
+            Some("ERR_WORKER_MESSAGE_QUEUE_FULL"),
+            "BroadcastChannel subscriber limit exceeded",
+        ));
+    }
+    if is_new_name {
+        table.name_bytes = table.name_bytes.saturating_add(name.len());
+    }
+    table.next_id = table.next_id.wrapping_add(1).max(1);
+    let id = table.next_id;
+    table.subs.insert(
+        id,
+        BroadcastSub {
+            name: name.clone(),
+            owner: isolate,
+            queue: VecDeque::new(),
+            bytes: 0,
+            waiters: VecDeque::new(),
+        },
+    );
+    table.by_name.entry(name).or_default().push(id);
+    Ok(id as f64)
+}
+
+fn host_broadcast_has_remote<'js>(
+    ctx: &Ctx<'js>,
+    host: &Arc<WorkerHost>,
+    isolate: u64,
+    name_val: Value<'js>,
+) -> bool {
+    let Ok(name) = read_bounded_js_string(
+        ctx,
+        &name_val,
+        MAX_BROADCAST_NAME_BYTES_LITE,
+        Some("ERR_OUT_OF_RANGE"),
+        "BroadcastChannel name",
+    ) else {
+        return false;
+    };
+    let table = host.lock_broadcasts();
+    table.by_name.get(&name).is_some_and(|ids| {
+        ids.iter()
+            .any(|id| table.subs.get(id).is_some_and(|sub| sub.owner != isolate))
+    })
+}
+
+fn host_broadcast_post<'js>(
+    ctx: &Ctx<'js>,
+    host: &Arc<WorkerHost>,
+    isolate: u64,
+    name_val: Value<'js>,
+    id: f64,
+    wire: Value<'js>,
+) -> rquickjs::Result<()> {
+    let name = read_bounded_js_string(
+        ctx,
+        &name_val,
+        MAX_BROADCAST_NAME_BYTES_LITE,
+        Some("ERR_OUT_OF_RANGE"),
+        "BroadcastChannel name",
+    )?;
+    let wire = read_bounded_js_string(
+        ctx,
+        &wire,
+        MAX_WIRE_JSON_BYTES,
+        Some("ERR_OUT_OF_RANGE"),
+        "broadcast message",
+    )?;
+    let sender = host_port_id(ctx, id)?;
+    let mut to_resolve: Vec<(HostWaiter, Option<HostDelivery>)> = Vec::new();
+    {
+        let mut table = host.lock_broadcasts();
+        let valid_sender = table
+            .subs
+            .get(&sender)
+            .is_some_and(|sub| sub.owner == isolate && sub.name == name);
+        if !valid_sender {
+            return Err(foreign_port(ctx));
+        }
+        // Native owner filtering (R2 M1): same-isolate channels are
+        // delivered by the JS local path; the host only fans out to
+        // other isolates, eliminating in-band origin envelopes.
+        let targets: Vec<u64> = table
+            .by_name
+            .get(&name)
+            .map(|ids| {
+                ids.iter()
+                    .copied()
+                    .filter(|item| *item != sender)
+                    .filter(|item| table.subs.get(item).is_some_and(|sub| sub.owner != isolate))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut tree_queued_bytes: usize = table.subs.values().map(|sub| sub.bytes).sum();
+        for target in targets {
+            if tree_queued_bytes.saturating_add(wire.len()) > MAX_BROADCAST_QUEUED_BYTES_LITE {
+                break;
+            }
+            let Some(sub) = table.subs.get_mut(&target) else {
+                continue;
+            };
+            if sub.queue.len() >= MAX_QUEUED_WIRE_MESSAGES
+                || sub.bytes.saturating_add(wire.len()) > MAX_QUEUED_WIRE_BYTES
+            {
+                continue;
+            }
+            tree_queued_bytes = tree_queued_bytes.saturating_add(wire.len());
+            sub.bytes = sub.bytes.saturating_add(wire.len());
+            sub.queue.push_back(HostDelivery {
+                wire: wire.clone(),
+                grants: Vec::new(),
+            });
+            while !sub.waiters.is_empty() && !sub.queue.is_empty() {
+                let waiter = sub.waiters.pop_front().expect("waiter checked");
+                let delivery = sub.queue.pop_front().expect("delivery checked");
+                sub.bytes = sub.bytes.saturating_sub(delivery.entry_bytes());
+                to_resolve.push((waiter, Some(delivery)));
+            }
+        }
+    }
+    resolve_port_waiters(&host.ports, to_resolve);
+    Ok(())
+}
+
+fn host_broadcast_next<'js>(
+    ctx: Ctx<'js>,
+    host: &Arc<WorkerHost>,
+    isolate: u64,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    id: f64,
+) -> rquickjs::Result<Value<'js>> {
+    let id = host_port_id(&ctx, id)?;
+    enum NextOutcome<'js> {
+        Delivery(HostDelivery),
+        Promise(Value<'js>),
+    }
+    let outcome = {
+        let mut table = host.lock_broadcasts();
+        let Some(sub) = table.subs.get_mut(&id) else {
+            return Ok(Value::new_null(ctx));
+        };
+        if sub.owner != isolate {
+            return Err(foreign_port(&ctx));
+        }
+        if let Some(delivery) = sub.queue.pop_front() {
+            sub.bytes = sub.bytes.saturating_sub(delivery.entry_bytes());
+            NextOutcome::Delivery(delivery)
+        } else {
+            let mut reactor_ref = reactor.borrow_mut();
+            // Broadcast pumps are unref'd by default (like the previous
+            // isolate-local behavior): a pending next() alone does not
+            // keep the process alive.
+            let (op_id, promise) = reactor_ref.create_promise(&ctx, true, None)?;
+            sub.waiters.push_back(HostWaiter {
+                op_id,
+                isolate_id: isolate,
+                reactor_id: reactor_ref.id(),
+                port_generation: 0,
+                completions: reactor_ref.completions_handle(),
+            });
+            NextOutcome::Promise(promise.into_value())
+        }
+    };
+    match outcome {
+        NextOutcome::Promise(promise) => Ok(promise),
+        NextOutcome::Delivery(delivery) => delivery_value(&ctx, delivery),
+    }
+}
+
+fn host_broadcast_receive<'js>(
+    ctx: &Ctx<'js>,
+    host: &Arc<WorkerHost>,
+    isolate: u64,
+    id: f64,
+) -> rquickjs::Result<Value<'js>> {
+    let id = host_port_id(ctx, id)?;
+    let delivery = {
+        let mut table = host.lock_broadcasts();
+        let Some(sub) = table.subs.get_mut(&id) else {
+            return Ok(Value::new_null(ctx.clone()));
+        };
+        if sub.owner != isolate {
+            return Err(foreign_port(ctx));
+        }
+        let delivery = sub.queue.pop_front();
+        if let Some(entry) = &delivery {
+            sub.bytes = sub.bytes.saturating_sub(entry.entry_bytes());
+        }
+        delivery
+    };
+    match delivery {
+        Some(delivery) => delivery_value(ctx, delivery),
+        None => Ok(Value::new_null(ctx.clone())),
+    }
+}
+
+fn host_broadcast_close<'js>(
+    ctx: &Ctx<'js>,
+    host: &Arc<WorkerHost>,
+    isolate: u64,
+    name_val: Value<'js>,
+    id: f64,
+) -> rquickjs::Result<()> {
+    let name = read_bounded_js_string(
+        ctx,
+        &name_val,
+        MAX_BROADCAST_NAME_BYTES_LITE,
+        Some("ERR_OUT_OF_RANGE"),
+        "BroadcastChannel name",
+    )?;
+    let id = host_port_id(ctx, id)?;
+    let waiters: Vec<HostWaiter> = {
+        let mut table = host.lock_broadcasts();
+        let owned = table
+            .subs
+            .get(&id)
+            .is_some_and(|sub| sub.owner == isolate && sub.name == name);
+        if !owned {
+            if table.subs.contains_key(&id) {
+                return Err(foreign_port(ctx));
+            }
+            return Ok(());
+        }
+        let sub = table.subs.remove(&id).expect("checked above");
+        if let Some(ids) = table.by_name.get_mut(&name) {
+            ids.retain(|item| *item != id);
+            if ids.is_empty() {
+                table.by_name.remove(&name);
+                table.name_bytes = table.name_bytes.saturating_sub(name.len());
+            }
+        }
+        sub.waiters.into_iter().collect()
+    };
+    resolve_port_waiters(
+        &host.ports,
+        waiters.into_iter().map(|waiter| (waiter, None)).collect(),
+    );
+    Ok(())
+}
+
 fn host_port_next<'js>(
     ctx: Ctx<'js>,
     host: &Arc<WorkerHost>,
@@ -2932,67 +3291,112 @@ fn host_worker_release<'js>(
     Ok(())
 }
 
+/// Confinement decision over native script names (R2 C2). Frames come
+/// from QuickJS `script_or_module_name`, never from JS `Error.stack`
+/// text: a confined CJS function named `"f (file:///ok.mjs:1:1)\n at g"`
+/// used to inject a forged benign-looking stack line that the old text
+/// parser trusted. Deny when ANY frame is confined or untrusted, and
+/// fail closed when the native walk was truncated at the cap while a
+/// confined module has loaded. Internal bootstrap frames are skipped;
+/// a stack with only internal frames fails closed under confinement.
 fn caller_is_confined_with_policy(
     policy: Option<&crate::npm_cjs::NpmCjsPolicy>,
-    caller_stack: Option<&str>,
-    truncated: bool,
+    frames: &[String],
+    reached_cap: bool,
 ) -> bool {
-    // QuickJS quickjs.c caps backtraces at countof(csd), with CallSiteData csd[64].
-    const MAX_STACK_FRAMES_CHECKED: usize = 64;
     let has_require_esm = policy.is_some_and(|p| p.require_esm.has_confined());
     let has_local_cjs = policy.is_some_and(crate::npm_cjs::NpmCjsPolicy::has_local_cjs_loaded);
-    let has_confined = has_require_esm || has_local_cjs;
-    let Some(stack) = caller_stack else {
-        return has_confined;
-    };
-    if has_confined && (truncated || stack.trim().is_empty()) {
+    // `loaded_cjs` covers CJS wrappers compiled under their real
+    // filename by `evalFunctionWithFilename` (NVM-06), which may be
+    // the only confinement record for that load.
+    let has_loaded_cjs = policy.is_some_and(|p| p.require_esm.has_loaded_cjs());
+    let has_confined = has_require_esm || has_local_cjs || has_loaded_cjs;
+    if reached_cap && has_confined {
         return true;
     }
-    let mut frames_checked = 0usize;
-    let mut saw_non_internal = false;
-    for line in stack.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    let mut saw_external = false;
+    for name in frames {
+        if name.is_empty() {
+            // Unnamed engine frames carry no provenance either way.
             continue;
         }
-        frames_checked += 1;
-        if frames_checked >= MAX_STACK_FRAMES_CHECKED {
-            return has_confined;
-        }
-        let Some(name) = vaeljs_node_core::cjs_caller::script_name_from_line(trimmed) else {
-            if has_confined {
-                return true;
-            }
-            continue;
-        };
         if name == "<vaeljs:npm-cjs>" {
             return true;
         }
-        if vaeljs_node_core::cjs_caller::is_internal_caller_frame(&name) {
+        if vaeljs_node_core::cjs_caller::is_internal_caller_frame(name) {
             continue;
         }
-        saw_non_internal = true;
-        if policy.is_some_and(|p| p.require_esm.confines(&name)) {
+        saw_external = true;
+        if policy.is_some_and(|p| {
+            p.require_esm.confines(name) || p.require_esm.confines_loaded_cjs(name)
+        }) {
             return true;
         }
-        if has_confined
-            && (name.starts_with("npm://")
-                || vaeljs_node_core::cjs_caller::is_untrusted_frame(&name)
-                || policy.is_some_and(|p| p.is_authorized(&name)))
-        {
+        if vaeljs_node_core::cjs_caller::is_untrusted_frame(name) {
+            return true;
+        }
+        if has_confined && name.starts_with("npm://") {
             return true;
         }
     }
-    has_confined && (truncated || frames_checked >= MAX_STACK_FRAMES_CHECKED || !saw_non_internal)
+    if saw_external { false } else { has_confined }
 }
 
-fn caller_is_confined(ctx: &Ctx<'_>, caller_stack: Option<&str>, truncated: bool) -> bool {
+/// Native caller walk: same QuickJS C API as npm_cjs `canCreateRequire`.
+fn caller_is_confined(ctx: &Ctx<'_>, max_stack_size: Option<usize>) -> bool {
+    const MAX_STACK_FRAMES: usize = 128;
+    const MAX_EXTENDED_PROBE: usize = 65_536;
+    // R4 H1: resolve confinement first. `script_or_module_name` returns
+    // `None` for BOTH C frames and end-of-stack, so a bounded probe past
+    // the window (the old 64-frame probe) is bypassed by ~192 nested
+    // `Reflect.apply` C frames padding levels `3..195` with `None` and
+    // hiding the confined caller at level 196. Only when a confined
+    // module has loaded do we pay for an exhaustive walk sized to the
+    // physical QuickJS stack: each C frame consumes >=128 bytes, so
+    // `effective_max_stack / 128` bounds the possible frame count.
     let runtime = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>();
-    caller_is_confined_with_policy(
-        runtime.as_deref().map(|r| r.policy.as_ref()),
-        caller_stack,
-        truncated,
-    )
+    let policy = runtime.as_deref().map(|r| r.policy.as_ref());
+    let has_confined = policy.is_some_and(|p| {
+        p.require_esm.has_confined()
+            || p.has_local_cjs_loaded()
+            || p.require_esm.has_loaded_cjs()
+    });
+    let mut frames = Vec::new();
+    let mut reached_cap = false;
+    // R3 C2: `script_or_module_name` returns `None` for EVERY C/bound/
+    // closure frame (`[0].map(spawnFn)`, `Reflect.apply`, `.call()`),
+    // not just at end-of-stack, so never `break` on `None` — that let
+    // a confined CJS caller hide below a C trampoline frame. Scan the
+    // full window skipping `None`.
+    for level in 0..MAX_STACK_FRAMES {
+        if let Some(atom) = ctx.script_or_module_name(level as isize) {
+            frames.push(atom.to_string().unwrap_or_default());
+            if level + 1 == MAX_STACK_FRAMES {
+                reached_cap = true;
+            }
+        }
+    }
+    if !reached_cap && has_confined {
+        // Default QuickJS `JS_DEFAULT_STACK_SIZE` is 1 MiB.
+        let effective_max_stack = max_stack_size.unwrap_or(1024 * 1024);
+        let max_possible_frames = effective_max_stack.saturating_div(128).max(8192);
+        if max_possible_frames > MAX_EXTENDED_PROBE {
+            // Embedder configured a huge (>8 MiB) stack: exhaustive
+            // probing is unbounded, so fail closed immediately.
+            reached_cap = true;
+        } else {
+            // For an empty/shallow stack each probe terminates in a
+            // few pointer hops; for padded `Reflect.apply` frames this
+            // breaks on the first script frame past the window.
+            for level in MAX_STACK_FRAMES..max_possible_frames {
+                if ctx.script_or_module_name(level as isize).is_some() {
+                    reached_cap = true;
+                    break;
+                }
+            }
+        }
+    }
+    caller_is_confined_with_policy(policy, &frames, reached_cap)
 }
 
 struct SpawnSlotRollback<'a> {
@@ -3030,6 +3434,48 @@ impl Drop for SpawnSlotRollback<'_> {
     }
 }
 
+/// Reads a bounded string-array worker option (`argv` / `execArgv`, NWT-02).
+fn read_worker_string_array<'js>(
+    ctx: &Ctx<'js>,
+    options: &Object<'js>,
+    name: &str,
+) -> rquickjs::Result<Vec<String>> {
+    let Some(values) = options.get::<_, Option<Array<'js>>>(name)? else {
+        return Ok(Vec::new());
+    };
+    if values.len() > 1024 {
+        return Err(super::node_compat::throw_with_code(
+            ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            "worker argv exceeds supported limits",
+        ));
+    }
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for value in values.iter::<Value<'js>>() {
+        let value = value?;
+        let text = read_bounded_js_string(
+            ctx,
+            &value,
+            1024 * 1024,
+            Some("ERR_OUT_OF_RANGE"),
+            "worker argv",
+        )?;
+        bytes = bytes.saturating_add(text.len());
+        if bytes > 1024 * 1024 {
+            return Err(super::node_compat::throw_with_code(
+                ctx,
+                Some("RangeError"),
+                Some("ERR_OUT_OF_RANGE"),
+                "worker argv exceeds supported limits",
+            ));
+        }
+        out.push(text);
+    }
+    Ok(out)
+}
+
 fn host_worker_spawn<'js>(
     ctx: Ctx<'js>,
     host: &Arc<WorkerHost>,
@@ -3039,20 +3485,9 @@ fn host_worker_spawn<'js>(
     parent_policy: &WorkerPolicy,
     options: Object<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-    let caller_stack_val: Option<Value<'js>> = options.get("callerStack").ok();
-    let caller_stack = read_bounded_optional_js_string(
-        &ctx,
-        caller_stack_val,
-        64 * 1024,
-        Some("ERR_INVALID_ARG_VALUE"),
-        "caller stack",
-    )?;
-    let caller_stack_truncated = options
-        .get::<_, Option<bool>>("callerStackTruncated")
-        .ok()
-        .flatten()
-        .unwrap_or(true);
-    if caller_is_confined(&ctx, caller_stack.as_deref(), caller_stack_truncated) {
+    // R2 C2: caller provenance is resolved natively from QuickJS stack
+    // frames; the JS-supplied `callerStack` text option is ignored.
+    if caller_is_confined(&ctx, host.policy.max_stack_size) {
         return Err(super::node_compat::throw_with_code(
             &ctx,
             None,
@@ -3143,6 +3578,17 @@ fn host_worker_spawn<'js>(
         "worker name",
     )?
     .unwrap_or_default();
+    // NWT-02: honor options.argv / options.execArgv (bounded).
+    let worker_argv = read_worker_string_array(&ctx, &options, "argv")?;
+    let worker_exec_argv = read_worker_string_array(&ctx, &options, "execArgv")?;
+    if worker_argv.len().saturating_add(worker_exec_argv.len()) > 1024 {
+        return Err(super::node_compat::throw_with_code(
+            &ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            "worker argv exceeds supported limits",
+        ));
+    }
 
     let mut resource_limits = Vec::new();
     if let Some(limits) = options.get::<_, Option<Object<'js>>>("resourceLimits")? {
@@ -3165,7 +3611,30 @@ fn host_worker_spawn<'js>(
         .iter()
         .find(|(key, _)| key == "maxOldGenerationSizeMb")
         .map(|(_, megabytes)| *megabytes);
-    let spawn_policy = parent_policy.inherit(requested_memory_mb);
+    let mut spawn_policy = parent_policy.inherit(requested_memory_mb);
+    // NWT-02: worker execArgv = parent exec argv ++ options.execArgv.
+    spawn_policy.exec_argv.extend(worker_exec_argv);
+    // R2 L2/M4: re-validate the merged execArgv and the combined
+    // argv+execArgv byte budget in Rust across nested workers.
+    {
+        let exec_bytes: usize = spawn_policy.exec_argv.iter().map(String::len).sum();
+        let argv_bytes: usize = worker_argv.iter().map(String::len).sum();
+        if spawn_policy.exec_argv.len() > 1024
+            || exec_bytes > 1024 * 1024
+            || worker_argv
+                .len()
+                .saturating_add(spawn_policy.exec_argv.len())
+                > 1024
+            || argv_bytes.saturating_add(exec_bytes) > 1024 * 1024
+        {
+            return Err(super::node_compat::throw_with_code(
+                &ctx,
+                Some("RangeError"),
+                Some("ERR_OUT_OF_RANGE"),
+                "worker argv exceeds supported limits",
+            ));
+        }
+    }
     let effective_limits: Vec<(String, f64)> = spawn_policy
         .memory_limit
         .map(|bytes| {
@@ -3232,6 +3701,25 @@ fn host_worker_spawn<'js>(
                 message,
             ));
         }
+    };
+
+    // NWT-02: worker process.argv is [execPath, entry, ...options.argv],
+    // never the parent process's command line.
+    let worker_script_argv = {
+        let exec_path = std::env::current_exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "vjs-lite".to_owned());
+        let entry_name = match &entry {
+            WorkerEntry::Eval(_) => "[worker eval]".to_owned(),
+            WorkerEntry::File(path) => path.clone(),
+            WorkerEntry::FileUrl(url) | WorkerEntry::DataUrl(url) => url.clone(),
+            WorkerEntry::Remote(url) | WorkerEntry::Npm(url) => url.clone(),
+        };
+        let mut argv = Vec::with_capacity(worker_argv.len() + 2);
+        argv.push(exec_path);
+        argv.push(entry_name);
+        argv.extend(worker_argv);
+        argv
     };
 
     // Reserve worker budget and check depth BEFORE allocating ports or
@@ -3396,8 +3884,10 @@ fn host_worker_spawn<'js>(
                     thread_id: context.thread_id,
                     thread_name: thread_name.clone(),
                     depth: context.depth,
-                    worker_data_json: worker_data_json.clone(),
-                    worker_data_grants,
+                    worker_data_json: Arc::new(Mutex::new(Some(worker_data_json))),
+                    worker_data_grants: Arc::new(Mutex::new(Some(worker_data_grants))),
+                    script_argv: worker_script_argv,
+                    exec_argv: spawn_policy.exec_argv.clone(),
                     parent_port: worker_port,
                     resource_limits: role_resource_limits.clone(),
                     process_env,
@@ -3528,14 +4018,14 @@ fn host_environment_set<'js>(
     let key = read_bounded_js_string(
         &ctx,
         &key_val,
-        vaeljs_node_core::worker_threads::MAX_WORKER_VALUE_BYTES,
+        vaeljs_node_core::worker_threads::MAX_ENV_DATA_BYTES,
         Some("ERR_OUT_OF_RANGE"),
         "environmentData key",
     )?;
     let wire = read_bounded_optional_js_string(
         &ctx,
         wire_val,
-        vaeljs_node_core::worker_threads::MAX_WORKER_VALUE_BYTES,
+        vaeljs_node_core::worker_threads::MAX_ENV_DATA_BYTES,
         Some("ERR_OUT_OF_RANGE"),
         "environmentData value",
     )?;
@@ -3568,7 +4058,7 @@ fn host_environment_get<'js>(
     let key = read_bounded_js_string(
         &ctx,
         &key_val,
-        vaeljs_node_core::worker_threads::MAX_WORKER_VALUE_BYTES,
+        vaeljs_node_core::worker_threads::MAX_ENV_DATA_BYTES,
         Some("ERR_OUT_OF_RANGE"),
         "environmentData key",
     )?;
@@ -3662,7 +4152,13 @@ fn run_worker_thread(record: &Arc<WorkerRecord>, role: Arc<WorkerRuntimeRole>, e
         .with_worker_role(Arc::clone(&role))
         .with_worker_termination(Arc::clone(&record.terminate))
         .with_output_sinks(policy.stdout.clone(), policy.stderr.clone())
-        .with_allow_ffi(policy.ffi_allowed);
+        .with_allow_ffi(policy.ffi_allowed)
+        // NWT-01/NWT-02: inherited forced-TTY + worker argv/execArgv.
+        .with_script_argv(role.script_argv.clone())
+        .with_exec_argv(role.exec_argv.clone());
+    if let Some(force_tty) = policy.force_tty {
+        options = options.with_force_tty(force_tty);
+    }
     if let Some(bytes) = policy.max_stack_size {
         options = options.with_max_stack_size(bytes);
     }
@@ -3728,9 +4224,22 @@ pub(crate) fn install_host<'js>(
             crate::native::set_null_proto(ctx, &context)?;
             context.set("threadId", role.thread_id)?;
             context.set("threadName", role.thread_name.clone())?;
-            context.set("workerDataJson", role.worker_data_json.clone())?;
+            // NWT-03: take (release) the retained copies once installed.
+            let worker_data_json = role
+                .worker_data_json
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take()
+                .unwrap_or_default();
+            context.set("workerDataJson", worker_data_json)?;
+            let worker_data_grants = role
+                .worker_data_grants
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take()
+                .unwrap_or_default();
             let grants = Array::new(ctx.clone())?;
-            for (idx, token) in role.worker_data_grants.iter().enumerate() {
+            for (idx, token) in worker_data_grants.iter().enumerate() {
                 grants.set(idx, token.as_str())?;
             }
             crate::native::freeze_native(ctx, grants.as_object())?;
@@ -3889,6 +4398,57 @@ pub(crate) fn install_host<'js>(
         rquickjs::Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: Value<'js>| {
             host_environment_get(ctx, &env_get_state, isolate_id, key)
         })?,
+    )?;
+    // NWT-14: cross-isolate BroadcastChannel (wire mode).
+    host_object.set("workerBroadcastMode", "wire")?;
+    let bc_sub_state = Arc::clone(&shared);
+    host_object.set(
+        "workerBroadcastSubscribe",
+        rquickjs::Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: Value<'js>| {
+            host_broadcast_subscribe(&ctx, &bc_sub_state, isolate_id, name)
+        })?,
+    )?;
+    let bc_remote_state = Arc::clone(&shared);
+    host_object.set(
+        "workerBroadcastHasRemote",
+        rquickjs::Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: Value<'js>| {
+            host_broadcast_has_remote(&ctx, &bc_remote_state, isolate_id, name)
+        })?,
+    )?;
+    let bc_post_state = Arc::clone(&shared);
+    host_object.set(
+        "workerBroadcastPost",
+        rquickjs::Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, name: Value<'js>, id: f64, wire: Value<'js>| {
+                host_broadcast_post(&ctx, &bc_post_state, isolate_id, name, id, wire)
+            },
+        )?,
+    )?;
+    let bc_next_state = Arc::clone(&shared);
+    let bc_next_reactor = Rc::clone(reactor);
+    host_object.set(
+        "workerBroadcastNext",
+        rquickjs::Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64| {
+            host_broadcast_next(ctx, &bc_next_state, isolate_id, &bc_next_reactor, id)
+        })?,
+    )?;
+    let bc_receive_state = Arc::clone(&shared);
+    host_object.set(
+        "workerBroadcastReceive",
+        rquickjs::Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64| {
+            host_broadcast_receive(&ctx, &bc_receive_state, isolate_id, id)
+        })?,
+    )?;
+    let bc_close_state = Arc::clone(&shared);
+    host_object.set(
+        "workerBroadcastClose",
+        rquickjs::Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, name: Value<'js>, id: f64| {
+                host_broadcast_close(&ctx, &bc_close_state, isolate_id, name, id)
+            },
+        )?,
     )?;
     Ok(())
 }
@@ -4529,77 +5089,105 @@ mod tests {
         );
         policy.set_local_cjs_loaded_for_test();
 
+        // R2 C2: decisions run over native script names, never text.
         assert!(super::caller_is_confined_with_policy(
             Some(&policy),
-            None,
+            &[],
             false
         ));
         assert!(super::caller_is_confined_with_policy(
             Some(&policy),
-            Some(""),
+            &["<vaeljs:node>".to_owned()],
             false
         ));
-        assert!(super::caller_is_confined_with_policy(
-            Some(&policy),
-            Some("   \n\t"),
-            false
-        ));
-        assert!(super::caller_is_confined_with_policy(
-            Some(&policy),
-            Some("forged unparseable header"),
-            false
-        ));
-        let only_internal = "    at bootstrap (<vaeljs:node>:1:1)\n";
-        assert!(super::caller_is_confined_with_policy(
-            Some(&policy),
-            Some(only_internal),
-            false
-        ));
-        let benign = "    at main (file:///app/index.mjs:1:1)\n";
+        let benign = vec!["file:///app/index.mjs".to_owned()];
         assert!(!super::caller_is_confined_with_policy(
             Some(&policy),
-            Some(benign),
+            &benign,
             false
         ));
+        // Truncation at the native cap fails closed under confinement.
         assert!(super::caller_is_confined_with_policy(
             Some(&policy),
-            Some(benign),
+            &benign,
             true
         ));
-        let shallow = benign.repeat(50);
-        assert!(!super::caller_is_confined_with_policy(
-            Some(&policy),
-            Some(&shallow),
-            false
-        ));
-        let deep_64 = benign.repeat(64);
+        // ANY untrusted/confined frame below a benign trampoline denies.
         assert!(super::caller_is_confined_with_policy(
             Some(&policy),
-            Some(&deep_64),
+            &["file:///app/index.mjs".to_owned(), "<input>".to_owned(),],
             false
         ));
-        let deep_internal = "    at bootstrap (<vaeljs:node>:1:1)\n".repeat(129);
         assert!(super::caller_is_confined_with_policy(
             Some(&policy),
-            Some(&deep_internal),
+            &["<eval>".to_owned()],
             false
         ));
+        assert!(super::caller_is_confined_with_policy(
+            Some(&policy),
+            &[
+                "node:internal/worker".to_owned(),
+                "<vaeljs:npm-cjs>".to_owned()
+            ],
+            false
+        ));
+        let deep = vec!["file:///app/index.mjs".to_owned(); 64];
         assert!(!super::caller_is_confined_with_policy(
-            None,
-            Some(benign),
+            Some(&policy),
+            &deep,
+            false
+        ));
+        assert!(super::caller_is_confined_with_policy(
+            Some(&policy),
+            &deep,
             true
         ));
-        assert!(!super::caller_is_confined_with_policy(
+        assert!(!super::caller_is_confined_with_policy(None, &benign, true));
+        assert!(!super::caller_is_confined_with_policy(None, &deep, true));
+
+        // NVM-06: CJS wrappers compiled under their real filename are
+        // recorded in `loaded_cjs`; that membership alone (no local/npm
+        // flag, no `npm://`) must confine the caller and fail closed.
+        let loaded_only = crate::npm_cjs::NpmCjsPolicy::new(
+            #[cfg(feature = "npm")]
             None,
-            Some(&deep_64),
+            None,
+        );
+        loaded_only.require_esm.note_cjs_module(r"C:\app\helper.cjs");
+        assert!(super::caller_is_confined_with_policy(
+            Some(&loaded_only),
+            &[r"C:\app\helper.cjs".to_owned()],
+            false
+        ));
+        assert!(super::caller_is_confined_with_policy(
+            Some(&loaded_only),
+            &[r"\\?\C:\app\helper.cjs".to_owned()],
+            false
+        ));
+        assert!(!super::caller_is_confined_with_policy(
+            Some(&loaded_only),
+            &benign,
+            false
+        ));
+        assert!(super::caller_is_confined_with_policy(
+            Some(&loaded_only),
+            &[],
+            false
+        ));
+        assert!(super::caller_is_confined_with_policy(
+            Some(&loaded_only),
+            &benign,
             true
         ));
 
         policy.authorize_for_test(r"C:\app\entry.mjs");
         assert!(policy.is_authorized(r"\\?\C:\app\entry.mjs"));
-        assert!(super::caller_is_confined_with_policy(
+        // Authorization alone (e.g. an ESM entry that called
+        // createRequire) does not confine the caller; confined CJS
+        // bodies are identified by `<input>` / `loaded_cjs` frames.
+        assert!(!super::caller_is_confined_with_policy(
             Some(&policy),
-            Some(r"    at main (\\?\C:\app\entry.mjs:1:1)"),
+            &[r"\\?\C:\app\entry.mjs".to_owned()],
             false
         ));
         policy.authorize_for_test(r"\\?\D:\app\other.mjs");
@@ -4609,6 +5197,195 @@ mod tests {
         policy.authorize_for_test(r"\\?\UNC\server\share\entry.mjs");
         assert!(!policy.is_authorized(r"\\server\share\entry.mjs"));
         assert!(policy.is_authorized(r"\\?\UNC\server\share\entry.mjs"));
+    }
+
+    #[test]
+    fn esm_caller_spawns_worker_after_loading_confined_cjs() {
+        // NWT-09 (Lite): loading a confined CJS module must not poison
+        // later spawns from ESM (sync or deferred); spawns from inside
+        // the CJS module itself stay denied.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("helper.cjs"),
+            r#"
+            const { Worker } = require("node:worker_threads");
+            exports.value = 42;
+            exports.trySpawn = () => {
+                try {
+                    new Worker("1 + 1", { eval: true });
+                    return "spawned";
+                } catch (error) {
+                    return error && error.code ? error.code : String(error);
+                }
+            };
+            // R2 C1/C2 (Lite): native-frame confinement must deny the
+            // ESM trampoline and the forged-stack-line function name.
+            exports.spawnViaEsm = (spawnFn) => {
+                try { spawnFn(); return "spawned"; }
+                catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            const spoof = () => {
+                try { new Worker("1 + 1", { eval: true }); return "spawned"; }
+                catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            Object.defineProperty(spoof, "name", {
+                value: "f (file:///ok.mjs:1:1)\n    at g",
+            });
+            exports.trySpawnSpoofedName = spoof;
+            // R3 C2 (Lite): C trampoline frames (map/apply/call) report
+            // no script name; the walk must skip them, not stop there.
+            exports.spawnViaMap = (spawnFn) => {
+                try { [0].map(spawnFn); return "spawned"; }
+                catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            exports.spawnViaReflectApply = (spawnFn) => {
+                try { Reflect.apply(spawnFn, null, []); return "spawned"; }
+                catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            exports.spawnViaCall = (spawnFn) => {
+                try { spawnFn.call(null); return "spawned"; }
+                catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            // R4 H1 (Lite): 250 nested Reflect.apply C frames pad the
+            // native stack with None script names past the old
+            // 128+64 probe window, hiding this confined caller.
+            exports.spawnViaPaddedReflectApply = (spawnFn) => {
+                try {
+                    let a = [spawnFn, null, []];
+                    for (let i = 0; i < 250; i += 1) a = [Reflect.apply, null, a];
+                    Reflect.apply(Reflect.apply, null, a);
+                    return "spawned";
+                } catch (error) { return error && error.code ? error.code : String(error); }
+            };
+            "#,
+        )
+        .expect("write helper cjs");
+        let main = dir.path().join("main.mjs");
+        std::fs::write(
+            &main,
+            r#"
+            import { Worker } from "node:worker_threads";
+            import { createRequire } from "node:module";
+            const requireFn = createRequire(import.meta.url);
+            const helper = requireFn("./helper.cjs");
+            if (helper.value !== 42) throw new Error("helper.cjs did not load");
+            const fromCjs = helper.trySpawn();
+            if (fromCjs !== "ERR_ACCESS_DENIED") {
+                throw new Error("confined CJS spawn not denied: " + fromCjs);
+            }
+            const viaEsm = helper.spawnViaEsm(() => new Worker("1 + 1", { eval: true }));
+            if (viaEsm !== "ERR_ACCESS_DENIED") {
+                throw new Error("ESM trampoline spawn not denied: " + viaEsm);
+            }
+            const spoofed = helper.trySpawnSpoofedName();
+            if (spoofed !== "ERR_ACCESS_DENIED") {
+                throw new Error("spoofed-name spawn not denied: " + spoofed);
+            }
+            const trampolineSpawn = () => new Worker("1 + 1", { eval: true });
+            const viaMap = helper.spawnViaMap(trampolineSpawn);
+            if (viaMap !== "ERR_ACCESS_DENIED") {
+                throw new Error("[0].map trampoline spawn not denied: " + viaMap);
+            }
+            const viaReflect = helper.spawnViaReflectApply(trampolineSpawn);
+            if (viaReflect !== "ERR_ACCESS_DENIED") {
+                throw new Error("Reflect.apply trampoline spawn not denied: " + viaReflect);
+            }
+            const viaCall = helper.spawnViaCall(trampolineSpawn);
+            if (viaCall !== "ERR_ACCESS_DENIED") {
+                throw new Error(".call trampoline spawn not denied: " + viaCall);
+            }
+            // R3 C2: 130-frame ESM recursion from confined CJS probes
+            // past the 128-frame cap and stays denied.
+            const dive = (n) => {
+                if (n > 0) return dive(n - 1);
+                return helper.spawnViaEsm(() => new Worker("1 + 1", { eval: true }));
+            };
+            const viaDeep = dive(130);
+            if (viaDeep !== "ERR_ACCESS_DENIED") {
+                throw new Error("deep ESM recursion spawn not denied: " + viaDeep);
+            }
+            // R4 H1: 250 nested Reflect.apply C frames must not hide
+            // the confined caller past the native probe window.
+            const viaPadded = helper.spawnViaPaddedReflectApply(trampolineSpawn);
+            if (viaPadded !== "ERR_ACCESS_DENIED") {
+                throw new Error("padded Reflect.apply spawn not denied: " + viaPadded);
+            }
+            const workerSource = `
+                import { parentPort } from "node:worker_threads";
+                parentPort.postMessage("alive");
+                parentPort.close();
+            `;
+            const first = new Worker(workerSource, { eval: true });
+            const firstMessage = await new Promise((resolve, reject) => {
+                first.once("message", resolve);
+                first.once("error", reject);
+            });
+            if (firstMessage !== "alive") throw new Error("bad first worker message");
+            const firstCode = await new Promise((resolve) => first.once("exit", resolve));
+            if (firstCode !== 0) throw new Error(`first worker exit ${firstCode}`);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            const second = new Worker(workerSource, { eval: true });
+            const secondCode = await new Promise((resolve) => second.once("exit", resolve));
+            if (secondCode !== 0) throw new Error(`second worker exit ${secondCode}`);
+            "#,
+        )
+        .expect("write main mjs");
+        let mut runtime = crate::Runtime::with_options(
+            crate::RuntimeOptions::new()
+                .with_local_cjs_root(dir.path())
+                .with_node_compat(true)
+                .with_worker_host(true),
+        )
+        .expect("esm+cjs runtime");
+        runtime
+            .run_file(&main)
+            .expect("ESM spawns after confined CJS load must succeed");
+    }
+
+    #[test]
+    fn worker_inherits_stdout_sink_and_force_tty() {
+        // NWT-01 (Lite): worker output stays inside the embedder's
+        // captured sinks, including the forced-TTY policy.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main = dir.path().join("main.mjs");
+        std::fs::write(
+            &main,
+            r#"
+            import { Worker } from "node:worker_threads";
+            import process from "node:process";
+            const worker = new Worker(`
+                import { parentPort } from "node:worker_threads";
+                import process from "node:process";
+                console.log("marker-from-worker");
+                parentPort.postMessage(process.stdout.isTTY === true);
+                parentPort.close();
+            `, { eval: true });
+            const isTty = await new Promise((resolve, reject) => {
+                worker.once("message", resolve);
+                worker.once("error", reject);
+            });
+            if (isTty !== true) throw new Error("worker did not inherit force_tty");
+            const code = await new Promise((resolve) => worker.once("exit", resolve));
+            if (code !== 0) throw new Error(`worker exit ${code}`);
+            "#,
+        )
+        .expect("write main");
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let mut runtime = crate::Runtime::with_options(
+            crate::RuntimeOptions::new()
+                .with_node_compat(true)
+                .with_worker_host(true)
+                .with_stdout(std::sync::Arc::clone(&sink))
+                .with_force_tty(true),
+        )
+        .expect("sink runtime");
+        runtime.run_file(&main).expect("worker io sink inheritance");
+        let captured = sink.lock().unwrap_or_else(|err| err.into_inner());
+        let text = String::from_utf8_lossy(&captured);
+        assert!(
+            text.contains("marker-from-worker"),
+            "worker console output bypassed the embedder sink: {text:?}"
+        );
     }
 
     #[test]

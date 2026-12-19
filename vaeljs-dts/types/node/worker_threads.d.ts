@@ -17,18 +17,29 @@
  * `MessageChannel`, `MessagePort`, and `BroadcastChannel` also work inside one
  * isolate without a worker host. Call `close()` on both `MessageChannel`
  * endpoints (`port1` and `port2`) and on `BroadcastChannel` instances when
- * finished to release queue/channel slots. `BroadcastChannel` is isolate-local
- * and never crosses a worker thread (`ref()`/`unref()` are no-ops; isolate-wide
- * caps: 256 subscribers per name, 1,024 distinct active names, 4,096 total open
- * channels, 16 MiB aggregate stored channel name bytes, 1,024 pending tasks,
- * and 16 MiB pending delivery bytes). Cross-thread `MessagePort` transfer works
+ * finished to release queue/channel slots. `BroadcastChannel` delivers across
+ * worker threads within one tree when the worker host is enabled (as well as
+ * isolate-locally otherwise; isolate-wide caps: 256 subscribers per name,
+ * 1,024 distinct active names, 4,096 total open channels, 16 MiB aggregate
+ * stored channel name bytes, 1,024 pending tasks, and 16 MiB pending delivery
+ * bytes). Cross-thread `MessagePort` transfer works
  * on `vjs-lite` and is rejected on `vjs`, while in-isolate `MessagePort`
  * transfer works on both engines. `SharedArrayBuffer` cannot be sent or
- * transferred. `env` is explicitly
+ * transferred. Structured clone preserves class-instance and null-prototype
+ * objects as plain property bags, and preserves typed-array/DataView
+ * `byteOffset` plus shared backing-buffer identity. `env` is explicitly
  * isolated via cloned snapshots (including per-worker `vael:os/env` stores);
+ * environment data is bounded to 1,024 entries and 1 MiB per isolate.
+ * `options.argv` becomes the worker's `process.argv` tail and
+ * `options.execArgv` its `process.execArgv` (introspection only; the flags
+ * are never applied). Spawning from confined CommonJS or confined
+ * ESM-import callers is denied with `ERR_ACCESS_DENIED`, but loading such a module
+ * does not block later spawns from ordinary ESM code.
  * `SHARE_ENV`, `locks.request()`, `moveMessagePortToContext()`, and
  * `postMessageToThread()` fail closed with `ERR_NOT_IMPLEMENTED`; worker stdio
- * piping is not implemented.
+ * piping is not implemented (there are no `worker.stdout`/`stderr`/`stdin`
+ * stream properties; worker console output follows the embedder's captured
+ * stdout/stderr sinks, including the forced-TTY policy).
  *
  * `resourceLimits.maxOldGenerationSizeMb` enforces minimum heap floors (8 MiB
  * on `vjs`, 64 KiB on `vjs-lite`) and can never exceed an ancestor cap. Workers
@@ -118,11 +129,19 @@ declare module "node:worker_threads" {
      * `stackSizeMb`) with valid numeric values throw `ERR_NOT_IMPLEMENTED`.
      */
     resourceLimits?: Record<string, number>;
-    /** Worker name reported as `threadName` inside the worker. */
+    /** Worker name reported as `threadName` inside the worker (max 4 KiB). */
     name?: string;
-    /** Accepted for compatibility; has no effect. */
+    /**
+     * Extra `process.argv` entries inside the worker, after
+     * `[execPath, entry]`. Bounded with `execArgv` to 1,024 entries and
+     * 1 MiB of text in total (`ERR_OUT_OF_RANGE` beyond that).
+     */
     argv?: string[];
-    /** Accepted for compatibility; has no effect. */
+    /**
+     * Extra `process.execArgv` entries inside the worker, after the parent
+     * runtime's exec argv. Recorded for introspection only; the flags are
+     * never applied to the worker runtime.
+     */
     execArgv?: string[];
     /** Accepted for compatibility; worker stdio is not piped. */
     stdin?: boolean;
@@ -579,10 +598,11 @@ declare module "node:worker_threads" {
   }
 
   /**
-   * Named broadcast channel scoped to one isolate.
+   * Named broadcast channel scoped to one worker tree.
    *
-   * Subscribers in the same isolate receive each broadcast value. The channel
-   * does not fan out across worker threads.
+   * Subscribers in the same isolate — and, when the worker host is enabled,
+   * subscribers in other isolates of the same tree — receive each broadcast
+   * value.
    *
    * @example
    * ```ts
@@ -879,6 +899,21 @@ declare module "node:worker_threads" {
      * @since 0.0.0-alpha.14
      */
     readonly resourceLimits: Record<string, number>;
+    /**
+     * Heap snapshots are not implemented: always rejects with
+     * `ERR_NOT_IMPLEMENTED`. The `worker.stdout` / `worker.stderr` /
+     * `worker.stdin` stream properties are likewise absent (worker stdio
+     * piping is not implemented; output follows the embedder's sinks).
+     *
+     * @rejects {Error} Always `ERR_NOT_IMPLEMENTED` in this runtime.
+     * @example
+     * ```ts
+     * import { Worker } from "node:worker_threads";
+     * const worker = new Worker("void 0;", { eval: true });
+     * try { await worker.getHeapSnapshot(); } catch (error) { console.log(String(error)); }
+     * ```
+     */
+    getHeapSnapshot(): Promise<never>;
     /**
      * Post a structured-cloned value to the worker.
      *
@@ -1328,6 +1363,8 @@ declare module "node:worker_threads" {
    * @param key Environment key.
    * @param value Value to store, or `undefined` to delete the key.
    * @throws {DataCloneError} When the value cannot be cloned.
+   * @throws {RangeError} `ERR_OUT_OF_RANGE` when the store would exceed
+   *   1,024 entries or 1 MiB of accounted bytes for this isolate.
    * @example
    * ```ts
    * import { setEnvironmentData } from "node:worker_threads";

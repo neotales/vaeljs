@@ -107,6 +107,9 @@
     const MAX_BIGINT_WIRE_WORDS = 2048;
     const MAX_QUEUED_MESSAGES = 1024;
     const MAX_QUEUED_BYTES = 16 * 1024 * 1024;
+    // NWT-04: dedicated environment-data bounds (mirrors node-core).
+    const MAX_ENV_DATA_ENTRIES = 1024;
+    const MAX_ENV_DATA_BYTES = 1024 * 1024;
     const MAX_TRANSFER_LIST = 256;
     const MAX_WIRE_JSON_BYTES = MAX_QUEUED_BYTES;
     const MAX_WIRE_COMMAS = MAX_CLONE_EDGES * 2;
@@ -885,6 +888,9 @@
         }
         return {
             cloned,
+            // NWT-08: byte count accumulated during the clone itself, so
+            // queue accounting needs no second measure walk.
+            bytes: ctx.bytes + ctx.nodes * 16 + ctx.edges * 8,
             detach() {
                 for (let i = 0; i < ctx.detachBuffers.length; i += 1) {
                     abTransferIntrinsic(ctx.detachBuffers[i]);
@@ -1108,13 +1114,17 @@
             if (isBufferDetached(rawBuffer)) throw makeDataCloneError("ArrayBuffer is detached");
             const offset = dvByteOffsetOf(value);
             const byteLen = dvByteLengthOf(value);
-            wireAccount(ctx, wireBase64Bytes(byteLen) + 16);
+            // NWT-11: reference the (shared, memoized) backing-buffer node
+            // so byteOffset/byteLength and sibling identity survive.
             const index = wireReserveNode(ctx);
             mapSetIntrinsic(ctx.seen, value, index);
+            const bufferIndex = wireEncode(rawBuffer, ctx, depth);
             wireStoreNodeJson(
                 ctx,
                 index,
-                '{"t":"dv","b":' + wireQuoteString(wireEncodeBytes(new makeUint8Array(rawBuffer, offset, byteLen))) + "}",
+                '{"t":"dv","buf":' + stringCtor(bufferIndex)
+                    + ',"o":' + stringCtor(offset)
+                    + ',"l":' + stringCtor(byteLen) + "}",
             );
             return index;
         }
@@ -1130,16 +1140,17 @@
             }
             const offset = taByteOffsetOf(value);
             const byteLen = taByteLengthOf(value);
-            wireAccount(ctx, wireBase64Bytes(byteLen) + utf8Length(kindName) + 16);
             const index = wireReserveNode(ctx);
             mapSetIntrinsic(ctx.seen, value, index);
+            const bufferIndex = wireEncode(rawBuffer, ctx, depth);
             wireStoreNodeJson(
                 ctx,
                 index,
                 '{"t":"ta","k":'
                     + wireQuoteString(kindName)
-                    + ',"b":'
-                    + wireQuoteString(wireEncodeBytes(new makeUint8Array(rawBuffer, offset, byteLen)))
+                    + ',"buf":' + stringCtor(bufferIndex)
+                    + ',"o":' + stringCtor(offset)
+                    + ',"l":' + stringCtor(byteLen)
                     + "}",
             );
             return index;
@@ -1456,7 +1467,7 @@
                     }
                 } else if (depth === 3) {
                     nodeCommas += 1;
-                    if (nodeCommas > MAX_CLONE_NODES * 3) {
+                    if (nodeCommas > MAX_CLONE_NODES * 6) {
                         throw makeDataCloneError("Structured clone value exceeds supported limits");
                     }
                 } else if (depth === 4) {
@@ -1585,6 +1596,33 @@
             }
             case "ta": {
                 const ctor = wireTypedArrayCtor(ownOpt(node, "k"));
+                const bufIndex = ownOpt(node, "buf");
+                if (bufIndex !== undefined) {
+                    // NWT-11: shared backing-buffer node + view geometry.
+                    if (ctor === null || !numberIsInteger(bufIndex)) {
+                        throw makeDataCloneError("Invalid worker message payload");
+                    }
+                    const buffer = wireDecodeNode(bufIndex, ctx, depth + 1);
+                    if (!isArrayBufferBrand(buffer)) {
+                        throw makeDataCloneError("Invalid worker message payload");
+                    }
+                    const viewOffset = ownOpt(node, "o");
+                    const viewLength = ownOpt(node, "l");
+                    if (!numberIsInteger(viewOffset) || !numberIsInteger(viewLength)
+                        || viewOffset < 0 || viewLength < 0
+                        || viewLength % ctor.BYTES_PER_ELEMENT !== 0) {
+                        throw makeDataCloneError("Invalid worker message payload");
+                    }
+                    let typed;
+                    try {
+                        typed = new ctor(buffer, viewOffset, viewLength / ctor.BYTES_PER_ELEMENT);
+                    } catch (_err) {
+                        throw makeDataCloneError("Invalid worker message payload");
+                    }
+                    mapSetIntrinsic(ctx.cache, index, typed);
+                    ctx.filled[index] = 1;
+                    return typed;
+                }
                 const rawB64 = ownOpt(node, "b");
                 if (ctor === null || typeof rawB64 !== "string") {
                     throw makeDataCloneError("Invalid worker message payload");
@@ -1607,6 +1645,31 @@
                 return typed;
             }
             case "dv": {
+                const bufIndex = ownOpt(node, "buf");
+                if (bufIndex !== undefined) {
+                    if (!numberIsInteger(bufIndex)) {
+                        throw makeDataCloneError("Invalid worker message payload");
+                    }
+                    const buffer = wireDecodeNode(bufIndex, ctx, depth + 1);
+                    if (!isArrayBufferBrand(buffer)) {
+                        throw makeDataCloneError("Invalid worker message payload");
+                    }
+                    const viewOffset = ownOpt(node, "o");
+                    const viewLength = ownOpt(node, "l");
+                    if (!numberIsInteger(viewOffset) || !numberIsInteger(viewLength)
+                        || viewOffset < 0 || viewLength < 0) {
+                        throw makeDataCloneError("Invalid worker message payload");
+                    }
+                    let view;
+                    try {
+                        view = new NativeDataView(buffer, viewOffset, viewLength);
+                    } catch (_err) {
+                        throw makeDataCloneError("Invalid worker message payload");
+                    }
+                    mapSetIntrinsic(ctx.cache, index, view);
+                    ctx.filled[index] = 1;
+                    return view;
+                }
                 const rawB64 = ownOpt(node, "b");
                 if (typeof rawB64 !== "string") throw makeDataCloneError("Invalid worker message payload");
                 const estBytes = mathCeil((rawB64.length * 3) / 4);
@@ -2005,9 +2068,21 @@
                 `The "options.${name}" argument must be an array`,
             );
         }
+        // R2 M4: bound length and cumulative bytes BEFORE allocating by
+        // the guest array's claimed length (new Array(1e7) is rejected
+        // immediately, with no per-element conversion).
+        if (value.length > 1024) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `options.${name} exceeds supported limits`);
+        }
         const out = [];
+        let bytes = 0;
         for (let i = 0; i < value.length; i += 1) {
-            arrayAppend(out, stringCtor(value[i]));
+            const text = stringCtor(value[i]);
+            bytes += text.length * 3;
+            if (bytes > 1024 * 1024) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `options.${name} exceeds supported limits`);
+            }
+            arrayAppend(out, text);
         }
         return out;
     }
@@ -2172,8 +2247,24 @@
                 throw makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", "Worker threads are not implemented");
             }
             const name = rawName === undefined ? "" : stringCtor(rawName);
+            // NWT-05: same 4 KiB name bound as both native bridges.
+            if (name.length > 4096) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Worker name exceeds supported limits");
+            }
             const argv = normalizeStringArray(rawArgv, "argv");
             const execArgv = normalizeStringArray(rawExecArgv, "execArgv");
+            // NWT-02: bound the combined argv/execArgv surface.
+            if (argv.length + execArgv.length > 1024) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Worker argv exceeds supported limits");
+            }
+            {
+                let argvBytes = 0;
+                for (let i = 0; i < argv.length; i += 1) argvBytes += argv[i].length * 3;
+                for (let i = 0; i < execArgv.length; i += 1) argvBytes += execArgv[i].length * 3;
+                if (argvBytes > 1024 * 1024) {
+                    throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Worker argv exceeds supported limits");
+                }
+            }
             const stdin = rawStdin === true;
             const stdout = rawStdout === true;
             const stderr = rawStderr === true;
@@ -2323,6 +2414,13 @@
         hasRef() {
             return workerStateOf(this).ref;
         }
+
+        // NWT-15: parity with the V8 host Worker — snapshots are not
+        // implemented and reject with ERR_NOT_IMPLEMENTED.
+        getHeapSnapshot() {
+            const err = makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", "Worker.getHeapSnapshot is not implemented");
+            return new NativePromise((_resolve, reject) => reject(err));
+        }
     }
 
     function receiveMessageOnPort(port) {
@@ -2368,7 +2466,27 @@
             return;
         }
         if (value === undefined) mapDeleteIntrinsic(workerEnvironmentData, key);
-        else mapSetIntrinsic(workerEnvironmentData, key, cloneWorkerValue(value));
+        else {
+            // NWT-04 (isolate-local fallback): dedicated bounds.
+            const isNew = !mapHasIntrinsic(workerEnvironmentData, key);
+            if (isNew && mapSizeGet(workerEnvironmentData) >= MAX_ENV_DATA_ENTRIES) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Worker environment data exceeds supported limits");
+            }
+            const cloned = cloneWorkerValue(value);
+            let total = stringCtor(key).length;
+            const iter = mapEntriesIntrinsic(workerEnvironmentData);
+            for (;;) {
+                const step = mapIterProtoNext(iter);
+                if (step.done) break;
+                if (step.value[0] === key) continue;
+                total += stringCtor(step.value[0]).length + measureWorkerValue(step.value[1], new NativeWeakSet());
+            }
+            total += measureWorkerValue(cloned, new NativeWeakSet());
+            if (total > MAX_ENV_DATA_BYTES) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Worker environment data exceeds supported limits");
+            }
+            mapSetIntrinsic(workerEnvironmentData, key, cloned);
+        }
     }
     function getEnvironmentData(key) {
         if (hostEnvironmentGet) {

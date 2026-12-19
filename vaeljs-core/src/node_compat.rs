@@ -1646,6 +1646,37 @@ fn pristine_view_validators(state: &OpState) -> Option<&PristineViewValidators> 
     state.try_borrow::<PristineViewValidators>()
 }
 
+/// R4 H2b: boot-time clone intrinsics for the `node:v8` deep
+/// preflight, stored in `OpState` by [`install`] before any guest
+/// code runs. Guest tampering of `BigInt.prototype.valueOf` after
+/// boot must not forge a small boxed-BigInt payload past preflight.
+pub(crate) struct V8CloneIntrinsics {
+    /// Pristine `BigInt.prototype.valueOf`, used to unwrap boxed
+    /// BigInts and charge their real payload size.
+    pub(crate) bigint_value_of: Option<v8::Global<v8::Function>>,
+}
+
+/// Captures `BigInt.prototype.valueOf` from the current context's
+/// global `BigInt` constructor. Returns a struct with `None` if any
+/// step is unavailable (the preflight then fails closed for boxed
+/// BigInts).
+fn capture_v8_clone_intrinsics<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+) -> V8CloneIntrinsics {
+    let bigint_value_of = (|| {
+        let global = scope.get_current_context().global(scope);
+        let key = v8::String::new(scope, "BigInt")?;
+        let ctor = global.get(scope, key.into())?;
+        let ctor_obj = v8::Local::<v8::Object>::try_from(ctor).ok()?;
+        let proto_key = v8::String::new(scope, "prototype")?;
+        let proto_value = ctor_obj.get(scope, proto_key.into())?;
+        let proto = v8::Local::<v8::Object>::try_from(proto_value).ok()?;
+        let func = v8_descriptor_field(scope, proto, "valueOf", "value")?;
+        Some(v8::Global::new(scope, func))
+    })();
+    V8CloneIntrinsics { bigint_value_of }
+}
+
 /// Probes a zero-length view over a resizable buffer with the
 /// bootstrap-captured pristine intrinsics: `%TypedArray%.prototype.values`
 /// for TypedArrays (performs `ValidateTypedArray` ->
@@ -2577,7 +2608,9 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
         argv,
         argv0,
         exec_path: exe,
-        exec_argv: Vec::new(),
+        exec_argv: state
+            .try_borrow::<crate::runtime::ScriptExecArgv>()
+            .map_or_else(Vec::new, |argv| argv.0.clone()),
         pid: pid(),
         platform: os_platform(),
         arch: os_arch(),
@@ -10346,6 +10379,16 @@ const V8_EXPORTS: &[FastStaticString] = &[
     ascii_str!("getHeapSpaceStatistics"),
     ascii_str!("getHeapCodeStatistics"),
     ascii_str!("getHeapSnapshot"),
+    ascii_str!("getCppHeapStatistics"),
+    ascii_str!("GCProfiler"),
+    ascii_str!("promiseHooks"),
+    ascii_str!("writeHeapSnapshot"),
+    ascii_str!("queryObjects"),
+    ascii_str!("setHeapSnapshotNearHeapLimit"),
+    ascii_str!("setHeapProfileNearHeapLimit"),
+    ascii_str!("startCpuProfile"),
+    ascii_str!("startHeapProfile"),
+    ascii_str!("isStringOneByteRepresentation"),
     ascii_str!("setFlagsFromString"),
     ascii_str!("takeCoverage"),
     ascii_str!("stopCoverage"),
@@ -11162,7 +11205,14 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         v8Spaces: ops.op_node_v8_spaces,
         v8Code: ops.op_node_v8_code,
         v8Writer: ops.op_node_v8_writer,
-        v8Reader: (bytes, prototype) => ops.op_node_v8_reader(rejectSab(bytes), prototype),
+        v8Reader: (bytes, prototype) => ops.op_node_v8_reader(bytes, prototype),
+        workerBroadcastMode: "value",
+        workerBroadcastSubscribe: (name) => ops.op_vael_broadcast_subscribe(name),
+        workerBroadcastHasRemote: (name) => ops.op_vael_broadcast_has_remote(name),
+        workerBroadcastPost: (name, id, value) => ops.op_vael_broadcast_post(name, id, value),
+        workerBroadcastNext: (id) => ops.op_vael_broadcast_next(id),
+        workerBroadcastReceive: (id) => ops.op_vael_broadcast_receive(id),
+        workerBroadcastClose: (name, id) => ops.op_vael_broadcast_close(id),
         v8Clone: ops.op_node_v8_clone,
         sqlite: ops.op_node_sqlite,
         sqliteOpen: ops.op_node_sqlite_open,
@@ -11733,6 +11783,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         mathFloor: Math.floor,
         numberIsFinite: Number.isFinite,
         numberIsSafeInteger: Number.isSafeInteger,
+        arraySlice: Array.prototype.slice,
+        arrayFilter: Array.prototype.filter,
+        arrayPush: Array.prototype.push,
+        stringSlice: String.prototype.slice,
     }});
     const root = ({factory})(host, ops.op_node_load_lazy_group, {web_platform});
     const eventsMod = root["node:events"];
@@ -11877,6 +11931,16 @@ pub(crate) fn install(
     if let Some(validators) = validators {
         js.op_state().borrow_mut().put(validators);
     }
+    // R4 H2b: capture `BigInt.prototype.valueOf` at the same pristine
+    // moment, before the node bootstrap runs any guest-reachable code.
+    let clone_intrinsics = {
+        let context = js.main_context();
+        v8::scope!(let scope, js.v8_isolate());
+        let context_local = v8::Local::new(scope, context);
+        let scope = &mut v8::ContextScope::new(scope, context_local);
+        capture_v8_clone_intrinsics(scope)
+    };
+    js.op_state().borrow_mut().put(clone_intrinsics);
     let allow_web_crypto = !["vael:crypto", "node:crypto"].iter().any(|name| {
         vaeljs_module_policy::is_builtin_blocked(name, blocked_builtins.iter().map(String::as_str))
     });

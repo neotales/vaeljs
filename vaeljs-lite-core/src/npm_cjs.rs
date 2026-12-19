@@ -93,6 +93,12 @@ impl RequireEsmScope {
             || !self.confined_urls.borrow().is_empty()
     }
 
+    /// Any CJS module recorded via `note_cjs_module` (including the
+    /// `evalFunctionWithFilename` path, which sets no other flag).
+    pub(crate) fn has_loaded_cjs(&self) -> bool {
+        !self.loaded_cjs.borrow().is_empty()
+    }
+
     /// Consumes and returns true only for the `npm://` URL `require_esm_npm` is importing.
     pub(crate) fn take_import_root(&self, name: &str) -> bool {
         let mut active = self.active_root.borrow_mut();

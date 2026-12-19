@@ -60,6 +60,30 @@ function installWorkerThreadsHost(root, config, hostEnv) {
     const mathFloor = bi ? bi.mathFloor : Math.floor;
     const numberIsFinite = bi ? bi.numberIsFinite : Number.isFinite;
     const numberIsSafeInteger = bi ? bi.numberIsSafeInteger : Number.isSafeInteger;
+    // R5: append to a fresh array via the boot-captured
+    // `defineProperty`/`dataDesc`, so a polluted
+    // `Array.prototype[<index>]` setter cannot intercept the write.
+    // (`dataDesc` is a hoisted function declaration below.)
+    const appendIndex = (arr, v) => { defineProperty(arr, arr.length, dataDesc(v, true)); };
+    // R4 L2: pure indexed loops over fresh arrays. `Array.prototype
+    // .slice`/`.filter` consult `Array[Symbol.species]` (and the
+    // methods themselves are guest-tamperable), so copies are built
+    // via `appendIndex` only — no species, no prototype method.
+    function sliceCopy(list) {
+        const out = [];
+        for (let i = 0; i < list.length; i += 1) {
+            appendIndex(out, list[i]);
+        }
+        return out;
+    }
+    function filterNot(list, excluded) {
+        const out = [];
+        for (let i = 0; i < list.length; i += 1) {
+            const item = list[i];
+            if (item !== excluded) appendIndex(out, item);
+        }
+        return out;
+    }
     const listenerCountIntrinsic = hasEnv ? hostEnv.listenerCountIntrinsic : EventEmitter.prototype.listenerCount;
     const onceIntrinsic = hasEnv ? hostEnv.onceIntrinsic : EventEmitter.prototype.once;
     const nodeProcess = root["node:process"];
@@ -200,7 +224,9 @@ function installWorkerThreadsHost(root, config, hostEnv) {
         const result = objectCreate(null);
         let count = 0;
         let bytes = 0;
-        for (const key of objectKeys(input)) {
+        const inputKeys = objectKeys(input);
+        for (let keyIndex = 0; keyIndex < inputKeys.length; keyIndex += 1) {
+            const key = inputKeys[keyIndex];
             const value = input[key];
             if (value === undefined) continue;
             const text = stringOf(value);
@@ -212,7 +238,7 @@ function installWorkerThreadsHost(root, config, hostEnv) {
                     message: "Worker environment exceeds supported limits",
                 });
             }
-            result[key] = text;
+            defineProperty(result, key, dataDesc(text, true));
         }
         return result;
     }
@@ -220,7 +246,7 @@ function installWorkerThreadsHost(root, config, hostEnv) {
     function onceListener(target, type, listener) {
         const wrapped = function () {
             target.removeListener(type, wrapped);
-            return listener.apply(this, arguments);
+            return apply(listener, this, arguments);
         };
         return wrapped;
     }
@@ -254,12 +280,14 @@ function installWorkerThreadsHost(root, config, hostEnv) {
     function dispatchParentPortMessage(state, port, data) {
         const event = { data };
         const onmessage = state.onmessage;
-        if (typeof onmessage === "function") onmessage.call(port, event);
-        for (const listener of (mapLookup(state.eventListeners, "message") || []).slice()) {
-            listener.call(port, event);
+        if (typeof onmessage === "function") apply(onmessage, port, [event]);
+        const eventListeners = sliceCopy(mapLookup(state.eventListeners, "message") || []);
+        for (let i = 0; i < eventListeners.length; i += 1) {
+            apply(eventListeners[i], port, [event]);
         }
-        for (const listener of (mapLookup(state.emitterListeners, "message") || []).slice()) {
-            listener.call(port, data);
+        const emitterListeners = sliceCopy(mapLookup(state.emitterListeners, "message") || []);
+        for (let i = 0; i < emitterListeners.length; i += 1) {
+            apply(emitterListeners[i], port, [data]);
         }
     }
 
@@ -269,12 +297,14 @@ function installWorkerThreadsHost(root, config, hostEnv) {
             return;
         }
         const prop = port[`on${type}`];
-        if (typeof prop === "function") prop.call(port, event);
-        for (const listener of (mapLookup(state.eventListeners, type) || []).slice()) {
-            listener.call(port, event);
+        if (typeof prop === "function") apply(prop, port, [event]);
+        const eventListeners = sliceCopy(mapLookup(state.eventListeners, type) || []);
+        for (let i = 0; i < eventListeners.length; i += 1) {
+            apply(eventListeners[i], port, [event]);
         }
-        for (const listener of (mapLookup(state.emitterListeners, type) || []).slice()) {
-            listener.call(port);
+        const emitterListeners = sliceCopy(mapLookup(state.emitterListeners, type) || []);
+        for (let i = 0; i < emitterListeners.length; i += 1) {
+            apply(emitterListeners[i], port, []);
         }
     }
 
@@ -283,9 +313,18 @@ function installWorkerThreadsHost(root, config, hostEnv) {
             throw new TypeErrorCtor("The listener argument must be a function");
         }
         const list = mapLookup(map, type) || [];
-        if (prepend) list.unshift(listener);
-        else list.push(listener);
-        mapStore(map, type, list);
+        // R4 L2 / R5: build a fresh list via `appendIndex` instead of
+        // the guest-tamperable `list.push`/`list.unshift` methods or
+        // an indexed assignment a polluted prototype setter can trap.
+        const next = [];
+        if (prepend) {
+            appendIndex(next, listener);
+            for (let i = 0; i < list.length; i += 1) appendIndex(next, list[i]);
+        } else {
+            for (let i = 0; i < list.length; i += 1) appendIndex(next, list[i]);
+            appendIndex(next, listener);
+        }
+        mapStore(map, type, next);
         if (type === "message") startParentPortPump(state);
     }
 
@@ -335,6 +374,8 @@ function installWorkerThreadsHost(root, config, hostEnv) {
             onmessage: null,
             started: false,
             closed: false,
+            // NWT-12: mirror the shared MessagePort ref state.
+            hasRef: true,
         };
         const port = {
             onmessage: null,
@@ -346,7 +387,7 @@ function installWorkerThreadsHost(root, config, hostEnv) {
             },
             removeEventListener(type, listener) {
                 const list = mapLookup(state.eventListeners, type) || [];
-                mapStore(state.eventListeners, type, list.filter((item) => item !== listener));
+                mapStore(state.eventListeners, type, filterNot(list, listener));
                 return this;
             },
             on(type, listener) {
@@ -372,7 +413,7 @@ function installWorkerThreadsHost(root, config, hostEnv) {
             },
             removeListener(type, listener) {
                 const list = mapLookup(state.emitterListeners, type) || [];
-                mapStore(state.emitterListeners, type, list.filter((item) => item !== listener));
+                mapStore(state.emitterListeners, type, filterNot(list, listener));
                 return this;
             },
             addListener(type, listener) {
@@ -381,7 +422,8 @@ function installWorkerThreadsHost(root, config, hostEnv) {
             emit(type, ...args) {
                 const list = mapLookup(state.emitterListeners, type);
                 if (!list || list.length === 0) return false;
-                for (const listener of list.slice()) listener.apply(port, args);
+                const copy = sliceCopy(list);
+                for (let i = 0; i < copy.length; i += 1) apply(copy[i], port, args);
                 return true;
             },
             listenerCount(type) {
@@ -411,16 +453,15 @@ function installWorkerThreadsHost(root, config, hostEnv) {
                 dispatchParentPort(state, port, "close", {});
             },
             ref() {
-                parentPortState(this);
+                parentPortState(this).hasRef = true;
                 return port;
             },
             unref() {
-                parentPortState(this);
+                parentPortState(this).hasRef = false;
                 return port;
             },
             hasRef() {
-                parentPortState(this);
-                return true;
+                return parentPortState(this).hasRef !== false;
             },
         };
         state.port = port;
@@ -679,6 +720,8 @@ function installWorkerThreadsHost(root, config, hostEnv) {
             const rawName = opts.name;
             const rawWorkerData = opts.workerData;
             const rawTransferList = opts.transferList;
+            const rawArgv = opts.argv;
+            const rawExecArgv = opts.execArgv;
             if (rawTransferList !== undefined && !arrayIsArray(rawTransferList)) {
                 throw makeBridgeError({
                     class: "TypeError",
@@ -697,8 +740,15 @@ function installWorkerThreadsHost(root, config, hostEnv) {
                         message: "The \"options.resourceLimits\" argument must be an object",
                     });
                 }
-                for (const key of objectKeys(limits)) {
-                    if (!["codeRangeSizeMb", "stackSizeMb", "maxYoungGenerationSizeMb", "maxOldGenerationSizeMb"].includes(key)) {
+                const limitKeys = ["codeRangeSizeMb", "stackSizeMb", "maxYoungGenerationSizeMb", "maxOldGenerationSizeMb"];
+                const limitNames = objectKeys(limits);
+                for (let k = 0; k < limitNames.length; k += 1) {
+                    const key = limitNames[k];
+                    let known = false;
+                    for (let j = 0; j < limitKeys.length; j += 1) {
+                        if (limitKeys[j] === key) { known = true; break; }
+                    }
+                    if (!known) {
                         throw makeBridgeError({
                             class: "Error",
                             code: "ERR_INVALID_ARG_VALUE",
@@ -706,7 +756,8 @@ function installWorkerThreadsHost(root, config, hostEnv) {
                         });
                     }
                 }
-                for (const key of ["codeRangeSizeMb", "stackSizeMb", "maxYoungGenerationSizeMb", "maxOldGenerationSizeMb"]) {
+                for (let k = 0; k < limitKeys.length; k += 1) {
+                    const key = limitKeys[k];
                     const mb = limits[key];
                     if (mb === undefined) continue;
                     const bytes = typeof mb === "number" ? mathFloor(mb * 1024 * 1024) : NaN;
@@ -729,17 +780,89 @@ function installWorkerThreadsHost(root, config, hostEnv) {
                 }
             }
 
+            // NWT-02: options.argv / options.execArgv are honored (bounded
+            // here, re-validated in the native spawn op).
+            function copyStringArrayOption(value, optionName) {
+                if (value === undefined) return [];
+                if (!arrayIsArray(value)) {
+                    throw makeBridgeError({
+                        class: "TypeError",
+                        code: "ERR_INVALID_ARG_TYPE",
+                        message: `The "options.${optionName}" argument must be an array`,
+                    });
+                }
+                if (value.length > 1024) {
+                    throw makeBridgeError({
+                        class: "RangeError",
+                        code: "ERR_OUT_OF_RANGE",
+                        message: `options.${optionName} exceeds supported limits`,
+                    });
+                }
+                const out = [];
+                let bytes = 0;
+                // Indexed loop + defineProperty: never consult guest
+                // Array.prototype[Symbol.iterator] / push (R2 M3); the
+                // length bound above already rejected oversized arrays.
+                for (let i = 0; i < value.length; i += 1) {
+                    const text = stringOf(value[i]);
+                    bytes += text.length * 3;
+                    if (bytes > 1024 * 1024) {
+                        throw makeBridgeError({
+                            class: "RangeError",
+                            code: "ERR_OUT_OF_RANGE",
+                            message: `options.${optionName} exceeds supported limits`,
+                        });
+                    }
+                    appendIndex(out, text);
+                }
+                return out;
+            }
+
             // Native `opSpawn` validates `workerData` (with single-traversal private
             // mark checks) and `transferList` atomically before spawning.
             const name = typeof rawName === "string" ? rawName : stringOf(rawName === undefined ? "" : rawName);
-            const spawnDescriptor = objectCreate(null);
-            spawnDescriptor.name = name;
-            spawnDescriptor.memoryLimitBytes = memoryLimitBytes;
-            spawnDescriptor.env = copyEnvironment(rawEnv === undefined ? nodeProcess.env : rawEnv, rawEnv !== undefined);
+            // R2 M4: reject oversized names BEFORE jsonStringify below.
+            if (name.length > 4096) {
+                throw makeBridgeError({
+                    class: "RangeError",
+                    code: "ERR_OUT_OF_RANGE",
+                    message: "Worker name exceeds supported limits",
+                });
+            }
+            const spawnEnv = copyEnvironment(rawEnv === undefined ? nodeProcess.env : rawEnv, rawEnv !== undefined);
+            const spawnArgv = copyStringArrayOption(rawArgv, "argv");
+            const spawnExecArgv = copyStringArrayOption(rawExecArgv, "execArgv");
+            // Serialize the descriptor manually from primitives:
+            // JSON.stringify would invoke guest-poisoned toJSON hooks
+            // on the array/object fields (NWT-02 regression guard).
+            function descriptorArrayJson(items) {
+                let out = "[";
+                for (let i = 0; i < items.length; i += 1) {
+                    if (i > 0) out += ",";
+                    out += jsonStringify(items[i]);
+                }
+                return out + "]";
+            }
+            function descriptorEnvJson(env) {
+                let out = "{";
+                const keys = objectKeys(env);
+                for (let i = 0; i < keys.length; i += 1) {
+                    if (i > 0) out += ",";
+                    out += jsonStringify(keys[i]) + ":" + jsonStringify(env[keys[i]]);
+                }
+                return out + "}";
+            }
+            const descriptorJson = "{"
+                + "\"name\":" + jsonStringify(name)
+                + ",\"memoryLimitBytes\":" + (memoryLimitBytes === undefined ? "null" : stringOf(memoryLimitBytes))
+                + ",\"argv\":" + descriptorArrayJson(spawnArgv)
+                + ",\"execArgv\":" + descriptorArrayJson(spawnExecArgv)
+                + ",\"env\":" + descriptorEnvJson(spawnEnv)
+                + "}";
             const result = check(opSpawn(
                 filename,
                 evalMode,
-                jsonStringify(spawnDescriptor),
+                descriptorJson,
                 rawWorkerData,
                 rawTransferList,
             ));
@@ -817,7 +940,7 @@ function installWorkerThreadsHost(root, config, hostEnv) {
             }
             state.onmessage = typeof listener === "function" ? listener : null;
             if (state.onmessage !== null) {
-                state.onmessageWrapper = (value) => state.onmessage.call(this, { data: value });
+                state.onmessageWrapper = (value) => apply(state.onmessage, this, [{ data: value }]);
                 this.on("message", state.onmessageWrapper);
             }
         }

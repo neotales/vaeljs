@@ -1119,6 +1119,7 @@ impl std::fmt::Debug for TelemetrySink {
 #[derive(Debug, Clone)]
 pub struct RuntimeOptions {
     script_argv: Option<Vec<String>>,
+    exec_argv: Option<Vec<String>>,
     #[cfg(feature = "remote")]
     remote: Option<RemoteOptions>,
     #[cfg(feature = "manifest")]
@@ -1217,6 +1218,7 @@ impl RuntimeOptions {
             sea_assets: None,
             node_globals: false,
             script_argv: None,
+            exec_argv: None,
             #[cfg(feature = "npm")]
             npm_cjs: true,
             bare_node_specifiers: false,
@@ -1587,6 +1589,14 @@ impl RuntimeOptions {
         self
     }
 
+    /// Overrides the `process.execArgv` vector exposed by process
+    /// introspection (NWT-02). Workers inherit the parent runtime's
+    /// exec argv followed by their own `options.execArgv`.
+    pub fn with_exec_argv(mut self, argv: Vec<String>) -> Self {
+        self.exec_argv = Some(argv);
+        self
+    }
+
     /// Enables or disables CommonJS evaluation inside `npm:`.
     ///
     /// Defaults to `true` when the `npm` feature is enabled. This does not allow
@@ -1934,6 +1944,21 @@ unsafe impl<'js> rquickjs::JsLifetime<'js> for ScriptArgv {
     type Changed<'to> = Self;
 }
 
+#[cfg(any(
+    feature = "node-compat",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
+))]
+pub(crate) struct ScriptExecArgv(pub Vec<String>);
+
+// SAFETY: This owns only Rust strings, with no references to the JS context.
+#[cfg(any(
+    feature = "node-compat",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
+))]
+unsafe impl<'js> rquickjs::JsLifetime<'js> for ScriptExecArgv {
+    type Changed<'to> = Self;
+}
+
 impl Runtime {
     /// Creates a QuickJS runtime, installs the file loader, and installs
     /// `console` and the native `Vael` introspection global.
@@ -2061,6 +2086,7 @@ impl Runtime {
             options.sea_assets,
             options.node_globals,
             options.script_argv,
+            options.exec_argv,
             #[cfg(feature = "npm")]
             options.npm_cjs,
             options.bare_node_specifiers,
@@ -2232,6 +2258,7 @@ impl Runtime {
             options.sea_assets,
             options.node_globals,
             options.script_argv,
+            options.exec_argv,
             #[cfg(feature = "npm")]
             options.npm_cjs,
             options.bare_node_specifiers,
@@ -2297,6 +2324,7 @@ impl Runtime {
         #[cfg(feature = "node-compat")] sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
         node_globals: bool,
         script_argv: Option<Vec<String>>,
+        exec_argv: Option<Vec<String>>,
         #[cfg(feature = "npm")] npm_cjs: bool,
         bare_node_specifiers: bool,
         #[cfg(not(target_arch = "wasm32"))] local_cjs_root: Option<PathBuf>,
@@ -2494,6 +2522,8 @@ impl Runtime {
                         worker_blocked_builtins.clone(),
                     )
                     .with_ffi_allowed(ffi_allowed)
+                    .with_force_tty(force_tty)
+                    .with_parent_exec_argv(exec_argv.clone().unwrap_or_default())
                     .with_output_sinks(stdout.clone(), stderr.clone()),
                 ),
             )))
@@ -2884,11 +2914,22 @@ impl Runtime {
                     ctx.store_userdata(ScriptArgv(argv))
                         .map_err(|_| rquickjs::Error::Unknown)?;
                 }
+                #[cfg(any(
+                    feature = "node-compat",
+                    all(feature = "vael-os", not(target_arch = "wasm32"))
+                ))]
+                if let Some(argv) = exec_argv {
+                    ctx.store_userdata(ScriptExecArgv(argv))
+                        .map_err(|_| rquickjs::Error::Unknown)?;
+                }
                 #[cfg(not(any(
                     feature = "node-compat",
                     all(feature = "vael-os", not(target_arch = "wasm32"))
                 )))]
-                let _ = script_argv;
+                {
+                    let _ = script_argv;
+                    let _ = exec_argv;
+                }
                 #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
                 let node_stdin_sink = stdin.clone();
                 crate::vael::install(

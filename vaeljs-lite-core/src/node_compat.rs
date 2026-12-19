@@ -1095,6 +1095,16 @@ const V8_NODE_EXPORTS: &[&str] = &[
     "getHeapSpaceStatistics",
     "getHeapCodeStatistics",
     "getHeapSnapshot",
+    "getCppHeapStatistics",
+    "GCProfiler",
+    "promiseHooks",
+    "writeHeapSnapshot",
+    "queryObjects",
+    "setHeapSnapshotNearHeapLimit",
+    "setHeapProfileNearHeapLimit",
+    "startCpuProfile",
+    "startHeapProfile",
+    "isStringOneByteRepresentation",
     "setFlagsFromString",
     "takeCoverage",
     "stopCoverage",
@@ -2456,6 +2466,11 @@ fn host_process_info<'js>(
         argv.set(idx, arg)?;
     }
     let exec_argv = Array::new(ctx.clone())?;
+    if let Some(exec_argv_values) = ctx.userdata::<crate::runtime::ScriptExecArgv>() {
+        for (idx, arg) in exec_argv_values.0.iter().enumerate() {
+            exec_argv.set(idx, arg.as_str())?;
+        }
+    }
     let versions = Object::new(ctx)?;
     versions.set("node", "22.0.0")?;
     versions.set("vaeljs", env!("CARGO_PKG_VERSION"))?;
@@ -10495,30 +10510,137 @@ pub(super) fn install<'js>(
             true
         })?,
     )?;
+    // NV8-05: JS_ComputeMemoryUsage walks the whole GC heap (O(live
+    // objects)); cache the counters for 250 ms so polling callers are
+    // O(1) amortized. Values are approximate heap counters, matching
+    // the documented Lite behavior.
+    type HeapCacheEntry = (std::time::Instant, f64, f64, f64, Option<f64>);
+    let heap_cache: Rc<RefCell<Option<HeapCacheEntry>>> = Rc::new(RefCell::new(None));
+    let heap_cache_for_fn = Rc::clone(&heap_cache);
     host.set(
         "v8Heap",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-            // SAFETY: the context is live and exclusively entered by this native callback.
-            let mut usage = std::mem::MaybeUninit::uninit();
-            let usage = unsafe {
-                rquickjs::qjs::JS_ComputeMemoryUsage(
-                    rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()),
-                    usage.as_mut_ptr(),
+            let cached = {
+                let guard = heap_cache_for_fn.borrow();
+                guard
+                    .as_ref()
+                    .filter(|(at, ..)| at.elapsed() < std::time::Duration::from_millis(250))
+                    .map(|(_, total, used, limit, available)| (*total, *used, *limit, *available))
+            };
+            let (total_heap_size, used_heap_size, limit, available) = if let Some(values) = cached {
+                values
+            } else {
+                // SAFETY: the context is live and exclusively entered by this native callback.
+                let mut usage = std::mem::MaybeUninit::uninit();
+                let usage = unsafe {
+                    rquickjs::qjs::JS_ComputeMemoryUsage(
+                        rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()),
+                        usage.as_mut_ptr(),
+                    );
+                    usage.assume_init()
+                };
+                let limit = memory_limit.map_or(0, crate::runtime::effective_lite_memory_limit);
+                let available =
+                    (limit != 0).then(|| limit.saturating_sub(usage.malloc_size as usize) as f64);
+                let values = (
+                    usage.malloc_size as f64,
+                    usage.memory_used_size as f64,
+                    limit as f64,
+                    available,
                 );
-                usage.assume_init()
+                *heap_cache_for_fn.borrow_mut() = Some((
+                    std::time::Instant::now(),
+                    values.0,
+                    values.1,
+                    values.2,
+                    values.3,
+                ));
+                values
             };
             let result = Object::new(ctx)?;
-            let limit = memory_limit.map_or(0, crate::runtime::effective_lite_memory_limit);
-            result.set("total_heap_size", usage.malloc_size as f64)?;
-            result.set("used_heap_size", usage.memory_used_size as f64)?;
-            result.set("heap_size_limit", limit as f64)?;
-            if limit != 0 {
-                result.set(
-                    "total_available_size",
-                    limit.saturating_sub(usage.malloc_size as usize) as f64,
-                )?;
+            result.set("total_heap_size", total_heap_size)?;
+            result.set("used_heap_size", used_heap_size)?;
+            result.set("heap_size_limit", limit)?;
+            if let Some(available) = available {
+                result.set("total_available_size", available)?;
             }
             Ok::<_, rquickjs::Error>(result)
+        })?,
+    )?;
+    // NV8-04: bulk UTF-16LE encoding for the Lite node:v8 codec.
+    host.set(
+        "v8Utf16Encode",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| {
+            if !value.is_string() {
+                return Err(throw_with_code(
+                    &ctx,
+                    Some("TypeError"),
+                    Some("ERR_INVALID_ARG_TYPE"),
+                    "v8Utf16Encode: expected a string",
+                ));
+            }
+            let utf16_len =
+                crate::native::js_string_utf16_len(&ctx, &value).ok_or(rquickjs::Error::Unknown)?;
+            if utf16_len > 16 * 1024 * 1024 {
+                return Err(throw_with_code(
+                    &ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "v8Utf16Encode: string exceeds supported limits",
+                ));
+            }
+            let mut length: qjs::size_t = 0;
+            let raw_ctx = ctx.as_raw().as_ptr();
+            // SAFETY: ctx and value are live for this synchronous callback;
+            // JS_ToCStringLenUTF16 returns UTF-16 units valid until freed
+            // below with JS_FreeCStringUTF16 (may alias the live string,
+            // which is only read here, never modified).
+            let ptr = unsafe { qjs::JS_ToCStringLenUTF16(raw_ctx, &mut length, value.as_raw()) };
+            if ptr.is_null() {
+                return Err(rquickjs::Error::Unknown);
+            }
+            let unit_len = usize::try_from(length).unwrap_or(usize::MAX);
+            let mut bytes = Vec::with_capacity(unit_len.saturating_mul(2));
+            if unit_len > 0 {
+                // SAFETY: ptr points to `unit_len` initialized u16 units.
+                let units = unsafe { std::slice::from_raw_parts(ptr, unit_len) };
+                for unit in units {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+            }
+            // SAFETY: ptr came from JS_ToCStringLenUTF16 above and has not
+            // been freed yet.
+            unsafe { qjs::JS_FreeCStringUTF16(raw_ctx, ptr) };
+            TypedArray::<u8>::new(ctx, bytes).map_err(|_| rquickjs::Error::Unknown)
+        })?,
+    )?;
+    // NV8-03: trap-free proxy detection for the Lite node:v8 codec.
+    host.set(
+        "v8IsProxy",
+        Function::new(ctx.clone(), move |value: Value<'js>| {
+            // SAFETY: value is a live JSValue for this synchronous callback;
+            // JS_IsProxy only inspects the object header.
+            unsafe { qjs::JS_IsProxy(value.as_raw()) }
+        })?,
+    )?;
+    // R3 H5: trap-free promise/module-namespace detection for the Lite
+    // node:v8 codec. `JS_IsPromise` inspects the QuickJS class slot —
+    // zero SpeciesConstructor, zero `Promise.prototype.then` calls,
+    // zero unhandled-rejection child promises — and the module
+    // namespace check compares the native class id, so a forged
+    // `Symbol.toStringTag: "Module"` plain object is not rejected and
+    // a genuine `import * as ns` namespace is.
+    host.set(
+        "v8IsPromise",
+        Function::new(ctx.clone(), move |value: Value<'js>| {
+            value.is_object() && unsafe { qjs::JS_IsPromise(value.as_raw()) }
+        })?,
+    )?;
+    let module_ns_class_id = module_namespace_class_id(ctx)?;
+    host.set(
+        "v8IsModuleNamespace",
+        Function::new(ctx.clone(), move |value: Value<'js>| {
+            value.is_object() && quickjs_class_id(&value) == module_ns_class_id
         })?,
     )?;
     host.set(

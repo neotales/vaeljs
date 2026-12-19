@@ -2,8 +2,28 @@
  * Heap statistics and structured serialization for the current engine.
  *
  * V8 uses its native serialization format, including Node's default
- * ArrayBuffer view encoding. Lite uses VaelJS wire format version 1;
- * its buffers are not interchangeable with Node or V8.
+ * ArrayBuffer view encoding, and emits wire format version 15 so Node
+ * v26 deserializers can read VaelJS output for the common tag set
+ * (values needing newer wire tags may still fail in Node).
+ * Lite uses VaelJS wire format version 1; its buffers are not
+ * interchangeable with Node or V8. Lite limits: 32 MiB output, depth
+ * 256, 1,048,576 references, and array length 4,194,304; the V8
+ * backend enforces the same 32 MiB output cap. The exported module
+ * object is extensible (not frozen), matching Node. On the V8 backend
+ * the deep preflight fails closed on every graph it cannot prove
+ * within the cap (child-count/depth/step breaches, oversized
+ * `Error.cause`/`RegExp`/boxed payloads, full-backing-buffer views
+ * under a plain `Serializer`); enumerable getters are the one
+ * deliberate exception — V8's serializer invokes each exactly once
+ * during `writeValue` and the pinned rusty_v8 exposes no reallocation
+ * hook to meter that growth mid-write, so preflight charges a bounded
+ * amount per accessor without invoking it (invoking it preflight
+ * would run user code twice).
+ *
+ * Invalid clone data raises a plain `Error` ("Unable to deserialize
+ * cloned data…") with no `code`; genuine size violations raise
+ * `RangeError` with code `ERR_OUT_OF_RANGE`; a non-view deserialize
+ * argument raises `TypeError` with code `ERR_INVALID_ARG_TYPE`.
  *
  * @example
  * ```ts
@@ -42,6 +62,71 @@ declare module "node:v8" {
     external_script_source_size: number;
     cpu_profiler_metadata_size: number;
   }
+  export interface CppHeapStatistics {
+    committed_size_bytes: number;
+    resident_size_bytes: number;
+    used_size_bytes: number;
+    space_statistics: unknown[];
+    type_names: string[];
+    detail_level: string;
+  }
+  export interface PromiseHooks {
+    /** @example
+     * ```ts
+     * import { promiseHooks } from "node:v8";
+     * const hook = promiseHooks.createHook({});
+     * hook.enable();
+     * ```
+     */
+    createHook(hooks?: Record<string, unknown>): { enable(): unknown; disable(): unknown };
+    /** @example
+     * ```ts
+     * import { promiseHooks } from "node:v8";
+     * promiseHooks.onInit();
+     * ```
+     */
+    onInit(): void;
+    /** @example
+     * ```ts
+     * import { promiseHooks } from "node:v8";
+     * promiseHooks.onBefore();
+     * ```
+     */
+    onBefore(): void;
+    /** @example
+     * ```ts
+     * import { promiseHooks } from "node:v8";
+     * promiseHooks.onAfter();
+     * ```
+     */
+    onAfter(): void;
+    /** @example
+     * ```ts
+     * import { promiseHooks } from "node:v8";
+     * promiseHooks.onSettled();
+     * ```
+     */
+    onSettled(): void;
+  }
+  /**
+   * Heap GC profiler handle type (constructible; no profiling methods are exposed).
+   * @example
+   * ```ts
+   * import { GCProfiler } from "node:v8";
+   * const profiler = new GCProfiler();
+   * console.log(profiler instanceof GCProfiler);
+   * ```
+   */
+  export class GCProfiler {
+    /** @example
+     * ```ts
+     * import { GCProfiler } from "node:v8";
+     * const profiler = new GCProfiler();
+     * console.log(profiler instanceof GCProfiler);
+     * ```
+     */
+    constructor();
+  }
   export interface StartupSnapshot {
     /** @example
      * ```ts
@@ -50,7 +135,8 @@ declare module "node:v8" {
      * ```
      */
     isBuildingSnapshot(): false;
-    /** Validates the callback without registering snapshot work in VaelJS.
+    /** Validates the callback, then throws `ERR_NOT_BUILDING_SNAPSHOT`
+     * (`isBuildingSnapshot()` is always false in VaelJS), matching Node.
      * @example
      * ```ts
      * import { startupSnapshot as snapshot } from "node:v8";
@@ -74,7 +160,15 @@ declare module "node:v8" {
     setDeserializeMainFunction(callback: (...args: any[]) => unknown, data?: unknown): void;
   }
   /** Writes at most 32 MiB of cumulative output before each `releaseBuffer()`.
-   * An over-budget write throws a RangeError. Discard the serializer after a failed `writeValue()`.
+   * An over-budget write throws a `RangeError` (`ERR_OUT_OF_RANGE`).
+   * After a failed `writeValue()` the partial value is discarded. On the
+   * VaelJS V8 engine the serializer is then poisoned: its internal
+   * reference table may hold ids for the discarded definitions, so every
+   * later `writeValue()`/`releaseBuffer()` throws a plain `Error`
+   * ("Serializer is unusable after a failed writeValue()") instead of
+   * silently emitting corrupt cross-references. (Node keeps the writer
+   * alive and can produce an undecodable stream in that case; the Lite
+   * engine rolls back its own reference table and stays usable.)
    */
   export class Serializer {
     /** @example
@@ -168,7 +262,7 @@ declare module "node:v8" {
      * new Deserializer(serialize(null)).transferArrayBuffer(1, new ArrayBuffer(8));
      * ```
      */
-    transferArrayBuffer(id: number, arrayBuffer: ArrayBuffer): void;
+    transferArrayBuffer(id: number, arrayBuffer: ArrayBuffer | SharedArrayBuffer): void;
     /** Zero before reading a header; Lite reports 1 after a successful header read.
      * @example
      * ```ts
@@ -228,7 +322,8 @@ declare module "node:v8" {
    * ```
    */
   export function cachedDataVersionTag(): number;
-  /** Byte counters; Lite reports zero for unavailable V8-only counters.
+  /** Byte counters; Lite reports zero for unavailable V8-only counters
+   * and caches its heap walk for 250 ms between calls.
    * @example
    * ```ts
    * import { getHeapStatistics } from "node:v8";
@@ -252,6 +347,79 @@ declare module "node:v8" {
    * ```
    */
   export function getHeapCodeStatistics(): HeapCodeStatistics;
+  /** C++ heap counters derived from `getHeapStatistics()` (space detail is empty).
+   * @example
+   * ```ts
+   * import { getCppHeapStatistics } from "node:v8";
+   * console.log(getCppHeapStatistics().used_size_bytes);
+   * ```
+   */
+  export function getCppHeapStatistics(): CppHeapStatistics;
+  /** Promise-hook registration surface; hooks are no-ops in VaelJS.
+   * @example
+   * ```ts
+   * import { promiseHooks } from "node:v8";
+   * const hook = promiseHooks.createHook({});
+   * console.log(typeof hook.enable);
+   * ```
+   */
+  export const promiseHooks: PromiseHooks;
+  /** Throws `ERR_NOT_IMPLEMENTED` (heap snapshots are never written).
+   * @example
+   * ```ts
+   * import { writeHeapSnapshot } from "node:v8";
+   * try { writeHeapSnapshot(); } catch (error) { console.log(String(error)); }
+   * ```
+   */
+  export function writeHeapSnapshot(filename?: string, options?: unknown): string;
+  /** Throws `ERR_NOT_IMPLEMENTED` for a valid constructor argument.
+   * @example
+   * ```ts
+   * import { queryObjects } from "node:v8";
+   * try { queryObjects(Date); } catch (error) { console.log(String(error)); }
+   * ```
+   */
+  export function queryObjects(constructor: Function): unknown[];
+  /** Validates and records no state (no snapshot is taken on limit).
+   * @example
+   * ```ts
+   * import { setHeapSnapshotNearHeapLimit } from "node:v8";
+   * setHeapSnapshotNearHeapLimit(1024);
+   * ```
+   */
+  export function setHeapSnapshotNearHeapLimit(limit: number): void;
+  /** Validates arguments and records no state. Argument order is `(limit, callback)`.
+   * @example
+   * ```ts
+   * import { setHeapProfileNearHeapLimit } from "node:v8";
+   * setHeapProfileNearHeapLimit(1024, () => {});
+   * ```
+   */
+  export function setHeapProfileNearHeapLimit(limit: number, callback?: (...args: any[]) => unknown): void;
+  /** Throws `ERR_NOT_IMPLEMENTED` for a valid options argument.
+   * @example
+   * ```ts
+   * import { startCpuProfile } from "node:v8";
+   * try { startCpuProfile(); } catch (error) { console.log(String(error)); }
+   * ```
+   */
+  export function startCpuProfile(options?: object): unknown;
+  /** Throws `ERR_NOT_IMPLEMENTED`.
+   * @example
+   * ```ts
+   * import { startHeapProfile } from "node:v8";
+   * try { startHeapProfile(); } catch (error) { console.log(String(error)); }
+   * ```
+   */
+  export function startHeapProfile(options?: unknown): unknown;
+  /** Whether every UTF-16 code unit of `content` fits in one byte (< 256).
+   * @example
+   * ```ts
+   * import { isStringOneByteRepresentation } from "node:v8";
+   * console.log(isStringOneByteRepresentation("abc"));
+   * ```
+   */
+  export function isStringOneByteRepresentation(content: string): boolean;
   /** Throws `ERR_NOT_IMPLEMENTED`.
    * @example
    * ```ts
@@ -311,6 +479,16 @@ declare module "node:v8" {
     getHeapSpaceStatistics: typeof getHeapSpaceStatistics;
     getHeapCodeStatistics: typeof getHeapCodeStatistics;
     getHeapSnapshot: typeof getHeapSnapshot;
+    getCppHeapStatistics: typeof getCppHeapStatistics;
+    GCProfiler: typeof GCProfiler;
+    promiseHooks: typeof promiseHooks;
+    writeHeapSnapshot: typeof writeHeapSnapshot;
+    queryObjects: typeof queryObjects;
+    setHeapSnapshotNearHeapLimit: typeof setHeapSnapshotNearHeapLimit;
+    setHeapProfileNearHeapLimit: typeof setHeapProfileNearHeapLimit;
+    startCpuProfile: typeof startCpuProfile;
+    startHeapProfile: typeof startHeapProfile;
+    isStringOneByteRepresentation: typeof isStringOneByteRepresentation;
     setFlagsFromString: typeof setFlagsFromString;
     takeCoverage: typeof takeCoverage;
     stopCoverage: typeof stopCoverage;

@@ -13,6 +13,16 @@
         const MIN_BROADCAST_TASK_BYTES = 16;
 
         const _chBp = typeof bootProtos === "object" && bootProtos !== null ? bootProtos : null;
+        // R4 L1: boot-captured well-known symbol + own-check so a
+        // later `Symbol.species` replacement or `Object.prototype`
+        // pollution cannot forge a pristine species descriptor.
+        const symbolSpecies = Symbol.species;
+        const objectGetOwnPropertyDescriptor = getOwnPropertyDescriptor;
+        // Captured here (not via the factory `hasOwn` binding) so the
+        // standalone harness, which supplies no `hasOwn`, also works.
+        const objectHasOwn = typeof Object.hasOwn === "function"
+            ? Object.hasOwn
+            : fnCallBind(Object.prototype.hasOwnProperty);
         const reflectApplyIntrinsic = Reflect.apply;
         const weakMapGetIntrinsic = _chBp ? _chBp.weakMapGet : WeakMap.prototype.get;
         const weakMapSetIntrinsic = _chBp ? _chBp.weakMapSet : WeakMap.prototype.set;
@@ -76,6 +86,23 @@
         const hostPortClose = typeof host.workerPortClose === "function" ? host.workerPortClose : null;
         const hostPortRef = typeof host.workerPortRef === "function" ? host.workerPortRef : null;
         const hostChannelCreate = typeof host.workerChannelCreate === "function" ? host.workerChannelCreate : null;
+        // NWT-14: cross-isolate BroadcastChannel routing. "wire" mode
+        // (Lite) posts an encoded wire string and receives delivery
+        // objects; "value" mode (V8) posts live JS values to the native
+        // bridge and receives rendered values.
+        const hostBroadcastSubscribe = typeof host.workerBroadcastSubscribe === "function" ? host.workerBroadcastSubscribe : null;
+        const hostBroadcastHasRemote = typeof host.workerBroadcastHasRemote === "function" ? host.workerBroadcastHasRemote : null;
+        const hostBroadcastPost = typeof host.workerBroadcastPost === "function" ? host.workerBroadcastPost : null;
+        const hostBroadcastNext = typeof host.workerBroadcastNext === "function" ? host.workerBroadcastNext : null;
+        const hostBroadcastReceive = typeof host.workerBroadcastReceive === "function" ? host.workerBroadcastReceive : null;
+        const hostBroadcastClose = typeof host.workerBroadcastClose === "function" ? host.workerBroadcastClose : null;
+        const hostBroadcastMode = typeof host.workerBroadcastMode === "string" ? host.workerBroadcastMode : null;
+        const hostBroadcastAvailable = hostBroadcastSubscribe !== null
+            && hostBroadcastPost !== null
+            && hostBroadcastNext !== null
+            && hostBroadcastClose !== null
+            && (hostBroadcastMode === "wire" || hostBroadcastReceive !== null);
+        const hostUnrefOpPromise = typeof host.unrefOpPromise === "function" ? host.unrefOpPromise : null;
         const workerPortBridge = (
             hostPortPost !== null
             && hostPortNext !== null
@@ -217,8 +244,261 @@
             hostPortRef(state.hostId, state.hasRef !== false && portHasMessageListener(state));
         }
 
-        function workerQueuePush(state, data, measureWorkerValue) {
-            const bytes = measureWorkerValue(data, new NativeWeakSet());
+        // NWT-14 helpers: surface a native bridge error object as a
+        // coded Node error in this isolate.
+        function throwBroadcastHostError(info) {
+            const errClass = ownOpt(info, "class");
+            const ctor = errClass === "TypeError" ? makeTypeError
+                : errClass === "RangeError" ? makeRangeError
+                : makeError;
+            const code = ownOpt(info, "code");
+            const message = ownOpt(info, "message");
+            throw makeNodeError(
+                ctor,
+                typeof code === "string" ? code : "ERR_WORKER_INIT_FAILED",
+                typeof message === "string" ? message : "BroadcastChannel host operation failed",
+            );
+        }
+
+        // R2 M1: same-isolate broadcast filtering is native
+        // (`owner != sender_owner` in the group/virtual table), so no
+        // in-band origin envelope or Date/Math.random isolate tag is
+        // needed (or forgeable by guest payloads) any more.
+
+        // Captured timer intrinsics for the broadcast poll pump. Polling
+        // with sync receives avoids promise machinery entirely, so
+        // dispatch survives guest poisoning of Promise globals and
+        // async-op species reads (NWT-14, existing poison tests).
+        // R3 M2: schedule/cancel/ref/unref go through the host timer
+        // bridge (`host.timerSchedule`/`timerCancel`/`timerRef`/
+        // `timerUnref`, present on both engines) so `bc.unref()` truly
+        // releases the event loop (a bare `setTimeout` handle's
+        // `.unref()` only existed on some engines) while delivery
+        // continues whenever other ref'd work keeps the isolate alive.
+        // The bare `setTimeout` capture remains only as a fallback for
+        // timer-less embedders without the host bridge.
+        const hostTimerSchedule = typeof host.timerSchedule === "function" ? host.timerSchedule : null;
+        const hostTimerCancel = typeof host.timerCancel === "function" ? host.timerCancel : null;
+        const hostTimerRef = typeof host.timerRef === "function" ? host.timerRef : null;
+        const hostTimerUnref = typeof host.timerUnref === "function" ? host.timerUnref : null;
+        const broadcastPollTimer = typeof setTimeout === "function" ? setTimeout : null;
+        const broadcastClearTimer = typeof clearTimeout === "function" ? clearTimeout : null;
+        // R3 M2/NWT-14: the V8 host-timer wait is an async op whose
+        // deno_core promise infra reads `Promise[Symbol.species]`.
+        // Dispatch must survive poisoned Promise globals without ever
+        // invoking the poisoned getter, so compare the species
+        // descriptor against the boot-captured getter identity
+        // (descriptor reads never invoke it) and fall back to the
+        // captured web timer for that cycle only while tampered.
+        const bootPromiseSpeciesGet = (() => {
+            try {
+                const desc = objectGetOwnPropertyDescriptor(NativePromise, symbolSpecies);
+                const getter = desc ? ownOpt(desc, "get") : undefined;
+                return typeof getter === "function" ? getter : null;
+            } catch (_err) { return null; }
+        })();
+        function promiseSpeciesTampered() {
+            if (bootPromiseSpeciesGet === null) return false;
+            try {
+                const desc = objectGetOwnPropertyDescriptor(NativePromise, symbolSpecies);
+                // R4 L1: `ownOpt` reads the descriptor's OWN `get`
+                // (never `desc.get`, which `Object.prototype.get`
+                // pollution could forge), and a data descriptor
+                // (`value` present) is always tampering.
+                return !desc || objectHasOwn(desc, "value") || ownOpt(desc, "get") !== bootPromiseSpeciesGet;
+            } catch (_err) { return true; }
+        }
+
+        function broadcastSchedulePoll(fn, state) {
+            if (hostTimerSchedule !== null && !promiseSpeciesTampered()) {
+                state.pollTimerFromHost = true;
+                return hostTimerSchedule(16, false, fn);
+            }
+            state.pollTimerFromHost = false;
+            if (broadcastPollTimer !== null) return broadcastPollTimer(fn, 16);
+            return null;
+        }
+
+        function stopBroadcastPoll(state) {
+            if (state.pollTimerId !== null && state.pollTimerId !== undefined) {
+                try {
+                    if (state.pollTimerFromHost && hostTimerCancel !== null) hostTimerCancel(state.pollTimerId);
+                    else if (broadcastClearTimer !== null) broadcastClearTimer(state.pollTimerId);
+                    else if (hostTimerCancel !== null && typeof state.pollTimerId === "number") hostTimerCancel(state.pollTimerId);
+                } catch (_err) {}
+            }
+            state.pollTimerId = null;
+            state.pollTimerFromHost = false;
+            state.hostPumping = false;
+        }
+
+        // R2 M2: the host pump runs only while a message listener is
+        // attached; an open channel with zero listeners must not spin a
+        // 16 ms ref'd poll loop.
+        function broadcastHasListener(state) {
+            if (typeof state.onmessageFn === "function") return true;
+            return state.listeners !== undefined && state.listeners.length > 0;
+        }
+        function maybeStartBroadcastPump(channel, state) {
+            if (state.closed || !broadcastHasListener(state)) return;
+            if (typeof state.hostSubId === "number") {
+                startBroadcastPump(channel, state);
+            }
+        }
+        function maybeStopBroadcastPump(state) {
+            if (!broadcastHasListener(state)) {
+                stopBroadcastPoll(state);
+            }
+        }
+        function unrefTimerHandle(handle, state) {
+            if (handle === null || handle === undefined) return;
+            try {
+                if (state && state.pollTimerFromHost && hostTimerUnref !== null) hostTimerUnref(handle);
+                else if (hostTimerUnref !== null && typeof handle === "number" && (!state || state.pollTimerFromHost)) hostTimerUnref(handle);
+                else if (typeof handle === "object" && typeof handle.unref === "function") handle.unref();
+            } catch (_err) {}
+        }
+        function refTimerHandle(handle, state) {
+            if (handle === null || handle === undefined) return;
+            try {
+                if (state && state.pollTimerFromHost && hostTimerRef !== null) hostTimerRef(handle);
+                else if (hostTimerRef !== null && typeof handle === "number" && (!state || state.pollTimerFromHost)) hostTimerRef(handle);
+                else if (typeof handle === "object" && typeof handle.ref === "function") handle.ref();
+            } catch (_err) {}
+        }
+
+        function startBroadcastPump(channel, state) {
+            if (state.hostSubId === null || state.hostSubId === undefined || state.hostPumping || state.closed) return;
+            state.hostPumping = true;
+            const transport = requireWtTransport();
+            function handleData(data) {
+                const payload = data;
+                state.creationRun(() => {
+                    if (state.closed) return;
+                    const event = workerMessageEvent(payload);
+                    try {
+                        if (typeof channel.onmessage === "function") channel.onmessage(event);
+                    } finally {
+                        const copy = copyArray(state.listeners);
+                        for (let j = 0; j < copy.length; j += 1) {
+                            reflectApplyIntrinsic(copy[j], channel, [event]);
+                        }
+                    }
+                });
+            }
+            function receiveOne() {
+                if (hostBroadcastMode === "wire") {
+                    const delivery = hostBroadcastReceive(state.hostSubId);
+                    if (delivery === null || delivery === undefined) return false;
+                    let data;
+                    try {
+                        data = transport.decodeWorkerMessage(delivery);
+                    } catch (_err) {
+                        return true;
+                    }
+                    handleData(data);
+                    return true;
+                }
+                const envelope = hostBroadcastReceive(state.hostSubId);
+                if (envelope === null || envelope === undefined || ownOpt(envelope, "found") !== true) return false;
+                handleData(ownOpt(envelope, "value"));
+                return true;
+            }
+            // Polling (sync receives only) on both bridges when a timer
+            // intrinsic exists: it is listener-gated (R2 M2) so it can
+            // be started and stopped precisely with listener attach /
+            // detach, and unref() only unrefs the timer handle without
+            // stopping delivery while other work keeps the isolate up.
+            if ((hostTimerSchedule !== null || broadcastPollTimer !== null) && hostBroadcastReceive !== null) {
+                const poll = () => {
+                    if (state.closed || !broadcastHasListener(state)) {
+                        stopBroadcastPoll(state);
+                        return;
+                    }
+                    try {
+                        while (receiveOne()) {
+                            if (state.closed || !broadcastHasListener(state)) break;
+                        }
+                    } catch (_err) {
+                        // A sync receive failure (e.g. subscription
+                        // closed underneath us) stops the pump.
+                        if (state.closed) {
+                            stopBroadcastPoll(state);
+                            return;
+                        }
+                    }
+                    if (!state.closed && broadcastHasListener(state)) {
+                        state.pollTimerId = broadcastSchedulePoll(poll, state);
+                        if (state.hasRef === false) unrefTimerHandle(state.pollTimerId, state);
+                    } else {
+                        stopBroadcastPoll(state);
+                    }
+                };
+                poll();
+                return;
+            }
+            // Fallback: async next-chain with the captured then
+            // intrinsic (used only when no timer intrinsic exists).
+            function scheduleNext() {
+                if (state.closed || !broadcastHasListener(state)) {
+                    state.hostPumping = false;
+                    return;
+                }
+                let nextPromise;
+                try {
+                    nextPromise = hostBroadcastNext(state.hostSubId);
+                } catch (_err) {
+                    state.hostPumping = false;
+                    return;
+                }
+                if (hostUnrefOpPromise !== null) {
+                    try { hostUnrefOpPromise(nextPromise); } catch (_err) {}
+                }
+                const onDelivery = (delivery) => {
+                    if (state.closed || !broadcastHasListener(state)) {
+                        state.hostPumping = false;
+                        return;
+                    }
+                    if (hostBroadcastMode === "wire") {
+                        if (delivery === null || delivery === undefined) {
+                            state.hostPumping = false;
+                            return;
+                        }
+                        try {
+                            handleData(transport.decodeWorkerMessage(delivery));
+                        } catch (_err) {}
+                    } else if (delivery === true) {
+                        try {
+                            receiveOne();
+                        } catch (_err) {}
+                    } else {
+                        state.hostPumping = false;
+                        return;
+                    }
+                    scheduleNext();
+                };
+                const isPromise = nextPromise !== null
+                    && (typeof nextPromise === "object" || typeof nextPromise === "function")
+                    && typeof nextPromise.then === "function";
+                if (!isPromise) {
+                    onDelivery(nextPromise);
+                    return;
+                }
+                reflectApplyIntrinsic(promiseThenIntrinsic, nextPromise, [
+                    onDelivery,
+                    (_err) => {
+                        state.hostPumping = false;
+                    },
+                ]);
+            }
+            scheduleNext();
+        }
+
+        function workerQueuePush(state, data, measureWorkerValue, precomputedBytes) {
+            // NWT-08: prefer the byte count returned by the clone itself.
+            const bytes = precomputedBytes !== undefined
+                ? precomputedBytes
+                : measureWorkerValue(data, new NativeWeakSet());
             if (state.queue.length >= MAX_QUEUED_MESSAGES) {
                 throw makeNodeError(makeError, "ERR_WORKER_MESSAGE_QUEUE_FULL", "MessagePort queue is full");
             }
@@ -482,7 +762,7 @@
                 }
                 const prepared = transport.prepareWorkerValue(value, transferList);
                 const target = state.peer;
-                const entry = workerQueuePush(target, prepared.cloned, transport.measureWorkerValue);
+                const entry = workerQueuePush(target, prepared.cloned, transport.measureWorkerValue, prepared.bytes);
                 // Deliver in the receiving port's creation context, not the
                 // sender's (NASYNC-03).
                 entry.runInContext = target.creationRun;
@@ -638,13 +918,17 @@
                 }
                 if (group) name = group.canonicalName;
                 defineDataProp(this, "name", name);
-                defineDataProp(this, "onmessage", null);
-                defineDataProp(this, "onmessageerror", null);
                 const state = objectCreate(null);
                 state.name = name;
                 state.nameBytes = nameBytes;
                 state.closed = false;
+                state.onmessageFn = null;
+                state.onmessageerrorFn = null;
                 state.listeners = [];
+                state.hostSubId = null;
+                state.hostPumping = false;
+                state.pollTimerId = null;
+                state.hasRef = true;
                 state.pendingTasks = new NativeSet();
                 // Creation-time receiver context (NASYNC-03, SEC-H4).
                 state.creationRun = makeCreationRun();
@@ -659,44 +943,130 @@
                 }
                 setAddIntrinsic(listeners, this);
                 broadcastTotalChannels += 1;
+                // NWT-14: register with the cross-isolate broadcast
+                // bridge when the engine provides one; on failure roll
+                // back the local registration so limits stay consistent.
+                if (hostBroadcastAvailable) {
+                    let subResult;
+                    try {
+                        subResult = hostBroadcastSubscribe(state.name);
+                    } catch (err) {
+                        setDeleteIntrinsic(listeners, this);
+                        broadcastTotalChannels -= 1;
+                        if (setSizeGet(listeners) === 0) {
+                            mapDeleteIntrinsic(broadcastChannels, state.name);
+                            broadcastNameBytes -= state.nameBytes;
+                        }
+                        throw err;
+                    }
+                    if (typeof subResult === "number") {
+                        state.hostSubId = subResult;
+                    } else if (subResult !== null && typeof subResult === "object" && ownOpt(subResult, "error")) {
+                        setDeleteIntrinsic(listeners, this);
+                        broadcastTotalChannels -= 1;
+                        if (setSizeGet(listeners) === 0) {
+                            mapDeleteIntrinsic(broadcastChannels, state.name);
+                            broadcastNameBytes -= state.nameBytes;
+                        }
+                        throwBroadcastHostError(ownOpt(subResult, "error"));
+                    } else if (subResult !== null && typeof subResult === "object") {
+                        state.hostSubId = ownOpt(subResult, "id");
+                    }
+                    // R2 M2: no pump at construction; polling starts only
+                    // when a message listener is attached.
+                }
+            }
+            get onmessage() {
+                return broadcastStateOf(this).onmessageFn;
+            }
+            set onmessage(listener) {
+                const state = broadcastStateOf(this);
+                state.onmessageFn = typeof listener === "function" ? listener : null;
+                if (state.onmessageFn !== null) maybeStartBroadcastPump(this, state);
+                else maybeStopBroadcastPump(state);
+            }
+            get onmessageerror() {
+                return broadcastStateOf(this).onmessageerrorFn;
+            }
+            set onmessageerror(listener) {
+                broadcastStateOf(this).onmessageerrorFn = typeof listener === "function" ? listener : null;
             }
             postMessage(value) {
                 const state = broadcastStateOf(this);
                 if (state.closed) throw makeNodeError(makeError, "ERR_CLOSED_MESSAGE_PORT", "BroadcastChannel is closed");
                 const transport = requireWtTransport();
-                const data = transport.cloneWorkerValue(value);
-                const rawBytes = transport.measureWorkerValue(data, new NativeWeakSet());
-                const taskBytes = rawBytes > MIN_BROADCAST_TASK_BYTES ? rawBytes : MIN_BROADCAST_TASK_BYTES;
-                const group = mapGetIntrinsic(broadcastChannels, state.name);
-                if (!group) return;
+                // R2 M1: gather local targets and validate the local
+                // pending-task budget BEFORE publishing anywhere, and
+                // serialize/prepare the payload exactly ONCE (getters
+                // run once). Remote delivery goes through the native
+                // bridge, which filters `owner != sender_owner` itself;
+                // same-isolate delivery is the local path below.
                 const targets = [];
-                const iter = setValuesIntrinsic(group.members);
-                for (;;) {
-                    const step = setIterProtoNext(iter);
-                    if (step.done) break;
-                    const target = step.value;
-                    if (target !== this) {
-                        const targetState = weakMapLookup(broadcastStates, target);
-                        if (targetState && !targetState.closed) {
-                            arrayAppend(targets, { target, targetState });
+                const group = mapGetIntrinsic(broadcastChannels, state.name);
+                if (group) {
+                    const iter = setValuesIntrinsic(group.members);
+                    for (;;) {
+                        const step = setIterProtoNext(iter);
+                        if (step.done) break;
+                        const target = step.value;
+                        if (target !== this) {
+                            const targetState = weakMapLookup(broadcastStates, target);
+                            if (targetState && !targetState.closed) {
+                                arrayAppend(targets, { target, targetState });
+                            }
                         }
                     }
                 }
-                if (targets.length === 0) return;
-                const neededTasks = targets.length;
-                const neededBytes = neededTasks * taskBytes;
-                if (
-                    broadcastPendingTasks + neededTasks > MAX_BROADCAST_PENDING_TASKS
-                    || broadcastPendingBytes + neededBytes > MAX_BROADCAST_PENDING_BYTES
-                ) {
-                    throw makeNodeError(
-                        makeError,
-                        "ERR_WORKER_MESSAGE_QUEUE_FULL",
-                        "BroadcastChannel pending message limit exceeded",
-                    );
+                const wantsRemote = typeof state.hostSubId === "number"
+                    && (hostBroadcastHasRemote === null || hostBroadcastHasRemote(state.name, state.hostSubId));
+                const preparedBc = transport.prepareWorkerValue(value);
+                const data = preparedBc.cloned;
+                const rawBytes = preparedBc.bytes !== undefined
+                    ? preparedBc.bytes
+                    : transport.measureWorkerValue(data, new NativeWeakSet());
+                const taskBytes = rawBytes > MIN_BROADCAST_TASK_BYTES ? rawBytes : MIN_BROADCAST_TASK_BYTES;
+                let neededTasks = 0;
+                let neededBytes = 0;
+                if (targets.length > 0) {
+                    neededTasks = targets.length;
+                    neededBytes = neededTasks * taskBytes;
+                    if (
+                        broadcastPendingTasks + neededTasks > MAX_BROADCAST_PENDING_TASKS
+                        || broadcastPendingBytes + neededBytes > MAX_BROADCAST_PENDING_BYTES
+                    ) {
+                        preparedBc.detach();
+                        throw makeNodeError(
+                            makeError,
+                            "ERR_WORKER_MESSAGE_QUEUE_FULL",
+                            "BroadcastChannel pending message limit exceeded",
+                        );
+                    }
+                    broadcastPendingTasks += neededTasks;
+                    broadcastPendingBytes += neededBytes;
                 }
-                broadcastPendingTasks += neededTasks;
-                broadcastPendingBytes += neededBytes;
+                try {
+                    if (wantsRemote) {
+                        if (hostBroadcastMode === "wire") {
+                            const prepared = transport.encodeWorkerMessage(data);
+                            hostBroadcastPost(state.name, state.hostSubId, prepared.json);
+                            prepared.detach();
+                        } else {
+                            const result = hostBroadcastPost(state.name, state.hostSubId, data);
+                            if (result !== null && typeof result === "object" && ownOpt(result, "error")) {
+                                throwBroadcastHostError(ownOpt(result, "error"));
+                            }
+                        }
+                    }
+                } catch (err) {
+                    if (neededTasks > 0) {
+                        broadcastPendingTasks -= neededTasks;
+                        broadcastPendingBytes -= neededBytes;
+                    }
+                    preparedBc.detach();
+                    throw err;
+                }
+                preparedBc.detach();
+                if (targets.length === 0) return;
                 const tasks = new arrayCtor(targets.length);
                 try {
                     for (let i = 0; i < targets.length; i += 1) {
@@ -757,18 +1127,29 @@
             }
             addEventListener(type, listener) {
                 const state = broadcastStateOf(this);
-                if (type === "message") arrayAppend(state.listeners, listener);
+                if (type === "message") {
+                    arrayAppend(state.listeners, listener);
+                    maybeStartBroadcastPump(this, state);
+                }
             }
             removeEventListener(type, listener) {
                 const state = broadcastStateOf(this);
                 if (type === "message") {
                     state.listeners = filterArrayOut(state.listeners, listener);
+                    maybeStopBroadcastPump(state);
                 }
             }
             close() {
                 const state = broadcastStateOf(this);
                 if (state.closed) return;
                 state.closed = true;
+                // NWT-14: unsubscribe from the cross-isolate bridge; the
+                // pending pump observes the closure and exits.
+                if (typeof state.hostSubId === "number") {
+                    try { hostBroadcastClose(state.name, state.hostSubId); } catch (_err) {}
+                    state.hostSubId = null;
+                }
+                stopBroadcastPoll(state);
                 const iter = setValuesIntrinsic(state.pendingTasks);
                 for (;;) {
                     const step = setIterProtoNext(iter);
@@ -777,6 +1158,7 @@
                 }
                 state.pendingTasks = new NativeSet();
                 state.listeners = [];
+                state.onmessageFn = null;
                 const group = mapGetIntrinsic(broadcastChannels, state.name);
                 if (group && setHasIntrinsic(group.members, this)) {
                     setDeleteIntrinsic(group.members, this);
@@ -788,11 +1170,19 @@
                 }
             }
             ref() {
-                broadcastStateOf(this);
+                const state = broadcastStateOf(this);
+                state.hasRef = true;
+                refTimerHandle(state.pollTimerId, state);
+                maybeStartBroadcastPump(this, state);
                 return this;
             }
             unref() {
-                broadcastStateOf(this);
+                const state = broadcastStateOf(this);
+                state.hasRef = false;
+                // R2 M2: unref only unrefs the underlying timer handle;
+                // delivery continues while other work keeps this
+                // isolate alive.
+                unrefTimerHandle(state.pollTimerId, state);
                 return this;
             }
         }
