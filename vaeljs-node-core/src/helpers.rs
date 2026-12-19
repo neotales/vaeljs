@@ -216,6 +216,8 @@ macro_rules! build_node_compat_factory {
             fetch: webFetchExports.fetch,
             bindAbort: webFetchExports.bindAbort,
             eventTargetListenersHolder: vaelEventTargetListenersHolder,
+            messageEventHolder: vaelMessageEventHolder,
+            isMessagePortBrand: _channels.isMessagePortBrand,
             inspectWebResponseBody: webFetchExports.inspectWebResponseBody,
             bindDOMException: (ctor) => {
                 bindNodeDomException(ctor);
@@ -871,6 +873,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         fetch: webFetchExports.fetch,
         bindAbort: webFetchExports.bindAbort,
             eventTargetListenersHolder: vaelEventTargetListenersHolder,
+            messageEventHolder: vaelMessageEventHolder,
+            isMessagePortBrand: _channels.isMessagePortBrand,
         inspectWebResponseBody: webFetchExports.inspectWebResponseBody,
         bindDOMException: (ctor) => {
             bindNodeDomException(ctor);

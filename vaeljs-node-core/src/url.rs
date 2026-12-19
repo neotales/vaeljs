@@ -1009,13 +1009,21 @@ fn validate_npm_package_url(url: &Url) -> Result<(), NodeCoreError> {
             reason: "npm URL has an invalid package context",
         });
     }
-    for segment in &segments {
+    for (index, segment) in segments.iter().enumerate() {
+        // One narrow companion allowance: an exact standalone `"%23"`
+        // segment (a literal `#` directory name, e.g.
+        // `es5-ext/string/%23/contains`) in the subpath AFTER the
+        // instance/context segment. Package name, version, and context
+        // segments never get the allowance, and every other `%` —
+        // `%2f`/`%5c`/`%2e`/`%25`, non-canonical case variants, or a
+        // `%` inside a longer segment — stays rejected below.
+        let allowed_hash_segment = index >= file_start && *segment == "%23";
         if *segment == "."
             || *segment == ".."
             || segment
                 .chars()
                 .any(|ch| ch.is_control() || ch.is_whitespace())
-            || segment.contains('%')
+            || (segment.contains('%') && !allowed_hash_segment)
             || segment.contains('\\')
             || segment.contains('/')
             || segment.eq_ignore_ascii_case("node_modules")
@@ -1267,6 +1275,64 @@ mod tests {
                 err.code(),
                 NodeCoreErrorCode::InvalidUrlScheme,
                 "{scheme}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn npm_url_allows_standalone_percent23_only_in_file_subpath() {
+        // Positive: an exact standalone `%23` segment after the context
+        // segment names a literal `#` directory (es5-ext/string/#/contains).
+        for url in [
+            "npm://registry.npmjs.org/es5-ext/18.0.0/0/string/%23/contains.js",
+            "npm://registry.npmjs.org/es5-ext/18.0.0/0/%23/index.js",
+            "npm://registry.npmjs.org/@es5-ext/es5-ext/18.0.0/0/string/%23/contains.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/p0123456789abcdef0123456789abcdef/string/%23/contains.js",
+        ] {
+            let path = file_url_to_path(url)
+                .unwrap_or_else(|err| panic!("standalone %23 subpath rejected {url:?}: {err}"));
+            #[cfg(not(windows))]
+            assert!(
+                path.to_string_lossy().contains("/%23/"),
+                "virtual path lost the %23 segment: {path:?}"
+            );
+            assert_eq!(
+                confined_npm_filename(path.to_str().unwrap())
+                    .unwrap()
+                    .as_deref(),
+                Some(url),
+                "standalone %23 subpath did not round-trip {url:?}"
+            );
+            assert_eq!(confined_npm_filename(url).unwrap().as_deref(), Some(url));
+        }
+        // Negative: %23 in package name / version / context, %23 inside a
+        // longer segment, and every other percent-escape (canonical or
+        // not) in the subpath all stay rejected.
+        for url in [
+            "npm://registry.npmjs.org/%23/1.0.0/0/index.js",
+            "npm://registry.npmjs.org/pkg/%23/0/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/%23/index.js",
+            "npm://registry.npmjs.org/@%23/pkg/1.0.0/0/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/a%23b.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/%23a.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/a%23",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/%2523/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/%2f/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/%2F/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/%5c/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/%5C/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/%2e/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/%2E/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/%25/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/%zz/index.js",
+        ] {
+            assert!(
+                file_url_to_path(url).is_err(),
+                "non-canonical % segment accepted {url:?}"
+            );
+            assert!(
+                confined_npm_filename(url).is_err(),
+                "non-canonical % segment confined {url:?}"
             );
         }
     }

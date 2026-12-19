@@ -5257,6 +5257,12 @@
             () => realpathAsyncImpl(resolved),
         );
     };
+    // Node exposes the synchronous implementations as `.native` on both
+    // entry points (`jest-resolve`/`graceful-fs` probe them). Installed with
+    // `defineDataProp` so a polluted `Function.prototype` setter named
+    // `native` cannot intercept the write.
+    defineDataProp(fsSyncFields.realpathSync, "native", fsSyncFields.realpathSync);
+    defineDataProp(fsSyncFields.realpath, "native", fsSyncFields.realpath);
     fsSyncFields.utimes = function utimes(path, atime, mtime, callback) {
         requireFsCallback(callback);
         const atimeSec = parseTimeLike(atime, "atime");

@@ -1069,12 +1069,267 @@
             return err;
         }
 
+        // `JSStreamSocket` wraps a plain JS Duplex (e.g. `stream.PassThrough`
+        // or an HTTP/2 stream) as a `net.Socket`, forwarding reads, writes,
+        // end, and destruction to the wrapped stream. `http2-wrapper`
+        // recovers this constructor from
+        // `(new tls.TLSSocket(new stream.PassThrough()))._handle._parentWrap.constructor`.
+        // The wrap is branded in a WeakSet (never a forgeable property) and
+        // the underlying stream is held in a WeakMap like the native socket
+        // ids above.
+        const jsStreamSocketInstances = new WeakSet();
+        const jsStreamStateMap = new makeWeakMap();
+
+        function isJsStreamSocket(value) {
+            return value !== null
+                && (typeof value === "object" || typeof value === "function")
+                && tlsWeakSetHas(jsStreamSocketInstances, value);
+        }
+
+        function jsStreamStateOf(socket) {
+            const state = weakMapGet(jsStreamStateMap, socket);
+            if (state === undefined) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Illegal invocation: object is not a JSStreamSocket");
+            }
+            return state;
+        }
+
+        // `TLSSocket` -> `JSStreamSocket` link lives ONLY in this
+        // module-private WeakMap, never as a public `this._jsStreamSocket`
+        // property guest code could read or overwrite.
+        const tlsJsStreamSocketMap = new makeWeakMap();
+
+        function tlsJsStreamSocketOf(socket) {
+            if (socket === null || (typeof socket !== "object" && typeof socket !== "function")) {
+                return null;
+            }
+            return weakMapGet(tlsJsStreamSocketMap, socket) ?? null;
+        }
+
+        function setTlsJsStreamSocket(socket, wrap) {
+            weakMapSet(tlsJsStreamSocketMap, socket, wrap);
+        }
+
+        // A `TLSSocket` backed only by a plain JS Duplex has no native TLS
+        // engine. Construction stays silent (the `http2-wrapper` probe
+        // only needs `_handle._parentWrap`), but real I/O must fail
+        // explicitly instead of hanging in the connect-waiter queue.
+        function tlsIsJsStreamUnsupported(socket) {
+            return tlsJsStreamSocketOf(socket) !== null;
+        }
+
+        function tlsJsStreamUnsupportedError() {
+            return makeNodeError(
+                makeError,
+                "ERR_TLS_UNSUPPORTED",
+                "TLS over a plain JS stream is not supported",
+            );
+        }
+
+        class JSStreamSocket extends netMod.Socket {
+            constructor(stream, options) {
+                if (stream === null || stream === undefined || !(stream instanceof Duplex)) {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "stream must be a Duplex stream");
+                }
+                super(
+                    options !== null
+                        && typeof options === "object"
+                        && !(options instanceof Duplex)
+                        ? options
+                        : {},
+                );
+                tlsWeakSetAdd(jsStreamSocketInstances, this);
+                const state = objectCreate(null);
+                state.stream = stream;
+                state.eofForwarded = false;
+                state.onData = null;
+                state.onEnd = null;
+                state.onError = null;
+                state.onClose = null;
+                weakMapSet(jsStreamStateMap, this, state);
+                this.pending = false;
+                this.connecting = false;
+                this.encrypted = false;
+                const handle = objectCreate(null);
+                defineDataProp(handle, "_parentWrap", this);
+                defineDataProp(handle, "getpeername", (out) => {
+                    if (out !== null && typeof out === "object") {
+                        out.family = undefined;
+                        out.address = undefined;
+                        out.port = undefined;
+                    }
+                    return 0;
+                });
+                defineDataProp(handle, "getsockname", (out) => {
+                    if (out !== null && typeof out === "object") {
+                        out.family = undefined;
+                        out.address = undefined;
+                        out.port = undefined;
+                    }
+                    return 0;
+                });
+                // Non-enumerable, like Node's internal wrap slots, so
+                // enumerating/serialising the socket does not chase the
+                // circular `_parentWrap` back-reference.
+                const socketHandleDesc = objectCreate(null);
+                socketHandleDesc.value = handle;
+                socketHandleDesc.writable = true;
+                socketHandleDesc.enumerable = false;
+                socketHandleDesc.configurable = true;
+                objectDefineProperty(this, "_handle", socketHandleDesc);
+                const forwardEnd = () => {
+                    if (state.stream === null || state.eofForwarded || this.destroyed) return;
+                    state.eofForwarded = true;
+                    try {
+                        this.push(null);
+                    } catch (_err) {
+                        // Destroyed concurrently; the close path owns teardown.
+                    }
+                };
+                // The four forwarding listeners are stored on the private
+                // state so `_destroy` can detach exactly these functions
+                // (identity-based `removeListener`) instead of leaking
+                // closures that keep the wrapped stream (and this socket)
+                // alive after teardown.
+                state.onEnd = forwardEnd;
+                state.onData = (chunk) => {
+                    const source = state.stream;
+                    if (source === null || this.destroyed || state.eofForwarded) return;
+                    let canContinue = true;
+                    try {
+                        canContinue = this.push(chunk);
+                    } catch (err) {
+                        this.destroy(err);
+                        return;
+                    }
+                    if (!canContinue && typeof source.pause === "function") {
+                        try {
+                            source.pause();
+                        } catch (_err) {
+                            // Pausing a closing stream is best-effort.
+                        }
+                    }
+                };
+                state.onError = (err) => {
+                    if (!this.destroyed) this.destroy(err);
+                };
+                state.onClose = () => {
+                    if (!this.destroyed) this.destroy();
+                };
+                stream.on("data", state.onData);
+                stream.on("end", state.onEnd);
+                stream.on("error", state.onError);
+                stream.on("close", state.onClose);
+                if (stream.readableEnded) forwardEnd();
+            }
+
+            _read() {
+                const state = jsStreamStateOf(this);
+                const stream = state.stream;
+                if (stream === null) return;
+                if (state.eofForwarded) return;
+                if (stream.readableEnded) {
+                    state.eofForwarded = true;
+                    try {
+                        this.push(null);
+                    } catch (_err) {
+                        // Destroyed concurrently; teardown owns the rest.
+                    }
+                    return;
+                }
+                if (typeof stream.resume === "function") {
+                    try {
+                        stream.resume();
+                    } catch (_err) {
+                        // Resuming a closing stream is best-effort.
+                    }
+                }
+            }
+
+            _write(chunk, encoding, callback) {
+                const state = jsStreamStateOf(this);
+                const stream = state.stream;
+                if (stream === null || this.destroyed || stream.destroyed || stream.writableEnded) {
+                    callback(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Cannot write after stream destroyed"));
+                    return;
+                }
+                try {
+                    stream.write(chunk, encoding, (err) => callback(err));
+                } catch (err) {
+                    callback(err);
+                }
+            }
+
+            _final(callback) {
+                const state = jsStreamStateOf(this);
+                const stream = state.stream;
+                if (stream === null) {
+                    callback();
+                    return;
+                }
+                if (stream.destroyed || stream.writableEnded) {
+                    callback();
+                    return;
+                }
+                try {
+                    stream.end(() => callback());
+                } catch (_err) {
+                    callback();
+                }
+            }
+
+            _destroy(err, callback) {
+                const state = weakMapGet(jsStreamStateMap, this);
+                let stream = null;
+                if (state !== undefined && state.stream !== null) {
+                    stream = state.stream;
+                    try {
+                        if (typeof stream.removeListener === "function") {
+                            if (state.onData) stream.removeListener("data", state.onData);
+                            if (state.onEnd) stream.removeListener("end", state.onEnd);
+                            if (state.onError) stream.removeListener("error", state.onError);
+                            if (state.onClose) stream.removeListener("close", state.onClose);
+                        }
+                    } catch (_ignored) {
+                        // Detaching listeners is best-effort; teardown proceeds.
+                    }
+                    state.onData = null;
+                    state.onEnd = null;
+                    state.onError = null;
+                    state.onClose = null;
+                    state.stream = null;
+                }
+                super._destroy(err, (destroyErr) => {
+                    if (stream !== null && !stream.destroyed) {
+                        try {
+                            if (destroyErr) stream.destroy(destroyErr);
+                            else stream.destroy();
+                        } catch (_ignored) {
+                            // Tearing down the wrapped stream is best-effort.
+                        }
+                    }
+                    callback(destroyErr);
+                });
+            }
+
+            address() {
+                return { port: undefined, family: undefined, address: undefined };
+            }
+        }
+
         class TLSSocket extends netMod.Socket {
             constructor(socketOrOpts, options) {
                 let opts = {};
                 let baseSocket = null;
-                if (socketOrOpts instanceof netMod.Socket) {
+                let rawStream = null;
+                if (isJsStreamSocket(socketOrOpts)) {
                     baseSocket = socketOrOpts;
+                    opts = options && typeof options === "object" ? options : {};
+                } else if (socketOrOpts instanceof netMod.Socket) {
+                    baseSocket = socketOrOpts;
+                    opts = options && typeof options === "object" ? options : {};
+                } else if (socketOrOpts instanceof Duplex) {
+                    rawStream = socketOrOpts;
                     opts = options && typeof options === "object" ? options : {};
                 } else if (socketOrOpts && typeof socketOrOpts === "object") {
                     opts = socketOrOpts;
@@ -1083,9 +1338,18 @@
                 if (baseSocket !== null && !(baseSocket instanceof Duplex)) {
                     throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "socket must be a Duplex stream");
                 }
+                if (rawStream === null && baseSocket !== null && !(baseSocket instanceof netMod.Socket)) {
+                    rawStream = baseSocket;
+                }
+                const jsStreamBase = rawStream !== null || isJsStreamSocket(baseSocket);
+                if (rawStream !== null) {
+                    baseSocket = new JSStreamSocket(rawStream);
+                }
                 super(opts);
                 tlsWeakSetAdd(tlsSocketInstances, this);
                 this._baseSocket = baseSocket;
+                const jsStreamSocket = jsStreamBase ? baseSocket : null;
+                setTlsJsStreamSocket(this, jsStreamSocket);
                 setTlsSocketId(this, null);
                 // Only non-secret fields are retained on the socket (NTLS-13);
                 // key material lives in the JS heap only for the connect call.
@@ -1101,8 +1365,48 @@
                 this.bytesRead = 0;
                 this.bytesWritten = 0;
                 this._unrefed = Boolean(baseSocket?._unrefed);
+                // Safe `_handle` mirror of Node's SSL wrap surface that
+                // `http2-wrapper` probes: `_parentWrap` is the underlying
+                // socket wrapper (the `JSStreamSocket` for JS-stream bases).
+                const tlsHandle = objectCreate(null);
+                defineDataProp(tlsHandle, "_parentWrap", jsStreamSocket ?? baseSocket ?? this);
+                defineDataProp(tlsHandle, "getpeername", (out) => {
+                    if (out !== null && typeof out === "object") {
+                        out.family = this.remoteFamily;
+                        out.address = this.remoteAddress;
+                        out.port = this.remotePort;
+                    }
+                    return 0;
+                });
+                defineDataProp(tlsHandle, "getsockname", (out) => {
+                    if (out !== null && typeof out === "object") {
+                        out.family = this.localFamily;
+                        out.address = this.localAddress;
+                        out.port = this.localPort;
+                    }
+                    return 0;
+                });
+                const tlsHandleDesc = objectCreate(null);
+                tlsHandleDesc.value = tlsHandle;
+                tlsHandleDesc.writable = true;
+                tlsHandleDesc.enumerable = false;
+                tlsHandleDesc.configurable = true;
+                objectDefineProperty(this, "_handle", tlsHandleDesc);
                 this._refreshMetadata();
-                if (baseSocket !== null) this._connectTls(opts);
+                if (baseSocket !== null && !jsStreamBase) {
+                    this._connectTls(opts);
+                } else if (jsStreamBase) {
+                    // No native TLS engine backs a JS-stream upgrade: stay
+                    // pending (like a handshake awaiting its peer) instead
+                    // of failing asynchronously, so merely constructing
+                    // (and, in `http2-wrapper`, discarding) such a socket
+                    // neither throws nor retains open handles. `destroy()`
+                    // tears the wrapped stream down via the private
+                    // WeakMap link, and any actual I/O attempt fails
+                    // explicitly (see `_write`/`_read`/`renegotiate`).
+                    this.connecting = true;
+                    this.pending = true;
+                }
             }
 
             _refreshMetadata() {
@@ -1236,6 +1540,14 @@
                 }
                 if (callback !== undefined && typeof callback !== "function") {
                     throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+                }
+                if (tlsIsJsStreamUnsupported(this)) {
+                    const unsupported = tlsJsStreamUnsupportedError();
+                    if (typeof callback === "function") {
+                        scheduleMicrotask(() => callback(unsupported));
+                        return undefined;
+                    }
+                    throw unsupported;
                 }
                 const isTls13 = this.getProtocol() === "TLSv1.3";
                 const err = isTls13
@@ -1552,12 +1864,23 @@
             }
 
             _read() {
+                if (tlsIsJsStreamUnsupported(this)) {
+                    // Explicit consumer demand on a socket that can never
+                    // run native TLS: destroy with the unsupported error
+                    // instead of leaving the reader hanging forever.
+                    if (!this.destroyed) this.destroy(tlsJsStreamUnsupportedError());
+                    return;
+                }
                 if (getTlsSocketId(this) !== null && !this._readingLoopActive && !this.destroyed) {
                     this._startReadLoop();
                 }
             }
 
             _write(chunk, encoding, callback) {
+                if (tlsIsJsStreamUnsupported(this)) {
+                    callback(tlsJsStreamUnsupportedError());
+                    return;
+                }
                 const bytes = toBytes(chunk, encoding || "utf8");
                 const doWrite = () => {
                     const tlsId = getTlsSocketId(this);
@@ -1600,6 +1923,10 @@
             }
 
             _final(callback) {
+                if (tlsIsJsStreamUnsupported(this)) {
+                    callback(tlsJsStreamUnsupportedError());
+                    return;
+                }
                 const doEnd = () => {
                     const tlsId = getTlsSocketId(this);
                     if (tlsId === null || this.destroyed || typeof host.tlsEnd !== "function") {
@@ -1635,6 +1962,14 @@
                 const id = getTlsSocketId(this);
                 setTlsSocketId(this, null);
                 this.connecting = false;
+                const jsStreamSocket = tlsJsStreamSocketOf(this);
+                if (jsStreamSocket !== null && !jsStreamSocket.destroyed) {
+                    try {
+                        jsStreamSocket.destroy();
+                    } catch (_ignored) {
+                        // Tearing down the wrapped JS stream is best-effort.
+                    }
+                }
                 if (id !== null) {
                     try {
                         host.tlsClose(id);

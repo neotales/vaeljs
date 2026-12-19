@@ -1500,6 +1500,15 @@ fn lite_process_identity_and_fs_stat_uid_gid() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("identity.txt");
     fs::write(&file, "x").expect("write file");
+    // On macOS `/private/tmp` is owned by root:wheel (`gid=0`), so a newly
+    // created file inherits gid 0 rather than `process.getgid()`. Compare
+    // stat results against the file's real OS uid/gid instead of assuming
+    // they equal the process identity (the uid must still match).
+    let metadata = fs::metadata(&file).expect("metadata");
+    let (expected_uid, expected_gid) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (metadata.uid(), metadata.gid())
+    };
     let path_lit = serde_json::to_string(file.to_str().unwrap()).unwrap();
     let source = format!(
         r#"
@@ -1508,6 +1517,8 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 
 const file = {path_lit};
+const expectedUid = {expected_uid};
+const expectedGid = {expected_gid};
 if (process.platform === "win32") {{
     for (const name of ["getuid", "geteuid", "getgid", "getegid", "getgroups"]) {{
         if (process[name] !== undefined) throw new Error(`process.${{name}} must be undefined on Windows`);
@@ -1529,10 +1540,12 @@ if (process.platform === "win32") {{
     }}
     const uid = process.getuid();
     const gid = process.getgid();
+    if (!Number.isInteger(gid) || gid < 0) throw new Error(`process.getgid invalid: ${{gid}}`);
+    if (expectedUid !== uid) throw new Error(`file uid ${{expectedUid}} !== process.getuid() ${{uid}}`);
     const st = fs.statSync(file);
     const lst = fs.lstatSync(file);
-    if (st.uid !== uid || st.gid !== gid) throw new Error("statSync uid/gid mismatch");
-    if (lst.uid !== uid || lst.gid !== gid) throw new Error("lstatSync uid/gid mismatch");
+    if (st.uid !== expectedUid || st.gid !== expectedGid) throw new Error("statSync uid/gid mismatch");
+    if (lst.uid !== expectedUid || lst.gid !== expectedGid) throw new Error("lstatSync uid/gid mismatch");
     for (const key of ["size", "dev", "ino", "nlink", "rdev", "blksize", "blocks", "uid", "gid"]) {{
         if (typeof st[key] !== "number" || !Number.isInteger(st[key])) {{
             throw new Error(`statSync ${{key}} is not a safe JS number: ${{typeof st[key]}}`);
@@ -1541,23 +1554,23 @@ if (process.platform === "win32") {{
     const fd = fs.openSync(file, "r");
     let fst;
     try {{ fst = fs.fstatSync(fd); }} finally {{ fs.closeSync(fd); }}
-    if (fst.uid !== uid || fst.gid !== gid) throw new Error("fstatSync uid/gid mismatch");
+    if (fst.uid !== expectedUid || fst.gid !== expectedGid) throw new Error("fstatSync uid/gid mismatch");
 
     const pst = await fsp.stat(file);
     const plst = await fsp.lstat(file);
-    if (pst.uid !== uid || pst.gid !== gid) throw new Error("fs.promises.stat uid/gid mismatch");
-    if (plst.uid !== uid || plst.gid !== gid) throw new Error("fs.promises.lstat uid/gid mismatch");
+    if (pst.uid !== expectedUid || pst.gid !== expectedGid) throw new Error("fs.promises.stat uid/gid mismatch");
+    if (plst.uid !== expectedUid || plst.gid !== expectedGid) throw new Error("fs.promises.lstat uid/gid mismatch");
 
     const cbStat = await new Promise((resolve, reject) => fs.stat(file, (e, s) => e ? reject(e) : resolve(s)));
-    if (cbStat.uid !== uid || cbStat.gid !== gid) throw new Error("fs.stat callback uid/gid mismatch");
+    if (cbStat.uid !== expectedUid || cbStat.gid !== expectedGid) throw new Error("fs.stat callback uid/gid mismatch");
     const cbLstat = await new Promise((resolve, reject) => fs.lstat(file, (e, s) => e ? reject(e) : resolve(s)));
-    if (cbLstat.uid !== uid || cbLstat.gid !== gid) throw new Error("fs.lstat callback uid/gid mismatch");
+    if (cbLstat.uid !== expectedUid || cbLstat.gid !== expectedGid) throw new Error("fs.lstat callback uid/gid mismatch");
     await new Promise((resolve, reject) => {{
         const cbFd = fs.openSync(file, "r");
         fs.fstat(cbFd, (e, s) => {{
             fs.closeSync(cbFd);
             if (e) return reject(e);
-            if (s.uid !== uid || s.gid !== gid) return reject(new Error("fs.fstat callback uid/gid mismatch"));
+            if (s.uid !== expectedUid || s.gid !== expectedGid) return reject(new Error("fs.fstat callback uid/gid mismatch"));
             resolve();
         }});
     }});

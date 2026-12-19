@@ -860,6 +860,57 @@ interface TransformStreamConstructor {
   readonly prototype: TransformStream;
 }
 
+
+/** Options accepted by `new TextDecoderStream(label, options)`. @since 0.0.0-alpha.23 */
+interface TextDecoderStreamOptions {
+  /** Throw on invalid sequences instead of inserting U+FFFD. @since 0.0.0-alpha.23 */
+  fatal?: boolean;
+  /** Whether a leading byte-order mark is preserved in the output. @since 0.0.0-alpha.23 */
+  ignoreBOM?: boolean;
+}
+
+/** Transform stream encoding strings as UTF-8 bytes. @since 0.0.0-alpha.23 */
+interface TextEncoderStream extends TransformStream<string, Uint8Array> {
+  /** Fixed encoding label (`"utf-8"`). @since 0.0.0-alpha.23 */
+  readonly encoding: string;
+}
+
+/** Constructor interface for `TextEncoderStream`. @since 0.0.0-alpha.23 */
+interface TextEncoderStreamConstructor {
+  /**
+   * Construct a new `TextEncoderStream` instance.
+   *
+   * @example
+   * ```ts
+   * const item = new TextEncoderStream();
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  new (): TextEncoderStream;
+  readonly prototype: TextEncoderStream;
+}
+
+/** Transform stream decoding bytes into strings. @since 0.0.0-alpha.23 */
+interface TextDecoderStream extends TransformStream<Uint8Array, string> {
+  /** Encoding label used by the decoder. @since 0.0.0-alpha.23 */
+  readonly encoding: string;
+}
+
+/** Constructor interface for `TextDecoderStream`. @since 0.0.0-alpha.23 */
+interface TextDecoderStreamConstructor {
+  /**
+   * Construct a new `TextDecoderStream` instance.
+   *
+   * @example
+   * ```ts
+   * const item = new TextDecoderStream();
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  new (label?: string, options?: TextDecoderStreamOptions): TextDecoderStream;
+  readonly prototype: TextDecoderStream;
+}
+
 /** Queuing strategy measuring chunk `byteLength`. @since 0.0.0-alpha.14 */
 interface ByteLengthQueuingStrategy extends QueuingStrategy<{ byteLength: number }> {
   /** Desired byte high-water mark. @since 0.0.0-alpha.14 */
@@ -1924,6 +1975,50 @@ interface CustomEventConstructor {
    */
   new <T = any>(type: string, eventInitDict?: CustomEventInit<T>): CustomEvent<T>;
   readonly prototype: CustomEvent;
+}
+
+
+/** Initialization options accepted by `new MessageEvent(type, init)`. @since 0.0.0-alpha.23 */
+interface MessageEventInit extends EventInit {
+  /** Event payload data (defaults to `null`). @since 0.0.0-alpha.23 */
+  data?: any;
+  /** Origin of the message sender (defaults to `""`). @since 0.0.0-alpha.23 */
+  origin?: string;
+  /** Identifier of the last event that produced this one (defaults to `""`). @since 0.0.0-alpha.23 */
+  lastEventId?: string;
+  /** Source port of the message (defaults to `null`). @since 0.0.0-alpha.23 */
+  source?: MessagePort | null;
+  /** Ports transferred with the message (defaults to `[]`). @since 0.0.0-alpha.23 */
+  ports?: MessagePort[];
+}
+
+/** Event carrying a message payload from a port or channel. @since 0.0.0-alpha.23 */
+interface MessageEvent extends Event {
+  /** Event payload data (defaults to `null`). @since 0.0.0-alpha.23 */
+  readonly data: any;
+  /** Origin of the message sender. @since 0.0.0-alpha.23 */
+  readonly origin: string;
+  /** Identifier of the last event that produced this one. @since 0.0.0-alpha.23 */
+  readonly lastEventId: string;
+  /** Source port of the message, if any. @since 0.0.0-alpha.23 */
+  readonly source: MessagePort | null;
+  /** Ports transferred with the message. @since 0.0.0-alpha.23 */
+  readonly ports: ReadonlyArray<MessagePort>;
+}
+
+/** Constructor interface for `MessageEvent`. @since 0.0.0-alpha.23 */
+interface MessageEventConstructor {
+  /**
+   * Construct a new `MessageEvent` instance.
+   *
+   * @example
+   * ```ts
+   * const item = new MessageEvent("message");
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  new (type: string, eventInitDict?: MessageEventInit): MessageEvent;
+  readonly prototype: MessageEvent;
 }
 
 /** Event listener function or object implementing `handleEvent()`. @since 0.0.0-alpha.14 */
@@ -3338,6 +3433,10 @@ declare const WritableStreamDefaultWriter: WritableStreamDefaultWriterConstructo
 declare const TransformStream: TransformStreamConstructor;
 /** Web Streams controller constructor for `TransformStreamDefaultController`. @since 0.0.0-alpha.14 */
 declare const TransformStreamDefaultController: TransformStreamDefaultControllerConstructor;
+/** Web Streams constructor for `TextEncoderStream`. @since 0.0.0-alpha.23 */
+declare const TextEncoderStream: TextEncoderStreamConstructor;
+/** Web Streams constructor for `TextDecoderStream`. @since 0.0.0-alpha.23 */
+declare const TextDecoderStream: TextDecoderStreamConstructor;
 /** Byte-length queuing strategy constructor. @since 0.0.0-alpha.14 */
 declare const ByteLengthQueuingStrategy: ByteLengthQueuingStrategyConstructor;
 /** Chunk-count queuing strategy constructor. @since 0.0.0-alpha.14 */
@@ -3394,6 +3493,8 @@ declare const FormData: FormDataConstructor;
 declare const Event: EventConstructor;
 /** Standard `CustomEvent` constructor. @since 0.0.0-alpha.14 */
 declare const CustomEvent: CustomEventConstructor;
+/** Standard `MessageEvent` constructor. @since 0.0.0-alpha.23 */
+declare const MessageEvent: MessageEventConstructor;
 /** Standard `EventTarget` constructor. @since 0.0.0-alpha.14 */
 declare const EventTarget: EventTargetConstructor;
 /** Standard `AbortController` constructor. @since 0.0.0-alpha.14 */

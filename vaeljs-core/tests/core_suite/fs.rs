@@ -1192,17 +1192,18 @@ await worker.terminate();
 #[test]
 fn fs_unix_user_worker_can_query_but_cannot_mutate_process_umask() {
     // Linux (`/proc/self/status`) and FreeBSD (`KERN_PROC_UMASK` sysctl) have
-    // non-mutating umask queries; on macOS there is no such probe, so a worker
-    // query is refused with `VAEL_UNIX_PERMISSION_DENIED` instead of mutating
-    // the host umask to probe it. On Linux the probe is only available when
-    // `/proc/self/status` exposes a `Umask:` line.
+    // non-mutating umask queries. On macOS there is no such probe, but the
+    // engine host primes the primed-snapshot worker umask query before
+    // spawning workers (Batch 5A-2: `vaeljs-std/src/unix/user.rs`), so a
+    // worker CAN read the umask snapshot without mutating the host mask,
+    // while mutation still fails with `VAEL_UNIX_PERMISSION_DENIED`. On
+    // Linux the probe is only available when `/proc/self/status` exposes
+    // a `Umask:` line (workers never serve the snapshot cache there).
     #[cfg(target_os = "linux")]
     let query_supported = std::fs::read_to_string("/proc/self/status")
         .is_ok_and(|s| s.lines().any(|l| l.starts_with("Umask:")));
-    #[cfg(target_os = "freebsd")]
+    #[cfg(not(target_os = "linux"))]
     let query_supported = true;
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    let query_supported = false;
     let source = format!("const querySupported = {query_supported};\n")
         + r#"
 import { Worker } from "node:worker_threads";

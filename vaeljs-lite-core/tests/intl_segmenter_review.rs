@@ -148,3 +148,143 @@ for (const tag of ['', 'e', 'en-', '-en', 'en--US', 'en-US-', 'en-abcdefghi', 'e
 "#,
     );
 }
+
+#[test]
+fn list_format_omitted_list_and_honest_locales() {
+    check(
+        r#"
+const lf = new Intl.ListFormat('en');
+if (lf.format() !== '' || lf.format(undefined) !== '') throw Error('format(undefined) must be empty');
+if (JSON.stringify(lf.formatToParts()) !== '[]' || JSON.stringify(lf.formatToParts(undefined)) !== '[]') throw Error('formatToParts(undefined) must be []');
+if (JSON.stringify(Intl.ListFormat.supportedLocalesOf(['zz'])) !== '[]') throw Error('zz must not be supported');
+if (new Intl.ListFormat('zz').resolvedOptions().locale !== 'en') throw Error('zz must resolve honestly to en');
+if (new Intl.ListFormat('zz').format(['a', 'b', 'c']) !== 'a, b, and c') throw Error('zz fallback must use English patterns');
+// Sec L7/Reviewer #1: Lite supports strictly en/en-US.
+if (JSON.stringify(Intl.ListFormat.supportedLocalesOf(['en', 'en-US', 'en-GB', 'fr', 'zz'])) !== JSON.stringify(['en', 'en-US'])) throw Error('supportedLocalesOf must claim only en/en-US: ' + JSON.stringify(Intl.ListFormat.supportedLocalesOf(['en', 'en-US', 'en-GB', 'fr', 'zz'])));
+for (const loc of ['en-GB', 'fr', 'es', 'zz']) {
+  if (new Intl.ListFormat(loc).resolvedOptions().locale !== 'en') throw Error(loc + ' must fall back honestly to en');
+}
+// Sec L7: poisoned [Symbol.hasInstance] (own property on the constructor,
+// shadowing Function.prototype's non-configurable one) must not let a
+// plain call re-initialize an existing ListFormat (new.target guard).
+Object.defineProperty(Intl.ListFormat, Symbol.hasInstance, {value: function () { return true; }, configurable: true});
+try {
+  let ok = false;
+  try { Reflect.apply(Intl.ListFormat, lf, ['en-US', {type: 'unit'}]); } catch (e) { ok = true; }
+  if (!ok) throw Error('plain ListFormat call with poisoned hasInstance must throw');
+} finally { delete Intl.ListFormat[Symbol.hasInstance]; }
+if (lf.resolvedOptions().locale !== 'en' || lf.resolvedOptions().type !== 'conjunction') throw Error('poisoned hasInstance re-initialized existing ListFormat');
+"#,
+    );
+}
+
+#[test]
+fn list_format_rejects_pollution_tags_and_hostile_locale_lists() {
+    check(
+        r#"
+for (const bad of ['constructor', '__proto__']) {
+  let ok = false; try { new Intl.ListFormat(bad); } catch (e) { ok = e instanceof RangeError; }
+  if (!ok) throw Error(bad + ' constructor must be RangeError');
+  ok = false; try { Intl.ListFormat.supportedLocalesOf([bad]); } catch (e) { ok = e instanceof RangeError; }
+  if (!ok) throw Error(bad + ' supportedLocalesOf must be RangeError');
+}
+// Hostile array-like locales fail immediately with TypeError/RangeError.
+for (const bad of [{length: Infinity}, {length: 1000000000}, {length: -1}, {length: 1.5}, {length: '2'}]) {
+  let ok = false; try { new Intl.ListFormat(bad); } catch (e) { ok = e instanceof TypeError || e instanceof RangeError; }
+  if (!ok) throw Error('hostile length accepted: ' + JSON.stringify(bad));
+}
+for (const bad of [{length: 1, 0: 42}, {length: 2, 0: 'en', 1: null}, {length: 1, 0: {}}]) {
+  let ok = false; try { new Intl.ListFormat(bad); } catch (e) { ok = e instanceof TypeError; }
+  if (!ok) throw Error('non-string locale element accepted');
+}
+// Over-long tags are capped before structural parsing work.
+let ok = false; try { new Intl.ListFormat('en-' + 'a'.repeat(300)); } catch (e) { ok = e instanceof RangeError; }
+if (!ok) throw Error('over-long tag must be RangeError');
+// Polluted Object.prototype option values must not be injected: option
+// reads stop before Object.prototype.
+Object.prototype.localeMatcher = 'bogus';
+Object.prototype.type = 'bogus';
+try {
+  const resolved = new Intl.ListFormat('en', {}).resolvedOptions();
+  if (resolved.type !== 'conjunction') throw Error('polluted Object.prototype.type leaked: ' + resolved.type);
+} finally {
+  delete Object.prototype.localeMatcher;
+  delete Object.prototype.type;
+}
+// A poisoned Array.prototype.indexOf must not break type/style checks.
+const origIndexOf = Array.prototype.indexOf;
+Array.prototype.indexOf = function () { return -1; };
+try {
+  if (new Intl.ListFormat('en', {type: 'unit', style: 'narrow'}).format(['a', 'b']) !== 'a b') throw Error('indexOf poison broke unit narrow');
+} finally { Array.prototype.indexOf = origIndexOf; }
+// Inherited (non-Object.prototype) option values still apply.
+if (new Intl.ListFormat('en', Object.create({type: 'unit'})).resolvedOptions().type !== 'unit') throw Error('inherited type option ignored');
+"#,
+    );
+}
+
+#[test]
+fn list_format_item_and_char_caps_close_iterator() {
+    check(
+        r#"
+const lf = new Intl.ListFormat('en');
+// Item cap: 65537 items is rejected BEFORE appending the excess item.
+let closed = false;
+let produced = 0;
+const huge = { [Symbol.iterator]() { return {
+  next() { produced++; return produced <= 70000 ? {done: false, value: 'a'} : {done: true}; },
+  return() { closed = true; return {done: true}; }
+}; } };
+let ok = false; try { lf.format(huge); } catch (e) { ok = e instanceof RangeError; }
+if (!ok) throw Error('item cap must be RangeError');
+if (!closed) throw Error('iterator not closed on item-cap failure');
+if (produced > 65537) throw Error('item cap not enforced before append, produced=' + produced);
+// Character cap: cumulative budget enforced before appending.
+const big = 'a'.repeat(9 * 1024 * 1024);
+ok = false; try { lf.format([big, big]); } catch (e) { ok = e instanceof RangeError; }
+if (!ok) throw Error('char cap must be RangeError');
+// Exactly at the limits still works for a single huge string under the cap.
+if (lf.format(['a'.repeat(1024)]).length !== 1024) throw Error('under-cap format broke');
+"#,
+    );
+}
+
+#[test]
+fn list_format_exact_non_english_patterns() {
+    // Reviewer #1: Lite claims only en/en-US. Non-English locales are not
+    // supported and fall back honestly to English patterns (unlike V8,
+    // whose ICU supports them — the shared JS test branches on engine).
+    check(
+        r#"
+const cases = [
+  ['fr', undefined, ['a', 'b'], 'a and b'],
+  ['fr', undefined, ['a', 'b', 'c'], 'a, b, and c'],
+  ['fr', {type: 'unit'}, ['a', 'b', 'c'], 'a, b, c'],
+  ['fr', {style: 'narrow'}, ['a', 'b'], 'a, b'],
+  ['de', {type: 'unit'}, ['a', 'b'], 'a, b'],
+  ['de', {type: 'unit'}, ['a', 'b', 'c'], 'a, b, c'],
+  ['de', undefined, ['a', 'b', 'c'], 'a, b, and c'],
+  ['es', {type: 'unit', style: 'short'}, ['a', 'b', 'c'], 'a, b, c'],
+  ['es', {type: 'unit'}, ['a', 'b'], 'a, b'],
+  ['ja', undefined, ['a', 'b', 'c'], 'a, b, and c'],
+  ['ja', {type: 'disjunction'}, ['a', 'b'], 'a or b'],
+  ['ja', {type: 'disjunction'}, ['a', 'b', 'c'], 'a, b, or c'],
+  ['ja', {type: 'unit', style: 'narrow'}, ['a', 'b', 'c'], 'a b c'],
+  ['en-GB', undefined, ['a', 'b', 'c'], 'a, b, and c'],
+];
+for (const [locale, options, list, expected] of cases) {
+  const actual = new Intl.ListFormat(locale, options).format(list);
+  if (actual !== expected) throw Error(locale + ' ' + JSON.stringify(options) + ': ' + JSON.stringify(actual) + ' !== ' + JSON.stringify(expected));
+}
+const parts = new Intl.ListFormat('ja', {type: 'unit', style: 'narrow'}).formatToParts(['a', 'b']);
+if (JSON.stringify(parts) !== JSON.stringify([{type: 'element', value: 'a'}, {type: 'literal', value: ' '}, {type: 'element', value: 'b'}])) throw Error('fallback unit narrow parts: ' + JSON.stringify(parts));
+// Supported locales are exactly en/en-US (canonical forms kept).
+const supported = Intl.ListFormat.supportedLocalesOf(['en-US', 'fr', 'zz', 'EN-us', 'de-DE', 'ja-JP', 'es']);
+if (JSON.stringify(supported) !== JSON.stringify(['en-US'])) throw Error('supported: ' + JSON.stringify(supported));
+if (JSON.stringify(Intl.ListFormat.supportedLocalesOf(['en', 'en-US', 'en-GB', 'fr', 'zz'])) !== JSON.stringify(['en', 'en-US'])) throw Error('supportedLocalesOf en/en-US strictness');
+if (new Intl.ListFormat('fr-FR').resolvedOptions().locale !== 'en') throw Error('fr-FR must fall back to en');
+if (new Intl.ListFormat(['zz', 'de']).resolvedOptions().locale !== 'en') throw Error('no supported locale must fall back to en');
+if (new Intl.ListFormat(['zz', 'en-US']).resolvedOptions().locale !== 'en-US') throw Error('first supported locale must win');
+"#,
+    );
+}

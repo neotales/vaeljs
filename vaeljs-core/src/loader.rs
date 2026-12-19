@@ -389,7 +389,13 @@ impl FileModuleLoader {
         }
         #[cfg(feature = "npm")]
         {
+            // Loaded CJS files carry their `npm://` URL as referrer (the
+            // `//# sourceURL=` stamp), not `<vaeljs:npm-cjs>`; the
+            // recorded-ID set confines exactly those URLs.
             referrer == "<vaeljs:npm-cjs>"
+                || self
+                    .require_esm_scope()
+                    .is_some_and(|scope| scope.confines_cjs(referrer))
                 || (self
                     .require_esm_scope()
                     .is_some_and(|scope| scope.has_confined())
@@ -1256,8 +1262,13 @@ impl ModuleLoader for FileModuleLoader {
 
         // 0b. Opt-in `HostModule` built-in overrides (checked before built-ins).
         if let Some(entry) = self.host_modules.find_by_specifier(specifier, Some(true)) {
+            // No `npm:` referrer — ESM package file or loaded CJS file
+            // alike — may reach a custom host override; only an allowed
+            // `node:*` builtin specifier passes this gate.
             #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
-            if self.referrer_is_require_esm(referrer)
+            if (is_npm_referrer(referrer)
+                || self.referrer_is_require_esm(referrer)
+                || self.is_confined_eval_or_cjs_referrer(referrer))
                 && !self.is_allowed_node_builtin_specifier(specifier)
             {
                 return Err(JsErrorBox::generic(with_referrer(

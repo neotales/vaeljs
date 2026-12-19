@@ -556,7 +556,7 @@
                             const entry = state.queue[0];
                             const payload = workerQueueShift(state);
                             entry.runInContext(() => {
-                                if (state.owner) dispatchPortEvent(state.owner, "message", workerMessageEvent(payload));
+                                if (state.owner) dispatchPortEvent(state.owner, "message", workerMessageEvent(payload), payload);
                             });
                         }
                     } finally {
@@ -572,9 +572,37 @@
             }
         }
         function workerMessageEvent(data) {
-            return { data, ports: [] };
+            // Construct only from the boot-captured `MessageEvent`
+            // constructor handed over once by `installWebGlobals`
+            // through the private holder sink in this factory closure —
+            // never from the mutable global `MessageEvent`
+            // binding, which guest code may have replaced. The event is trusted by
+            // construction: no `event.data === data` post-check (which
+            // would reject a legitimate `NaN` payload) and no prototype
+            // getter reads on the freshly built event. A missing
+            // constructor degrades to the legacy plain shape rather than
+            // breaking port delivery.
+            try {
+                const holder = typeof vaelMessageEventHolder !== "undefined"
+                    ? vaelMessageEventHolder
+                    : null;
+                const MessageEventCtor = holder !== null && holder !== undefined
+                    ? holder.MessageEvent
+                    : null;
+                if (typeof MessageEventCtor === "function") {
+                    return new MessageEventCtor("message", { __proto__: null, data: data });
+                }
+            } catch (_err) {
+                // Fall through to the plain-object shape.
+            }
+            return { data: data, ports: [] };
         }
-        function dispatchPortEvent(port, type, event) {
+        // `payload` (4th argument, detected via `arguments.length` so an
+        // explicit `undefined` payload still counts) is the raw queued
+        // value for `message` events: emitter (`port.on("message")`)
+        // listeners receive it directly instead of re-reading
+        // `event.data` through a potentially tampered prototype getter.
+        function dispatchPortEvent(port, type, event, payload) {
             const state = portStateOf(port);
             if (type === "message" && typeof state.onmessageFn === "function") {
                 reflectApplyIntrinsic(state.onmessageFn, port, [event]);
@@ -592,7 +620,15 @@
             const emitterListeners = mapGetIntrinsic(state.emitterListeners, type);
             if (emitterListeners && emitterListeners.length > 0) {
                 let args;
-                if (type === "message") args = [ownOpt(event, "data")];
+                if (type === "message") {
+                    // Prefer the raw payload handed over by the delivery
+                    // site; only legacy callers without one fall back to
+                    // `event.data` (genuine `MessageEvent`s expose `data`
+                    // through a prototype getter).
+                    args = [arguments.length > 3
+                        ? payload
+                        : (event !== null && typeof event === "object" ? event.data : event)];
+                }
                 else if (type === "messageerror") {
                     const errVal = ownOpt(event, "error");
                     args = [errVal !== undefined ? errVal : event];
@@ -639,7 +675,7 @@
                         state.creationRun(() => dispatchPortEvent(port, "messageerror", { data: err, error: err }));
                         continue;
                     }
-                    state.creationRun(() => dispatchPortEvent(port, "message", workerMessageEvent(data)));
+                    state.creationRun(() => dispatchPortEvent(port, "message", workerMessageEvent(data), data));
                 }
             };
             const pumpPromise = pump();

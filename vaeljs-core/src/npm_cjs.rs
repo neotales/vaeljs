@@ -45,8 +45,21 @@ const RUNTIME_OBJECT_GLOBAL: &str = "__vaelCjsRuntimeObject";
 pub(crate) struct RequireEsmScope {
     #[cfg(feature = "npm")]
     confined_urls: RefCell<HashSet<String>>,
+    /// `npm://` URLs of CommonJS files this isolate actually loaded.
+    ///
+    /// Batch 7B-1 stamps V8 CJS scripts with `//# sourceURL=npm://...`,
+    /// so a dynamic `import()` issued from inside such a file arrives at
+    /// the loader with the package URL as referrer instead of the
+    /// synthetic `<vaeljs:npm-cjs>` name. Recording the loaded IDs lets
+    /// the loader confine those referrers exactly like the synthetic
+    /// one (fail-closed before JSR/host-module resolution).
+    #[cfg(feature = "npm")]
+    confined_cjs_urls: RefCell<HashSet<String>>,
     active_root: RefCell<Option<String>>,
     npm_cjs_loaded: std::cell::Cell<bool>,
+    /// Set when `confined_cjs_urls` hits `MAX_AUTHORIZED_IDS`; from then on
+    /// every `npm://` referrer is confined (fail closed, Sec M3).
+    cjs_overflowed: std::cell::Cell<bool>,
 }
 
 /// How `op_import_sync`'s root resolve (referrer `"."`) should treat `specifier`.
@@ -86,8 +99,11 @@ impl RequireEsmScope {
         Self {
             #[cfg(feature = "npm")]
             confined_urls: RefCell::new(HashSet::new()),
+            #[cfg(feature = "npm")]
+            confined_cjs_urls: RefCell::new(HashSet::new()),
             active_root: RefCell::new(None),
             npm_cjs_loaded: std::cell::Cell::new(false),
+            cjs_overflowed: std::cell::Cell::new(false),
         }
     }
 
@@ -114,13 +130,49 @@ impl RequireEsmScope {
         }
     }
 
+    /// Records a loaded CJS `npm://` module id as a confined referrer.
+    /// Bounded by the same backstop as authorized ids (NMOD-21).
+    #[cfg(feature = "npm")]
+    pub(crate) fn note_confined_cjs(&self, url: &str) {
+        if url.starts_with("npm://") {
+            let mut set = self.confined_cjs_urls.borrow_mut();
+            if set.len() < MAX_AUTHORIZED_IDS {
+                set.insert(url.to_owned());
+            } else if !set.contains(url) {
+                // Fail closed: once the recorded set saturates, confine
+                // every later `npm://` referrer instead of silently
+                // leaving it unconfined (Sec M3).
+                self.cjs_overflowed.set(true);
+            }
+        }
+    }
+
+    /// Whether `referrer` is a recorded loaded-CJS `npm://` URL.
+    pub(crate) fn confines_cjs(&self, referrer: &str) -> bool {
+        #[cfg(feature = "npm")]
+        {
+            (self.cjs_overflowed.get() && referrer.starts_with("npm://"))
+                || self.confined_cjs_urls.borrow().contains(referrer)
+        }
+        #[cfg(not(feature = "npm"))]
+        {
+            let _ = referrer;
+            false
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    fn has_confined_cjs(&self) -> bool {
+        !self.confined_cjs_urls.borrow().is_empty()
+    }
+
     pub(crate) fn note_npm_cjs_loaded(&self) {
         self.npm_cjs_loaded.set(true);
     }
 
     pub(crate) fn has_confined(&self) -> bool {
         #[cfg(feature = "npm")]
-        let has_urls = !self.confined_urls.borrow().is_empty();
+        let has_urls = !self.confined_urls.borrow().is_empty() || self.has_confined_cjs();
         #[cfg(not(feature = "npm"))]
         let has_urls = false;
         self.npm_cjs_loaded.get() || self.active_root.borrow().is_some() || has_urls
@@ -571,6 +623,7 @@ fn load_host(policy: &NpmCjsPolicy, id: &str) -> Result<String, CjsHostError> {
                 message,
             })?;
             policy.require_esm.note_npm_cjs_loaded();
+            policy.require_esm.note_confined_cjs(id);
             return String::from_utf8(bytes).map_err(|_| CjsHostError {
                 code: "ERR_UNSUPPORTED",
                 message: "npm: CommonJS file is not valid UTF-8".to_owned(),
@@ -987,6 +1040,7 @@ fn allow_facade(policy: &NpmCjsPolicy, url: &str) -> CjsOpDto {
         && policy.minted_facades.borrow().contains(url);
     if allowed {
         policy.require_esm.note_npm_cjs_loaded();
+        policy.require_esm.note_confined_cjs(url);
         CjsOpDto {
             kind: None,
             id: None,
@@ -1917,6 +1971,35 @@ if ("fromD5" in mod) {
         assert!(
             cjs_reexport_read(&npm, &resolved_files, &target.key).is_none(),
             "resolved handle must be consumed on first read"
+        );
+    }
+
+    /// Sec M3: saturating `confined_cjs_urls` must fail closed — every
+    /// later `npm://` referrer is confined, not silently unconfined.
+    #[test]
+    fn cjs_overflow_fails_closed_for_any_npm_referrer() {
+        let scope = RequireEsmScope::new();
+        for i in 0..MAX_AUTHORIZED_IDS {
+            scope.note_confined_cjs(&format!("npm://pkg@1.0.0/file-{i}.js"));
+        }
+        assert!(scope.confines_cjs("npm://pkg@1.0.0/file-0.js"));
+        assert!(
+            !scope.confines_cjs("npm://other@2.0.0/unrecorded.js"),
+            "unrecorded npm referrer must be unconfined before overflow"
+        );
+        // One distinct id past the cap trips the overflow latch.
+        scope.note_confined_cjs("npm://other@2.0.0/unrecorded.js");
+        assert!(
+            scope.confines_cjs("npm://other@2.0.0/unrecorded.js"),
+            "overflow must fail closed for any npm:// referrer"
+        );
+        assert!(
+            scope.confines_cjs("npm://never-seen@9.9.9/anything.js"),
+            "overflow confines even referrers never noted"
+        );
+        assert!(
+            !scope.confines_cjs("file:///tmp/main.mjs"),
+            "overflow must not confine non-npm referrers"
         );
     }
 }

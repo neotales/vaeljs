@@ -313,6 +313,14 @@
     // globals installer fills in getEventTargetListeners at boot.
     const vaelEventTargetListenersHolder = objectCreate(null);
     vaelEventTargetListenersHolder.getEventTargetListeners = null;
+    // Private one-time sink for the boot-captured `MessageEvent`
+    // constructor: `installWebGlobals` fills this in exactly once through
+    // the frozen `__vaelWebGlobals` bag, and `channels.js` (same factory
+    // closure) constructs port/broadcast events from it — never from the
+    // mutable global `MessageEvent` binding.
+    const vaelMessageEventHolder = objectCreate(null);
+    vaelMessageEventHolder.MessageEvent = null;
+    vaelMessageEventHolder.readMessageEventData = null;
     const weakRefDeref = NativeWeakRef ? fnCallBind(NativeWeakRef.prototype.deref) : null;
     const NativeFinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined;
     const finalizationRegister = NativeFinalizationRegistry

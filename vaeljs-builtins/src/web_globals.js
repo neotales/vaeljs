@@ -23,6 +23,7 @@ function installWebGlobals(nodeModules) {
     // still records state and delivers the abort event after those methods are
     // poisoned.
     const fnCall = Function.prototype.call;
+    const reflectApply = Reflect.apply;
     const weakMapGet = fnCall.bind(WeakMap.prototype.get);
     const weakMapSet = fnCall.bind(WeakMap.prototype.set);
     const weakMapHas = fnCall.bind(WeakMap.prototype.has);
@@ -38,6 +39,11 @@ function installWebGlobals(nodeModules) {
     const setClear = Function.prototype.call.bind(Set.prototype.clear);
     const setForEach = Function.prototype.call.bind(Set.prototype.forEach);
     const setSize = Function.prototype.call.bind(getOwnPropertyDescriptor(Set.prototype, "size").get);
+    // Boot-captured intrinsics for the `MessageEvent` constructor: the
+    // constructor runs long after installation, so live `Object.freeze` /
+    // `Symbol.iterator` lookups could be hijacked by guest code.
+    const bootObjectFreeze = Object.freeze;
+    const bootSymbolIterator = Symbol.iterator;
 
     function defineData(target, key, value) {
         // Null-prototype descriptor literal: a polluted
@@ -178,6 +184,19 @@ function installWebGlobals(nodeModules) {
     defineGlobal("MessageChannel", readExport(webBag, "MessageChannel"), false);
     defineGlobal("MessagePort", readExport(webBag, "MessagePort"), false);
     defineGlobal("BroadcastChannel", readExport(webBag, "BroadcastChannel"), false);
+    // Private port-brand callback exposed from `channels.js` on the
+    // private web bag: the `MessageEvent` constructor validates `source`
+    // and every entry of `ports` through it (a WeakMap brand check),
+    // never through `instanceof` / `Symbol.hasInstance`, which guest code
+    // could forge. May be undefined when the host provides no worker
+    // port implementation (private fs-fallback bags); validation then
+    // degrades to accepting any non-null value rather than failing.
+    const messagePortBrand = readExport(webBag, "isMessagePortBrand");
+    // Private one-time sink handed to `channels.js` through the same
+    // bag: the boot-captured `MessageEvent` constructor below is stored
+    // here exactly once so port/broadcast delivery can construct events
+    // without ever reading the mutable `globalThis.MessageEvent`.
+    const messageEventHolder = readExport(webBag, "messageEventHolder");
 
     // NTIM-01/NPERF-02: the embedder blocklist must also remove globals
     // backed by blocked modules. When the bootstrap object carries the
@@ -216,6 +235,8 @@ function installWebGlobals(nodeModules) {
     installExport(streamWebMod, "WritableStreamDefaultWriter", false);
     installExport(streamWebMod, "TransformStream", false);
     installExport(streamWebMod, "TransformStreamDefaultController", false);
+    installExport(streamWebMod, "TextEncoderStream", false);
+    installExport(streamWebMod, "TextDecoderStream", false);
     installExport(streamWebMod, "ByteLengthQueuingStrategy", false);
     installExport(streamWebMod, "CountQueuingStrategy", false);
 
@@ -517,6 +538,190 @@ function installWebGlobals(nodeModules) {
             });
         }
     }
+
+    // WHATWG `MessageEvent`: `data`/`origin`/`lastEventId`/`source`/`ports`
+    // live in a WeakMap and are exposed through prototype getters (matching
+    // Node's descriptors), so a forged receiver cannot mint fields and a
+    // polluted prototype cannot plant data on genuine events. `ports` is a
+    // frozen copy (capped), `source`/`ports[]` must be genuine
+    // `MessagePort`s when a port implementation is installed.
+    const MAX_MESSAGE_EVENT_PORTS = 4096;
+    const emptyMessagePorts = bootObjectFreeze([]);
+    const messageEventState = new makeWeakMap();
+
+    function messageEventStringField(value, name) {
+        if (value === undefined) {
+            return "";
+        }
+        if (typeof value === "symbol") {
+            throw new TypeError("MessageEventInit." + name + " must be a string");
+        }
+        return stringCoerce(value);
+    }
+
+    function messageEventRecord(event) {
+        const record = weakMapHas(messageEventState, event) === true
+            ? weakMapGet(messageEventState, event)
+            : undefined;
+        if (record === undefined) {
+            throw new TypeError("Illegal invocation: object is not a MessageEvent");
+        }
+        return record;
+    }
+
+    // Private WeakMap reader handed to `channels.js` through the holder
+    // below: returns the genuine `data` without ever invoking a
+    // (possibly tampered) prototype getter on the event.
+    function readMessageEventData(event) {
+        return messageEventRecord(event).data;
+    }
+
+    class MessageEvent extends Event {
+        constructor(type, init = {}) {
+            // Read (and validate) the init dictionary before `super`, so a
+            // throwing conversion cannot leave a half-initialised event
+            // reachable through a user getter. Dictionary members are
+            // read by ordinary property lookup (Web IDL semantics: a
+            // member inherited through `Object.create({ data: 42 })`
+            // counts), and every member — above all `ports` and
+            // `ports[Symbol.iterator]` — is read exactly ONCE, so a
+            // getter returning a genuine port first and a forgery second
+            // (TOCTOU) cannot smuggle an unvalidated value through.
+            const opts = init === null || init === undefined ? {} : init;
+            if (typeof opts !== "object" && typeof opts !== "function") {
+                throw new TypeError("MessageEvent init must be an object");
+            }
+            const rawData = opts.data;
+            const data = rawData === undefined ? null : rawData;
+            const origin = messageEventStringField(opts.origin, "origin");
+            const lastEventId = messageEventStringField(opts.lastEventId, "lastEventId");
+            let source = opts.source;
+            if (source === undefined) {
+                source = null;
+            }
+            if (
+                source !== null
+                && typeof messagePortBrand === "function"
+                && !messagePortBrand(source)
+            ) {
+                throw new TypeError("MessageEventInit.source must be a MessagePort");
+            }
+            let ports = emptyMessagePorts;
+            const rawPorts = opts.ports;
+            if (rawPorts !== undefined) {
+                const collected = [];
+                let iterator = null;
+                try {
+                    // Web IDL sequence conversion always drives the
+                    // iterator — including for Arrays, whose custom
+                    // `[Symbol.iterator]` must not be short-circuited
+                    // by an `Array.isArray` fast path (Sec L4).
+                    if (
+                        rawPorts !== null
+                        && (typeof rawPorts === "object" || typeof rawPorts === "function")
+                    ) {
+                        const iteratorMethod = rawPorts[bootSymbolIterator];
+                        if (typeof iteratorMethod !== "function") {
+                            throw new TypeError("MessageEventInit.ports must be a sequence of MessagePorts");
+                        }
+                        iterator = reflectApply(iteratorMethod, rawPorts, []);
+                        if (iterator === null || (typeof iterator !== "object" && typeof iterator !== "function")) {
+                            throw new TypeError("MessageEventInit.ports must be a sequence of MessagePorts");
+                        }
+                        const nextMethod = iterator.next;
+                        if (typeof nextMethod !== "function") {
+                            throw new TypeError("MessageEventInit.ports must be a sequence of MessagePorts");
+                        }
+                        for (;;) {
+                            const step = reflectApply(nextMethod, iterator, []);
+                            if (step === null || (typeof step !== "object" && typeof step !== "function")) {
+                                throw new TypeError("MessageEventInit.ports iterator result must be an object");
+                            }
+                            if (step.done) {
+                                break;
+                            }
+                            if (collected.length >= MAX_MESSAGE_EVENT_PORTS) {
+                                throw new TypeError("MessageEventInit.ports exceeds the maximum port count");
+                            }
+                            defineData(collected, collected.length, step.value);
+                        }
+                    } else {
+                        throw new TypeError("MessageEventInit.ports must be a sequence of MessagePorts");
+                    }
+                    for (let i = 0; i < collected.length; i++) {
+                        if (
+                            typeof messagePortBrand === "function"
+                            && !messagePortBrand(collected[i])
+                        ) {
+                            throw new TypeError("MessageEventInit.ports[" + i + "] must be a MessagePort");
+                        }
+                    }
+                } catch (err) {
+                    // Close a half-consumed iterator (spec IteratorClose)
+                    // so a cap/validation failure cannot leave user
+                    // iterator state dangling.
+                    if (iterator !== null) {
+                        try {
+                            const returnMethod = iterator.return;
+                            if (typeof returnMethod === "function") {
+                                reflectApply(returnMethod, iterator, []);
+                            }
+                        } catch (_ignored) {
+                            // Closing is best-effort; the original error wins.
+                        }
+                    }
+                    throw err;
+                }
+                ports = bootObjectFreeze(collected);
+            }
+            super(type, init);
+            weakMapSet(messageEventState, this, {
+                data: data === undefined ? null : data,
+                origin: origin,
+                lastEventId: lastEventId,
+                source: source,
+                ports: ports,
+            });
+        }
+    }
+
+    Object.defineProperties(MessageEvent.prototype, {
+        data: {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return messageEventRecord(this).data;
+            },
+        },
+        origin: {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return messageEventRecord(this).origin;
+            },
+        },
+        lastEventId: {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return messageEventRecord(this).lastEventId;
+            },
+        },
+        source: {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return messageEventRecord(this).source;
+            },
+        },
+        ports: {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return messageEventRecord(this).ports;
+            },
+        },
+    });
 
     const listenerState = new makeWeakMap();
 
@@ -1061,6 +1266,33 @@ function installWebGlobals(nodeModules) {
 
     defineGlobal("Event", Event, false);
     defineGlobal("CustomEvent", CustomEvent, false);
+    defineGlobal("MessageEvent", MessageEvent, false);
+    // One-time private sink for `channels.js`: stored exactly once into
+    // the holder object that only the (frozen) private web bag and the
+    // node-compat factory closure can reach. Delivery code constructs
+    // events from this captured constructor, never from the mutable
+    // `globalThis.MessageEvent` binding.
+    try {
+        if (
+            messageEventHolder !== null
+            && messageEventHolder !== undefined
+            && (typeof messageEventHolder === "object" || typeof messageEventHolder === "function")
+            && (messageEventHolder.MessageEvent === null || messageEventHolder.MessageEvent === undefined)
+        ) {
+            defineData(messageEventHolder, "MessageEvent", MessageEvent);
+        }
+        if (
+            messageEventHolder !== null
+            && messageEventHolder !== undefined
+            && (typeof messageEventHolder === "object" || typeof messageEventHolder === "function")
+            && (messageEventHolder.readMessageEventData === null || messageEventHolder.readMessageEventData === undefined)
+        ) {
+            defineData(messageEventHolder, "readMessageEventData", readMessageEventData);
+        }
+    } catch (_err) {
+        // The holder bag is best-effort wiring; delivery degrades to the
+        // plain-object shape rather than reading a global constructor.
+    }
     defineGlobal("EventTarget", EventTarget, false);
     defineGlobal("AbortSignal", AbortSignal, false);
     defineGlobal("AbortController", AbortController, false);

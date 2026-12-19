@@ -1054,7 +1054,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         const nodeModule = builtinModule("node:module");
         const entryProto = typeof nodeModule === "function" && nodeModule.prototype ? nodeModule.prototype : null;
         const entry = objectCreate(entryProto);
-        defineDataProp(entry, "exports", objectCreate(null));
+        defineDataProp(entry, "exports", {});
         canonicalIds[filename] = id;
         defineDataProp(entry, "id", filename);
         defineDataProp(entry, "filename", filename);

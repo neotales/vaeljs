@@ -472,6 +472,7 @@
     };
 
     const MAX_ZLIB_STREAM_BYTES = 1024 * 1024 * 1024;
+    const MAX_ZLIB_PENDING_CHUNKS = 4096;
     // The legacy constructors are the direct-manipulation surface used by
     // `pngjs`'s `sync-inflate`. Their one-shot and stream outputs share a fixed
     // 16 MiB ceiling so a caller cannot turn a small compressed payload into an
@@ -588,6 +589,777 @@
         })
         : null;
 
+    // -------------------------------------------------------------------------
+    // Low-level `ZlibHandle` (`stream._handle`) parity surface
+    // -------------------------------------------------------------------------
+    // `ssh2` (via `dockerode`/`docker-modem`/`testcontainers`) extracts the
+    // handle constructor from a throwaway inflate stream and drives it
+    // directly: `new ZlibHandle(mode)`, `_owner`/`onerror` assignment,
+    // `init(windowBits, level, memLevel, strategy, writeState, processCb,
+    // dictionary)`, then repeated partial-flush `writeSync` calls that
+    // report progress through a shared `Uint32Array(2)` (`[0]` =
+    // availOutAfter, `[1]` = availInAfter). Each handle owns an independent,
+    // lazily-created Rust `flate2` stream (registered with the same
+    // finalization registry as stream handles, so a dropped handle cannot
+    // leak native state), with produced bytes queued until the caller's
+    // output buffer drains them. Argument validation throws synchronously
+    // (Node binding style); codec/runtime failures go to the handle's own
+    // `onerror(message, errno, code)` when callable, and throw otherwise.
+    // `writeSync` returns `[availInAfter, availOutAfter]` (the order the
+    // legacy `pngjs` sync-inflate loop consumes, and the order the previous
+    // stream-attached shim returned). On hosts without the incremental
+    // stream table (wasm32) input is buffered and transformed one-shot at
+    // `Z_FINISH`, preserving final-result correctness.
+    const zlibHandleKinds = [];
+    defineDataProp(zlibHandleKinds, zlibConstants.DEFLATE, "deflate");
+    defineDataProp(zlibHandleKinds, zlibConstants.INFLATE, "inflate");
+    defineDataProp(zlibHandleKinds, zlibConstants.GZIP, "gzip");
+    defineDataProp(zlibHandleKinds, zlibConstants.GUNZIP, "gunzip");
+    defineDataProp(zlibHandleKinds, zlibConstants.DEFLATERAW, "deflateRaw");
+    defineDataProp(zlibHandleKinds, zlibConstants.INFLATERAW, "inflateRaw");
+    defineDataProp(zlibHandleKinds, zlibConstants.UNZIP, "unzip");
+    defineDataProp(zlibHandleKinds, zlibConstants.BROTLI_DECODE, "brotliDecompress");
+    defineDataProp(zlibHandleKinds, zlibConstants.BROTLI_ENCODE, "brotliCompress");
+    defineDataProp(zlibHandleKinds, zlibConstants.ZSTD_COMPRESS, "zstdCompress");
+    defineDataProp(zlibHandleKinds, zlibConstants.ZSTD_DECOMPRESS, "zstdDecompress");
+
+    const zlibHandleCompressKinds = new makeSet();
+    {
+        const compressKinds = ["deflate", "gzip", "deflateRaw", "brotliCompress", "zstdCompress"];
+        for (let i = 0; i < compressKinds.length; i++) setAdd(zlibHandleCompressKinds, compressKinds[i]);
+    }
+
+    function zlibModeForStreamKind(kind) {
+        switch (kind) {
+            case "deflate": return zlibConstants.DEFLATE;
+            case "inflate": return zlibConstants.INFLATE;
+            case "gzip": return zlibConstants.GZIP;
+            case "gunzip": return zlibConstants.GUNZIP;
+            case "deflateRaw": return zlibConstants.DEFLATERAW;
+            case "inflateRaw": return zlibConstants.INFLATERAW;
+            case "unzip": return zlibConstants.UNZIP;
+            case "brotliCompress": return zlibConstants.BROTLI_ENCODE;
+            case "brotliDecompress": return zlibConstants.BROTLI_DECODE;
+            case "zstdCompress": return zlibConstants.ZSTD_COMPRESS;
+            case "zstdDecompress": return zlibConstants.ZSTD_DECOMPRESS;
+            default: return zlibConstants.INFLATE;
+        }
+    }
+
+    function zlibHandleErrno(code) {
+        switch (code) {
+            case "Z_DATA_ERROR": return -3;
+            case "Z_MEM_ERROR": return -4;
+            case "Z_BUF_ERROR": return -5;
+            case "Z_STREAM_ERROR":
+            case "ERR_STREAM_DESTROYED":
+            case "ERR_INVALID_STATE":
+            case "ERR_NOT_INITIALIZED":
+                return -2;
+            case "ERR_BUFFER_TOO_LARGE":
+            case "ERR_OUT_OF_RANGE":
+                return -4;
+            default:
+                return -2;
+        }
+    }
+
+    const zlibHandleStates = new makeWeakMap();
+
+    function zlibHandleStateOf(handle) {
+        const state = weakMapGet(zlibHandleStates, handle);
+        if (state === undefined) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Illegal invocation: object is not a ZlibHandle");
+        }
+        return state;
+    }
+
+    function zlibHandleUnregister(state, handle) {
+        if (state.registered && zlibStreamRegistry !== null) {
+            try {
+                finalizationUnregister(zlibStreamRegistry, handle);
+            } catch (_err) {
+                // Already unregistered; unregistration is idempotent here.
+            }
+        }
+        state.registered = false;
+    }
+
+    function zlibHandleDestroyId(state, handle) {
+        zlibHandleUnregister(state, handle);
+        const id = state.id;
+        state.id = null;
+        if (id !== null && id !== undefined) {
+            try {
+                host.zlibStreamDestroy(id);
+            } catch (_err) {
+                // Destroy is idempotent; a finished stream already dropped it.
+            }
+        }
+    }
+
+    function zlibHandleForgetId(state, handle) {
+        // The Rust entry is already gone (finish); only drop JS bookkeeping.
+        zlibHandleUnregister(state, handle);
+        state.id = null;
+    }
+
+    function zlibHandleClearQueues(state) {
+        state.pendingChunks = [];
+        state.pendingHead = 0;
+        state.pendingOffset = 0;
+        state.pendingBytes = 0;
+        state.bufferedChunks = [];
+        state.bufferedBytes = 0;
+    }
+
+    function destroyZlibHandleState(state, handle) {
+        zlibHandleDestroyId(state, handle);
+        zlibHandleClearQueues(state);
+        if (state.streaming) {
+            // The registered id (if any) was destroyed above.
+        }
+        state.closed = true;
+        state.finished = false;
+        state.errored = false;
+        state.totalIn = 0;
+    }
+
+    function zlibHandleCreateStream(state, handle) {
+        const params = state.params;
+        const id = host.zlibStreamCreate(
+            state.kind,
+            params.level,
+            params.quality,
+            params.lgwin,
+            params.maxOutput,
+            params.windowBits,
+            params.dictionary === undefined ? EMPTY_ZLIB_BYTES : params.dictionary,
+        );
+        state.id = id;
+        if (zlibStreamRegistry !== null && id !== null && id !== undefined) {
+            finalizationRegister(zlibStreamRegistry, handle, id, handle);
+            state.registered = true;
+        }
+    }
+
+    // Boot-captured `Uint32Array`: live `new Uint32Array(2)` would consult
+    // the mutable global binding (and its prototype) at call time.
+    const BootUint32Array = typeof bootProtos === "object" && bootProtos !== null
+        && bootProtos.typedArrayCtors
+        && typeof bootProtos.typedArrayCtors.Uint32Array === "function"
+        ? bootProtos.typedArrayCtors.Uint32Array
+        : Uint32Array;
+
+    // Species-free intrinsic invocation (never `fn.call(...)` through a
+    // possibly-replaced `Function.prototype.call` property read).
+    function callIntrinsic(fn, thisArg, args) {
+        return reflectApplyIntrinsic(fn, thisArg, args);
+    }
+
+    // TypedArray length via the boot byteLength getter, never a live
+    // `.length` read that a resize/detach (or a forged view) could skew.
+    function zlibBytesLength(bytes) {
+        try {
+            return taByteLengthOf(bytes);
+        } catch (_err) {
+            return bytes !== null && bytes !== undefined ? bytes.length : 0;
+        }
+    }
+
+    function zlibHandleSetWriteState(state, availOutAfter, availInAfter) {
+        const writeState = state.writeState;
+        if (writeState !== null && writeState !== undefined) {
+            writeState[0] = availOutAfter;
+            writeState[1] = availInAfter;
+        }
+    }
+
+    function zlibHandleFail(handle, state, err, outLen, inLen) {
+        state.errored = true;
+        zlibHandleDestroyId(state, handle);
+        zlibHandleClearQueues(state);
+        const code = err !== null && err !== undefined && typeof err.code === "string" && err.code.length > 0
+            ? err.code
+            : "Z_DATA_ERROR";
+        const message = err !== null && err !== undefined && typeof err.message === "string"
+            ? err.message
+            : stringCoerce(err);
+        const errno = zlibHandleErrno(code);
+        zlibHandleSetWriteState(state, outLen, inLen);
+        const onerror = ownOpt(handle, "onerror");
+        if (typeof onerror === "function") {
+            if (state.inOnError) {
+                // Re-entrant failure from inside `onerror` itself: throw
+                // instead of recursing into `onerror` until the stack dies.
+                throw makeNodeError(makeError, "ERR_INVALID_STATE", "ZlibHandle onerror is already executing");
+            }
+            // Legacy contract (and `ssh2`'s expectation): report through
+            // `onerror` and return `[0, outLen]` instead of throwing.
+            state.inOnError = true;
+            try {
+                callIntrinsic(onerror, handle, [message, errno, code]);
+            } finally {
+                state.inOnError = false;
+            }
+            return [0, outLen];
+        }
+        const thrown = err !== null && err !== undefined && typeof err === "object"
+            ? err
+            : makeNodeError(makeError, code, message);
+        if (ownOpt(thrown, "errno") === undefined) {
+            try {
+                defineDataProp(thrown, "errno", errno);
+            } catch (_ignored) {
+                // A frozen/shared error object keeps its original shape.
+            }
+        }
+        throw thrown;
+    }
+
+    function zlibHandleAppendPending(state, bytes) {
+        if (bytes === null || bytes === undefined) return;
+        const byteLen = zlibBytesLength(bytes);
+        if (byteLen === 0) return;
+        if (state.pendingChunks.length - state.pendingHead >= MAX_ZLIB_PENDING_CHUNKS) {
+            throw makeNodeError(
+                makeError,
+                "Z_MEM_ERROR",
+                `Zlib stream pending chunks exceed maximum (${MAX_ZLIB_PENDING_CHUNKS} chunks)`,
+            );
+        }
+        defineDataProp(state.pendingChunks, state.pendingChunks.length, bytes);
+        state.pendingBytes += byteLen;
+        if (state.pendingBytes > MAX_ZLIB_STREAM_BYTES) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_BUFFER_TOO_LARGE",
+                `Zlib stream output exceeds maximum (${MAX_ZLIB_STREAM_BYTES} bytes)`,
+            );
+        }
+    }
+
+    function zlibHandleServePending(state, outBuf, outOff, outLen) {
+        let copied = 0;
+        while (copied < outLen && state.pendingHead < state.pendingChunks.length) {
+            const chunk = state.pendingChunks[state.pendingHead];
+            if (chunk === null || chunk === undefined) {
+                // Already released (see below); skip the dead slot.
+                state.pendingHead += 1;
+                state.pendingOffset = 0;
+                continue;
+            }
+            // Re-read live byte lengths on every iteration: the output
+            // buffer (or a chunk) may have been resized/detached since
+            // `writeSync` validated the offsets, and `.length` reads on
+            // possibly-forged views must never be trusted.
+            let chunkLen;
+            let outCap;
+            try {
+                chunkLen = taByteLengthOf(chunk);
+            } catch (_err) {
+                break;
+            }
+            try {
+                outCap = taByteLengthOf(outBuf);
+            } catch (_err) {
+                break;
+            }
+            if (outOff + copied >= outCap) break;
+            const avail = chunkLen - state.pendingOffset;
+            if (avail <= 0) {
+                defineDataProp(state.pendingChunks, state.pendingHead, undefined);
+                state.pendingHead += 1;
+                state.pendingOffset = 0;
+                continue;
+            }
+            const remainingOut = outLen - copied;
+            const capRoom = outCap - (outOff + copied);
+            let take = avail < remainingOut ? avail : remainingOut;
+            if (take > capRoom) take = capRoom;
+            if (take > 0) {
+                typedArraySet(
+                    outBuf,
+                    uint8ViewSlice(chunk, state.pendingOffset, state.pendingOffset + take),
+                    outOff + copied,
+                );
+                state.pendingOffset += take;
+                state.pendingBytes -= take;
+                copied += take;
+            }
+            if (state.pendingOffset >= chunkLen) {
+                // Release each consumed chunk IMMEDIATELY so consumed
+                // output is never retained past the stream byte cap.
+                defineDataProp(state.pendingChunks, state.pendingHead, undefined);
+                state.pendingHead += 1;
+                state.pendingOffset = 0;
+            }
+        }
+        if (state.pendingHead > 0 && state.pendingHead === state.pendingChunks.length) {
+            state.pendingChunks = [];
+            state.pendingHead = 0;
+            state.pendingOffset = 0;
+        } else if (state.pendingHead > 64) {
+            // Plain loop + `defineDataProp` compaction — never
+            // `Array.prototype.slice`, which consults `Symbol.species`.
+            const next = [];
+            for (let i = state.pendingHead; i < state.pendingChunks.length; i++) {
+                defineDataProp(next, next.length, state.pendingChunks[i]);
+            }
+            state.pendingChunks = next;
+            state.pendingHead = 0;
+        }
+        return copied;
+    }
+
+    function zlibHandleSyncFallback(state, bytes) {
+        const params = state.params;
+        const dict = params.dictionary === undefined ? EMPTY_ZLIB_BYTES : params.dictionary;
+        let out;
+        switch (state.kind) {
+            case "gzip":
+                out = host.zlibGzipSync(bytes, params.level, params.maxOutput, params.windowBits);
+                break;
+            case "gunzip":
+                out = host.zlibGunzipSync(bytes, params.maxOutput);
+                break;
+            case "deflate":
+                out = host.zlibDeflateSync(bytes, params.level, params.maxOutput, params.windowBits, dict);
+                break;
+            case "inflate":
+                out = host.zlibInflateSync(bytes, params.maxOutput, params.windowBits, dict);
+                break;
+            case "deflateRaw":
+                out = host.zlibDeflateRawSync(bytes, params.level, params.maxOutput, params.windowBits, dict);
+                break;
+            case "inflateRaw":
+                out = host.zlibInflateRawSync(bytes, params.maxOutput, params.windowBits, dict);
+                break;
+            case "unzip":
+                out = host.zlibUnzipSync(bytes, params.maxOutput, params.windowBits, dict);
+                break;
+            case "brotliCompress":
+                out = host.zlibBrotliCompressSync(bytes, params.quality, params.lgwin, params.maxOutput);
+                break;
+            case "brotliDecompress":
+                out = host.zlibBrotliDecompressSync(bytes, params.maxOutput);
+                break;
+            case "zstdCompress":
+                out = host.zlibZstdCompressSync(bytes, params.level, params.maxOutput);
+                break;
+            case "zstdDecompress":
+                out = host.zlibZstdDecompressSync(bytes, params.maxOutput, params.lgwin);
+                break;
+            default:
+                throw makeNodeError(makeError, "ERR_STREAM_ERROR", "unknown zlib handle mode");
+        }
+        return toBuffer(zlibEnvelopeData(out));
+    }
+
+    function zlibHandleInt(value, name, min, max) {
+        if (typeof value !== "number" || !numberIsInteger(value)) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", name + " must be an integer");
+        }
+        if (value < min || value > max) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", name + " must be in " + min + "..=" + max);
+        }
+        return value;
+    }
+
+    class ZlibHandle {
+        constructor(mode) {
+            const kind = typeof mode === "number" && numberIsInteger(mode)
+                ? ownOpt(zlibHandleKinds, mode)
+                : undefined;
+            if (kind === undefined) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "mode must be a valid zlib mode constant");
+            }
+            const state = objectCreate(null);
+            state.mode = mode;
+            state.kind = kind;
+            state.isCompress = bootSetHas(zlibHandleCompressKinds, kind);
+            state.streaming = hasAsyncZlib && typeof host.zlibStreamCreate === "function";
+            state.id = null;
+            state.registered = false;
+            state.params = null;
+            state.writeState = null;
+            state.processCallback = null;
+            state.initialized = false;
+            state.closed = false;
+            state.finished = false;
+            state.errored = false;
+            state.inOnError = false;
+            state.totalIn = 0;
+            state.adoptedStream = null;
+            zlibHandleClearQueues(state);
+            weakMapSet(zlibHandleStates, this, state);
+            defineDataProp(this, "onerror", null);
+            defineDataProp(this, "_owner", undefined);
+        }
+
+        init(windowBits, level, memLevel, strategy, writeState, processCallback, dictionary) {
+            const state = zlibHandleStateOf(this);
+            if (state.inOnError) {
+                throw makeNodeError(makeError, "ERR_INVALID_STATE", "ZlibHandle init cannot be re-entered from onerror");
+            }
+            let resolvedWriteState = writeState;
+            if (resolvedWriteState === undefined || resolvedWriteState === null) {
+                resolvedWriteState = state.writeState !== null && state.writeState !== undefined
+                    ? state.writeState
+                    : new BootUint32Array(2);
+            } else {
+                let tag = null;
+                try {
+                    tag = taTagOf(resolvedWriteState);
+                } catch (_err) {
+                    tag = null;
+                }
+                if (tag !== "Uint32Array" || zlibBytesLength(resolvedWriteState) < 8) {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_TYPE",
+                        "writeState must be a Uint32Array with at least 2 elements",
+                    );
+                }
+            }
+            if (processCallback !== undefined && processCallback !== null && typeof processCallback !== "function") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "processCallback must be a function");
+            }
+            let resolvedWindowBits = 15;
+            if (windowBits !== undefined && windowBits !== null) {
+                if (typeof windowBits !== "number" || !numberIsInteger(windowBits)) {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "windowBits must be an integer");
+                }
+                const absWindowBits = windowBits < 0 ? -windowBits : windowBits;
+                if (absWindowBits === 31) {
+                    resolvedWindowBits = 15;
+                } else if (absWindowBits < 8 || absWindowBits > 15) {
+                    throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "windowBits must be in 8..=15");
+                } else {
+                    resolvedWindowBits = absWindowBits;
+                }
+            }
+            let resolvedLevel;
+            if (level !== undefined && level !== null) {
+                if (typeof level !== "number" || !numberIsInteger(level)) {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "level must be an integer");
+                }
+                if (state.kind === "zstdCompress") {
+                    if (level < -131072 || level > 22) {
+                        throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "level must be in -131072..=22");
+                    }
+                    resolvedLevel = level;
+                } else if (state.isCompress) {
+                    if (level === -1) {
+                        resolvedLevel = undefined;
+                    } else if (level < 0 || level > 9) {
+                        throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "level must be -1 or an integer in 0..=9");
+                    } else {
+                        resolvedLevel = level;
+                    }
+                } else {
+                    if (level < -1 || level > 9) {
+                        throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "level must be -1 or an integer in 0..=9");
+                    }
+                    resolvedLevel = undefined;
+                }
+            }
+            if (memLevel !== undefined && memLevel !== null) {
+                // Validated for parity; the miniz backend has no memLevel
+                // knob, so the value does not affect the output.
+                zlibHandleInt(memLevel, "memLevel", 1, 9);
+            }
+            if (strategy !== undefined && strategy !== null) {
+                // Validated for parity; accepted strategies do not change
+                // the (valid, if differently-blocked) compressed output.
+                zlibHandleInt(strategy, "strategy", 0, 4);
+            }
+            let resolvedDictionary;
+            if (dictionary !== undefined && dictionary !== null) {
+                const dictBytes = toZlibBytes(dictionary, "utf8");
+                if (zlibBytesLength(dictBytes) > 65536) {
+                    throw makeNodeError(
+                        makeRangeError,
+                        "ERR_OUT_OF_RANGE",
+                        "dictionary exceeds the maximum size (65536 bytes)",
+                    );
+                }
+                // Snapshot: later mutation of the caller's buffer must not
+                // retroactively change the configured dictionary.
+                resolvedDictionary = zlibBytesLength(dictBytes) > 0 ? new makeUint8Array(dictBytes) : dictBytes;
+            }
+            if (state.id !== null) {
+                zlibHandleDestroyId(state, this);
+            }
+            zlibHandleClearQueues(state);
+            const priorParams = state.params;
+            state.params = {
+                level: resolvedLevel,
+                quality: priorParams !== null ? priorParams.quality : undefined,
+                lgwin: priorParams !== null ? priorParams.lgwin : undefined,
+                maxOutput: priorParams !== null ? priorParams.maxOutput : undefined,
+                windowBits: resolvedWindowBits,
+                memLevel: memLevel === undefined || memLevel === null ? undefined : memLevel,
+                strategy: strategy === undefined || strategy === null ? undefined : strategy,
+                dictionary: resolvedDictionary,
+            };
+            state.writeState = resolvedWriteState;
+            state.processCallback = typeof processCallback === "function" ? processCallback : null;
+            state.closed = false;
+            state.finished = false;
+            state.errored = false;
+            state.totalIn = 0;
+            state.initialized = true;
+            if (state.streaming) {
+                zlibHandleCreateStream(state, this);
+            }
+        }
+
+        writeSync(flushFlag, chunk, inOff, inLen, outBuf, outOff, outLen) {
+            const state = zlibHandleStateOf(this);
+            if (state.inOnError) {
+                // Re-entrant write from inside `onerror`: fail fast
+                // instead of recursing through the codec/error path.
+                throw makeNodeError(makeError, "ERR_INVALID_STATE", "ZlibHandle writeSync cannot be re-entered from onerror");
+            }
+            if (typeof flushFlag !== "number" || !numberIsInteger(flushFlag)) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "flushFlag must be an integer");
+            }
+            if (!isAcceptedFlushKind(flushFlag)) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "flushFlag must be a zlib flush constant");
+            }
+            const offsets = [inOff, inLen, outOff, outLen];
+            const offsetNames = ["inOff", "inLen", "outOff", "outLen"];
+            for (let i = 0; i < offsets.length; i++) {
+                if (typeof offsets[i] !== "number" || !numberIsInteger(offsets[i])) {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", offsetNames[i] + " must be an integer");
+                }
+                if (offsets[i] < 0) {
+                    throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", offsetNames[i] + " must be >= 0");
+                }
+            }
+            let chunkBytes;
+            if (inLen === 0 && (chunk === null || chunk === undefined)) {
+                chunkBytes = EMPTY_ZLIB_BYTES;
+            } else {
+                let view = null;
+                try {
+                    view = readViewSlice(chunk);
+                } catch (_err) {
+                    view = null;
+                }
+                if (view === null) {
+                    if (isRealArrayBuffer(chunk)) {
+                        view = new makeUint8Array(chunk);
+                    } else {
+                        throw makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_ARG_TYPE",
+                            "chunk must be a TypedArray, DataView, or ArrayBuffer",
+                        );
+                    }
+                }
+                chunkBytes = view;
+            }
+            const chunkLength = taByteLengthOf(chunkBytes);
+            if (inOff + inLen > chunkLength) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "in offset and length exceed chunk length");
+            }
+            let outTag = null;
+            try {
+                outTag = taTagOf(outBuf);
+            } catch (_err) {
+                outTag = null;
+            }
+            if (outTag !== "Uint8Array") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "out must be a Uint8Array");
+            }
+            const outCapacity = taByteLengthOf(outBuf);
+            if (outOff + outLen > outCapacity) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "out offset and length exceed buffer length");
+            }
+            if (state.closed) {
+                return zlibHandleFail(
+                    this, state,
+                    makeNodeError(makeError, "ERR_STREAM_DESTROYED", "ZlibHandle is closed"),
+                    outLen, inLen,
+                );
+            }
+            if (state.params === null) {
+                return zlibHandleFail(
+                    this, state,
+                    makeNodeError(makeError, "ERR_NOT_INITIALIZED", "ZlibHandle is not initialized"),
+                    outLen, inLen,
+                );
+            }
+            if (state.errored) {
+                return zlibHandleFail(
+                    this, state,
+                    makeNodeError(makeError, "Z_STREAM_ERROR", "ZlibHandle has already failed"),
+                    outLen, inLen,
+                );
+            }
+            if (state.finished && inLen > 0) {
+                return zlibHandleFail(
+                    this, state,
+                    makeNodeError(makeError, "Z_STREAM_ERROR", "zlib stream is finished"),
+                    outLen, inLen,
+                );
+            }
+            if (state.totalIn + inLen > MAX_ZLIB_STREAM_BYTES) {
+                return zlibHandleFail(
+                    this, state,
+                    makeNodeError(
+                        makeRangeError,
+                        "ERR_BUFFER_TOO_LARGE",
+                        `Zlib stream input exceeds maximum (${MAX_ZLIB_STREAM_BYTES} bytes)`,
+                    ),
+                    outLen, inLen,
+                );
+            }
+            let inputSlice = EMPTY_ZLIB_BYTES;
+            if (inLen > 0) {
+                inputSlice = uint8ViewSlice(chunkBytes, inOff, inOff + inLen);
+                if (isSharedArrayBuffer(taBufferOf(inputSlice))) {
+                    const copy = new makeUint8Array(inLen);
+                    typedArraySet(copy, inputSlice);
+                    inputSlice = copy;
+                }
+            }
+            try {
+                if (state.streaming) {
+                    if (state.id === null && !state.finished) {
+                        zlibHandleCreateStream(state, this);
+                    }
+                    if (inLen > 0) {
+                        const produced = host.zlibStreamWrite(state.id, inputSlice);
+                        state.totalIn += inLen;
+                        zlibHandleAppendPending(state, produced);
+                    }
+                    if (flushFlag === zlibConstants.Z_FINISH) {
+                        if (!state.finished) {
+                            const tail = host.zlibStreamFinish(state.id);
+                            zlibHandleForgetId(state, this);
+                            state.finished = true;
+                            zlibHandleAppendPending(state, tail);
+                        }
+                    } else if (
+                        (flushFlag === zlibConstants.Z_PARTIAL_FLUSH
+                            || flushFlag === zlibConstants.Z_SYNC_FLUSH
+                            || flushFlag === zlibConstants.Z_FULL_FLUSH
+                            || flushFlag === zlibConstants.Z_BLOCK)
+                        && !state.finished && state.id !== null
+                        && (state.isCompress || inLen === 0)
+                    ) {
+                        // Partial/sync/full flushes must emit buffered
+                        // output in this call (`ssh2` sends each packet's
+                        // compressed bytes immediately). A flush with NO
+                        // fresh input (`inLen === 0`) is precisely the
+                        // drain case: the codec must still run so buffered
+                        // compressed/decompressed output is flushed into
+                        // `outBuf` instead of being stranded in the codec.
+                        const flushed = host.zlibStreamFlush(state.id, flushFlag);
+                        zlibHandleAppendPending(state, flushed);
+                    }
+                } else {
+                    if (inLen > 0) {
+                        const copy = new makeUint8Array(inputSlice);
+                        defineDataProp(state.bufferedChunks, state.bufferedChunks.length, copy);
+                        state.bufferedBytes += inLen;
+                        state.totalIn += inLen;
+                    }
+                    if (flushFlag === zlibConstants.Z_FINISH && !state.finished) {
+                        const all = concatUint8(state.bufferedChunks);
+                        state.bufferedChunks = [];
+                        state.bufferedBytes = 0;
+                        const out = zlibHandleSyncFallback(state, all);
+                        state.finished = true;
+                        zlibHandleAppendPending(state, out);
+                    }
+                }
+            } catch (err) {
+                return zlibHandleFail(this, state, err, outLen, inLen);
+            }
+            const copied = zlibHandleServePending(state, outBuf, outOff, outLen);
+            const availOutAfter = outLen - copied;
+            const availInAfter = 0;
+            zlibHandleSetWriteState(state, availOutAfter, availInAfter);
+            return [availInAfter, availOutAfter];
+        }
+
+        close() {
+            const state = zlibHandleStateOf(this);
+            if (state.closed) return;
+            destroyZlibHandleState(state, this);
+            const adopted = state.adoptedStream;
+            if (adopted !== null && adopted !== undefined) {
+                legacyZlibClose(adopted);
+            }
+        }
+
+        reset() {
+            const state = zlibHandleStateOf(this);
+            if (state.inOnError) {
+                throw makeNodeError(makeError, "ERR_INVALID_STATE", "ZlibHandle reset cannot be re-entered from onerror");
+            }
+            zlibHandleDestroyId(state, this);
+            zlibHandleClearQueues(state);
+            state.closed = false;
+            state.finished = false;
+            state.errored = false;
+            state.totalIn = 0;
+            if (state.params !== null && state.streaming) {
+                zlibHandleCreateStream(state, this);
+            }
+        }
+    }
+
+    function closeZlibHandleForStream(stream) {
+        const handle = stream._handle;
+        if (handle === null || handle === undefined) return;
+        const state = weakMapGet(zlibHandleStates, handle);
+        if (state !== undefined && state.adoptedStream === stream && !state.closed) {
+            destroyZlibHandleState(state, handle);
+        }
+    }
+
+    function attachZlibHandleToStream(stream) {
+        const handle = new ZlibHandle(zlibModeForStreamKind(stream._kind));
+        const state = weakMapGet(zlibHandleStates, handle);
+        state.adoptedStream = stream;
+        state.params = {
+            level: stream._level,
+            quality: stream._quality,
+            lgwin: stream._lgwin,
+            maxOutput: stream._maxOutput,
+            windowBits: stream._windowBits === undefined ? 15 : stream._windowBits,
+            memLevel: undefined,
+            strategy: undefined,
+            dictionary: stream._dictionary === undefined
+                ? undefined
+                : new makeUint8Array(stream._dictionary),
+        };
+        state.initialized = true;
+        const writeState = new BootUint32Array(2);
+        state.writeState = writeState;
+        stream._writeState = writeState;
+        stream._handle = handle;
+        defineDataProp(handle, "_owner", stream);
+        // Stream-attached handles report codec failures as stream errors
+        // (the `pngjs` sync-inflate contract); an explicit user `onerror`
+        // assigned later replaces this default.
+        defineDataProp(handle, "onerror", (message, errno, code) => {
+            stream._hadError = true;
+            const err = makeNodeError(
+                makeError,
+                typeof code === "string" && code.length > 0 ? code : "Z_STREAM_ERROR",
+                typeof message === "string" ? message : stringCoerce(message),
+            );
+            defineDataProp(err, "errno", errno);
+            if (typeof stream.emit === "function") stream.emit("error", err);
+        });
+    }
+
     function initZlibTransformState(stream, kind, options, isCompress, legacy) {
         stream._kind = kind;
         stream._isCompress = isCompress;
@@ -621,6 +1393,7 @@
                 finalizationRegister(zlibStreamRegistry, stream, stream._id, stream);
             }
         }
+        attachZlibHandleToStream(stream);
     }
 
     class ZlibTransformStream extends Transform {
@@ -629,6 +1402,7 @@
             initZlibTransformState(this, kind, options, isCompress, !!legacy);
         }
         _release(id) {
+                closeZlibHandleForStream(this);
                 if (zlibStreamRegistry !== null) {
                     finalizationUnregister(zlibStreamRegistry, this);
                 }
@@ -688,6 +1462,7 @@
             _flush(callback) {
                 const id = this._id;
                 this._id = null;
+                closeZlibHandleForStream(this);
                 if (id == null) {
                     const chunks = this._syncChunks;
                     this._syncChunks = null;
@@ -954,12 +1729,12 @@
     // sync path.
     function concatUint8(chunks) {
         let total = 0;
-        for (let i = 0; i < chunks.length; i++) total += chunks[i].length;
+        for (let i = 0; i < chunks.length; i++) total += zlibBytesLength(chunks[i]);
         const out = new makeUint8Array(total);
         let offset = 0;
         for (let i = 0; i < chunks.length; i++) {
             typedArraySet(out, chunks[i], offset);
-            offset += chunks[i].length;
+            offset += zlibBytesLength(chunks[i]);
         }
         return out;
     }
@@ -1070,6 +1845,10 @@
     }
 
     function legacyZlibClose(stream) {
+        // Close the adopted `ZlibHandle`'s own state first (internal
+        // teardown only; the public `handle.close()` path guards re-entry
+        // through the closed flag).
+        closeZlibHandleForStream(stream);
         if (zlibStreamRegistry !== null) {
             finalizationUnregister(zlibStreamRegistry, stream);
         }
@@ -1085,49 +1864,6 @@
         stream._pendingOutput = null;
         stream._pendingOutputOffset = 0;
         stream._pendingInputChunks = null;
-    }
-
-    function legacyZlibWriteSync(stream, flushFlag, chunk, inOff, inLen, out, outOff, outLen) {
-        if (inLen > 0) {
-            const view = uint8ViewSlice(toZlibBytes(chunk), inOff, inOff + inLen);
-            if (stream._pendingInputChunks === null) stream._pendingInputChunks = [];
-            let pendingBytes = taByteLengthOf(view);
-            for (let i = 0; i < stream._pendingInputChunks.length; i++) {
-                pendingBytes += taByteLengthOf(stream._pendingInputChunks[i]);
-            }
-            if (pendingBytes > MAX_ZLIB_STREAM_BYTES) {
-                throw makeNodeError(makeRangeError, "ERR_BUFFER_TOO_LARGE", `Zlib stream input exceeds maximum (${MAX_ZLIB_STREAM_BYTES} bytes)`);
-            }
-            stream._pendingInputChunks[stream._pendingInputChunks.length] = view;
-            stream._legacyFinished = false;
-        }
-        if (stream._pendingOutput === null) {
-            if (stream._legacyFinished) return [0, outLen];
-            const input = stream._pendingInputChunks === null
-                ? new makeUint8Array(0)
-                : concatUint8(stream._pendingInputChunks);
-            stream._pendingInputChunks = [];
-            try {
-                stream._pendingOutput = toBuffer(legacyZlibSync(stream._legacyDefinition, input, stream._legacyOptions));
-                stream._pendingOutputOffset = 0;
-            } catch (err) {
-                stream._hadError = true;
-                stream.emit("error", err);
-                return [0, outLen];
-            }
-            stream._legacyFinished = true;
-        }
-        const remaining = stream._pendingOutput.length - stream._pendingOutputOffset;
-        const copied = remaining < outLen ? remaining : outLen;
-        if (copied > 0) {
-            typedArraySet(out, uint8ViewSlice(stream._pendingOutput, stream._pendingOutputOffset, stream._pendingOutputOffset + copied), outOff);
-            stream._pendingOutputOffset += copied;
-        }
-        if (stream._pendingOutputOffset >= stream._pendingOutput.length) {
-            stream._pendingOutput = null;
-            stream._pendingOutputOffset = 0;
-        }
-        return [0, outLen - copied];
     }
 
     function legacyZlibChunkSize(options) {
@@ -1171,14 +1907,9 @@
         stream._pendingInputChunks = null;
         // Only used when the host has no incremental codec table (wasm32).
         stream._syncTransform = (chunks) => legacyZlibSync(def, concatUint8(chunks), options);
-        stream._handle = {
-            writeSync(flushFlag, chunk, inOff, inLen, out, outOff, outLen) {
-                return legacyZlibWriteSync(stream, flushFlag, chunk, inOff, inLen, out, outOff, outLen);
-            },
-            close() {
-                legacyZlibClose(stream);
-            },
-        };
+        // `stream._handle` is the real `ZlibHandle` attached by
+        // `initZlibTransformState` (base constructor or the `.call` path
+        // above), preconfigured with this stream's codec options.
     }
 
     function makeLegacyZlibConstructor(def) {

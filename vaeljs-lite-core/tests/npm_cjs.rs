@@ -2274,7 +2274,12 @@ fn cjs_cache_and_children_ignore_guest_prototype_hooks() {
             (
                 "index.js",
                 r#"
-exports.id = module.filename;
+// `module.exports` is a standard `{}` (Node parity), so an ordinary
+// `exports.id = ...` assignment would consult a polluted
+// `Object.prototype` setter for `id` - exactly as in Node. Define the
+// property directly so this fixture measures loader-internal hygiene
+// (the setter counts below), not its own assignment semantics.
+Object.defineProperty(exports, "id", { value: module.filename, enumerable: true, writable: true, configurable: true });
 exports.isCached = function () {
   return require.cache[module.filename] === module;
 };

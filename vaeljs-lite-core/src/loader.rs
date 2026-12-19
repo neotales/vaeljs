@@ -1332,10 +1332,15 @@ impl Resolver for FileResolver {
         }
 
         // 0b. Opt-in `HostModule` built-in overrides (checked before built-ins & virtual-fs).
+        // No `npm:` referrer (ESM package file or loaded CJS file alike)
+        // may reach a custom host override; only an allowed `node:*`
+        // builtin specifier passes this gate.
         if let Some(entry) = self.host_modules.find_by_specifier(name, Some(true)) {
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-            if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>()
-                && state.policy.require_esm.confines(base)
+            if (is_npm_referrer(base)
+                || ctx
+                    .userdata::<crate::npm_cjs::NpmCjsRuntime>()
+                    .is_some_and(|state| state.policy.require_esm.confines(base)))
                 && !self.is_allowed_node_builtin_specifier(name)
             {
                 return Err(Error::new_resolving_message(
