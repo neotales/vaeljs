@@ -388,9 +388,14 @@ if (LINUX) {
 
     const py = whichSync("python3");
     if (py !== null) {
-      const dir = join(tempDir(), `vael-sd-${v4()}`);
+      // AF_UNIX sun_path is capped at ~107 bytes on Linux; keep the socket
+      // path well under 100 bytes even when TMPDIR is a long per-worker dir.
+      const rawBase = tempDir();
+      const base =
+        new TextEncoder().encode(rawBase).length > 48 ? "/tmp" : rawBase;
+      const dir = join(base, `vsd-${v4().slice(0, 12)}`);
       mkdirSync(dir, { recursive: true });
-      const sockPath = join(dir, "notify.sock");
+      const sockPath = join(dir, "n.sock");
       const outPath = join(dir, "msgs.txt");
       const script = [
         "import socket, sys",
@@ -416,7 +421,25 @@ if (LINUX) {
         for (let i = 0; i < 100 && !pathExists(sockPath); i++) {
           await sleep(20);
         }
-        assert.strictEquals(pathExists(sockPath), true, "python notify socket did not appear");
+        if (!pathExists(sockPath)) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // already exited (e.g. bind failed)
+          }
+          let stderr = "";
+          try {
+            const failed = await child.waitWithOutput();
+            stderr = failed.errorText();
+          } catch (err) {
+            stderr = String(err);
+          }
+          assert.strictEquals(
+            false,
+            true,
+            `python notify socket did not appear sock=${sockPath} stderr=${stderr}`,
+          );
+        }
         // Probe has no OS NOTIFY_SOCKET. The socket exists, so a guest overlay
         // that reached host sd_notify would send and return true.
         await assertIsolatedNotify(sockPath);
