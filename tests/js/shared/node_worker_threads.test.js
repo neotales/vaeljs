@@ -2226,7 +2226,6 @@ workerTest("TypedArray.prototype length getter never observes private claimed bi
         import { setTimeout } from "node:timers";
         const a = new MessageChannel();
         const b = new MessageChannel();
-        parentPort.postMessage({ used: a.port1 }, [a.port1, b.port1]);
         a.port2.onmessage = async (event) => {
             a.port2.close();
             let closedCode = null;
@@ -2243,6 +2242,7 @@ workerTest("TypedArray.prototype length getter never observes private claimed bi
             b.port2.close();
             parentPort.close();
         };
+        parentPort.postMessage({ used: a.port1 }, [a.port1, b.port1]);
         `,
         { eval: true },
     );
@@ -2299,12 +2299,13 @@ workerTest("TypedArray.prototype length getter never observes private claimed bi
         assert.strictEquals(workerError, null);
         assert.strictEquals(seen.length, 0, "worker decode leaked private claimed/filled Uint8Array");
         assert.ok(wmsg && wmsg.used);
-        wmsg.used.postMessage("ack");
-        wmsg.used.close();
-        const [[summary], [code]] = await Promise.all([
+        const summaryAndExit = Promise.all([
             eventOnce(worker, "message"),
             eventOnce(worker, "exit"),
         ]);
+        wmsg.used.postMessage("ack");
+        wmsg.used.close();
+        const [[summary], [code]] = await summaryAndExit;
         assert.strictEquals(summary && summary.ack, "ack");
         assert.strictEquals(summary && summary.closedCode, "ERR_CLOSED_MESSAGE_PORT");
         assert.strictEquals(code, 0);

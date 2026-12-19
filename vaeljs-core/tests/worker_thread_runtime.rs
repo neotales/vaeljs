@@ -1090,8 +1090,11 @@ mod v8_worker_bridge {
                     throw new Error(`expected exit(1) on enforced 8 MiB floor OOM, got ${lowExit}`);
                 }
 
-                // A 16 MiB worker runs normally, reports 16 MiB inside both parent and child,
-                // clamps larger nested requests down to 16 MiB, and clamps sub-floor requests up to 8 MiB.
+                // A 24 MiB worker runs normally, reports 24 MiB inside both parent and child,
+                // clamps larger nested requests down to 24 MiB, and clamps sub-floor requests up to 8 MiB.
+                // 16 MiB no longer suffices: URLPattern + ReadableStreamBYOBRequest + WebSocket
+                // increased V8's default built-in bootstrap footprint, and this worker also
+                // spawns two nested workers, so it OOMs during bootstrap at 16 MiB.
                 const capped = new Worker(
                     `
                     import { Worker, parentPort, resourceLimits } from "node:worker_threads";
@@ -1125,33 +1128,34 @@ mod v8_worker_bridge {
                     });
                     parentPort.close();
                     `,
-                    { eval: true, resourceLimits: { maxOldGenerationSizeMb: 16 } },
+                    { eval: true, resourceLimits: { maxOldGenerationSizeMb: 24 } },
                 );
-                if (capped.resourceLimits.maxOldGenerationSizeMb !== 16) {
-                    throw new Error(`expected parent 16 MiB limit, got ${capped.resourceLimits.maxOldGenerationSizeMb}`);
+                if (capped.resourceLimits.maxOldGenerationSizeMb !== 24) {
+                    throw new Error(`expected parent 24 MiB limit, got ${capped.resourceLimits.maxOldGenerationSizeMb}`);
                 }
                 const cappedExited = new Promise((resolve) => capped.once("exit", resolve));
                 const clamped = await new Promise((resolve, reject) => {
                     capped.once("message", resolve);
                     capped.once("error", reject);
                 });
-                if (clamped.own !== 16 || clamped.lowMb !== 8 || clamped.highMb !== 16) {
+                if (clamped.own !== 24 || clamped.lowMb !== 8 || clamped.highMb !== 24) {
                     throw new Error(`unexpected clamped limits: ${JSON.stringify(clamped)}`);
                 }
                 await cappedExited;
 
-                // A worker that can start at 16 MiB still runs with that limit.
+                // A worker that can start at 24 MiB still runs with that limit.
                 // Allocate incrementally so this exercises the terminating
                 // callback, not V8's separate monolithic allocation path.
+                // 512 * 16_384 elements deterministically hits OOM at 24 MiB.
                 const growth = new Worker(
                     "const live = []; for (let i = 0; i < 512; i++) live.push(Array(16_384).fill(i));",
-                    { eval: true, resourceLimits: { maxOldGenerationSizeMb: 16 } },
+                    { eval: true, resourceLimits: { maxOldGenerationSizeMb: 24 } },
                 );
                 let growthError;
                 growth.once("error", (err) => { growthError = err; });
                 const growthExit = await new Promise((resolve) => growth.once("exit", resolve));
                 if (growthExit !== 1 || !/heap memory limit exceeded/i.test(String(growthError?.message))) {
-                    throw new Error(`expected enforced 16 MiB guest heap limit, got ${growthExit} / ${growthError}`);
+                    throw new Error(`expected enforced 24 MiB guest heap limit, got ${growthExit} / ${growthError}`);
                 }
                 "#,
             )

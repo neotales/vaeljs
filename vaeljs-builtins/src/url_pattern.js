@@ -2304,10 +2304,7 @@
         function matchPattern(self, input, baseURLArg) {
             const state = requirePatternState(self);
             const inputs = [];
-            let values = {
-                protocol: "", username: "", password: "", hostname: "",
-                port: "", pathname: "", search: "", hash: "",
-            };
+            let values;
             if (input === null) {
                 apush(inputs, input);
                 const initEmpty = objectCreate(null);
