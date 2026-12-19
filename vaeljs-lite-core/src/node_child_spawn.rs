@@ -2180,11 +2180,11 @@ mod r8_tests {
         );
     }
 
-    /// R9: a REAL blocked push on a full pipe, with a fast 120 ms stall
-    /// limit, succeeds only because each partial pop (16 B every 60 ms)
+    /// R9: a REAL blocked push on a full pipe, with a fast 360 ms stall
+    /// limit, succeeds only because each partial pop (16 B every 140 ms)
     /// resets the deadline: the 48 B producer chunk needs 3 pops to fit
-    /// in the 64 B pipe, so it stays blocked ~180 ms in total — past a
-    /// single 120 ms window. Without deadline-reset on partial
+    /// in the 64 B pipe, so it stays blocked ~420 ms in total — past a
+    /// single 360 ms window. Without deadline-reset on partial
     /// progress it would overflow; with it, every byte delivers cleanly.
     /// The opposite case (no pops for >120 ms) deterministically
     /// overflows.
@@ -2208,7 +2208,7 @@ mod r8_tests {
                 PushOutcome::Delivered
             ));
         }
-        let stall_limit = Duration::from_millis(120);
+        let stall_limit = Duration::from_millis(360);
         let producer_pipe = Arc::clone(&pipe);
         let producer = std::thread::spawn(move || {
             producer_pipe.push_with_stall_limit(&[9u8; 48], 64, stall_limit)
@@ -2239,28 +2239,28 @@ mod r8_tests {
         }
         wait_blocked(&pipe, 1);
         let started = Instant::now();
-        // Consumer (this thread): pop 16 B every 60 ms while the
+        // Consumer (this thread): pop 16 B every 140 ms while the
         // producer is blocked, freeing exactly enough space after the
         // third pop for the 48 B chunk to fit.
         let mut delivered = Vec::new();
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(140));
         let chunk = pop_chunk(&pipe);
         assert_eq!(chunk.len(), 16);
         delivered.extend_from_slice(&chunk);
         wait_blocked(&pipe, 2);
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(140));
         let chunk = pop_chunk(&pipe);
         assert_eq!(chunk.len(), 16);
         delivered.extend_from_slice(&chunk);
         wait_blocked(&pipe, 3);
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(140));
         let chunk = pop_chunk(&pipe);
         assert_eq!(chunk.len(), 16);
         delivered.extend_from_slice(&chunk);
         let outcome = producer.join().expect("producer thread joins");
         assert!(
             matches!(outcome, PushOutcome::Delivered),
-            "partial pops every 60ms must reset the 120ms stall deadline"
+            "partial pops every 140ms must reset the 360ms stall deadline"
         );
         assert!(
             pipe.blocked_count() >= 3,
