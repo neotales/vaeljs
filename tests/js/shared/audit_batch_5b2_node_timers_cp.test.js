@@ -295,40 +295,45 @@ test("NTIM-08 clear releases callback/args; NTIM-15 throwing interval keeps tick
     process.removeListener("uncaughtException", onUncaught);
     assert.ok(ticks >= 3, `throwing interval stopped early (ticks=${ticks})`);
     assert.ok(uncaught.includes("boom-tick"), `expected uncaughtException routing, got ${JSON.stringify(uncaught)}`);
-    // Period drift (REV-8, NTIM-18): 60ms interval with 40ms busy
+    // Period drift (REV-8, NTIM-18): 100ms interval with 75ms busy
     // callback. A non-drifting scheduler arms the next tick BEFORE
     // running the callback, so inter-tick deltas (timestamped at the
-    // START of each callback) are ~60ms. A drifted scheduler arms
-    // the next tick AFTER the 40ms busy spin, so EVERY delta is
-    // >= period + busy (>= 100ms). Asserting on the MINIMUM delta
+    // START of each callback) are ~100ms. A drifted scheduler arms
+    // the next tick AFTER the 75ms busy spin, so EVERY delta is
+    // >= period + busy (>= 175ms). Asserting on the MINIMUM delta
     // is immune to CI scheduling pauses: an OS pause can inflate
     // one or two deltas (observed total 772ms on overloaded macOS
     // debug CI, even across retries) but cannot shrink any delta,
     // and at least one of the 4 deltas between 5 ticks lands in a
-    // pause-free window. `min < 90` therefore proves pre-scheduling
-    // strictly (impossible for a drifted scheduler), while
-    // `elapsed >= 240` proves ticks do not fire prematurely (4
-    // pre-scheduled 60ms periods alone are >= 240ms).
+    // pause-free window. `min < 160` therefore proves pre-scheduling
+    // strictly (impossible for a drifted scheduler, >= 175ms), while
+    // giving 60ms of OS scheduling-jitter headroom above the 100ms
+    // period (the previous 60/40ms setup allowed only ~29ms, and a
+    // 48ms scheduler delay produced a flaking minDelta of 108ms).
+    // `elapsed >= 380` proves ticks do not fire prematurely: the 4
+    // intervals between 5 ticks are 4 x 100ms = 400ms, less a 20ms
+    // allowance for timer coarseness (the previous >= 240 bound was
+    // exactly 4 x 60ms with no coarseness allowance).
     const tickStarts = [];
     const started = Date.now();
     await new Promise((resolve) => {
         const div = cbSetInterval(() => {
             const tickStart = Date.now();
             tickStarts.push(tickStart);
-            const end = tickStart + 40;
+            const end = tickStart + 75;
             while (Date.now() < end) { /* busy callback */ }
             if (tickStarts.length >= 5) {
                 cbClearInterval(div);
                 resolve();
             }
-        }, 60);
+        }, 100);
     });
     const elapsed = Date.now() - started;
     const deltas = [];
     for (let i = 1; i < tickStarts.length; i++) deltas.push(tickStarts[i] - tickStarts[i - 1]);
     assert.strictEqual(tickStarts.length, 5, `expected 5 ticks, got ${tickStarts.length}`);
-    assert.ok(Math.min(...deltas) < 90, `interval drifted: min inter-tick delta ${Math.min(...deltas)}ms (deltas=${deltas.join(",")}, expected ~60ms, drifted >=100ms)`);
-    assert.ok(elapsed >= 240, `interval fired too fast (${elapsed}ms for 5x60ms ticks)`);
+    assert.ok(Math.min(...deltas) < 160, `interval drifted: min inter-tick delta ${Math.min(...deltas)}ms (deltas=${deltas.join(",")}, expected ~100ms, drifted >=175ms)`);
+    assert.ok(elapsed >= 380, `interval fired too fast (${elapsed}ms for 5x100ms ticks)`);
 });
 
 // ---------------------------------------------------------------- NTIM-05/11/10
