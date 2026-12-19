@@ -1261,7 +1261,7 @@
     // `vaelMakeFsConstants` so the two surfaces cannot drift apart.
     const hostOpenFlags = (() => {
         try {
-            return host !== null && host !== undefined && typeof host.fsOpenConstants === "function"
+            return typeof host.fsOpenConstants === "function"
                 ? host.fsOpenConstants()
                 : null;
         } catch {
@@ -2876,7 +2876,7 @@
 
     function mkstempSyncImpl(prefix) {
         const base = assertString(prefix, "prefix");
-        if (host === null || host === undefined || typeof host.fsMkstempSync !== "function") {
+        if (typeof host.fsMkstempSync !== "function") {
             throw makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", "mkstemp is not available on this host");
         }
         const res = host.fsMkstempSync(base);
@@ -4045,7 +4045,7 @@
             },
             async mkstemp(prefix) {
                 const base = assertString(prefix, "prefix");
-                if (host !== null && host !== undefined && typeof host.fsMkstempAsync === "function") {
+                if (typeof host.fsMkstempAsync === "function") {
                     const res = await host.fsMkstempAsync(base);
                     // SEC-L5: own `then: undefined` so promise
                     // resolution never consults a polluted
