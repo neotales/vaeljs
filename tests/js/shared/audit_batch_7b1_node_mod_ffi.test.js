@@ -14,6 +14,7 @@ import * as osSync from "node:os";
 import * as pathSync from "node:path";
 import process from "node:process";
 import * as moduleNs from "node:module";
+import { pathToFileURL } from "node:url";
 import {
     Module,
     SourceMap,
@@ -277,6 +278,59 @@ test("NMOD-06 findPackageJSON matches Node v26 semantics", () => {
             findPackageJSON("root-pkg", fileUrl),
             pathSync.join(root, "tree/sub/deep/node_modules/root-pkg/package.json"),
         );
+    } finally {
+        fsSync.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("NMOD-06 findPackageJSON accepts absolute path and file: URL string bases (Windows drive regression)", () => {
+    const root = tempRoot("fpj-win");
+    try {
+        writeFile(root, "tree/package.json", '{"name":"root-pkg"}');
+        writeFile(root, "tree/sub/package.json", '{"name":"sub-pkg"}');
+        writeFile(root, "tree/sub/deep/f.js", "export {};\n");
+        const entry = pathSync.join(root, "tree/sub/deep/f.js");
+        const expected = pathSync.join(root, "tree/sub/package.json");
+        // Absolute native path base: on Windows `new URL(base)` would
+        // succeed with a single-letter drive scheme (`c:`), so an
+        // absolute path must be recognised before URL parsing.
+        nodeAssertStrict.equal(findPackageJSON(".", entry), expected);
+        // `file:` URL string and URL-object bases resolve identically.
+        nodeAssertStrict.equal(findPackageJSON(".", pathToFileURL(entry).href), expected);
+        nodeAssertStrict.equal(findPackageJSON(".", pathToFileURL(entry)), expected);
+        // Non-file URLs and relative bases are still rejected.
+        nodeAssertStrict.throws(() => findPackageJSON(".", "https://example.com/a.js"), {
+            code: "ERR_INVALID_URL",
+        });
+        nodeAssertStrict.throws(() => findPackageJSON(".", "./relative/entry.js"), {
+            code: "ERR_INVALID_URL",
+        });
+        nodeAssertStrict.throws(() => findPackageJSON(".", "relative/entry.js"), {
+            code: "ERR_INVALID_URL",
+        });
+        if (process.platform === "win32") {
+            // A trailing backslash marks the target as a directory,
+            // like a trailing forward slash.
+            const subDir = pathSync.join(root, "tree/sub");
+            nodeAssertStrict.equal(findPackageJSON(subDir + "\\", entry), expected);
+            nodeAssertStrict.equal(findPackageJSON(subDir + "/", entry), expected);
+        }
+        if (process.platform !== "win32") {
+            // POSIX: a trailing backslash is a literal filename
+            // character, not a separator (Node v26), so the walk
+            // starts at the dirname (the parent), not at `dir\`.
+            const dirWithBackslash = pathSync.join(root, "tree", "dir\\");
+            fsSync.mkdirSync(dirWithBackslash, { recursive: true });
+            fsSync.writeFileSync(
+                pathSync.join(dirWithBackslash, "package.json"),
+                '{"name":"backslash-pkg"}',
+            );
+            const base = entry;
+            nodeAssertStrict.equal(
+                findPackageJSON(dirWithBackslash, base),
+                pathSync.join(root, "tree/package.json"),
+            );
+        }
     } finally {
         fsSync.rmSync(root, { recursive: true, force: true });
     }

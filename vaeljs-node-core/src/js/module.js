@@ -2,6 +2,7 @@
     // node:module (Shared: V8 & Lite)
     // -------------------------------------------------------------------------
     const MAX_FIND_PKG_DEPTH = 64;
+    const isWin = pathMod.sep === "\\";
     const hostCreateRequire = Object.hasOwn(host, "createRequire")
         ? host.createRequire
         : undefined;
@@ -281,21 +282,29 @@
                 }
                 basePath = fileURLToPath(base.href);
             } else if (typeof base === "string") {
-                let parsed = null;
-                try {
-                    parsed = new URL(base);
-                } catch {
-                    parsed = null;
-                }
-                if (parsed !== null) {
-                    if (parsed.protocol !== "file:") {
-                        throw invalidUrlError("Invalid URL");
-                    }
-                    basePath = fileURLToPath(parsed.href);
-                } else if (pathMod.isAbsolute(base)) {
+                // Check absolute paths before URL parsing: on Windows
+                // `new URL("C:\\...\\entry.js")` succeeds with a
+                // single-letter drive scheme (`c:`), which would
+                // otherwise be rejected as a non-file URL. Absolute
+                // `file:`/`https:` URLs are not absolute paths on any
+                // platform, so they still fall through to URL parsing.
+                if (pathMod.isAbsolute(base)) {
                     basePath = base;
                 } else {
-                    throw invalidUrlError("Invalid URL");
+                    let parsed = null;
+                    try {
+                        parsed = new URL(base);
+                    } catch {
+                        parsed = null;
+                    }
+                    if (parsed !== null) {
+                        if (parsed.protocol !== "file:") {
+                            throw invalidUrlError("Invalid URL");
+                        }
+                        basePath = fileURLToPath(parsed.href);
+                    } else {
+                        throw invalidUrlError("Invalid URL");
+                    }
                 }
             } else {
                 throw makeNodeError(
@@ -380,7 +389,7 @@
                     `Cannot find module '${targetPath}' imported from '${basePath}'`,
                 );
             }
-            const startDir = stringEndsWith(spec, "/")
+            const startDir = stringEndsWith(spec, "/") || (isWin && stringEndsWith(spec, "\\"))
                 ? targetPath
                 : pathMod.dirname(targetPath);
             return findPackageJSONInDir(startDir);
