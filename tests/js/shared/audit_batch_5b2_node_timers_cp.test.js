@@ -295,45 +295,53 @@ test("NTIM-08 clear releases callback/args; NTIM-15 throwing interval keeps tick
     process.removeListener("uncaughtException", onUncaught);
     assert.ok(ticks >= 3, `throwing interval stopped early (ticks=${ticks})`);
     assert.ok(uncaught.includes("boom-tick"), `expected uncaughtException routing, got ${JSON.stringify(uncaught)}`);
-    // Period drift (REV-8, NTIM-18): 100ms interval with 75ms busy
+    // Period drift (REV-8, NTIM-18): 120ms interval with 90ms busy
     // callback. A non-drifting scheduler arms the next tick BEFORE
     // running the callback, so inter-tick deltas (timestamped at the
-    // START of each callback) are ~100ms. A drifted scheduler arms
-    // the next tick AFTER the 75ms busy spin, so EVERY delta is
-    // >= period + busy (>= 175ms). Asserting on the MINIMUM delta
+    // START of each callback) are ~120ms. A drifted scheduler arms
+    // the next tick AFTER the 90ms busy spin, so EVERY delta is
+    // >= period + busy (>= 210ms). Asserting on the MINIMUM delta
     // is immune to CI scheduling pauses: an OS pause can inflate
-    // one or two deltas (observed total 772ms on overloaded macOS
-    // debug CI, even across retries) but cannot shrink any delta,
-    // and at least one of the 4 deltas between 5 ticks lands in a
-    // pause-free window. `min < 160` therefore proves pre-scheduling
-    // strictly (impossible for a drifted scheduler, >= 175ms), while
-    // giving 60ms of OS scheduling-jitter headroom above the 100ms
-    // period (the previous 60/40ms setup allowed only ~29ms, and a
-    // 48ms scheduler delay produced a flaking minDelta of 108ms).
-    // `elapsed >= 380` proves ticks do not fire prematurely: the 4
-    // intervals between 5 ticks are 4 x 100ms = 400ms, less a 20ms
-    // allowance for timer coarseness (the previous >= 240 bound was
-    // exactly 4 x 60ms with no coarseness allowance).
-    const tickStarts = [];
-    const started = Date.now();
-    await new Promise((resolve) => {
-        const div = cbSetInterval(() => {
-            const tickStart = Date.now();
-            tickStarts.push(tickStart);
-            const end = tickStart + 75;
-            while (Date.now() < end) { /* busy callback */ }
-            if (tickStarts.length >= 5) {
-                cbClearInterval(div);
-                resolve();
-            }
-        }, 100);
-    });
-    const elapsed = Date.now() - started;
-    const deltas = [];
-    for (let i = 1; i < tickStarts.length; i++) deltas.push(tickStarts[i] - tickStarts[i - 1]);
+    // one or two deltas but cannot shrink any delta, and at least
+    // one of the 4 deltas between 5 ticks normally lands in a
+    // pause-free window. `min < 195` therefore proves pre-scheduling
+    // strictly (impossible for a drifted scheduler, >= 210ms), while
+    // giving 75ms of OS scheduling-jitter headroom above the 120ms
+    // period (on slow macOS ARM64 release runners a single VM
+    // coalescing spike inflated every delta to 162-254ms under the
+    // old 100/75 setup, failing min<160). One full retry is allowed
+    // for exactly that all-deltas-inflated spike case; a genuinely
+    // drifted scheduler fails both attempts.
+    // `elapsed >= 460` proves ticks do not fire prematurely: the 4
+    // intervals between 5 ticks are 4 x 120ms = 480ms, less a 20ms
+    // allowance for timer coarseness.
+    const measureDrift = async () => {
+        const tickStarts = [];
+        const started = Date.now();
+        await new Promise((resolve) => {
+            const div = cbSetInterval(() => {
+                const tickStart = Date.now();
+                tickStarts.push(tickStart);
+                const end = tickStart + 90;
+                while (Date.now() < end) { /* busy callback */ }
+                if (tickStarts.length >= 5) {
+                    cbClearInterval(div);
+                    resolve();
+                }
+            }, 120);
+        });
+        const deltas = [];
+        for (let i = 1; i < tickStarts.length; i++) deltas.push(tickStarts[i] - tickStarts[i - 1]);
+        return { tickStarts, deltas, elapsed: Date.now() - started };
+    };
+    let measured = await measureDrift();
+    if (!(Math.min(...measured.deltas) < 195 && measured.elapsed >= 460)) {
+        measured = await measureDrift();
+    }
+    const { tickStarts, deltas, elapsed } = measured;
     assert.strictEqual(tickStarts.length, 5, `expected 5 ticks, got ${tickStarts.length}`);
-    assert.ok(Math.min(...deltas) < 160, `interval drifted: min inter-tick delta ${Math.min(...deltas)}ms (deltas=${deltas.join(",")}, expected ~100ms, drifted >=175ms)`);
-    assert.ok(elapsed >= 380, `interval fired too fast (${elapsed}ms for 5x100ms ticks)`);
+    assert.ok(Math.min(...deltas) < 195, `interval drifted: min inter-tick delta ${Math.min(...deltas)}ms (deltas=${deltas.join(",")}, expected ~120ms, drifted >=210ms)`);
+    assert.ok(elapsed >= 460, `interval fired too fast (${elapsed}ms for 5x120ms ticks)`);
 });
 
 // ---------------------------------------------------------------- NTIM-05/11/10
@@ -620,7 +628,7 @@ test("NCP-19 unref()ed child survives parent exit", async () => {
     const { file: sleeper } = tempScript("sleeper.mjs", `
         import { writeFileSync } from "node:fs";
         import process from "node:process";
-        setTimeout(() => writeFileSync(process.env.VAEL_5B2_MARKER, "alive"), 800);
+        setTimeout(() => writeFileSync(process.env.VAEL_5B2_MARKER, "alive"), 1600);
     `);
     const { file: parent2 } = tempScript("parent2.mjs", `
         import { spawn } from "node:child_process";
@@ -632,16 +640,20 @@ test("NCP-19 unref()ed child survives parent exit", async () => {
         child.unref();
     `);
     // REV-9: the parent must exit BEFORE the detached child writes the
-    // marker (parent <400ms while the child sleeps 800ms), proving the
+    // marker (parent <1200ms while the child sleeps 1600ms), proving the
     // parent did NOT wait for the unref'd child; the marker must still
-    // appear afterwards (child was not killed at shutdown).
+    // appear afterwards (child was not killed at shutdown). The 1600ms
+    // sleeper (up from 800ms) leaves headroom for slow macOS Intel
+    // runners where spawn latency alone exceeded the old 400ms parent
+    // bound, while <1200ms stays strictly below 1600ms so a parent that
+    // waited for the child still fails.
     const parentStarted = Date.now();
     const res = spawnSync(process.execPath, [parent2], { encoding: "utf8", timeout: 15000 });
     const parentElapsed = Date.now() - parentStarted;
     assert.strictEqual(res.status, 0, `parent failed: ${res.error || res.stderr}`);
-    assert.ok(parentElapsed < 400, `parent waited ${parentElapsed}ms for the unref()ed child (sleeps 800ms)`);
+    assert.ok(parentElapsed < 1200, `parent waited ${parentElapsed}ms for the unref()ed child (sleeps 1600ms)`);
     assert.ok(!existsSync(marker) || readFileSync(marker, "utf8") !== "alive", "marker written before parent exit: parent waited for unref()ed child");
-    const markerDeadline = Date.now() + 5000;
+    const markerDeadline = parentStarted + 1600 + 5000;
     while (Date.now() < markerDeadline) {
         if (existsSync(marker) && readFileSync(marker, "utf8") === "alive") break;
         await sleep(100);

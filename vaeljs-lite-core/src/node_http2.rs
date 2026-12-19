@@ -1656,6 +1656,8 @@ struct Driver {
     close_deadline: Option<Instant>,
     destroyed: bool,
     peer_goaway_no_error: bool,
+    peer_goaway_error: bool,
+    local_goaway_no_error: bool,
 }
 
 impl Driver {
@@ -1869,6 +1871,9 @@ impl Driver {
                     // A non-zero GOAWAY explicitly clears an earlier
                     // clean GOAWAY so it cannot be masked.
                     self.peer_goaway_no_error = code.0 == 0;
+                    if code.0 != 0 {
+                        self.peer_goaway_error = true;
+                    }
                     self.emit_session(json!({
                         "type": "goaway",
                         "code": code.0,
@@ -2219,6 +2224,10 @@ impl Driver {
             }
             Command::Close { op } => {
                 self.session.lock().close_requested = true;
+                // We are sending GOAWAY(NO_ERROR) ourselves: a peer RST
+                // after this point (Windows 10054 during teardown) is a
+                // clean close when nothing else is in flight.
+                self.local_goaway_no_error = true;
                 self.connection.shutdown(self.now());
                 self.close_ops.push(op);
                 // Graceful close drains existing streams without an arbitrary
@@ -2235,6 +2244,7 @@ impl Driver {
                 self.session.lock().close_requested = true;
                 if code == 0 {
                     // Graceful GOAWAY: let the peer finish in-flight streams.
+                    self.local_goaway_no_error = true;
                     self.connection.shutdown(self.now());
                     self.close_deadline = None;
                 } else {
@@ -2881,18 +2891,40 @@ impl Driver {
     /// Otherwise every one of these must hold — the close is not ungraceful
     /// (`!ungraceful`), no wire output is buffered (`out_buffer` fully
     /// flushed and no unsent protocol frames in `connection.output()`),
-    /// no writes are pending and no write waiters remain, no streams or
-    /// commands remain, no PING is outstanding awaiting its PONG
-    /// (`self.ping.is_none()`), and no TLS ciphertext is queued in rustls
-    /// (`!self.transport.wants_write()`) — and the peer sent a clean GOAWAY(NO_ERROR)
-    /// (`peer_goaway_no_error`, cleared by any later non-zero GOAWAY) or
-    /// the protocol state itself wants close (`wants_close()`). A bare
-    /// local `close_requested` alone never qualifies: without a peer
-    /// clean GOAWAY or `wants_close()`, a reset during active work must
+    /// no writes are pending and no write waiters remain, no *open*
+    /// streams or commands remain (a slot whose terminal event already
+    /// ran — `finished`, awaiting only the JS Release — is not open and
+    /// loses no data to a trailing reset), no PING is outstanding
+    /// awaiting its PONG (`self.ping.is_none()`), no unparsed inbound
+    /// bytes remain (`self.input.is_empty()`, so a truncated peer frame
+    /// followed by a reset is never clean), no peer error GOAWAY was
+    /// ever received (`!peer_goaway_error`, so a local clean GOAWAY can
+    /// never mask a later peer non-zero GOAWAY), and no TLS ciphertext
+    /// is queued in rustls (`!self.transport.wants_write()`) — and a
+    /// clean GOAWAY(NO_ERROR) is already on the wire in at least one
+    /// direction (`peer_goaway_no_error`, cleared by any later non-zero
+    /// peer GOAWAY; or `local_goaway_no_error`, set when we send a
+    /// graceful close/GOAWAY ourselves) or the protocol state itself
+    /// wants close (`wants_close()`). A bare local `close_requested`
+    /// alone never qualifies: without a clean GOAWAY in either
+    /// direction or `wants_close()`, a reset during active work must
     /// still fail the session with `ECONNRESET`.
+    ///
+    /// On Windows (notably slow ARM64 runners) the peer's final close
+    /// can surface as `WSAECONNRESET` (10054) instead of a FIN even
+    /// when the GOAWAY handshake completed with zero open streams;
+    /// the finished-slot and local-GOAWAY proofs above keep that
+    /// trailing reset from failing an otherwise clean session,
+    /// without masking resets that arrive mid-stream.
     fn reset_is_clean_close(&self) -> bool {
         if self.destroyed {
             return true;
+        }
+        if self.peer_goaway_error {
+            return false;
+        }
+        if !self.input.is_empty() {
+            return false;
         }
         if self.ungraceful {
             return false;
@@ -2908,7 +2940,7 @@ impl Driver {
         }
         {
             let state = self.session.lock();
-            if !state.streams.is_empty() || !state.commands.is_empty() {
+            if state.streams.values().any(|slot| !slot.finished) || !state.commands.is_empty() {
                 return false;
             }
         }
@@ -2918,7 +2950,11 @@ impl Driver {
         if self.transport.wants_write() {
             return false;
         }
-        self.peer_goaway_no_error || self.connection.wants_close()
+        !self.peer_goaway_error
+            && self.input.is_empty()
+            && (self.peer_goaway_no_error
+                || self.local_goaway_no_error
+                || self.connection.wants_close())
     }
 
     /// Graceful transport teardown for non-destroyed closes.
@@ -3478,6 +3514,8 @@ fn spawn_server_session(
         close_deadline: None,
         destroyed: false,
         peer_goaway_no_error: false,
+        peer_goaway_error: false,
+        local_goaway_no_error: false,
     };
     if thread::Builder::new()
         .name("lite-http2-session".into())
@@ -3891,6 +3929,8 @@ fn host_connect<'js>(
                     close_deadline: None,
                     destroyed: false,
                     peer_goaway_no_error: false,
+                    peer_goaway_error: false,
+                    local_goaway_no_error: false,
                 }
                 .run();
             }
@@ -5485,6 +5525,8 @@ mod tests {
             close_deadline: None,
             destroyed: false,
             peer_goaway_no_error: false,
+            peer_goaway_error: false,
+            local_goaway_no_error: false,
         }
     }
 
@@ -5602,6 +5644,40 @@ mod tests {
         );
         session.lock().close_requested = false;
 
+        // A locally-sent clean GOAWAY (graceful close/goaway) with zero
+        // open streams also proves a clean teardown: on Windows the
+        // peer's trailing close can arrive as ECONNRESET (10054)
+        // instead of FIN while `wants_close()` is still false (server
+        // role, before the final GOAWAY).
+        driver.local_goaway_no_error = true;
+        assert!(
+            driver.reset_is_clean_close(),
+            "local GOAWAY(NO_ERROR) with nothing in flight must be a clean close"
+        );
+
+        // ...but only once every stream has ended: a finished slot
+        // awaiting JS Release is not open and must not block, while a
+        // genuinely open stream still masks nothing.
+        session.lock().streams.insert(
+            5,
+            StreamSlot {
+                finished: true,
+                ..StreamSlot::default()
+            },
+        );
+        assert!(
+            driver.reset_is_clean_close(),
+            "an already-ended (finished) stream slot must not block a clean close"
+        );
+        session.lock().streams.remove(&5);
+        session.lock().streams.insert(6, StreamSlot::default());
+        assert!(
+            !driver.reset_is_clean_close(),
+            "local GOAWAY with an open stream must still fail the session"
+        );
+        session.lock().streams.remove(&6);
+        driver.local_goaway_no_error = false;
+
         // A destroyed session is always a clean close.
         driver.destroyed = true;
         assert!(driver.reset_is_clean_close());
@@ -5634,6 +5710,48 @@ mod tests {
         }]);
         assert!(!driver.peer_goaway_no_error);
         assert!(!driver.reset_is_clean_close());
+    }
+
+    #[test]
+    fn reset_is_clean_close_rejects_peer_error_goaway_after_local_clean() {
+        let (transport, _peer) = loopback_pair();
+        let session = test_session(47);
+        let mut driver = test_driver(session, transport);
+        clear_connection_output(&mut driver);
+
+        // A locally-sent clean GOAWAY alone proves a clean teardown...
+        driver.local_goaway_no_error = true;
+        assert!(driver.reset_is_clean_close());
+
+        // ...but a later peer non-zero GOAWAY must never be masked by it.
+        driver.handle_events(vec![OwnedEvent::GoAway {
+            last_stream: 0,
+            code: ErrorCode::ENHANCE_YOUR_CALM,
+        }]);
+        assert!(driver.peer_goaway_error);
+        assert!(
+            !driver.reset_is_clean_close(),
+            "local clean GOAWAY must not mask a later peer error GOAWAY followed by reset"
+        );
+    }
+
+    #[test]
+    fn reset_is_clean_close_rejects_partial_inbound_frame() {
+        let (transport, _peer) = loopback_pair();
+        let session = test_session(48);
+        let mut driver = test_driver(session, transport);
+        clear_connection_output(&mut driver);
+
+        driver.peer_goaway_no_error = true;
+        assert!(driver.reset_is_clean_close());
+
+        // A truncated peer frame still buffered in `input` proves the
+        // peer was mid-frame when the reset arrived: never clean.
+        driver.input = vec![0, 0, 5, 1, 2];
+        assert!(
+            !driver.reset_is_clean_close(),
+            "partial/truncated inbound frame followed by reset must not be a clean close"
+        );
     }
 
     #[test]

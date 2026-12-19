@@ -12,6 +12,27 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(any(unix, target_os = "windows"))]
 const MAX_CPU_COUNT: usize = 4_096;
 
+/// Maximum stored/synthesized CPU model string length, in bytes.
+///
+/// Bounds the allocation `parse_proc_cpuinfo` retains (and clones per CPU)
+/// for `model name` / `Model` / `Hardware` / `Processor` and the ARM
+/// identity fields, so a hostile or absurd `/proc/cpuinfo` cannot drive
+/// quadratic copying of an unbounded line across thousands of blocks.
+const MAX_CPU_MODEL_BYTES: usize = 256;
+
+/// Returns `val` truncated to at most [`MAX_CPU_MODEL_BYTES`] bytes on a
+/// UTF-8 char boundary.
+fn bounded_cpu_string(val: &str) -> String {
+    if val.len() <= MAX_CPU_MODEL_BYTES {
+        return val.to_owned();
+    }
+    let mut end = MAX_CPU_MODEL_BYTES;
+    while !val.is_char_boundary(end) {
+        end -= 1;
+    }
+    val[..end].to_owned()
+}
+
 /// Maximum number of `ifaddrs` / `IP_ADAPTER_ADDRESSES_LH` nodes traversed.
 #[cfg(any(unix, target_os = "windows"))]
 const MAX_NET_INTERFACES: usize = 4_096;
@@ -413,46 +434,80 @@ pub fn parse_proc_meminfo(content: &str) -> Result<MemoryInfo, SysInfoError> {
     })
 }
 
+/// Synthesizes a descriptive CPU model string from ARM `/proc/cpuinfo`
+/// identity fields (`CPU implementer`, `CPU part`, `CPU architecture`).
+///
+/// Linux AArch64 `/proc/cpuinfo` has no `model name` line; without a
+/// synthesized string every CPU would report `"unknown"`, unlike
+/// Node/libuv. Returns `None` when no ARM identity field is present
+/// (the caller then falls back to `"unknown"`).
+fn synthesized_arm_model(
+    implementer: Option<&str>,
+    part: Option<&str>,
+    architecture: Option<&str>,
+) -> Option<String> {
+    let implementer = implementer.filter(|v| !v.is_empty());
+    let part = part.filter(|v| !v.is_empty());
+    let architecture = architecture.filter(|v| !v.is_empty());
+    match (implementer, part, architecture) {
+        (Some(impl_), Some(part), Some(arch)) => {
+            Some(format!("ARMv{arch} (implementer {impl_}, part {part})"))
+        }
+        (Some(impl_), Some(part), None) => Some(format!("ARM (implementer {impl_}, part {part})")),
+        (Some(impl_), None, Some(arch)) => Some(format!("ARMv{arch} (implementer {impl_})")),
+        (Some(impl_), None, None) => Some(format!("ARM (implementer {impl_})")),
+        (None, Some(part), Some(arch)) => Some(format!("ARMv{arch} (part {part})")),
+        (None, Some(part), None) => Some(format!("ARM (part {part})")),
+        (None, None, Some(arch)) => Some(format!("ARMv{arch}")),
+        (None, None, None) => None,
+    }
+}
+
 /// Parses Linux `/proc/cpuinfo` text into a list of [`CpuInfo`] descriptors.
+///
+/// The model string comes from `model name` (x86) when present, else the
+/// global `Model`/`Hardware` lines (ARM boards, usually trailing at the
+/// end of the file, so they are applied retroactively to every CPU),
+/// else a string synthesized from `CPU implementer`/`CPU part`/
+/// `CPU architecture` (Linux AArch64, which has no `model name`).
 #[must_use]
 pub fn parse_proc_cpuinfo(content: &str) -> Vec<CpuInfo> {
-    let mut out = Vec::new();
-    let mut cur_index: Option<u32> = None;
-    let mut cur_model: Option<String> = None;
-    let mut cur_mhz: Option<f64> = None;
-    let mut global_model: Option<String> = None;
+    // Local shadow of the crate-wide cap so this unconditional parser stays
+    // bounded on every target: stop storing new blocks at the cap instead
+    // of accumulating/cloning one unbounded model string per block.
+    const MAX_CPU_COUNT: usize = 4_096;
 
-    let flush = |out: &mut Vec<CpuInfo>,
-                 cur_index: &mut Option<u32>,
-                 cur_model: &mut Option<String>,
-                 cur_mhz: &mut Option<f64>,
-                 global_model: &Option<String>| {
-        if let Some(idx) = cur_index.take() {
-            let model = cur_model
-                .take()
-                .or_else(|| global_model.clone())
-                .unwrap_or_else(|| "unknown".to_owned());
-            let speed_mhz = cur_mhz
-                .take()
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(0.0);
-            out.push(CpuInfo::zero_times(model, speed_mhz, idx));
-        } else {
-            *cur_model = None;
-            *cur_mhz = None;
-        }
-    };
+    /// One raw per-processor block, resolved after the whole file is read
+    /// so trailing global `Model`/`Hardware` lines apply everywhere.
+    #[derive(Default)]
+    struct RawCpu {
+        index: Option<u32>,
+        model: Option<String>,
+        mhz: Option<f64>,
+        implementer: Option<String>,
+        part: Option<String>,
+        architecture: Option<String>,
+    }
+
+    let mut raw: Vec<RawCpu> = Vec::new();
+    let mut cur = RawCpu::default();
+    let mut global_model: Option<String> = None;
+    let mut global_implementer: Option<String> = None;
+    let mut global_part: Option<String> = None;
+    let mut global_architecture: Option<String> = None;
 
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            flush(
-                &mut out,
-                &mut cur_index,
-                &mut cur_model,
-                &mut cur_mhz,
-                &global_model,
-            );
+            if cur.index.is_some() {
+                if raw.len() < MAX_CPU_COUNT {
+                    raw.push(std::mem::take(&mut cur));
+                } else {
+                    cur = RawCpu::default();
+                }
+            } else {
+                cur = RawCpu::default();
+            }
             continue;
         }
         let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
@@ -462,27 +517,53 @@ pub fn parse_proc_cpuinfo(content: &str) -> Vec<CpuInfo> {
         let val = raw_val.trim();
         match key {
             "processor" => {
-                if cur_index.is_some() {
-                    flush(
-                        &mut out,
-                        &mut cur_index,
-                        &mut cur_model,
-                        &mut cur_mhz,
-                        &global_model,
-                    );
+                if cur.index.is_some() {
+                    if raw.len() < MAX_CPU_COUNT {
+                        raw.push(std::mem::take(&mut cur));
+                    } else {
+                        cur = RawCpu::default();
+                    }
                 }
                 if let Ok(idx) = val.parse::<u32>() {
-                    cur_index = Some(idx);
+                    cur.index = Some(idx);
                 }
             }
             "model name" | "Model" | "Hardware" | "Processor" => {
                 if !val.is_empty() {
-                    if key == "model name" || cur_model.is_none() {
-                        cur_model = Some(val.to_owned());
+                    if key == "model name" || cur.model.is_none() {
+                        cur.model = Some(bounded_cpu_string(val));
                     }
                     if key == "Model" || key == "Hardware" {
-                        global_model = Some(val.to_owned());
+                        global_model = Some(bounded_cpu_string(val));
+                    } else if key == "Processor" && global_model.is_none() {
+                        // 32-bit ARM emits one global `Processor` line
+                        // (e.g. "ARMv7 Processor rev 4 (v7l)").
+                        global_model = Some(bounded_cpu_string(val));
                     }
+                }
+            }
+            "CPU implementer" => {
+                if !val.is_empty() {
+                    if global_implementer.is_none() {
+                        global_implementer = Some(bounded_cpu_string(val));
+                    }
+                    cur.implementer = Some(bounded_cpu_string(val));
+                }
+            }
+            "CPU part" => {
+                if !val.is_empty() {
+                    if global_part.is_none() {
+                        global_part = Some(bounded_cpu_string(val));
+                    }
+                    cur.part = Some(bounded_cpu_string(val));
+                }
+            }
+            "CPU architecture" => {
+                if !val.is_empty() {
+                    if global_architecture.is_none() {
+                        global_architecture = Some(bounded_cpu_string(val));
+                    }
+                    cur.architecture = Some(bounded_cpu_string(val));
                 }
             }
             "cpu MHz" => {
@@ -490,20 +571,41 @@ pub fn parse_proc_cpuinfo(content: &str) -> Vec<CpuInfo> {
                     && mhz.is_finite()
                     && mhz >= 0.0
                 {
-                    cur_mhz = Some(mhz);
+                    cur.mhz = Some(mhz);
                 }
             }
             _ => {}
         }
     }
-    flush(
-        &mut out,
-        &mut cur_index,
-        &mut cur_model,
-        &mut cur_mhz,
-        &global_model,
-    );
-    out
+    if cur.index.is_some() && raw.len() < MAX_CPU_COUNT {
+        raw.push(cur);
+    }
+
+    raw.into_iter()
+        .take(MAX_CPU_COUNT)
+        .map(|cpu| {
+            let model = bounded_cpu_string(
+                &cpu.model
+                    .clone()
+                    .or_else(|| global_model.clone())
+                    .or_else(|| {
+                        synthesized_arm_model(
+                            cpu.implementer.as_deref().or(global_implementer.as_deref()),
+                            cpu.part.as_deref().or(global_part.as_deref()),
+                            cpu.architecture
+                                .as_deref()
+                                .or(global_architecture.as_deref()),
+                        )
+                    })
+                    .unwrap_or_else(|| "unknown".to_owned()),
+            );
+            let speed_mhz = cpu
+                .mhz
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            CpuInfo::zero_times(model, speed_mhz, cpu.index.unwrap_or(0))
+        })
+        .collect()
 }
 
 /// One per-logical-CPU line from Linux `/proc/stat`, converted to milliseconds.
@@ -2578,8 +2680,100 @@ Model\t\t: Raspberry Pi 4 Model B
 ";
         let arm_cpus = parse_proc_cpuinfo(arm);
         assert_eq!(arm_cpus.len(), 2);
-        assert_eq!(arm_cpus[0].model, "unknown");
+        // Trailing global `Model` applies retroactively to every CPU.
+        assert_eq!(arm_cpus[0].model, "Raspberry Pi 4 Model B");
+        assert_eq!(arm_cpus[1].model, "Raspberry Pi 4 Model B");
         assert_eq!(arm_cpus[0].speed_mhz, 0.0);
+    }
+
+    #[test]
+    fn parses_proc_cpuinfo_aarch64_without_model_name() {
+        // Realistic Linux AArch64 /proc/cpuinfo (e.g. Neoverse / Graviton):
+        // no `model name`, no `Model`/`Hardware` — model must be synthesized
+        // from the ARM identity fields instead of falling back to "unknown".
+        let aarch64 = "\
+processor\t: 0
+BogoMIPS\t: 200.00
+Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer\t: 0x41
+CPU architecture\t: 8
+CPU variant\t: 0x3
+CPU part\t: 0xd40
+CPU revision\t: 1
+
+processor\t: 1
+BogoMIPS\t: 200.00
+Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer\t: 0x41
+CPU architecture\t: 8
+CPU variant\t: 0x3
+CPU part\t: 0xd40
+CPU revision\t: 1
+";
+        let cpus = parse_proc_cpuinfo(aarch64);
+        assert_eq!(cpus.len(), 2);
+        assert_eq!(cpus[0].model, "ARMv8 (implementer 0x41, part 0xd40)");
+        assert_eq!(cpus[1].model, "ARMv8 (implementer 0x41, part 0xd40)");
+        assert_ne!(cpus[0].model, "unknown");
+
+        // Only `CPU architecture` present: still a descriptive ARM model.
+        let arch_only = "\
+processor\t: 0
+CPU architecture\t: 8
+";
+        let cpus = parse_proc_cpuinfo(arch_only);
+        assert_eq!(cpus.len(), 1);
+        assert_eq!(cpus[0].model, "ARMv8");
+
+        // No identity fields at all: genuinely unknown.
+        let bare = "processor\t: 0\nBogoMIPS\t: 48.00\n";
+        let cpus = parse_proc_cpuinfo(bare);
+        assert_eq!(cpus.len(), 1);
+        assert_eq!(cpus[0].model, "unknown");
+    }
+
+    #[test]
+    fn parse_proc_cpuinfo_bounds_model_length_and_cpu_count() {
+        // Multi-byte `é` (2 bytes) proves truncation is UTF-8-safe.
+        let huge = "é".repeat(4096);
+        let mut content = String::new();
+        for index in 0..(MAX_CPU_COUNT + 16) {
+            content.push_str(&format!(
+                "processor\t: {index}\nmodel name\t: {huge}\nCPU implementer\t: {huge}\n\n"
+            ));
+        }
+        content.push_str(&format!("Hardware\t: {huge}\nModel\t: {huge}\n"));
+
+        let cpus = parse_proc_cpuinfo(&content);
+        assert!(
+            cpus.len() <= MAX_CPU_COUNT,
+            "cpu count must be capped at MAX_CPU_COUNT, got {}",
+            cpus.len()
+        );
+        assert_eq!(cpus.len(), MAX_CPU_COUNT);
+        assert!(
+            cpus.iter()
+                .all(|cpu| cpu.model.len() <= MAX_CPU_MODEL_BYTES),
+            "every stored model must be truncated to <= MAX_CPU_MODEL_BYTES"
+        );
+
+        // Global Model/Hardware-only blocks inherit the bounded global.
+        let global_only =
+            format!("processor\t: 0\n\nprocessor\t: 1\nHardware\t: {huge}\nModel\t: {huge}\n");
+        let cpus = parse_proc_cpuinfo(&global_only);
+        assert_eq!(cpus.len(), 2);
+        assert!(
+            cpus.iter()
+                .all(|cpu| cpu.model.len() <= MAX_CPU_MODEL_BYTES)
+        );
+
+        // Synthesized ARM models (from huge identity fields) are bounded too.
+        let synthesized = format!(
+            "processor\t: 0\nCPU implementer\t: {huge}\nCPU part\t: {huge}\nCPU architecture\t: {huge}\n"
+        );
+        let cpus = parse_proc_cpuinfo(&synthesized);
+        assert_eq!(cpus.len(), 1);
+        assert!(cpus[0].model.len() <= MAX_CPU_MODEL_BYTES);
     }
 
     #[test]

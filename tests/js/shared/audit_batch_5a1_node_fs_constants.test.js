@@ -567,8 +567,16 @@ test("NFS-27/NCONST-05: fs.constants full platform table", () => {
         assert.strictEquals(c.O_EXCL, 128);
         assert.strictEquals(c.O_TRUNC, 512);
         assert.strictEquals(c.O_APPEND, 1024);
-        assert.strictEquals(c.O_DIRECTORY, 65536);
-        assert.strictEquals(c.O_NOFOLLOW, 131072);
+        // Linux ARM64 kernel values differ from x86_64: O_DIRECTORY is
+        // 0o40000 (16384) and O_NOFOLLOW is 0o100000 (32768) there, vs
+        // 0o200000 (65536) and 0o400000 (131072) on x86_64.
+        if (process.arch === "arm64") {
+            assert.strictEquals(c.O_DIRECTORY, 16384);
+            assert.strictEquals(c.O_NOFOLLOW, 32768);
+        } else {
+            assert.strictEquals(c.O_DIRECTORY, 65536);
+            assert.strictEquals(c.O_NOFOLLOW, 131072);
+        }
         assert.strictEquals(c.O_SYNC, 1052672);
         assert.strictEquals(c.O_NONBLOCK, 2048);
     }

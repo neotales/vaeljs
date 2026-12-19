@@ -898,6 +898,7 @@ jobs:
             -v "${smoke_dir}:/smoke:ro" \
             -w /work \
             -e HOME=/tmp \
+            -e VAELJS_ALPINE_MINIMAL_SMOKE=1 \
             -e GITHUB_REF_NAME \
             -e MATRIX_SLUG \
             vaeljs-musl-smoke:local sh -eu -c '

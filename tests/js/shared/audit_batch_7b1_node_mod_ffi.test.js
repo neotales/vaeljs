@@ -48,6 +48,50 @@ import {
 const isLite = globalThis.Vael && globalThis.Vael.engine === "vael-lite";
 const isLinux = process.platform === "linux";
 
+// R1 reviewer: never silently skip a missing `cc`. Normal CI lanes must
+// fail loudly in `compileAddon`/the NFFI-01/02 body when `cc` is absent.
+// The ONLY exception is the explicit opt-in `VAELJS_ALPINE_MINIMAL_SMOKE=1`,
+// set only by release.yml's clean-room Alpine container (only
+// libgcc/libstdc++, intentionally no C compiler). Probe `cc` ONLY in that
+// mode, at module load, and register cc-requiring tests via the explicit
+// registration-time skip (`test.skip(name, fn, { skip })`, cf.
+// audit_batch_6a1's IPv6 case) instead of silently returning `ok`.
+// NMOD-01 needs `cc` only when it actually reaches `compileAddon`: on a
+// vjs built without `native-addons` it returns earlier via the
+// ERR_NATIVE_NOT_BUILT path and needs no compiler, so probe that too.
+const minimalAlpineSmoke = process.env.VAELJS_ALPINE_MINIMAL_SMOKE === "1";
+let ccUnavailableInMinimalSmoke = false;
+if (minimalAlpineSmoke) {
+    const ccProbe = spawnSync("cc", ["--version"], { encoding: "utf8", timeout: 120000 });
+    ccUnavailableInMinimalSmoke = ccProbe.error?.code === "ENOENT";
+}
+let nmodNeedsCc = false;
+if (isLinux) {
+    if (isLite) {
+        nmodNeedsCc = true;
+    } else {
+        try {
+            process.dlopen({ exports: {} }, "/nonexistent/addon.node");
+            nmodNeedsCc = false;
+        } catch (err) {
+            nmodNeedsCc = err.code !== "ERR_NATIVE_NOT_BUILT";
+        }
+    }
+}
+const ccSkipOptions = { skip: "cc unavailable in minimal Alpine runtime smoke container" };
+const registerNmodTest =
+    ccUnavailableInMinimalSmoke && nmodNeedsCc ? test.skip : test;
+const nmodSkipOptions = ccUnavailableInMinimalSmoke && nmodNeedsCc ? ccSkipOptions : undefined;
+const registerNffiCcTest =
+    ccUnavailableInMinimalSmoke && isLinux ? test.skip : test;
+const nffiCcSkipOptions =
+    ccUnavailableInMinimalSmoke && isLinux ? ccSkipOptions : undefined;
+// R2 L1 also compiles via `compileAddon`, but only on non-lite Linux with
+// native addons built (its body returns early otherwise).
+const r2l1NeedsCc = isLinux && !isLite && nmodNeedsCc;
+const registerR2L1Test = ccUnavailableInMinimalSmoke && r2l1NeedsCc ? test.skip : test;
+const r2l1SkipOptions = ccUnavailableInMinimalSmoke && r2l1NeedsCc ? ccSkipOptions : undefined;
+
 function tempRoot(label) {
     return fsSync.mkdtempSync(pathSync.join(osSync.tmpdir(), `vael-7b1-${label}-`));
 }
@@ -585,11 +629,17 @@ function compileAddon(root) {
         ? ["-std=c11", "-fPIC", "-shared", pathSync.join(root, "addon.c"), "-o", outPath]
         : ["-std=c11", "-fPIC", "-shared", pathSync.join(root, "addon.c"), "-o", outPath];
     const result = spawnSync("cc", ccArgs, { encoding: "utf8", timeout: 120000 });
-    nodeAssertStrict.equal(result.status, 0, `cc failed: ${result.stderr}`);
+    // Fail loudly on any `cc` problem (including ENOENT) outside the
+    // minimal-Alpine registration-time skip above: never silently skip.
+    nodeAssertStrict.equal(
+        result.status,
+        0,
+        `cc failed: ${result.stderr ?? ""} ${result.error?.message ?? ""}`,
+    );
     return outPath;
 }
 
-test("NMOD-01/03/04/08/10/11/14/19/20 native addon behavior (subprocess)", () => {
+registerNmodTest("NMOD-01/03/04/08/10/11/14/19/20 native addon behavior (subprocess)", () => {
     if (!isLinux) {
         // The embedded probe compiles with cc -shared; other platforms
         // exercise the same napi paths through the vaeljs-napi Rust
@@ -736,7 +786,7 @@ createRequire(import.meta.url)("./fromcjs.cjs");
     } finally {
         fsSync.rmSync(root, { recursive: true, force: true });
     }
-});
+}, nmodSkipOptions);
 
 // ---------------------------------------------------------------------------
 // NFFI cases
@@ -750,25 +800,35 @@ test("NFFI-08 bool callback returns coerce identically (qsort comparator)", () =
             arguments: ["pointer", "uint64", "uint64", "function"],
             return: "void",
         });
-        for (const retVal of ["x", 1n, {}]) {
+        // A constant comparator's permutation is libc-specific (glibc
+        // mergesort vs musl smoothsort), so do not hardcode the order:
+        // compute the reference permutation from `() => true` on this
+        // libc and require every truthy return to match it exactly.
+        const runQsort = (retVal) => {
             const cmp = lib.registerCallback(
                 { arguments: ["pointer", "pointer"], return: "bool" },
                 () => retVal,
             );
             const arr = new Int32Array([3, 1, 2]);
-            qsort(arr, 3n, 4n, cmp);
-            lib.unregisterCallback(cmp);
-            // Always-truthy comparator: glibc qsort leaves this exact order.
-            nodeAssertStrict.deepEqual([...arr], [2, 1, 3]);
+            try {
+                qsort(arr, 3n, 4n, cmp);
+            } finally {
+                lib.unregisterCallback(cmp);
+            }
+            return [...arr];
+        };
+        const truthyPermutation = runQsort(true);
+        for (const retVal of ["x", 1n, {}]) {
+            nodeAssertStrict.deepEqual(
+                runQsort(retVal),
+                truthyPermutation,
+                `bool callback return ${String(retVal)} must coerce like true`,
+            );
         }
-        const cmp = lib.registerCallback(
-            { arguments: ["pointer", "pointer"], return: "bool" },
-            () => "",
-        );
-        const arr = new Int32Array([3, 1, 2]);
-        qsort(arr, 3n, 4n, cmp);
-        lib.unregisterCallback(cmp);
-        nodeAssertStrict.deepEqual([...arr], [3, 1, 2]);
+        // Falsy returns leave the array untouched on both libcs.
+        nodeAssertStrict.deepEqual(runQsort(false), [3, 1, 2]);
+        nodeAssertStrict.deepEqual(runQsort(""), [3, 1, 2]);
+        nodeAssertStrict.notDeepEqual(truthyPermutation, [3, 1, 2]);
     } finally {
         lib.close();
     }
@@ -924,7 +984,7 @@ try {
     }
 });
 
-test("NFFI-01/02 destructor re-entry cannot panic or invoke dead callbacks (subprocess)", () => {
+registerNffiCcTest("NFFI-01/02 destructor re-entry cannot panic or invoke dead callbacks (subprocess)", () => {
     if (!isLinux) return;
     const root = tempRoot("ffi01");
     try {
@@ -941,7 +1001,13 @@ int vjs_answer(void) { return 42; }
             encoding: "utf8",
             timeout: 120000,
         });
-        nodeAssertStrict.equal(cc.status, 0, `cc failed: ${cc.stderr}`);
+        // Fail loudly on any `cc` problem (including ENOENT) outside the
+        // minimal-Alpine registration-time skip above: never silently skip.
+        nodeAssertStrict.equal(
+            cc.status,
+            0,
+            `cc failed: ${cc.stderr ?? ""} ${cc.error?.message ?? ""}`,
+        );
         const script = writeFile(root, "main.mjs", `
 import { DynamicLibrary } from "node:ffi";
 const lib = new DynamicLibrary(${JSON.stringify(libPath)});
@@ -968,7 +1034,7 @@ console.log("done");
     } finally {
         fsSync.rmSync(root, { recursive: true, force: true });
     }
-});
+}, nffiCcSkipOptions);
 
 test("NFFI-09 Symbol.dispose closes the library", () => {
     const lib = new DynamicLibrary(crtLibPath());
@@ -1150,7 +1216,7 @@ try {
     }
 });
 
-test("R2 L1 relative local-cjs-root still authorizes native CJS loads (subprocess)", () => {
+registerR2L1Test("R2 L1 relative local-cjs-root still authorizes native CJS loads (subprocess)", () => {
     if (!isLinux || isLite) return;
     const root = tempRoot("r2l1");
     try {
@@ -1187,7 +1253,7 @@ console.log("hello:" + req("./addon.node").hello());
     } finally {
         fsSync.rmSync(root, { recursive: true, force: true });
     }
-});
+}, r2l1SkipOptions);
 
 // ---------------------------------------------------------------------------
 // R3 final polish regressions (C4 sync bypass, M2 closer shadow, SourceMap)
