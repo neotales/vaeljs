@@ -802,8 +802,12 @@ pub(crate) struct NetConnectOpts {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UnixListenOpts {
+    // Only the Unix listener reads these (to widen socket permissions);
+    // on other platforms the opts are accepted and ignored.
+    #[cfg(unix)]
     #[serde(default)]
     readable_all: Option<bool>,
+    #[cfg(unix)]
     #[serde(default)]
     writable_all: Option<bool>,
 }

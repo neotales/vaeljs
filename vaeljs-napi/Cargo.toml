@@ -23,5 +23,5 @@ log = "0.4"
 thiserror.workspace = true
 tokio.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
