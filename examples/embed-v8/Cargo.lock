@@ -715,7 +715,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2218,8 +2218,8 @@ dependencies = [
  "jsonc-parser",
  "neotales-dotenv",
  "neotales-env",
- "saphyr",
- "saphyr-parser",
+ "saphyr 0.0.12",
+ "saphyr-parser 0.0.12",
  "serde",
  "serde_json",
  "toml",
@@ -3210,7 +3210,19 @@ checksum = "372edd44fb1d21f97d7160ca1fb3ed522b7f7315b2369cd10e5127379db5af33"
 dependencies = [
  "hashlink",
  "ordered-float",
- "saphyr-parser",
+ "saphyr-parser 0.0.12",
+ "thiserror",
+]
+
+[[package]]
+name = "saphyr"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f11167c67bce89a26f450f8621bcc6faff72d463a717db7c4f30d9c94a23b55"
+dependencies = [
+ "hashlink",
+ "ordered-float",
+ "saphyr-parser 0.4.1",
  "thiserror",
 ]
 
@@ -3219,6 +3231,16 @@ name = "saphyr-parser"
 version = "0.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0b1b76852c5643f558e7347e4de549474c3ecb7154295a189f4668428c1b453"
+dependencies = [
+ "arraydeque",
+ "thiserror",
+]
+
+[[package]]
+name = "saphyr-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
 dependencies = [
  "arraydeque",
  "thiserror",
@@ -4714,7 +4736,7 @@ dependencies = [
  "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
- "saphyr",
+ "saphyr 0.4.1",
  "scrypt",
  "serde",
  "serde_json",

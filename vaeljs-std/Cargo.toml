@@ -163,7 +163,7 @@ neotales-gotmpl = { workspace = true, optional = true }
 neotales-sprig = { workspace = true, optional = true }
 neotales-config = { workspace = true, optional = true }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"], optional = true }
-saphyr = { version = "0.0.12", default-features = false, optional = true }
+saphyr = { version = "0.4.1", default-features = false, optional = true }
 neotales-args = { workspace = true, optional = true }
 neotales-ssh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
