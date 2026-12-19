@@ -225,6 +225,9 @@ macro_rules! build_node_compat_factory {
                 if (typeof cryptoBind === "function") cryptoBind(ctor);
             },
             bindStructuredClone: (fn) => bindNodeStructuredClone(fn),
+            navigatorUserAgent: typeof host.navigatorUserAgent === "string" ? host.navigatorUserAgent : undefined,
+            navigatorHardwareConcurrency: typeof host.osAvailableParallelism === "function" ? host.osAvailableParallelism() : undefined,
+            nodeProcess: processMod,
             getBlobState,
             getFileState,
             createBlobFromPrivateBytes,
@@ -882,6 +885,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
             if (typeof cryptoBind === "function") cryptoBind(ctor);
         },
         bindStructuredClone: (fn) => bindNodeStructuredClone(fn),
+        navigatorUserAgent: typeof host.navigatorUserAgent === "string" ? host.navigatorUserAgent : undefined,
+        navigatorHardwareConcurrency: typeof host.osAvailableParallelism === "function" ? host.osAvailableParallelism() : undefined,
+        nodeProcess: processMod,
         getBlobState,
         getFileState,
         createBlobFromPrivateBytes,

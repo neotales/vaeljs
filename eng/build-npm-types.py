@@ -98,6 +98,16 @@ AMBIENT_WEB_GLOBAL_NAMES = (
     "MessageEvent",
     "TextEncoderStream",
     "TextDecoderStream",
+    "ErrorEvent",
+    "CloseEvent",
+    "CompressionStream",
+    "DecompressionStream",
+    "Navigator",
+    "navigator",
+    "Performance",
+    "PerformanceObserverEntryList",
+    "PerformanceResourceTiming",
+    "reportError",
 )
 _AMBIENT_NAMES_PATTERN = "|".join(re.escape(name) for name in AMBIENT_WEB_GLOBAL_NAMES)
 AMBIENT_CONST_BLOCK_RE = re.compile(

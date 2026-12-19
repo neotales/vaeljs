@@ -4853,6 +4853,8 @@ const NODE_STREAM_WEB_EXPORTS: ModuleExports = ModuleExports {
         "ReadableStreamBYOBReader",
         "TextEncoderStream",
         "TextDecoderStream",
+        "CompressionStream",
+        "DecompressionStream",
     ],
     has_default: true,
 };

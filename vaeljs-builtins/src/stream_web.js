@@ -166,6 +166,21 @@
     }
 
     const kStreamConstruct = Symbol("streamInternal");
+    // Internal (non-public) teardown hook for transformers created by
+    // this module itself (CompressionStream/DecompressionStream):
+    // `TransformStream` has no public cancel/abort hook for the
+    // transformer, so the readable-cancel and writable-abort paths
+    // below invoke a teardown callback registered for that transformer
+    // when present. Registration lives in a module-private WeakMap
+    // keyed by the transformer object, using boot-captured
+    // `WeakMap.prototype.get/set/delete` — there is NO property
+    // lookup (symbol or otherwise) on the transformer, so a guest
+    // `Proxy` passed to `new TransformStream(proxy)` can never
+    // capture or observe any internal hook.
+    const transformInternalTeardownMap = new makeWeakMap();
+    const transformInternalTeardownGet = fnCallBind(WeakMap.prototype.get);
+    const transformInternalTeardownSet = fnCallBind(WeakMap.prototype.set);
+    const transformInternalTeardownDelete = fnCallBind(WeakMap.prototype.delete);
     const readableStreamStates = new makeWeakMap();
     const readableControllerStates = new makeWeakMap();
     const readableReaderStates = new makeWeakMap();
@@ -1804,6 +1819,20 @@
             const txStart = typeof rawStart === "function" ? rawStart : null;
             const txTransform = typeof rawTransform === "function" ? rawTransform : null;
             const txFlush = typeof rawFlush === "function" ? rawFlush : null;
+            let txTeardown = null;
+            try {
+                const rawTeardown = transformInternalTeardownGet(transformInternalTeardownMap, tx);
+                if (typeof rawTeardown === "function") txTeardown = rawTeardown;
+                // Consume the registration: it is single-use, taken
+                // here (inside TransformStream) via the private
+                // WeakMap — never by reading a property from `tx`.
+                transformInternalTeardownDelete(transformInternalTeardownMap, tx);
+            } catch { /* a hostile transformer must not break construction */ }
+            const invokeTeardown = (reason) => {
+                if (txTeardown !== null) {
+                    try { streamReflectApply(txTeardown, tx, [reason]); } catch { /* ignore */ }
+                }
+            };
             let rc;
             let tc;
             let writableStateRef = null;
@@ -1815,7 +1844,7 @@
                     resolveBp(undefined);
                 }
             };
-            this.readable = new ReadableStream(
+            const readableStream = new ReadableStream(
                 {
                     start(controller) {
                         rc = controller;
@@ -1831,6 +1860,7 @@
                     },
                     cancel(reason) {
                         wakeBackpressure();
+                        invokeTeardown(reason);
                         if (writableStateRef !== null) {
                             writableStateRef.fail(reason);
                         }
@@ -1838,7 +1868,13 @@
                 },
                 readableStrategy,
             );
-            this.writable = new WritableStream(
+            // Boot-captured defineProperty with a null-prototype data
+            // descriptor (not [[Set]]): a guest accessor setter on
+            // `Object.prototype.readable` cannot intercept this.
+            streamDefineProperty(this, "readable", {
+                __proto__: null, value: readableStream, writable: true, enumerable: true, configurable: true,
+            });
+            const writableStream = new WritableStream(
                 {
                     start() {
                         tc = new TransformStreamDefaultController(rc, writableStateRef, kStreamConstruct, wakeBackpressure);
@@ -1899,6 +1935,7 @@
                     },
                     abort(reason) {
                         wakeBackpressure();
+                        invokeTeardown(reason);
                         if (rc) {
                             try { rc.error(reason); } catch { /* ignore */ }
                         }
@@ -1920,7 +1957,10 @@
                 },
                 writableStrategy,
             );
-            writableStateRef = getWritableState(this.writable);
+            streamDefineProperty(this, "writable", {
+                __proto__: null, value: writableStream, writable: true, enumerable: true, configurable: true,
+            });
+            writableStateRef = getWritableState(writableStream);
         }
     }
 
@@ -1987,6 +2027,730 @@
         }
     }
 
+    // -------------------------------------------------------------------------
+    // CompressionStream / DecompressionStream (WHATWG Compression Streams;
+    // WinterTC `common-min-api`). Each instance is a boot-captured
+    // `TransformStream` (its readable/writable pair implements WHATWG
+    // backpressure: writes pause while the readable queue is full
+    // until a reader pulls), backed by the bounded Rust `flate2`
+    // streaming table (`host.zlibStream*`, shared with `node:zlib`)
+    // when the host exposes it, with a bounded one-shot sync fallback
+    // on hosts without the incremental table (wasm32). Decompressors
+    // are created with `reject_trailing` so trailing garbage
+    // (including a second gzip member) and truncated streams error
+    // instead of silently succeeding. The native handle (and its
+    // slot in the web-stream cap) is released immediately on finish,
+    // error, writable abort, and readable cancel — the last two via
+    // the internal TransformStream teardown hook — and a
+    // FinalizationRegistry destroys any handle whose owning stream
+    // graph was dropped. Concurrent open web compression streams are
+    // capped at `MAX_WEB_COMPRESSION_STREAMS`, leaving the rest of
+    // the 4,096-entry Rust table for `node:zlib`. Input chunks must
+    // be BufferSources and are snapshotted (including
+    // SharedArrayBuffer views) before they cross into Rust, so later
+    // mutation, detach, or resize of the caller's buffer cannot
+    // affect the codec.
+    // -------------------------------------------------------------------------
+    const compressionStringCoerce = String;
+    const compressionObjectDefineProperty = Object.defineProperty;
+    const compressionSymbolToStringTag = Symbol.toStringTag;
+    const compressionHost =
+        typeof host !== "undefined" && host !== null &&
+        (typeof host === "object" || typeof host === "function")
+            ? host
+            : null;
+    function compressionHostFn(name) {
+        if (compressionHost === null) return null;
+        try {
+            const fn = compressionHost[name];
+            return typeof fn === "function" ? fn : null;
+        } catch {
+            return null;
+        }
+    }
+    const compressionStreamCreateFn = compressionHostFn("zlibStreamCreate");
+    const compressionStreamWriteFn = compressionHostFn("zlibStreamWrite");
+    const compressionStreamFinishFn = compressionHostFn("zlibStreamFinish");
+    const compressionStreamDestroyFn = compressionHostFn("zlibStreamDestroy");
+    const compressionGzipSyncFn = compressionHostFn("zlibGzipSync");
+    const compressionGunzipSyncFn = compressionHostFn("zlibGunzipSync");
+    const compressionDeflateSyncFn = compressionHostFn("zlibDeflateSync");
+    const compressionInflateSyncFn = compressionHostFn("zlibInflateSync");
+    const compressionDeflateRawSyncFn = compressionHostFn("zlibDeflateRawSync");
+    const compressionInflateRawSyncFn = compressionHostFn("zlibInflateRawSync");
+    const compressionStreamingAvailable =
+        compressionStreamCreateFn !== null &&
+        compressionStreamWriteFn !== null &&
+        compressionStreamFinishFn !== null &&
+        compressionStreamDestroyFn !== null;
+    const COMPRESSION_MAX_INPUT_BYTES = 1024 * 1024 * 1024;
+    // Buffered (non-streaming) fallback retention cap.
+    const COMPRESSION_MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
+    // Concurrent open web CompressionStream/DecompressionStream cap:
+    // 1,024 of the 4,096 Rust `ZlibStreamTable` slots, leaving 3,072
+    // reserved for `node:zlib` streams.
+    const MAX_WEB_COMPRESSION_STREAMS = 1024;
+    let webCompressionStreamCount = 0;
+    const streamTransformStream = TransformStream;
+    const compressionTypeErrorProto = TypeError.prototype;
+    const compressionRangeErrorProto = RangeError.prototype;
+    const compressionIsPrototypeOfFn = fnCallBind(Object.prototype.isPrototypeOf);
+    const compressionHasOwnFn = fnCallBind(Object.prototype.hasOwnProperty);
+
+    function compressionIsTypeError(err) {
+        try {
+            return compressionIsPrototypeOfFn(compressionTypeErrorProto, err) === true;
+        } catch {
+            return false;
+        }
+    }
+
+    function compressionIsRangeError(err) {
+        try {
+            return compressionIsPrototypeOfFn(compressionRangeErrorProto, err) === true;
+        } catch {
+            return false;
+        }
+    }
+
+    // Exactly-once slot release, shared by the explicit destroy path
+    // and the FinalizationRegistry safety net: the token is the held
+    // value, so neither path can decrement twice for one stream.
+    function releaseCompressionSlotToken(slot) {
+        if (slot !== null && slot !== undefined && !slot.released) {
+            slot.released = true;
+            if (slot.counted) {
+                slot.counted = false;
+                if (webCompressionStreamCount > 0) {
+                    webCompressionStreamCount -= 1;
+                }
+            }
+        }
+    }
+
+    const compressionFinalizationRegistry =
+        typeof FinalizationRegistry === "function"
+            ? new FinalizationRegistry((slot) => {
+                const id = slot !== null && slot !== undefined ? slot.id : null;
+                releaseCompressionSlotToken(slot);
+                if (id !== null && id !== undefined && compressionStreamDestroyFn !== null) {
+                    try {
+                        streamReflectApply(compressionStreamDestroyFn, compressionHost, [id]);
+                    } catch { /* handle already released */ }
+                }
+            })
+            : null;
+    const compressionRegistryRegister = compressionFinalizationRegistry !== null
+        ? fnCallBind(compressionFinalizationRegistry.register)
+        : null;
+    const compressionRegistryUnregister = compressionFinalizationRegistry !== null
+        ? fnCallBind(compressionFinalizationRegistry.unregister)
+        : null;
+
+    const compressionAbByteLengthFn = fnCallBind(
+        Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get,
+    );
+    const compressionSabByteLengthFn =
+        typeof SharedArrayBuffer === "function" &&
+        SharedArrayBuffer.prototype !== null &&
+        SharedArrayBuffer.prototype !== undefined &&
+        Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength") !== undefined &&
+        typeof Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get === "function"
+            ? fnCallBind(Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get)
+            : null;
+    const compressionUint8SetFn = fnCallBind(streamUint8Array.prototype.set);
+    const compressionOwnByteLengthFn = fnCallBind(
+        Object.getOwnPropertyDescriptor(getPrototypeOf(streamUint8Array.prototype), "byteLength").get,
+    );
+    const compressionTaBufferFn = typeof taBufferOf === "function" ? taBufferOf : null;
+    const compressionTaByteOffsetFn = typeof taByteOffsetOf === "function" ? taByteOffsetOf : null;
+    const compressionTaByteLengthFn = typeof taByteLengthOf === "function" ? taByteLengthOf : null;
+    const compressionDvBufferFn = typeof dvBufferOf === "function" ? dvBufferOf : null;
+    const compressionDvByteOffsetFn = typeof dvByteOffsetOf === "function" ? dvByteOffsetOf : null;
+    const compressionDvByteLengthFn = typeof dvByteLengthOf === "function" ? dvByteLengthOf : null;
+    const compressionIsRealArrayBufferFn = typeof isRealArrayBuffer === "function" ? isRealArrayBuffer : null;
+    const compressionIsSharedArrayBufferFn = typeof isSharedArrayBuffer === "function" ? isSharedArrayBuffer : null;
+
+    function compressionIsSharedBuffer(value) {
+        if (compressionIsSharedArrayBufferFn !== null) {
+            try {
+                return compressionIsSharedArrayBufferFn(value) === true;
+            } catch {
+                return false;
+            }
+        }
+        if (compressionSabByteLengthFn !== null) {
+            try {
+                compressionSabByteLengthFn(value);
+                return true;
+            } catch {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    function compressionBufferByteLength(buffer) {
+        try {
+            return compressionAbByteLengthFn(buffer);
+        } catch { /* not an ArrayBuffer */ }
+        if (compressionSabByteLengthFn !== null) {
+            try {
+                return compressionSabByteLengthFn(buffer);
+            } catch { /* not a SharedArrayBuffer */ }
+        }
+        return -1;
+    }
+
+    function compressionOwnByteLength(bytes) {
+        try {
+            return compressionOwnByteLengthFn(bytes);
+        } catch {
+            return bytes !== null && bytes !== undefined && typeof bytes.byteLength === "number"
+                ? bytes.byteLength
+                : 0;
+        }
+    }
+
+    function compressionIsView(value) {
+        if (value === null || value === undefined || typeof value !== "object") return false;
+        if (compressionTaBufferFn !== null) {
+            try {
+                compressionTaBufferFn(value);
+                return true;
+            } catch { /* try DataView below */ }
+        }
+        if (compressionDvBufferFn !== null) {
+            try {
+                compressionDvBufferFn(value);
+                return true;
+            } catch {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    function snapshotCompressionChunk(chunk) {
+        let view = null;
+        if (
+            chunk !== null && chunk !== undefined &&
+            (typeof chunk === "object" || typeof chunk === "function")
+        ) {
+            let buffer = null;
+            let byteOffset = 0;
+            let byteLength = -1;
+            // Web IDL `BufferSource` is an `ArrayBuffer` or an
+            // `ArrayBufferView`: a raw `SharedArrayBuffer` is neither
+            // and must reject, even though views backed by one are
+            // snapshotted into an owned copy below. (Some harnesses'
+            // `isRealArrayBuffer` counts SABs as real, hence the
+            // explicit shared check on every path.)
+            if (compressionIsSharedBuffer(chunk)) {
+                throw new makeTypeError("chunk must be a BufferSource (ArrayBuffer or ArrayBufferView)");
+            }
+            if (compressionIsRealArrayBufferFn !== null) {
+                let real = false;
+                try {
+                    real = compressionIsRealArrayBufferFn(chunk) === true;
+                } catch {
+                    real = false;
+                }
+                if (real && !compressionIsSharedBuffer(chunk)) {
+                    buffer = chunk;
+                    byteOffset = 0;
+                    byteLength = compressionBufferByteLength(chunk);
+                }
+            }
+            if (buffer === null && !compressionIsSharedBuffer(chunk)) {
+                const len = compressionBufferByteLength(chunk);
+                if (len >= 0) {
+                    buffer = chunk;
+                    byteOffset = 0;
+                    byteLength = len;
+                }
+            }
+            if (buffer === null && compressionTaBufferFn !== null && compressionTaByteLengthFn !== null) {
+                try {
+                    buffer = compressionTaBufferFn(chunk);
+                    byteOffset = compressionTaByteOffsetFn(chunk);
+                    byteLength = compressionTaByteLengthFn(chunk);
+                } catch {
+                    buffer = null;
+                    byteLength = -1;
+                }
+            }
+            if (buffer === null && compressionDvBufferFn !== null && compressionDvByteLengthFn !== null) {
+                try {
+                    buffer = compressionDvBufferFn(chunk);
+                    byteOffset = compressionDvByteOffsetFn(chunk);
+                    byteLength = compressionDvByteLengthFn(chunk);
+                } catch {
+                    buffer = null;
+                    byteLength = -1;
+                }
+            }
+            if (buffer !== null && byteLength >= 0) {
+                try {
+                    // The fresh view validates detached / out-of-bounds /
+                    // shrunk-resizable geometry against the live buffer;
+                    // the species-free copy below then copies into a
+                    // fresh non-shared buffer (also for
+                    // SharedArrayBuffer-backed views).
+                    view = new streamUint8Array(buffer, byteOffset, byteLength);
+                } catch {
+                    throw new makeTypeError("chunk is a detached or out-of-bounds BufferSource");
+                }
+            }
+        }
+        if (view === null) {
+            throw new makeTypeError("chunk must be a BufferSource (ArrayBuffer or ArrayBufferView)");
+        }
+        try {
+            // Species-free copy: `TypedArray.prototype.slice` would
+            // consult `Uint8Array[Symbol.species]` (guest-poisonable);
+            // allocate a fresh typed array and `set` from the source
+            // view instead, which never touches species.
+            const len = compressionOwnByteLengthFn(view);
+            const out = new streamUint8Array(len);
+            if (len > 0) {
+                compressionUint8SetFn(out, view, 0);
+            }
+            return out;
+        } catch {
+            throw new makeTypeError("chunk is a detached or out-of-bounds BufferSource");
+        }
+    }
+
+    function clearCompressionBuffer(state) {
+        state.buffered = createFifo();
+        state.bufferedBytes = 0;
+    }
+
+    // Drains the buffered FIFO (each chunk is shifted out exactly
+    // once) into one fresh copy; the buffer is empty afterwards.
+    function concatCompressionChunks(state) {
+        const total = state.bufferedBytes;
+        const out = new streamUint8Array(total);
+        let offset = 0;
+        let chunk = fifoShift(state.buffered);
+        while (chunk !== undefined) {
+            const len = compressionOwnByteLength(chunk);
+            if (len > 0) {
+                compressionUint8SetFn(out, chunk, offset);
+                offset += len;
+            }
+            chunk = fifoShift(state.buffered);
+        }
+        state.bufferedBytes = 0;
+        return out;
+    }
+
+    function compressionCodecError(err) {
+        let message = "compression stream operation failed";
+        try {
+            if (
+                err !== null && err !== undefined &&
+                typeof err.message === "string" && err.message.length > 0
+            ) {
+                message = err.message;
+            }
+        } catch { /* keep the generic message */ }
+        return new makeTypeError(message);
+    }
+
+    function compressionHostCall(fn, args) {
+        return streamReflectApply(fn, compressionHost, args);
+    }
+
+    function compressionUnregister(state) {
+        if (!state.registered) return;
+        state.registered = false;
+        if (compressionRegistryUnregister !== null) {
+            try {
+                compressionRegistryUnregister(compressionFinalizationRegistry, state);
+            } catch { /* already unregistered */ }
+        }
+    }
+
+    // Releases every resource the stream holds, exactly once:
+    // unregisters the finalizer safety net, drops any buffered
+    // fallback bytes, releases the web-stream slot, and destroys
+    // the native Rust handle. Callers invoke this on finish, error,
+    // writable abort, and readable cancel alike.
+    function destroyCompressionNative(state) {
+        compressionUnregister(state);
+        clearCompressionBuffer(state);
+        releaseCompressionSlotToken(state.slot);
+        if (state.id !== null && state.id !== undefined) {
+            const id = state.id;
+            state.id = null;
+            if (state.slot !== null && state.slot !== undefined) {
+                state.slot.id = null;
+            }
+            if (compressionStreamDestroyFn !== null) {
+                try {
+                    compressionHostCall(compressionStreamDestroyFn, [id]);
+                } catch { /* destroy is idempotent in the host table */ }
+            }
+        }
+    }
+
+    // Marks the stream destroyed and releases all resources. The
+    // caller throws/returns the error itself: with TransformStream
+    // backing, the thrown error is what errors both sides (via the
+    // TransformStream write/close wrappers and controller.error).
+    function compressionFail(state, err) {
+        state.destroyed = true;
+        destroyCompressionNative(state);
+        return err;
+    }
+
+    function compressionProcessChunk(state, bytes) {
+        if (state.mode === "streaming") {
+            let produced;
+            try {
+                produced = compressionHostCall(compressionStreamWriteFn, [state.id, bytes]);
+            } catch (err) {
+                throw compressionCodecError(err);
+            }
+            return produced;
+        }
+        const len = compressionOwnByteLength(bytes);
+        if (state.bufferedBytes + len > COMPRESSION_MAX_BUFFERED_BYTES) {
+            clearCompressionBuffer(state);
+            throw new makeRangeError("compression buffered input exceeds the maximum size");
+        }
+        fifoPush(state.buffered, bytes);
+        state.bufferedBytes += len;
+        return new streamUint8Array(0);
+    }
+
+    function compressionFlush(state) {
+        if (state.mode === "streaming") {
+            const id = state.id;
+            state.id = null;
+            if (state.slot !== null && state.slot !== undefined) {
+                state.slot.id = null;
+            }
+            compressionUnregister(state);
+            if (id === null || id === undefined) {
+                return new streamUint8Array(0);
+            }
+            let tail;
+            try {
+                tail = compressionHostCall(compressionStreamFinishFn, [id]);
+            } catch (err) {
+                throw compressionCodecError(err);
+            }
+            return tail;
+        }
+        const all = concatCompressionChunks(state);
+        clearCompressionBuffer(state);
+        const total = compressionOwnByteLength(all);
+        try {
+            if (state.isCompress) {
+                if (state.format === "gzip") {
+                    return compressionHostCall(compressionGzipSyncFn, [all, undefined, undefined, undefined]);
+                }
+                if (state.format === "deflate") {
+                    return compressionHostCall(
+                        compressionDeflateSyncFn,
+                        [all, undefined, undefined, undefined, undefined],
+                    );
+                }
+                return compressionHostCall(
+                    compressionDeflateRawSyncFn,
+                    [all, undefined, undefined, undefined, undefined],
+                );
+            }
+            let result;
+            if (state.format === "gzip") {
+                result = compressionHostCall(compressionGunzipSyncFn, [all, undefined]);
+            } else if (state.format === "deflate") {
+                result = compressionHostCall(
+                    compressionInflateSyncFn,
+                    [all, undefined, undefined, undefined],
+                );
+            } else {
+                result = compressionHostCall(
+                    compressionInflateRawSyncFn,
+                    [all, undefined, undefined, undefined],
+                );
+            }
+            let data = result;
+            let consumed = total;
+            if (
+                result !== null && typeof result === "object" &&
+                !compressionIsView(result) && compressionHasOwnFn(result, "data")
+            ) {
+                data = result.data;
+                if (compressionHasOwnFn(result, "bytesWritten")) {
+                    consumed = result.bytesWritten;
+                }
+            }
+            if (typeof consumed !== "number" || consumed !== total) {
+                throw new makeTypeError("trailing data after end of compressed stream");
+            }
+            if (data === null || data === undefined || !compressionIsView(data)) {
+                throw new makeTypeError("decompression failed");
+            }
+            return data;
+        } catch (err) {
+            if (compressionIsTypeError(err) || compressionIsRangeError(err)) throw err;
+            throw compressionCodecError(err);
+        }
+    }
+
+    function validateCompressionFormat(format, label) {
+        if (typeof format === "symbol") {
+            throw new makeTypeError("Failed to construct '" + label + "': not a valid enum value of type CompressionFormat");
+        }
+        let text;
+        try {
+            text = compressionStringCoerce(format);
+        } catch {
+            throw new makeTypeError("Failed to construct '" + label + "': not a valid enum value of type CompressionFormat");
+        }
+        if (text === "gzip" || text === "deflate" || text === "deflate-raw") {
+            return text;
+        }
+        throw new makeTypeError(
+            "Failed to construct '" + label + "': '" + text + "' is not a valid enum value of type CompressionFormat",
+        );
+    }
+
+    const compressionStreamStates = new makeWeakMap();
+
+    function compressionStreamStateOf(stream) {
+        const state = weakMapGet(compressionStreamStates, stream);
+        if (state === undefined) {
+            throw new makeTypeError("Illegal invocation: object is not a CompressionStream or DecompressionStream");
+        }
+        return state;
+    }
+
+    function initCompressionStream(instance, formatValue, isCompress, label) {
+        const format = validateCompressionFormat(formatValue, label);
+        const kind = isCompress
+            ? (format === "gzip" ? "gzip" : format === "deflate" ? "deflate" : "deflateRaw")
+            : (format === "gzip" ? "gunzip" : format === "deflate" ? "inflate" : "inflateRaw");
+        const state = {
+            format,
+            isCompress,
+            kind,
+            mode: "buffered",
+            id: null,
+            slot: null,
+            registered: false,
+            buffered: createFifo(),
+            bufferedBytes: 0,
+            totalIn: 0,
+            writableStream: null,
+            readableStream: null,
+            finished: false,
+            destroyed: false,
+        };
+        // web-stream slot cap (see MAX_WEB_COMPRESSION_STREAMS)
+        if (webCompressionStreamCount >= MAX_WEB_COMPRESSION_STREAMS) {
+            throw new makeRangeError(label + ": too many open compression streams");
+        }
+        webCompressionStreamCount += 1;
+        const slot = { __proto__: null, id: null, counted: true, released: false };
+        state.slot = slot;
+        if (compressionStreamingAvailable) {
+            state.mode = "streaming";
+            let id;
+            try {
+                id = compressionHostCall(compressionStreamCreateFn, [
+                    kind, undefined, undefined, undefined, undefined, undefined, undefined,
+                    isCompress ? 0 : 1,
+                ]);
+            } catch (err) {
+                destroyCompressionNative(state);
+                throw compressionCodecError(err);
+            }
+            state.id = id;
+            slot.id = id;
+        } else {
+            const syncFn = isCompress
+                ? (format === "gzip" ? compressionGzipSyncFn : format === "deflate" ? compressionDeflateSyncFn : compressionDeflateRawSyncFn)
+                : (format === "gzip" ? compressionGunzipSyncFn : format === "deflate" ? compressionInflateSyncFn : compressionInflateRawSyncFn);
+            if (syncFn === null) {
+                destroyCompressionNative(state);
+                throw new makeTypeError(label + " is not available in this runtime");
+            }
+        }
+        if (compressionRegistryRegister !== null) {
+            try {
+                compressionRegistryRegister(compressionFinalizationRegistry, state, slot, state);
+                state.registered = true;
+            } catch { /* the registry is only a safety net */ }
+        }
+        weakMapSet(compressionStreamStates, instance, state);
+        // Back the pair with a boot-captured TransformStream so the
+        // readable side's backpressure pauses writes (the
+        // TransformStream writable waits for a pull/read before
+        // invoking `transform` while the readable queue is full)
+        // instead of queueing produced chunks without bound. The
+        // internal teardown hook releases the native handle and the
+        // web-stream slot immediately on readable cancel and
+        // writable abort; finish/error release in `flush` and in
+        // the catch paths below (the TransformStream wrappers error
+        // both sides when `transform`/`flush` throw).
+        const compressionTransformer = {
+            transform(chunk, controller) {
+                if (state.destroyed || state.finished) {
+                    throw new makeTypeError(label + " is closed");
+                }
+                let produced;
+                try {
+                    const bytes = snapshotCompressionChunk(chunk);
+                    // Re-check after snapshotting: teardown may
+                    // have run while the chunk was being copied.
+                    if (state.destroyed || state.finished) {
+                        throw new makeTypeError(label + " is closed");
+                    }
+                    const byteLength = compressionOwnByteLength(bytes);
+                    if (state.totalIn + byteLength > COMPRESSION_MAX_INPUT_BYTES) {
+                        throw new makeRangeError(label + " input exceeds the maximum size");
+                    }
+                    state.totalIn += byteLength;
+                    produced = compressionProcessChunk(state, bytes);
+                } catch (err) {
+                    const failure = compressionIsRangeError(err) || compressionIsTypeError(err)
+                        ? err
+                        : compressionCodecError(err);
+                    compressionFail(state, failure);
+                    throw failure;
+                }
+                if (
+                    produced !== null && produced !== undefined &&
+                    compressionOwnByteLength(produced) > 0
+                ) {
+                    try {
+                        controller.enqueue(produced);
+                    } catch (err) {
+                        const failure = compressionCodecError(err);
+                        compressionFail(state, failure);
+                        throw failure;
+                    }
+                }
+                return undefined;
+            },
+            flush(controller) {
+                if (state.finished) return undefined;
+                state.finished = true;
+                let tail;
+                try {
+                    tail = compressionFlush(state);
+                } catch (err) {
+                    const failure = compressionIsTypeError(err) || compressionIsRangeError(err)
+                        ? err
+                        : compressionCodecError(err);
+                    compressionFail(state, failure);
+                    throw failure;
+                }
+                destroyCompressionNative(state);
+                if (
+                    tail !== null && tail !== undefined &&
+                    compressionOwnByteLength(tail) > 0
+                ) {
+                    try {
+                        controller.enqueue(tail);
+                    } catch (err) {
+                        const failure = compressionCodecError(err);
+                        compressionFail(state, failure);
+                        throw failure;
+                    }
+                }
+                return undefined;
+            },
+        };
+        // Register the internal teardown in the module-private
+        // WeakMap BEFORE constructing the TransformStream (which
+        // consumes/deletes it) — no property on the transformer.
+        transformInternalTeardownSet(transformInternalTeardownMap, compressionTransformer, (reason) => {
+            state.destroyed = true;
+            destroyCompressionNative(state);
+            return undefined;
+        });
+        let transformStream;
+        try {
+            transformStream = new streamTransformStream(compressionTransformer, undefined, undefined);
+        } catch (err) {
+            try { transformInternalTeardownDelete(transformInternalTeardownMap, compressionTransformer); } catch { /* ignore */ }
+            destroyCompressionNative(state);
+            throw err;
+        }
+        state.readableStream = transformStream.readable;
+        state.writableStream = transformStream.writable;
+        return state;
+    }
+
+    class CompressionStream {
+        constructor(format) {
+            if (new.target === undefined) {
+                throw new makeTypeError("CompressionStream constructor requires 'new'");
+            }
+            if (arguments.length < 1) {
+                throw new makeTypeError("Failed to construct 'CompressionStream': 1 argument required, but only 0 present");
+            }
+            initCompressionStream(this, format, true, "CompressionStream");
+        }
+    }
+
+    class DecompressionStream {
+        constructor(format) {
+            if (new.target === undefined) {
+                throw new makeTypeError("DecompressionStream constructor requires 'new'");
+            }
+            if (arguments.length < 1) {
+                throw new makeTypeError("Failed to construct 'DecompressionStream': 1 argument required, but only 0 present");
+            }
+            initCompressionStream(this, format, false, "DecompressionStream");
+        }
+    }
+
+    compressionObjectDefineProperty(CompressionStream.prototype, compressionSymbolToStringTag, {
+        __proto__: null, value: "CompressionStream", writable: false, enumerable: false, configurable: true,
+    });
+    compressionObjectDefineProperty(DecompressionStream.prototype, compressionSymbolToStringTag, {
+        __proto__: null, value: "DecompressionStream", writable: false, enumerable: false, configurable: true,
+    });
+    compressionObjectDefineProperty(CompressionStream.prototype, "readable", {
+        __proto__: null,
+        configurable: true,
+        enumerable: true,
+        get() {
+            return compressionStreamStateOf(this).readableStream;
+        },
+    });
+    compressionObjectDefineProperty(CompressionStream.prototype, "writable", {
+        __proto__: null,
+        configurable: true,
+        enumerable: true,
+        get() {
+            return compressionStreamStateOf(this).writableStream;
+        },
+    });
+    compressionObjectDefineProperty(DecompressionStream.prototype, "readable", {
+        __proto__: null,
+        configurable: true,
+        enumerable: true,
+        get() {
+            return compressionStreamStateOf(this).readableStream;
+        },
+    });
+    compressionObjectDefineProperty(DecompressionStream.prototype, "writable", {
+        __proto__: null,
+        configurable: true,
+        enumerable: true,
+        get() {
+            return compressionStreamStateOf(this).writableStream;
+        },
+    });
+
     function isReadableStreamDisturbed(stream) {
         const s = getReadableState(stream);
         return s !== undefined && s.disturbed === true;
@@ -2038,6 +2802,8 @@
         TransformStream,
         TextEncoderStream,
         TextDecoderStream,
+        CompressionStream,
+        DecompressionStream,
         ByteLengthQueuingStrategy,
         CountQueuingStrategy,
     });

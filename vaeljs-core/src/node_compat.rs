@@ -7509,6 +7509,7 @@ fn zlib_stream_opts(
     max_output: Option<f64>,
     window_bits: Option<f64>,
     dictionary: Option<Vec<u8>>,
+    reject_trailing: bool,
 ) -> Result<ZlibStreamOptions, NodeOpError> {
     Ok(ZlibStreamOptions {
         level: parse_opt_signed_i32(level, "level")?,
@@ -7517,6 +7518,7 @@ fn zlib_stream_opts(
         max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
         window_bits: parse_opt_nonneg_u32(window_bits, "windowBits")?,
         dictionary,
+        reject_trailing,
     })
 }
 
@@ -7693,10 +7695,30 @@ fn op_node_zlib_stream_create<'s, 'i>(
     max_output: Option<f64>,
     window_bits: Option<f64>,
     dictionary: v8::Local<'s, v8::Value>,
+    strict_trailing: Option<f64>,
 ) -> Result<u32, NodeOpError> {
     let kind = ZlibStreamKind::parse(&kind).map_err(NodeOpError::from_core)?;
     let dictionary = read_opt_dictionary(scope, state, dictionary)?;
-    let opts = zlib_stream_opts(level, quality, lgwin, max_output, window_bits, dictionary)?;
+    let reject_trailing = match strict_trailing {
+        None => false,
+        Some(0.0) => false,
+        Some(1.0) => true,
+        Some(_) => {
+            return Err(NodeOpError::range_err(
+                Some("ERR_OUT_OF_RANGE"),
+                "strictTrailing must be 0 or 1",
+            ));
+        }
+    };
+    let opts = zlib_stream_opts(
+        level,
+        quality,
+        lgwin,
+        max_output,
+        window_bits,
+        dictionary,
+        reject_trailing,
+    )?;
     state
         .borrow_mut::<ZlibStreamTable>()
         .create(kind, opts)
@@ -9837,6 +9859,8 @@ const STREAM_WEB_EXPORTS: &[FastStaticString] = &[
     ascii_str!("ReadableStreamBYOBReader"),
     ascii_str!("TextEncoderStream"),
     ascii_str!("TextDecoderStream"),
+    ascii_str!("CompressionStream"),
+    ascii_str!("DecompressionStream"),
 ];
 
 const STREAM_CONSUMERS_EXPORTS: &[FastStaticString] = &[
@@ -11418,6 +11442,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         osTmpdir: ops.op_node_os_tmpdir,
         osHostname: ops.op_node_os_hostname,
         osAvailableParallelism: ops.op_node_os_available_parallelism,
+        navigatorUserAgent: {navigator_user_agent:?},
         osRelease: ops.op_node_os_release,
         osDevNull: ops.op_node_os_dev_null,
         osUserInfo: ops.op_node_os_user_info,
@@ -11697,7 +11722,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         zlibZstdDecompressSync: (b, maxOut, windowLogMax) => ops.op_node_zlib_zstd_decompress_sync(b, maxOut, windowLogMax),
         zlibZstdCompressAsync: (b, level, maxOut) => ops.op_node_zlib_zstd_compress_async(rejectSab(b), level, maxOut),
         zlibZstdDecompressAsync: (b, maxOut, windowLogMax) => ops.op_node_zlib_zstd_decompress_async(rejectSab(b), maxOut, windowLogMax),
-        zlibStreamCreate: (kind, level, quality, lgwin, maxOut, winBits, dict) => ops.op_node_zlib_stream_create(kind, level, quality, lgwin, maxOut, winBits, dict),
+        zlibStreamCreate: (kind, level, quality, lgwin, maxOut, winBits, dict, strict) => ops.op_node_zlib_stream_create(kind, level, quality, lgwin, maxOut, winBits, dict, strict),
         zlibStreamWrite: (id, chunk) => ops.op_node_zlib_stream_write(id, chunk),
         zlibStreamFinish: (id) => ops.op_node_zlib_stream_finish(id),
         zlibStreamFlush: (id, kind) => ops.op_node_zlib_stream_flush(id, kind),
@@ -12027,6 +12052,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     return root;
 }})
 "#,
+                navigator_user_agent = concat!("VaelJS/", env!("CARGO_PKG_VERSION")),
                 factory = vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE,
                 web_platform = crate::web_platform::bootstrap(allow_web_crypto),
                 cjs_hook = "",

@@ -756,6 +756,8 @@ const STREAM_WEB_EXPORTS: &[&str] = &[
     "ReadableStreamBYOBReader",
     "TextEncoderStream",
     "TextDecoderStream",
+    "CompressionStream",
+    "DecompressionStream",
 ];
 const STREAM_CONSUMERS_EXPORTS: &[&str] =
     &["arrayBuffer", "blob", "buffer", "bytes", "json", "text"];
@@ -5423,6 +5425,7 @@ fn parse_zlib_opt_u32<'js>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn zlib_stream_opts_from_js<'js>(
     ctx: &Ctx<'js>,
     level: Opt<Value<'js>>,
@@ -5431,7 +5434,21 @@ fn zlib_stream_opts_from_js<'js>(
     max_output: Opt<Value<'js>>,
     window_bits: Opt<Value<'js>>,
     dictionary: Opt<Value<'js>>,
+    strict_trailing: Opt<Value<'js>>,
 ) -> Result<ZlibStreamOptions> {
+    let reject_trailing = match strict_trailing.0 {
+        None => false,
+        Some(v) if v.is_undefined() || v.is_null() => false,
+        Some(v) if v.as_bool() == Some(true) => true,
+        Some(v) if v.as_bool() == Some(false) => false,
+        Some(v) => match v.as_number() {
+            Some(0.0) => false,
+            Some(1.0) => true,
+            _ => {
+                return Err(Exception::throw_type(ctx, "strictTrailing must be 0 or 1"));
+            }
+        },
+    };
     Ok(ZlibStreamOptions {
         level: parse_zlib_level_signed(ctx, level)?,
         quality: parse_zlib_opt_u32(ctx, quality, "quality")?,
@@ -5439,6 +5456,7 @@ fn zlib_stream_opts_from_js<'js>(
         max_output: parse_zlib_max_output(ctx, max_output)?,
         window_bits: parse_zlib_opt_u32(ctx, window_bits, "windowBits")?,
         dictionary: parse_zlib_dictionary(ctx, dictionary)?,
+        reject_trailing,
     })
 }
 
@@ -5528,6 +5546,7 @@ fn host_zlib_stream_create<'js>(
         opt_at(3),
         opt_at(4),
         opt_at(5),
+        opt_at(6),
     )?;
     with_zlib_table(&ctx, |table| table.create(parsed, opts))
 }
@@ -10895,6 +10914,10 @@ pub(super) fn install<'js>(
     host.set(
         "osAvailableParallelism",
         Function::new(ctx.clone(), host_os_available_parallelism)?,
+    )?;
+    host.set(
+        "navigatorUserAgent",
+        concat!("VaelJS/", env!("CARGO_PKG_VERSION")),
     )?;
     host.set("osRelease", Function::new(ctx.clone(), host_os_release)?)?;
     host.set("osDevNull", Function::new(ctx.clone(), host_os_dev_null)?)?;

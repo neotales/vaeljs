@@ -877,6 +877,79 @@ declare module "node:stream/web" {
   }
 
   /**
+   * Compression format accepted by `CompressionStream` and `DecompressionStream`.
+   *
+   * @since 0.0.0-alpha.23
+   */
+  export type CompressionFormat = "gzip" | "deflate" | "deflate-raw";
+
+  /**
+   * WHATWG compression transform pair: write uncompressed bytes, read compressed bytes.
+   *
+   * @example
+   * ```ts
+   * import { CompressionStream } from "node:stream/web";
+   *
+   * const stream = new CompressionStream("gzip");
+   * console.log(stream instanceof CompressionStream);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  export class CompressionStream {
+    /** Compressed byte output stream. @since 0.0.0-alpha.23 */
+    readonly readable: ReadableStream<Uint8Array>;
+    /** Uncompressed `BufferSource` input stream. @since 0.0.0-alpha.23 */
+    readonly writable: WritableStream<ArrayBufferView | ArrayBuffer>;
+    /**
+     * Create a compression transform pair for `format`.
+     *
+     * @param format Compression format (`"gzip"`, `"deflate"`, or `"deflate-raw"`).
+     * @example
+     * ```ts
+     * import { CompressionStream } from "node:stream/web";
+     *
+     * const stream = new CompressionStream("deflate");
+     * console.log(typeof stream.writable.getWriter);
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    constructor(format: CompressionFormat);
+  }
+
+  /**
+   * WHATWG decompression transform pair: write compressed bytes, read uncompressed bytes.
+   *
+   * @example
+   * ```ts
+   * import { DecompressionStream } from "node:stream/web";
+   *
+   * const stream = new DecompressionStream("gzip");
+   * console.log(stream instanceof DecompressionStream);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  export class DecompressionStream {
+    /** Decompressed byte output stream. @since 0.0.0-alpha.23 */
+    readonly readable: ReadableStream<Uint8Array>;
+    /** Compressed `BufferSource` input stream. @since 0.0.0-alpha.23 */
+    readonly writable: WritableStream<ArrayBufferView | ArrayBuffer>;
+    /**
+     * Create a decompression transform pair for `format`.
+     *
+     * @param format Compression format (`"gzip"`, `"deflate"`, or `"deflate-raw"`).
+     * @example
+     * ```ts
+     * import { DecompressionStream } from "node:stream/web";
+     *
+     * const stream = new DecompressionStream("deflate-raw");
+     * console.log(typeof stream.readable.getReader);
+     * ```
+     * @since 0.0.0-alpha.23
+     */
+    constructor(format: CompressionFormat);
+  }
+
+  /**
    * Queuing strategy measuring chunk size via `chunk.byteLength`.
    *
    * @since 0.0.0-alpha.2
@@ -984,6 +1057,10 @@ declare module "node:stream/web" {
     TextEncoderStream: typeof TextEncoderStream;
     /** Decoding transform stream. @since 0.0.0-alpha.23 */
     TextDecoderStream: typeof TextDecoderStream;
+    /** Compression transform pair. @since 0.0.0-alpha.23 */
+    CompressionStream: typeof CompressionStream;
+    /** Decompression transform pair. @since 0.0.0-alpha.23 */
+    DecompressionStream: typeof DecompressionStream;
   };
   /**
    * Default export object providing all `node:stream/web` classes.

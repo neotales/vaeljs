@@ -44,6 +44,30 @@ function installWebGlobals(nodeModules) {
     // `Symbol.iterator` lookups could be hijacked by guest code.
     const bootObjectFreeze = Object.freeze;
     const bootSymbolIterator = Symbol.iterator;
+    const bootSymbolToStringTag = Symbol.toStringTag;
+    const bootErrorCtor = Error;
+    const bootErrorPrototype = Error.prototype;
+    const bootIsPrototypeOf = fnCall.bind(Object.prototype.isPrototypeOf);
+    const bootMathTrunc = Math.trunc;
+    const bootBooleanCtor = Boolean;
+    // Boot-captured console for the non-recursive `reportError`
+    // fallback: the console object (and its initial `error` fn) are
+    // captured at install time, before guest code can replace the
+    // `console` global, so nested reports still reach a real sink.
+    let bootConsoleObject = null;
+    let bootConsoleErrorFn = null;
+    try {
+        const con = globalThis.console;
+        if (con !== null && con !== undefined && (typeof con === "object" || typeof con === "function")) {
+            bootConsoleObject = con;
+            if (typeof con.error === "function") {
+                bootConsoleErrorFn = con.error;
+            }
+        }
+    } catch (_err) {
+        bootConsoleObject = null;
+        bootConsoleErrorFn = null;
+    }
 
     function defineData(target, key, value) {
         // Null-prototype descriptor literal: a polluted
@@ -145,6 +169,14 @@ function installWebGlobals(nodeModules) {
     }
 
     const webBag = readModule("__vaelWebGlobals");
+    // Host-supplied `navigator` metadata and the private `node:process`
+    // object (for `reportError` uncaught-exception routing when the
+    // opt-in `process` global is absent). Read only through the frozen
+    // private bag handed to this installer by the host, never through a
+    // mutable global.
+    const navigatorUserAgentBag = readExport(webBag, "navigatorUserAgent");
+    const navigatorConcurrencyBag = readExport(webBag, "navigatorHardwareConcurrency");
+    const reportProcessBag = readExport(webBag, "nodeProcess");
 
     const bufferMod = readModule("node:buffer");
     const bufferCtor = readExport(bufferMod, "Buffer");
@@ -221,10 +253,13 @@ function installWebGlobals(nodeModules) {
         perfMod = getBuiltinForGlobals("node:perf_hooks") ?? undefined;
     }
     defineReplaceable("performance", readExport(perfMod, "performance"), true);
+    installExport(perfMod, "Performance", false);
     installExport(perfMod, "PerformanceEntry", false);
     installExport(perfMod, "PerformanceMark", false);
     installExport(perfMod, "PerformanceMeasure", false);
     installExport(perfMod, "PerformanceObserver", false);
+    installExport(perfMod, "PerformanceObserverEntryList", false);
+    installExport(perfMod, "PerformanceResourceTiming", false);
 
     const streamWebMod = readModule("node:stream/web");
     installExport(streamWebMod, "ReadableStream", false);
@@ -237,6 +272,8 @@ function installWebGlobals(nodeModules) {
     installExport(streamWebMod, "TransformStreamDefaultController", false);
     installExport(streamWebMod, "TextEncoderStream", false);
     installExport(streamWebMod, "TextDecoderStream", false);
+    installExport(streamWebMod, "CompressionStream", false);
+    installExport(streamWebMod, "DecompressionStream", false);
     installExport(streamWebMod, "ByteLengthQueuingStrategy", false);
     installExport(streamWebMod, "CountQueuingStrategy", false);
 
@@ -538,6 +575,234 @@ function installWebGlobals(nodeModules) {
             });
         }
     }
+
+    // WHATWG `ErrorEvent` / `CloseEvent`: Web IDL dictionary conversion
+    // reads every member (including the inherited `EventInit` flags)
+    // exactly once, by ordinary property lookup, BEFORE `super` runs, so
+    // a throwing getter cannot leave a half-initialised event reachable
+    // and a TOCTOU getter cannot smuggle a second value through. State
+    // lives in a WeakMap behind readonly prototype getters, matching
+    // `MessageEvent` below.
+    function webIdlDictionary(init, name) {
+        // An omitted dictionary is a null-prototype record: member
+        // reads must never consult a (possibly polluted)
+        // `Object.prototype`, so `new ErrorEvent("error")` ignores
+        // planted `message`/`code`/flag fields. A provided init is
+        // read by ordinary lookup, exactly once per member.
+        const opts = init === null || init === undefined ? { __proto__: null } : init;
+        if (typeof opts !== "object" && typeof opts !== "function") {
+            throw new TypeError(name + " init must be an object");
+        }
+        return opts;
+    }
+
+    function webIdlStringField(value, field, name) {
+        if (value === undefined) {
+            return "";
+        }
+        if (typeof value === "symbol") {
+            throw new TypeError(name + "." + field + " must be a string");
+        }
+        return stringCoerce(value);
+    }
+
+    function webIdlUnsignedField(value, modulus) {
+        // Web IDL unsigned conversions reject BigInt instead of
+        // silently coercing it through `Number(...)`. Unary `+value`
+        // runs ECMAScript `ToNumber`: it throws `TypeError` for a
+        // primitive BigInt, a boxed `Object(1n)`, and an object whose
+        // `Symbol.toPrimitive` returns a BigInt — all of which the
+        // `Number(...)` constructor would accept. (Web IDL requires
+        // the `ToNumber` path here, not the `Number` constructor.)
+        const n = +value;
+        if (n !== n || n === Infinity || n === -Infinity) {
+            return 0;
+        }
+        let result = bootMathTrunc(n) % modulus;
+        if (result < 0) {
+            result += modulus;
+        }
+        return result === 0 ? 0 : result;
+    }
+
+    function readEventInitFlags(opts) {
+        return {
+            __proto__: null,
+            bubbles: bootBooleanCtor(opts.bubbles),
+            cancelable: bootBooleanCtor(opts.cancelable),
+            composed: bootBooleanCtor(opts.composed),
+        };
+    }
+
+    const errorEventState = new makeWeakMap();
+
+    function errorEventRecord(event) {
+        const record = weakMapHas(errorEventState, event) === true
+            ? weakMapGet(errorEventState, event)
+            : undefined;
+        if (record === undefined) {
+            throw new TypeError("Illegal invocation: object is not an ErrorEvent");
+        }
+        return record;
+    }
+
+    class ErrorEvent extends Event {
+        constructor(type, init) {
+            if (new.target === undefined) {
+                throw new TypeError("ErrorEvent constructor requires 'new'");
+            }
+            if (arguments.length < 1) {
+                throw new TypeError("ErrorEvent constructor: 1 argument required, but only 0 present");
+            }
+            const opts = webIdlDictionary(init, "ErrorEventInit");
+            // Web IDL reads dictionary members in lexicographic
+            // order per inheritance level: base `EventInit` flags
+            // first (`bubbles`, `cancelable`, `composed`), then
+            // `ErrorEventInit` (`colno`, `error`, `filename`,
+            // `lineno`, `message`). The already-read flags are
+            // passed to `super`, never re-read from `opts`.
+            const flags = readEventInitFlags(opts);
+            const rawColno = opts.colno;
+            const colno = rawColno === undefined ? 0 : webIdlUnsignedField(rawColno, 4294967296);
+            const rawError = opts.error;
+            const error = rawError === undefined ? null : rawError;
+            const filename = webIdlStringField(opts.filename, "filename", "ErrorEventInit");
+            const rawLineno = opts.lineno;
+            const lineno = rawLineno === undefined ? 0 : webIdlUnsignedField(rawLineno, 4294967296);
+            const message = webIdlStringField(opts.message, "message", "ErrorEventInit");
+            super(type, flags);
+            weakMapSet(errorEventState, this, {
+                __proto__: null,
+                message: message,
+                filename: filename,
+                lineno: lineno,
+                colno: colno,
+                error: error,
+            });
+        }
+    }
+
+    Object.defineProperties(ErrorEvent.prototype, {
+        message: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return errorEventRecord(this).message;
+            },
+        },
+        filename: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return errorEventRecord(this).filename;
+            },
+        },
+        lineno: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return errorEventRecord(this).lineno;
+            },
+        },
+        colno: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return errorEventRecord(this).colno;
+            },
+        },
+        error: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return errorEventRecord(this).error;
+            },
+        },
+    });
+    defineProperty(ErrorEvent.prototype, bootSymbolToStringTag, {
+        __proto__: null,
+        value: "ErrorEvent",
+        writable: false,
+        enumerable: false,
+        configurable: true,
+    });
+
+    const closeEventState = new makeWeakMap();
+
+    function closeEventRecord(event) {
+        const record = weakMapHas(closeEventState, event) === true
+            ? weakMapGet(closeEventState, event)
+            : undefined;
+        if (record === undefined) {
+            throw new TypeError("Illegal invocation: object is not a CloseEvent");
+        }
+        return record;
+    }
+
+    class CloseEvent extends Event {
+        constructor(type, init) {
+            if (new.target === undefined) {
+                throw new TypeError("CloseEvent constructor requires 'new'");
+            }
+            if (arguments.length < 1) {
+                throw new TypeError("CloseEvent constructor: 1 argument required, but only 0 present");
+            }
+            const opts = webIdlDictionary(init, "CloseEventInit");
+            // Lexicographic per level: base `EventInit` flags first,
+            // then `CloseEventInit` (`code`, `reason`, `wasClean`).
+            const flags = readEventInitFlags(opts);
+            const rawCode = opts.code;
+            const code = rawCode === undefined ? 0 : webIdlUnsignedField(rawCode, 65536);
+            const reason = webIdlStringField(opts.reason, "reason", "CloseEventInit");
+            const wasClean = bootBooleanCtor(opts.wasClean);
+            super(type, flags);
+            weakMapSet(closeEventState, this, {
+                __proto__: null,
+                wasClean: wasClean,
+                code: code,
+                reason: reason,
+            });
+        }
+    }
+
+    Object.defineProperties(CloseEvent.prototype, {
+        wasClean: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return closeEventRecord(this).wasClean;
+            },
+        },
+        code: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return closeEventRecord(this).code;
+            },
+        },
+        reason: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return closeEventRecord(this).reason;
+            },
+        },
+    });
+    defineProperty(CloseEvent.prototype, bootSymbolToStringTag, {
+        __proto__: null,
+        value: "CloseEvent",
+        writable: false,
+        enumerable: false,
+        configurable: true,
+    });
 
     // WHATWG `MessageEvent`: `data`/`origin`/`lastEventId`/`source`/`ports`
     // live in a WeakMap and are exposed through prototype getters (matching
@@ -999,7 +1264,61 @@ function installWebGlobals(nodeModules) {
         }
     }
 
+    // Re-entrancy depth for `reportError` (declared below): while an
+    // error report is dispatching, listener exceptions raised by that
+    // dispatch must not queue a fresh report (which would dispatch
+    // again and loop microtasks forever).
+    let reportErrorDepth = 0;
+
+    // Non-recursive fallback for errors raised *while* a report is
+    // in flight (a nested `reportError(inner)`, or an `error`
+    // listener throwing during the outer dispatch): the nested
+    // error must not vanish silently, but routing it through
+    // `dispatchEvent`/`process.emit` again would recurse. It goes
+    // straight to the boot-captured console's `error` fn instead,
+    // under a hard depth guard (a hostile `console.error` that
+    // re-enters `reportError` bottoms out at the guard), and never
+    // throws.
+    let reportErrorFallbackDepth = 0;
+    const REPORT_ERROR_FALLBACK_MAX_DEPTH = 8;
+
+    function reportErrorFallback(error) {
+        if (reportErrorFallbackDepth >= REPORT_ERROR_FALLBACK_MAX_DEPTH) {
+            return;
+        }
+        reportErrorFallbackDepth += 1;
+        try {
+            const con = bootConsoleObject;
+            if (con === null) {
+                return;
+            }
+            let fn = null;
+            try {
+                const current = con.error;
+                if (typeof current === "function") {
+                    fn = current;
+                }
+            } catch (_err) {
+                fn = null;
+            }
+            if (fn === null) {
+                fn = bootConsoleErrorFn;
+            }
+            if (fn !== null) {
+                reflectApply(fn, con, [listenerErrorText(error)]);
+            }
+        } catch (_err) {
+            // The fallback sink is best-effort and must never throw.
+        } finally {
+            reportErrorFallbackDepth -= 1;
+        }
+    }
+
     function reportListenerException(error) {
+        if (reportErrorDepth > 0) {
+            reportErrorFallback(error);
+            return;
+        }
         const report = function reportListenerExceptionNow() {
             try {
                 const reporter = globalThis.reportError;
@@ -1259,6 +1578,260 @@ function installWebGlobals(nodeModules) {
         }
     }
 
+    // WinterTC / Node 26 `Navigator`: a single host-created instance
+    // branded through a WeakMap. User code cannot construct it
+    // (`Illegal constructor`), and forged receivers
+    // (`Object.create(Navigator.prototype)`) fail every getter's brand
+    // check. `userAgent` / `hardwareConcurrency` arrive from the host
+    // through the private web bag (`navigatorUserAgent` /
+    // `navigatorHardwareConcurrency`, sourced from
+    // `env!("CARGO_PKG_VERSION")` and `available_parallelism()` in
+    // Rust); fallbacks keep private-namespace installs well-formed.
+    const navigatorState = new makeWeakMap();
+    const navigatorLanguages = bootObjectFreeze(["en-US"]);
+    let navigatorUserAgentValue = "VaelJS/0.0.0";
+    if (typeof navigatorUserAgentBag === "string" && navigatorUserAgentBag.length > 0) {
+        navigatorUserAgentValue = navigatorUserAgentBag;
+    } else {
+        try {
+            const procMod = readModule("node:process");
+            const versions = procMod !== null && procMod !== undefined && (typeof procMod === "object" || typeof procMod === "function")
+                ? procMod.versions
+                : undefined;
+            const vaelVersion = versions !== null && versions !== undefined && typeof versions === "object"
+                ? versions.vaeljs
+                : undefined;
+            if (typeof vaelVersion === "string" && vaelVersion.length > 0) {
+                navigatorUserAgentValue = "VaelJS/" + vaelVersion;
+            }
+        } catch (_err) {
+            // Keep the generic fallback agent.
+        }
+    }
+    let navigatorHardwareConcurrencyValue = 1;
+    if (
+        typeof navigatorConcurrencyBag === "number" &&
+        navigatorConcurrencyBag === navigatorConcurrencyBag &&
+        navigatorConcurrencyBag !== Infinity &&
+        bootMathTrunc(navigatorConcurrencyBag) === navigatorConcurrencyBag &&
+        navigatorConcurrencyBag >= 1
+    ) {
+        navigatorHardwareConcurrencyValue = navigatorConcurrencyBag;
+    }
+
+    function navigatorRecord(nav) {
+        const record = weakMapHas(navigatorState, nav) === true
+            ? weakMapGet(navigatorState, nav)
+            : undefined;
+        if (record === undefined) {
+            throw new TypeError("Illegal invocation: object is not a Navigator");
+        }
+        return record;
+    }
+
+    class Navigator {
+        constructor() {
+            throw new TypeError("Illegal constructor");
+        }
+    }
+
+    Object.defineProperties(Navigator.prototype, {
+        userAgent: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return navigatorRecord(this).userAgent;
+            },
+        },
+        hardwareConcurrency: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return navigatorRecord(this).hardwareConcurrency;
+            },
+        },
+        language: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return navigatorRecord(this).language;
+            },
+        },
+        languages: {
+            __proto__: null,
+            configurable: true,
+            enumerable: true,
+            get() {
+                return navigatorRecord(this).languages;
+            },
+        },
+    });
+    defineProperty(Navigator.prototype, bootSymbolToStringTag, {
+        __proto__: null,
+        value: "Navigator",
+        writable: false,
+        enumerable: false,
+        configurable: true,
+    });
+
+    const navigatorObject = Object.create(Navigator.prototype);
+    weakMapSet(navigatorState, navigatorObject, {
+        __proto__: null,
+        userAgent: navigatorUserAgentValue,
+        hardwareConcurrency: navigatorHardwareConcurrencyValue,
+        language: "en-US",
+        languages: navigatorLanguages,
+    });
+
+    // Private `node:process` routing for `reportError`: the emit
+    // function is captured once at install time from the frozen web
+    // bag, so guest replacement of `globalThis.process` (absent by
+    // default, opt-in with `--node-globals`) cannot redirect or break
+    // uncaught-exception delivery.
+    function resolveReportProcessObject(mod) {
+        if (mod === null || mod === undefined || (typeof mod !== "object" && typeof mod !== "function")) {
+            return null;
+        }
+        try {
+            if (typeof mod.emit === "function") {
+                return mod;
+            }
+            const fallback = mod.default;
+            if (
+                fallback !== null && fallback !== undefined &&
+                (typeof fallback === "object" || typeof fallback === "function") &&
+                typeof fallback.emit === "function"
+            ) {
+                return fallback;
+            }
+        } catch (_err) {
+            return null;
+        }
+        return null;
+    }
+    const reportProcessObject = resolveReportProcessObject(reportProcessBag);
+    let reportProcessEmit = null;
+    try {
+        if (reportProcessObject !== null) {
+            reportProcessEmit = reportProcessObject.emit;
+        }
+    } catch (_err) {
+        reportProcessEmit = null;
+    }
+
+    // HTML / WinterTC `reportError(e)`: requires exactly the one
+    // argument (0 arguments is a `TypeError`; `undefined` is a valid
+    // reported value). Dispatches a cancelable `ErrorEvent` of type
+    // `"error"` on `globalThis` when a `dispatchEvent` is installed;
+    // otherwise routes to the host `uncaughtException` channel, and
+    // finally to `console.error`. Reporting never throws (other than
+    // the argument-count `TypeError`) and never re-enters itself.
+    function reportError(error) {
+        if (arguments.length < 1) {
+            throw new TypeError("Failed to execute 'reportError': 1 argument required, but only 0 present");
+        }
+        if (reportErrorDepth > 0) {
+            // Nested report while an outer report is dispatching:
+            // do not drop it and do not recurse into dispatch;
+            // route it to the bounded console fallback.
+            reportErrorFallback(error);
+            return undefined;
+        }
+        reportErrorDepth += 1;
+        try {
+            let message = "";
+            try {
+                if (error !== null && error !== undefined && bootIsPrototypeOf(bootErrorPrototype, error)) {
+                    const rawMessage = error.message;
+                    message = rawMessage === undefined ? "" : stringCoerce(rawMessage);
+                } else if (typeof error === "string") {
+                    message = error;
+                } else if (error !== null && error !== undefined) {
+                    message = stringCoerce(error);
+                }
+            } catch (_err) {
+                message = "";
+            }
+            let handled = false;
+            let event = null;
+            try {
+                event = new ErrorEvent("error", {
+                    __proto__: null,
+                    message: message,
+                    filename: "",
+                    lineno: 0,
+                    colno: 0,
+                    error: error === undefined ? null : error,
+                    cancelable: true,
+                });
+                if (error === undefined) {
+                    const record = weakMapHas(errorEventState, event) === true
+                        ? weakMapGet(errorEventState, event)
+                        : undefined;
+                    if (record !== undefined) {
+                        record.error = undefined;
+                    }
+                }
+            } catch (_err) {
+                event = null;
+            }
+            if (event !== null) {
+                try {
+                    const dispatch = globalThis.dispatchEvent;
+                    if (typeof dispatch === "function") {
+                        const result = reflectApply(dispatch, globalThis, [event]);
+                        handled = result === false;
+                    }
+                } catch (_err) {
+                    handled = false;
+                }
+            }
+            if (!handled && reportProcessEmit !== null && reportProcessObject !== null) {
+                try {
+                    if (reflectApply(reportProcessEmit, reportProcessObject, ["uncaughtException", error]) === true) {
+                        handled = true;
+                    }
+                } catch (_err) {
+                    // A throwing uncaught handler must not make
+                    // `reportError` itself throw.
+                }
+            }
+            if (!handled) {
+                try {
+                    const proc = globalThis.process;
+                    if (
+                        proc !== null && proc !== undefined &&
+                        (typeof proc === "object" || typeof proc === "function") &&
+                        typeof proc.emit === "function" &&
+                        proc !== reportProcessObject
+                    ) {
+                        if (reflectApply(proc.emit, proc, ["uncaughtException", error]) === true) {
+                            handled = true;
+                        }
+                    }
+                } catch (_err) {
+                    // Fall through to console reporting.
+                }
+            }
+            if (!handled) {
+                try {
+                    const con = globalThis.console;
+                    if (con !== null && con !== undefined && typeof con.error === "function") {
+                        reflectApply(con.error, con, [listenerErrorText(error)]);
+                    }
+                } catch (_err) {
+                    // Reporting is best-effort and must never throw.
+                }
+            }
+        } finally {
+            reportErrorDepth -= 1;
+        }
+        return undefined;
+    }
+
     const bindAbortFn = readExport(webBag, "bindAbort");
     if (typeof bindAbortFn === "function") {
         bindAbortFn(AbortSignal, AbortController, addAbortAlgorithm, removeAbortAlgorithm);
@@ -1266,6 +1839,8 @@ function installWebGlobals(nodeModules) {
 
     defineGlobal("Event", Event, false);
     defineGlobal("CustomEvent", CustomEvent, false);
+    defineGlobal("ErrorEvent", ErrorEvent, false);
+    defineGlobal("CloseEvent", CloseEvent, false);
     defineGlobal("MessageEvent", MessageEvent, false);
     // One-time private sink for `channels.js`: stored exactly once into
     // the holder object that only the (frozen) private web bag and the
@@ -1296,6 +1871,9 @@ function installWebGlobals(nodeModules) {
     defineGlobal("EventTarget", EventTarget, false);
     defineGlobal("AbortSignal", AbortSignal, false);
     defineGlobal("AbortController", AbortController, false);
+    defineGlobal("Navigator", Navigator, false);
+    defineGlobal("navigator", navigatorObject, true);
+    defineGlobal("reportError", reportError, true);
 
     const STRUCTURED_CLONE_MAX_DEPTH = 100;
     const STRUCTURED_CLONE_MAX_NODES = 65536;

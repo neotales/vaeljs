@@ -920,6 +920,55 @@ interface TextDecoderStreamConstructor {
   readonly prototype: TextDecoderStream;
 }
 
+/** Compression format accepted by `CompressionStream` and `DecompressionStream`. @since 0.0.0-alpha.23 */
+type CompressionFormat = "gzip" | "deflate" | "deflate-raw";
+
+/** WHATWG compression transform pair: write uncompressed bytes, read compressed bytes. @since 0.0.0-alpha.23 */
+interface CompressionStream {
+  /** Compressed byte output stream. @since 0.0.0-alpha.23 */
+  readonly readable: ReadableStream<Uint8Array>;
+  /** Uncompressed `BufferSource` input stream. @since 0.0.0-alpha.23 */
+  readonly writable: WritableStream<ArrayBufferView | ArrayBuffer>;
+}
+
+/** Constructor interface for `CompressionStream`. @since 0.0.0-alpha.23 */
+interface CompressionStreamConstructor {
+  /**
+   * Construct a new `CompressionStream` instance for `format`.
+   *
+   * @example
+   * ```ts
+   * const item = new CompressionStream("gzip");
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  new (format: CompressionFormat): CompressionStream;
+  readonly prototype: CompressionStream;
+}
+
+/** WHATWG decompression transform pair: write compressed bytes, read uncompressed bytes. @since 0.0.0-alpha.23 */
+interface DecompressionStream {
+  /** Decompressed byte output stream. @since 0.0.0-alpha.23 */
+  readonly readable: ReadableStream<Uint8Array>;
+  /** Compressed `BufferSource` input stream. @since 0.0.0-alpha.23 */
+  readonly writable: WritableStream<ArrayBufferView | ArrayBuffer>;
+}
+
+/** Constructor interface for `DecompressionStream`. @since 0.0.0-alpha.23 */
+interface DecompressionStreamConstructor {
+  /**
+   * Construct a new `DecompressionStream` instance for `format`.
+   *
+   * @example
+   * ```ts
+   * const item = new DecompressionStream("gzip");
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  new (format: CompressionFormat): DecompressionStream;
+  readonly prototype: DecompressionStream;
+}
+
 /** Queuing strategy measuring chunk `byteLength`. @since 0.0.0-alpha.14 */
 interface ByteLengthQueuingStrategy extends QueuingStrategy<{ byteLength: number }> {
   /** Desired byte high-water mark. @since 0.0.0-alpha.14 */
@@ -2030,6 +2079,84 @@ interface MessageEventConstructor {
   readonly prototype: MessageEvent;
 }
 
+/** Initialization options accepted by `new ErrorEvent(type, init)`. @since 0.0.0-alpha.23 */
+interface ErrorEventInit extends EventInit {
+  /** Human-readable error message (defaults to `""`). @since 0.0.0-alpha.23 */
+  message?: string;
+  /** Source file that raised the error (defaults to `""`). @since 0.0.0-alpha.23 */
+  filename?: string;
+  /** Line number that raised the error (unsigned long, defaults to `0`). @since 0.0.0-alpha.23 */
+  lineno?: number;
+  /** Column number that raised the error (unsigned long, defaults to `0`). @since 0.0.0-alpha.23 */
+  colno?: number;
+  /** Thrown value associated with the event (defaults to `null`). @since 0.0.0-alpha.23 */
+  error?: any;
+}
+
+/** Error event carrying message, location, and thrown-value fields. @since 0.0.0-alpha.23 */
+interface ErrorEvent extends Event {
+  /** Human-readable error message. @since 0.0.0-alpha.23 */
+  readonly message: string;
+  /** Source file that raised the error. @since 0.0.0-alpha.23 */
+  readonly filename: string;
+  /** Line number that raised the error. @since 0.0.0-alpha.23 */
+  readonly lineno: number;
+  /** Column number that raised the error. @since 0.0.0-alpha.23 */
+  readonly colno: number;
+  /** Thrown value associated with the event. @since 0.0.0-alpha.23 */
+  readonly error: any;
+}
+
+/** Constructor interface for `ErrorEvent`. @since 0.0.0-alpha.23 */
+interface ErrorEventConstructor {
+  /**
+   * Construct a new `ErrorEvent` instance.
+   *
+   * @example
+   * ```ts
+   * const item = new ErrorEvent("error", { message: "boom" });
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  new (type: string, eventInitDict?: ErrorEventInit): ErrorEvent;
+  readonly prototype: ErrorEvent;
+}
+
+/** Initialization options accepted by `new CloseEvent(type, init)`. @since 0.0.0-alpha.23 */
+interface CloseEventInit extends EventInit {
+  /** Whether the connection closed cleanly (defaults to `false`). @since 0.0.0-alpha.23 */
+  wasClean?: boolean;
+  /** Close code (unsigned short, defaults to `0`). @since 0.0.0-alpha.23 */
+  code?: number;
+  /** Human-readable close reason (defaults to `""`). @since 0.0.0-alpha.23 */
+  reason?: string;
+}
+
+/** Event dispatched when a connection closes. @since 0.0.0-alpha.23 */
+interface CloseEvent extends Event {
+  /** Whether the connection closed cleanly. @since 0.0.0-alpha.23 */
+  readonly wasClean: boolean;
+  /** Close code. @since 0.0.0-alpha.23 */
+  readonly code: number;
+  /** Human-readable close reason. @since 0.0.0-alpha.23 */
+  readonly reason: string;
+}
+
+/** Constructor interface for `CloseEvent`. @since 0.0.0-alpha.23 */
+interface CloseEventConstructor {
+  /**
+   * Construct a new `CloseEvent` instance.
+   *
+   * @example
+   * ```ts
+   * const item = new CloseEvent("close", { code: 1000, reason: "done" });
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  new (type: string, eventInitDict?: CloseEventInit): CloseEvent;
+  readonly prototype: CloseEvent;
+}
+
 /** Event listener function or object implementing `handleEvent()`. @since 0.0.0-alpha.14 */
 type EventListener = ((evt: Event) => void) | { handleEvent(object: Event): void };
 
@@ -2717,6 +2844,34 @@ interface VaelTimerHandle {
   refresh(): this;
 }
 
+/** Runtime identity and parallelism information exposed on `globalThis.navigator`. @since 0.0.0-alpha.23 */
+interface Navigator {
+  /** Runtime agent string (`"VaelJS/<version>"`). @since 0.0.0-alpha.23 */
+  readonly userAgent: string;
+  /** Logical CPU count available to this runtime (positive integer). @since 0.0.0-alpha.23 */
+  readonly hardwareConcurrency: number;
+  /** Preferred language (`"en-US"`). @since 0.0.0-alpha.23 */
+  readonly language: string;
+  /** Preferred languages (`["en-US"]`, frozen). @since 0.0.0-alpha.23 */
+  readonly languages: readonly string[];
+  /** `Object.prototype.toString` tag (`"Navigator"`). @since 0.0.0-alpha.23 */
+  readonly [Symbol.toStringTag]: "Navigator";
+}
+
+/** Constructor interface for `Navigator`. Non-constructible directly; accessed via `globalThis.navigator`. @since 0.0.0-alpha.23 */
+interface NavigatorConstructor {
+  /**
+   * Prototype object for `globalThis.navigator`.
+   *
+   * @example
+   * ```ts
+   * console.log(navigator instanceof Navigator);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  readonly prototype: Navigator;
+}
+
 /** Performance timeline entry record. @since 0.0.0-alpha.14 */
 interface PerformanceEntry {
   /** Duration in milliseconds. @since 0.0.0-alpha.14 */
@@ -2914,6 +3069,76 @@ interface PerformanceObserverConstructor {
   readonly supportedEntryTypes?: readonly string[];
 }
 
+/** Constructor interface for `PerformanceObserverEntryList`. Non-constructible directly; delivered to `PerformanceObserver` callbacks. @since 0.0.0-alpha.23 */
+interface PerformanceObserverEntryListConstructor {
+  /**
+   * Prototype object for entry batches delivered to `PerformanceObserver` callbacks.
+   *
+   * @example
+   * ```ts
+   * console.log(list instanceof PerformanceObserverEntryList);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  readonly prototype: PerformanceObserverEntryList;
+}
+
+/** Resource timing entry recorded for fetched resources. @since 0.0.0-alpha.23 */
+interface PerformanceResourceTiming extends PerformanceEntry {
+  /** Type of initiator that started the fetch (for example `"fetch"`). @since 0.0.0-alpha.23 */
+  readonly initiatorType: string;
+  /** Delivery type of the fetched resource. @since 0.0.0-alpha.23 */
+  readonly deliveryType: string;
+  /** Protocol used to fetch the resource. @since 0.0.0-alpha.23 */
+  readonly nextHopProtocol: string;
+  /** Total transfer size in bytes. @since 0.0.0-alpha.23 */
+  readonly transferSize: number;
+  /** Encoded body size in bytes. @since 0.0.0-alpha.23 */
+  readonly encodedBodySize: number;
+  /** Decoded body size in bytes. @since 0.0.0-alpha.23 */
+  readonly decodedBodySize: number;
+  /** Server timing entries for the fetch. @since 0.0.0-alpha.23 */
+  readonly serverTiming: readonly unknown[];
+  /** Worker start timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly workerStart: number;
+  /** Fetch start timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly fetchStart: number;
+  /** DNS lookup start timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly domainLookupStart: number;
+  /** DNS lookup end timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly domainLookupEnd: number;
+  /** Connection start timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly connectStart: number;
+  /** Connection end timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly connectEnd: number;
+  /** Secure connection start timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly secureConnectionStart: number;
+  /** Redirect start timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly redirectStart: number;
+  /** Redirect end timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly redirectEnd: number;
+  /** Request start timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly requestStart: number;
+  /** Response start timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly responseStart: number;
+  /** Response end timestamp in milliseconds. @since 0.0.0-alpha.23 */
+  readonly responseEnd: number;
+}
+
+/** Constructor interface for `PerformanceResourceTiming`. Non-constructible directly; created by the performance timeline. @since 0.0.0-alpha.23 */
+interface PerformanceResourceTimingConstructor {
+  /**
+   * Prototype object for resource timing entries.
+   *
+   * @example
+   * ```ts
+   * console.log(entry instanceof PerformanceResourceTiming);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  readonly prototype: PerformanceResourceTiming;
+}
+
 /** High-resolution clock and User Timing timeline object on `globalThis.performance`. @since 0.0.0-alpha.14 */
 interface VaelPerformance {
   /** Epoch time origin in milliseconds. @since 0.0.0-alpha.14 */
@@ -3008,6 +3233,23 @@ interface VaelPerformance {
    * @since 0.0.0-alpha.14
    */
   toJSON(): { timeOrigin: number };
+}
+
+/** High-resolution clock and User Timing timeline object type. The `performance` global is its sole instance. @since 0.0.0-alpha.23 */
+interface Performance extends VaelPerformance {}
+
+/** Constructor interface for `Performance`. Non-constructible directly; accessed via `globalThis.performance`. @since 0.0.0-alpha.23 */
+interface PerformanceConstructor {
+  /**
+   * Prototype object for `globalThis.performance`.
+   *
+   * @example
+   * ```ts
+   * console.log(performance instanceof Performance);
+   * ```
+   * @since 0.0.0-alpha.23
+   */
+  readonly prototype: Performance;
 }
 
 /** Header collection initializers accepted by `new Headers()`, `Request`, and `Response`. @since 0.0.0-alpha.14 */
@@ -3445,6 +3687,10 @@ declare const TransformStreamDefaultController: TransformStreamDefaultController
 declare const TextEncoderStream: TextEncoderStreamConstructor;
 /** Web Streams constructor for `TextDecoderStream`. @since 0.0.0-alpha.23 */
 declare const TextDecoderStream: TextDecoderStreamConstructor;
+/** Web Streams constructor for `CompressionStream`. @since 0.0.0-alpha.23 */
+declare const CompressionStream: CompressionStreamConstructor;
+/** Web Streams constructor for `DecompressionStream`. @since 0.0.0-alpha.23 */
+declare const DecompressionStream: DecompressionStreamConstructor;
 /** Byte-length queuing strategy constructor. @since 0.0.0-alpha.14 */
 declare const ByteLengthQueuingStrategy: ByteLengthQueuingStrategyConstructor;
 /** Chunk-count queuing strategy constructor. @since 0.0.0-alpha.14 */
@@ -3503,6 +3749,10 @@ declare const Event: EventConstructor;
 declare const CustomEvent: CustomEventConstructor;
 /** Standard `MessageEvent` constructor. @since 0.0.0-alpha.23 */
 declare const MessageEvent: MessageEventConstructor;
+/** Standard `ErrorEvent` constructor. @since 0.0.0-alpha.23 */
+declare const ErrorEvent: ErrorEventConstructor;
+/** Standard `CloseEvent` constructor. @since 0.0.0-alpha.23 */
+declare const CloseEvent: CloseEventConstructor;
 /** Standard `EventTarget` constructor. @since 0.0.0-alpha.14 */
 declare const EventTarget: EventTargetConstructor;
 /** Standard `AbortController` constructor. @since 0.0.0-alpha.14 */
@@ -3595,6 +3845,32 @@ declare const PerformanceMark: PerformanceMarkConstructor;
 declare const PerformanceMeasure: PerformanceMeasureConstructor;
 /** `PerformanceObserver` constructor. @since 0.0.0-alpha.14 */
 declare const PerformanceObserver: PerformanceObserverConstructor;
+/** `Performance` constructor (non-constructible; `globalThis.performance` is its sole instance). @since 0.0.0-alpha.23 */
+declare const Performance: PerformanceConstructor;
+/** `PerformanceObserverEntryList` constructor (non-constructible; delivered to observer callbacks). @since 0.0.0-alpha.23 */
+declare const PerformanceObserverEntryList: PerformanceObserverEntryListConstructor;
+/** `PerformanceResourceTiming` constructor (non-constructible; created by the performance timeline). @since 0.0.0-alpha.23 */
+declare const PerformanceResourceTiming: PerformanceResourceTimingConstructor;
+/** `Navigator` constructor (non-constructible; `globalThis.navigator` is its sole instance). @since 0.0.0-alpha.23 */
+declare const Navigator: NavigatorConstructor;
+/** Runtime identity and parallelism information on `globalThis.navigator`. @since 0.0.0-alpha.23 */
+declare const navigator: Navigator;
+
+/**
+ * Report an error through the host error-reporting channel: dispatches
+ * an `error` `ErrorEvent` on `globalThis` when possible, otherwise
+ * routes to `uncaughtException` handling. Never throws for a reported
+ * value.
+ *
+ * @param error The value to report (required; may be `undefined`).
+ * @throws {TypeError} when called with no arguments.
+ * @example
+ * ```ts
+ * reportError(new Error("boom"));
+ * ```
+ * @since 0.0.0-alpha.23
+ */
+declare function reportError(error: any): void;
 
 /** WHATWG HTTP `Headers` constructor. @since 0.0.0-alpha.14 */
 declare const Headers: HeadersConstructor;

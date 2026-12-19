@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::io::{self, BufReader, Cursor, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 
 use brotli::{
     BrotliDecompressStream, BrotliResult, BrotliState, CompressorWriter, DecompressorWriter,
@@ -441,10 +441,18 @@ struct ManualDecoder<W: Write> {
     out_adler: (u32, u32),
     header_len: usize,
     preamble_fed: usize,
+    strict_trailing: bool,
+    trailing: bool,
 }
 
 impl<W: Write> ManualDecoder<W> {
-    fn new(format: ManualDecFormat, _window_bits: u8, dictionary: Option<Vec<u8>>, out: W) -> Self {
+    fn new(
+        format: ManualDecFormat,
+        _window_bits: u8,
+        dictionary: Option<Vec<u8>>,
+        out: W,
+        strict_trailing: bool,
+    ) -> Self {
         // The flate2 window-bits constructor is feature-gated off in this
         // build; decoding accepts the full 32 KiB window regardless of the
         // requested `windowBits` (a superset of Node's strict check).
@@ -485,6 +493,8 @@ impl<W: Write> ManualDecoder<W> {
             out_adler: (1, 0),
             header_len: 0,
             preamble_fed: 0,
+            strict_trailing,
+            trailing: false,
         }
     }
 
@@ -527,6 +537,11 @@ impl<W: Write> ManualDecoder<W> {
                     let take = room.min(input.len() - offset);
                     self.trailer_buf
                         .extend_from_slice(&input[offset..offset + take]);
+                    if take < input.len() - offset {
+                        self.trailing = true;
+                    }
+                } else if offset < input.len() {
+                    self.trailing = true;
                 }
                 break;
             }
@@ -578,6 +593,9 @@ impl<W: Write> ManualDecoder<W> {
             self.preamble_fed = preamble.len();
             self.feed(&preamble, true)?;
         }
+        if self.saw_end && !data.is_empty() {
+            self.trailing = true;
+        }
         if !self.saw_end && !data.is_empty() {
             self.feed(data, false)?;
         }
@@ -587,6 +605,12 @@ impl<W: Write> ManualDecoder<W> {
     fn finish_bounded(self) -> io::Result<W> {
         if !self.saw_end {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        if self.strict_trailing && self.trailing {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing data after end of compressed stream",
+            ));
         }
         if self.verify_trailer {
             if self.trailer_buf.len() < 4 {
@@ -617,6 +641,13 @@ impl<W: Write> Write for ManualDecoder<W> {
                 let room = 4usize.saturating_sub(self.trailer_buf.len());
                 let take = room.min(data.len());
                 self.trailer_buf.extend_from_slice(&data[..take]);
+                if take < data.len() {
+                    self.trailing = true;
+                }
+            } else if !data.is_empty() {
+                // Once `saw_end` is set, every further write byte is
+                // trailing data after the stream end.
+                self.trailing = true;
             }
             return Ok(data.len());
         }
@@ -1145,7 +1176,7 @@ fn inflate_manual_consumed(
     }
     let wb = resolve_window_bits(opts.window_bits)?;
     let sink = BoundedOut::new(input.len(), max_out, enforce_ratio);
-    let mut decoder = ManualDecoder::new(format, wb, opts.dictionary, sink);
+    let mut decoder = ManualDecoder::new(format, wb, opts.dictionary, sink, false);
     decoder.write_all(input).map_err(map_codec_error)?;
     let consumed = decoder.consumed_input();
     let mut sink = decoder.finish_bounded().map_err(map_codec_error)?;
@@ -1181,7 +1212,7 @@ pub fn gunzip_with_consumed(
             reason: "unexpected end of file",
         });
     }
-    let mut stream = GunzipStream::new(max_out, enforce_ratio);
+    let mut stream = GunzipStream::new(max_out, enforce_ratio, false);
     // One-shot gunzip surfaces corrupt-stream failures as Z_DATA_ERROR
     // (matching the read-based decoder); the streaming surface keeps
     // InvalidInput for the same condition.
@@ -1804,6 +1835,11 @@ pub struct ZlibStreamOptions {
     pub window_bits: Option<u32>,
     /// Preset dictionary for deflate/inflate streams.
     pub dictionary: Option<Vec<u8>>,
+    /// When `true`, decompressor streams reject bytes trailing the end of
+    /// the compressed stream (`finish` fails instead of silently accepting
+    /// them, matching WHATWG `DecompressionStream`). Encoder streams ignore
+    /// this flag. Defaults to `false` (Node `node:zlib` semantics).
+    pub reject_trailing: bool,
 }
 
 /// Incremental gzip, deflate, raw deflate, unzip, or Brotli codec.
@@ -1843,11 +1879,290 @@ struct GunzipStream {
     sink: Option<BoundedOut>,
     saw_member: bool,
     consumed: usize,
+    strict_trailing: bool,
 }
 
 enum GunzipPhase {
-    Header { buf: Vec<u8> },
+    Header {
+        buf: Vec<u8>,
+        parser: GzipHeaderParser,
+    },
     Body,
+    /// Terminal non-strict state after corrupt/non-gzip trailing bytes
+    /// follow a completed member: every remaining byte (current and
+    /// later chunks) is ignored, matching Node `node:zlib`.
+    TrailingGarbage,
+}
+
+/// Incremental RFC 1952 gzip header parser.
+///
+/// Each input byte is inspected at most once: the parser advances
+/// through the fixed header, optional extra field, name, comment and
+/// optional header CRC in [`GzipHeaderState`], counting every consumed
+/// header byte in `bytes_seen` (capped at [`MAX_GZIP_HEADER_BYTES`])
+/// instead of re-parsing the buffered header from byte zero on every
+/// push. A fragmented header therefore costs O(header length) work no
+/// matter how the caller chunks its pushes.
+#[derive(Debug)]
+struct GzipHeaderParser {
+    state: GzipHeaderState,
+    /// Header bytes consumed so far (`saturating_add`, never wraps).
+    bytes_seen: usize,
+}
+
+/// States of [`GzipHeaderParser`], following RFC 1952 field order.
+#[derive(Debug)]
+enum GzipHeaderState {
+    /// Collecting the 10-byte fixed header (`len` bytes seen so far).
+    Fixed { len: u8, flg: u8 },
+    /// Collecting the 2-byte little-endian `XLEN` (`have` bytes seen).
+    ExtraLen { have: u8, lo: u8, flg: u8 },
+    /// Skipping `remaining` bytes of the extra field.
+    ExtraBody { remaining: usize, flg: u8 },
+    /// Scanning the zero-terminated original file name.
+    Name { flg: u8 },
+    /// Scanning the zero-terminated comment.
+    Comment { flg: u8 },
+    /// Collecting the 2-byte header CRC16 (`remaining` bytes to go).
+    Hcrc { remaining: u8 },
+    /// Header complete; the next byte belongs to the deflate body.
+    Done,
+    /// Terminal failure: a previous `feed` returned `Err`, so any
+    /// further `feed` must also fail closed (never `Complete(0)`).
+    Failed,
+}
+
+/// Classification of a [`GzipHeaderParser::feed`] failure, so callers
+/// can distinguish a bounded-header limit (always fail closed) from
+/// corrupt/non-gzip bytes (trailing garbage in non-strict mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderParseError {
+    /// The header would exceed [`MAX_GZIP_HEADER_BYTES`].
+    LimitExceeded,
+    /// Bad magic/CM/reserved flags or other corrupt header bytes.
+    Corrupt,
+}
+
+impl HeaderParseError {
+    /// Maps this classification to its public node-core error.
+    fn into_node_error(self) -> NodeCoreError {
+        match self {
+            Self::LimitExceeded => NodeCoreError::InvalidInput {
+                reason: "gzip header exceeds limit",
+            },
+            Self::Corrupt => NodeCoreError::InvalidInput {
+                reason: "invalid or corrupt gzip stream",
+            },
+        }
+    }
+}
+
+/// Outcome of [`GzipHeaderParser::feed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderFeed {
+    /// All of `input` was consumed as header bytes; more are needed.
+    NeedMore,
+    /// The header ended after consuming this many bytes of `input`;
+    /// the remainder (if any) is body data.
+    Complete(usize),
+}
+
+impl GzipHeaderParser {
+    /// Creates a parser positioned at the start of a gzip member header.
+    fn new() -> Self {
+        Self {
+            state: GzipHeaderState::Fixed { len: 0, flg: 0 },
+            bytes_seen: 0,
+        }
+    }
+
+    /// State after the extra field (or immediately after the fixed
+    /// header when `FEXTRA` is clear), per the `FLG` bits.
+    fn after_extra(flg: u8) -> GzipHeaderState {
+        if flg & 0x08 != 0 {
+            GzipHeaderState::Name { flg }
+        } else if flg & 0x10 != 0 {
+            GzipHeaderState::Comment { flg }
+        } else if flg & 0x02 != 0 {
+            GzipHeaderState::Hcrc { remaining: 2 }
+        } else {
+            GzipHeaderState::Done
+        }
+    }
+
+    /// State after the name field completes (or is absent).
+    fn after_name(flg: u8) -> GzipHeaderState {
+        if flg & 0x10 != 0 {
+            GzipHeaderState::Comment { flg }
+        } else if flg & 0x02 != 0 {
+            GzipHeaderState::Hcrc { remaining: 2 }
+        } else {
+            GzipHeaderState::Done
+        }
+    }
+
+    /// State after the comment field completes (or is absent).
+    fn after_comment(flg: u8) -> GzipHeaderState {
+        if flg & 0x02 != 0 {
+            GzipHeaderState::Hcrc { remaining: 2 }
+        } else {
+            GzipHeaderState::Done
+        }
+    }
+
+    /// Feeds header bytes, inspecting each byte of `input` at most once.
+    ///
+    /// Returns [`HeaderFeed::NeedMore`] when every byte was consumed as
+    /// (still incomplete) header, or [`HeaderFeed::Complete`] with the
+    /// number of bytes that completed the header. Fails closed with
+    /// [`HeaderParseError::Corrupt`] on a bad magic/CM/reserved-flag
+    /// byte (matching `read_bounded_gzip_header`'s error semantics) or
+    /// [`HeaderParseError::LimitExceeded`] once the header would exceed
+    /// [`MAX_GZIP_HEADER_BYTES`], or reaches that cap while still
+    /// incomplete (any completion would exceed it). Any failure sets
+    /// [`GzipHeaderState::Failed`], so later feeds keep failing closed.
+    fn feed(&mut self, input: &[u8]) -> Result<HeaderFeed, HeaderParseError> {
+        if matches!(self.state, GzipHeaderState::Failed) {
+            return Err(HeaderParseError::Corrupt);
+        }
+        if matches!(self.state, GzipHeaderState::Done) {
+            return Ok(HeaderFeed::Complete(0));
+        }
+        let mut consumed = 0usize;
+        while consumed < input.len() {
+            self.bytes_seen = self.bytes_seen.saturating_add(1);
+            if self.bytes_seen > MAX_GZIP_HEADER_BYTES {
+                self.state = GzipHeaderState::Failed;
+                return Err(HeaderParseError::LimitExceeded);
+            }
+            let byte = input[consumed];
+            consumed += 1;
+            let state = std::mem::replace(&mut self.state, GzipHeaderState::Done);
+            self.state = match state {
+                GzipHeaderState::Fixed { len, flg } => {
+                    // Validate as bytes arrive, exactly as
+                    // `read_bounded_gzip_header` does: magic, CM, then
+                    // reserved flag bits; `flg` is captured at byte 3.
+                    let (len, flg) = match len {
+                        0 => {
+                            if byte != 0x1f {
+                                self.state = GzipHeaderState::Failed;
+                                return Err(HeaderParseError::Corrupt);
+                            }
+                            (1, flg)
+                        }
+                        1 => {
+                            if byte != 0x8b {
+                                self.state = GzipHeaderState::Failed;
+                                return Err(HeaderParseError::Corrupt);
+                            }
+                            (2, flg)
+                        }
+                        2 => {
+                            if byte != 8 {
+                                self.state = GzipHeaderState::Failed;
+                                return Err(HeaderParseError::Corrupt);
+                            }
+                            (3, flg)
+                        }
+                        3 => {
+                            if byte & 0xe0 != 0 {
+                                self.state = GzipHeaderState::Failed;
+                                return Err(HeaderParseError::Corrupt);
+                            }
+                            (4, byte)
+                        }
+                        n => (n + 1, flg),
+                    };
+                    if len >= 10 {
+                        if flg & 0x04 != 0 {
+                            GzipHeaderState::ExtraLen {
+                                have: 0,
+                                lo: 0,
+                                flg,
+                            }
+                        } else {
+                            Self::after_extra(flg)
+                        }
+                    } else {
+                        GzipHeaderState::Fixed { len, flg }
+                    }
+                }
+                GzipHeaderState::ExtraLen { have, lo, flg } => {
+                    if have == 0 {
+                        GzipHeaderState::ExtraLen {
+                            have: 1,
+                            lo: byte,
+                            flg,
+                        }
+                    } else {
+                        let xlen = usize::from(u16::from_le_bytes([lo, byte]));
+                        // Reject an extra field that cannot fit before
+                        // consuming any of its body (mirrors the
+                        // whole-header length check in
+                        // `read_bounded_gzip_header`).
+                        if self.bytes_seen.saturating_add(xlen) > MAX_GZIP_HEADER_BYTES {
+                            self.state = GzipHeaderState::Failed;
+                            return Err(HeaderParseError::LimitExceeded);
+                        }
+                        if xlen == 0 {
+                            Self::after_extra(flg)
+                        } else {
+                            GzipHeaderState::ExtraBody {
+                                remaining: xlen,
+                                flg,
+                            }
+                        }
+                    }
+                }
+                GzipHeaderState::ExtraBody { remaining, flg } => {
+                    let remaining = remaining.saturating_sub(1);
+                    if remaining == 0 {
+                        Self::after_extra(flg)
+                    } else {
+                        GzipHeaderState::ExtraBody { remaining, flg }
+                    }
+                }
+                GzipHeaderState::Name { flg } => {
+                    if byte == 0 {
+                        Self::after_name(flg)
+                    } else {
+                        GzipHeaderState::Name { flg }
+                    }
+                }
+                GzipHeaderState::Comment { flg } => {
+                    if byte == 0 {
+                        Self::after_comment(flg)
+                    } else {
+                        GzipHeaderState::Comment { flg }
+                    }
+                }
+                GzipHeaderState::Hcrc { remaining } => {
+                    let remaining = remaining.saturating_sub(1);
+                    if remaining == 0 {
+                        GzipHeaderState::Done
+                    } else {
+                        GzipHeaderState::Hcrc { remaining }
+                    }
+                }
+                GzipHeaderState::Done => unreachable!("Done returns above"),
+                GzipHeaderState::Failed => {
+                    self.state = GzipHeaderState::Failed;
+                    return Err(HeaderParseError::Corrupt);
+                }
+            };
+            if matches!(self.state, GzipHeaderState::Done) {
+                return Ok(HeaderFeed::Complete(consumed));
+            }
+            if self.bytes_seen >= MAX_GZIP_HEADER_BYTES {
+                // At the cap but incomplete: completing the header
+                // would require at least one byte beyond it.
+                self.state = GzipHeaderState::Failed;
+                return Err(HeaderParseError::LimitExceeded);
+            }
+        }
+        Ok(HeaderFeed::NeedMore)
+    }
 }
 
 struct UnzipStream {
@@ -1999,118 +2314,181 @@ fn map_codec_error(err: io::Error) -> NodeCoreError {
     }
 }
 
-fn gzip_header_len(buf: &[u8]) -> Result<Option<usize>, NodeCoreError> {
-    if buf.len() >= 2 && (buf[0] != 0x1f || buf[1] != 0x8b) {
-        return Err(NodeCoreError::InvalidInput {
-            reason: "invalid or corrupt gzip stream",
-        });
-    }
-    if buf.is_empty() {
-        return Ok(None);
-    }
-    let mut cursor = Cursor::new(buf);
-    match read_bounded_gzip_header(&mut cursor) {
-        Ok(true) => Ok(Some(cursor.position() as usize)),
-        Ok(false) => Ok(None),
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-            if buf.len() >= MAX_GZIP_HEADER_BYTES {
-                Err(NodeCoreError::InvalidInput {
-                    reason: "gzip header exceeds limit",
-                })
-            } else {
-                Ok(None)
-            }
-        }
-        Err(err) if err.to_string().contains("exceeds limit") => Err(NodeCoreError::InvalidInput {
-            reason: "gzip header exceeds limit",
-        }),
-        Err(_) => Err(NodeCoreError::InvalidInput {
-            reason: "invalid or corrupt gzip stream",
-        }),
-    }
-}
-
 impl GunzipStream {
-    fn new(max_output: usize, enforce_ratio: bool) -> Self {
+    fn new(max_output: usize, enforce_ratio: bool, strict_trailing: bool) -> Self {
         Self {
-            phase: GunzipPhase::Header { buf: Vec::new() },
+            phase: GunzipPhase::Header {
+                buf: Vec::new(),
+                parser: GzipHeaderParser::new(),
+            },
             decoder: None,
             sink: Some(BoundedOut::new(0, max_output, enforce_ratio)),
             saw_member: false,
             consumed: 0,
+            strict_trailing,
         }
     }
 
+    /// Feeds `data` iteratively, one gzip member at a time.
+    ///
+    /// The loop never recurses per member (a stream may legally carry
+    /// thousands of concatenated members) and never copies the
+    /// unconsumed tail per member: after a member ends, `rest` simply
+    /// advances past the bytes the decoder consumed and the loop
+    /// continues in the header phase over the remaining slice, so a
+    /// multi-member push is O(N).
+    ///
+    /// Header parsing is incremental: the [`GzipHeaderParser`] stored
+    /// in the header phase inspects each incoming byte at most once,
+    /// however pushes are fragmented. On `NeedMore` every byte of the
+    /// input is appended to the header buffer and the push returns; on
+    /// `Complete(consumed)` only `&input[..consumed]` is appended, the
+    /// buffered header is handed to the decoder, and the remainder is
+    /// streamed directly in the body phase — with an empty header
+    /// buffer (and a fresh parser) for any following member.
+    ///
+    /// Strict mode (`strict_trailing`, WHATWG `DecompressionStream`)
+    /// permits exactly one gzip member: any byte after that member —
+    /// including a second valid member — is `InvalidInput`.
+    /// Non-strict mode (Node `node:zlib`) decodes concatenated
+    /// members iteratively and, on corrupt/non-gzip trailing bytes
+    /// after a member, enters the terminal `TrailingGarbage` phase
+    /// ignoring all remaining bytes — while a header-limit failure
+    /// always propagates fail-closed instead.
     fn push(&mut self, data: &[u8], total_in: usize) -> Result<Vec<u8>, NodeCoreError> {
-        let mut rest = data;
-        let mut out = Vec::new();
-        while !rest.is_empty() {
-            match &mut self.phase {
-                GunzipPhase::Header { buf } => {
-                    let room = MAX_GZIP_HEADER_BYTES.saturating_sub(buf.len());
-                    if room == 0 {
-                        return Err(NodeCoreError::InvalidInput {
-                            reason: "gzip header exceeds limit",
-                        });
-                    }
-                    let take = room.min(rest.len());
-                    buf.extend_from_slice(&rest[..take]);
-                    rest = &rest[take..];
-                    let header_len = match gzip_header_len(buf) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            if self.saw_member {
-                                return Ok(out);
-                            }
-                            return Err(e);
-                        }
-                    };
-                    match header_len {
-                        None => {
-                            if !rest.is_empty() || buf.len() >= MAX_GZIP_HEADER_BYTES {
-                                return Err(NodeCoreError::InvalidInput {
-                                    reason: "gzip header exceeds limit",
-                                });
-                            }
-                            return Ok(out);
-                        }
-                        Some(_) => {
-                            let buffered = std::mem::take(buf);
-                            self.start_body(total_in)?;
-                            let consumed = self.feed_body(&buffered, total_in, &mut out)?;
-                            if consumed < buffered.len() {
-                                self.rotate_member()?;
-                                let mut pending = buffered[consumed..].to_vec();
-                                pending.extend_from_slice(rest);
-                                return self.push_owned(pending, total_in, out);
-                            }
-                        }
-                    }
-                }
-                GunzipPhase::Body => {
-                    let consumed = self.feed_body(rest, total_in, &mut out)?;
-                    if consumed < rest.len() {
-                        let pending = rest[consumed..].to_vec();
-                        self.rotate_member()?;
-                        return self.push_owned(pending, total_in, out);
-                    }
-                    break;
-                }
+        fn trailing_err() -> NodeCoreError {
+            NodeCoreError::InvalidInput {
+                reason: "trailing data after gzip stream",
             }
         }
-        Ok(out)
-    }
-
-    fn push_owned(
-        &mut self,
-        data: Vec<u8>,
-        total_in: usize,
-        mut out: Vec<u8>,
-    ) -> Result<Vec<u8>, NodeCoreError> {
-        if data.is_empty() {
-            return Ok(out);
+        let mut rest = data;
+        let mut out = Vec::new();
+        loop {
+            if matches!(self.phase, GunzipPhase::TrailingGarbage) {
+                // Terminal non-strict state: ignore every remaining
+                // byte in this and any later chunk, across chunk
+                // boundaries, matching Node `node:zlib`.
+                return Ok(out);
+            }
+            if matches!(self.phase, GunzipPhase::Body) {
+                if rest.is_empty() {
+                    break;
+                }
+                let consumed = self.feed_body(rest, total_in, &mut out)?;
+                if consumed < rest.len() {
+                    rest = &rest[consumed..];
+                    self.rotate_member()?;
+                    if self.strict_trailing {
+                        return Err(trailing_err());
+                    }
+                    continue;
+                }
+                break;
+            }
+            // Header phase. In strict mode the first member has
+            // already finished (`saw_member`), so any further byte —
+            // buffered or in `rest` — is trailing data.
+            if self.saw_member && self.strict_trailing {
+                let buffered_nonempty = match &self.phase {
+                    GunzipPhase::Header { buf, .. } => !buf.is_empty(),
+                    GunzipPhase::Body | GunzipPhase::TrailingGarbage => false,
+                };
+                if buffered_nonempty || !rest.is_empty() {
+                    return Err(trailing_err());
+                }
+            }
+            if rest.is_empty() {
+                break;
+            }
+            // Feed the incremental parser. `NeedMore` stages all of
+            // `rest` in the header buffer for the next push;
+            // `Complete(consumed)` stages only the header tail and
+            // leaves the body bytes in `rest` to stream directly.
+            let parsed: Result<Option<Vec<u8>>, HeaderParseError> = {
+                let (buf, parser) = match &mut self.phase {
+                    GunzipPhase::Header { buf, parser } => (buf, parser),
+                    GunzipPhase::Body | GunzipPhase::TrailingGarbage => return Ok(out),
+                };
+                match parser.feed(rest) {
+                    Ok(HeaderFeed::NeedMore) => {
+                        buf.extend_from_slice(rest);
+                        Ok(None)
+                    }
+                    Ok(HeaderFeed::Complete(consumed)) => {
+                        debug_assert!(consumed <= rest.len());
+                        buf.extend_from_slice(&rest[..consumed]);
+                        rest = &rest[consumed..];
+                        Ok(Some(std::mem::take(buf)))
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            let header_buf = match parsed {
+                Ok(Some(buf)) => buf,
+                Ok(None) => return Ok(out),
+                Err(err) => {
+                    // A header-limit failure is never trailing garbage:
+                    // propagate it fail-closed even in non-strict mode
+                    // after a valid member.
+                    if err == HeaderParseError::LimitExceeded {
+                        return Err(err.into_node_error());
+                    }
+                    if self.saw_member {
+                        if self.strict_trailing {
+                            return Err(trailing_err());
+                        }
+                        // Non-strict: corrupt/non-gzip trailing bytes
+                        // after a member are terminal — ignore all
+                        // remaining bytes here and in later chunks.
+                        self.phase = GunzipPhase::TrailingGarbage;
+                        return Ok(out);
+                    }
+                    return Err(err.into_node_error());
+                }
+            };
+            // The parser collects the optional FHCRC bytes; verify
+            // them here against the buffered header, mirroring
+            // `read_bounded_gzip_header`.
+            if header_buf.len() >= 10 && header_buf[3] & 0x02 != 0 {
+                let split = header_buf.len() - 2;
+                let stored = u16::from_le_bytes([header_buf[split], header_buf[split + 1]]);
+                let computed = (crc32(&header_buf[..split], None) & 0xffff) as u16;
+                if stored != computed {
+                    let err = NodeCoreError::InvalidInput {
+                        reason: "invalid or corrupt gzip stream",
+                    };
+                    if self.saw_member {
+                        if self.strict_trailing {
+                            return Err(trailing_err());
+                        }
+                        // Bad FHCRC is corrupt trailing data, not a
+                        // limit failure: terminally ignore the rest.
+                        self.phase = GunzipPhase::TrailingGarbage;
+                        return Ok(out);
+                    }
+                    return Err(err);
+                }
+            }
+            self.start_body(total_in)?;
+            // Hand the buffered header bytes to the decoder, then
+            // loop around to stream `rest` directly in the body
+            // phase (which also handles members following in `rest`).
+            let mut header_rest = header_buf.as_slice();
+            while !header_rest.is_empty() {
+                let consumed = self.feed_body(header_rest, total_in, &mut out)?;
+                if consumed == 0 {
+                    // The decoder made no progress on header bytes
+                    // alone; fail closed rather than spin or desync.
+                    return Err(NodeCoreError::InvalidInput {
+                        reason: "invalid or corrupt gzip stream",
+                    });
+                }
+                if consumed >= header_rest.len() {
+                    break;
+                }
+                header_rest = &header_rest[consumed..];
+            }
         }
-        out.extend(self.push(&data, total_in)?);
         Ok(out)
     }
 
@@ -2182,7 +2560,10 @@ impl GunzipStream {
         })?;
         let sink = decoder.finish().map_err(map_codec_error)?;
         self.sink = Some(sink);
-        self.phase = GunzipPhase::Header { buf: Vec::new() };
+        self.phase = GunzipPhase::Header {
+            buf: Vec::new(),
+            parser: GzipHeaderParser::new(),
+        };
         self.saw_member = true;
         Ok(())
     }
@@ -2197,7 +2578,14 @@ impl GunzipStream {
     fn finish(mut self) -> Result<Vec<u8>, NodeCoreError> {
         let mut out = Vec::new();
         match self.phase {
-            GunzipPhase::Header { buf } if !buf.is_empty() && !self.saw_member => {
+            GunzipPhase::Header { buf, .. }
+                if self.strict_trailing && self.saw_member && !buf.is_empty() =>
+            {
+                return Err(NodeCoreError::InvalidInput {
+                    reason: "trailing data after gzip stream",
+                });
+            }
+            GunzipPhase::Header { buf, .. } if !buf.is_empty() && !self.saw_member => {
                 return Err(NodeCoreError::ZlibBufError {
                     reason: "unexpected end of file",
                 });
@@ -2218,6 +2606,12 @@ impl GunzipStream {
                 })?;
                 let mut sink = decoder.finish().map_err(map_codec_error)?;
                 out.extend(sink.take_buf());
+            }
+            GunzipPhase::TrailingGarbage => {
+                // Clean finish: trailing garbage was already ignored.
+                if let Some(sink) = self.sink.as_mut() {
+                    out.extend(sink.take_buf());
+                }
             }
         }
         Ok(out)
@@ -2253,7 +2647,7 @@ impl UnzipStream {
                 let sniffed = std::mem::take(buf);
                 let rest = &data[take..];
                 if sniffed[0] == 0x1f && sniffed[1] == 0x8b {
-                    let mut gunzip = GunzipStream::new(max_output, self.enforce_ratio);
+                    let mut gunzip = GunzipStream::new(max_output, self.enforce_ratio, false);
                     let mut pending = sniffed;
                     pending.extend_from_slice(rest);
                     let out = gunzip.push(&pending, total_in)?;
@@ -2266,6 +2660,7 @@ impl UnzipStream {
                         self.window_bits,
                         self.dictionary.clone(),
                         sink,
+                        false,
                     );
                     let mut pending = sniffed;
                     pending.extend_from_slice(rest);
@@ -2458,9 +2853,11 @@ impl ZlibStream {
                 opts.dictionary.clone(),
                 sink,
             ))),
-            ZlibStreamKind::Gunzip => {
-                Engine::Gunzip(Box::new(GunzipStream::new(max_output, enforce_ratio)))
-            }
+            ZlibStreamKind::Gunzip => Engine::Gunzip(Box::new(GunzipStream::new(
+                max_output,
+                enforce_ratio,
+                opts.reject_trailing,
+            ))),
             ZlibStreamKind::Deflate => Engine::Manual(Box::new(ManualEncoder::new(
                 ManualFormat::Zlib,
                 deflate_level.expect("level"),
@@ -2473,6 +2870,7 @@ impl ZlibStream {
                 window_bits,
                 opts.dictionary.clone(),
                 sink,
+                opts.reject_trailing,
             ))),
             ZlibStreamKind::DeflateRaw => Engine::Manual(Box::new(ManualEncoder::new(
                 ManualFormat::Raw,
@@ -2486,6 +2884,7 @@ impl ZlibStream {
                 window_bits,
                 opts.dictionary.clone(),
                 sink,
+                opts.reject_trailing,
             ))),
             ZlibStreamKind::Unzip => Engine::Unzip(Box::new(UnzipStream::new(
                 max_output,
@@ -3616,6 +4015,378 @@ mod tests {
         let mut out = dec.push_chunk(&both).unwrap();
         out.extend(dec.finish().unwrap());
         assert_eq!(out, b"alpha-member-payloadbeta-member-payload");
+    }
+
+    #[test]
+    fn split_header_then_two_members_same_chunk_no_further_push() {
+        // Header of member 1 split across pushes, then members 2 and 3
+        // arrive in the SAME chunk as the rest of member 1, with no
+        // further chunk before finish(): all three payloads must decode
+        // (the buffered-header drain must not return early on empty
+        // `rest` with members stranded in the header buffer).
+        let m1 = gzip(b"member-one-payload", None).unwrap();
+        let m2 = gzip(b"member-two-payload", None).unwrap();
+        let m3 = gzip(b"member-three-payload", None).unwrap();
+        let mut chunk2 = m1[5..].to_vec();
+        chunk2.extend_from_slice(&m2);
+        chunk2.extend_from_slice(&m3);
+        let mut dec =
+            ZlibStream::new(ZlibStreamKind::Gunzip, ZlibStreamOptions::default()).unwrap();
+        let mut out = dec.push_chunk(&m1[..5]).unwrap();
+        out.extend(dec.push_chunk(&chunk2).unwrap());
+        out.extend(dec.finish().unwrap());
+        assert_eq!(
+            out,
+            b"member-one-payloadmember-two-payloadmember-three-payload"
+        );
+    }
+
+    #[test]
+    fn split_header_then_5000_empty_members_same_chunk() {
+        // Header of member 1 split across pushes, then 5,000 empty
+        // members in chunk 2: must complete in O(N) (no per-member
+        // copy of the remaining tail, no recursion/stack overflow).
+        let empty = gzip(b"", None).unwrap();
+        assert!(empty.len() > 5, "empty member too short to split header");
+        let mut chunk2 = Vec::with_capacity(empty.len() * 5001);
+        chunk2.extend_from_slice(&empty[5..]);
+        for _ in 0..5000 {
+            chunk2.extend_from_slice(&empty);
+        }
+        let mut dec =
+            ZlibStream::new(ZlibStreamKind::Gunzip, ZlibStreamOptions::default()).unwrap();
+        let mut out = dec.push_chunk(&empty[..5]).unwrap();
+        out.extend(dec.push_chunk(&chunk2).unwrap());
+        out.extend(dec.finish().unwrap());
+        assert!(out.is_empty(), "empty members must decode to nothing");
+    }
+
+    #[test]
+    fn fragmented_long_gzip_header_one_byte_at_a_time_is_linear() {
+        // Regression test for the former O(N^2) header re-parse: a
+        // ~48 KiB FNAME+FCOMMENT header (~50 KiB total, under the
+        // 64 KiB cap) fed one byte at a time must decode linearly,
+        // and an over-limit FNAME must fail closed as soon as the
+        // header crosses `MAX_GZIP_HEADER_BYTES`.
+        let payload = b"fragmented long header payload fragmented long header payload";
+        let plain = gzip(payload, None).unwrap();
+
+        let make_stream = |name_len: usize, comment_len: usize| {
+            let mut stream = vec![0x1f, 0x8b, 8, 0x18, 0, 0, 0, 0, 0, 3];
+            stream.resize(stream.len() + name_len, b'n');
+            stream.push(0);
+            stream.resize(stream.len() + comment_len, b'c');
+            stream.push(0);
+            stream.extend_from_slice(&plain[10..]);
+            stream
+        };
+
+        let custom = make_stream(24 * 1024, 24 * 1024);
+        let header_len = custom.len() - (plain.len() - 10);
+        assert!(
+            header_len > 48 * 1024 && header_len < MAX_GZIP_HEADER_BYTES,
+            "test header should be ~50 KiB under the cap, got {header_len}"
+        );
+        let mut dec = GunzipStream::new(DEFAULT_MAX_OUTPUT_BYTES, false, false);
+        let mut out = Vec::new();
+        for (i, byte) in custom.iter().enumerate() {
+            out.extend(dec.push(&[*byte], i + 1).unwrap());
+        }
+        out.extend(dec.finish().unwrap());
+        assert_eq!(out, payload);
+
+        // Over-limit FNAME (no terminating NUL): pushes before the
+        // cap succeed, and reaching the cap still incomplete fails
+        // closed immediately (completion would exceed it).
+        let mut bad = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 3];
+        bad.resize(MAX_GZIP_HEADER_BYTES + 128, b'A');
+        let mut dec = GunzipStream::new(DEFAULT_MAX_OUTPUT_BYTES, false, false);
+        let mut error_at = None;
+        let mut error = None;
+        for (i, byte) in bad.iter().enumerate() {
+            match dec.push(&[*byte], i + 1) {
+                Ok(_) => {}
+                Err(err) => {
+                    error_at = Some(i);
+                    error = Some(err);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            error_at,
+            Some(MAX_GZIP_HEADER_BYTES - 1),
+            "oversized header must fail at the cap, while still incomplete"
+        );
+        assert_eq!(
+            error.unwrap().code(),
+            NodeCoreErrorCode::InvalidInput,
+            "oversized header must fail closed with InvalidInput"
+        );
+    }
+
+    #[test]
+    fn oversized_second_member_header_fails_closed_non_strict() {
+        // Reviewer R4 blocker: a header-limit failure on a second
+        // member must propagate fail-closed even when trailing data
+        // is not rejected — never treated as ignored trailing garbage.
+        let first = gzip(b"first member", None).unwrap();
+        let mut oversized = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 3];
+        oversized.resize(MAX_GZIP_HEADER_BYTES + 128, b'A');
+        let mut both = first.clone();
+        both.extend_from_slice(&oversized);
+        let mut dec = ZlibStream::new(
+            ZlibStreamKind::Gunzip,
+            ZlibStreamOptions {
+                reject_trailing: false,
+                ..ZlibStreamOptions::default()
+            },
+        )
+        .unwrap();
+        let err = dec.push_chunk(&both).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                NodeCoreError::InvalidInput {
+                    reason: "gzip header exceeds limit"
+                }
+            ),
+            "oversized 2nd-member header must fail closed, got {err:?}"
+        );
+
+        // Same failure when the oversized header arrives in a later
+        // chunk after the valid member completed in an earlier push.
+        let mut dec = ZlibStream::new(
+            ZlibStreamKind::Gunzip,
+            ZlibStreamOptions {
+                reject_trailing: false,
+                ..ZlibStreamOptions::default()
+            },
+        )
+        .unwrap();
+        dec.push_chunk(&first).unwrap();
+        let err = dec.push_chunk(&oversized).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                NodeCoreError::InvalidInput {
+                    reason: "gzip header exceeds limit"
+                }
+            ),
+            "oversized 2nd-member header chunk must fail closed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn trailing_garbage_then_valid_member_later_chunk_stays_ignored() {
+        // Non-strict (Node `node:zlib`): corrupt trailing bytes after
+        // a member are terminal — a valid gzip member in a later
+        // chunk stays ignored rather than resynchronizing.
+        let first = gzip(b"keep", None).unwrap();
+        let second = gzip(b"must be ignored", None).unwrap();
+        let mut dec = ZlibStream::new(
+            ZlibStreamKind::Gunzip,
+            ZlibStreamOptions {
+                reject_trailing: false,
+                ..ZlibStreamOptions::default()
+            },
+        )
+        .unwrap();
+        let mut with_garbage = first.clone();
+        with_garbage.extend_from_slice(b"garbage!");
+        let mut out = dec.push_chunk(&with_garbage).unwrap();
+        out.extend(dec.push_chunk(&second).unwrap());
+        out.extend(dec.push_chunk(b"more garbage").unwrap());
+        out.extend(dec.finish().unwrap());
+        assert_eq!(out, b"keep");
+    }
+
+    #[test]
+    fn gzip_header_parser_failed_state_stays_failed() {
+        // Sec L1: after a feed error the parser is `Failed`, so a
+        // later feed fails closed instead of reporting `Complete(0)`
+        // (which would hand a bogus empty header to the decoder).
+        let mut parser = GzipHeaderParser::new();
+        assert_eq!(parser.feed(&[0x00]), Err(HeaderParseError::Corrupt));
+        assert!(matches!(parser.state, GzipHeaderState::Failed));
+        assert_eq!(
+            parser.feed(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]),
+            Err(HeaderParseError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn strict_gunzip_rejects_second_concatenated_member() {
+        // WHATWG Compression §3: a gzip `DecompressionStream`
+        // decodes exactly one member, so a concatenated second
+        // member is trailing data (`InvalidInput`), in the same
+        // chunk or a later one.
+        let strict = ZlibStreamOptions {
+            reject_trailing: true,
+            ..ZlibStreamOptions::default()
+        };
+        let member = gzip(b"one-member-only", None).unwrap();
+        let mut both = member.clone();
+        both.extend_from_slice(&member);
+
+        let mut dec = ZlibStream::new(ZlibStreamKind::Gunzip, strict.clone()).unwrap();
+        let push_result = dec.push_chunk(&both);
+        let err = match push_result {
+            Err(err) => err,
+            Ok(_) => dec
+                .finish()
+                .expect_err("strict gzip second member must fail"),
+        };
+        assert_eq!(err.code(), NodeCoreErrorCode::InvalidInput);
+
+        let mut dec = ZlibStream::new(ZlibStreamKind::Gunzip, strict).unwrap();
+        dec.push_chunk(&member).unwrap();
+        let push_result = dec.push_chunk(&member);
+        let err = match push_result {
+            Err(err) => err,
+            Ok(_) => dec
+                .finish()
+                .expect_err("strict gzip second member chunk must fail"),
+        };
+        assert_eq!(err.code(), NodeCoreErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn non_strict_many_empty_members_decode_iteratively() {
+        // 5,000 concatenated empty members in a single push must
+        // decode in O(N) without per-member recursion (the former
+        // recursive `push_owned` path overflowed the stack here)
+        // and without copying the remaining tail per member.
+        let empty = gzip(b"", None).unwrap();
+        let mut both = Vec::with_capacity(empty.len() * 5000);
+        for _ in 0..5000 {
+            both.extend_from_slice(&empty);
+        }
+        let mut dec =
+            ZlibStream::new(ZlibStreamKind::Gunzip, ZlibStreamOptions::default()).unwrap();
+        let out = dec.push_chunk(&both).unwrap();
+        let tail = dec.finish().unwrap();
+        assert!(out.is_empty(), "empty members must decode to nothing");
+        assert!(tail.is_empty(), "empty members must decode to nothing");
+
+        // The same concatenation split at a member boundary AND
+        // mid-header across pushes still decodes fully.
+        let mut dec =
+            ZlibStream::new(ZlibStreamKind::Gunzip, ZlibStreamOptions::default()).unwrap();
+        let mut split = dec.push_chunk(&both[..both.len() / 2 - 3]).unwrap();
+        split.extend(dec.push_chunk(&both[both.len() / 2 - 3..]).unwrap());
+        split.extend(dec.finish().unwrap());
+        assert!(split.is_empty(), "split members must decode to nothing");
+    }
+
+    #[test]
+    fn strict_trailing_rejects_garbage_after_stream_end() {
+        let payload = b"strict trailing payload strict trailing payload";
+        let strict = ZlibStreamOptions {
+            reject_trailing: true,
+            ..ZlibStreamOptions::default()
+        };
+        // gzip: trailing garbage in the same chunk, a later chunk, and a
+        // lone partial header byte all fail; under WHATWG strict mode
+        // a second gzip member is trailing data too (exactly one).
+        let gz = gzip(payload, None).unwrap();
+        let mut with_tail = gz.clone();
+        with_tail.extend_from_slice(b"garbage!");
+        let mut dec = ZlibStream::new(ZlibStreamKind::Gunzip, strict.clone()).unwrap();
+        let push_result = dec.push_chunk(&with_tail);
+        let err = match push_result {
+            Err(err) => err,
+            Ok(_) => dec.finish().expect_err("strict gzip trailing must fail"),
+        };
+        assert_eq!(err.code(), NodeCoreErrorCode::InvalidInput);
+
+        let mut dec = ZlibStream::new(ZlibStreamKind::Gunzip, strict.clone()).unwrap();
+        dec.push_chunk(&gz).unwrap();
+        let push_result = dec.push_chunk(b"x");
+        let err = match push_result {
+            Err(err) => err,
+            Ok(_) => dec
+                .finish()
+                .expect_err("strict gzip trailing byte must fail"),
+        };
+        assert_eq!(err.code(), NodeCoreErrorCode::InvalidInput);
+
+        let mut dec = ZlibStream::new(ZlibStreamKind::Gunzip, strict.clone()).unwrap();
+        dec.push_chunk(&gz).unwrap();
+        let push_result = dec.push_chunk(&[0x1f]);
+        let err = match push_result {
+            Err(err) => err,
+            Ok(_) => dec
+                .finish()
+                .expect_err("strict gzip trailing header byte must fail"),
+        };
+        assert_eq!(err.code(), NodeCoreErrorCode::InvalidInput);
+
+        // WHATWG `DecompressionStream("gzip")` permits strictly one
+        // gzip member: a second valid member in the same chunk is
+        // trailing data, not a concatenation to decode.
+        let mut two_members = gz.clone();
+        two_members.extend_from_slice(&gzip(payload, None).unwrap());
+        let mut dec = ZlibStream::new(ZlibStreamKind::Gunzip, strict.clone()).unwrap();
+        let push_result = dec.push_chunk(&two_members);
+        let err = match push_result {
+            Err(err) => err,
+            Ok(_) => dec
+                .finish()
+                .expect_err("strict gzip second member must fail"),
+        };
+        assert_eq!(err.code(), NodeCoreErrorCode::InvalidInput);
+
+        // The second member in a later chunk fails the same way.
+        let mut dec = ZlibStream::new(ZlibStreamKind::Gunzip, strict.clone()).unwrap();
+        dec.push_chunk(&gz).unwrap();
+        let push_result = dec.push_chunk(&gzip(payload, None).unwrap());
+        let err = match push_result {
+            Err(err) => err,
+            Ok(_) => dec
+                .finish()
+                .expect_err("strict gzip second member chunk must fail"),
+        };
+        assert_eq!(err.code(), NodeCoreErrorCode::InvalidInput);
+
+        // zlib and raw deflate: trailing bytes after stream end fail.
+        for (enc_kind, dec_kind, compressed) in [
+            (
+                ZlibStreamKind::Deflate,
+                ZlibStreamKind::Inflate,
+                deflate(payload, None).unwrap(),
+            ),
+            (
+                ZlibStreamKind::DeflateRaw,
+                ZlibStreamKind::InflateRaw,
+                deflate_raw(payload, None).unwrap(),
+            ),
+        ] {
+            let _ = enc_kind;
+            let mut tailed = compressed.clone();
+            tailed.extend_from_slice(&[9, 9, 9]);
+            let mut dec = ZlibStream::new(dec_kind, strict.clone()).unwrap();
+            dec.push_chunk(&tailed).unwrap();
+            assert_eq!(
+                dec.finish().unwrap_err().code(),
+                NodeCoreErrorCode::ZlibDataError,
+                "strict trailing must fail for {dec_kind:?}"
+            );
+            // Non-strict streams keep Node semantics: trailing bytes are
+            // ignored and the payload still round-trips.
+            let mut lax = ZlibStream::new(dec_kind, ZlibStreamOptions::default()).unwrap();
+            let mut out = lax.push_chunk(&tailed).unwrap();
+            out.extend(lax.finish().unwrap());
+            assert_eq!(out, payload);
+            // Truncated input still fails closed under strict mode.
+            let cut = &compressed[..compressed.len() - 1];
+            let mut trunc = ZlibStream::new(dec_kind, strict.clone()).unwrap();
+            trunc.push_chunk(cut).unwrap();
+            assert!(
+                trunc.finish().is_err(),
+                "truncated strict stream must fail for {dec_kind:?}"
+            );
+        }
     }
 
     #[test]
