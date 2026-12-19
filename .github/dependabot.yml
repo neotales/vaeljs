@@ -43,3 +43,7 @@ updates:
       # deno_ast 0.54.0 (swc_ecma_ast 30.0.2).
       - dependency-name: "swc_ecma_visit"
         versions: [">= 31.0.0"]
+      # Exact-pinned =51.0.3 in vaeljs-module-policy to stay ABI-compatible with
+      # deno_ast 0.54.0 (swc_ecma_ast 30.0.2).
+      - dependency-name: "swc_ecma_transforms_base"
+        versions: [">= 52.0.0"]
