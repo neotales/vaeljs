@@ -7,7 +7,22 @@ use std::time::{Duration, Instant};
 use vaeljs_core::Runtime;
 use vaeljs_std::exec::{FileLock, LockMode, LockOptions};
 
+/// `output_budget_in_use()` is a process-global counter, so sibling `exec`
+/// tests running concurrently under `cargo test` allocate/drop captured
+/// output between a budget test's `before`/`during` reads. Serialize the
+/// tests that spawn processes (via [`run_js`]) or read the counter.
+/// Sibling modules in this test binary that run `vael:exec` must acquire
+/// this lock too via `crate::exec::lock_exec_budget_test()`.
+static EXEC_BUDGET_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn lock_exec_budget_test() -> std::sync::MutexGuard<'static, ()> {
+    EXEC_BUDGET_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn run_js(source: &str) {
+    let _guard = lock_exec_budget_test();
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
@@ -365,6 +380,7 @@ if (Date.now() - start > 4000) {
 #[cfg(unix)]
 #[test]
 fn dropping_runtime_kills_and_reaps_undisposed_child() {
+    let _guard = lock_exec_budget_test();
     let dir = tempfile::tempdir().expect("temp dir");
     let pid_file = dir.path().join("child.pid");
     let pid_json = serde_json::to_string(pid_file.to_str().unwrap()).unwrap();
@@ -559,6 +575,7 @@ if ({symlink_path} !== null) {{
 
     // 5. Dropping Runtime releases any undisposed FileLock
     {
+        let _guard = lock_exec_budget_test();
         let main = tmp.path().join("leak_lock.js");
         fs::write(
             &main,
@@ -942,6 +959,7 @@ try {{
 #[cfg(unix)]
 #[test]
 fn dropping_the_runtime_releases_captured_output_budget() {
+    let _guard = lock_exec_budget_test();
     use vaeljs_std::exec::output_budget_in_use;
 
     let before = output_budget_in_use();
@@ -985,6 +1003,7 @@ if (globalThis.held.stdout.byteLength !== 5) {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn blocked_vael_exec_blocks_script_and_all_runner_subpaths() {
+    let _guard = lock_exec_budget_test();
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(
@@ -1029,6 +1048,7 @@ for (const spec of specs) {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn blocked_runner_subpath_blocks_only_that_runner() {
+    let _guard = lock_exec_budget_test();
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(

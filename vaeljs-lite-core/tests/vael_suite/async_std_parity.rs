@@ -162,6 +162,7 @@ if (!(missingErr instanceof ArchiveError)) {{
 #[cfg(feature = "vael-exec")]
 #[test]
 fn exec_async_commands_spawn_child_process_lock_file_and_runtime_drop() {
+    let _guard = crate::exec::lock_exec_budget_test();
     use std::fs;
     use tempfile::tempdir;
     use vaeljs_lite_core::Runtime;
@@ -653,6 +654,7 @@ test("stalled fetch left running", () => {{
 #[cfg(all(feature = "virtual-fs", feature = "vael-crypto"))]
 #[test]
 fn virtual_fs_disables_host_io_modules_and_runs_crypto_async_inline() {
+    let _guard = crate::exec::lock_exec_budget_test();
     use std::collections::BTreeMap;
     use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
@@ -697,6 +699,7 @@ if (!(d instanceof Uint8Array) || d.byteLength !== 16) throw new Error("vfs pbkd
 ))]
 #[test]
 fn cross_module_promise_all_concurrent_dispatch() {
+    let _guard = crate::exec::lock_exec_budget_test();
     use std::fs;
     use tempfile::tempdir;
     use vaeljs_lite_core::Runtime;
