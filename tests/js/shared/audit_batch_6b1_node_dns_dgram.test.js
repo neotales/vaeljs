@@ -200,67 +200,126 @@ let mockPromise = null;
 function mockServer() {
   if (mockPromise === null) {
     mockPromise = (async () => {
-      const udp = dgram.createSocket({ type: "udp4", reuseAddr: true });
-      const silent = dgram.createSocket({ type: "udp4", reuseAddr: true });
-      udp.on("error", () => {});
-      silent.on("error", () => {});
-      udp.on("message", (msg, rinfo) => {
-        const pkt = Buffer.isBuffer(msg) ? msg : Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength);
-        const { name } = parseQuestion(pkt);
-        const first = firstLabel(name);
-        const truncated = first.startsWith("tcp");
-        if (first === "slow") {
-          // Delay past a 200ms per-attempt timeout but inside the
-          // whole timeout*tries budget (R2 per-attempt bound proof).
-          setTimeout(() => {
-            try { udp.send(buildResponse(pkt, false), rinfo.port, rinfo.address); } catch { /* closed */ }
-          }, 350);
-          return;
-        }
-        udp.send(buildResponse(pkt, truncated), rinfo.port, rinfo.address);
-      });
-      await new Promise((resolve) => silent.bind(0, "127.0.0.1", resolve));
-      // `silent` intentionally never replies (message handler absent).
-      await new Promise((resolve) => udp.bind(0, "127.0.0.1", resolve));
-      const port = udp.address().port;
-      const tcp = net.createServer((sock) => {
-        let buf = Buffer.alloc(0);
-        sock.on("data", (chunk) => {
-          buf = Buffer.concat([buf, chunk]);
-          while (buf.length >= 2) {
-            const len = buf.readUInt16BE(0);
-            if (buf.length < 2 + len) break;
-            const pkt = buf.subarray(2, 2 + len);
-            // tcpslow: accept and never respond (slowloris TCP fallback).
-            if (firstLabel(parseQuestion(pkt).name) === "tcpslow") {
-              buf = buf.subarray(2 + len);
-              continue;
-            }
-            const resp = buildResponse(pkt, false);
-            // TCP answers carry the full record set; force the A marker.
-            const { name } = parseQuestion(pkt);
-            let out = resp;
-            if (firstLabel(name) === "tcp") {
-              const q = parseQuestion(pkt);
-              const hdr = Buffer.alloc(12);
-              hdr.writeUInt16BE(pkt.readUInt16BE(0), 0);
-              hdr.writeUInt16BE(0x8180, 2);
-              hdr.writeUInt16BE(1, 4);
-              hdr.writeUInt16BE(1, 6);
-              out = Buffer.concat([hdr, q.question, A("www.example", "192.0.2.99")]);
-            }
-            const lb = Buffer.alloc(2);
-            lb.writeUInt16BE(out.length, 0);
-            sock.write(Buffer.concat([lb, out]));
-            buf = buf.subarray(2 + len);
-          }
+      // Awaited close that never rejects: sockets in a failed-bind state
+      // (UDP bind error / TCP not listening) still run the close callback
+      // on both engines, and any synchronous throw is swallowed.
+      const closeAwaited = (s) =>
+        new Promise((resolve) => {
+          try { s.close(() => resolve()); } catch { resolve(); }
         });
-      });
-      await new Promise((resolve, reject) => {
-        tcp.once("error", reject);
-        tcp.listen(port, "127.0.0.1", resolve);
-      });
-      return { udp, tcp, silent, port, silentPort: silent.address().port };
+      const silent = dgram.createSocket("udp4");
+      let silentPort;
+      try {
+        silentPort = await new Promise((resolve, reject) => {
+          const onErr = (e) => reject(e);
+          silent.once("error", onErr);
+          silent.bind(0, "127.0.0.1", () => {
+            silent.off("error", onErr);
+            silent.on("error", () => {});
+            resolve(silent.address().port);
+          });
+        });
+      } catch (e) {
+        await closeAwaited(silent);
+        mockPromise = null;
+        throw e;
+      }
+      // `silent` intentionally never replies (message handler absent).
+      // Bind TCP on port 0 first so the OS picks a free, non-excluded
+      // ephemeral port (Windows/Hyper-V excluded TCP ranges can make a
+      // UDP-chosen port fail tcp.listen with WSAEACCES/EADDRINUSE), then
+      // bind UDP on that same port. Retry the pair a bounded number of
+      // times; on failure close both sockets before the next attempt.
+      let lastError = null;
+      for (let attempt = 0; attempt < 16; attempt++) {
+        let tcp = null;
+        let udp = null;
+        try {
+          tcp = net.createServer((sock) => {
+            let buf = Buffer.alloc(0);
+            sock.on("data", (chunk) => {
+              buf = Buffer.concat([buf, chunk]);
+              while (buf.length >= 2) {
+                const len = buf.readUInt16BE(0);
+                if (buf.length < 2 + len) break;
+                const pkt = buf.subarray(2, 2 + len);
+                // tcpslow: accept and never respond (slowloris TCP fallback).
+                if (firstLabel(parseQuestion(pkt).name) === "tcpslow") {
+                  buf = buf.subarray(2 + len);
+                  continue;
+                }
+                const resp = buildResponse(pkt, false);
+                // TCP answers carry the full record set; force the A marker.
+                const { name } = parseQuestion(pkt);
+                let out = resp;
+                if (firstLabel(name) === "tcp") {
+                  const q = parseQuestion(pkt);
+                  const hdr = Buffer.alloc(12);
+                  hdr.writeUInt16BE(pkt.readUInt16BE(0), 0);
+                  hdr.writeUInt16BE(0x8180, 2);
+                  hdr.writeUInt16BE(1, 4);
+                  hdr.writeUInt16BE(1, 6);
+                  out = Buffer.concat([hdr, q.question, A("www.example", "192.0.2.99")]);
+                }
+                const lb = Buffer.alloc(2);
+                lb.writeUInt16BE(out.length, 0);
+                sock.write(Buffer.concat([lb, out]));
+                buf = buf.subarray(2 + len);
+              }
+            });
+          });
+          await new Promise((resolve, reject) => {
+            const onErr = (e) => reject(e);
+            tcp.once("error", onErr);
+            tcp.listen(0, "127.0.0.1", () => {
+              tcp.off("error", onErr);
+              tcp.on("error", () => {});
+              resolve();
+            });
+          });
+          const port = tcp.address().port;
+          // Require port !== silentPort before the UDP bind: with
+          // exclusive binding a collision would fail anyway, but check
+          // explicitly so the retry loop handles it deterministically.
+          if (!(port !== silentPort)) throw new Error("mockServer: TCP port collides with silent UDP port");
+          udp = dgram.createSocket("udp4");
+          await new Promise((resolve, reject) => {
+            const onErr = (e) => reject(e);
+            udp.once("error", onErr);
+            udp.bind(port, "127.0.0.1", () => {
+              udp.off("error", onErr);
+              resolve();
+            });
+          });
+          // Both sockets are listening on the same port (silent/tcp
+          // permanents were attached in their success callbacks): attach
+          // udp's permanent handler only now.
+          udp.on("error", () => {});
+          udp.on("message", (msg, rinfo) => {
+            const pkt = Buffer.isBuffer(msg) ? msg : Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength);
+            const { name } = parseQuestion(pkt);
+            const first = firstLabel(name);
+            const truncated = first.startsWith("tcp");
+            if (first === "slow") {
+              // Delay past a 200ms per-attempt timeout but inside the
+              // whole timeout*tries budget (R2 per-attempt bound proof).
+              setTimeout(() => {
+                try { udp.send(buildResponse(pkt, false), rinfo.port, rinfo.address); } catch { /* closed */ }
+              }, 350);
+              return;
+            }
+            udp.send(buildResponse(pkt, truncated), rinfo.port, rinfo.address);
+          });
+          return { udp, tcp, silent, port, silentPort };
+        } catch (e) {
+          lastError = e;
+          if (udp !== null) await closeAwaited(udp);
+          if (tcp !== null) await closeAwaited(tcp);
+        }
+      }
+      await closeAwaited(silent);
+      mockPromise = null;
+      throw lastError ?? new Error("mockServer: could not bind a matching TCP/UDP loopback port pair");
     })();
   }
   return mockPromise;
