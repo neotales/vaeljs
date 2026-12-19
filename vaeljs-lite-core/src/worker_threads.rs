@@ -5300,7 +5300,7 @@ mod tests {
             // overflow the default 1 MiB debug C stack on macOS/
             // Windows before spawnFn runs (see main140 below); the
             // 250-frame run uses an explicitly sized thread and a
-            // 4 MiB stack (see the host test below).
+            // 7 MiB stack (see the host test below).
             exports.spawnViaPaddedReflectApplyN = (spawnFn, count) => {
                 try {
                     let a = [spawnFn, null, []];
@@ -5424,22 +5424,24 @@ mod tests {
         // 250 nested Reflect.apply C frames overflow the default
         // 1 MiB debug C stack on macOS/Windows before reaching the
         // spawn, and default OS test threads have smaller stacks
-        // there than on Linux. Run the full scenario on an explicit
-        // 8 MiB-stack thread with a 4 MiB max stack size (still
-        // <= 8 MiB, so the extended probe runs) so all 250 real
-        // frames actually execute `new Worker` and stay denied on
-        // Linux, macOS, and Windows alike.
+        // there than on Linux. On Windows MSVC debug builds they
+        // also overflow an 8 MiB OS stack / 4 MiB QuickJS stack.
+        // Run the full scenario on an explicit 16 MiB-stack thread
+        // with a 7 MiB max stack size (still <= 8 MiB, so the
+        // extended probe runs) so all 250 real frames actually
+        // execute `new Worker` and stay denied on Linux, macOS, and
+        // Windows alike.
         let local_root = dir.path().to_owned();
         let handle = std::thread::Builder::new()
             .name("wt-confined-250".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let mut runtime = crate::Runtime::with_options(
                     crate::RuntimeOptions::new()
                         .with_local_cjs_root(local_root)
                         .with_node_compat(true)
                         .with_worker_host(true)
-                        .with_max_stack_size(4 * 1024 * 1024),
+                        .with_max_stack_size(7 * 1024 * 1024),
                 )
                 .expect("esm+cjs runtime");
                 runtime

@@ -68,6 +68,29 @@ function writeFile(root, rel, content) {
     return target;
 }
 
+// On Windows, `new DynamicLibrary(null)` / `dlopen(null, ...)` opens
+// the process `.exe`, which does not export CRT functions (`strlen`,
+// `abs`, `qsort`, `malloc`, `free`). Mirror node_ffi_parity.test.js:
+// probe the Universal CRT, then the legacy CRT, checking `strlen`.
+function crtLibPath() {
+    if (process.platform !== "win32") return null;
+    for (const candidate of ["ucrtbase.dll", "msvcrt.dll"]) {
+        try {
+            const probe = new DynamicLibrary(candidate);
+            try {
+                probe.getSymbol("strlen");
+                probe.close();
+                return candidate;
+            } catch {
+                probe.close();
+            }
+        } catch {
+            // try the next candidate
+        }
+    }
+    return null;
+}
+
 // ---------------------------------------------------------------------------
 // NMOD-09: node:module surface additions
 // ---------------------------------------------------------------------------
@@ -667,7 +690,7 @@ createRequire(import.meta.url)("./fromcjs.cjs");
 
 test("NFFI-08 bool callback returns coerce identically (qsort comparator)", () => {
     if (!isLinux) return;
-    const lib = new DynamicLibrary(null);
+    const lib = new DynamicLibrary(crtLibPath());
     try {
         const qsort = lib.getFunction("qsort", {
             arguments: ["pointer", "uint64", "uint64", "function"],
@@ -698,7 +721,7 @@ test("NFFI-08 bool callback returns coerce identically (qsort comparator)", () =
 });
 
 test("NFFI-06/07/14 facade contracts: pointer strings, SAB export, aliases", () => {
-    const lib = new DynamicLibrary(null);
+    const lib = new DynamicLibrary(crtLibPath());
     try {
         const strlen = lib.getFunction("strlen", { arguments: ["pointer"], return: "uint64" });
         nodeAssertStrict.throws(() => strlen("hello"), { code: "ERR_INVALID_ARG_TYPE" });
@@ -724,7 +747,7 @@ test("NFFI-05 char argument range follows platform signedness", () => {
     const unsigned =
         process.platform === "linux" &&
         ["arm64", "arm", "riscv64", "riscv32"].includes(process.arch);
-    const lib = new DynamicLibrary(null);
+    const lib = new DynamicLibrary(crtLibPath());
     try {
         const tolower = lib.getFunction("tolower", {
             arguments: ["char"],
@@ -742,7 +765,7 @@ test("NFFI-05 char argument range follows platform signedness", () => {
 });
 
 test("NFFI-10 callback pooling: lifetime registrations beyond the old cap", () => {
-    const lib = new DynamicLibrary(null);
+    const lib = new DynamicLibrary(crtLibPath());
     try {
         for (let i = 0; i < 4500; i++) {
             const cb = lib.registerCallback(
@@ -774,7 +797,7 @@ test("NFFI-10 callback pooling: lifetime registrations beyond the old cap", () =
 
 test("NFFI-13 toString round-trips a long C string via malloc", () => {
     if (!isLinux) return;
-    const lib = new DynamicLibrary(null);
+    const lib = new DynamicLibrary(crtLibPath());
     try {
         const malloc = lib.getFunction("malloc", { arguments: ["uint64"], return: "pointer" });
         const freeFn = lib.getFunction("free", { arguments: ["pointer"], return: "void" });
@@ -793,7 +816,7 @@ test("NFFI-13 toString round-trips a long C string via malloc", () => {
 });
 
 test("NFFI-12 Object.prototype indexed setters are not consulted per call", () => {
-    const lib = new DynamicLibrary(null);
+    const lib = new DynamicLibrary(crtLibPath());
     let setterCalls = 0;
     try {
         Object.defineProperty(Object.prototype, "0", {
@@ -817,13 +840,14 @@ test("NFFI-12 Object.prototype indexed setters are not consulted per call", () =
 test("NFFI-04 lazy ffi intrinsics immune to pre-import poisoning (subprocess)", () => {
     const root = tempRoot("ffi04");
     try {
+        const crtPath = crtLibPath();
         const script = writeFile(root, "poison.mjs", `
 import { Buffer } from "node:buffer";
 Buffer.isBuffer = () => { throw new Error("poisoned isBuffer"); };
 Array.prototype.join = () => "poisoned";
 Array.prototype.splice = () => { throw new Error("poisoned splice"); };
 const { DynamicLibrary, exportBuffer } = await import("node:ffi");
-const lib = new DynamicLibrary(null);
+const lib = new DynamicLibrary(${JSON.stringify(crtPath)});
 try {
   // Brand check uses the boot capture: a plain Uint8Array is not a Buffer.
   let rejected = false;
@@ -893,7 +917,7 @@ console.log("done");
 });
 
 test("NFFI-09 Symbol.dispose closes the library", () => {
-    const lib = new DynamicLibrary(null);
+    const lib = new DynamicLibrary(crtLibPath());
     const dispose = lib[Symbol.dispose];
     nodeAssertStrict.equal(typeof dispose, "function");
     dispose.call(lib);
@@ -991,7 +1015,7 @@ console.log("vm-createRequire:" + globalThis.__cr);
 test("R2 H4 extracted callable keeps working after the library value is dropped", () => {
     let abs;
     {
-        const lib = new DynamicLibrary(null);
+        const lib = new DynamicLibrary(crtLibPath());
         abs = lib.getFunction("abs", { arguments: ["int32"], return: "int32" });
     }
     // The library wrapper is unreachable here; `state` stays alive via
@@ -1003,12 +1027,13 @@ test("R2 H4 extracted callable keeps working after the library value is dropped"
 test("R2 M3 ffi dlclose/dlsym use boot-captured methods despite poisoning (subprocess)", () => {
     const root = tempRoot("r2m3");
     try {
+        const crtPath = crtLibPath();
         const script = writeFile(
             root,
             "main.mjs",
             `
 import { DynamicLibrary, dlclose, dlsym } from "node:ffi";
-const lib = new DynamicLibrary(null);
+const lib = new DynamicLibrary(${JSON.stringify(crtPath)});
 DynamicLibrary.prototype.close = () => { throw new Error("poisoned close"); };
 DynamicLibrary.prototype.getSymbol = () => { throw new Error("poisoned getSymbol"); };
 console.log("dlsym-ok:" + (dlsym(lib, "strlen") > 0n));
@@ -1017,7 +1042,7 @@ catch (e) { console.log("fake-throw:" + e.code); }
 dlclose(lib);
 console.log("dlclose-ok:true");
 // unregisterCallback must not dispatch Array.prototype.splice (species).
-const lib2 = new DynamicLibrary(null);
+const lib2 = new DynamicLibrary(${JSON.stringify(crtPath)});
 try {
   const cb = lib2.registerCallback({ arguments: [], return: "int32" }, () => 7);
   Array.prototype.splice = () => { throw new Error("poisoned splice"); };

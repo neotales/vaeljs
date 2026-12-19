@@ -442,9 +442,20 @@ test("NDNS-15 lookupService consults the services database", async () => {
   const httpSvc = await dnsP.lookupService("127.0.0.1", 80);
   assert.equal(httpSvc.hostname, "localhost");
   assert.equal(httpSvc.service, "http");
+  const smtpSvc = await dnsP.lookupService("127.0.0.1", 25);
+  assert.equal(smtpSvc.hostname, "localhost");
+  assert.equal(smtpSvc.service, "smtp");
   const italk = await dnsP.lookupService("127.0.0.1", 12345);
   assert.equal(italk.hostname, "localhost");
-  assert.equal(italk.service, "italk");
+  if (process.platform === "win32") {
+    // C:\Windows\System32\drivers\etc\services has no `italk` entry.
+    assert.ok(
+      italk.service === "italk" || italk.service === "12345",
+      `win32 italk.service: ${italk.service}`,
+    );
+  } else {
+    assert.equal(italk.service, "italk");
+  }
 });
 
 test("NDNS-17/18 module surface: unfrozen, no promises self-ref, hints only on callback module", async () => {
@@ -608,15 +619,18 @@ test("NDGRAM-07 large bursts do not throw synchronously; excess fails async ENOB
   try {
     await new Promise((resolve) => receiver.bind(0, "127.0.0.1", resolve));
     const rport = receiver.address().port;
-    // 400 x 60 KiB burst (Node probe shape): no synchronous throw.
+    // 400 x burstSize burst (Node probe shape): no synchronous throw.
+    // macOS net.inet.udp.maxdgram defaults to 9,216 bytes, so 60,000
+    // fails with EMSGSIZE there.
+    const burstSize = process.platform === "darwin" ? 8192 : 60000;
     const burst = [];
     for (let i = 0; i < 400; i++) {
       burst.push(new Promise((resolve) => {
-        sender.send(new Uint8Array(60000), rport, "127.0.0.1", (e, n) => resolve(e ? e.code : n));
+        sender.send(new Uint8Array(burstSize), rport, "127.0.0.1", (e, n) => resolve(e ? e.code : n));
       }));
     }
     const burstResults = await Promise.all(burst);
-    assert.ok(burstResults.every((v) => v === 60000), `burst results: ${[...new Set(burstResults)]}`);
+    assert.ok(burstResults.every((v) => v === burstSize), `burst results: ${[...new Set(burstResults)]}`);
     assert.equal(sender.getSendQueueSize(), 0);
     assert.equal(sender.getSendQueueCount(), 0);
     // Queue saturation: excess sends settle via callback with ENOBUFS.

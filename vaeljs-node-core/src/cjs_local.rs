@@ -1054,23 +1054,37 @@ impl LocalCjsRoot {
         if let Some(re_rooted) = re_root_verbatim_disk(&self.canonical, &normalized) {
             return Ok(re_rooted);
         }
-        let Some(start) = normalized.parent() else {
-            return Err(outside_root());
-        };
-        let mut ancestor = start.to_path_buf();
-        loop {
-            if let Ok(canon) = fs::canonicalize(&ancestor)
-                && canon == self.canonical
-            {
-                return join_unwalked_tail(&self.canonical, &ancestor, &normalized);
+        if let Some(start) = normalized.parent() {
+            let mut ancestor = start.to_path_buf();
+            loop {
+                if let Ok(canon) = fs::canonicalize(&ancestor)
+                    && canon == self.canonical
+                {
+                    return join_unwalked_tail(&self.canonical, &ancestor, &normalized);
+                }
+                let Some(parent) = ancestor.parent() else {
+                    break;
+                };
+                if parent == ancestor {
+                    break;
+                }
+                ancestor = parent.to_path_buf();
             }
-            let Some(parent) = ancestor.parent() else {
-                break;
-            };
-            if parent == ancestor {
-                break;
-            }
-            ancestor = parent.to_path_buf();
+        }
+        // The candidate may be the root directory itself under an
+        // aliased path (Windows 8.3 short names, or a symlinked
+        // parent): `normalized.parent()` would start above the root.
+        // `canon == self.canonical` proves it resolves to exactly the
+        // canonical root, not outside it. This exact-root check runs
+        // after the strict ancestor loop so a path through a symlink
+        // inside the root (`alias_root/sym_to_root -> root`) re-roots
+        // at `alias_root` first and is then rejected for its final
+        // symlink component by `confined_canonical`, while an aliased
+        // root directory itself (`alias_root -> root`) still succeeds.
+        if let Ok(canon) = fs::canonicalize(&normalized)
+            && canon == self.canonical
+        {
+            return Ok(self.canonical.clone());
         }
         Err(outside_root())
     }
@@ -1772,6 +1786,72 @@ mod tests {
         assert!(
             root.gate(&anchor.to_string_lossy()).unwrap().is_none(),
             "a nonexistent tail below an escaping symlink must not gate"
+        );
+    }
+
+    #[test]
+    fn gate_accepts_aliased_root_directory_and_resolves_lib_from_it() {
+        // The candidate is the root directory itself under an aliased
+        // path (a symlink on Unix; the verbatim-stripped canonical
+        // path elsewhere, e.g. a Windows 8.3 short path). The ancestor
+        // loop starts at `normalized.parent()` (above the root), so
+        // this only gates via the exact-canonical-root check.
+        let (_dir, root) = root_with(&[("lib.cjs", "module.exports = 42;\n")]);
+        #[cfg(unix)]
+        let _alias_parent = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let alias = {
+            let link = _alias_parent.path().join("alias_root");
+            std::os::unix::fs::symlink(_dir.path(), &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let alias = PathBuf::from(strip_verbatim_disk_prefix(&root.path().to_string_lossy()));
+        let (id, dirname) = root
+            .gate(&alias.to_string_lossy())
+            .unwrap()
+            .expect("aliased root directory must gate");
+        assert_eq!(id, path_id(root.path()));
+        assert_eq!(dirname, path_id(root.path()));
+        let resolved = root
+            .resolve(&id, "./lib.cjs", |_| false)
+            .expect("lib.cjs resolves from the aliased root anchor");
+        assert!(matches!(
+            resolved,
+            LocalCjsTarget::File {
+                kind: LocalCjsKind::Cjs,
+                ..
+            }
+        ));
+        let resolved_via_alias = root
+            .resolve(&alias.to_string_lossy(), "./lib.cjs", |_| false)
+            .expect("lib.cjs resolves via the aliased parent path");
+        assert!(matches!(
+            resolved_via_alias,
+            LocalCjsTarget::File {
+                kind: LocalCjsKind::Cjs,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_rejects_aliased_symlink_inside_root_pointing_to_root() {
+        let (dir, root) = root_with(&[("lib.cjs", "module.exports = 42;\n")]);
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("sym_to_root")).unwrap();
+        let alias_parent = tempfile::tempdir().unwrap();
+        let alias_root = alias_parent.path().join("alias_root");
+        std::os::unix::fs::symlink(dir.path(), &alias_root).unwrap();
+        assert!(
+            root.gate(&alias_root.to_string_lossy()).unwrap().is_some(),
+            "aliased root directory itself must still gate"
+        );
+        assert_eq!(
+            root.gate(&alias_root.join("sym_to_root").to_string_lossy())
+                .unwrap(),
+            None,
+            "aliased symlink inside the root pointing to the root must not gate"
         );
     }
 }

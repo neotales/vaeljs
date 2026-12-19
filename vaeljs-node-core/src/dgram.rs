@@ -154,8 +154,32 @@ impl DgramError {
     }
 }
 
+#[cfg(unix)]
+const OS_EMSGSIZE: i32 = rustix::io::Errno::MSGSIZE.raw_os_error();
+#[cfg(unix)]
+const OS_ENOBUFS: i32 = rustix::io::Errno::NOBUFS.raw_os_error();
+#[cfg(windows)]
+const OS_EMSGSIZE: i32 = 10040;
+#[cfg(windows)]
+const OS_ENOBUFS: i32 = 10055;
+#[cfg(not(any(unix, windows)))]
+const OS_EMSGSIZE: i32 = -1;
+#[cfg(not(any(unix, windows)))]
+const OS_ENOBUFS: i32 = -2;
+
 impl From<io::Error> for DgramError {
     fn from(error: io::Error) -> Self {
+        // `ErrorKind` has no EMSGSIZE/ENOBUFS distinction on some
+        // platforms, so map the raw OS errno first (macOS `EMSGSIZE`
+        // would otherwise fall through to EIO).
+        let raw_code = match error.raw_os_error() {
+            Some(OS_EMSGSIZE) => Some("EMSGSIZE"),
+            Some(OS_ENOBUFS) => Some("ENOBUFS"),
+            _ => None,
+        };
+        if let Some(code) = raw_code {
+            return Self::new(code, "UDP socket operation failed");
+        }
         let code = match error.kind() {
             ErrorKind::AddrInUse => "EADDRINUSE",
             ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL",
@@ -614,6 +638,19 @@ mod tests {
         assert_eq!(
             reset.run(|| panic!("reset lookup ran")).unwrap_err().code,
             "EBADF"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn raw_os_error_maps_msgsize_and_nobufs_on_current_platform() {
+        assert_eq!(
+            DgramError::from(io::Error::from_raw_os_error(OS_EMSGSIZE)).code,
+            "EMSGSIZE"
+        );
+        assert_eq!(
+            DgramError::from(io::Error::from_raw_os_error(OS_ENOBUFS)).code,
+            "ENOBUFS"
         );
     }
 
