@@ -626,8 +626,11 @@ test("destroying a stream settles parked reads", async () => {
     await server.endpoint.close();
 });
 
-test("peer stopSending reaches a parked reader", async () => {
-    // Blocking #7: Lite dropped `Stopped` when a read waiter was parked.
+test("peer stopSending keeps a parked reader reading until peer FIN", async () => {
+    // NQUIC-13 (root-cause semantics): STOP_SENDING closes only the
+    // client's send half. A read parked before the stop stays parked and
+    // resolves with data the peer sends after the stop, then finishes
+    // cleanly on the peer's FIN; local writes fail ERR_QUIC_STOPPED.
     let resolveServerStream;
     const serverStreamPromise = new Promise((resolve) => {
         resolveServerStream = resolve;
@@ -650,16 +653,26 @@ test("peer stopSending reaches a parked reader", async () => {
     await session.opened;
 
     const stream = await session.createBidirectionalStream();
+    stream.on("error", () => {});
     await stream.write("pending");
     const serverStream = await serverStreamPromise;
     const parked = stream.read();
-    const failure = assert.rejects(parked, (error) => {
+    let parkedSettled = false;
+    void parked.then(() => { parkedSettled = true; }, () => { parkedSettled = true; });
+    await sleep(20);
+    serverStream.stopSending(77);
+    await sleep(100);
+    assert.strictEqual(parkedSettled, false, "parked read must stay parked after STOP_SENDING");
+    assert.strictEqual(stream.writable, false);
+    await assert.rejects(stream.write("late"), (error) => {
         assert.strictEqual(error.code, "ERR_QUIC_STOPPED");
         return true;
     });
-    await sleep(20);
-    serverStream.stopSending(77);
-    await failure;
+    await serverStream.write("after-stop");
+    await serverStream.end();
+    const chunk = await parked;
+    assert.strictEqual(new TextDecoder().decode(chunk), "after-stop");
+    assert.strictEqual(await stream.read(), null);
 
     await session.close();
     await endpoint.close();

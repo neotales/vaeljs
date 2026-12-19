@@ -51,6 +51,11 @@
         const regExpTest = _bp && typeof _bp.regExpTest === "function"
             ? _bp.regExpTest
             : fnCallBind(RegExp.prototype.test);
+        // Boot-captured `Date.now` (`bootProtos.dateNow`): deadlines in
+        // this module never read mutable `Date.now()` (Sec L1).
+        const dateNow = _bp && typeof _bp.dateNow === "function"
+            ? _bp.dateNow
+            : Date.now;
 
         function wmGet(map, key) {
             return reflectApply(wmGetFn, map, [key]);
@@ -83,6 +88,100 @@
 
         function setValues(set) {
             return reflectApply(setValuesFn, set, []);
+        }
+
+        // Sec L1: boot-captured Set size/clear and Map iteration, so a
+        // guest replacing `Set.prototype.{size,clear}` or
+        // `Map.prototype.{keys,values}` (or the live map/set iterator
+        // `%IteratorPrototype%.next`) cannot corrupt teardown or server
+        // socket bookkeeping. `dateNow` is the boot-captured `Date.now`
+        // from deps/eager scope; this module never reads mutable
+        // `dateNow()` directly.
+        const setClearFn = _bp && typeof _bp.setClearIntrinsic === "function"
+            ? _bp.setClearIntrinsic
+            : null;
+        const setSizeGetFn = _bp && typeof _bp.setSizeGet === "function"
+            ? _bp.setSizeGet
+            : null;
+
+        function setClear(set) {
+            // `setClearIntrinsic` is a boot-bound function: the receiver
+            // is its first explicit argument.
+            if (setClearFn !== null) setClearFn(set);
+            else set.clear();
+        }
+
+        function setSize(set) {
+            return setSizeGetFn !== null ? setSizeGetFn(set) : set.size;
+        }
+
+        const mapKeysFn = _bp && typeof _bp.mapKeysIntrinsic === "function"
+            ? _bp.mapKeysIntrinsic
+            : null;
+        const mapValuesFn = _bp && typeof _bp.mapValuesIntrinsic === "function"
+            ? _bp.mapValuesIntrinsic
+            : null;
+        const mapIterNextFn = _bp && typeof _bp.mapIterProtoNext === "function"
+            ? _bp.mapIterProtoNext
+            : null;
+
+        function bootMapIterList(map, intrinsicFn) {
+            const out = [];
+            if (intrinsicFn === null || mapIterNextFn === null) return out;
+            // Boot-bound intrinsic: receiver is the first explicit argument.
+            const iter = intrinsicFn(map);
+            for (;;) {
+                const step = mapIterNextFn(iter);
+                if (step.done) break;
+                defineDataProp(out, out.length, step.value);
+            }
+            return out;
+        }
+
+        function bootMapKeyList(map) {
+            return bootMapIterList(map, mapKeysFn);
+        }
+
+        function bootMapValueList(map) {
+            return bootMapIterList(map, mapValuesFn);
+        }
+
+        // NH2-09: boot-captured array intrinsics and Set-iterator advance, so
+        // a guest replacing `Array.prototype.push`/`filter` (or the live
+        // `%SetIteratorPrototype%` next) cannot inject, drop, reorder, or
+        // duplicate the header pairs and sensitive-name list we send.
+        // Internal appends go through `defineDataProp(arr, arr.length, v)`
+        // (Sec L1) so an `Array.prototype["0"]` setter can never intercept
+        // a wire/internal array push.
+        const arrayFilterFn = _bp && typeof _bp.arrayFilterIntrinsic === "function"
+            ? _bp.arrayFilterIntrinsic
+            : fnCallBind(Array.prototype.filter);
+        const setIterNextFn = _bp && typeof _bp.setIterProtoNext === "function"
+            ? _bp.setIterProtoNext
+            : null;
+
+        function setValueList(set) {
+            const iter = setValues(set);
+            const out = [];
+            if (setIterNextFn !== null) {
+                for (;;) {
+                    const step = setIterNextFn(iter);
+                    if (step.done) break;
+                    defineDataProp(out, out.length, step.value);
+                }
+            } else {
+                for (;;) {
+                    const step = iter.next();
+                    if (step.done) break;
+                    defineDataProp(out, out.length, step.value);
+                }
+            }
+            return out;
+        }
+
+        function forEachSetValue(set, fn) {
+            const list = setValueList(set);
+            for (let i = 0; i < list.length; i++) fn(list[i]);
         }
 
         function applyIntrinsic(fn, receiver, args) {
@@ -212,7 +311,7 @@
                 });
             }
             return new NativePromise((resolve, reject) => {
-                state.connectWaiters.push([resolve, reject]);
+                defineDataProp(state.connectWaiters, state.connectWaiters.length, [resolve, reject]);
             });
         }
 
@@ -225,20 +324,20 @@
                     else host.http2SessionSetUnref(state.id);
                 }
             }
-            for (const promise of setValues(state.pending)) {
+            forEachSetValue(state.pending, (promise) => {
                 if (state.ref) refOpPromise(promise);
                 else unrefOpPromise(promise);
-            }
+            });
             if (session._timeoutTimer !== null) {
                 if (state.ref) session._timeoutTimer.ref();
                 else session._timeoutTimer.unref();
             }
-            for (const stream of setValues(state.streams)) {
+            forEachSetValue(state.streams, (stream) => {
                 if (stream._timeoutTimer !== null) {
                     if (state.ref) stream._timeoutTimer.ref();
                     else stream._timeoutTimer.unref();
                 }
-            }
+            });
         }
 
         // ----- constants -----------------------------------------------------
@@ -459,7 +558,7 @@
                 const field = H2_SETTING_FIELDS[i];
                 const name = field[0];
                 if (!hasOwn(opts, name) || opts[name] === undefined) continue;
-                records.push([field[1], settingNumber(name, opts[name], field[2], field[3], field[4])]);
+                defineDataProp(records, records.length, [field[1], settingNumber(name, opts[name], field[2], field[3], field[4])]);
             }
             const out = Buffer.alloc(records.length * 6);
             for (let i = 0; i < records.length; i++) {
@@ -594,7 +693,7 @@
                     "HTTP/2 request headers exceed 64 KiB",
                 );
             }
-            collector.pairs.push([name, value]);
+            defineDataProp(collector.pairs, collector.pairs.length, [name, value]);
         }
 
         function normalizeH2Headers(headers) {
@@ -633,7 +732,7 @@
                     if (list[j][0] === ":") {
                         throw h2Error("ERR_INVALID_ARG_VALUE", "Pseudo-headers cannot be marked sensitive");
                     }
-                    sensitive.push(list[j].toLowerCase());
+                    defineDataProp(sensitive, sensitive.length, list[j].toLowerCase());
                 }
             }
             const collector = { pairs: [], total: 0 };
@@ -679,7 +778,7 @@
                 }
                 validateH2HeaderName(name);
                 const lower = name.toLowerCase();
-                if (H2_FORBIDDEN_HEADERS.has(lower)) {
+                if (setHas(H2_FORBIDDEN_HEADERS, lower)) {
                     throw h2Error(
                         "ERR_HTTP2_INVALID_CONNECTION_HEADERS",
                         `HTTP/1 Connection specific headers are forbidden: "${name}"`,
@@ -753,10 +852,10 @@
                 const value = pairs[i][1];
                 if (name === "set-cookie") {
                     if (!hasOwn(out, name)) defineDataProp(out, name, [value]);
-                    else out[name].push(value);
+                    else defineDataProp(out[name], out[name].length, value);
                 } else if (hasOwn(out, name)) {
                     const existing = out[name];
-                    if (arrayIsArray(existing)) existing.push(value);
+                    if (arrayIsArray(existing)) defineDataProp(existing, existing.length, value);
                     else defineDataProp(out, name, [existing, value]);
                 } else {
                     defineDataProp(out, name, value);
@@ -1126,9 +1225,9 @@
                         ignoreRejection(host.http2SessionDestroy(state.id));
                     } catch {}
                 }
-                if (destroyStreams && state.streams.size > 0) {
-                    const active = bootArrayFrom(state.streams);
-                    state.streams.clear();
+                if (destroyStreams && setSize(state.streams) > 0) {
+                    const active = setValueList(state.streams);
+                    setClear(state.streams);
                     const error = h2Error("ERR_HTTP2_STREAM_ERROR", "HTTP/2 session closed");
                     for (let i = 0; i < active.length; i++) {
                         if (active[i].destroyed) continue;
@@ -1212,9 +1311,11 @@
         }
 
         async function waitForReadableEnd(state, deadline = Infinity) {
-            while (Date.now() < deadline) {
+            while (dateNow() < deadline) {
                 let pending = false;
-                for (const stream of setValues(state.streams)) {
+                const streams = setValueList(state.streams);
+                for (let i = 0; i < streams.length; i++) {
+                    const stream = streams[i];
                     if (!stream.destroyed && !stream.readableEnded) {
                         pending = true;
                         break;
@@ -1397,7 +1498,7 @@
                             if (event.drained) {
                                 // Native end events can already be queued without
                                 // their JS stream pumps having run yet.
-                                await waitForReadableEnd(state, Date.now() + 1000);
+                                await waitForReadableEnd(state, dateNow() + 1000);
                             }
                             try {
                                 this._emitClose(true);
@@ -1433,7 +1534,7 @@
                 // Before connect, wait for the id the native completion stored in
                 // private state. The thunk reads `state.id` itself; no derived
                 // promise payload is treated as routing authority.
-                state.connectWaiters.push([
+                defineDataProp(state.connectWaiters, state.connectWaiters.length, [
                     () => issueRequest(this, stream, state.id),
                     (error) => stream.destroy(error),
                 ]);
@@ -1458,7 +1559,7 @@
                     throw error;
                 }
                 const names = opts && typeof opts === "object"
-                    ? objectKeys(opts).filter((name) => opts[name] !== undefined)
+                    ? arrayFilterFn(objectKeys(opts), (name) => opts[name] !== undefined)
                     : [];
                 if (names.length > 0) {
                     // h2 0.4.21 exposes no general client SETTINGS sender. Applying
@@ -1646,18 +1747,20 @@
                     // A request created in the same turn as close() may not have
                     // reached the native table yet; let it attach so the graceful
                     // drain sees it.
-                    const deadline = Date.now() + 1000;
+                    const deadline = dateNow() + 1000;
                     for (;;) {
                         if (this.destroyed || state.connectError !== null) return;
                         let pending = false;
-                        for (const stream of setValues(state.streams)) {
+                        const pendingStreams = setValueList(state.streams);
+                        for (let i = 0; i < pendingStreams.length; i++) {
+                            const stream = pendingStreams[i];
                             const streamState = h2StreamStateOf(stream);
                             if (!stream.destroyed && streamState.sid === 0) {
                                 pending = true;
                                 break;
                             }
                         }
-                        if (!pending || Date.now() >= deadline) return;
+                        if (!pending || dateNow() >= deadline) return;
                         await yieldSessionTick(state);
                     }
                 };
@@ -1674,13 +1777,91 @@
                             sessionId = state.id;
                         }
                         if (sessionId !== 0) {
+                            // Rev #1: graceful close waits for active
+                            // streams to complete naturally instead of
+                            // aborting them at a 1 s JS deadline. The
+                            // native graceful close is started now; it
+                            // settles once the wire streams finish and
+                            // the session table drains. Some healthy
+                            // streams never let it settle on their own
+                            // (e.g. the writable side was never ended),
+                            // so completion is also detected on the wire
+                            // itself: a stream is still in flight while
+                            // its response has not ended (`recvEnded`).
+                            // JS backpressure (`paused`, the pump parked
+                            // because the readable buffer hit its
+                            // high-water mark) is NOT wire completion:
+                            // the peer may still be sending, and treating
+                            // a paused stream as done would destroy it
+                            // under a slow reader. A slow response
+                            // therefore keeps this wait alive for as
+                            // long as it legitimately takes.
+                            let closeError = null;
+                            let closeDone = false;
                             try {
-                                await awaitIntrinsic(trackSessionOp(this, host.http2SessionClose(sessionId)));
+                                const closing = trackSessionOp(this, host.http2SessionClose(sessionId));
+                                thenIntrinsic(closing, () => {
+                                    closeDone = true;
+                                }, (error) => {
+                                    closeError = error;
+                                    closeDone = true;
+                                });
                             } catch (error) {
-                                if (!this.destroyed) this.emit("error", error);
+                                closeError = error;
+                                closeDone = true;
                             }
+                            while (!closeDone && !this.destroyed) {
+                                let wirePending = false;
+                                const activeStreams = setValueList(state.streams);
+                                for (let i = 0; i < activeStreams.length; i++) {
+                                    const stream = activeStreams[i];
+                                    if (stream.destroyed || stream.readableEnded) continue;
+                                    const streamState = h2StreamStateOf(stream);
+                                    if (!streamState.recvEnded) {
+                                        wirePending = true;
+                                        break;
+                                    }
+                                }
+                                if (!wirePending) break;
+                                await yieldSessionTick(state);
+                            }
+                            // Bounded flush grace: the native close op
+                            // itself sleeps briefly after its drain to let
+                            // the connection driver flush queued frames.
+                            // Give it that window to settle now that the
+                            // wire streams are done, so `_emitClose`'s
+                            // destroy cannot race unsent buffered frames.
+                            // This bound never applies to a still-active
+                            // stream — the loop above already waited for
+                            // those, however long they took.
+                            {
+                                const flushDeadline = dateNow() + 1000;
+                                while (!closeDone && !this.destroyed && dateNow() < flushDeadline) {
+                                    await yieldSessionTick(state);
+                                }
+                            }
+                            if (closeError !== null && !this.destroyed) {
+                                try {
+                                    this.emit("error", closeError);
+                                } catch {}
+                            }
+                            // Every stream has finished on the wire (or
+                            // the native close settled). Bound ONLY the
+                            // readable-end drain: a completed response the
+                            // JS side simply never read never sets
+                            // `readableEnded`, and waiting for it unbounded
+                            // would strand the close callback (NH2-08).
+                            // `_emitClose` below destroys any such unread
+                            // stream after the bound.
+                            await waitForReadableEnd(state, dateNow() + 1000);
+                            return;
                         }
-                        await waitForReadableEnd(state);
+                        // NH2-08: bound the drain wait (the session pump
+                        // already uses 1 s). An unread response body never
+                        // sets `readableEnded`, so an unbounded poll would
+                        // spin a 0 ms timer forever and never fire the
+                        // callback; `_emitClose` below destroys the rest.
+                        await waitForReadableEnd(state, dateNow() + 1000);
                     } catch {
                         // A failed close handshake (or a throwing "error"
                         // listener) must never strand the close callback or
@@ -2048,7 +2229,7 @@
                     // Hold the caller's chunk/encoding until attach. Validation
                     // happened above; the budget reservation and the single copy
                     // happen later in `sendStreamWrite`.
-                    state.pendingWrites.push([chunk, encoding, byteLen, done]);
+                    defineDataProp(state.pendingWrites, state.pendingWrites.length, [chunk, encoding, byteLen, done]);
                     return;
                 }
                 thenIntrinsic(
@@ -2839,13 +3020,13 @@
                     return;
                 }
                 const size = Math.min(settings.initialWindowSize, 65535);
-                const started = Date.now();
+                const started = dateNow();
                 state.settingsPending = true;
                 continueNative(trackSessionOp(this, host.http2ServerWindow(state.id, size)), () => {
                     state.settingsPending = false;
                     state.localSettings.initialWindowSize = size;
                     this._touch();
-                    if (typeof cb === "function") cb(null, this.localSettings, Date.now() - started);
+                    if (typeof cb === "function") cb(null, this.localSettings, dateNow() - started);
                 }, (error) => {
                     state.settingsPending = false;
                     if (typeof cb === "function") cb(error);
@@ -2947,13 +3128,13 @@
         function finishServerSession(session) {
             if (session.destroyed) return;
             const state = h2SessionStateOf(session);
-            for (const stream of setValues(state.streams)) {
+            forEachSetValue(state.streams, (stream) => {
                 if (!stream.destroyed) {
                     h2StreamStateOf(stream).nativeClosed = true;
                     if (!stream.readableEnded) stream.aborted = true;
                     stream.destroy();
                 }
-            }
+            });
             session._emitClose(false);
         }
 
@@ -3091,8 +3272,9 @@
                 this.timeout = timeout;
                 if (typeof callback === "function") this.on("timeout", callback);
                 const state = wmGet(serverStates, this);
-                for (const session of setValues(state.sessions)) session.setTimeout(timeout);
-                for (const touch of state.sockets.values()) touch();
+                forEachSetValue(state.sessions, (session) => session.setTimeout(timeout));
+                const touches = bootMapValueList(state.sockets);
+                for (let i = 0; i < touches.length; i++) touches[i]();
                 return this;
             }
 
@@ -3124,11 +3306,11 @@
                 if (ref) host.http2ServerSetRef(state.id);
                 else host.http2ServerSetUnref(state.id);
             }
-            for (const promise of setValues(state.pending)) {
+            forEachSetValue(state.pending, (promise) => {
                 if (ref) refOpPromise(promise);
                 else unrefOpPromise(promise);
-            }
-            for (const session of setValues(state.sessions)) setSessionRef(session, ref);
+            });
+            forEachSetValue(state.sessions, (session) => setSessionRef(session, ref));
             return server;
         }
 
@@ -3229,8 +3411,9 @@
             continueNative(trackServerOp(state, close),
                 () => finishServerClose(server, state),
                 (error) => finishServerClose(server, state, error));
-            for (const session of setValues(state.sessions)) session.destroy();
-            for (const socket of state.sockets.keys()) socket.destroy();
+            forEachSetValue(state.sessions, (session) => session.destroy());
+            const sockets = bootMapKeyList(state.sockets);
+            for (let i = 0; i < sockets.length; i++) sockets[i].destroy();
         }
 
         function finishServerClose(server, state, error) {

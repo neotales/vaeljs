@@ -39,7 +39,9 @@ use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch,
+};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::node_net_tls_dns::{
@@ -66,7 +68,10 @@ const MAX_LOCAL_HEADER_TABLE_SIZE: u32 = 64 * 1024;
 const MAX_LOCAL_HEADER_LIST_SIZE: u32 = 64 * 1024;
 const MAX_LOCAL_CONCURRENT_STREAMS: u32 = 100;
 const MAX_LOCAL_INITIAL_WINDOW_SIZE: u32 = 65_535;
-const MAX_LOCAL_FRAME_SIZE: u32 = 16_384;
+/// Largest advertised `SETTINGS_MAX_FRAME_SIZE`, matching the Lite cap
+/// (NH2-13). Smaller valid caller values are honored on both engines.
+const MAX_LOCAL_FRAME_SIZE: u32 = 65_536;
+const DEFAULT_LOCAL_FRAME_SIZE: u32 = 16_384;
 const MAX_HTTP2_INFORMATIONAL_RESPONSES: usize = 8;
 const MAX_HTTP2_WRITE_CHUNK: usize = 16 * 1024 * 1024;
 /// Aggregate bytes queued for upload across every stream in one isolate.
@@ -347,6 +352,7 @@ impl Http2Inner {
         }
         if let Ok(mut sessions) = self.sessions.lock() {
             for (_, slot) in sessions.drain() {
+                slot.shared.capacity_notify.notify_waiters();
                 let _ = slot.shared.cancel.send(true);
                 let _ = slot.shared.closed.send_replace(true);
                 if let Ok(mut streams) = slot.shared.streams.lock() {
@@ -365,6 +371,9 @@ struct SessionSlot {
 struct SessionShared {
     id: u32,
     send: AsyncMutex<Option<SendRequest<Bytes>>>,
+    /// Wakes request tasks parked on `poll_ready` capacity (NH2-07) without
+    /// holding the session `send` mutex across the wait.
+    capacity_notify: Arc<Notify>,
     ping: AsyncMutex<Option<PingPong>>,
     events: Arc<AsyncMutex<mpsc::Receiver<Http2SessionEvent>>>,
     streams: std::sync::Mutex<HashMap<u32, Arc<StreamEntry>>>,
@@ -374,6 +383,20 @@ struct SessionShared {
     authority: String,
     scheme: String,
     server_control: Option<mpsc::Sender<ServerControl>>,
+}
+
+/// Bridges an `h2` readiness waker to a session `Notify`, so a request task
+/// can release the `send` mutex while parked on stream capacity (NH2-07).
+struct CapacityWake(Arc<Notify>);
+
+impl std::task::Wake for CapacityWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_waiters();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_waiters();
+    }
 }
 
 impl SessionShared {
@@ -1000,8 +1023,14 @@ fn collect_headers_bounded(
                 "too many HTTP/2 response headers",
             ));
         }
+        // NH2-12: non-UTF-8 (obs-text) values fail the stream closed on
+        // both engines instead of being dropped here and lossily converted
+        // on Lite. Callers already reset / emit a terminal error on `Err`.
         let Ok(value) = value.to_str() else {
-            continue;
+            return Err(http2_err(
+                "ERR_HTTP2_INVALID_HEADER_VALUE",
+                "Non-UTF-8 HTTP/2 header value",
+            ));
         };
         total += name.as_str().len() + value.len();
         if total > MAX_HTTP2_RESPONSE_HEADER_BYTES {
@@ -1081,6 +1110,9 @@ fn finish_session(
     let _ = shared.closed.send_replace(true);
     // Wake any stream driver or write-budget waiter still parked on this
     // session: the transport is gone, so no further write can be delivered.
+    // Capacity waiters must also wake so a parked `op_node_http2_request`
+    // re-checks the (now cancelled) session instead of deadlocking (NH2-07).
+    shared.capacity_notify.notify_waiters();
     let _ = shared.cancel.send(true);
     if retain_events {
         // Retain the bounded event channel (never the permit) so a delayed
@@ -1727,7 +1759,12 @@ fn apply_settings(
             "maxFrameSize must be between 16384 and 16777215",
         ));
     }
-    builder.max_frame_size(MAX_LOCAL_FRAME_SIZE);
+    builder.max_frame_size(
+        settings
+            .max_frame_size
+            .unwrap_or(DEFAULT_LOCAL_FRAME_SIZE)
+            .min(MAX_LOCAL_FRAME_SIZE),
+    );
     builder.max_concurrent_streams(
         settings
             .max_concurrent_streams
@@ -1866,6 +1903,7 @@ pub(crate) async fn op_node_http2_connect(
     let shared = Arc::new(SessionShared {
         id,
         send: AsyncMutex::new(Some(send)),
+        capacity_notify: Arc::new(Notify::new()),
         ping: AsyncMutex::new(ping),
         events: Arc::new(AsyncMutex::new(event_rx)),
         streams: std::sync::Mutex::new(HashMap::new()),
@@ -2044,6 +2082,7 @@ pub(crate) async fn op_node_http2_session_close(
     {
         sessions.remove(&session_id);
     }
+    entry.capacity_notify.notify_waiters();
     let _ = entry.cancel.send(true);
     let _ = entry.closed.send_replace(true);
     if let Ok(mut streams) = entry.streams.lock() {
@@ -2074,6 +2113,9 @@ pub(crate) async fn op_node_http2_session_destroy(
             ));
         }
     };
+    // Wake parked capacity waiters (NH2-07): the session is destroyed, so
+    // `op_node_http2_request` must fail fast instead of deadlocking.
+    entry.capacity_notify.notify_waiters();
     let _ = entry.cancel.send(true);
     let _ = entry.closed.send_replace(true);
     if let Ok(mut streams) = entry.streams.lock() {
@@ -2139,6 +2181,68 @@ fn reject_edge_whitespace(value: &str) -> Result<(), Http2OpError> {
         ));
     }
     Ok(())
+}
+
+/// Sends one request on `entry`, parking without the session `send` mutex
+/// while the peer has no stream capacity (NH2-07).
+///
+/// The capacity `Notify` is created, pinned, and enabled BEFORE
+/// `poll_ready` runs, so a readiness wake racing the poll can never be
+/// lost. While parked, session cancellation (destroy/finish) races the
+/// notify in a `tokio::select!`, so a destroyed session wakes the waiter
+/// promptly with `ERR_HTTP2_INVALID_SESSION` instead of deadlocking.
+async fn send_request_when_ready(
+    entry: &SessionShared,
+    request: Request<()>,
+    end_stream: bool,
+) -> Result<(ResponseFuture, SendStream<Bytes>), Http2OpError> {
+    let mut cancel = entry.cancel.subscribe();
+    loop {
+        // Register the capacity wakeup before polling readiness: pinning
+        // and enabling first closes the lost-wakeup window where h2
+        // wakes the capacity waker between `poll_ready` returning
+        // Pending and the waiter registering on the `Notify`.
+        let notified = entry.capacity_notify.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
+        // Scope the guard and poll context so they are dropped before
+        // the park await below (keeps this future `Send`).
+        let parked = {
+            let mut guard = entry.send.lock().await;
+            let stored = guard.as_mut().ok_or_else(|| {
+                http2_err(
+                    "ERR_HTTP2_INVALID_SESSION",
+                    "The session has been destroyed",
+                )
+            })?;
+            let waker =
+                std::task::Waker::from(Arc::new(CapacityWake(Arc::clone(&entry.capacity_notify))));
+            let mut cx = std::task::Context::from_waker(&waker);
+            match stored.poll_ready(&mut cx) {
+                std::task::Poll::Ready(Ok(())) => {
+                    return stored
+                        .send_request(request, end_stream)
+                        .map_err(|error| h2_error(&error, "HTTP/2 request failed"));
+                }
+                std::task::Poll::Ready(Err(error)) => {
+                    return Err(h2_error(&error, "HTTP/2 session closed"));
+                }
+                std::task::Poll::Pending => true,
+            }
+        };
+        if parked {
+            tokio::select! {
+                biased;
+                _ = wait_cancel(&mut cancel) => {
+                    return Err(http2_err(
+                        "ERR_HTTP2_INVALID_SESSION",
+                        "The session has been destroyed",
+                    ));
+                }
+                _ = &mut notified => {}
+            }
+        }
+    }
 }
 
 #[op2]
@@ -2313,24 +2417,9 @@ pub(crate) async fn op_node_http2_request(
             .insert(h2::ext::Protocol::from(protocol));
     }
 
-    let send_guard = entry.send.lock().await;
-    let send = send_guard
-        .as_ref()
-        .ok_or_else(|| {
-            http2_err(
-                "ERR_HTTP2_INVALID_SESSION",
-                "The session has been destroyed",
-            )
-        })?
-        .clone();
-    let mut ready = send
-        .ready()
-        .await
-        .map_err(|error| h2_error(&error, "HTTP/2 session closed"))?;
-    let (response, send_stream) = ready
-        .send_request(request, end_stream)
-        .map_err(|error| h2_error(&error, "HTTP/2 request failed"))?;
-    drop(send_guard);
+    // NH2-07: park on peer stream capacity without holding the session
+    // `send` mutex (see `send_request_when_ready`).
+    let (response, send_stream) = send_request_when_ready(&entry, request, end_stream).await?;
     let stream_id = u32::from(send_stream.stream_id());
 
     let (state, command_rx, event_tx) =
@@ -2873,12 +2962,16 @@ fn configure_server(settings: &mut Http2Settings) -> h2::server::Builder {
         .max_header_list_size
         .unwrap_or(MAX_LOCAL_HEADER_LIST_SIZE)
         .min(MAX_LOCAL_HEADER_LIST_SIZE);
+    let frame_size = settings
+        .max_frame_size
+        .unwrap_or(DEFAULT_LOCAL_FRAME_SIZE)
+        .min(MAX_LOCAL_FRAME_SIZE);
     builder
         .header_table_size(table)
         .initial_window_size(window)
         .max_concurrent_streams(concurrency)
         .max_header_list_size(headers)
-        .max_frame_size(MAX_LOCAL_FRAME_SIZE)
+        .max_frame_size(frame_size)
         .max_send_buffer_size(MAX_HTTP2_DATA_EVENT);
     // ENABLE_PUSH is a client-only SETTINGS field. Never call push_request.
     if settings.enable_connect_protocol == Some(true) {
@@ -2890,7 +2983,7 @@ fn configure_server(settings: &mut Http2Settings) -> h2::server::Builder {
         initial_window_size: Some(window),
         max_concurrent_streams: Some(concurrency),
         max_header_list_size: Some(headers),
-        max_frame_size: Some(MAX_LOCAL_FRAME_SIZE),
+        max_frame_size: Some(frame_size),
         enable_push: Some(false),
     };
     builder
@@ -3124,6 +3217,7 @@ async fn drive_accepted(
     let shared = Arc::new(SessionShared {
         id,
         send: AsyncMutex::new(None),
+        capacity_notify: Arc::new(Notify::new()),
         ping: AsyncMutex::new(connection.ping_pong()),
         events: Arc::new(AsyncMutex::new(event_rx)),
         streams: Default::default(),
@@ -3823,6 +3917,24 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn non_utf8_header_value_is_rejected_not_dropped() {
+        // NH2-12: obs-text values fail closed with
+        // ERR_HTTP2_INVALID_HEADER_VALUE (matching Lite) instead of being
+        // silently omitted from the header map.
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            http::header::HeaderName::from_static("x-obs-text"),
+            http::header::HeaderValue::from_bytes(&[0x80, 0xff]).expect("obs-text value"),
+        );
+        let error =
+            collect_headers_bounded(&headers).expect_err("non-UTF-8 header value must be rejected");
+        assert!(
+            format!("{error:?}").contains("ERR_HTTP2_INVALID_HEADER_VALUE"),
+            "expected ERR_HTTP2_INVALID_HEADER_VALUE, got {error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn inbound_settings_are_bounded_on_the_wire() {
         for (settings, expected) in [
@@ -3839,7 +3951,9 @@ mod tests {
                     max_header_list_size: Some(u32::MAX),
                     ..Default::default()
                 },
-                [65_536, 100, 65_535, 16_384, 65_536],
+                // NH2-13: caller frame size is honored up to the shared
+                // 65,536 cap on both engines (16,777,215 clamps to it).
+                [65_536, 100, 65_535, 65_536, 65_536],
             ),
             (
                 Http2Settings {
@@ -3851,6 +3965,14 @@ mod tests {
                     ..Default::default()
                 },
                 [1024, 10, 2048, 16_384, 4096],
+            ),
+            (
+                // NH2-13: a caller value under the cap is honored as-is.
+                Http2Settings {
+                    max_frame_size: Some(32_768),
+                    ..Default::default()
+                },
+                [65_536, 100, 65_535, 32_768, 65_536],
             ),
         ] {
             let actual = advertised_settings(settings).await;
@@ -3943,6 +4065,135 @@ mod tests {
         )
         .await;
         assert!(acquired.is_ok(), "write budget was not reusable");
+    }
+
+    #[tokio::test]
+    async fn capacity_waiter_parks_and_wakes_on_session_destroy() {
+        // NH2-07: with the peer advertising MAX_CONCURRENT_STREAMS=1 and
+        // one stream already open, a second request parks in
+        // `send_request_when_ready` without the session `send` mutex and
+        // without a lost wakeup. A bare capacity notify re-parks it (the
+        // window is still full); session cancellation (destroy) then
+        // wakes it promptly with ERR_HTTP2_INVALID_SESSION instead of
+        // deadlocking.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut server_builder = h2::server::Builder::new();
+        server_builder.max_concurrent_streams(1);
+        let (client, server) = tokio::join!(
+            h2::client::Builder::new().handshake::<_, Bytes>(client_io),
+            server_builder.handshake::<_, Bytes>(server_io),
+        );
+        let (send_request, mut client_connection) = client.expect("client handshake");
+        let ping = client_connection.ping_pong();
+        let server_connection = server.expect("server handshake");
+        let client_task = tokio::spawn(client_connection);
+        // `h2::server::Connection` is driven by accepting streams; hold
+        // each accepted stream open so the client's first stream keeps
+        // occupying the peer's single concurrent slot.
+        let server_task = tokio::spawn(async move {
+            let mut connection = server_connection;
+            let mut held = Vec::new();
+            while let Some(Ok((request, send_response))) = connection.accept().await {
+                held.push((request, send_response));
+            }
+            held.len()
+        });
+
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (cancel_tx, _cancel_rx_keepalive) = watch::channel(false);
+        let (closed_tx, _closed_rx_keepalive) = watch::channel(false);
+        let entry = Arc::new(SessionShared {
+            id: 1,
+            send: AsyncMutex::new(Some(send_request)),
+            capacity_notify: Arc::new(Notify::new()),
+            ping: AsyncMutex::new(ping),
+            events: Arc::new(AsyncMutex::new(event_rx)),
+            streams: std::sync::Mutex::new(HashMap::new()),
+            cancel: cancel_tx,
+            closing: AtomicBool::new(false),
+            closed: closed_tx,
+            authority: "127.0.0.1".to_owned(),
+            scheme: "http".to_owned(),
+            server_control: None,
+        });
+
+        let request = |path: &str| {
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://127.0.0.1{path}"))
+                .version(Version::HTTP_2)
+                .body(())
+                .expect("request")
+        };
+
+        // First stream fills the peer's single concurrent slot. Its send
+        // half stays open so the slot remains occupied.
+        let (_response, first_stream) = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_request_when_ready(&entry, request("/first"), false),
+        )
+        .await
+        .expect("first request must not park")
+        .expect("first request must succeed");
+
+        // Let the client consume the server SETTINGS (max_concurrent=1).
+        // h2 admits one over-capacity stream as pending-open; the NEXT
+        // poll_ready is the one that parks, so send a second stream to
+        // become that pending-open stream.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (_response2, second_stream) = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_request_when_ready(&entry, request("/second"), false),
+        )
+        .await
+        .expect("second request must not park")
+        .expect("second request becomes the pending-open stream");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let waiter_entry = Arc::clone(&entry);
+        let mut waiter = tokio::spawn(async move {
+            match send_request_when_ready(&waiter_entry, request("/third"), true).await {
+                Ok(_) => "sent".to_owned(),
+                Err(error) => format!("{error:?}"),
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match tokio::time::timeout(Duration::ZERO, &mut waiter).await {
+            Ok(Ok(outcome)) => {
+                panic!("second request must park on peer capacity, finished: {outcome}")
+            }
+            Ok(Err(join_error)) => panic!("second request task failed: {join_error}"),
+            Err(_elapsed) => {}
+        }
+
+        // A capacity notify alone must not lose the waiter or admit it
+        // early: the window is still full, so it re-parks.
+        entry.capacity_notify.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        match tokio::time::timeout(Duration::ZERO, &mut waiter).await {
+            Ok(Ok(outcome)) => panic!("notify must re-park, finished: {outcome}"),
+            Ok(Err(join_error)) => panic!("second request task failed: {join_error}"),
+            Err(_elapsed) => {}
+        }
+
+        // Session destroy (cancel + notify, as in
+        // `op_node_http2_session_destroy`) wakes the parked waiter with
+        // ERR_HTTP2_INVALID_SESSION instead of deadlocking.
+        entry.capacity_notify.notify_waiters();
+        let _ = entry.cancel.send(true);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut waiter)
+            .await
+            .expect("destroy must wake the parked capacity waiter")
+            .expect("capacity waiter task");
+        assert!(
+            outcome.contains("ERR_HTTP2_INVALID_SESSION"),
+            "destroyed session must fail the waiter with ERR_HTTP2_INVALID_SESSION, got {outcome}"
+        );
+
+        drop(second_stream);
+        drop(first_stream);
+        client_task.abort();
+        server_task.abort();
     }
 
     #[test]

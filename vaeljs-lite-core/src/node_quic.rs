@@ -38,6 +38,13 @@ enum Cmd {
         op: OpId,
         options: Options,
     },
+    /// Listen whose bind address was already resolved off the driver thread
+    /// (NQUIC-11), so a slow resolver cannot stall every endpoint.
+    ListenResolved {
+        op: OpId,
+        options: Options,
+        bind: SocketAddr,
+    },
     ListenOn {
         op: OpId,
         endpoint: u32,
@@ -61,6 +68,9 @@ enum Cmd {
         remote: SocketAddr,
         servername: String,
         options: Options,
+        /// Pre-resolved bind address for a fresh endpoint, when the caller
+        /// supplied a hostname `address` (NQUIC-11).
+        bind: Option<SocketAddr>,
     },
     /// A pre-driver failure (for example DNS resolution) reported as a rejection.
     Fail {
@@ -139,6 +149,7 @@ impl Cmd {
     fn op(&self) -> Option<OpId> {
         match self {
             Cmd::Listen { op, .. }
+            | Cmd::ListenResolved { op, .. }
             | Cmd::ListenOn { op, .. }
             | Cmd::Connect { op, .. }
             | Cmd::ConnectOn { op, .. }
@@ -294,10 +305,57 @@ fn endpoint_json(endpoint: u32, local: SocketAddr) -> String {
     )
 }
 
+/// Structured read result (NQUIC-09): bytes travel as a real `Uint8Array`
+/// instead of base64-in-JSON, removing two copies and the +33% encoding
+/// from every read chunk. Datagram events keep the base64 framing.
+enum ReadPayload {
+    Bytes(Vec<u8>),
+    Finished,
+    Reset(u64),
+    Stopped(u64),
+}
+
 enum ReadOutcome {
-    Data(String),
+    Data(ReadPayload),
     Blocked,
     Error(QuicError),
+}
+
+fn finish_read(queue: &CompletionQueue, op: OpId, payload: ReadPayload) {
+    queue.push_resolve(
+        op,
+        Box::new(move |ctx| {
+            // Null-prototype wire object (Sec M1): fields are populated via
+            // `.set(...)`, so an `Object.prototype.{data,fin,reset,stopped}`
+            // setter installed by guest code must never intercept them.
+            let object = new_null_proto_object(ctx)?;
+            match payload {
+                ReadPayload::Bytes(bytes) => {
+                    let data = TypedArray::<u8>::new(ctx.clone(), bytes)?;
+                    object.set("data", data)?;
+                    object.set("fin", false)?;
+                }
+                ReadPayload::Finished => {
+                    object.set("fin", true)?;
+                }
+                ReadPayload::Reset(code) => {
+                    object.set(
+                        "reset",
+                        rquickjs::Value::new_number(ctx.clone(), code as f64),
+                    )?;
+                    object.set("fin", false)?;
+                }
+                ReadPayload::Stopped(code) => {
+                    object.set(
+                        "stopped",
+                        rquickjs::Value::new_number(ctx.clone(), code as f64),
+                    )?;
+                    object.set("fin", false)?;
+                }
+            }
+            Ok(JsOutcome::Resolve(object.into_value()))
+        }),
+    );
 }
 
 struct PendingEvent {
@@ -395,6 +453,12 @@ impl Driver {
                 Ok(json) => finish_json(&queue, op, json),
                 Err(error) => finish_quic_error(&queue, op, error),
             },
+            Cmd::ListenResolved { op, options, bind } => {
+                match self.listen_resolved(options, bind) {
+                    Ok(json) => finish_json(&queue, op, json),
+                    Err(error) => finish_quic_error(&queue, op, error),
+                }
+            }
             Cmd::ListenOn {
                 op,
                 endpoint,
@@ -429,9 +493,10 @@ impl Driver {
                 remote,
                 servername,
                 mut options,
+                bind,
             } => {
                 options.servername = Some(servername.clone());
-                match self.connect_resolved(endpoint, remote, servername, options) {
+                match self.connect_resolved_bound(endpoint, remote, servername, options, bind) {
                     Ok(json) => {
                         finish_json(&queue, op, json);
                         self.pump_endpoints();
@@ -545,12 +610,16 @@ impl Driver {
                 self.fail_endpoint_waiters(endpoint);
                 self.endpoints.remove(&endpoint);
                 self.engine.remove_endpoint(endpoint);
+                // NQUIC-07: do not retain an incoming queue (or its key in
+                // the per-wakeup emptiness scan) for a dead endpoint.
+                self.control.lock().incoming.remove(&endpoint);
                 finish_json(&queue, op, "null".to_owned());
             }
             Cmd::EndpointDestroy { endpoint } => {
                 self.fail_endpoint_waiters(endpoint);
                 self.endpoints.remove(&endpoint);
                 self.engine.remove_endpoint(endpoint);
+                self.control.lock().incoming.remove(&endpoint);
             }
             Cmd::Stats {
                 op,
@@ -564,9 +633,29 @@ impl Driver {
     }
 
     fn listen(&mut self, options: Options) -> std::result::Result<String, QuicError> {
-        let server = quic_server_config(&options)?;
         let address = options.address.as_deref().unwrap_or("0.0.0.0:0");
         let (socket, local) = bind(address)?;
+        self.listen_bound(options, socket, local)
+    }
+
+    /// Listen on an already-resolved bind address (NQUIC-11): the only
+    /// blocking step left on the driver thread is the `bind` syscall itself.
+    fn listen_resolved(
+        &mut self,
+        options: Options,
+        bind_address: SocketAddr,
+    ) -> std::result::Result<String, QuicError> {
+        let (socket, local) = bind_addr(bind_address)?;
+        self.listen_bound(options, socket, local)
+    }
+
+    fn listen_bound(
+        &mut self,
+        options: Options,
+        socket: UdpSocket,
+        local: SocketAddr,
+    ) -> std::result::Result<String, QuicError> {
+        let server = quic_server_config(&options)?;
         let endpoint = self.engine.add_endpoint(Some(server))?;
         self.engine
             .set_handshake_timeout(endpoint, options.handshake_timeout());
@@ -623,7 +712,18 @@ impl Driver {
         servername: String,
         options: Options,
     ) -> std::result::Result<String, QuicError> {
-        let (client, _) = quic_client_config(&options)?;
+        self.connect_resolved_bound(existing, remote, servername, options, None)
+    }
+
+    fn connect_resolved_bound(
+        &mut self,
+        existing: Option<u32>,
+        remote: SocketAddr,
+        servername: String,
+        options: Options,
+        bind_address: Option<SocketAddr>,
+    ) -> std::result::Result<String, QuicError> {
+        let (client, _) = quic_client_config(&options, &remote.to_string())?;
         let now = Instant::now();
         let (endpoint, local) = match existing {
             Some(endpoint) => {
@@ -639,8 +739,13 @@ impl Driver {
                 (endpoint, local)
             }
             None => {
-                let bind_address = options.address.as_deref().unwrap_or("0.0.0.0:0");
-                let (socket, local) = bind(bind_address)?;
+                let (socket, local) = match bind_address {
+                    Some(bind_address) => bind_addr(bind_address)?,
+                    None => {
+                        let bind_address = options.address.as_deref().unwrap_or("0.0.0.0:0");
+                        bind(bind_address)?
+                    }
+                };
                 let endpoint = self.engine.add_endpoint(None)?;
                 if let Err(error) = self.start_endpoint(endpoint, socket) {
                     self.engine.remove_endpoint(endpoint);
@@ -750,11 +855,11 @@ impl Driver {
                 .and_then(|waiters| waiters.front())
             {
                 match self.read_once(key.0, key.1, max) {
-                    ReadOutcome::Data(json) => {
+                    ReadOutcome::Data(payload) => {
                         if let Some(waiters) = self.read_waiters.get_mut(&key) {
                             waiters.pop_front();
                         }
-                        finish_json(self.queue(), op, json);
+                        finish_read(self.queue(), op, payload);
                     }
                     ReadOutcome::Error(error) => {
                         if let Some(waiters) = self.read_waiters.get_mut(&key) {
@@ -783,11 +888,21 @@ impl Driver {
         }
         let datagrams: Vec<(Vec<u8>, SocketAddr)> = {
             let mut state = self.control.lock();
-            state
+            let drained = state
                 .incoming
                 .get_mut(&endpoint)
                 .map(|queue| queue.drain(..).collect())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            // NQUIC-07: an empty queue key would otherwise live forever and
+            // be scanned on every driver wakeup.
+            if state
+                .incoming
+                .get(&endpoint)
+                .is_some_and(VecDeque::is_empty)
+            {
+                state.incoming.remove(&endpoint);
+            }
+            drained
         };
         let mut transmits = Vec::new();
         for (data, from) in datagrams {
@@ -849,22 +964,22 @@ impl Driver {
                 break;
             };
             let (session, stream) = event_target(&event);
-            // Only receive-side progress may be consumed by a parked read.
-            // `Finished` and `Stopped` always reach JS so `finish`/`error`
-            // are never dropped when a reader happens to be parked.
-            let consume_read = matches!(
-                &event,
-                vaeljs_node_core::quic::EngineEvent::Readable { .. }
-                    | vaeljs_node_core::quic::EngineEvent::StreamReset { .. }
-            );
+            // Only receive-side progress (`Readable`) may be consumed by a
+            // parked read. `StreamReset`, `Finished`, and `Stopped` always
+            // reach JS so the wrapper's reset/finish/stop handlers retire
+            // it and emit `error`/`close` even when a reader is parked
+            // (NQUIC-05); the parked read itself then settles with the
+            // reset result on the next `pump_endpoints` pass.
+            let consume_read =
+                matches!(&event, vaeljs_node_core::quic::EngineEvent::Readable { .. });
             if consume_read {
                 let key = (session, stream);
                 if let Some(waiters) = self.read_waiters.get_mut(&key)
                     && let Some((op, max)) = waiters.pop_front()
                 {
                     match self.read_once(session, stream, max) {
-                        ReadOutcome::Data(result) => {
-                            finish_json(self.queue(), op, result);
+                        ReadOutcome::Data(payload) => {
+                            finish_read(self.queue(), op, payload);
                             self.sync_pending_read(session, stream);
                             continue;
                         }
@@ -1006,7 +1121,7 @@ impl Driver {
 
     fn park_read(&mut self, op: OpId, session: u32, stream: u64, max: usize) {
         match self.read_once(session, stream, max) {
-            ReadOutcome::Data(json) => finish_json(self.queue(), op, json),
+            ReadOutcome::Data(payload) => finish_read(self.queue(), op, payload),
             ReadOutcome::Error(error) => finish_quic_error(self.queue(), op, error),
             ReadOutcome::Blocked => {
                 self.read_waiters
@@ -1020,16 +1135,10 @@ impl Driver {
 
     fn read_once(&mut self, session: u32, stream: u64, max: usize) -> ReadOutcome {
         match self.engine.read_stream(session, stream, max) {
-            Ok(ReadResult::Data(bytes)) => ReadOutcome::Data(format!(
-                "{{\"data\":\"{}\",\"fin\":false}}",
-                vaeljs_node_core::buffer::encode(
-                    &bytes,
-                    vaeljs_node_core::buffer::Encoding::Base64
-                )
-            )),
-            Ok(ReadResult::Finished) => ReadOutcome::Data("{\"fin\":true}".to_owned()),
-            Ok(ReadResult::Reset(code)) => ReadOutcome::Data(format!("{{\"reset\":{code}}}")),
-            Ok(ReadResult::Stopped(code)) => ReadOutcome::Data(format!("{{\"stopped\":{code}}}")),
+            Ok(ReadResult::Data(bytes)) => ReadOutcome::Data(ReadPayload::Bytes(bytes)),
+            Ok(ReadResult::Finished) => ReadOutcome::Data(ReadPayload::Finished),
+            Ok(ReadResult::Reset(code)) => ReadOutcome::Data(ReadPayload::Reset(code)),
+            Ok(ReadResult::Stopped(code)) => ReadOutcome::Data(ReadPayload::Stopped(code)),
             Ok(ReadResult::Blocked) => ReadOutcome::Blocked,
             Err(error) => ReadOutcome::Error(error),
         }
@@ -1069,7 +1178,14 @@ impl Driver {
     }
 
     fn shutdown(&mut self) {
+        // NQUIC-10: signal every receiver first so their 100 ms read
+        // timeouts overlap, instead of joining them one by one on the
+        // teardown path (up to ~1.6 s for 16 endpoints).
+        for handle in self.endpoints.values() {
+            handle.stop.store(true, Ordering::Release);
+        }
         self.endpoints.clear();
+        self.control.lock().incoming.clear();
         self.pending_events.clear();
         self.pending_datagram_bytes.clear();
         self.event_waiters.clear();
@@ -1104,14 +1220,15 @@ fn event_target(event: &vaeljs_node_core::quic::EngineEvent) -> (u32, u64) {
     }
 }
 
-fn bind(address: &str) -> std::result::Result<(UdpSocket, SocketAddr), QuicError> {
-    let addr =
-        parse_address(address).map_err(|_| QuicError::invalid("Invalid QUIC bind address"))?;
+/// Binds a UDP socket at an already-resolved address and applies the
+/// driver's 1 ms write timeout (Sec M4). Every bound QUIC socket must go
+/// through this helper: the driver socket stays blocking so the receiver
+/// thread parks in `recv_from` instead of spinning, and the short write
+/// timeout bounds the one blocking send path; QUIC retransmits anything
+/// the kernel refuses.
+fn bind_addr(addr: SocketAddr) -> std::result::Result<(UdpSocket, SocketAddr), QuicError> {
     let socket = UdpSocket::bind(addr)
         .map_err(|error| QuicError::new("EADDRINUSE", format!("QUIC bind failed: {error}")))?;
-    // The driver socket stays blocking so the receiver thread parks in
-    // `recv_from` instead of spinning. A short write timeout bounds the one
-    // blocking send path; QUIC retransmits anything the kernel refuses.
     socket
         .set_write_timeout(Some(Duration::from_millis(1)))
         .map_err(|error| QuicError::new("EIO", format!("QUIC send timeout failed: {error}")))?;
@@ -1119,6 +1236,12 @@ fn bind(address: &str) -> std::result::Result<(UdpSocket, SocketAddr), QuicError
         .local_addr()
         .map_err(|error| QuicError::new("EIO", format!("QUIC address failed: {error}")))?;
     Ok((socket, local))
+}
+
+fn bind(address: &str) -> std::result::Result<(UdpSocket, SocketAddr), QuicError> {
+    let addr =
+        parse_address(address).map_err(|_| QuicError::invalid("Invalid QUIC bind address"))?;
+    bind_addr(addr)
 }
 
 fn pending<'js>(ctx: &Ctx<'js>, reactor: &mut HostReactor) -> Result<(OpId, Object<'js>)> {
@@ -1199,7 +1322,11 @@ fn submit_connect(
     address: String,
     options: Options,
 ) -> Result<()> {
-    let literal = address.parse::<SocketAddr>().is_ok();
+    let bind_literal = options
+        .address
+        .as_deref()
+        .is_none_or(|bind| bind.parse::<SocketAddr>().is_ok());
+    let literal = address.parse::<SocketAddr>().is_ok() && (endpoint.is_some() || bind_literal);
     if literal {
         let command = match endpoint {
             Some(endpoint) => Cmd::ConnectOn {
@@ -1236,6 +1363,22 @@ fn submit_connect(
     let fallback_address = address.clone();
     let job = Box::new(move || match parse_address(&address) {
         Ok(remote) => {
+            // NQUIC-11: resolve a hostname bind address here too, so the
+            // driver thread never blocks in DNS for `connect` either.
+            let bind = match (&options.address, endpoint) {
+                (Some(bind_address), None) => match parse_address(bind_address) {
+                    Ok(bind) => Some(bind),
+                    Err(_) => {
+                        control.submit(Cmd::Fail {
+                            op,
+                            code: "ERR_INVALID_ARG_VALUE".to_owned(),
+                            message: "Invalid QUIC bind address".to_owned(),
+                        });
+                        return;
+                    }
+                },
+                _ => None,
+            };
             let servername = options.server_name_for(&address);
             control.submit(Cmd::ConnectResolved {
                 op,
@@ -1243,6 +1386,7 @@ fn submit_connect(
                 remote,
                 servername,
                 options,
+                bind,
             });
         }
         Err(_) => control.submit(Cmd::Fail {
@@ -1273,6 +1417,62 @@ fn submit_connect(
     Ok(())
 }
 
+/// Submits a listen command, resolving a hostname bind address on a worker
+/// thread (NQUIC-11) so the single QUIC driver thread never blocks in DNS.
+/// Literal bind addresses go straight to the driver as
+/// [`Cmd::ListenResolved`]; without a worker pool the driver-side
+/// synchronous resolver remains the fallback.
+fn submit_listen(
+    reactor: &mut HostReactor,
+    ctx: &Ctx<'_>,
+    op: OpId,
+    options: Options,
+) -> Result<()> {
+    let address = options
+        .address
+        .clone()
+        .unwrap_or_else(|| "0.0.0.0:0".to_owned());
+    if let Ok(bind) = address.parse::<SocketAddr>() {
+        return submit(reactor, Cmd::ListenResolved { op, options, bind })
+            .map_err(|error| throw_with_code(ctx, Some("Error"), Some(error.code), &error.message))
+            .map(|_| ());
+    }
+    let runtime = match ensure_runtime(reactor) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            reactor.cancel_op(op);
+            return Err(throw_with_code(
+                ctx,
+                Some("Error"),
+                Some(error.code),
+                &error.message,
+            ));
+        }
+    };
+    let control = Arc::clone(&runtime.control);
+    let fallback = options.clone();
+    let job = Box::new(move || match parse_address(&address) {
+        Ok(bind) => control.submit(Cmd::ListenResolved { op, options, bind }),
+        Err(_) => control.submit(Cmd::Fail {
+            op,
+            code: "ERR_INVALID_ARG_VALUE".to_owned(),
+            message: "Invalid QUIC bind address".to_owned(),
+        }),
+    });
+    if reactor.spawn_worker(job).is_ok() {
+        return Ok(());
+    }
+    submit(
+        reactor,
+        Cmd::Listen {
+            op,
+            options: fallback,
+        },
+    )
+    .map_err(|error| throw_with_code(ctx, Some("Error"), Some(error.code), &error.message))?;
+    Ok(())
+}
+
 fn deny(ctx: &Ctx<'_>) -> Result<()> {
     Err(throw_with_code(
         ctx,
@@ -1289,6 +1489,14 @@ fn options_from(reactor: &HostReactor, raw: String) -> std::result::Result<Optio
 
 pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor) -> Result<()> {
     host.set("hasQuic", reactor.borrow().allow_host_workers())?;
+    // NQUIC-14 (Sec L4): when host workers are denied, do not bind any
+    // `quic*` host functions at all. `host.hasQuic === false` already
+    // gates the JS surface (`node:quic` group, `module.isBuiltin`,
+    // `process.features.quic`); skipping the bindings keeps the host
+    // object itself consistent with that surface.
+    if !reactor.borrow().allow_host_workers() {
+        return Ok(());
+    }
     macro_rules! bind {
         ($name:literal, |$r:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let reactor = reactor.clone();
@@ -1317,14 +1525,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
             throw_with_code(&ctx, Some("TypeError"), Some(error.code), &error.message)
         })?;
         let (op, out) = pending(&ctx, r)?;
-        submit(
-            r,
-            Cmd::Listen {
-                op,
-                options: parsed,
-            },
-        )
-        .map_err(|error| throw_with_code(&ctx, Some("Error"), Some(error.code), &error.message))?;
+        submit_listen(r, &ctx, op, parsed)?;
         Ok(out)
     });
     bind!("quicListenOn", |r,
@@ -1622,7 +1823,7 @@ mod tests {
     fn live_session(engine: &mut Engine, endpoint: u32) -> u32 {
         let options = Options::parse(r#"{"rejectUnauthorized":false,"servername":"localhost"}"#)
             .expect("options");
-        let (client, servername) = quic_client_config(&options).expect("client");
+        let (client, servername) = quic_client_config(&options, "127.0.0.1:9").expect("client");
         engine
             .connect(
                 endpoint,
@@ -1661,6 +1862,102 @@ mod tests {
             });
         }
         assert_eq!(queue.len(), MAX_PENDING_EVENTS);
+    }
+
+    #[test]
+    fn bind_addr_applies_one_ms_write_timeout() {
+        // NQUIC-11 (Sec M4): every QUIC socket created via `bind_addr`
+        // (bind, listen_resolved, connect_resolved_bound) carries the
+        // 1 ms write timeout bounding the blocking send path.
+        let (socket, _local) = bind_addr("127.0.0.1:0".parse().expect("addr")).expect("bind_addr");
+        assert_eq!(
+            socket.write_timeout().expect("write timeout"),
+            Some(Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn install_skips_quic_bindings_when_host_workers_denied() {
+        // NQUIC-14 (Sec L4): with `allow_host_workers() == false` the
+        // host reports `hasQuic === false` and no `quic*` functions are
+        // bound, keeping the JS surface (`node:quic` unresolvable,
+        // `process.features.quic === false`) consistent.
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        let reactor: Reactor = Rc::new(RefCell::new(HostReactor::new(false)));
+        context.with(|ctx| {
+            let host = Object::new(ctx.clone()).unwrap();
+            install(&ctx, &host, &reactor).unwrap();
+            assert!(!host.get::<_, bool>("hasQuic").unwrap());
+            for name in ["quicConnect", "quicListen", "quicEvent", "quicRead"] {
+                let value: rquickjs::Value<'_> = host.get(name).unwrap();
+                assert!(
+                    value.is_undefined(),
+                    "{name} must not be bound when host workers are denied"
+                );
+            }
+        });
+        reactor.borrow_mut().shutdown_and_clear();
+    }
+
+    #[test]
+    fn finish_read_uses_null_proto_object_against_prototype_setters() {
+        // NQUIC-09 (Sec M1): the Lite read wire object must have a null
+        // prototype, so guest-installed `Object.prototype` setters for
+        // `data`/`fin`/`reset`/`stopped` are never invoked and the
+        // fields land as own properties.
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        let reactor: Reactor = Rc::new(RefCell::new(HostReactor::new(false)));
+        context.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.hits = [];
+                for (const key of ["data", "fin", "reset", "stopped"]) {
+                    Object.defineProperty(Object.prototype, key, {
+                        configurable: true,
+                        set() { globalThis.hits.push(key); },
+                    });
+                }
+                "#,
+            )
+            .unwrap();
+            let (op, queue) = {
+                let mut reactor = reactor.borrow_mut();
+                let (op, _promise) = reactor.create_promise(&ctx, false, None).unwrap();
+                (op, reactor.completions_handle())
+            };
+            finish_read(&queue, op, ReadPayload::Bytes(vec![1, 2, 3]));
+            let mut events = reactor.borrow_mut().pop_all_completions();
+            assert_eq!(events.len(), 1, "finish_read must enqueue one completion");
+            let event = events.remove(0);
+            let crate::reactor::CompletionKind::Resolve(convert) = event.kind else {
+                panic!("finish_read must resolve, not stream");
+            };
+            let crate::reactor::JsOutcome::Resolve(value) = convert(&ctx).unwrap() else {
+                panic!("finish_read must resolve");
+            };
+            ctx.globals().set("__readObj", value).unwrap();
+            let hits: i32 = ctx.eval("globalThis.hits.length").unwrap();
+            let null_proto: bool = ctx
+                .eval("Object.getPrototypeOf(globalThis.__readObj) === null")
+                .unwrap();
+            let fin: bool = ctx.eval("globalThis.__readObj.fin").unwrap();
+            let data_len: usize = ctx.eval("globalThis.__readObj.data.length").unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                for (const key of ["data", "fin", "reset", "stopped"]) {
+                    delete Object.prototype[key];
+                }
+                "#,
+            )
+            .unwrap();
+            assert_eq!(hits, 0, "Object.prototype setters must never run");
+            assert!(null_proto, "read object must have a null prototype");
+            assert!(!fin);
+            assert_eq!(data_len, 3);
+        });
+        reactor.borrow_mut().shutdown_and_clear();
     }
 
     #[test]
@@ -1860,6 +2157,7 @@ mod tests {
                 pki.ca_b64
             ))
             .expect("client options"),
+            "127.0.0.1:4433",
         )
         .expect("client config");
         let now = Instant::now();

@@ -145,7 +145,9 @@ declare module "node:http2" {
    * handshake updates are limited to the V8 server's `initialWindowSize`.
    * Local inbound limits are capped at 64 KiB for the HPACK table and header
    * list, 256 server-initiated streams, 65,535 bytes for initial stream flow
-   * control, and 65,536 bytes per frame. Smaller valid settings are honored.
+   * control, and 65,536 bytes per frame. `maxFrameSize` values above the
+   * 65,536 cap are clamped to it on both engines; smaller valid values are
+   * honored. Non-UTF-8 header values are rejected on both engines.
    *
    * @since 0.0.0-alpha.14
    */

@@ -82,7 +82,7 @@
     setAdd(prefixOnlyBuiltins, "node:test");
     setAdd(prefixOnlyBuiltins, "node:test/reporters");
     if (typeof host.sqlite === "function") setAdd(prefixOnlyBuiltins, "node:sqlite");
-    if (typeof host.quicConnect === "function") setAdd(prefixOnlyBuiltins, "node:quic");
+    if (host.hasQuic === true) setAdd(prefixOnlyBuiltins, "node:quic");
     if (typeof host.ffiOpen === "function") setAdd(prefixOnlyBuiltins, "node:ffi");
     const blockedBuiltin = (name) => isBuiltinBlockedFn !== null
         && isBuiltinBlockedFn(stringStartsWith(name, "node:") ? name : "node:" + name);

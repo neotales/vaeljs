@@ -46,7 +46,14 @@ const MAX_SESSIONS: usize = 128;
 const MAX_SERVERS: usize = 64;
 const MAX_STREAMS: usize = 4096;
 const MAX_STREAM_EVENTS: usize = 256;
-const MAX_SESSION_EVENTS: usize = 256;
+const MAX_SESSION_EVENTS: usize = 64;
+/// Per-session byte budget for queued session events (NH2-04). Header-list
+/// events are excluded from the DATA byte budget, so without this charge a
+/// stalled JS pump could retain up to 256 x 64 KiB of header JSON per
+/// session (x128 sessions). The count cap above mirrors the V8 backlog; this
+/// byte cap bounds the aggregate even when every queued event is a maximum
+/// size header list.
+const MAX_SESSION_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_SERVER_EVENTS: usize = 256;
 const MAX_HEADERS: usize = 256;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -65,6 +72,15 @@ const MAX_PENDING_HANDSHAKES: u32 = 64;
 const MAX_PENDING_ACCEPTS: u32 = 64;
 const MAX_HTTP1_FALLBACK_CONNECTIONS: usize = 128;
 const IO_TIMEOUT: Duration = Duration::from_millis(2);
+/// Read timeout used only when a session is completely idle (no streams, no
+/// queued commands, no pending output/writes, nothing deferred, no PING in
+/// flight). A blocking socket read returns as soon as bytes arrive, so the
+/// long timeout costs no inbound latency; it only bounds how often an idle
+/// driver thread wakes to poll commands/timers. Active sessions keep the
+/// 2 ms command-poll latency above (NH2-05). The accept loop uses its own
+/// poll cadence for the same reason.
+const IDLE_IO_TIMEOUT: Duration = Duration::from_millis(50);
+const ACCEPT_POLL_TIMEOUT: Duration = Duration::from_millis(10);
 const CLOSE_DRAIN_BUDGET: Duration = Duration::from_millis(50);
 const CLOSE_DRAIN_MAX_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -74,7 +90,7 @@ const DEFERRED_TIMEOUT: Duration = Duration::from_secs(10);
 
 type H2Result<T> = std::result::Result<T, H2Err>;
 type HeaderPairs = Vec<(String, String)>;
-type DeferredRequest = (OpId, HeaderPairs, bool);
+type DeferredRequest = (OpId, HeaderPairs, bool, Option<u64>);
 type ClientConnection = (
     Transport,
     bool,
@@ -441,6 +457,8 @@ impl Session {
 struct SessionState {
     commands: VecDeque<Command>,
     events: VecDeque<Json>,
+    /// Sum of `json_event_len` over `events`; charged on push, released on pop.
+    event_bytes: usize,
     next_op: Option<OpId>,
     streams: HashMap<u32, StreamSlot>,
     finished: bool,
@@ -453,6 +471,7 @@ impl Default for SessionState {
         Self {
             commands: VecDeque::new(),
             events: VecDeque::new(),
+            event_bytes: 0,
             next_op: None,
             streams: HashMap::new(),
             finished: false,
@@ -478,6 +497,11 @@ struct StreamSlot {
     cleaned: bool,
     finished: bool,
     method: Option<String>,
+    /// Declared request `content-length` (client streams only), enforced
+    /// against accepted writes and the final end (NH2-03).
+    expected_length: Option<u64>,
+    /// Bytes accepted for this stream so far (client streams only).
+    sent_length: u64,
 }
 
 impl StreamSlot {
@@ -491,6 +515,7 @@ enum Command {
         op: OpId,
         pairs: Vec<(String, String)>,
         end_stream: bool,
+        expected_length: Option<u64>,
     },
     Ping {
         op: OpId,
@@ -584,11 +609,15 @@ impl Command {
     fn with_op(self, op: OpId) -> Self {
         match self {
             Self::Request {
-                pairs, end_stream, ..
+                pairs,
+                end_stream,
+                expected_length,
+                ..
             } => Self::Request {
                 op,
                 pairs,
                 end_stream,
+                expected_length,
             },
             Self::Ping { payload, .. } => Self::Ping { op, payload },
             Self::Close { .. } => Self::Close { op },
@@ -659,19 +688,25 @@ impl Server {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    fn emit(&self, event: Json) {
+    /// Queues a server event, returning `false` when the backlog is full and
+    /// no waiter is parked. Callers that emit a one-shot notification (the
+    /// `session` event) must treat `false` as fatal for the subject:
+    /// dropping the only notification JS will ever receive would leave a
+    /// live session invisible forever (NH2-10).
+    fn emit(&self, event: Json) -> bool {
         let mut state = self.lock();
         if let Some(op) = state.next_op.take() {
             drop(state);
             settle(&self.queue, op, Ok(Out::Json(event)));
-            return;
+            return true;
         }
         if state.events.len() >= MAX_SERVER_EVENTS {
             // Never evict an older event: dropping a queued session event
             // would strand its HTTP/2 handler. New events are refused instead.
-            return;
+            return false;
         }
         state.events.push_back(event);
+        true
     }
 
     fn finish(&self) {
@@ -766,12 +801,17 @@ impl Runtime {
         })
     }
 
-    fn spawn(&self, name: &str, run: impl FnOnce() + Send + 'static) {
+    /// Spawns a tracked thread. Failure is reported to the caller instead of
+    /// silently dropping the closure (NH2-11): the connect closure owns the
+    /// only settlement of its promise, and the listen closure owns the
+    /// accept loop, so a dropped closure would strand a promise and leak a
+    /// session/server slot under thread exhaustion.
+    fn spawn(&self, name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
         let mut joins = self.joins.borrow_mut();
         joins.retain(|join| !join.is_finished());
-        if let Ok(handle) = thread::Builder::new().name(name.into()).spawn(run) {
-            joins.push(handle);
-        }
+        let handle = thread::Builder::new().name(name.into()).spawn(run)?;
+        joins.push(handle);
+        Ok(())
     }
 
     fn shutdown(&self) {
@@ -970,6 +1010,12 @@ fn has_control_byte(bytes: &[u8]) -> bool {
 /// whitespace, tabs, and controls (0x00..=0x20, 0x7F), matching RFC 9113
 /// field-value rules and the `http::Uri` checks applied on V8.
 fn validate_path_value(path: &[u8]) -> H2Result<()> {
+    if std::str::from_utf8(path).is_err() {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_PATH",
+            "Non-UTF-8 :path pseudo-header",
+        ));
+    }
     if path.is_empty() || path.iter().any(|byte| *byte <= 0x20 || *byte == 0x7f) {
         return Err(H2Err::new(
             "ERR_HTTP2_INVALID_PATH",
@@ -993,6 +1039,21 @@ fn validate_header_fields(headers: &simoom_h2::Headers) -> H2Result<()> {
             return Err(H2Err::new(
                 "ERR_HTTP2_INVALID_HEADER_VALUE",
                 "Invalid control character in HTTP/2 header value",
+            ));
+        }
+        // NH2-12: one cross-engine policy for obs-text. Non-UTF-8 values are
+        // rejected here (and fail the stream closed on V8) instead of being
+        // dropped on one engine and lossily converted on the other.
+        if std::str::from_utf8(value).is_err() {
+            return Err(H2Err::new(
+                "ERR_HTTP2_INVALID_HEADER_VALUE",
+                "Non-UTF-8 HTTP/2 header value",
+            ));
+        }
+        if std::str::from_utf8(name).is_err() {
+            return Err(H2Err::new(
+                "ERR_HTTP2_INVALID_HEADER_NAME",
+                "Non-UTF-8 HTTP/2 header name",
             ));
         }
     }
@@ -1034,6 +1095,31 @@ fn validate_trailers(headers: &simoom_h2::Headers) -> H2Result<()> {
 /// permissive `simoom-h2` parser: CTLs, non-token `:method`/`:protocol`,
 /// malformed `:path`/`:authority`, and conflicting duplicate `host`
 /// headers are rejected before they reach JavaScript.
+/// Validates one `:authority` value. Non-UTF-8 (obs-text) authorities are
+/// rejected with `ERR_HTTP2_INVALID_HEADER_VALUE`, matching the V8 engine
+/// and `http2.d.ts` — they must never reach the lossy UTF-8 conversion in
+/// `header_pairs` (NH2-12).
+fn validate_authority_value(authority: &[u8]) -> H2Result<()> {
+    if std::str::from_utf8(authority).is_err() {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_HEADER_VALUE",
+            "Non-UTF-8 :authority pseudo-header",
+        ));
+    }
+    if authority.contains(&b'@')
+        || authority.contains(&b',')
+        || has_control_byte(authority)
+        || authority.contains(&b' ')
+        || authority.contains(&b'\t')
+    {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_AUTHORITY",
+            "Invalid :authority pseudo-header",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_incoming_headers(headers: &simoom_h2::Headers) -> H2Result<()> {
     if let Some(method) = headers.method()
         && !is_http_token(method)
@@ -1063,17 +1149,8 @@ fn validate_incoming_headers(headers: &simoom_h2::Headers) -> H2Result<()> {
         ));
     }
     let authority = headers.authority();
-    if let Some(authority) = authority
-        && (authority.contains(&b'@')
-            || authority.contains(&b',')
-            || has_control_byte(authority)
-            || authority.contains(&b' ')
-            || authority.contains(&b'\t'))
-    {
-        return Err(H2Err::new(
-            "ERR_HTTP2_INVALID_AUTHORITY",
-            "Invalid :authority pseudo-header",
-        ));
+    if let Some(authority) = authority {
+        validate_authority_value(authority)?;
     }
     let mut hosts = headers
         .iter()
@@ -1107,6 +1184,33 @@ fn validate_incoming_headers(headers: &simoom_h2::Headers) -> H2Result<()> {
         }
     }
     validate_header_fields(headers)
+}
+
+/// Approximate serialized size of a queued session event, without allocating.
+/// Overestimates string escaping so the NH2-04 byte budget fails closed.
+fn json_string_len(text: &str) -> usize {
+    let escapes = text
+        .bytes()
+        .filter(|byte| *byte == b'"' || *byte == b'\\' || *byte < 0x20)
+        .count();
+    text.len() + 2 + escapes
+}
+
+fn json_event_len(value: &Json) -> usize {
+    match value {
+        Json::Null => 4,
+        Json::Bool(_) => 5,
+        Json::Number(_) => 20,
+        Json::String(text) => json_string_len(text),
+        Json::Array(items) => 2 + items.iter().map(json_event_len).sum::<usize>() + items.len(),
+        Json::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(key, item)| json_string_len(key) + json_event_len(item) + 1)
+                .sum::<usize>()
+                + map.len()
+        }
+    }
 }
 
 fn pairs_to_json(pairs: &[(String, String)]) -> Json {
@@ -1611,11 +1715,15 @@ impl Driver {
             if let Some(op) = state.next_op.take() {
                 Some(op)
             } else {
-                if state.events.len() >= MAX_SESSION_EVENTS {
+                let len = json_event_len(&event);
+                if state.events.len() >= MAX_SESSION_EVENTS
+                    || state.event_bytes.saturating_add(len) > MAX_SESSION_EVENT_BYTES
+                {
                     drop(state);
                     self.overflow_session();
                     return;
                 }
+                state.event_bytes = state.event_bytes.saturating_add(len);
                 state.events.push_back(event.clone());
                 None
             }
@@ -1773,18 +1881,19 @@ impl Driver {
                         let deferred: Vec<DeferredRequest> = self.deferred.drain(..).collect();
                         self.deferred_since = None;
                         if self.connection.peer_connect_protocol() {
-                            for (op, pairs, end_stream) in deferred {
+                            for (op, pairs, end_stream, expected_length) in deferred {
                                 self.run_command(Command::Request {
                                     op,
                                     pairs,
                                     end_stream,
+                                    expected_length,
                                 });
                             }
                         } else {
                             // The peer answered SETTINGS without
                             // SETTINGS_ENABLE_CONNECT_PROTOCOL=1. Requeueing
                             // these forever was the hang in the audit.
-                            for (op, _, _) in deferred {
+                            for (op, _, _, _) in deferred {
                                 settle(
                                     &self.state.queue,
                                     op,
@@ -1869,7 +1978,10 @@ impl Driver {
             // pump would wait forever.
             slot.events.push_back(Queued::Json(json!({"type": "end"})));
         }
-        state.streams.insert(stream, slot);
+        // The byte-budget check runs BEFORE the slot is inserted: on
+        // overflow the stream is refused below without leaving an
+        // orphaned slot in the bounded stream map that JS can never
+        // observe or release (NH2-04).
         let payload = json!({
             "type": "stream",
             "id": stream,
@@ -1878,9 +1990,20 @@ impl Driver {
             "peerMaxConcurrentStreams": peer_max,
         });
         if let Some(op) = state.next_op.take() {
+            state.streams.insert(stream, slot);
             drop(state);
             settle(&self.state.queue, op, Ok(Out::Json(payload)));
         } else {
+            let len = json_event_len(&payload);
+            if state.event_bytes.saturating_add(len) > MAX_SESSION_EVENT_BYTES {
+                drop(state);
+                self.connection.reset(stream, ErrorCode::ENHANCE_YOUR_CALM);
+                self.connection.stream_finished(stream);
+                self.fatal_overflow = true;
+                return;
+            }
+            state.event_bytes = state.event_bytes.saturating_add(len);
+            state.streams.insert(stream, slot);
             state.events.push_back(payload);
         }
     }
@@ -2036,6 +2159,7 @@ impl Driver {
                 op,
                 pairs,
                 end_stream,
+                expected_length,
             } => {
                 if pairs.iter().any(|(name, _)| name == ":protocol")
                     && !self.connection.peer_connect_protocol()
@@ -2054,7 +2178,8 @@ impl Driver {
                     if self.deferred_since.is_none() {
                         self.deferred_since = Some(Instant::now());
                     }
-                    self.deferred.push_back((op, pairs, end_stream));
+                    self.deferred
+                        .push_back((op, pairs, end_stream, expected_length));
                     return;
                 }
                 match self.send_request(pairs, end_stream) {
@@ -2077,6 +2202,7 @@ impl Driver {
                                 stream,
                                 StreamSlot {
                                     send_done: end_stream,
+                                    expected_length,
                                     ..StreamSlot::default()
                                 },
                             );
@@ -2112,6 +2238,9 @@ impl Driver {
                     self.connection.shutdown(self.now());
                     self.close_deadline = None;
                 } else {
+                    // NH2-14: an abrupt (non-zero) GOAWAY is not a graceful
+                    // drain; `finish()` must report `drained: false`.
+                    self.ungraceful = true;
                     self.connection.close(ErrorCode(code), &debug);
                     self.close_deadline = Some(Instant::now());
                 }
@@ -2157,6 +2286,51 @@ impl Driver {
                 reservation,
                 bytes,
             } => {
+                // NH2-03: reject bytes that would exceed a declared
+                // request content-length (mirrors V8 `expected_length`).
+                let exceeds = {
+                    let state = self.session.lock();
+                    match state.streams.get(&stream) {
+                        Some(slot) => slot.expected_length.is_some_and(|expected| {
+                            slot.sent_length.saturating_add(bytes.len() as u64) > expected
+                        }),
+                        None => false,
+                    }
+                };
+                if exceeds {
+                    // The reservation taken for this write is no longer
+                    // usable: cancel it so its budget charge is restored
+                    // (otherwise one over-long body permanently shrinks
+                    // the isolate-wide write budget), then let parked
+                    // write waiters claim the freed budget.
+                    let _ = self
+                        .state
+                        .budget
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .cancel(self.session.id, stream, reservation);
+                    let error = H2Err::new(
+                        "ERR_HTTP2_STREAM_ERROR",
+                        "request body exceeds the declared content-length",
+                    );
+                    self.connection.reset(stream, ErrorCode::PROTOCOL_ERROR);
+                    self.stream_event(
+                        stream,
+                        json!({"type": "error", "code": error.code, "message": error.message}),
+                        true,
+                    );
+                    self.drop_pending_stream(stream, &error);
+                    self.cleanup_stream(stream);
+                    settle(&queue, op, Err(error.clone()));
+                    self.drain_write_waiters();
+                    return;
+                }
+                {
+                    let mut state = self.session.lock();
+                    if let Some(slot) = state.streams.get_mut(&stream) {
+                        slot.sent_length = slot.sent_length.saturating_add(bytes.len() as u64);
+                    }
+                }
                 let budget = self
                     .state
                     .budget
@@ -2180,6 +2354,33 @@ impl Driver {
                 }
             }
             Command::End { op, stream } => {
+                // NH2-03: ending with fewer bytes than declared is a
+                // framing error, mirroring V8 `expected_length`.
+                let short = {
+                    let state = self.session.lock();
+                    match state.streams.get(&stream) {
+                        Some(slot) => slot
+                            .expected_length
+                            .is_some_and(|expected| slot.sent_length != expected),
+                        None => false,
+                    }
+                };
+                if short {
+                    let error = H2Err::new(
+                        "ERR_HTTP2_STREAM_ERROR",
+                        "request body length does not match content-length",
+                    );
+                    self.connection.reset(stream, ErrorCode::PROTOCOL_ERROR);
+                    self.stream_event(
+                        stream,
+                        json!({"type": "error", "code": error.code, "message": error.message}),
+                        true,
+                    );
+                    self.drop_pending_stream(stream, &error);
+                    self.cleanup_stream(stream);
+                    settle(&queue, op, Err(error));
+                    return;
+                }
                 self.pending
                     .entry(stream)
                     .or_default()
@@ -2351,9 +2552,21 @@ impl Driver {
         let path = path.unwrap_or_else(|| "/".to_owned()).into_bytes();
         let refs = pair_refs(&fields);
         if let Some(protocol) = protocol {
-            self.connection
+            // NH2-01: `simoom-h2`'s `send_extended_connect` has no END_STREAM
+            // parameter and always leaves the send half open, while the JS
+            // facade relies on the headers carrying END_STREAM when
+            // `endStream: true`. Emit the empty DATA frame that half-closes
+            // the stream so the peer observes END_STREAM exactly as on V8.
+            let id = self
+                .connection
                 .send_extended_connect(protocol.as_bytes(), &scheme, &authority, &path, &refs)
-                .map_err(simoom_error)
+                .map_err(simoom_error)?;
+            if end_stream {
+                self.connection
+                    .send_data(id, &[], true)
+                    .map_err(simoom_error)?;
+            }
+            Ok(id)
         } else {
             self.connection
                 .send_request(&method, &scheme, &authority, &path, &refs, end_stream)
@@ -2471,7 +2684,7 @@ impl Driver {
     fn reject_deferred(&mut self, error: H2Err) {
         let deferred: Vec<DeferredRequest> = self.deferred.drain(..).collect();
         self.deferred_since = None;
-        for (op, _, _) in deferred {
+        for (op, _, _, _) in deferred {
             settle(&self.state.queue, op, Err(error.clone()));
         }
     }
@@ -2536,6 +2749,25 @@ impl Driver {
             }
             if self.connection.wants_close() {
                 break;
+            }
+            // NH2-05: lengthen the blocking-read timeout only when the
+            // session is completely idle, so idle threads wake ~20x/s
+            // instead of ~500x/s. Any queued command, stream, output, or
+            // deferred/ping state restores the prompt 2 ms cadence.
+            {
+                let idle = {
+                    let state = self.session.lock();
+                    state.streams.is_empty()
+                        && state.commands.is_empty()
+                        && self.pending.is_empty()
+                        && self.write_waiters.is_empty()
+                        && self.deferred.is_empty()
+                        && self.ping.is_none()
+                        && self.out_offset >= self.out_buffer.len()
+                        && self.connection.output().is_empty()
+                };
+                let timeout = if idle { IDLE_IO_TIMEOUT } else { IO_TIMEOUT };
+                let _ = self.transport.tcp().set_read_timeout(Some(timeout));
             }
             match self.transport.read(&mut buffer) {
                 Ok(0) => {
@@ -2884,9 +3116,21 @@ impl Driver {
                     // The terminal close event must never be dropped for a
                     // full backlog: evict the oldest queued event to reserve
                     // its slot so the JS session pump always observes close.
-                    if state.events.len() >= MAX_SESSION_EVENTS {
-                        state.events.pop_front();
+                    let close_len = json_event_len(&close_event);
+                    while !state.events.is_empty()
+                        && (state.events.len() >= MAX_SESSION_EVENTS
+                            || state.event_bytes.saturating_add(close_len)
+                                > MAX_SESSION_EVENT_BYTES)
+                    {
+                        match state.events.pop_front() {
+                            Some(evicted) => {
+                                state.event_bytes =
+                                    state.event_bytes.saturating_sub(json_event_len(&evicted));
+                            }
+                            None => break,
+                        }
                     }
+                    state.event_bytes = state.event_bytes.saturating_add(close_len);
                     state.events.push_back(close_event.clone());
                 }
                 let mut stream_ops = Vec::new();
@@ -3247,7 +3491,7 @@ fn spawn_server_session(
             .remove(&id);
         return;
     }
-    server.emit(json!({
+    let session_delivered = server.emit(json!({
         "type": "session",
         "info": {
             "id": id,
@@ -3262,6 +3506,26 @@ fn spawn_server_session(
             "localPort": local.map(|addr| addr.port()),
         },
     }));
+    if !session_delivered {
+        // NH2-10: the session event was dropped because the server backlog
+        // is full. The driver thread is already running, so stop it and
+        // drop its slot instead of leaving an invisible live session that
+        // consumes one of MAX_SESSIONS until the peer disconnects.
+        session.stopped.store(true, Ordering::SeqCst);
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id);
+        session.wake.notify_all();
+        let _ = server.emit(json!({
+            "type": "error",
+            "code": "ENHANCE_YOUR_CALM",
+            "message": "HTTP/2 server event backlog exhausted",
+            "fatal": false,
+            "tls": false,
+        }));
+    }
 }
 fn run_listener(
     state: Arc<State>,
@@ -3299,7 +3563,7 @@ fn run_listener(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(IO_TIMEOUT);
+                thread::sleep(ACCEPT_POLL_TIMEOUT);
             }
             Err(error) => {
                 let error = io_error(&error, "HTTP/2 accept failed");
@@ -3558,12 +3822,13 @@ fn host_connect<'js>(
         .borrow_mut()
         .create_promise(ctx, false, None)?;
     let host = parsed.host.clone();
+    // (spawn failure handled after the call below)
     let port = parsed.port;
     let session_authority = parsed.authority.clone();
     let scheme = parsed.scheme.clone();
     let secure = parsed.secure;
     let route = Arc::clone(&state);
-    runtime.spawn("lite-http2-connect", move || {
+    let spawn_result = runtime.spawn("lite-http2-connect", move || {
         let session = match route
             .sessions
             .lock()
@@ -3639,6 +3904,23 @@ fn host_connect<'js>(
             }
         }
     });
+    if let Err(error) = spawn_result {
+        // NH2-11: the closure owned the only settlement of the connect
+        // promise and the session entry must not leak.
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id);
+        settle(
+            &state.queue,
+            op,
+            Err(H2Err::new(
+                "EAGAIN",
+                format!("failed to spawn HTTP/2 connect thread: {error}"),
+            )),
+        );
+    }
     Ok(promise)
 }
 
@@ -3828,6 +4110,7 @@ fn host_session_next<'js>(
     let next = {
         let mut state = session.lock();
         if let Some(event) = state.events.pop_front() {
+            state.event_bytes = state.event_bytes.saturating_sub(json_event_len(&event));
             Next::Event(event)
         } else if state.finished {
             Next::End
@@ -3970,6 +4253,41 @@ fn host_request<'js>(
         .get(3)
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
+    // NH2-03: mirror the V8 request framing validation. A declared
+    // `content-length` must be a single u64, and `endStream: true` with a
+    // non-zero length can never be satisfied by a body.
+    let mut expected_length: Option<u64> = None;
+    for (name, value) in &pairs {
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed: u64 = value.trim().parse().map_err(|_| {
+                throw(
+                    ctx,
+                    H2Err::new(
+                        "ERR_HTTP2_INVALID_HEADER_VALUE",
+                        "Invalid content-length value",
+                    ),
+                )
+            })?;
+            if expected_length.replace(parsed).is_some() {
+                return Err(throw(
+                    ctx,
+                    H2Err::new(
+                        "ERR_HTTP2_HEADER_SINGLE_VALUE",
+                        "The \"content-length\" header must only have a single value",
+                    ),
+                ));
+            }
+        }
+    }
+    if end_stream && expected_length.is_some_and(|length| length != 0) {
+        return Err(throw(
+            ctx,
+            H2Err::new(
+                "ERR_HTTP2_INVALID_HEADER_VALUE",
+                "A request with content-length must not set endStream before sending a body",
+            ),
+        ));
+    }
     let session = match session_of(&runtime.state, id) {
         Ok(session) => session,
         Err(error) => return op_promise(ctx, &runtime.reactor, Err(error)),
@@ -3982,6 +4300,7 @@ fn host_request<'js>(
             op: 0,
             pairs,
             end_stream,
+            expected_length,
         },
         FinishedResult::Reject,
     )
@@ -4325,11 +4644,8 @@ fn host_server_listen<'js>(
         }
         None => None,
     };
-    let listener = TcpListener::bind((host.as_str(), port))
-        .map_err(|error| throw(ctx, io_error(&error, "HTTP/2 listen failed")))?;
-    let address = listener
-        .local_addr()
-        .map_err(|error| throw(ctx, io_error(&error, "HTTP/2 local address unavailable")))?;
+    // NH2-06: the bind (including `getaddrinfo` for a hostname) runs on the
+    // listener thread below, never synchronously on the isolate thread.
     let id = runtime.state.alloc_id();
     {
         let mut servers = runtime
@@ -4354,20 +4670,10 @@ fn host_server_listen<'js>(
             }),
         );
     }
-    let info = json!({
-        "id": id,
-        "settings": settings_json,
-        "address": {
-            "address": address.ip().to_string(),
-            "family": if address.is_ipv6() { "IPv6" } else { "IPv4" },
-            "port": address.port(),
-        },
-    });
     let (op, promise) = runtime
         .reactor
         .borrow_mut()
         .create_promise(ctx, false, None)?;
-    settle(&runtime.state.queue, op, Ok(Out::Json(info)));
     let server = runtime
         .state
         .servers
@@ -4377,14 +4683,70 @@ fn host_server_listen<'js>(
         .cloned()
         .expect("inserted server");
     let state = Arc::clone(&runtime.state);
+    let queue = Arc::clone(&runtime.state.queue);
     let listener_config = Arc::new(ListenerConfig {
         tls,
         allow_http1,
         config,
     });
-    runtime.spawn("lite-http2-listen", move || {
+    let spawn_result = runtime.spawn("lite-http2-listen", move || {
+        let listener = match TcpListener::bind((host.as_str(), port)) {
+            Ok(listener) => listener,
+            Err(error) => {
+                state
+                    .servers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&id);
+                settle(&queue, op, Err(io_error(&error, "HTTP/2 listen failed")));
+                return;
+            }
+        };
+        let info = match listener.local_addr() {
+            Ok(address) => json!({
+                "id": id,
+                "settings": settings_json,
+                "address": {
+                    "address": address.ip().to_string(),
+                    "family": if address.is_ipv6() { "IPv6" } else { "IPv4" },
+                    "port": address.port(),
+                },
+            }),
+            Err(error) => {
+                state
+                    .servers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&id);
+                settle(
+                    &queue,
+                    op,
+                    Err(io_error(&error, "HTTP/2 local address unavailable")),
+                );
+                return;
+            }
+        };
+        settle(&queue, op, Ok(Out::Json(info)));
         run_listener(state, server, listener, listener_config)
     });
+    if let Err(error) = spawn_result {
+        // NH2-11: on thread-spawn failure the listen op must reject and the
+        // server slot must be released, not report `listening` forever.
+        runtime
+            .state
+            .servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id);
+        settle(
+            &runtime.state.queue,
+            op,
+            Err(H2Err::new(
+                "EAGAIN",
+                format!("failed to spawn HTTP/2 listener thread: {error}"),
+            )),
+        );
+    }
     Ok(promise)
 }
 
@@ -5531,6 +5893,150 @@ mod tests {
                 Err(error) => panic!("unclean TLS EOF instead of close_notify: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn content_length_overflow_cancels_reservation_and_restores_budget() {
+        // NH2-03 (Sec M3): a write that exceeds the declared
+        // content-length must cancel its budget reservation and drain
+        // write waiters, so the freed budget is immediately reusable
+        // instead of leaking for the rest of the isolate's life.
+        let (transport, _peer) = loopback_pair();
+        let session = test_session(51);
+        session.lock().streams.insert(
+            1,
+            StreamSlot {
+                expected_length: Some(2),
+                ..StreamSlot::default()
+            },
+        );
+        let mut driver = test_driver(Arc::clone(&session), transport);
+
+        let reservation = driver
+            .state
+            .budget
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .reserve(51, 1, 4)
+            .expect("reserve write budget");
+        // A waiter for another stream is parked on the budget.
+        driver.write_waiters.push_back((900, 3, 4));
+
+        // Four bytes against a declared content-length of two overflows.
+        driver.run_command(Command::Write {
+            op: 901,
+            stream: 1,
+            reservation,
+            bytes: vec![0u8; 4],
+        });
+
+        let budget = driver
+            .state
+            .budget
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(
+            budget.held.len(),
+            1,
+            "overflowing reservation must be cancelled (only the waiter's remains)"
+        );
+        assert_eq!(
+            budget.held.values().next().map(|held| held.stream),
+            Some(3),
+            "drain_write_waiters must hand the freed budget to the waiter"
+        );
+        assert_eq!(budget.used, 4, "budget charge must move to the waiter");
+        drop(budget);
+        assert!(
+            driver.write_waiters.is_empty(),
+            "waiter must be drained after the overflow"
+        );
+        let state = session.lock();
+        assert!(
+            state.streams.get(&1).is_some_and(|slot| slot.cleaned),
+            "overflowing stream must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn session_event_byte_cap_overflows_without_queueing() {
+        // NH2-04: queued session-event bytes are capped in aggregate, not
+        // just by count. An event that would exceed the byte budget is
+        // refused (fatal overflow) and never queued; a fitting event is
+        // charged exactly `json_event_len` bytes.
+        let (transport, _peer) = loopback_pair();
+        let session = test_session(52);
+        let mut driver = test_driver(Arc::clone(&session), transport);
+
+        session.lock().event_bytes = MAX_SESSION_EVENT_BYTES - 8;
+        driver.emit_session(json!({
+            "type": "stream",
+            "headers": [["x-a", "0123456789abcdef0123456789abcdef"]],
+        }));
+        assert!(
+            driver.fatal_overflow,
+            "over-cap event must overflow the session"
+        );
+        assert!(
+            session.lock().events.is_empty(),
+            "over-cap event must not be queued"
+        );
+
+        driver.fatal_overflow = false;
+        session.lock().event_bytes = 0;
+        let event = json!({"type": "ping"});
+        let expected = json_event_len(&event);
+        driver.emit_session(event);
+        assert!(!driver.fatal_overflow);
+        let state = session.lock();
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.event_bytes, expected, "fitting event must be charged");
+    }
+
+    #[test]
+    fn server_emit_refuses_when_backlog_full_without_evicting() {
+        // NH2-10: when the server backlog is full, `emit` refuses the new
+        // event (returns false so the one-shot session notification can
+        // tear its subject down) instead of evicting an older event JS
+        // is still waiting for.
+        let server = Server {
+            id: 1,
+            state: Mutex::new(ServerState::default()),
+            stopped: AtomicBool::new(false),
+            refed: AtomicBool::new(true),
+            queue: Arc::new(CompletionQueue::new()),
+        };
+        for _ in 0..MAX_SERVER_EVENTS {
+            assert!(
+                server.emit(json!({"type": "session"})),
+                "emit within cap must queue"
+            );
+        }
+        assert!(
+            !server.emit(json!({"type": "session", "id": 999})),
+            "emit beyond the cap must be refused"
+        );
+        assert_eq!(
+            server.lock().events.len(),
+            MAX_SERVER_EVENTS,
+            "refusal must not evict queued events"
+        );
+    }
+
+    #[test]
+    fn non_utf8_authority_is_rejected_with_invalid_header_value() {
+        // NH2-12 (Sec L2): a non-UTF-8 :authority fails closed with
+        // ERR_HTTP2_INVALID_HEADER_VALUE (matching V8), never reaching
+        // lossy UTF-8 conversion.
+        let error = validate_authority_value(&[0xff, b'a']).expect_err("non-UTF-8 authority");
+        assert_eq!(error.code, "ERR_HTTP2_INVALID_HEADER_VALUE");
+        assert!(validate_authority_value(b"example.com:443").is_ok());
+        assert_eq!(
+            validate_authority_value(b"a@b")
+                .expect_err("at-sign authority")
+                .code,
+            "ERR_HTTP2_INVALID_AUTHORITY"
+        );
     }
 
     #[test]

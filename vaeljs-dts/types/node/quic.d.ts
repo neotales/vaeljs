@@ -95,7 +95,11 @@ declare module "node:quic" {
   export interface EndpointOptions {
     /** Local bind address, for example `"127.0.0.1:0"`. */
     address?: string;
-    /** Reuse an existing endpoint (accepted by `connect()`/`listen()`). */
+    /**
+     * Reuse an existing endpoint. Accepted by the module-level
+     * `connect()`/`listen()` and by the `QuicEndpoint` instance methods,
+     * which delegate to the given endpoint when it is a different instance.
+     */
     endpoint?: QuicEndpoint | EndpointOptions;
   }
 
@@ -419,7 +423,10 @@ declare module "node:quic" {
     readonly readable: boolean;
     readonly writable: boolean;
     readonly stats: StreamStats;
-    /** Writes bytes. Resolves `false` when the send backlog is above the high-water mark. */
+    /**
+     * Writes bytes (at most 16 MiB per call). Resolves `false` when the send
+     * backlog is above the high-water mark.
+     */
     /**
      * @example
      * ```ts

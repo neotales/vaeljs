@@ -490,6 +490,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         on: fnCallBind(EventEmitter.prototype.on),
         trackedOnce: addTrackedOnce,
         removeListener: fnCallBind(EventEmitter.prototype.removeListener),
+        listenerCount: fnCallBind(EventEmitter.prototype.listenerCount),
     });
 
     function setBlockedBuiltins(specifiers) {
@@ -548,7 +549,11 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     lazySpecToGroup["node:test/reporters"] = "test_reporters";
     lazySpecToGroup["node:sea"] = "sea";
     if (typeof host.vmCheck === "function") lazySpecToGroup["node:repl"] = "repl";
-    if (typeof host.quicConnect === "function") lazySpecToGroup["node:quic"] = "quic";
+    // NQUIC-14: gate the `node:quic` group on the same predicate the host
+    // reports (`hasQuic`), not on the mere presence of the host binding.
+    // On Lite with host workers denied, `hasQuic` is false and the module
+    // must be unresolvable, matching `process.features.quic === false`.
+    if (host.hasQuic === true) lazySpecToGroup["node:quic"] = "quic";
     if (typeof host.sqlite === "function") lazySpecToGroup["node:sqlite"] = "sqlite";
     if (typeof host.ffiOpen === "function" && !isBlockedBuiltin("node:ffi")) {
         lazySpecToGroup["node:ffi"] = "ffi";

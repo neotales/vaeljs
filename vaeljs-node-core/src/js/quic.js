@@ -8,7 +8,7 @@
     // -------------------------------------------------------------------------
     let quicMod = null;
 
-    if (typeof host.quicConnect === "function") {
+    if (host.hasQuic === true && typeof host.quicConnect === "function") {
         const QUIC_CC = objectFreeze({
             __proto__: null,
             RENO: "reno",
@@ -26,28 +26,44 @@
         const MAX_READ_CHUNK = 8 * 1024 * 1024;
         const HIGH_WATER = 1024 * 1024;
         const MAX_UDP_PAYLOAD = 65507;
+        // Stream writes are bounded by the engine's 16 MiB per-stream send
+        // backlog, not by the datagram size (NQUIC-04).
+        const MAX_STREAM_WRITE_BYTES = 16 * 1024 * 1024;
         const endpoints = new Set();
         const jsonParse = JSON.parse;
+        const jsonStringify = bootProtos.jsonStringifyIntrinsic;
         const PromiseCtor = Promise;
-        const stringToLowerCase = fnCallBind(String.prototype.toLowerCase);
-        const mapGet = fnCallBind(Map.prototype.get);
-        const mapSet = fnCallBind(Map.prototype.set);
-        const mapDelete = fnCallBind(Map.prototype.delete);
-        const mapClear = fnCallBind(Map.prototype.clear);
-        const mapForEach = fnCallBind(Map.prototype.forEach);
-        const setAdd = fnCallBind(Set.prototype.add);
-        const setDelete = fnCallBind(Set.prototype.delete);
-        const setForEach = fnCallBind(Set.prototype.forEach);
+        // Sec M5: every intrinsic below is boot-captured. `stringToLowerCase`,
+        // `setAdd`, and `setForEach` are the `coreDeps` bindings destructured
+        // by the lazy-group factory; Map/Set methods come from `bootProtos`
+        // (`map*Intrinsic` / `set*Intrinsic`). Nothing here reads a live
+        // `Map.prototype.*`, `Set.prototype.*`, `String.prototype.*`, or
+        // `Function.prototype.call` property, so guest replacement of those
+        // prototypes cannot hijack QUIC bookkeeping or teardown.
+        const mapGet = bootProtos.mapGetIntrinsic;
+        const mapSet = bootProtos.mapSetIntrinsic;
+        const mapDelete = bootProtos.mapDeleteIntrinsic;
+        const mapClear = bootProtos.mapClearIntrinsic;
+        const mapForEach = bootProtos.mapForEach;
+        const setDelete = bootProtos.setDeleteIntrinsic;
         const symbolAsyncDispose = typeof Symbol.asyncDispose === "symbol"
             ? Symbol.asyncDispose
             : Symbol.for("nodejs.asyncDispose");
         const symbolAsyncIterator = Symbol.asyncIterator;
+        // NQUIC-15: route emitter entry points through the boot-captured
+        // intrinsics so a guest replacing `EventEmitter.prototype.emit` /
+        // `listenerCount` cannot silence `"close"`/`"connect"`/`"stream"`
+        // delivery or break teardown. User callbacks are invoked through
+        // the boot-captured `reflectApplyIntrinsic`, never
+        // `Function.prototype.call`.
+        const eeEmitFn = __vaelBootEeProtos.emit;
+        const eeListenerCountFn = __vaelBootEeProtos.listenerCount;
 
         // Emits without letting a throwing listener escape internal state
         // transitions. `"error"` still reaches registered listeners.
         function emitGuarded(target, name, ...args) {
             try {
-                return target.emit(name, ...args);
+                return eeEmitFn(target, name, ...args);
             } catch {
                 return false;
             }
@@ -221,8 +237,44 @@
             return out;
         }
 
+        // Sec M5: serialize normalized options field-by-field using the
+        // boot-captured `jsonStringify` (`bootProtos.jsonStringifyIntrinsic`) on
+        // primitive strings/numbers/booleans only, joining array items
+        // manually. `JSON.stringify` on a primitive never consults
+        // `Object.prototype.toJSON` or `Array.prototype.toJSON`, and no
+        // object/array value is ever handed to it — so a guest-installed
+        // `toJSON` hijack cannot drop or alter pinned `ca`/`alpn`/`certs`/
+        // `keys` (or any other option) values.
         function optionsJson(options) {
-            return JSON.stringify(options);
+            let out = "{";
+            let first = true;
+            const keys = objectKeys(options);
+            for (let index = 0; index < keys.length; index++) {
+                const key = keys[index];
+                const value = ownOpt(options, key);
+                if (value === undefined) continue;
+                let encoded;
+                if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+                    encoded = jsonStringify(value);
+                } else if (arrayIsArray(value)) {
+                    let joined = "[";
+                    for (let itemIndex = 0; itemIndex < value.length; itemIndex++) {
+                        if (itemIndex > 0) joined += ",";
+                        joined += jsonStringify(ownOpt(value, itemIndex));
+                    }
+                    encoded = joined + "]";
+                } else {
+                    // Normalized options contain only primitives and
+                    // primitive arrays; skip anything else rather than
+                    // serializing through a guest-visible `toJSON`.
+                    continue;
+                }
+                if (encoded === undefined) continue;
+                if (!first) out += ",";
+                first = false;
+                out += jsonStringify(key) + ":" + encoded;
+            }
+            return out + "}";
         }
 
         function invoke(name, ...args) {
@@ -352,23 +404,31 @@
                 return promise;
             }
 
-            #mergeOptions(options, forServer) {
+            #mergeOptions(options) {
                 if (options === undefined || options === null) return this.#options;
-                const override = normalizeOptions(options, forServer);
+                // NQUIC-18: normalize the override without injecting the
+                // `rejectUnauthorized: true` default. Otherwise passing any
+                // per-call options object (even `{}`) silently overrides a
+                // constructor-level `rejectUnauthorized: false`, while
+                // passing none keeps it. The engine still defaults to
+                // verifying when neither layer sets the key.
+                const override = normalizeOptions(options, null);
                 const merged = { __proto__: null };
-                for (const source of [this.#options, override]) {
+                const mergeInto = (source) => {
                     const keys = objectKeys(source);
                     for (let index = 0; index < keys.length; index++) {
                         const key = keys[index];
                         if (ownOpt(source, key) !== undefined) merged[key] = ownOpt(source, key);
                     }
-                }
+                };
+                mergeInto(this.#options);
+                mergeInto(override);
                 return merged;
             }
 
             async #ensureId(options, listen) {
                 if (this.#id !== null) return this.#id;
-                const merged = this.#mergeOptions(options, listen);
+                const merged = this.#mergeOptions(options);
                 const info = parseResult(await this._track(invoke("quicListen", optionsJson(merged))));
                 if (info === null || typeof info.id !== "number") throw closedError();
                 this.#id = info.id;
@@ -379,10 +439,16 @@
 
             async listen(onsession, options) {
                 if (typeof onsession !== "function") throw argType("onsession", onsession);
+                // NQUIC-18: honor a documented `endpoint` option by
+                // delegating to that endpoint instead of silently ignoring it.
+                const listenEndpointOpt = ownOpt(options ?? {}, "endpoint");
+                if (listenEndpointOpt instanceof QuicEndpoint && listenEndpointOpt !== this) {
+                    return listenEndpointOpt.listen(onsession, options);
+                }
                 if (this.#closed) throw closedError();
                 this.#onsession = onsession;
                 if (this.#id !== null) {
-                    const merged = this.#mergeOptions(options, true);
+                    const merged = this.#mergeOptions(options);
                     await this._track(invoke("quicListenOn", this.#id, optionsJson(merged)));
                 } else {
                     await this.#ensureId(options, true);
@@ -393,15 +459,19 @@
 
             async connect(address, options) {
                 if (typeof address !== "string" || address.length === 0) throw argType("address", address);
+                const connectEndpointOpt = ownOpt(options ?? {}, "endpoint");
+                if (connectEndpointOpt instanceof QuicEndpoint && connectEndpointOpt !== this) {
+                    return connectEndpointOpt.connect(address, options);
+                }
                 if (this.#id !== null) {
-                    const merged = this.#mergeOptions(options, false);
+                    const merged = this.#mergeOptions(options);
                     const info = parseResult(
                         await this._track(invoke("quicConnectOn", this.#id, address, optionsJson(merged))),
                     );
                     this.#startPump();
                     return this.#sessionFromConnect(info);
                 }
-                const merged = this.#mergeOptions(options, false);
+                const merged = this.#mergeOptions(options);
                 const info = parseResult(
                     await this._track(invoke("quicConnect", address, optionsJson(merged))),
                 );
@@ -456,9 +526,23 @@
                     (raw) => {
                         this.#pumping = false;
                         if (this.#destroyed) return;
+                        let event = null;
                         try {
-                            const event = parseResult(raw);
-                            if (event !== null) this.#dispatch(event);
+                            event = parseResult(raw);
+                        } catch {
+                            event = null;
+                        }
+                        // NQUIC-12: `null` means the native endpoint is
+                        // gone. Restarting unconditionally would spin a
+                        // fresh op per microtask until `#destroyed` flips
+                        // (and strand a parked Lite op). Treat it as
+                        // terminal for this pump.
+                        if (event === null) {
+                            this.#stopKeepAlive();
+                            return;
+                        }
+                        try {
+                            this.#dispatch(event);
                         } catch {
                             // A throwing user listener must never stop the pump.
                         }
@@ -467,6 +551,31 @@
                     (error) => {
                         this.#pumping = false;
                         if (this.#destroyed) return;
+                        // NQUIC-03: transmit backpressure is transient
+                        // load, never fatal to the endpoint pump. Retry
+                        // once on a later tick instead of dying silently.
+                        // Sec M5: read `code` through the boot-captured
+                        // own-property helper, never the prototype chain —
+                        // a guest `Object.prototype.code =
+                        // "ERR_QUIC_BACKPRESSURE"` must not turn every pump
+                        // failure into an infinite retry loop.
+                        if (error !== null && (typeof error === "object" || typeof error === "function")
+                            && ownOpt(error, "code") === "ERR_QUIC_BACKPRESSURE") {
+                            const retry = () => {
+                                if (!this.#destroyed) this.#startPump();
+                            };
+                            if (timersMod !== null && timersMod !== undefined
+                                && typeof timersMod.setTimeout === "function") {
+                                const retryTimer = timersMod.setTimeout(retry, 0);
+                                if (!this.#refed && retryTimer !== null && retryTimer !== undefined
+                                    && typeof retryTimer.unref === "function") {
+                                    retryTimer.unref();
+                                }
+                            } else {
+                                bootPromiseThen(bootPromiseResolve(undefined), retry, retry);
+                            }
+                            return;
+                        }
                         // The pump is dead; release the keep-alive timer so an
                         // idle process can still exit.
                         this.#stopKeepAlive();
@@ -487,9 +596,15 @@
                 if (event.type === "session") {
                     const session = new QuicSession(this, event.session, event);
                     mapSet(this.#sessions, event.session, session);
+                    // NQUIC-02: a session that arrives while `close()` is in
+                    // flight must not become a live, unclosable session.
+                    if (this.#closed) {
+                        session._markClosed();
+                        return;
+                    }
                     if (typeof this.#onsession === "function") {
                         try {
-                            this.#onsession.call(this, session);
+                            reflectApplyIntrinsic(this.#onsession, this, [session]);
                         } catch {
                             // User callback failures must not stop other sessions.
                         }
@@ -544,20 +659,21 @@
                 }
                 this.#closed = true;
                 setDelete(endpoints, this);
-                const sessionIds = [];
                 mapForEach(this.#sessions, (session) => {
                     session._markClosing();
-                    sessionIds.push(session.id);
                 });
                 const id = this.#id;
                 this.#closePromise = (async () => {
                     try {
                         if (id !== null) await this._track(invoke("quicEndpointClose", id));
                     } finally {
-                        for (let index = 0; index < sessionIds.length; index++) {
-                            const session = mapGet(this.#sessions, sessionIds[index]);
-                            if (session !== undefined) session._markClosed();
-                        }
+                        // NQUIC-02: mark every session present at completion
+                        // time, including any created while the close was in
+                        // flight (marking only the snapshot above would
+                        // otherwise drop them from the map without
+                        // `_markClosed()`, leaving `session.opened` pending
+                        // forever).
+                        mapForEach(this.#sessions, (session) => session._markClosed());
                         mapClear(this.#sessions);
                         this.#destroyed = true;
                         this.#stopKeepAlive();
@@ -916,11 +1032,11 @@
             }
         }
 
-        function toQuicBytes(data) {
+        function toQuicBytes(data, cap = MAX_UDP_PAYLOAD, label = "QUIC datagram") {
             if (typeof data === "string") {
                 const bytes = host.bufferDecode(data, "utf8");
-                if (taByteLengthOf(bytes) > MAX_UDP_PAYLOAD) {
-                    throw quicError("EMSGSIZE", "QUIC datagram exceeds 65507 bytes", makeRangeError);
+                if (taByteLengthOf(bytes) > cap) {
+                    throw quicError("EMSGSIZE", `${label} exceeds ${cap} bytes`, makeRangeError);
                 }
                 return bytes;
             }
@@ -949,8 +1065,8 @@
                 throw argType("data", data);
             }
             if (isSharedArrayBuffer(buffer)) throw argType("data", data);
-            if (length > MAX_UDP_PAYLOAD) {
-                throw quicError("EMSGSIZE", "QUIC datagram exceeds 65507 bytes", makeRangeError);
+            if (length > cap) {
+                throw quicError("EMSGSIZE", `${label} exceeds ${cap} bytes`, makeRangeError);
             }
             const out = new makeUint8Array(length);
             typedArraySet(out, new makeUint8Array(buffer, offset, length));
@@ -1010,8 +1126,8 @@
 
             _onReadable() {
                 this.#readable = true;
-                this.emit("readable");
-                if (!this.#flowing && this.listenerCount("data") > 0) {
+                eeEmitFn(this, "readable");
+                if (!this.#flowing && eeListenerCountFn(this, "data") > 0) {
                     this.#flowing = true;
                     this.#flow();
                 }
@@ -1019,7 +1135,7 @@
 
             _onWritable(buffered) {
                 this.#buffered = typeof buffered === "number" ? buffered : 0;
-                if (this.#buffered <= HIGH_WATER) this.emit("drain");
+                if (this.#buffered <= HIGH_WATER) eeEmitFn(this, "drain");
             }
 
             _onFinished() {
@@ -1042,13 +1158,16 @@
             }
 
             _onStopped(code) {
-                // The native engine stops Quinn's receive half and retires the
-                // stream slot when STOP_SENDING arrives, including when no read
-                // is pending. This wrapper only drops the JS object.
+                // NQUIC-13: STOP_SENDING ends only our send half. Close the
+                // write side, but leave the read half open: the native
+                // engine keeps it inside Quinn's flow-controlled receive
+                // window, so bytes the peer sends after the stop remain
+                // readable until the peer's FIN/RESET (or a local
+                // destroy/stopSending), and `readable` stays true until
+                // then. The error is still delivered; `close` fires when
+                // the read side actually ends (see `read()`).
                 this.#stoppedCode = code;
                 this.#ended = true;
-                this.#readEnded = true;
-                this.#closed = true;
                 const error = new QuicError("Peer stopped the stream", {
                     code: "ERR_QUIC_STOPPED",
                     errorCode: code,
@@ -1056,7 +1175,6 @@
                 });
                 this.#maybeRetire();
                 emitGuarded(this, "error", error);
-                emitGuarded(this, "close");
             }
 
             _markDestroyed() {
@@ -1090,11 +1208,11 @@
                     try {
                         chunk = await this.read();
                     } catch (error) {
-                        this.emit("error", error);
+                        eeEmitFn(this, "error", error);
                         return;
                     }
                     if (chunk === null) return;
-                    this.emit("data", chunk);
+                    eeEmitFn(this, "data", chunk);
                 }
             }
 
@@ -1114,29 +1232,69 @@
                         // A destroyed stream's parked read must settle instead
                         // of surfacing the engine's closed-stream error.
                         if (this.#destroyed) return null;
+                        // NQUIC-13: once the receive half finally ends the
+                        // native slot retires, so a later read may surface
+                        // ERR_QUIC_STREAM_CLOSED natively. Map it to the
+                        // stopped error the wrapper already observed and
+                        // finish the read half (mirrors the write() mapping).
+                        const codeDesc = error !== null && typeof error === "object"
+                            ? getOwnPropertyDescriptor(error, "code")
+                            : undefined;
+                        if (this.#stoppedCode !== null && codeDesc !== undefined
+                            && hasOwn(codeDesc, "value") && codeDesc.value === "ERR_QUIC_STREAM_CLOSED") {
+                            const wasClosed = this.#closed;
+                            this.#closed = true;
+                            this.#readEnded = true;
+                            this.#ended = true;
+                            this.#maybeRetire();
+                            if (!wasClosed) emitGuarded(this, "close");
+                            throw this.#stoppedError();
+                        }
                         throw error;
                     }
                     this.#reading = null;
                     if (raw !== null && raw.stopped !== undefined && raw.stopped !== null) {
+                        // Defensive: the engine now reports a stop on the
+                        // read path only when the read half itself is
+                        // finished, so reaching this branch means the read
+                        // half is truly over.
                         this.#stoppedCode = raw.stopped;
+                        const wasClosed = this.#closed;
                         this.#closed = true;
                         this.#readEnded = true;
                         this.#ended = true;
                         this.#maybeRetire();
+                        if (!wasClosed) emitGuarded(this, "close");
                         throw this.#stoppedError();
                     }
-                    if (this.#destroyed || this.#readEnded) return null;
-                    if (raw === null) return null;
-                    if (raw.reset !== undefined && raw.reset !== null) {
+                    if (this.#destroyed) return null;
+                    // The reset result belongs to this parked read even if
+                    // the event pump's `_onReset` ran first and already set
+                    // `#readEnded` (NQUIC-05): throw it here, and let the
+                    // entry guard above return `null` for later reads.
+                    if (raw !== null && raw.reset !== undefined && raw.reset !== null) {
+                        // NQUIC-05: retire on reset exactly like the
+                        // event-driven `_onReset` path, so `readable` goes
+                        // false, the wrapper leaves the session map, and a
+                        // later `read()` returns `null` instead of throwing.
+                        this.#readEnded = true;
                         this.#closed = true;
+                        this.#maybeRetire();
                         throw new QuicError("Stream was reset by the peer", {
                             code: "ERR_QUIC_STREAM_RESET",
                             errorCode: raw.reset,
                             remote: true,
                         });
                     }
-                    if (raw.data !== undefined && typeof raw.data === "string" && raw.data.length > 0) {
-                        const bytes = host.bufferDecode(raw.data, "base64");
+                    if (this.#readEnded) return null;
+                    if (raw === null) return null;
+                    if (raw.data !== undefined && raw.data !== null
+                        && !(typeof raw.data === "string" && raw.data.length === 0)) {
+                        // NQUIC-09: hosts return a real `Uint8Array`; the
+                        // base64-string branch is the legacy framing.
+                        const bytes = typeof raw.data === "string"
+                            ? host.bufferDecode(raw.data, "base64")
+                            : raw.data;
                         this.#bytesRead += taByteLengthOf(bytes);
                         return bytes;
                     }
@@ -1168,7 +1326,7 @@
                 if (this.#destroyed) throw closedError();
                 if (this.#stoppedCode !== null) throw this.#stoppedError();
                 if (this.#closed || this.#ended) throw closedError();
-                const bytes = toQuicBytes(data);
+                const bytes = toQuicBytes(data, MAX_STREAM_WRITE_BYTES, "QUIC stream write");
                 let result;
                 try {
                     result = parseResult(

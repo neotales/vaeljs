@@ -337,14 +337,6 @@ impl Options {
         }
     }
 
-    /// Server name used for SNI and certificate verification.
-    pub fn server_name(&self) -> String {
-        self.servername
-            .clone()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "localhost".to_owned())
-    }
-
     /// Server name for a connection to `address`.
     ///
     /// An explicit `servername` always wins. Otherwise the host component of
@@ -600,7 +592,16 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
 }
 
 /// Builds a QUIC client configuration and its expected server name.
-pub fn client_config(options: &Options) -> Result<(ClientConfig, String), QuicError> {
+///
+/// The returned name is `options.server_name_for(address)`: an explicit
+/// `servername` wins, otherwise SNI/verification bind to the host actually
+/// being connected to. There is deliberately no address-free default
+/// (NQUIC-17) — a fixed `"localhost"` fallback would silently weaken
+/// hostname binding for embedders that used the returned name directly.
+pub fn client_config(
+    options: &Options,
+    address: &str,
+) -> Result<(ClientConfig, String), QuicError> {
     let alpn = options.alpn_protocols()?;
     let mut roots = rustls::RootCertStore::empty();
     match options.ca.as_deref() {
@@ -633,7 +634,7 @@ pub fn client_config(options: &Options) -> Result<(ClientConfig, String), QuicEr
         .map_err(|error| QuicError::invalid(format!("QUIC TLS configuration failed: {error}")))?;
     let mut config = ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport_config(options)?));
-    Ok((config, options.server_name()))
+    Ok((config, options.server_name_for(address)))
 }
 
 struct StreamSlot {
@@ -644,7 +645,15 @@ struct StreamSlot {
     send_finished: bool,
     end_requested: bool,
     reset_sent: bool,
-    stopped: Option<u64>,
+    /// Peer `STOP_SENDING` code for our send half (NQUIC-13). Recording the
+    /// stop closes only the send half: the receive half stays open inside
+    /// Quinn's flow-controlled receive window until the peer sends
+    /// FIN/RESET or the local application explicitly stops/destroys it.
+    /// Bytes are never copied into an engine-side backlog, so repeated
+    /// unconsumed stopped streams stay bounded by Quinn's per-stream
+    /// receive window and per-session stream limit instead of an
+    /// unbudgeted `VecDeque` per stream.
+    send_stopped: Option<u64>,
     pending: VecDeque<Vec<u8>>,
     pending_bytes: usize,
     readable_signaled: bool,
@@ -662,7 +671,7 @@ impl StreamSlot {
             send_finished: false,
             end_requested: false,
             reset_sent: false,
-            stopped: None,
+            send_stopped: None,
             pending: VecDeque::new(),
             pending_bytes: 0,
             readable_signaled: false,
@@ -675,12 +684,16 @@ impl StreamSlot {
         let recv_done = if !self.bidi && self.local {
             true
         } else {
+            // A peer STOP_SENDING does not finish the receive half: the
+            // slot stays alive (bounded by Quinn's receive window and the
+            // per-session stream limit) until the peer's FIN/RESET or a
+            // local stop/destroy (NQUIC-13).
             self.fin_read || self.reset_received.is_some()
         };
         let send_done = if !self.bidi && !self.local {
             true
         } else {
-            self.send_finished || self.reset_sent || self.stopped.is_some()
+            self.send_finished || self.reset_sent || self.send_stopped.is_some()
         };
         recv_done && send_done
     }
@@ -703,12 +716,6 @@ struct SessionSlot {
     datagram_admitted: usize,
     /// Earliest time a new datagram may be admitted after the cap was hit.
     datagram_resume_at: Option<Instant>,
-    /// Stop codes for streams retired on `STOP_SENDING` while a read was parked.
-    ///
-    /// Streams with no parked read are not inserted, so repeated open/stop
-    /// cycles cannot grow this map. Not a live stream slot: it does not count
-    /// toward [`MAX_STREAMS_PER_SESSION`] and holds no receive buffer.
-    retired_stops: HashMap<u64, u64>,
     /// Streams with a caller parked in [`Engine::read_stream`].
     pending_reads: HashSet<u64>,
     /// Set when this session closed or was lost and adapters have not yet
@@ -743,7 +750,6 @@ struct EndpointSlot {
     /// [`MAX_DATAGRAM_RECEIVE_BUFFER`].
     session_datagram_hold: HashMap<u32, usize>,
     scratch: Vec<u8>,
-    closed: bool,
     draining: bool,
     packets_sent: u64,
     packets_received: u64,
@@ -1076,7 +1082,6 @@ impl Engine {
                 session_datagram_bytes: HashMap::new(),
                 session_datagram_hold: HashMap::new(),
                 scratch: Vec::with_capacity(2048),
-                closed: false,
                 draining: false,
                 packets_sent: 0,
                 packets_received: 0,
@@ -1349,10 +1354,10 @@ impl Engine {
 
     /// Marks `stream` as having a caller parked in [`Engine::read_stream`].
     ///
-    /// A later `STOP_SENDING` retains its error code only while this mark is
-    /// set, so the parked read can still observe [`ReadResult::Stopped`].
-    /// Streams with no parked reader are retired without growing the stop-code
-    /// map. Calling again is idempotent.
+    /// The mark is adapter wake accounting only: since NQUIC-13 a peer
+    /// `STOP_SENDING` no longer retires the receive half, so a parked read
+    /// stays parked on the live slot until peer data, FIN, or RESET
+    /// arrives. Calling again is idempotent.
     pub fn note_pending_read(&mut self, session: u32, stream: u64) {
         if let Some(slot) = self.session_mut(session) {
             slot.pending_reads.insert(stream);
@@ -1360,33 +1365,17 @@ impl Engine {
     }
 
     /// Clears a parked-read mark.
-    ///
-    /// Does not discard a stop code already retained for that read.
-    /// [`Engine::read_stream`] consumes the code.
     pub fn clear_pending_read(&mut self, session: u32, stream: u64) {
         if let Some(slot) = self.session_mut(session) {
             slot.pending_reads.remove(&stream);
         }
     }
 
-    /// Drops a parked-read mark and any stop code retained only for that read.
-    ///
-    /// Used when the parked read is cancelled before it observes `STOP_SENDING`.
+    /// Drops a parked-read mark when the parked read is cancelled.
     pub fn abandon_pending_read(&mut self, session: u32, stream: u64) {
         if let Some(slot) = self.session_mut(session) {
             slot.pending_reads.remove(&stream);
-            slot.retired_stops.remove(&stream);
         }
-    }
-
-    /// Number of stop codes retained for parked reads on `session`.
-    #[doc(hidden)]
-    pub fn testing_retired_stop_count(&self, session: u32) -> usize {
-        self.endpoints
-            .values()
-            .find_map(|entry| entry.sessions.get(&session))
-            .map(|slot| slot.retired_stops.len())
-            .unwrap_or(0)
     }
 
     /// Number of tracked streams on a session.
@@ -1461,7 +1450,6 @@ impl Engine {
                 datagram_backlog: false,
                 datagram_admitted: 0,
                 datagram_resume_at: None,
-                retired_stops: HashMap::new(),
                 pending_reads: HashSet::new(),
                 close_notice: false,
                 close_latched: false,
@@ -1497,7 +1485,7 @@ impl Engine {
             ..
         } = self;
         let entry = endpoints.get_mut(&endpoint).ok_or_else(QuicError::closed)?;
-        if entry.closed || entry.draining {
+        if entry.draining {
             return Ok(Vec::new());
         }
         entry.bytes_received = entry.bytes_received.saturating_add(data.len() as u64);
@@ -1601,7 +1589,6 @@ impl Engine {
                                 datagram_backlog: false,
                                 datagram_admitted: 0,
                                 datagram_resume_at: None,
-                                retired_stops: HashMap::new(),
                                 pending_reads: HashSet::new(),
                                 close_notice: false,
                                 close_latched: false,
@@ -1651,9 +1638,6 @@ impl Engine {
     pub fn poll(&mut self, endpoint: u32, now: Instant) -> Result<Vec<Transmit>, QuicError> {
         let Engine { endpoints, .. } = self;
         let entry = endpoints.get_mut(&endpoint).ok_or_else(QuicError::closed)?;
-        if entry.closed {
-            return Ok(Vec::new());
-        }
         let mut out = Vec::new();
         let EndpointSlot {
             endpoint: quinn_endpoint,
@@ -1823,13 +1807,6 @@ impl Engine {
         Some(event)
     }
 
-    /// Whether an endpoint has queued events.
-    pub fn has_events(&self, endpoint: u32) -> bool {
-        self.endpoints
-            .get(&endpoint)
-            .is_some_and(|entry| !entry.events.is_empty())
-    }
-
     fn session_mut(&mut self, session: u32) -> Option<&mut SessionSlot> {
         self.endpoints
             .values_mut()
@@ -1891,21 +1868,11 @@ impl Engine {
             return Err(QuicError::closed());
         };
         let Some(state) = slot.streams.get_mut(&stream) else {
-            // The slot is retired, so the stop reason Quinn still
-            // remembers is transient: once our RESET_STREAM is ACKed,
-            // Quinn forgets the stream and `stopped()` reports
-            // `ClosedStream` instead. A stop code retained for a parked
-            // read is authoritative and stable; peek at it without
-            // consuming it (the parked read owns consumption), so a
-            // write racing STOP_SENDING retirement maps to
-            // `ERR_QUIC_STOPPED` deterministically instead of depending
-            // on Quinn's ACK/GC timing.
-            if let Some(code) = slot.retired_stops.get(&stream) {
-                return Err(QuicError::new(
-                    "ERR_QUIC_STOPPED",
-                    format!("Peer stopped the stream with code {code}"),
-                ));
-            }
+            // The slot is retired (both halves finished), so the stop
+            // reason Quinn still remembers is transient: once our
+            // RESET_STREAM is ACKed, Quinn forgets the stream and
+            // `stopped()` reports `ClosedStream` instead. While Quinn
+            // still remembers the stop, report `ERR_QUIC_STOPPED`.
             let id = stream_id(stream);
             if (id.dir() == Dir::Bi || id.initiator() == slot.conn.side())
                 && let Ok(Some(code)) = slot.conn.send_stream(id).stopped()
@@ -1917,7 +1884,7 @@ impl Engine {
             }
             return Err(QuicError::new("ERR_QUIC_STREAM_CLOSED", "Stream is closed"));
         };
-        if let Some(code) = state.stopped {
+        if let Some(code) = state.send_stopped {
             return Err(QuicError::new(
                 "ERR_QUIC_STOPPED",
                 format!("Peer stopped the stream with code {code}"),
@@ -1950,7 +1917,7 @@ impl Engine {
                 Err(quinn_proto::WriteError::Blocked) => {}
                 Err(quinn_proto::WriteError::Stopped(code)) => {
                     let code = code.into_inner();
-                    state.stopped = Some(code);
+                    state.send_stopped = Some(code);
                     state.reset_sent = true;
                     state.pending.clear();
                     state.pending_bytes = 0;
@@ -1997,7 +1964,7 @@ impl Engine {
             match slot.conn.send_stream(id).finish() {
                 Ok(()) => state.send_finished = true,
                 Err(quinn_proto::FinishError::Stopped(code)) => {
-                    state.stopped = Some(code.into_inner());
+                    state.send_stopped = Some(code.into_inner());
                     state.reset_sent = true;
                 }
                 Err(quinn_proto::FinishError::ClosedStream) => state.reset_sent = true,
@@ -2017,14 +1984,6 @@ impl Engine {
         let Some(slot) = self.session_mut(session) else {
             return Err(QuicError::closed());
         };
-        if !slot.streams.contains_key(&stream)
-            && let Some(code) = slot.retired_stops.remove(&stream)
-        {
-            // The native slot was retired when STOP_SENDING arrived, before
-            // this parked read ran. Deliver the stop once, without retaining
-            // a stream slot or a Quinn receive buffer.
-            return Ok(ReadResult::Stopped(code));
-        }
         let Some(state) = slot.streams.get_mut(&stream) else {
             return Err(QuicError::new("ERR_QUIC_STREAM_CLOSED", "Stream is closed"));
         };
@@ -2037,19 +1996,13 @@ impl Engine {
         if let Some(code) = state.reset_received {
             return Ok(ReadResult::Reset(code));
         }
-        // A peer STOP_SENDING errors the stream: settle parked reads instead of
-        // leaving them waiting for data that can never arrive. STOP_SENDING
-        // only covers our send half, so explicitly stop Quinn's receive half
-        // too: the local slot retires as soon as `fin_read` is set, and an
-        // unstopped receive half would keep accepting and buffering peer data
-        // with no caller left to read it.
-        if let Some(code) = state.stopped {
-            state.fin_read = true;
-            state.reset_received = Some(code);
-            let id = stream_id(stream);
-            let _ = slot.conn.recv_stream(id).stop(VarInt::from_u32(0));
-            return Ok(ReadResult::Stopped(code));
-        }
+        // NQUIC-13: a peer STOP_SENDING (`send_stopped`) covers only our
+        // send half. The receive half deliberately stays open inside
+        // Quinn's flow-controlled receive window, so reads keep flowing
+        // until the peer's FIN/RESET (or a local stop/destroy, which calls
+        // `recv_stream.stop` in `stop_stream`). No data is copied into an
+        // engine-side backlog: Quinn paces the peer with flow control
+        // whenever the application is slow to read.
         state.readable_signaled = false;
         let id = stream_id(stream);
         let limit = max.clamp(1, MAX_STREAM_BUFFER);
@@ -2594,11 +2547,11 @@ fn poll_session(
             quinn_proto::Event::Stream(StreamEvent::Stopped { id, error_code }) => {
                 let key = u64::from(id);
                 let code = error_code.into_inner();
-                // STOP_SENDING only covers our send half. JS retires the wrapper
-                // on this event even when no read is pending, so stop Quinn's
-                // receive half here and mark the local slot done. Otherwise the
-                // receive half keeps accepting data and the native slot leaks.
-                retire_stopped_stream(slot, key, code);
+                // STOP_SENDING only covers our send half: record the stop
+                // and reset the send half, but keep the receive half open
+                // inside Quinn's flow-controlled window (NQUIC-13). The JS
+                // wrapper closes only its write half on this event.
+                note_send_stopped(slot, key, code);
                 events.push_back(EngineEvent::Stopped {
                     endpoint,
                     session,
@@ -2792,37 +2745,24 @@ fn discard_quinn_datagrams(slot: &mut SessionSlot) {
     slot.datagram_backlog = false;
 }
 
-/// Stops both halves after peer `STOP_SENDING` so the native slot can retire
-/// without a pending read.
+/// Records a peer `STOP_SENDING` against our send half only (NQUIC-13).
 ///
-/// `STOP_SENDING` only finishes the send half. The receive half is stopped
-/// explicitly; otherwise Quinn keeps accepting peer data after JavaScript has
-/// retired the wrapper.
-fn retire_stopped_stream(slot: &mut SessionSlot, stream: u64, code: u64) {
-    let has_recv = slot
-        .streams
-        .get(&stream)
-        .is_some_and(|state| state.bidi || !state.local);
+/// The send half is reset with the peer's code and queued sends are
+/// dropped, so local writes fail with `ERR_QUIC_STOPPED`. The receive
+/// half is deliberately NOT stopped and peer bytes are NOT drained into
+/// an engine-side backlog: Quinn keeps the receive half inside its
+/// flow-controlled receive window (and the per-session stream limit
+/// bounds how many such slots can exist), so data the peer sends after
+/// `STOP_SENDING` remains readable until the peer's FIN/RESET or the
+/// local application explicitly calls `stop_stream`/`destroy`.
+fn note_send_stopped(slot: &mut SessionSlot, stream: u64, code: u64) {
     if let Some(state) = slot.streams.get_mut(&stream) {
-        state.stopped = Some(code);
+        if state.send_stopped.is_none() {
+            state.send_stopped = Some(code);
+        }
         state.reset_sent = true;
         state.pending.clear();
         state.pending_bytes = 0;
-        if has_recv {
-            state.fin_read = true;
-        }
-    }
-    if has_recv {
-        // Retain the code only for a read that is already parked. A later
-        // read that has not started is settled by the Stopped event, not by
-        // an unbounded map entry.
-        if slot.pending_reads.contains(&stream) {
-            slot.retired_stops.insert(stream, code);
-        }
-        let _ = slot
-            .conn
-            .recv_stream(stream_id(stream))
-            .stop(VarInt::from_u32(0));
     }
     let _ = slot
         .conn
@@ -2880,7 +2820,7 @@ fn flush_stream(
             && state.end_requested
             && !state.send_finished
             && !state.reset_sent
-            && state.stopped.is_none()
+            && state.send_stopped.is_none()
         {
             match slot.conn.send_stream(id).finish() {
                 Ok(()) => state.send_finished = true,
@@ -2894,7 +2834,7 @@ fn flush_stream(
         (had_pending && pending_done, stopped_code)
     };
     if let Some(code) = stopped_code {
-        retire_stopped_stream(slot, stream, code);
+        note_send_stopped(slot, stream, code);
         events.push_back(EngineEvent::Stopped {
             endpoint,
             session,
@@ -2945,7 +2885,7 @@ fn flush_all_writes(
     for stream in streams {
         let pending = slot.streams.get(&stream).is_some_and(|state| {
             !state.reset_sent
-                && state.stopped.is_none()
+                && state.send_stopped.is_none()
                 && (state.pending_bytes > 0 || state.end_requested)
         });
         if pending {
@@ -3262,8 +3202,11 @@ mod tests {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         assert!(harness.client_events.iter().any(|event| matches!(
@@ -3344,8 +3287,11 @@ mod tests {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["server-proto"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["client-proto"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["client-proto"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         let started = harness.now;
         while !harness.lost() {
@@ -3364,8 +3310,11 @@ mod tests {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, true))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, true),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         let started = harness.now;
         while !harness.lost() {
@@ -3388,8 +3337,11 @@ mod tests {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], false, true))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], false, true),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
     }
@@ -3399,8 +3351,11 @@ mod tests {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         let session = harness.client_session;
@@ -3476,8 +3431,11 @@ mod tests {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         let session = harness.client_session;
@@ -3547,12 +3505,20 @@ mod tests {
     }
 
     #[test]
-    fn stopped_stream_reading_stops_quinn_receive_half() {
+    fn peer_data_after_stop_sending_is_read_until_fin_and_writes_fail_stopped() {
+        // NQUIC-13 (root-cause fix): peer STOP_SENDING closes only our
+        // send half. The receive half stays open inside Quinn's
+        // flow-controlled window, so data sent AFTER the stop is still
+        // readable until the peer's FIN, while local writes fail with
+        // ERR_QUIC_STOPPED. No engine-side recv backlog is involved.
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         let session = harness.client_session;
@@ -3569,11 +3535,9 @@ mod tests {
             |event| matches!(event, EngineEvent::StreamOpened { stream: id, .. } if *id == stream),
             "server stream",
         );
-
-        // A read is already parked, so the stop code must be retained until
-        // that read observes it.
         harness.client.note_pending_read(session, stream);
-        // Peer STOP_SENDING stops the client's send half.
+
+        // Peer STOP_SENDING stops only the client's send half.
         harness
             .server
             .stop_stream(server_session, stream, 7, harness.now)
@@ -3582,103 +3546,84 @@ mod tests {
             |event| matches!(event, EngineEvent::Stopped { stream: id, error_code: 7, .. } if *id == stream),
             "client stopped",
         );
+
+        // The parked read does not settle as Stopped: the receive half is
+        // still open, so with no peer data yet it simply blocks.
         match harness
             .client
             .read_stream(session, stream, 1024)
             .expect("client read")
         {
-            ReadResult::Stopped(7) => {}
-            other => panic!("expected Stopped(7), got {other:?}"),
+            ReadResult::Blocked => {}
+            other => panic!("expected Blocked after STOP_SENDING, got {other:?}"),
         }
-        assert_eq!(
-            harness.client.testing_retired_stop_count(session),
-            0,
-            "the parked read must consume the retained stop code"
-        );
+        // Local writes fail deterministically with ERR_QUIC_STOPPED.
+        let write_error = harness
+            .client
+            .write_stream(session, stream, b"late write")
+            .expect_err("write after STOP_SENDING must fail");
+        assert_eq!(write_error.code, "ERR_QUIC_STOPPED");
+        // The slot is retained (bounded by the per-session stream limit),
+        // not retired, until the receive half ends.
+        assert_eq!(harness.client.stream_count(session), 1);
 
-        // The client's receive half must be explicitly stopped too, or Quinn
-        // would keep accepting data for a slot that is about to retire. A
-        // later server write must therefore produce STOP_SENDING back to it.
+        // Peer data sent AFTER STOP_SENDING is received cleanly.
         harness
             .server
             .write_stream(server_session, stream, b"late data")
             .expect("server late write");
+        harness.pump();
+        match harness
+            .client
+            .read_stream(session, stream, 1024)
+            .expect("client read of late data")
+        {
+            ReadResult::Data(bytes) => assert_eq!(bytes, b"late data"),
+            other => panic!("expected late data, got {other:?}"),
+        }
+
+        // Peer FIN finishes the receive half cleanly and the slot retires.
         harness
             .server
             .end_stream(server_session, stream, harness.now)
             .expect("server late end");
-        harness.await_event(
-            |event| matches!(event, EngineEvent::Stopped { stream: id, error_code: 0, .. } if *id == stream),
-            "server sees STOP_SENDING",
-        );
+        harness.pump();
+        match harness
+            .client
+            .read_stream(session, stream, 1024)
+            .expect("client read of peer FIN")
+        {
+            ReadResult::Finished => {}
+            other => panic!("expected Finished after peer FIN, got {other:?}"),
+        }
         harness.pump();
         assert_eq!(
             harness.client.stream_count(session),
             0,
-            "local stream slot must retire after both halves finish"
+            "local stream slot must retire once both halves finish"
         );
     }
 
     #[test]
-    fn stopped_stream_without_pending_read_releases_native_slot() {
+    fn repeated_unconsumed_stop_sending_streams_stay_bounded_and_reclaim() {
+        // NQUIC-13 (root-cause fix): repeated STOP_SENDING streams whose
+        // receive halves are never read must not accumulate unbudgeted
+        // engine-side receive state. Each stopped slot is bounded by
+        // Quinn's stream limit and reclaims once the peer FINs and the
+        // slot's read side finishes; the session map returns to empty.
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         let session = harness.client_session;
         let server_session = harness.server_session.expect("server session");
-        let stream = harness
-            .client
-            .open_stream(session, true, harness.now)
-            .expect("open bidi");
-        harness
-            .client
-            .write_stream(session, stream, b"hello")
-            .expect("client write");
-        harness.await_event(
-            |event| matches!(event, EngineEvent::StreamOpened { stream: id, .. } if *id == stream),
-            "server stream",
-        );
-        assert_eq!(harness.client.stream_count(session), 1);
 
-        harness
-            .server
-            .stop_stream(server_session, stream, 9, harness.now)
-            .expect("server stop");
-        harness.await_event(
-            |event| {
-                matches!(event, EngineEvent::Stopped { stream: id, error_code: 9, .. } if *id == stream)
-            },
-            "client stopped",
-        );
-        // No read is pending. The native slot must already be gone, and Quinn's
-        // receive half must have been stopped so a later peer write is rejected.
-        assert_eq!(
-            harness.client.stream_count(session),
-            0,
-            "STOP_SENDING must release the native slot without a pending read"
-        );
-        harness
-            .server
-            .write_stream(server_session, stream, b"late data")
-            .expect("server late write");
-        harness.await_event(
-            |event| matches!(event, EngineEvent::Stopped { stream: id, .. } if *id == stream),
-            "server sees STOP_SENDING",
-        );
-        assert_eq!(harness.client.stream_count(session), 0);
-        assert_eq!(
-            harness.client.testing_retired_stop_count(session),
-            0,
-            "STOP_SENDING with no parked read must not retain a stop code"
-        );
-
-        // Repeated open + peer STOP_SENDING with no parked read must leave the
-        // session map empty. Quinn may briefly refuse a new stream until the
-        // previous one is acknowledged, so pump between attempts.
         for index in 0..8 {
             let stream = {
                 let started = harness.now;
@@ -3713,13 +3658,46 @@ mod tests {
                 |event| matches!(event, EngineEvent::Stopped { stream: id, .. } if *id == stream),
                 "client stopped",
             );
+            // Unconsumed: the stopped slot remains, but it is exactly one
+            // bounded Quinn stream slot — no extra backlog state accrues.
+            assert_eq!(
+                harness.client.stream_count(session),
+                1,
+                "cycle {index}: stopped slot must stay bounded at one stream"
+            );
+            assert!(
+                harness.client.stream_count(session) <= MAX_STREAMS_PER_SESSION,
+                "cycle {index}: stopped slots must stay within the stream limit"
+            );
+
+            // Peer sends data after the stop and FINs; draining that data
+            // plus the FIN reclaims the slot completely.
+            harness
+                .server
+                .write_stream(server_session, stream, b"tail")
+                .expect("server write after stop");
+            harness
+                .server
+                .end_stream(server_session, stream, harness.now)
+                .expect("server end after stop");
+            harness.pump();
+            loop {
+                match harness
+                    .client
+                    .read_stream(session, stream, 1024)
+                    .expect("drain stopped stream")
+                {
+                    ReadResult::Data(_) => {}
+                    ReadResult::Finished => break,
+                    other => panic!("cycle {index}: expected Data/Finished drain, got {other:?}"),
+                }
+            }
             harness.pump();
             assert_eq!(
-                harness.client.testing_retired_stop_count(session),
+                harness.client.stream_count(session),
                 0,
-                "cycle {index} retained a stop code with no parked read"
+                "cycle {index}: drained stopped stream must reclaim its slot"
             );
-            assert_eq!(harness.client.stream_count(session), 0);
         }
     }
 
@@ -3728,8 +3706,11 @@ mod tests {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         let session = harness.client_session;
@@ -3792,10 +3773,14 @@ mod tests {
                 .endpoint_queued_datagram_bytes(harness.client_ep),
             0
         );
-        assert!(
-            !harness.client.has_events(harness.client_ep),
-            "local close must purge queued datagrams"
-        );
+        // Local close must purge queued datagrams: no Datagram event may
+        // remain queued for the client endpoint.
+        while let Some(event) = harness.client.take_event(harness.client_ep) {
+            assert!(
+                !matches!(event, EngineEvent::Datagram { .. }),
+                "local close must purge queued datagrams"
+            );
+        }
 
         let mut server_accepted = 0usize;
         for _ in 0..70 {
@@ -3831,8 +3816,11 @@ mod tests {
         // Peer close: re-handshake so a live server session can observe
         // ConnectionLost without the test draining datagrams first.
         let server = server_config(&server_options(&pki, &["vael-quic-test"])).expect("server");
-        let (client, _) =
-            client_config(&client_options(&pki, &["vael-quic-test"], true, false)).expect("client");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         let server_session = harness.server_session.expect("server session");
@@ -3858,13 +3846,19 @@ mod tests {
             .close_session(harness.client_session, 0, "peer close", harness.now)
             .expect("client close");
         let started = harness.now;
+        let mut saw_close = false;
         loop {
             harness.now += Duration::from_millis(1);
             harness.exchange();
+            while let Some(event) = harness.server.take_event(harness.server_ep) {
+                if matches!(event, EngineEvent::ConnectionLost { remote: true, .. }) {
+                    saw_close = true;
+                }
+            }
             let queued = harness
                 .server
                 .session_queued_datagram_bytes(harness.server_ep, server_session);
-            if queued == 0 && harness.server.has_events(harness.server_ep) {
+            if queued == 0 && saw_close {
                 break;
             }
             if harness.now.duration_since(started) > Duration::from_secs(5) {
@@ -3877,13 +3871,12 @@ mod tests {
                 .endpoint_queued_datagram_bytes(harness.server_ep),
             0
         );
-        let mut saw_close = false;
         let mut saw_datagram = false;
         while let Some(event) = harness.server.take_event(harness.server_ep) {
-            match event {
-                EngineEvent::ConnectionLost { remote: true, .. } => saw_close = true,
-                EngineEvent::Datagram { .. } => saw_datagram = true,
-                _ => {}
+            // The ConnectionLost event was consumed by the loop above; any
+            // datagram still queued here would prove the purge incomplete.
+            if matches!(event, EngineEvent::Datagram { .. }) {
+                saw_datagram = true;
             }
         }
         assert!(saw_close, "peer close must be observable");
@@ -3895,8 +3888,11 @@ mod tests {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         let session = harness.client_session;
@@ -4019,8 +4015,11 @@ mod tests {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         for _ in 0..MAX_CONCURRENT_LOCAL_BIDI_STREAMS {
@@ -4044,12 +4043,47 @@ mod tests {
     }
 
     #[test]
+    fn version_negotiation_reply_is_returned_for_unsupported_version() {
+        // NQUIC-16 precondition: a >=1200-byte long-header packet with an
+        // unsupported version gets a stateless VN reply from Quinn, which
+        // both adapters must count in endpoint transmit stats.
+        let pki = pki();
+        let server =
+            server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
+        let mut engine = Engine::new();
+        let endpoint = engine.add_endpoint(Some(server)).expect("server endpoint");
+        let mut packet = vec![0u8; 1200];
+        packet[0] = 0xc3;
+        packet[4] = 2; // version 0x00000002: unsupported
+        packet[5] = 8; // destination CID length
+        packet[14] = 0; // source CID length
+        let replies = engine
+            .handle_datagram(
+                endpoint,
+                packet,
+                "127.0.0.1:50000".parse().expect("client addr"),
+                Instant::now(),
+            )
+            .expect("handle datagram");
+        assert_eq!(replies.len(), 1, "expected one version-negotiation reply");
+        assert!(!replies[0].data.is_empty());
+        engine.note_transmits(endpoint, &replies);
+        let stats: serde_json::Value =
+            serde_json::from_str(&engine.stats_json(endpoint, None).expect("stats"))
+                .expect("stats json");
+        assert_eq!(stats["packetsSent"].as_u64(), Some(1));
+    }
+
+    #[test]
     fn closed_sessions_are_removed() {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         harness
@@ -4140,8 +4174,11 @@ mod tests {
         let pki = pki();
         let server =
             server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
-        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
-            .expect("client config");
+        let (client, _) = client_config(
+            &client_options(&pki, &["vael-quic-test"], true, false),
+            SERVER_ADDR,
+        )
+        .expect("client config");
         let mut harness = Harness::new(server, client);
         harness.handshake();
         let session = harness.client_session;

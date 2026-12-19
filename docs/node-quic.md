@@ -70,10 +70,12 @@ contains `"node:quic"` and never the bare `"quic"`.
 
 Closed streams and drained sessions are removed from their maps as soon as both
 halves complete, so a long-lived session can carry more than 1,000 sequential
-streams without leaking slots. Data is never silently dropped: writes are
-bounded and reject with `ERR_QUIC_BACKPRESSURE`, and datagram sends report
-`ERR_QUIC_BACKPRESSURE` / `ERR_QUIC_DATAGRAM_TOO_LARGE` instead of evicting
-queued data.
+streams without leaking slots. Application stream writes and datagram sends
+are never silently dropped: writes are bounded and reject with
+`ERR_QUIC_BACKPRESSURE`, and datagram sends report `ERR_QUIC_BACKPRESSURE` /
+`ERR_QUIC_DATAGRAM_TOO_LARGE` instead of evicting queued data. Inbound
+datagrams are unreliable (RFC 9221) and may be dropped by the transport under
+load when receive queues are full; stream data is retransmitted by QUIC.
 
 ## Security
 
@@ -81,8 +83,11 @@ queued data.
   the handshake. `ca` supplies private trust anchors; omitting it uses the
   WebPKI roots.
 - TLS is 1.3 only (QUIC requirement), using the pure-Rust `ring` provider.
-- `host.quicConnect` is absent when the feature is off, on `wasm32`, in
-  virtual-FS runtimes, and when `node:quic` is in `blocked_builtins`.
+- The `node:quic` specifier is rejected by every resolver when listed in
+  `blocked_builtins` (the host binding itself is not removed). With the
+  feature off, on `wasm32`, in virtual-FS runtimes, and on Lite runtimes with
+  host workers disabled, `host.hasQuic` is `false` and the module does not
+  resolve.
 - `EACCES` is returned by the Lite host when host workers are disabled.
 
 ## Phase 2 / out of scope

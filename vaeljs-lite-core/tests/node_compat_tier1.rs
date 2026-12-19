@@ -1388,6 +1388,7 @@ import process from "node:process";
 import * as moduleMod from "node:module";
 assert.equal(process.features.quic, false);
 assert.equal(moduleMod.isBuiltin("node:quic"), false);
+assert.equal(moduleMod.builtinModules.includes("node:quic"), false);
 assert.equal(process.getBuiltinModule("node:quic"), undefined);
 let error = null;
 try { await import("node:quic"); } catch (caught) { error = caught; }
@@ -1399,6 +1400,15 @@ assert.ok(error);
 #[cfg(feature = "virtual-fs")]
 #[test]
 fn lite_node_quic_is_denied_in_virtual_fs() {
+    // NQUIC-14 (Sec L4): in virtual-fs mode ALL `node:*` imports are gated
+    // off (`node_compat && !in_virtual_fs`), so this test must not import
+    // `node:process`/`node:module` — those are denied too and would fail
+    // before any quic assertion runs. It asserts only that
+    // `await import("node:quic")` is rejected. The feature-flag / builtin
+    // surface assertions (`process.features.quic === false`,
+    // `module.isBuiltin("node:quic") === false`, builtin list exclusion)
+    // live in `lite_node_quic_is_absent_without_the_feature`, which runs
+    // outside virtual-fs where `node:process`/`node:module` are available.
     let source = r#"
 let error = null;
 try { await import("node:quic"); } catch (caught) { error = caught; }
