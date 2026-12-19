@@ -4494,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "getrandom 0.4.4",
  "tracing",
@@ -4505,7 +4505,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-core"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4543,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dbapi"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-sqlite",
@@ -4563,7 +4563,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-ffi"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "libffi",
  "libloading",
@@ -4571,7 +4571,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-manifest"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "glob",
  "semver",
@@ -4583,7 +4583,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "deno_ast",
  "swc_ecma_visit",
@@ -4592,7 +4592,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-node-core"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -4633,7 +4633,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-npm"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -4654,7 +4654,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-remote"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "httpdate",
  "rustls",
@@ -4670,14 +4670,14 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-sqlite"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "rusqlite",
 ]
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.24"
+version = "0.0.0-alpha.25"
 dependencies = [
  "aes",
  "aes-gcm",

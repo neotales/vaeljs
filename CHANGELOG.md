@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.25] - 2026-12-19
+
+### Added
+
+- **`Vael.permissions`:** Runtime `query`/`querySync`/`status`, `revoke`/`revokeSync`, `lock`, `seal`, `isLocked`, `isSealed`, `on`, and `once` APIs, with TypeScript declarations marked `@since 0.0.0-alpha.25`.
+- **Permission enforcement:** Anchored no-follow filesystem checks in `vaeljs-std/src/fs/checked.rs` (`#![forbid(unsafe_code)]`), using Unix `openat`/`O_NOFOLLOW`; checked mode fails closed on Windows pending NT handle-relative opens. Rust-boundary environment enforcement covers `vael:fs`, `node:fs`, `node:fs/promises`, `vael:os/env`, and `node:process`; unwired native backends fail closed for `vael:keepass`, static `vael:http`, `vael:db`, `vael:db/migrate`, `vael:archive`, `vael:config`, `node:sqlite`, `vael:s3`, and `vael:otel`.
+- **Permission policy configuration:** Tree-shared `PermissionEngine` inheritance with `child_overlay` isolation for `node:worker_threads`; opt-in CLI `--allow-*`, `--deny-*`, `--allow-all`, and `--only-explicit` flags; `VAELJS_ALLOW_*`/`VAELJS_DENY_*` environment configuration; and `vael.jsonc` workspace ceiling intersection. The sealed allow-all default fast path remains until atomic deny-by-default cutover.
+
+### Changed
+
+- Removed non-standard `O_ACCMODE` from `node:constants` and `fs.constants` for Node.js parity.
+- Bumped `taiki-e/install-action` to `v2.91.2` and aligned `.github/dependabot.yml` for `swc_ecma_transforms_base`.
+
+### Fixed
+
+- Cleaned up `wasm32` playground warnings.
+
 ## [0.0.0-alpha.24] - 2026-12-19
 
 ### Added
