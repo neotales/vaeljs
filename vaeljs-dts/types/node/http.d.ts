@@ -182,6 +182,8 @@ declare module "node:http" {
    * @since 0.0.0-alpha.2
    */
   export class Agent {
+    /** Scheduling strategy for idle socket reuse (`"fifo"` or `"lifo"`, default `"lifo"`). @since 0.0.0-alpha.2 */
+    scheduling: "fifo" | "lifo";
     /** Maximum concurrent sockets per host key. @since 0.0.0-alpha.2 */
     maxSockets: number;
     /** Maximum total concurrent sockets across all hosts. @since 0.0.0-alpha.2 */
@@ -1610,6 +1612,10 @@ declare module "node:http" {
     maxHeadersCount: number | null;
     /** Maximum requests handled per keep-alive socket. @since 0.0.0-alpha.2 */
     maxRequestsPerSocket: number | null;
+    /** Whether HTTP/1.1 requests without a `Host` header are rejected (default `true`). @since 0.0.0-alpha.2 */
+    requireHostHeader: boolean;
+    /** Maximum HTTP header block size in bytes (default `16384`). @since 0.0.0-alpha.2 */
+    maxHeaderSize: number;
     /** Request timeout in milliseconds (default `300000`). @since 0.0.0-alpha.2 */
     requestTimeout: number;
     /** Inactivity socket timeout in milliseconds (`0` disables). @since 0.0.0-alpha.2 */

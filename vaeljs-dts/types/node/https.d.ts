@@ -1,7 +1,7 @@
 /**
  * Node-compatible HTTPS (HTTP/1.1 over TLS) client and server APIs (`node:https`).
  *
- * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
+ * Available in both `vjs` and `vjs-lite`. Enabled by default
  * unless `--no-node-compat` is passed.
  *
  * @example
@@ -91,7 +91,16 @@ declare module "node:https" {
     rejectUnauthorized?: boolean;
     /** SNI server name override. @since 0.0.0-alpha.2 */
     servername?: string;
-    /** Maximum number of TLS sessions cached by this agent. @since 0.0.0-alpha.2 */
+    /**
+     * Maximum number of TLS sessions cached by this agent for resumption
+     * (default `100`, `0` disables). Session tickets captured via
+     * `TLSSocket.getSession()` on `secureConnect` are retained per
+     * connection-pool key (bounded LRU) and replayed as the `session`
+     * TLS connect option on later connections to the same destination;
+     * engines that issue no resumption ticket simply retain none.
+     *
+     * @since 0.0.0-alpha.2
+     */
     maxCachedSessions?: number;
     /** Minimum allowed TLS protocol version. @since 0.0.0-alpha.2 */
     minVersion?: import("node:tls").SecureVersion;
@@ -169,6 +178,17 @@ declare module "node:https" {
    * @since 0.0.0-alpha.2
    */
   export class Agent {
+    /** Scheduling strategy for idle socket reuse (`"fifo"` or `"lifo"`, default `"lifo"`). @since 0.0.0-alpha.2 */
+    scheduling: "fifo" | "lifo";
+    /**
+     * Maximum TLS sessions retained for resumption (default `100`, `0`
+     * disables), bounded as an LRU keyed by connection-pool destination.
+     * Tickets from `TLSSocket.getSession()` are replayed as the TLS
+     * `session` option on subsequent connections; no ticket, no resumption.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    maxCachedSessions: number;
     /** Maximum concurrent sockets per host key. @since 0.0.0-alpha.2 */
     maxSockets: number;
     /** Maximum total concurrent sockets across all hosts. @since 0.0.0-alpha.2 */
@@ -242,6 +262,12 @@ declare module "node:https" {
     keepAliveTimeout: number;
     /** Maximum number of headers parsed per request. @since 0.0.0-alpha.2 */
     maxHeadersCount: number | null;
+    /** Maximum requests handled per keep-alive socket. @since 0.0.0-alpha.2 */
+    maxRequestsPerSocket: number | null;
+    /** Whether HTTP/1.1 requests without a `Host` header are rejected (default `true`). @since 0.0.0-alpha.2 */
+    requireHostHeader: boolean;
+    /** Maximum HTTP header block size in bytes (default `16384`). @since 0.0.0-alpha.2 */
+    maxHeaderSize: number;
     /** Request timeout in milliseconds. @since 0.0.0-alpha.2 */
     requestTimeout: number;
     /** Inactivity socket timeout in milliseconds. @since 0.0.0-alpha.2 */

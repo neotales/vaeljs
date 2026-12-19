@@ -4750,9 +4750,9 @@ const server = http.createServer((req, res) => {
         });
         return;
     }
-    if (req.url === "/echo") { const chunks = []; req.on("data", c => chunks.push(c)); req.on("end", () => res.end(Buffer.concat(chunks))); return; }
-    if (req.url === "/bad-end") { const chunks = []; req.on("data", c => chunks.push(c)); req.on("end", () => res.end(Buffer.concat(chunks))); return; }
-    res.end("hello");
+    if (req.url === "/echo") { const chunks = []; req.on("data", c => chunks.push(c)); req.on("end", () => { res.setHeader("Transfer-Encoding", "chunked"); res.end(Buffer.concat(chunks)); }); return; }
+    if (req.url === "/bad-end") { const chunks = []; req.on("data", c => chunks.push(c)); req.on("end", () => { res.setHeader("Transfer-Encoding", "chunked"); res.end(Buffer.concat(chunks)); }); return; }
+    res.write("hello"); res.end();
 });
 await new Promise(r => server.listen(0, "127.0.0.1", r));
 const port = server.address().port;
@@ -4892,6 +4892,7 @@ function parseAllResponses(raw) {
 
 const server = http.createServer((req, res) => {
     if (req.url === "/chunk70k") {
+        res.setHeader("Transfer-Encoding", "chunked");
         res.end(buf70k);
         return;
     }

@@ -560,7 +560,10 @@ const responseDone = new Promise((resolve, reject) => {
     );
     timer.unref();
 });
-sock.write("POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\nab");
+// R2 Reviewer #3: requestTimeout stays armed until the request body has
+// fully arrived; with the complete 4-byte body received, the timer
+// disarms once headers are sent and the slow streaming response survives.
+sock.write("POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\nabcd");
 await responseDone;
 await delay(30);
 assert.ok(out.startsWith("HTTP/1.1 200 "), JSON.stringify(out));
